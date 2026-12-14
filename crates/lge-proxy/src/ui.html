@@ -72,6 +72,9 @@
   #p_cache { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
   #p_folders { grid-template-columns:minmax(0,3fr) minmax(0,2fr); }
   #p_replay { grid-template-columns:minmax(0,1fr); }
+  #p_prompts { grid-template-columns:minmax(0,1fr); }
+  .clip { max-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  pre.wrap { white-space:pre-wrap; word-break:break-word; margin:0; }
   @media (max-width: 900px) {
     body { overflow:auto; } .app { height:auto; min-height:100vh; }
     .top { flex-wrap:wrap; } .tabs { margin-left:0; overflow-x:auto; max-width:100%; }
@@ -92,6 +95,7 @@
       <button data-tab="cache">Cache</button>
       <button data-tab="folders">Folders</button>
       <button data-tab="replay">Replay</button>
+      <button data-tab="prompts">Prompts</button>
     </nav>
     <button id="open_connect">Connect Codex</button>
     <button id="open_settings">Settings</button>
@@ -191,6 +195,14 @@
           <span class="dim">0 = never. Unused: not a listed folder, and not written for that many days or its folder is gone. A graph also holds the facts learned in its folder.</span></div>
         <div class="note dim" id="graphs_line"></div>
         <div class="fill"><table id="graphs"></table></div>
+      </div>
+    </section>
+
+    <section class="panel" id="p_prompts">
+      <div class="pane">
+        <h2>Prompts as sent <span class="row dim">click a row to see both texts in full</span></h2>
+        <div class="note dim" id="prompts_note"></div>
+        <div class="fill"><table id="prompts"></table></div>
       </div>
     </section>
 
@@ -330,6 +342,12 @@ function render(s, seq) {
   // Packs of a session, when it had any decision about one.
   const packsOf = x => (x.packs_added || x.packs_known || x.packs_over_budget || x.packs_too_large || x.packs_retired)
     ? ` · packs: ${n(x.packs_added)} added, ${n(x.packs_known)} already known, ${n(x.packs_over_budget)} no room, ${n(x.packs_too_large)} too large, ${n(x.packs_retired)} retired after a rewrite of the history` : '';
+  const pr = s.prompts || { recent: [] };
+  shownPrompts = pr.recent || [];
+  $('prompts_note').innerHTML = `Every request you type is cleaned of filler words and placed into the template of its kind (git, debug, review, refactor, test, docs, api, performance, security, sql, diagram, cloud, architecture, research, feature, explain, general) on this machine, before it is sent. Short replies (yes, go on) and pasted material over 6,000 characters are sent as typed. The templates are files you can edit: <span class="mono">${esc(pr.dir || '~/.lge/prompts')}</span> (<span class="mono">{request}</span> is where your text goes). The newest ${n(shownPrompts.length)} rewrites since lge started:`;
+  table('prompts', ['When', 'Kind', 'You typed', 'Sent'], shownPrompts.map((p, i) =>
+    `<tr class="click" data-p="${i}"><td class="n">${esc(when(p.at))}</td><td><span class="tag">${esc(p.kind)}</span></td><td class="clip" style="width:35%">${esc(p.original)}</td><td class="clip" style="width:45%">${esc((p.sent || '').replace(/\n+/g, ' · '))}</td></tr>`),
+    'No request rewritten since lge started. Type one in Codex.');
   shownSessions = s.sessions;
   $('sessions').innerHTML = '<tr><th>Task</th><th class="n">Requests</th><th class="n">Input / request</th><th class="n">Input</th><th class="n">Cached</th><th class="n">Output</th><th class="n">Reasoning</th><th class="n">Kept out (all requests)</th><th class="n">Added</th><th class="n">Net</th><th class="n">Net share</th></tr>' +
     (s.sessions.length ? s.sessions.map((x, i) => `<tr class="click" data-i="${i}"><td>${x.background ? `<span class="tag">background: ${esc(x.background)}</span> ` : ''}${esc(clean_task(x.task) || '(no typed message)')}<div class="dim">${esc(x.model || '')}${x.repo ? ' · ' + esc(x.repo.split('/').pop()) : ''}${x.recommended_level ? ' · router: ' + esc(x.recommended_level) + (x.applied_level ? ' (applied)' : '') : ''}${x.mode === 'proxy-holdout' ? ' · held out' : ''}${x.ab_arm ? ' · lge ab arm ' + esc(x.ab_arm) : ''}${packsOf(x)}</div></td>
@@ -572,7 +590,7 @@ $('discover').onclick = async () => {
 };
 
 // ---- tabs, dialogs and the session drawer ---------------------------------
-let shownSessions = [];
+let shownSessions = [], shownPrompts = [];
 function showTab(name) {
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('on', p.id === 'p_' + name));
@@ -620,6 +638,13 @@ async function openSession(x) {
       list.map(q => `<tr>${cols.map(c => `<td class="${typeof q[c] === 'number' ? 'n' : ''}">${typeof q[c] === 'number' ? n(q[c]) : esc(q[c])}</td>`).join('')}</tr>`).join('') + '</table></div>';
   } catch (err) { $('drawer_requests').textContent = err.message; }
 }
+$('prompts').onclick = e => {
+  const r = e.target.closest('tr[data-p]'); const p = r && shownPrompts[+r.dataset.p];
+  if (!p) return;
+  $('drawer_title').textContent = 'Prompt (' + p.kind + ')';
+  $('drawer_body').innerHTML = `<div><h3 class="dim" style="font-size:12px;margin:0 0 6px">You typed</h3><pre class="wrap mono">${esc(p.original)}</pre></div><div><h3 class="dim" style="font-size:12px;margin:0 0 6px">Sent to the model</h3><pre class="wrap mono">${esc(p.sent)}</pre></div><div class="dim">${esc(when(p.at))}</div>`;
+  $('drawer').classList.add('open'); $('drawer').setAttribute('aria-hidden', 'false');
+};
 $('sessions').onclick = e => { const r = e.target.closest('tr[data-i]'); if (r && shownSessions[+r.dataset.i]) openSession(shownSessions[+r.dataset.i]); };
 $('prune_save').onclick = async () => {
   const v = Math.max(0, Math.round(Number($('prune_graphs_days').value) || 0));

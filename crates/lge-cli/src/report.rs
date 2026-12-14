@@ -1635,6 +1635,8 @@ impl Redactor {
             Some("upstream_api" | "upstream_chatgpt") if !DEFAULT_UPSTREAMS.contains(&s) => {
                 return "(custom upstream, redacted)".to_string();
             }
+            // What the person typed, and the prompt it became.
+            Some("original" | "sent") => return "(prompt redacted)".to_string(),
             Some(k) if PATH_KEYS.contains(&k) && is_absolute(s) => self.short(s),
             _ => self.text(s),
         };
@@ -2246,6 +2248,11 @@ mod tests {
                 ("acme-be".into(), "folder 1".into()),
             ],
         };
+        assert_eq!(
+            named.string("fix the acme login", Some("original")),
+            "(prompt redacted)"
+        );
+        assert_eq!(named.string("You are ...", Some("sent")), "(prompt redacted)");
         assert_eq!(named.string("acme-be", Some("root")), "folder 1");
         assert_eq!(named.string("acme-be-008fd02f", Some("dir")), "folder 1-008fd02f");
         assert_eq!(named.string("Acme---Core-c749553b", Some("dir")), "folder 2-c749553b");

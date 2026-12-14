@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.0.14 (2026-12-15)
+
+- New: the prompt enhancer. Every request you type in Codex is rewritten on this machine
+  before it is sent: filler is dropped (thanks, please, "can you", "okay", "isn't it?",
+  repeated `!!`, "right!", a closing "okay", insults and swearing), the kind of task is
+  told from its words, and the request is placed into that kind's template: a role line,
+  the request, how to go about it, and what to answer with. The kinds: git, split by
+  operation (a new branch or a checkout, a commit message, a pull or sync, reading and
+  answering a pull request's review comments with `gh`, writing a comment with `gh`, or
+  several of those at once), correction (when you tell the agent it repeated work,
+  made things up or misread you: it is asked to say what went wrong, check facts against
+  the code and not redo correct work), debug, security, performance, review, test,
+  refactor, sql, api, diagram, cloud, architecture, research, docs, feature, explain and
+  general.
+- Rules you state in passing ("don't touch X", "told you not to push") are listed in their
+  own section of the prompt, and a request of several parts (three lines or sentences, or
+  long) asks the model to restate it as a numbered list of tasks (repository, branch,
+  what changes, what must not) before it starts. No model is called and
+  nothing leaves the machine for it. Code in backticks or fenced blocks, indented lines,
+  links and paths are kept as typed; replies of a word or two, slash commands and pasted
+  material over 6,000 characters are not put into a template. In a message the IDE
+  prefixes with context, only the part after `## My request for Codex:` is rewritten.
+- The templates are files: `~/.lge/prompts/<kind>.md`, with `{request}` where the request
+  goes. lge writes its defaults once and reads your edits within 10 seconds.
+- A request is rewritten once, when it is new, and sent with the same bytes on every later
+  request of its conversation (kept with the conversation, through restarts too), so it
+  never breaks the prompt cache. A message lge first meets in a history it did not see
+  start is sent as it is. Codex's own background requests (auto-review, titles, memory)
+  and compaction summaries are never rewritten.
+- The page has a Prompts tab: each rewrite with its kind, what you typed and what was
+  sent (both in full in the drawer). `lge report --redact` hides both texts.
+
 ## v0.0.13 (2026-12-15)
 
 - Fix: the graph tools (`local_graph`) answered for the folder of the newest request

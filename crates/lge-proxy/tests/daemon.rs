@@ -216,6 +216,8 @@ fn config(dir: &Path, repo: &Path, provider_port: u16) -> Config {
     cfg.workspaces = vec![repo.parent().unwrap().to_path_buf()];
     cfg.upstream_api = format!("http://127.0.0.1:{provider_port}/v1");
     cfg.upstream_chatgpt = format!("http://127.0.0.1:{provider_port}/chatgpt");
+    // These tests compare the client's own bytes; the prompt enhancer has its own.
+    cfg.enhance_prompts = false;
     cfg
 }
 

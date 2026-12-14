@@ -42,6 +42,10 @@ const FIRST_INDEX_WAIT: Duration = Duration::from_secs(10);
 /// How long a graph tool call waits for its folder's index before it fails:
 /// below Codex's tool timeout, so the call returns an answer, not a timeout.
 const MCP_INDEX_WAIT: Duration = Duration::from_secs(45);
+/// How long the prompt templates read from disk are used before reading again.
+const TEMPLATES_FRESH: Duration = Duration::from_secs(10);
+/// Rewritten prompts the page shows.
+const PROMPTS_SHOWN: usize = 100;
 /// A status call slower than this (milliseconds) is logged with its record count.
 const STATUS_SLOW_MS: u128 = 200;
 /// Largest request body the proxy reads into memory.
@@ -81,6 +85,9 @@ pub struct Config {
     pub upstream_chatgpt: String,
     /// The agent's home (`~/.codex`), for importing the usage of past sessions.
     pub codex_home: Option<PathBuf>,
+    /// Rewrite every typed request with the prompt templates (always on in
+    /// the daemon; tests that compare the client's bytes turn it off).
+    pub enhance_prompts: bool,
 }
 
 impl Config {
@@ -93,6 +100,7 @@ impl Config {
             upstream_api: "https://api.openai.com/v1".to_string(),
             upstream_chatgpt: "https://chatgpt.com/backend-api/codex".to_string(),
             codex_home: None,
+            enhance_prompts: true,
         }
     }
 }
@@ -811,6 +819,11 @@ pub struct Daemon {
     /// works in (not one of Codex's background requests), whether or not its
     /// graph is ready: the folder the graph tools answer for.
     last_cwd: Mutex<Option<PathBuf>>,
+    /// The prompt templates, read again from `<data dir>/prompts` at most
+    /// every [`TEMPLATES_FRESH`].
+    templates: Mutex<Option<(Instant, Arc<crate::enhance::Templates>)>>,
+    /// The newest typed requests the prompt enhancer rewrote, newest last.
+    prompts: Mutex<std::collections::VecDeque<Value>>,
     /// Tool name -> what was seen of it since start, for the fixed-prefix report.
     tools: Mutex<BTreeMap<String, ToolSeen>>,
     /// Tokens of the instructions of the latest request.
@@ -1509,6 +1522,9 @@ impl Daemon {
         let usage = Store::open(&cfg.data_dir.join("usage.lbug"))
             .context("cannot open the usage log (is another lge daemon running?)")?;
         let (saved, settings_error) = load_saved(&cfg.data_dir);
+        if let Err(e) = crate::enhance::Templates::write_defaults(&cfg.data_dir.join("prompts")) {
+            eprintln!("lge: the prompt templates could not be written: {e}");
+        }
         if let Some(e) = &settings_error {
             eprintln!("lge: warning: {e}");
         }
@@ -1529,6 +1545,8 @@ impl Daemon {
             settings_error: Mutex::new(settings_error),
             last_repo: Mutex::new(None),
             last_cwd: Mutex::new(None),
+            templates: Mutex::new(None),
+            prompts: Mutex::new(std::collections::VecDeque::new()),
             tools: Mutex::new(BTreeMap::new()),
             instructions_tokens: AtomicU64::new(0),
             graph_sizes: Mutex::new(None),
@@ -2009,6 +2027,11 @@ impl Daemon {
             if background.is_some() {
                 options.inject_context = false;
             }
+            // Every request someone typed is enhanced; Codex's own background
+            // requests and a compaction's summary are sent as they are.
+            if self.cfg.enhance_prompts && !is_background && background.is_none() {
+                options.enhance = Some(self.templates());
+            }
             label = background.clone();
             if !again {
                 c.requests += 1;
@@ -2092,6 +2115,21 @@ impl Daemon {
                 }
             }
             new_changes = c.session.new_changes();
+            if !seen.prompts.is_empty() {
+                let mut shown = lock(&self.prompts);
+                for p in &seen.prompts {
+                    shown.push_back(json!({
+                        "at": unix_now(),
+                        "conversation": c.record.session_id,
+                        "kind": p.kind,
+                        "original": p.original,
+                        "sent": p.sent,
+                    }));
+                    if shown.len() > PROMPTS_SHOWN {
+                        shown.pop_front();
+                    }
+                }
+            }
             // The router's level, once applied, holds for every request of
             // the conversation, the request for a compaction's summary
             // included (only its effort changes, never its input), except
@@ -2704,6 +2742,19 @@ impl Daemon {
 
     /// The repository an MCP call is about: named in the query, or the one the
     /// agent last worked in.
+    /// The prompt templates, from `<data dir>/prompts`.
+    fn templates(&self) -> Arc<crate::enhance::Templates> {
+        let mut cache = lock(&self.templates);
+        if let Some((at, t)) = cache.as_ref() {
+            if at.elapsed() < TEMPLATES_FRESH {
+                return t.clone();
+            }
+        }
+        let t = Arc::new(crate::enhance::Templates::load(&self.cfg.data_dir.join("prompts")));
+        *cache = Some((Instant::now(), t.clone()));
+        t
+    }
+
     /// The folder a graph tool call answers for: the one named in the URL,
     /// else the registered folder that holds the working folder of the newest
     /// conversation (ready or still being indexed: the call waits for it), else
@@ -3360,6 +3411,10 @@ impl Daemon {
             "background": background,
             "guardian": guardian_totals(&records),
             "long_sessions": long_sessions,
+            "prompts": {
+                "dir": self.cfg.data_dir.join("prompts").to_string_lossy(),
+                "recent": lock(&self.prompts).iter().rev().cloned().collect::<Vec<_>>(),
+            },
         })
     }
 

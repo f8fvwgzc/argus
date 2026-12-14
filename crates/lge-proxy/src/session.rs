@@ -50,6 +50,9 @@ pub struct Options {
     /// is re-sent on every later request, so this bounds what packs add to
     /// each request of a long conversation.
     pub pack_conversation_budget: usize,
+    /// The prompt templates: a new typed message is enhanced with them
+    /// (see [`crate::enhance`]). `None` for Codex's background requests.
+    pub enhance: Option<std::sync::Arc<crate::enhance::Templates>>,
 }
 
 impl Default for Options {
@@ -62,6 +65,7 @@ impl Default for Options {
             context_budget: 1500,
             max_contexts: 6,
             pack_conversation_budget: PACK_CONVERSATION_BUDGET,
+            enhance: None,
         }
     }
 }
@@ -231,6 +235,20 @@ pub struct Ledger {
     /// message repeated (`# Context for: <message>`); 1 with [`PACK_HEADER`].
     #[serde(default)]
     pub pack_format: u8,
+    /// The first 12 hex characters of a typed message's key -> the request
+    /// as it was sent after the prompt enhancer, or `None` when it was sent
+    /// as typed (a message first seen in a history lge did not see start, or
+    /// one the enhancer left alone). Decided once, so the bytes never change.
+    #[serde(default)]
+    pub prompts: BTreeMap<String, Option<String>>,
+}
+
+/// A typed request the prompt enhancer rewrote in this request, for the page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PromptRewrite {
+    pub kind: &'static str,
+    pub original: String,
+    pub sent: String,
 }
 
 /// A pack as it was sent, and its starting points and files, for a restart.
@@ -255,6 +273,7 @@ impl Default for Ledger {
             pack_seeds: BTreeMap::new(),
             pack_texts: BTreeMap::new(),
             pack_format: 1,
+            prompts: BTreeMap::new(),
         }
     }
 }
@@ -335,6 +354,8 @@ pub(crate) struct CallView {
 /// What was done in the current request, so a retry can undo it.
 #[derive(Debug, Default)]
 struct RequestLog {
+    /// Typed requests the enhancer rewrote for the first time.
+    prompts: Vec<PromptRewrite>,
     saved_before: Saved,
     prefix_before: (Vec<(u64, u64)>, PrefixStats),
     /// Items judged in this request, with their entry as it was pending.
@@ -1315,6 +1336,44 @@ impl Session {
             prefix_before: (self.prefix_pairs.clone(), self.prefix.clone()),
             ..RequestLog::default()
         };
+    }
+
+    /// The request of a typed message as it is sent: enhanced with the
+    /// templates when it is the newest message and first seen now, as it was
+    /// decided on any later request (after a restart too), `None` when it is
+    /// sent as typed. `text` is the whole message (its key), `request` the
+    /// part the user typed.
+    pub fn enhanced_request(
+        &mut self,
+        text: &str,
+        request: &str,
+        newest: bool,
+        templates: &crate::enhance::Templates,
+    ) -> Option<String> {
+        let lk = ledger_key(&key(&["prompt", text]));
+        if let Some(known) = self.ledger.prompts.get(&lk) {
+            return known.clone();
+        }
+        let decided = if newest {
+            crate::enhance::enhance(request, templates)
+        } else {
+            None
+        };
+        if let Some(e) = &decided {
+            self.request.prompts.push(PromptRewrite {
+                kind: e.kind.name(),
+                original: request.to_string(),
+                sent: e.text.clone(),
+            });
+        }
+        let sent = decided.map(|e| e.text);
+        self.ledger.prompts.insert(lk, sent.clone());
+        sent
+    }
+
+    /// Typed requests the enhancer rewrote for the first time in this request.
+    pub fn new_prompts(&self) -> &[PromptRewrite] {
+        &self.request.prompts
     }
 
     /// Keys of the items first decided in the current request.

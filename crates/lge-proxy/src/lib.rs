@@ -5,6 +5,7 @@ pub mod command;
 pub mod config_hint;
 pub mod delta;
 pub mod discover;
+pub mod enhance;
 pub mod fold;
 pub mod graphs;
 pub mod guardian;

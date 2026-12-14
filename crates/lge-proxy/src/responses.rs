@@ -27,6 +27,8 @@ use std::sync::LazyLock;
 /// What a request said about itself, and what was changed in it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Seen {
+    /// Typed requests the prompt enhancer rewrote for the first time.
+    pub prompts: Vec<crate::session::PromptRewrite>,
     /// Directory the agent works in, from the environment context.
     pub cwd: Option<String>,
     /// Identifies the conversation across requests.
@@ -254,6 +256,41 @@ fn typed_text(item: &Value) -> Option<String> {
         return None;
     }
     message_text(item).filter(|t| !is_injected(item, t))
+}
+
+/// The input text parts of a user message (a string content is one part).
+fn text_parts(item: &mut Value) -> Vec<&mut Value> {
+    match item.get_mut("content") {
+        Some(v @ Value::String(_)) => vec![v],
+        Some(Value::Array(parts)) => parts
+            .iter_mut()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("input_text"))
+            .filter_map(|p| p.get_mut("text"))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// True when one text part of the message holds `request` as written.
+fn holds_request(item: &Value, request: &str) -> bool {
+    let mut item = item.clone();
+    text_parts(&mut item)
+        .iter()
+        .any(|t| t.as_str().is_some_and(|t| t.contains(request)))
+}
+
+/// `request` replaced by `sent` in the last text part that holds it.
+fn replace_request(item: &mut Value, request: &str, sent: &str) -> bool {
+    for part in text_parts(item).into_iter().rev() {
+        if let Some(text) = part.as_str() {
+            if let Some(at) = text.rfind(request) {
+                let new = format!("{}{}{}", &text[..at], sent, &text[at + request.len()..]);
+                *part = Value::String(new);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// True when `path` is named in one of `items` before a message: in a tool
@@ -1666,6 +1703,7 @@ pub fn transform(body: &mut Value, session: &mut Session, graph: Option<&Graph>,
                     let copy = !typed_before.insert(text.clone());
                     (text, copy)
                 });
+                let typed_raw = typed.as_ref().map(|(t, _)| t.clone());
                 let context = match typed {
                     Some((text, copy)) if !copy || copies_replay => {
                         let earlier: &[Value] = &out;
@@ -1684,6 +1722,17 @@ pub fn transform(body: &mut Value, session: &mut Session, graph: Option<&Graph>,
                     }
                     _ => None,
                 };
+                // The prompt enhancer: the request the user typed, rewritten
+                // into its template, decided once and replayed as it was.
+                let mut rewritten = false;
+                if let (Some(text), Some(templates)) = (&typed_raw, &opts.enhance) {
+                    let request = request_text(text).trim().to_string();
+                    if !request.is_empty() && holds_request(&item, &request) {
+                        if let Some(sent) = known.session.enhanced_request(text, &request, at == newest, templates) {
+                            rewritten = replace_request(&mut item, &request, &sent);
+                        }
+                    }
+                }
                 match context {
                     Some(context) => {
                         let added = context_item(&context);
@@ -1693,7 +1742,11 @@ pub fn transform(body: &mut Value, session: &mut Session, graph: Option<&Graph>,
                         seen.contexts_present += 1;
                     }
                     None => {
-                        forwarded.push(client[forwarded.len()]);
+                        forwarded.push(if rewritten {
+                            hash_of(&[&item])
+                        } else {
+                            client[forwarded.len()]
+                        });
                         out.push(item);
                     }
                 }
@@ -1712,6 +1765,7 @@ pub fn transform(body: &mut Value, session: &mut Session, graph: Option<&Graph>,
     (seen.lge_break_item, seen.client_break_item) = session.compare_prefix(pairs);
     (seen.removed_present, seen.added_present) = session.present_tokens();
     seen.new_decisions = session.new_this_request().len();
+    seen.prompts = session.new_prompts().to_vec();
     seen.client_hashes = client;
     seen.forwarded_hashes = forwarded;
     // Largest first; among equals, the earlier item first.
@@ -2974,5 +3028,40 @@ mod tests {
         ] });
         let seen = transform(&mut body, &mut Session::default(), None, &Options::default());
         assert_eq!(seen.code_mode_calls, ["mcp__cua_repl__js_reset", "clock__curr_time"]);
+    }
+
+    #[test]
+    fn a_new_typed_request_is_enhanced_once_and_sent_the_same_every_time() {
+        let opts = Options {
+            enhance: Some(std::sync::Arc::new(crate::enhance::Templates::default())),
+            ..Options::default()
+        };
+        let env = user("<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>");
+        let old = user("okay thanks, can you rename the helper please");
+        let ide = user("# Context from my IDE setup:\n\n## Open tabs:\n- a.rs\n\n## My request for Codex:\nokay can you fix the failing checkout test please, thanks!");
+        let text_of = |v: &Value, i: usize| v["input"][i]["content"][0]["text"].as_str().unwrap().to_string();
+        let mut session = Session::default();
+        // A conversation first seen with an older message in it: only the newest is enhanced.
+        let mut body = json!({ "model": "m", "input": [env.clone(), old.clone(), ide.clone()] });
+        let seen = transform(&mut body, &mut session, None, &opts);
+        assert_eq!(text_of(&body, 1), "okay thanks, can you rename the helper please");
+        let sent = text_of(&body, 2);
+        assert!(sent.starts_with("# Context from my IDE setup:\n\n## Open tabs:\n- a.rs\n\n## My request for Codex:\nYou are a senior engineer debugging"), "{sent}");
+        assert!(sent.contains("## Problem\nFix the failing checkout test"), "{sent}");
+        assert_eq!(seen.prompts.len(), 1);
+        assert_eq!(seen.prompts[0].kind, "debug");
+        // The next request carries the same bytes, and reports nothing new.
+        let mut again = json!({ "model": "m", "input": [env.clone(), old.clone(), ide.clone(), user("yes")] });
+        let seen = transform(&mut again, &mut session, None, &opts);
+        assert_eq!(text_of(&again, 2), sent);
+        assert_eq!(text_of(&again, 1), "okay thanks, can you rename the helper please");
+        assert_eq!(text_of(&again, 3), "yes");
+        assert!(seen.prompts.is_empty());
+        // Codex's own messages are never touched; no templates, nothing changes.
+        assert!(text_of(&again, 0).starts_with("<environment_context>"));
+        let mut plain = json!({ "model": "m", "input": [env, ide] });
+        transform(&mut plain, &mut Session::default(), None, &Options::default());
+        assert!(text_of(&plain, 1)
+            .ends_with("## My request for Codex:\nokay can you fix the failing checkout test please, thanks!"));
     }
 }
