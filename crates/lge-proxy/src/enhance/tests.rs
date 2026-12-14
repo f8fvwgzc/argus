@@ -41,7 +41,8 @@ fn the_kind_is_told_from_the_words() {
     assert_eq!(classify("write unit tests and coverage for the parser"), Kind::Test);
     assert_eq!(classify("refactor and simplify the router module"), Kind::Refactor);
     assert_eq!(classify("draw a sequence diagram of the login flow"), Kind::Diagram);
-    assert_eq!(classify("deploy the service to kubernetes with helm"), Kind::Cloud);
+    assert_eq!(classify("deploy the service to kubernetes with helm"), Kind::Kubernetes);
+    assert_eq!(classify("terraform the new aws pipeline infra"), Kind::Cloud);
     assert_eq!(classify("review my pull request for problems"), Kind::Review);
     assert_eq!(classify("how does the session cache work here"), Kind::Explain);
     assert_eq!(classify("compare redis and memcached, pros and cons"), Kind::Research);
@@ -196,6 +197,7 @@ fn replies_slash_commands_and_pasted_material_are_sent_as_typed() {
         enhance("okay push it", &t),
         Some(Enhanced {
             kind: Kind::General,
+            label: "general".to_string(),
             text: "Push it".to_string(),
             short: false,
         })
@@ -290,4 +292,75 @@ fn show() {
         let e = enhance(text, &t).unwrap();
         println!("=== {:?}\n{}\n", e.kind, e.text);
     }
+}
+
+#[test]
+fn azure_kubernetes_and_issue_requests_get_their_templates() {
+    assert_eq!(
+        classify("the WAF on the application gateway v2 blocks file uploads, check the az waf policy"),
+        Kind::Azure
+    );
+    assert_eq!(
+        classify("set up azure cache for redis with a private endpoint and managed identity"),
+        Kind::Azure
+    );
+    assert_eq!(
+        classify("the work pod is in crashloop after the helm upgrade, check kubectl logs"),
+        Kind::Kubernetes
+    );
+    assert_eq!(
+        classify("break down the onboarding feature into linear tickets with estimates"),
+        Kind::Issues
+    );
+    let t = Templates::default();
+    let e = enhance(
+        "the waf on application gateway v2 blocks the upload api with false positives",
+        &t,
+    )
+    .unwrap();
+    assert!(e.text.starts_with("You are an Azure cloud engineer"), "{}", e.text);
+    assert!(
+        e.text.contains("prefer a narrow exclusion or a custom rule"),
+        "{}",
+        e.text
+    );
+}
+
+#[test]
+fn a_template_of_one_s_own_is_chosen_by_its_keywords() {
+    let dir = tempfile::tempdir().unwrap();
+    Templates::write_defaults(dir.path()).unwrap();
+    assert!(dir.path().join("custom/example.md.example").exists());
+    std::fs::write(
+        dir.path().join("custom/billing.md"),
+        "keywords: billing, invoice, stripe\nYou know our billing service.\n\n## Request\n{request}\n\n## Rules\n- Never touch production invoices.\n",
+    )
+    .unwrap();
+    // No keywords line, or no placeholder: not a template.
+    std::fs::write(dir.path().join("custom/broken.md"), "just text {request}").unwrap();
+    let t = Templates::load(dir.path());
+    assert_eq!(t.custom().len(), 1);
+    let e = enhance("fix the invoice total that stripe sends twice", &t).unwrap();
+    assert_eq!((e.kind, e.label.as_str()), (Kind::Custom, "billing"));
+    assert!(
+        e.text
+            .starts_with("You know our billing service.\n\n## Request\nFix the invoice total"),
+        "{}",
+        e.text
+    );
+    // Sent once in full, then short within the conversation.
+    let sent: BTreeSet<String> = ["billing".to_string()].into();
+    let again = enhance_in("why are invoice emails late for stripe customers", &t, &sent).unwrap();
+    assert!(
+        again.short && again.text.contains("as the earlier billing request"),
+        "{}",
+        again.text
+    );
+    // A request its keywords do not match gets a built-in kind.
+    assert_eq!(
+        enhance("refactor the router module into smaller files", &t)
+            .unwrap()
+            .kind,
+        Kind::Refactor
+    );
 }

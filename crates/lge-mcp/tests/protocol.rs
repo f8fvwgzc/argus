@@ -76,7 +76,7 @@ fn handshake_listing_and_errors() {
     assert_eq!(init["serverInfo"]["name"], "lge");
     assert_eq!(init["instructions"], INSTRUCTIONS);
     assert!(init["capabilities"]["tools"].is_object());
-    assert_eq!(answers[1]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(answers[1]["result"]["tools"].as_array().unwrap().len(), 10);
     assert_eq!(answers[2], json!({ "jsonrpc": "2.0", "id": 3, "result": {} }));
     assert_eq!(answers[3]["error"]["code"], -32601);
     assert_eq!(answers[4]["result"]["isError"], true);
@@ -105,7 +105,7 @@ fn what_every_session_pays_for_the_tools_stays_small() {
     let tokens = lge_retrieve::budget::count(&serde_json::to_string(&listing).unwrap())
         + lge_retrieve::budget::count(INSTRUCTIONS);
     assert!(
-        tokens <= 1100,
+        tokens <= 1300,
         "tool list plus instructions cost {tokens} tokens; keep descriptions short"
     );
     for t in tools() {
@@ -208,8 +208,9 @@ fn code_tools_answer_compactly_and_end_with_the_commit() {
         "get_relevant_source",
         json!({ "file": "../graph.lbug" }),
     );
+    // Refused, and said so in the answer; the rest of the call still answers.
     assert!(
-        err && escape.contains("must be a path inside the repository"),
+        !err && escape.contains("must be a path inside the repository") && !escape.contains("graph.lbug\n```"),
         "{escape}"
     );
 
@@ -342,4 +343,76 @@ fn a_search_points_to_source_the_session_already_received() {
         )
         .unwrap();
     assert!(source.contains("def create_order(payload: dict):"), "{source}");
+}
+
+#[test]
+fn source_calls_tolerate_absolute_paths_unknown_names_and_one_string() {
+    let (_dir, mut server) = server();
+    let abs = server.root().join("orders_api/routes.py");
+    let (text, err) = call(
+        &mut server,
+        1,
+        "get_relevant_source",
+        json!({ "path": abs.display().to_string(), "line": 10, "end": 11 }),
+    );
+    assert!(
+        !err && text.starts_with("orders_api/routes.py:10-11\n```\n@router.post"),
+        "{text}"
+    );
+    // A path from another checkout: its tail is found under this root.
+    let (text, err) = call(
+        &mut server,
+        2,
+        "get_relevant_source",
+        json!({ "file": "/elsewhere/other-checkout/orders_api/routes.py", "start_line": 10, "end_line": 9999 }),
+    );
+    assert!(!err && text.contains("orders_api/routes.py:10-"), "{text}");
+    // One unknown name does not fail the known one; a single string is a list of one.
+    let (text, err) = call(
+        &mut server,
+        3,
+        "get_relevant_source",
+        json!({ "symbols": ["no_such_thing_here", "create_order"] }),
+    );
+    assert!(!err, "{text}");
+    assert!(
+        text.contains("`no_such_thing_here`: no symbol of that name in the graph"),
+        "{text}"
+    );
+    assert!(text.contains("def create_order(payload: dict):"), "{text}");
+    let (text, err) = call(
+        &mut server,
+        4,
+        "get_relevant_source",
+        json!({ "symbols": "insert_order" }),
+    );
+    assert!(!err && text.contains("def insert_order"), "{text}");
+    // A path outside the repository is still refused, as a line, not a failure of the call.
+    let (text, _) = call(
+        &mut server,
+        5,
+        "get_relevant_source",
+        json!({ "file": "../../etc/passwd" }),
+    );
+    assert!(text.contains("must be a path inside the repository"), "{text}");
+}
+
+#[test]
+fn a_file_outline_and_a_symbol_search_answer_without_reading_whole_files() {
+    let (_dir, mut server) = server();
+    let (text, err) = call(
+        &mut server,
+        1,
+        "get_file_outline",
+        json!({ "file": "orders_api/routes.py" }),
+    );
+    assert!(!err && text.starts_with("orders_api/routes.py: "), "{text}");
+    assert!(text.contains("function orders_api.routes.create_order"), "{text}");
+    let (text, err) = call(&mut server, 2, "search_symbols", json!({ "query": "insert_order" }));
+    assert!(
+        !err && text.contains("orders_api.repo.insert_order  orders_api/repo.py:13-20"),
+        "{text}"
+    );
+    let (text, _) = call(&mut server, 3, "search_symbols", json!({ "query": "zzzz_nothing" }));
+    assert!(text.starts_with("No symbol matches"), "{text}");
 }

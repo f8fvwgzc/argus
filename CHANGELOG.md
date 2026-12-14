@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.0.17 (2026-12-15)
+
+- Prompt templates for Azure (the `az` CLI, AKS, Application Gateway v2 and its WAF,
+  Azure Cache for Redis, Key Vault, managed identity, private endpoints: context first,
+  read before change, a narrow WAF exclusion before disabling a rule, every change as an
+  exact command with its rollback), Kubernetes (`kubectl` and `helm`: target context,
+  events and logs, the change in the repository's manifests or values, a dry run, the
+  rollout watched) and issues (Linear, Jira or GitHub: items small enough for one pull
+  request, acceptance criteria, estimates with their assumptions). Kubernetes words no
+  longer count for the generic cloud template.
+- Templates of your own: `~/.lge/prompts/custom/<name>.md`, first line `keywords: a, b, c`,
+  then the template with `{request}`. One is chosen when its keywords match the request as
+  well as or better than a built-in kind; it stays on your machine. lge writes
+  `custom/example.md.example` once to show the format.
+- Graph tools: `get_relevant_source` no longer fails a whole call over one thing. It
+  takes an absolute path, or a path from another checkout or a parent folder (the longest
+  tail that is a file under the repository), `path` or `file_path`, `line`, `start` and
+  `end`; `symbols` may be one name; a name not in the graph gets a line with similar names
+  while the others are answered; a range past the end of a file is clamped; a path outside
+  the repository is refused in the answer, not as an error.
+- New graph tools: `get_file_outline` (a file's symbols with line ranges and signatures,
+  instead of reading the whole file) and `search_symbols` (names that match a word or part
+  of a name, with file and lines). The tool list sent with every session grows by about 150
+  tokens.
+
 ## v0.0.16 (2026-12-15)
 
 - Fix: a conversation lge first meets with history already in it (a copy of another

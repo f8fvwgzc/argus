@@ -250,7 +250,7 @@ pub struct Ledger {
 /// A typed request the prompt enhancer rewrote in this request, for the page.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PromptRewrite {
-    pub kind: &'static str,
+    pub kind: String,
     pub original: String,
     pub sent: String,
 }
@@ -1368,11 +1368,11 @@ impl Session {
             .as_ref()
             .filter(|e| !e.short && e.kind != crate::enhance::Kind::General)
         {
-            self.ledger.prompt_kinds.insert(e.kind.name().to_string());
+            self.ledger.prompt_kinds.insert(e.label.clone());
         }
         if let Some(e) = &decided {
             self.request.prompts.push(PromptRewrite {
-                kind: e.kind.name(),
+                kind: e.label.clone(),
                 original: request.to_string(),
                 sent: e.text.clone(),
             });

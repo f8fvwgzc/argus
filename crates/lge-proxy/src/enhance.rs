@@ -41,6 +41,8 @@ pub enum Kind {
     GitSync,
     GitReview,
     GitComment,
+    Azure,
+    Kubernetes,
     Debug,
     Security,
     Performance,
@@ -54,13 +56,16 @@ pub enum Kind {
     Architecture,
     Research,
     Docs,
+    Issues,
     Feature,
     Explain,
     General,
+    /// A template of the person's own, from `<prompts>/custom/<name>.md`.
+    Custom,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 23] = [
+    pub const ALL: [Kind; 26] = [
         Kind::Correction,
         Kind::Git,
         Kind::GitBranch,
@@ -68,6 +73,8 @@ impl Kind {
         Kind::GitSync,
         Kind::GitReview,
         Kind::GitComment,
+        Kind::Azure,
+        Kind::Kubernetes,
         Kind::Debug,
         Kind::Security,
         Kind::Performance,
@@ -81,6 +88,7 @@ impl Kind {
         Kind::Architecture,
         Kind::Research,
         Kind::Docs,
+        Kind::Issues,
         Kind::Feature,
         Kind::Explain,
         Kind::General,
@@ -96,6 +104,10 @@ impl Kind {
             Kind::GitSync => "git_sync",
             Kind::GitReview => "git_review",
             Kind::GitComment => "git_comment",
+            Kind::Azure => "azure",
+            Kind::Kubernetes => "kubernetes",
+            Kind::Issues => "issues",
+            Kind::Custom => "custom",
             Kind::Debug => "debug",
             Kind::Security => "security",
             Kind::Performance => "performance",
@@ -278,12 +290,8 @@ impl Kind {
             Kind::Cloud => &[
                 "aws",
                 "gcp",
-                "azure",
-                "kubernetes",
-                "k8s",
                 "docker",
                 "dockerfile",
-                "helm",
                 "terraform",
                 "deploy*",
                 "ci/cd",
@@ -291,10 +299,96 @@ impl Kind {
                 "github actions",
                 "infra*",
                 "cloud",
+                "cloudformation",
+                "pulumi",
+            ],
+            Kind::Azure => &[
+                "azure",
+                "az",
+                "aks",
+                "application gateway",
+                "app gateway",
+                "appgw",
+                "waf",
+                "redis",
+                "azure cache",
+                "key vault",
+                "keyvault",
+                "managed identity",
+                "acr",
+                "front door",
+                "nsg",
+                "vnet",
+                "private endpoint*",
+                "entra",
+                "bicep",
+                "arm template",
+                "resource group",
+                "app service",
+                "cosmos*",
+                "service bus",
+                "event hub*",
+                "log analytics",
+                "azure monitor",
+                "storage account",
+            ],
+            Kind::Kubernetes => &[
+                "kubectl",
+                "kubernetes",
+                "k8s",
+                "helm",
+                "pod",
+                "pods",
+                "deployment",
+                "deployments",
+                "crashloop*",
+                "ingress",
+                "namespace",
+                "namespaces",
+                "configmap",
+                "configmaps",
+                "statefulset",
+                "daemonset",
+                "hpa",
+                "rollout",
                 "manifest",
                 "manifests",
+                "kustomize",
+                "imagepullbackoff",
+                "oomkilled",
                 "cluster",
-                "ingress",
+                "service account",
+                "replicaset",
+            ],
+            Kind::Issues => &[
+                "linear",
+                "jira",
+                "issues",
+                "ticket",
+                "tickets",
+                "estimate",
+                "estimates",
+                "estimation",
+                "story point*",
+                "backlog",
+                "sprint",
+                "epic",
+                "epics",
+                "roadmap",
+                "milestone",
+                "milestones",
+                "acceptance criteria",
+                "user story",
+                "user stories",
+                "break down",
+                "breakdown",
+                "linear issue",
+                "jira issue",
+                "create an issue",
+                "create issue",
+                "new issue",
+                "open an issue",
+                "github issue",
             ],
             Kind::Architecture => &[
                 "architecture",
@@ -359,6 +453,7 @@ impl Kind {
                 "understand",
             ],
             Kind::Correction
+            | Kind::Custom
             | Kind::GitBranch
             | Kind::GitCommit
             | Kind::GitSync
@@ -383,7 +478,40 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Templates {
     by_kind: BTreeMap<Kind, String>,
+    /// The person's own templates, by file name.
+    custom: Vec<CustomTemplate>,
 }
+
+/// A template of the person's own: `<prompts>/custom/<name>.md`, whose first
+/// line names the words that choose it (`keywords: a, b, c`) and whose rest
+/// is the template, with `{request}` where the request goes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomTemplate {
+    pub name: String,
+    pub keywords: Vec<String>,
+    pub text: String,
+}
+
+/// Where the person's own templates live, under the prompts folder.
+pub const CUSTOM_DIR: &str = "custom";
+
+/// What lge writes once into [`CUSTOM_DIR`] to show how a template of one's
+/// own is made (its extension keeps it from being read as one).
+const CUSTOM_EXAMPLE: &str = "keywords: billing, invoice, stripe
+You are a senior engineer who knows this product's billing service.
+
+## Request
+{request}
+
+## Context
+- Describe the parts of your system this kind of request touches: services, folders, conventions.
+
+## Output format
+- What you expect back, with fixed headings.
+
+## Principles
+- The rules you always want kept.
+";
 
 impl Default for Templates {
     fn default() -> Self {
@@ -392,6 +520,7 @@ impl Default for Templates {
                 .iter()
                 .map(|k| (*k, k.default_template().to_string()))
                 .collect(),
+            custom: Vec::new(),
         }
     }
 }
@@ -408,7 +537,50 @@ impl Templates {
                 }
             }
         }
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir.join(CUSTOM_DIR))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "md"))
+            .collect();
+        files.sort();
+        for path in files {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+            let Some(words) = first
+                .trim()
+                .strip_prefix("keywords:")
+                .or_else(|| first.trim().strip_prefix("Keywords:"))
+            else {
+                continue;
+            };
+            let keywords: Vec<String> = words
+                .split(',')
+                .map(|w| w.trim().to_lowercase())
+                .filter(|w| !w.is_empty())
+                .collect();
+            if keywords.is_empty() || !rest.contains(PLACEHOLDER) {
+                continue;
+            }
+            let name = path
+                .file_stem()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            t.custom.push(CustomTemplate {
+                name,
+                keywords,
+                text: rest.trim_start_matches('\n').to_string(),
+            });
+        }
         t
+    }
+
+    /// The person's own templates.
+    pub fn custom(&self) -> &[CustomTemplate] {
+        &self.custom
     }
 
     /// Write lge's default template for every kind that has no file under
@@ -416,7 +588,11 @@ impl Templates {
     /// is upgraded); a file the person edited is never touched. The hashes
     /// of the defaults written are kept in `<dir>/.lge-defaults`.
     pub fn write_defaults(dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir.join(CUSTOM_DIR))?;
+        let example = dir.join(CUSTOM_DIR).join("example.md.example");
+        if !example.exists() {
+            std::fs::write(example, CUSTOM_EXAMPLE)?;
+        }
         let record_path = dir.join(DEFAULTS_RECORD);
         let mut record: BTreeMap<String, u64> = std::fs::read_to_string(&record_path)
             .unwrap_or_default()
@@ -500,6 +676,8 @@ fn fnv(text: &str) -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enhanced {
     pub kind: Kind,
+    /// The template's name: the kind's, or a template of one's own.
+    pub label: String,
     pub text: String,
     /// Sent in the short form: the conversation already has this kind's
     /// full template.
@@ -581,15 +759,23 @@ pub fn enhance_in(request: &str, templates: &Templates, sent: &BTreeSet<String>)
         let changed = cleaned != trimmed;
         return changed.then_some(Enhanced {
             kind: Kind::General,
+            label: Kind::General.name().to_string(),
             text: cleaned,
             short: false,
         });
     }
     // A correction is told from the words before they are cleaned away.
-    let kind = if is_correction(trimmed) {
-        Kind::Correction
+    // A template of one's own wins over a built-in kind its words match as
+    // well or better.
+    let (kind, label, full) = if is_correction(trimmed) {
+        let k = Kind::Correction;
+        (k, k.name().to_string(), templates.get(k).to_string())
     } else {
-        classify(&cleaned)
+        let (k, hits) = classify_scored(&cleaned);
+        match best_custom(&cleaned, templates).filter(|(_, h)| *h >= hits.max(1)) {
+            Some((c, _)) => (Kind::Custom, c.name.clone(), c.text.clone()),
+            None => (k, k.name().to_string(), templates.get(k).to_string()),
+        }
     };
     let mut body = cleaned.clone();
     let rules = constraints(&cleaned);
@@ -600,15 +786,15 @@ pub fn enhance_in(request: &str, templates: &Templates, sent: &BTreeSet<String>)
     if is_complex(&cleaned) {
         body.push_str("\n\n## Before you start\nRestate this request as a numbered list of concrete tasks (which repository, which branch, what changes, what must not change). Where a part is unclear, take the most reasonable reading and say which. Then do the tasks in order and report each one.");
     }
-    let full = templates.get(kind);
-    let short = kind != Kind::General && sent.contains(kind.name());
+    let short = kind != Kind::General && sent.contains(&label);
     let text = if short {
-        short_form(full, kind, &body)
+        short_form(&full, &label, &body)
     } else {
         full.replacen(PLACEHOLDER, &body, 1)
     };
     Some(Enhanced {
         kind,
+        label,
         text: text.trim_end().to_string(),
         short,
     })
@@ -617,7 +803,7 @@ pub fn enhance_in(request: &str, templates: &Templates, sent: &BTreeSet<String>)
 /// A template's role paragraph (what comes before its first `## ` heading,
 /// when the request is not in it), the request, and a pointer to the method
 /// and format the conversation already has.
-fn short_form(full: &str, kind: Kind, body: &str) -> String {
+fn short_form(full: &str, label: &str, body: &str) -> String {
     let role = full
         .split("\n## ")
         .next()
@@ -631,7 +817,7 @@ fn short_form(full: &str, kind: Kind, body: &str) -> String {
     };
     format!(
         "{lead}## Request\n{body}\n\nUse the same method, output format and principles as the earlier {} request in this conversation.",
-        kind.label()
+        label.replace('_', " ")
     )
 }
 
@@ -659,6 +845,30 @@ fn tokens(lower: &str) -> Vec<&str> {
 /// on a tie, [`Kind::General`] when none;
 /// within git, the operation asked for.
 pub fn classify(text: &str) -> Kind {
+    classify_scored(text).0
+}
+
+/// The person's own template whose keywords the request uses most, and how
+/// many it uses.
+fn best_custom<'a>(text: &str, templates: &'a Templates) -> Option<(&'a CustomTemplate, usize)> {
+    let lower = text.to_lowercase();
+    let tokens = tokens(&lower);
+    templates
+        .custom
+        .iter()
+        .map(|c| {
+            let hits = c.keywords.iter().filter(|w| matches_word(&lower, &tokens, w)).count();
+            (c, hits)
+        })
+        .filter(|(_, h)| *h > 0)
+        .fold(None, |best: Option<(&CustomTemplate, usize)>, (c, h)| match best {
+            Some((_, b)) if b >= h => best,
+            _ => Some((c, h)),
+        })
+}
+
+/// [`classify`], with how many of the kind's words the request uses.
+fn classify_scored(text: &str) -> (Kind, usize) {
     let lower = text.to_lowercase();
     let tokens = tokens(&lower);
     // The verb a request opens with names the task: it counts double.
@@ -673,9 +883,9 @@ pub fn classify(text: &str) -> Kind {
         }
     }
     if best.1 == Kind::Git {
-        return git_operation(&lower, &tokens);
+        return (git_operation(&lower, &tokens), best.0);
     }
-    best.1
+    (best.1, best.0)
 }
 
 /// The git operation a request asks for: reading and answering review

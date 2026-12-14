@@ -31,7 +31,8 @@ use std::time::Duration;
 pub const INSTRUCTIONS: &str = "Code graph and project memory for this repository. \
 Ask here before the first grep, directory listing or file read: `search_code_context` for a task or question, \
 `analyze_change_impact` before editing a symbol or file, `trace_execution_flow` and `find_dependencies` for how code connects, \
-`get_architecture_context` for services, APIs, queues and tables, `get_relevant_source` for exact lines. \
+`get_architecture_context` for services, APIs, queues and tables, `get_file_outline` before reading a whole file, \
+`get_relevant_source` for exact lines, `search_symbols` when unsure of a name. \
 `recall_memory` returns decisions and conventions from earlier sessions; `retain_memory` stores one at the end of a task. \
 Read raw files only for lines these tools located. Edges marked inferred or unresolved are not verified: check them.";
 
@@ -115,6 +116,19 @@ pub fn tools() -> Vec<ToolDef> {
                     "budget": budget
                 }),
                 &[],
+            ),
+        },
+        ToolDef {
+            name: "get_file_outline",
+            description: "A file's symbols with line ranges and signatures: read this instead of the whole file.",
+            input_schema: schema(json!({ "file": { "type": "string" }, "budget": budget }), &["file"]),
+        },
+        ToolDef {
+            name: "search_symbols",
+            description: "Symbols whose name matches a word or part of a name, with file and lines.",
+            input_schema: schema(
+                json!({ "query": { "type": "string" }, "limit": { "type": "integer", "minimum": 1, "maximum": 50 } }),
+                &["query"],
             ),
         },
         ToolDef {
@@ -374,6 +388,8 @@ impl Server {
             "analyze_change_impact" => self.analyze_change_impact(args)?,
             "find_dependencies" => self.find_dependencies(args)?,
             "get_relevant_source" => self.get_relevant_source(args)?,
+            "get_file_outline" => self.get_file_outline(args)?,
+            "search_symbols" => self.search_symbols(args)?,
             "get_architecture_context" => self.get_architecture_context(args)?,
             "recall_memory" => self.recall_memory(args)?,
             "retain_memory" => self.retain_memory(args)?,
@@ -478,13 +494,49 @@ impl Server {
         Ok(out)
     }
 
-    /// Lines `start..=end` of a file under the repository root.
-    fn file_lines(&self, file: &str, start: usize, end: usize) -> Result<String> {
-        let rel = Path::new(file.trim_start_matches("./"));
-        if rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+    /// The path, relative to the repository root, of a file the agent named:
+    /// a relative path, an absolute one under the root, or a path from another
+    /// checkout or a parent folder whose tail is a file under the root (the
+    /// longest such tail). Never a path outside the root.
+    fn resolve_file(&self, file: &str) -> Result<String> {
+        let given = file.trim().trim_start_matches("./");
+        let path = Path::new(given);
+        let normal = |p: &Path| !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)));
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if path.is_absolute() {
+            for root in [Some(self.root.clone()), self.root.canonicalize().ok()]
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(rel) = path.strip_prefix(&root) {
+                    candidates.push(rel.to_path_buf());
+                }
+            }
+        } else if path.components().any(|c| !matches!(c, Component::Normal(_))) {
             bail!("`{file}` must be a path inside the repository");
         }
-        let text = std::fs::read_to_string(self.root.join(rel)).with_context(|| format!("cannot read {file}"))?;
+        let parts: Vec<Component> = path
+            .components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .collect();
+        for i in 0..parts.len() {
+            candidates.push(parts[i..].iter().collect());
+        }
+        for rel in candidates {
+            if normal(&rel) && self.root.join(&rel).is_file() {
+                return Ok(rel.to_string_lossy().to_string());
+            }
+        }
+        bail!(
+            "`{file}` is not a file in {}; give a path relative to it (search_symbols finds where a name lives)",
+            self.root.display()
+        )
+    }
+
+    /// Lines `start..=end` of a file under the repository root.
+    fn file_lines(&self, file: &str, start: usize, end: usize) -> Result<String> {
+        let rel = self.resolve_file(file)?;
+        let text = std::fs::read_to_string(self.root.join(&rel)).with_context(|| format!("cannot read {file}"))?;
         Ok(text
             .lines()
             .skip(start.saturating_sub(1))
@@ -493,39 +545,192 @@ impl Server {
             .join("\n"))
     }
 
+    /// Up to `limit` qualified names close to `name` (its last segment as a
+    /// prefix, then a search), for an answer that found nothing.
+    fn similar(&self, name: &str, limit: usize) -> Vec<String> {
+        let last = name.rsplit(['.', ':', '/']).next().unwrap_or(name).trim();
+        if last.len() < 2 {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        let hits = self
+            .store
+            .find_prefix(last, limit)
+            .unwrap_or_default()
+            .into_iter()
+            .chain(self.store.search(last, limit).unwrap_or_default());
+        for h in hits {
+            let q = if h.qualified_name.is_empty() {
+                h.name
+            } else {
+                h.qualified_name
+            };
+            if !out.contains(&q) {
+                out.push(q);
+            }
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    fn get_file_outline(&mut self, args: &Value) -> Result<String> {
+        let file = ["file", "path", "file_path"]
+            .iter()
+            .find_map(|k| opt_text(args, k))
+            .ok_or_else(|| anyhow!("`file` is required"))?;
+        let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
+        let rel = self.resolve_file(file)?;
+        let lines = std::fs::read_to_string(self.root.join(&rel))
+            .map(|t| t.lines().count())
+            .unwrap_or(0);
+        let mut symbols: Vec<NodeRec> = self
+            .store
+            .symbols_in_file(&rel)?
+            .into_iter()
+            .filter(|n| n.kind != "module")
+            .collect();
+        symbols.sort_by_key(|n| (n.start_line, n.end_line));
+        if symbols.is_empty() {
+            return Ok(format!(
+                "{rel}: {lines} lines, no symbols in the graph (not a language lge parses, or not indexed yet); read it with get_relevant_source and a line range.\n"
+            ));
+        }
+        let mut text = format!("{rel}: {lines} lines, {} symbols\n", symbols.len());
+        for n in &symbols {
+            let mut sig: String = n.signature.lines().next().unwrap_or("").trim().to_string();
+            if sig.chars().count() > 110 {
+                sig = sig.chars().take(110).collect::<String>() + "…";
+            }
+            text.push_str(&format!(
+                "{}-{}  {} {}{}\n",
+                n.start_line,
+                n.end_line,
+                n.kind,
+                label_of(n),
+                if sig.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {sig}")
+                }
+            ));
+        }
+        let (mut cut, _) = truncate_lines(&text, budget.saturating_sub(20));
+        if !cut.ends_with('\n') {
+            cut.push('\n');
+        }
+        cut.push_str(&commit_line(&self.commit()));
+        Ok(cut)
+    }
+
+    fn search_symbols(&mut self, args: &Value) -> Result<String> {
+        let query = text_arg(args, "query")?;
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50) as usize;
+        let mut seen = std::collections::HashSet::new();
+        let mut rows: Vec<String> = Vec::new();
+        let hits = self
+            .store
+            .find(query)?
+            .into_iter()
+            .chain(self.store.find_prefix(query, limit)?)
+            .chain(self.store.search(query, limit)?);
+        for h in hits {
+            if rows.len() >= limit || !seen.insert(h.id.clone()) {
+                continue;
+            }
+            let name = if h.qualified_name.is_empty() {
+                &h.name
+            } else {
+                &h.qualified_name
+            };
+            rows.push(format!(
+                "{} {}  {}:{}-{}{}",
+                h.kind,
+                name,
+                h.file_path,
+                h.start_line,
+                h.end_line,
+                if h.is_test { "  [test]" } else { "" }
+            ));
+        }
+        if rows.is_empty() {
+            return Ok(format!(
+                "No symbol matches `{query}`. Try a shorter part of the name, or search_code_context with a description.\n"
+            ));
+        }
+        Ok(rows.join("\n") + "\n")
+    }
+
     fn get_relevant_source(&mut self, args: &Value) -> Result<String> {
         let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
         let commit = self.commit();
         let mut out = String::new();
         let mut left = budget.saturating_sub(count(&commit_line(&commit)));
 
-        if let Some(file) = opt_text(args, "file") {
-            let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-            let end = args
-                .get("end_line")
-                .and_then(Value::as_u64)
-                .map(|e| e as usize)
-                .unwrap_or(start + 80)
-                .max(start);
-            let (code, used) = truncate_lines(&self.file_lines(file, start, end)?, left.saturating_sub(12));
-            out.push_str(&format!("{file}:{start}-{end}\n```\n{code}\n```\n"));
-            left = left.saturating_sub(used + 12);
+        let num = |keys: &[&str]| {
+            keys.iter().find_map(|k| match args.get(*k) {
+                Some(Value::Number(n)) => n.as_u64(),
+                Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+                _ => None,
+            })
+        };
+        let file = ["file", "path", "file_path"].iter().find_map(|k| opt_text(args, k));
+        if let Some(file) = file {
+            match self.resolve_file(file) {
+                Ok(rel) => {
+                    let total = std::fs::read_to_string(self.root.join(&rel))
+                        .map(|t| t.lines().count())
+                        .unwrap_or(0);
+                    let start = num(&["start_line", "start", "line"]).unwrap_or(1).max(1) as usize;
+                    let end = num(&["end_line", "end"])
+                        .map(|e| e as usize)
+                        .filter(|e| *e >= start)
+                        .unwrap_or(start + 80)
+                        .min(total.max(1));
+                    if start > total {
+                        out.push_str(&format!("{rel} has {total} lines; line {start} is past its end.\n"));
+                    } else {
+                        let (code, used) = truncate_lines(&self.file_lines(&rel, start, end)?, left.saturating_sub(12));
+                        out.push_str(&format!("{rel}:{start}-{end}\n```\n{code}\n```\n"));
+                        left = left.saturating_sub(used + 12);
+                    }
+                }
+                Err(e) => out.push_str(&format!("{e}\n")),
+            }
         }
 
-        let names: Vec<&str> = args
-            .get("symbols")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        if names.is_empty() && out.is_empty() {
-            bail!("give `symbols`, or `file` with `start_line` and `end_line`");
+        // A list, or one name (or several separated by commas).
+        let names: Vec<String> = match ["symbols", "symbol", "names", "name"].iter().find_map(|k| args.get(*k)) {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .collect(),
+            Some(Value::String(s)) => s.split(',').map(|n| n.trim().to_string()).collect(),
+            _ => Vec::new(),
+        };
+        let names: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
+        if names.is_empty() && file.is_none() {
+            bail!("give `symbols` (a list of names), or `file` with `start_line` and `end_line`");
         }
         for name in names {
-            let nodes: Vec<NodeRec> = self
-                .targets(name)?
-                .into_iter()
-                .filter(|n| n.label == NodeLabel::Symbol)
-                .collect();
+            let name = name.as_str();
+            let found = resolve_targets(self.store.as_ref(), name).unwrap_or_default();
+            if found.is_empty() {
+                // One unknown name never fails the others.
+                let similar = self.similar(name, 5);
+                out.push_str(&format!(
+                    "`{name}`: no symbol of that name in the graph{}\n",
+                    if similar.is_empty() {
+                        "; use search_symbols with part of the name.".to_string()
+                    } else {
+                        format!("; similar: {}", similar.join(", "))
+                    }
+                ));
+                continue;
+            }
+            let nodes: Vec<NodeRec> = found.into_iter().filter(|n| n.label == NodeLabel::Symbol).collect();
             if nodes.is_empty() {
                 out.push_str(&format!(
                     "`{name}` is not a symbol; give a file and line range instead.\n"
