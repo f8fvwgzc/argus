@@ -186,6 +186,15 @@ fn start() -> Running {
 /// A daemon in front of `provider`, its data folder prepared by `prepare`
 /// before the daemon opens it.
 fn start_with((provider_port, received): (u16, Received), prepare: impl FnOnce(&Path)) -> Running {
+    start_tuned((provider_port, received), prepare, |_| {})
+}
+
+/// [`start_with`], with the daemon's configuration changed by `tune`.
+fn start_tuned(
+    (provider_port, received): (u16, Received),
+    prepare: impl FnOnce(&Path),
+    tune: impl FnOnce(&mut Config),
+) -> Running {
     let slot = Slot::take();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("work/shop");
@@ -196,7 +205,9 @@ fn start_with((provider_port, received): (u16, Received), prepare: impl FnOnce(&
     let repo = repo.canonicalize().unwrap();
     std::fs::create_dir_all(dir.path().join("data")).unwrap();
     prepare(&dir.path().join("data"));
-    let daemon = Daemon::open(config(dir.path(), &repo, provider_port)).unwrap();
+    let mut cfg = config(dir.path(), &repo, provider_port);
+    tune(&mut cfg);
+    let daemon = Daemon::open(cfg).unwrap();
     let serving = Serving::start(daemon);
     let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build());
     Running {
@@ -218,6 +229,8 @@ fn config(dir: &Path, repo: &Path, provider_port: u16) -> Config {
     cfg.upstream_chatgpt = format!("http://127.0.0.1:{provider_port}/chatgpt");
     // These tests compare the client's own bytes; the prompt enhancer has its own.
     cfg.enhance_prompts = false;
+    // Their first requests carry tool outputs, to exercise the rules.
+    cfg.untouched_copies = false;
     cfg
 }
 
@@ -346,6 +359,41 @@ fn request_body(cwd: &Path, conversation: &str, typed: &str) -> Value {
         ],
         "stream": true,
     })
+}
+
+/// A conversation lge first meets with history in it (a copy of another
+/// conversation, a side chat): the history goes exactly as the client sent
+/// it, so the provider's cache of the original serves it, and a tool output
+/// that comes after is shortened as usual.
+#[test]
+fn a_conversation_first_met_with_history_keeps_that_history_s_bytes() {
+    let r = start_tuned(provider(), |_| {}, |cfg| cfg.untouched_copies = true);
+    let headers = [
+        ("authorization", "Bearer test-key"),
+        ("content-type", "application/json"),
+        ("originator", "codex_cli_rs"),
+    ];
+    let first = request_body(Path::new("/somewhere/else"), "conv-copy", "run the tests");
+    let raw = serde_json::to_vec(&first).unwrap();
+    assert_eq!(r.post("/v1/responses", &raw, &headers).0, 200);
+    let (_, _, _, sent) = r.last();
+    let sent: Value = serde_json::from_slice(&sent).unwrap();
+    assert_eq!(sent["input"], first["input"], "the copied history goes as it is");
+    // The next request: the same history, then a new run of the tests.
+    let mut next = first.clone();
+    let items = next["input"].as_array_mut().unwrap();
+    items.push(json!({ "type": "function_call", "name": "shell", "call_id": "c2", "arguments": json!({ "command": ["bash", "-lc", "pytest -v"] }).to_string() }));
+    items.push(json!({ "type": "function_call_output", "call_id": "c2", "output": format!("Exit code: 0\nWall time: 9.9 seconds\nOutput:\n{}", passing_run()) }));
+    let raw = serde_json::to_vec(&next).unwrap();
+    assert_eq!(r.post("/v1/responses", &raw, &headers).0, 200);
+    let (_, _, _, sent) = r.last();
+    let sent: Value = serde_json::from_slice(&sent).unwrap();
+    assert_eq!(sent["input"][3], first["input"][3], "the old output keeps its bytes");
+    let new_output = sent["input"][5]["output"].as_str().unwrap();
+    assert!(
+        new_output.len() * 5 < next["input"][5]["output"].as_str().unwrap().len(),
+        "{new_output}"
+    );
 }
 
 #[test]

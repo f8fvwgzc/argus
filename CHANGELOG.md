@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.0.16 (2026-12-15)
+
+- Fix: a conversation lge first meets with history already in it (a copy of another
+  conversation, a side chat, a resumed thread lge has no record of) got packs and output
+  rewrites inside that history, so the provider's cached copy of the original no longer
+  matched. The holdout showed it: such one-request sessions were 0 to 30% cached
+  through lge and 98% held out (median uncached input 91,101 against 1,785 tokens). That
+  history now goes exactly as the client sent it, as in a held-out conversation: no pack,
+  the rules in shadow, no prompt rewrite. The decisions are recorded, so later requests
+  send those items unchanged too; tool outputs and messages that come after are handled
+  as usual.
+
 ## v0.0.15 (2026-12-15)
 
 - The prompt templates are full prompts now, one for each of the 23 kinds: an expert role,

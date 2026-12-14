@@ -88,6 +88,10 @@ pub struct Config {
     /// Rewrite every typed request with the prompt templates (always on in
     /// the daemon; tests that compare the client's bytes turn it off).
     pub enhance_prompts: bool,
+    /// Forward the history of a conversation first met with history in it
+    /// unchanged (always on in the daemon; tests whose first request carries
+    /// tool outputs turn it off to exercise the rules).
+    pub untouched_copies: bool,
 }
 
 impl Config {
@@ -101,6 +105,7 @@ impl Config {
             upstream_chatgpt: "https://chatgpt.com/backend-api/codex".to_string(),
             codex_home: None,
             enhance_prompts: true,
+            untouched_copies: true,
         }
     }
 }
@@ -670,6 +675,8 @@ struct Conv {
     routed: bool,
     /// In the holdout arm: fixed when the conversation is first seen.
     holdout: bool,
+    /// First seen with history in it: that history was forwarded unchanged.
+    met_midway: bool,
     /// A conversation of Codex's background requests, by label: fixed when
     /// the conversation is first seen.
     background: Option<String>,
@@ -1918,6 +1925,7 @@ impl Daemon {
             repo: None,
             routed: false,
             holdout,
+            met_midway: false,
             background: carried.monitor.background.clone(),
             background_requests: carried.monitor.background_requests.clone(),
             background_input: carried.monitor.background_input.clone(),
@@ -2038,6 +2046,19 @@ impl Daemon {
                 if let Some(label) = &background {
                     *c.background_requests.entry(label.clone()).or_default() += 1;
                 }
+            }
+            // A conversation lge first meets with history in it (a copy of
+            // another conversation, a side chat, a resumed thread without a
+            // record): that history goes exactly as the client sent it, as in
+            // a held-out conversation, so the provider's cache of the original
+            // still serves it. The decisions are recorded as "sent as is", so
+            // later requests replay those items unchanged; what comes after is
+            // handled as usual. Measured: such one-request copies were 0-30%
+            // cached through lge and 98% held out.
+            if self.cfg.untouched_copies && c.requests == 1 && has_history && !c.holdout && label.is_none() {
+                options.holdout = true;
+                options.enhance = None;
+                c.met_midway = true;
             }
             if c.record.task.is_empty() {
                 c.record.task = first.clone();
@@ -4108,6 +4129,7 @@ mod tests {
             requests: 0,
             routed: false,
             holdout: false,
+            met_midway: false,
             background: None,
             background_requests: BTreeMap::new(),
             background_input: BTreeMap::new(),
@@ -4155,6 +4177,7 @@ mod tests {
             requests: 0,
             routed: false,
             holdout: false,
+            met_midway: false,
             background: None,
             background_requests: BTreeMap::new(),
             background_input: BTreeMap::new(),
