@@ -10,7 +10,8 @@
   * { box-sizing:border-box; }
   html, body { height:100%; }
   body { margin:0; background:var(--bg); color:var(--ink); font:13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow:hidden; }
-  .app { height:100vh; display:grid; grid-template-rows:auto auto auto minmax(0,1fr); gap:8px; padding:8px 10px; }
+  .app { height:100vh; display:flex; flex-direction:column; gap:8px; padding:8px 10px; }
+  .app > * { flex:none; } .app > .panels { flex:1 1 auto; min-height:0; }
   .top { display:flex; align-items:center; gap:10px; min-width:0; }
   h1 { font-size:17px; margin:0; letter-spacing:-.01em; }
   #sub { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; flex:0 1 auto; }
@@ -96,6 +97,7 @@
     <button id="open_settings">Settings</button>
   </div>
 
+  <div class="banner" id="down" hidden><b>lge is not running.</b> The numbers below stopped at the last answer, and Codex's requests and the graph tools fail or bypass lge until it runs again. Start it with <span class="mono">scripts/install-macos.sh --connect-codex --autostart</span> in the token-reasoner folder (with --autostart it also starts after a restart or a logout).</div>
   <div class="banner" id="settings_error" hidden></div>
 
   <div class="grid" id="cards"></div>
@@ -440,7 +442,11 @@ async function refresh() {
     if (seq < shownSeq) return;
     shownSeq = seq;
     render(s, seq);
-  } catch (e) { $('sub').textContent = 'not reachable: ' + e.message; }
+    $('down').hidden = true;
+  } catch (e) {
+    $('sub').textContent = 'not reachable: ' + e.message;
+    $('down').hidden = false;
+  }
 }
 
 async function addRepo(path) {

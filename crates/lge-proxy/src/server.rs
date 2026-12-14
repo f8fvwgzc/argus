@@ -39,6 +39,9 @@ use tiny_http::{Header, Method, Request, Response};
 const UI: &str = include_str!("ui.html");
 /// How long the first request in a new repository waits for its index.
 const FIRST_INDEX_WAIT: Duration = Duration::from_secs(10);
+/// How long a graph tool call waits for its folder's index before it fails:
+/// below Codex's tool timeout, so the call returns an answer, not a timeout.
+const MCP_INDEX_WAIT: Duration = Duration::from_secs(45);
 /// A status call slower than this (milliseconds) is logged with its record count.
 const STATUS_SLOW_MS: u128 = 200;
 /// Largest request body the proxy reads into memory.
@@ -804,6 +807,10 @@ pub struct Daemon {
     /// Why `daemon.json` could not be read, until the settings are saved.
     settings_error: Mutex<Option<String>>,
     last_repo: Mutex<Option<PathBuf>>,
+    /// The working folder of the newest request of a conversation someone
+    /// works in (not one of Codex's background requests), whether or not its
+    /// graph is ready: the folder the graph tools answer for.
+    last_cwd: Mutex<Option<PathBuf>>,
     /// Tool name -> what was seen of it since start, for the fixed-prefix report.
     tools: Mutex<BTreeMap<String, ToolSeen>>,
     /// Tokens of the instructions of the latest request.
@@ -1521,6 +1528,7 @@ impl Daemon {
             settings: Mutex::new(saved.settings.unwrap_or_default()),
             settings_error: Mutex::new(settings_error),
             last_repo: Mutex::new(None),
+            last_cwd: Mutex::new(None),
             tools: Mutex::new(BTreeMap::new()),
             instructions_tokens: AtomicU64::new(0),
             graph_sizes: Mutex::new(None),
@@ -1943,6 +1951,11 @@ impl Daemon {
         // index or changes the folder the graph tools answer for; the graph
         // of a folder already added is read as for any request.
         let codex_background = background.is_some() || lock(&conv).background.is_some();
+        if !codex_background {
+            if let Some(cwd) = seen.cwd.as_deref().filter(|c| !c.is_empty()) {
+                *lock(&self.last_cwd) = Some(PathBuf::from(cwd));
+            }
+        }
         let repo = seen
             .cwd
             .as_deref()
@@ -2691,8 +2704,24 @@ impl Daemon {
 
     /// The repository an MCP call is about: named in the query, or the one the
     /// agent last worked in.
+    /// The folder a graph tool call answers for: the one named in the URL,
+    /// else the registered folder that holds the working folder of the newest
+    /// conversation (ready or still being indexed: the call waits for it), else
+    /// the folder of the newest answered request, else the only folder.
     fn mcp_repo(&self, query: &str) -> Option<Arc<Repo>> {
         let named = query_value(query, "repo").map(PathBuf::from);
+        if named.is_none() {
+            if let Some(cwd) = lock(&self.last_cwd).clone() {
+                let holding = lock(&self.repos)
+                    .iter()
+                    .filter(|(root, _)| cwd.starts_with(root))
+                    .max_by_key(|(root, _)| root.as_os_str().len())
+                    .map(|(_, r)| r.clone());
+                if holding.is_some() {
+                    return holding;
+                }
+            }
+        }
         let root = named.or_else(|| lock(&self.last_repo).clone()).or_else(|| {
             let repos = lock(&self.repos);
             (repos.len() == 1).then(|| repos.keys().next().cloned()).flatten()
@@ -2744,15 +2773,47 @@ impl Daemon {
             session = issued.clone();
         }
         let mut call = |name: &str, args: &Value| -> Result<String> {
-            let Some(repo) = &repo else {
-                bail!("no indexed repository yet; add a folder on the lge page first")
-            };
-            let mut state = lock(&repo.state);
-            match &mut *state {
-                RepoState::Ready(server) => server.call_in(session.as_deref(), name, args),
-                RepoState::Indexing => bail!("{} is still being indexed; try again in a moment", repo.root.display()),
-                RepoState::Failed(e) => bail!("{} could not be indexed: {e}", repo.root.display()),
+            let started = Instant::now();
+            let answer = (|| {
+                let Some(repo) = &repo else {
+                    let cwd = lock(&self.last_cwd).clone();
+                    bail!(
+                        "no indexed folder holds {}; it is indexed the first time Codex works in a git repository (or add it on the lge page); try again in a minute",
+                        cwd.map_or("the working folder".to_string(), |c| c.display().to_string())
+                    )
+                };
+                // A folder still being indexed: wait for it rather than fail.
+                if matches!(*lock(&repo.state), RepoState::Indexing) {
+                    let deadline = Instant::now() + MCP_INDEX_WAIT;
+                    while matches!(*lock(&repo.state), RepoState::Indexing) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                let mut state = lock(&repo.state);
+                match &mut *state {
+                    RepoState::Ready(server) => server.call_in(session.as_deref(), name, args),
+                    RepoState::Indexing => bail!(
+                        "{} is still being indexed (a large repository takes a few minutes the first time); try again shortly",
+                        repo.root.display()
+                    ),
+                    RepoState::Failed(e) => bail!("{} could not be indexed: {e}", repo.root.display()),
+                }
+            })();
+            let took = started.elapsed();
+            let folder = repo
+                .as_ref()
+                .map_or("(no folder)".to_string(), |r| r.root.display().to_string());
+            match &answer {
+                Err(e) => eprintln!(
+                    "lge: graph tool {name} in {folder} failed after {:.1}s: {e:#}",
+                    took.as_secs_f64()
+                ),
+                Ok(_) if took > Duration::from_secs(10) => {
+                    eprintln!("lge: graph tool {name} in {folder} took {:.1}s", took.as_secs_f64())
+                }
+                Ok(_) => {}
             }
+            answer
         };
         let answer = match &message {
             Value::Array(batch) => {

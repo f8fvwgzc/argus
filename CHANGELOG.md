@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.0.13 (2026-12-15)
+
+- Fix: the graph tools (`local_graph`) answered for the folder of the newest request
+  whose graph was ready, so in VS Code or a new worktree they answered from another
+  checkout (the symbols were not found) or failed with "no indexed repository yet".
+  They now answer for the folder of the newest conversation someone works in, and a call
+  whose folder is still being indexed waits for it (up to 45 seconds) instead of failing.
+- Every graph tool call that fails, or takes more than 10 seconds, is written to
+  `~/.lge/serve.log` with the tool, the folder and the reason.
+- The page says "lge is not running" when it cannot reach the daemon, instead of
+  showing the last numbers as if nothing happened. The page's layout keeps its panes at
+  full height when a banner shows.
+
 ## v0.0.12 (2026-11-30)
 
 - Fix: `lge report --redact` kept folder names: a path became its last component, which
