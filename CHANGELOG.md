@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.0.15 (2026-12-15)
+
+- The prompt templates are full prompts now, one for each of the 23 kinds: an expert role,
+  your request, a numbered method, an output format with fixed headings (for a bug: root
+  cause, fix, verification, risks; for a review: findings by severity, each with
+  file:line and a fix, then a verdict; for review comments: a table of comment, asked
+  for, done, reply), and principles (never guess, never weaken a test, never force-push
+  unless asked...). Their shape follows common prompt-engineering practice; the wording
+  is lge's own.
+- A kind's full template is sent once per conversation; a later request of the same kind
+  gets a short form (the role, the request, and "use the same method, output format and
+  principles as the earlier request"), so a long conversation does not pay for the same
+  template again on every request. Which kinds a conversation received is kept with it.
+- The verb a request starts with counts double when its kind is told ("review ... for
+  bugs" is a review, "explain why ... fails" an explanation).
+- Template files lge wrote and nobody edited (0.0.14's included) are upgraded to the new
+  defaults when lge starts; a file you edited is kept as it is.
+
 ## v0.0.14 (2026-12-15)
 
 - New: the prompt enhancer. Every request you type in Codex is rewritten on this machine

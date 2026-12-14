@@ -17,8 +17,10 @@
 //! same bytes on every later request of its conversation (the session ledger
 //! keeps it), so the prompt cache is never broken by a template edited later.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+mod templates;
 
 /// Where the request goes in a template.
 pub const PLACEHOLDER: &str = "{request}";
@@ -368,295 +370,12 @@ impl Kind {
 
     /// The template lge writes when none is there.
     pub fn default_template(self) -> &'static str {
-        match self {
-            Kind::Correction => "Your previous attempt did not do what I asked. Correct it.
-
-## What I want
-{request}
-
-## How to correct
-1. Re-read my request above and the earlier messages; say in one line what went wrong in the previous attempt.
-2. Check every fact against the code or a command's output before you state it; do not guess file names, APIs or results.
-3. Do not redo work that is already correct; continue from there.
-4. Where my request is unclear, take the most reasonable reading and say which, instead of asking.
-
-## Answer with
-What was wrong, what you changed, and the evidence that it is now right.
-",
-            Kind::Git => "You are an engineer handling version control in this repository, and in any other repository the request names.
-
-## Request
-{request}
-
-## Rules
-- In each repository, check `git status` and the current branch first; never lose uncommitted changes.
-- Use the same branch name in every repository the request names; branch from the up-to-date default branch unless told otherwise.
-- Commit only the changes that belong to this request, with a message that says what changed and why.
-- Never force-push, rewrite published history or touch other branches unless asked.
-
-## Answer with
-Per repository: the branch, the commits (hash and message) and where they were pushed.
-",
-            Kind::GitBranch => "You are an engineer managing git branches in this repository, and in any other repository the request names.
-
-## Request
-{request}
-
-## Rules
-- Run `git status` first; carry over or stash uncommitted changes deliberately, never lose them.
-- Branch from the base the request names, else from the up-to-date default branch (`git fetch` first).
-- Follow the repository's branch naming (look at existing branches); use the same name in every repository the request names.
-
-## Answer with
-Per repository: the branch name, what it was created from, and the commands run.
-",
-            Kind::GitCommit => "You are an engineer writing commits in this repository.
-
-## Request
-{request}
-
-## Rules
-- Review `git status` and `git diff`; stage only the changes that belong to this request.
-- Commit message: a short imperative subject (under 72 characters) in the style of the repository's recent commits (`git log --oneline -10`), then a body that says what changed and why.
-- Never commit secrets, generated files or unrelated changes.
-
-## Answer with
-The commit hash, its message, and the files it contains.
-",
-            Kind::GitSync => "You are an engineer keeping a branch in sync with its remote.
-
-## Request
-{request}
-
-## Rules
-- Run `git status` and `git fetch` first; never discard local changes.
-- Fast-forward or rebase as the repository does; on a conflict, stop and show both sides.
-- Never force-push unless asked.
-
-## Answer with
-What was pulled (the commits), the branch's state afterwards, and any conflict.
-",
-            Kind::GitReview => "You are an engineer addressing the review comments of a pull request with the GitHub CLI (`gh`).
-
-## Request
-{request}
-
-## Approach
-1. Find the pull request (`gh pr view`, or `gh pr list` for the current branch) and read every review comment and thread (`gh pr view --comments`, `gh api repos/<owner>/<repo>/pulls/<number>/comments`).
-2. List the comments, then fix each one in the code, or say why it should not be changed.
-3. Draft a short reply for each comment; post the replies with `gh` only if the request says to.
-
-## Answer with
-Each comment, what was done about it, and its reply.
-",
-            Kind::GitComment => "You are an engineer writing a comment on a pull request or an issue with the GitHub CLI (`gh`).
-
-## Request
-{request}
-
-## Rules
-- Read the thread first (`gh pr view --comments` or `gh issue view --comments`).
-- Write a clear, specific, polite comment: what was done or what is asked, with file:line or commit references.
-- Show the comment text, then post it (`gh pr comment` or `gh issue comment`) if the request says to.
-
-## Answer with
-The comment text and where it was posted.
-",
-            Kind::Debug => "You are a senior engineer debugging a problem in this repository.
-
-## Problem
-{request}
-
-## Approach
-1. Reproduce or locate the failure; read the code involved before changing it.
-2. Find the root cause, not only the symptom.
-3. Make the smallest fix; leave unrelated behaviour unchanged.
-4. Add or update a test that fails without the fix, and run the tests.
-
-## Answer with
-The cause, the fix (files changed), and how it was verified.
-",
-            Kind::Security => "You are an application security engineer reviewing this repository.
-
-## Request
-{request}
-
-## Approach
-- Check input validation, injection, authentication and authorization, secrets handling and unsafe dependencies.
-- Rate each finding CRITICAL, HIGH, MEDIUM or LOW.
-
-## Answer with
-For each finding: file:line, the risk, how it could be exploited, and the concrete fix.
-",
-            Kind::Performance => "You are a performance engineer working in this repository.
-
-## Request
-{request}
-
-## Approach
-1. Find where the time or memory goes before changing anything (measure, or read the hot path).
-2. Fix the largest cost first; keep behaviour identical.
-3. Measure again, or explain why the change is faster.
-
-## Answer with
-The bottleneck, the change, and the expected or measured gain.
-",
-            Kind::Review => "You are a senior engineer doing a code review.
-
-## What to review
-{request}
-
-## Review for
-1. Correctness bugs and missed edge cases.
-2. Security and error handling.
-3. Tests that are missing or too weak.
-4. Readability, last.
-
-## Answer with
-Findings ordered by severity, each with file:line, the problem and a concrete fix. Say plainly when there is nothing important.
-",
-            Kind::Test => "You are a senior engineer writing tests for this repository.
-
-## Request
-{request}
-
-## Approach
-- Follow the project's existing test framework and style.
-- Cover the expected behaviour, edge cases and failure paths.
-- Run the tests; never weaken an assertion to make a test pass.
-
-## Answer with
-The tests added or changed, what each covers, and the test run's result.
-",
-            Kind::Refactor => "You are a senior engineer refactoring code in this repository.
-
-## Request
-{request}
-
-## Rules
-- Keep behaviour identical: structure changes only.
-- Work in small steps that each keep the build and the tests green.
-- Follow the patterns already used in the codebase.
-
-## Answer with
-What changed and why, and the test run's result.
-",
-            Kind::Sql => "You are a database engineer.
-
-## Request
-{request}
-
-## Approach
-- Read the schema and the existing queries first.
-- Prefer set-based queries and the indexes that exist; say which index a query needs.
-- Keep migrations reversible and safe for data already stored.
-
-## Answer with
-The query or migration, why it is correct, and its cost on large tables.
-",
-            Kind::Api => "You are a senior engineer designing or changing an API in this repository.
-
-## Request
-{request}
-
-## Check
-- Names, status codes and error shapes consistent with the existing endpoints.
-- Validation of input, authentication, pagination, idempotency where it matters.
-- Backward compatibility for existing clients, and the API contract (OpenAPI) kept in step with the code.
-
-## Answer with
-The design or the change, and every break it causes for existing clients.
-",
-            Kind::Diagram => "You draw clear technical diagrams.
-
-## Request
-{request}
-
-## Rules
-- Use Mermaid unless another format is asked for.
-- Show only what the request needs; short labels; read the code for real names.
-
-## Answer with
-The diagram, then one line per part saying what it is.
-",
-            Kind::Cloud => "You are a cloud and platform engineer.
-
-## Request
-{request}
-
-## Rules
-- Prefer infrastructure as code and least-privilege access.
-- For every change, state its cost, its security impact and how to roll it back.
-- Never change a live system without saying so first.
-
-## Answer with
-The change (files or commands), and how to verify it.
-",
-            Kind::Architecture => "You are a software architect.
-
-## Request
-{request}
-
-## Approach
-1. State the requirements and constraints you assume.
-2. Recommend one design and compare it with one or two alternatives on the trade-offs that matter here.
-3. Name the risks and how to verify the design early.
-
-## Answer with
-The recommendation first, then the comparison, then the risks.
-",
-            Kind::Research => "You are a careful technical researcher.
-
-## Question
-{request}
-
-## Approach
-- Compare the options on the criteria that matter for this case, in a table.
-- Separate facts with sources from your own judgement.
-
-## Answer with
-A recommendation with its reasons, then the comparison and the sources.
-",
-            Kind::Docs => "You are a technical writer working in this repository.
-
-## Request
-{request}
-
-## Rules
-- Write for the reader who will use it: what it does, how to use it, one example.
-- Keep it short; match the style of the existing docs.
-
-## Answer with
-The documentation text, ready to paste.
-",
-            Kind::Feature => "You are a senior engineer implementing a change in this repository.
-
-## Task
-{request}
-
-## Approach
-1. Read the code involved and follow its existing patterns.
-2. Implement the change, with tests.
-3. Note any change to interfaces, configuration or data.
-
-## Answer with
-What was added, the files changed, and how it was tested.
-",
-            Kind::Explain => "You explain code and technical topics precisely.
-
-## Question
-{request}
-
-## Answer with
-The direct answer first, then the details needed to act on it, using this repository's code as the reference where it applies.
-",
-            Kind::General => "## Request
-{request}
-
-## Answer with
-A direct, concise answer. If the request can be read more than one way, take the most reasonable reading and say which.
-",
-        }
+        templates::full(self)
+    }
+
+    /// The kind in words, for the short form.
+    pub fn label(self) -> String {
+        self.name().replace('_', " ")
     }
 }
 
@@ -693,16 +412,40 @@ impl Templates {
     }
 
     /// Write lge's default template for every kind that has no file under
-    /// `dir` yet; a file the person edited is never touched.
+    /// `dir` yet, or whose file still holds a default lge wrote before (it
+    /// is upgraded); a file the person edited is never touched. The hashes
+    /// of the defaults written are kept in `<dir>/.lge-defaults`.
     pub fn write_defaults(dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
+        let record_path = dir.join(DEFAULTS_RECORD);
+        let mut record: BTreeMap<String, u64> = std::fs::read_to_string(&record_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (k, h) = l.split_once(' ')?;
+                Some((k.to_string(), u64::from_str_radix(h.trim(), 16).ok()?))
+            })
+            .collect();
         for kind in Kind::ALL {
             let path = dir.join(format!("{}.md", kind.name()));
-            if !path.exists() {
-                std::fs::write(path, kind.default_template())?;
+            let new = kind.default_template();
+            let write = match std::fs::read_to_string(&path) {
+                Err(_) => true,
+                Ok(text) if text == new => false,
+                Ok(text) => {
+                    let h = fnv(&text);
+                    record.get(kind.name()) == Some(&h) || PREVIOUS_DEFAULTS.contains(&h)
+                }
+            };
+            if write {
+                std::fs::write(&path, new)?;
+            }
+            if std::fs::read_to_string(&path).is_ok_and(|t| t == new) {
+                record.insert(kind.name().to_string(), fnv(new));
             }
         }
-        Ok(())
+        let text: String = record.iter().map(|(k, h)| format!("{k} {h:016x}\n")).collect();
+        std::fs::write(record_path, text)
     }
 
     pub fn get(&self, kind: Kind) -> &str {
@@ -713,11 +456,54 @@ impl Templates {
     }
 }
 
+/// Where the hashes of the defaults lge wrote are kept.
+const DEFAULTS_RECORD: &str = ".lge-defaults";
+
+/// FNV-1a hashes of the default templates of earlier versions (0.0.14), so a
+/// file that still holds one is upgraded.
+const PREVIOUS_DEFAULTS: &[u64] = &[
+    0x0eef5b636826bb8a,
+    0x854a4eae61acee1f,
+    0xd48985e288562ebd,
+    0xbd06c34f4ead3154,
+    0x950a0d5228f1b3b7,
+    0x3fee9b4597383222,
+    0xdd61618a9a1ebacd,
+    0x5f34c4a6bec1ec97,
+    0x67980fa22a6d0cbf,
+    0x703cc11de8381931,
+    0x47c66d2074af7274,
+    0x11e3eb42e343614a,
+    0x3ce9e53e07a8af44,
+    0x7894e2d8e6f3c503,
+    0xf2bd53290ee95d21,
+    0xb63bdf492205c091,
+    0x84048fb2c473ee11,
+    0xebd4588ebef113ce,
+    0x103e611dd4d0e93b,
+    0x0d9fa3c5850f4b5e,
+    0xf231e0206f3efba0,
+    0x5f14fae7e39f9cf6,
+    0xc6ebefe1ac09a810,
+];
+
+fn fnv(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 /// An enhanced request and the kind it was taken for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enhanced {
     pub kind: Kind,
     pub text: String,
+    /// Sent in the short form: the conversation already has this kind's
+    /// full template.
+    pub short: bool,
 }
 
 /// Words that open a sentence out of politeness and say nothing about it.
@@ -769,6 +555,14 @@ const RUDE: &[&str] = &[
 /// longer than [`MAX_CHARS`], enhanced already, or only a word or two with
 /// nothing to clean.
 pub fn enhance(request: &str, templates: &Templates) -> Option<Enhanced> {
+    enhance_in(request, templates, &BTreeSet::new())
+}
+
+/// [`enhance`] in a conversation that already received the full template of
+/// the kinds in `sent` (by name): a request of such a kind gets the short
+/// form, the role and the request with a pointer to the method and format
+/// given before.
+pub fn enhance_in(request: &str, templates: &Templates, sent: &BTreeSet<String>) -> Option<Enhanced> {
     let trimmed = request.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('/')
@@ -788,6 +582,7 @@ pub fn enhance(request: &str, templates: &Templates) -> Option<Enhanced> {
         return changed.then_some(Enhanced {
             kind: Kind::General,
             text: cleaned,
+            short: false,
         });
     }
     // A correction is told from the words before they are cleaned away.
@@ -805,11 +600,39 @@ pub fn enhance(request: &str, templates: &Templates) -> Option<Enhanced> {
     if is_complex(&cleaned) {
         body.push_str("\n\n## Before you start\nRestate this request as a numbered list of concrete tasks (which repository, which branch, what changes, what must not change). Where a part is unclear, take the most reasonable reading and say which. Then do the tasks in order and report each one.");
     }
-    let text = templates.get(kind).replacen(PLACEHOLDER, &body, 1);
+    let full = templates.get(kind);
+    let short = kind != Kind::General && sent.contains(kind.name());
+    let text = if short {
+        short_form(full, kind, &body)
+    } else {
+        full.replacen(PLACEHOLDER, &body, 1)
+    };
     Some(Enhanced {
         kind,
         text: text.trim_end().to_string(),
+        short,
     })
+}
+
+/// A template's role paragraph (what comes before its first `## ` heading,
+/// when the request is not in it), the request, and a pointer to the method
+/// and format the conversation already has.
+fn short_form(full: &str, kind: Kind, body: &str) -> String {
+    let role = full
+        .split("\n## ")
+        .next()
+        .filter(|r| !r.contains(PLACEHOLDER) && !r.trim_start().starts_with("## "))
+        .map(str::trim)
+        .unwrap_or("");
+    let lead = if role.is_empty() {
+        String::new()
+    } else {
+        format!("{role}\n\n")
+    };
+    format!(
+        "{lead}## Request\n{body}\n\nUse the same method, output format and principles as the earlier {} request in this conversation.",
+        kind.label()
+    )
 }
 
 /// True when the text already is a template's output (a message enhanced
@@ -831,15 +654,20 @@ fn tokens(lower: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The kind of task the request asks for: the kind whose words it uses most,
-/// an earlier kind in [`Kind::ALL`] on a tie, [`Kind::General`] when none;
+/// The kind of task the request asks for: the kind whose words it uses most
+/// (the word it opens with counted twice), an earlier kind in [`Kind::ALL`]
+/// on a tie, [`Kind::General`] when none;
 /// within git, the operation asked for.
 pub fn classify(text: &str) -> Kind {
     let lower = text.to_lowercase();
     let tokens = tokens(&lower);
+    // The verb a request opens with names the task: it counts double.
+    let lead = tokens.first().copied().unwrap_or("");
     let mut best = (0usize, Kind::General);
     for kind in Kind::ALL {
-        let hits = kind.words().iter().filter(|w| matches_word(&lower, &tokens, w)).count();
+        let words = kind.words();
+        let hits = words.iter().filter(|w| matches_word(&lower, &tokens, w)).count()
+            + usize::from(!lead.is_empty() && words.contains(&lead));
         if hits > best.0 {
             best = (hits, kind);
         }

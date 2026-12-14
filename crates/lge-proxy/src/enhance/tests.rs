@@ -46,6 +46,12 @@ fn the_kind_is_told_from_the_words() {
     assert_eq!(classify("how does the session cache work here"), Kind::Explain);
     assert_eq!(classify("compare redis and memcached, pros and cons"), Kind::Research);
     assert_eq!(classify("lunch tomorrow at noon somewhere"), Kind::General);
+    // The verb a request starts with counts double.
+    assert_eq!(
+        classify("review the changes in the payment module for bugs and security"),
+        Kind::Review
+    );
+    assert_eq!(classify("explain why the login test fails"), Kind::Explain);
     assert_eq!(
         classify("record the delivery of the email in the audit log"),
         Kind::General
@@ -89,13 +95,14 @@ fn git_requests_get_the_template_of_their_operation() {
     let e = enhance("the feature branch into commit and push to remote that branch", &t).unwrap();
     assert_eq!(e.kind, Kind::Git);
     assert!(
-        e.text.starts_with("You are an engineer handling version control"),
+        e.text
+            .starts_with("You are a senior engineer who handles version control"),
         "{}",
         e.text
     );
     assert!(
         e.text
-            .contains("## Request\nThe feature branch into commit and push to remote that branch\n\n## Rules\n"),
+            .contains("## Request\nThe feature branch into commit and push to remote that branch\n\n## Method\n"),
         "{}",
         e.text
     );
@@ -111,7 +118,8 @@ fn a_correction_of_the_agent_gets_the_correction_template_without_the_anger() {
     .unwrap();
     assert_eq!(e.kind, Kind::Correction);
     assert!(
-        e.text.starts_with("Your previous attempt did not do what I asked"),
+        e.text
+            .starts_with("You are a careful senior engineer taking over a task"),
         "{}",
         e.text
     );
@@ -159,7 +167,12 @@ fn a_request_is_placed_into_its_kind_s_template() {
     let t = Templates::default();
     let e = enhance("okay can you fix the failing checkout test please, thanks!", &t).unwrap();
     assert_eq!(e.kind, Kind::Debug);
-    assert!(e.text.starts_with("You are a senior engineer debugging"), "{}", e.text);
+    assert!(
+        e.text
+            .starts_with("You are a senior software engineer who debugs systematically"),
+        "{}",
+        e.text
+    );
     assert!(
         e.text.contains("## Problem\nFix the failing checkout test"),
         "{}",
@@ -183,13 +196,65 @@ fn replies_slash_commands_and_pasted_material_are_sent_as_typed() {
         enhance("okay push it", &t),
         Some(Enhanced {
             kind: Kind::General,
-            text: "Push it".to_string()
+            text: "Push it".to_string(),
+            short: false,
         })
     );
     assert_eq!(enhance("/review", &t), None);
     assert_eq!(enhance("thanks!", &t), None);
     let pasted = "error line\n".repeat(1000);
     assert_eq!(enhance(&pasted, &t), None);
+}
+
+#[test]
+fn a_kind_s_full_template_goes_once_per_conversation_then_the_short_form() {
+    let t = Templates::default();
+    let first = enhance_in("fix the crash when saving a file", &t, &BTreeSet::new()).unwrap();
+    assert!(
+        !first.short && first.text.contains("## Method\n1. Restate the symptom"),
+        "{}",
+        first.text
+    );
+    let sent: BTreeSet<String> = ["debug".to_string()].into();
+    let again = enhance_in("fix the timeout when loading the report", &t, &sent).unwrap();
+    assert!(again.short, "{}", again.text);
+    assert_eq!(
+        again.text,
+        "You are a senior software engineer who debugs systematically: evidence first, then the smallest fix that removes the root cause.\n\n## Request\nFix the timeout when loading the report\n\nUse the same method, output format and principles as the earlier debug request in this conversation."
+    );
+    // Another kind still gets its full template.
+    let review = enhance_in(
+        "review the changes in the payment module for bugs and security",
+        &t,
+        &sent,
+    )
+    .unwrap();
+    assert!(
+        !review.short && review.text.contains("## Review framework"),
+        "{}",
+        review.text
+    );
+}
+
+#[test]
+fn unedited_default_files_are_upgraded_and_edited_ones_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file holding an older default (0.0.14's debug template) and an edited one.
+    let old = "You are a senior engineer debugging a problem in this repository.\n\n## Problem\n{request}\n\n## Approach\n1. Reproduce or locate the failure; read the code involved before changing it.\n2. Find the root cause, not only the symptom.\n3. Make the smallest fix; leave unrelated behaviour unchanged.\n4. Add or update a test that fails without the fix, and run the tests.\n\n## Answer with\nThe cause, the fix (files changed), and how it was verified.\n";
+    std::fs::write(dir.path().join("debug.md"), old).unwrap();
+    std::fs::write(dir.path().join("test.md"), "MY TESTS: {request}").unwrap();
+    Templates::write_defaults(dir.path()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("debug.md")).unwrap(),
+        Kind::Debug.default_template()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("test.md")).unwrap(),
+        "MY TESTS: {request}"
+    );
+    // Written by this version and not edited since: upgraded again next time too.
+    let record = std::fs::read_to_string(dir.path().join(DEFAULTS_RECORD)).unwrap();
+    assert!(record.contains("debug ") && !record.contains("test "), "{record}");
 }
 
 #[test]
@@ -206,7 +271,9 @@ fn templates_are_read_from_files_and_defaults_written_once() {
     let t = Templates::load(dir.path());
     let e = enhance("fix the crash when saving a file", &t).unwrap();
     assert_eq!(e.text, "BUG: Fix the crash when saving a file -- root cause first");
-    assert!(t.get(Kind::Test).starts_with("You are a senior engineer writing tests"));
+    assert!(t
+        .get(Kind::Test)
+        .starts_with("You are a senior engineer who writes meaningful, reliable tests"));
 }
 
 /// Prints what each sample request becomes (`cargo test -p lge-proxy

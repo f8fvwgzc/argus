@@ -241,6 +241,10 @@ pub struct Ledger {
     /// one the enhancer left alone). Decided once, so the bytes never change.
     #[serde(default)]
     pub prompts: BTreeMap<String, Option<String>>,
+    /// The kinds whose full prompt template the conversation was sent; a
+    /// later request of such a kind gets the short form.
+    #[serde(default)]
+    pub prompt_kinds: BTreeSet<String>,
 }
 
 /// A typed request the prompt enhancer rewrote in this request, for the page.
@@ -274,6 +278,7 @@ impl Default for Ledger {
             pack_texts: BTreeMap::new(),
             pack_format: 1,
             prompts: BTreeMap::new(),
+            prompt_kinds: BTreeSet::new(),
         }
     }
 }
@@ -1355,10 +1360,16 @@ impl Session {
             return known.clone();
         }
         let decided = if newest {
-            crate::enhance::enhance(request, templates)
+            crate::enhance::enhance_in(request, templates, &self.ledger.prompt_kinds)
         } else {
             None
         };
+        if let Some(e) = decided
+            .as_ref()
+            .filter(|e| !e.short && e.kind != crate::enhance::Kind::General)
+        {
+            self.ledger.prompt_kinds.insert(e.kind.name().to_string());
+        }
         if let Some(e) = &decided {
             self.request.prompts.push(PromptRewrite {
                 kind: e.kind.name(),

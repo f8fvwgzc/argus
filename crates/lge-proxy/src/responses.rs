@@ -3046,7 +3046,7 @@ mod tests {
         let seen = transform(&mut body, &mut session, None, &opts);
         assert_eq!(text_of(&body, 1), "okay thanks, can you rename the helper please");
         let sent = text_of(&body, 2);
-        assert!(sent.starts_with("# Context from my IDE setup:\n\n## Open tabs:\n- a.rs\n\n## My request for Codex:\nYou are a senior engineer debugging"), "{sent}");
+        assert!(sent.starts_with("# Context from my IDE setup:\n\n## Open tabs:\n- a.rs\n\n## My request for Codex:\nYou are a senior software engineer who debugs systematically"), "{sent}");
         assert!(sent.contains("## Problem\nFix the failing checkout test"), "{sent}");
         assert_eq!(seen.prompts.len(), 1);
         assert_eq!(seen.prompts[0].kind, "debug");
