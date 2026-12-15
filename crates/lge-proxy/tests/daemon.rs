@@ -3635,6 +3635,38 @@ fn codex_own_memory_folders_are_never_indexed() {
     assert_eq!(status["repos"][0]["name"], "plain", "{}", status["repos"]);
 }
 
+/// A Codex worktree task (or a workspace folder) holds several checkouts and
+/// is not a repository itself: it gets one graph of all of them, on the
+/// branches checked out there. A folder without repositories gets none.
+#[test]
+fn a_folder_of_repositories_gets_one_graph_of_its_checkouts() {
+    let r = start();
+    let work = r.repo.parent().unwrap().to_path_buf();
+    let task = work.join("task-1");
+    git_folder(&task.join("api"), "orders.py", "def create_order():\n    return 1\n");
+    git_folder(&task.join("web"), "app.py", "def render():\n    return 1\n");
+    let plain = work.join("notes");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(plain.join("todo.md"), "# todo\n").unwrap();
+    r.send_with(
+        &request_body(&plain, "in-notes", "write the release notes for the api"),
+        &[],
+    );
+    assert_eq!(r.json("/lge/api/status")["repos"], json!([]));
+    r.send_with(
+        &request_body(&task, "in-task", "create_order should validate the payload"),
+        &[],
+    );
+    let status = r.json("/lge/api/status");
+    let names: Vec<String> = status["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["name"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(names, vec!["task-1".to_string()], "{}", status["repos"]);
+}
+
 #[test]
 fn folders_inside_codex_home_are_codexs_own_except_its_worktrees() {
     let (port, _received) = provider();

@@ -864,6 +864,39 @@ fn header(name: &str, value: &str) -> Option<Header> {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).ok()
 }
 
+/// True for a folder that is not a repository itself but holds git
+/// repositories as direct children (a Codex worktree task, a workspace
+/// folder). Never a home folder, the file system's root, or the agent's own
+/// home (`~/.codex`) itself.
+fn holds_repositories(dir: &Path, codex_home: Option<&Path>) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if dir.parent().is_none()
+        || home.as_deref() == Some(dir)
+        || codex_home == Some(dir)
+        || codex_home.is_some_and(|h| dir == h.join("worktrees"))
+        || dir.components().count() < 3
+    {
+        return false;
+    }
+    // A Codex worktree task always; elsewhere a small folder of a few
+    // repositories, never one right under the home folder (`~/Documents`).
+    let worktree_task = codex_home.is_some_and(|h| dir.parent() == Some(h.join("worktrees").as_path()));
+    if !worktree_task && home.is_some_and(|h| dir.parent() == Some(h.as_path())) {
+        return false;
+    }
+    let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(101)
+        .collect();
+    let repos = entries
+        .iter()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.path().join(".git").exists())
+        .count();
+    repos > 0 && (worktree_task || (repos <= 10 && entries.len() <= 100))
+}
+
 /// A new MCP session id: unique in this process, not guessable from the last.
 fn new_session_id() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -1773,8 +1806,10 @@ impl Daemon {
         }
         if register && lock(&self.settings).auto_index {
             let mut dir = Some(cwd);
+            let mut in_git = false;
             while let Some(d) = dir {
                 if d.join(".git").exists() {
+                    in_git = true;
                     if self.allowed(d) {
                         if let Ok(root) = self.add_repo(d) {
                             return self.wait_ready(&root, FIRST_INDEX_WAIT);
@@ -1783,6 +1818,14 @@ impl Daemon {
                     break;
                 }
                 dir = d.parent();
+            }
+            // A folder of repositories (a Codex worktree task holding several
+            // checkouts, a workspace folder): one graph of all of them, on the
+            // branches checked out there.
+            if !in_git && self.allowed(cwd) && holds_repositories(cwd, self.cfg.codex_home.as_deref()) {
+                if let Ok(root) = self.add_repo(cwd) {
+                    return self.wait_ready(&root, FIRST_INDEX_WAIT);
+                }
             }
         }
         None
@@ -2859,6 +2902,26 @@ impl Daemon {
                     let deadline = Instant::now() + MCP_INDEX_WAIT;
                     while matches!(*lock(&repo.state), RepoState::Indexing) && Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                let still_indexing = matches!(*lock(&repo.state), RepoState::Indexing);
+                if still_indexing {
+                    // Its first index is not ready yet: answer from another
+                    // checkout's graph (the newest folder answered from), and say so.
+                    let other = lock(&self.last_repo)
+                        .clone()
+                        .filter(|r| *r != repo.root)
+                        .and_then(|r| lock(&self.repos).get(&r).cloned());
+                    if let Some(other) = other {
+                        let mut state = lock(&other.state);
+                        if let RepoState::Ready(server) = &mut *state {
+                            let answer = server.call_in(session.as_deref(), name, args)?;
+                            return Ok(format!(
+                                "note: {} is still being indexed; this answer comes from the graph of {} (another checkout, maybe another branch).\n{answer}",
+                                repo.root.display(),
+                                other.root.display()
+                            ));
+                        }
                     }
                 }
                 let mut state = lock(&repo.state);

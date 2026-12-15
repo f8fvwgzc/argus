@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.0.18 (2026-12-15)
+
+- A Codex worktree task (`~/.codex/worktrees/<task>/`, holding several checkouts) or a
+  small workspace folder of repositories, which is not a repository itself, now gets one
+  graph of all its checkouts, on the branches checked out there, the first time Codex
+  works in it. Before, only a folder inside a git repository got a graph, so a session in
+  such a folder had none and the graph tools answered from another checkout (another
+  branch), where the names Codex asked about were not found. A folder right under the
+  home folder, or one with more than 10 repositories or 100 entries, is never indexed this
+  way (a Codex worktree task always is).
+- While a folder's first index is still running, a graph tool call waits up to 45 seconds,
+  then answers from the graph of the folder answered from last, and says so, instead of
+  failing.
+- `analyze_change_impact`, `find_dependencies` and `trace_execution_flow` answer a name
+  that is not in the graph with similar names instead of failing the call, and take a file
+  by its absolute path or a path from another checkout.
+
 ## v0.0.17 (2026-12-15)
 
 - Prompt templates for Azure (the `az` CLI, AKS, Application Gateway v2 and its WAF,

@@ -420,12 +420,30 @@ impl Server {
     }
 
     /// The nodes a tool argument names, or a short error that says how to be specific.
-    fn targets(&self, text: &str) -> Result<Vec<NodeRec>> {
-        let nodes = resolve_targets(self.store.as_ref(), text)?;
-        if nodes.is_empty() {
-            bail!("nothing in the graph is called `{text}`; use search_code_context to find the name");
+    /// The nodes a tool argument names: a symbol, endpoint, service or file,
+    /// a file given by an absolute path or one from another checkout too. A
+    /// name the graph does not have is answered with similar names instead of
+    /// failing the call (`Err` holds that answer).
+    fn lookup(&self, text: &str) -> Result<std::result::Result<Vec<NodeRec>, String>> {
+        let mut nodes = resolve_targets(self.store.as_ref(), text)?;
+        if nodes.is_empty() && (text.contains('/') || text.contains('\\')) {
+            if let Ok(rel) = self.resolve_file(text) {
+                nodes = resolve_targets(self.store.as_ref(), &rel)?;
+            }
         }
-        Ok(nodes)
+        if !nodes.is_empty() {
+            return Ok(Ok(nodes));
+        }
+        let similar = self.similar(text, 5);
+        Ok(Err(format!(
+            "Nothing in the graph of {} is called `{text}`{}\n",
+            self.root.display(),
+            if similar.is_empty() {
+                "; search_symbols finds a name from part of it.".to_string()
+            } else {
+                format!("; similar: {}", similar.join(", "))
+            }
+        )))
     }
 
     fn trace_execution_flow(&mut self, args: &Value) -> Result<String> {
@@ -433,7 +451,10 @@ impl Server {
         let downstream = opt_text(args, "direction") != Some("upstream");
         let depth = args.get("max_depth").and_then(Value::as_u64).unwrap_or(4).clamp(1, 6) as u8;
         let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
-        let nodes = self.targets(symbol)?;
+        let nodes = match self.lookup(symbol)? {
+            Ok(nodes) => nodes,
+            Err(answer) => return Ok(answer),
+        };
         let starts: Vec<&NodeRec> = nodes
             .iter()
             .filter(|n| matches!(n.label, NodeLabel::Symbol | NodeLabel::ApiEndpoint | NodeLabel::Queue))
@@ -464,7 +485,10 @@ impl Server {
 
     fn analyze_change_impact(&mut self, args: &Value) -> Result<String> {
         let target = text_arg(args, "target")?;
-        let ids: Vec<String> = self.targets(target)?.into_iter().map(|n| n.id).collect();
+        let ids: Vec<String> = match self.lookup(target)? {
+            Ok(nodes) => nodes.into_iter().map(|n| n.id).collect(),
+            Err(answer) => return Ok(answer),
+        };
         let found = impact(self.store.as_ref(), &ids, &WalkOptions::default())?;
         Ok(render_impact(
             &found,
@@ -475,7 +499,10 @@ impl Server {
 
     fn find_dependencies(&mut self, args: &Value) -> Result<String> {
         let target = text_arg(args, "target")?;
-        let nodes = self.targets(target)?;
+        let nodes = match self.lookup(target)? {
+            Ok(nodes) => nodes,
+            Err(answer) => return Ok(answer),
+        };
         let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
         let commit = self.commit();
         let shown = nodes.len().min(3);

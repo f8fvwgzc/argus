@@ -254,7 +254,8 @@ fn code_tools_answer_compactly_and_end_with_the_commit() {
         "analyze_change_impact",
         json!({ "target": "no_such_symbol" }),
     );
-    assert!(err && missing.contains("nothing in the graph is called"), "{missing}");
+    // Answered, not failed: the call tells what is missing.
+    assert!(!err && missing.contains("is called `no_such_symbol`"), "{missing}");
 
     for text in [&pack, &again, &impact, &flow, &deps, &arch] {
         assert!(text.trim_end().lines().last().unwrap().starts_with("commit "), "{text}");
@@ -415,4 +416,39 @@ fn a_file_outline_and_a_symbol_search_answer_without_reading_whole_files() {
     );
     let (text, _) = call(&mut server, 3, "search_symbols", json!({ "query": "zzzz_nothing" }));
     assert!(text.starts_with("No symbol matches"), "{text}");
+}
+
+#[test]
+fn impact_flow_and_dependencies_answer_an_unknown_name_and_take_absolute_paths() {
+    let (_dir, mut server) = server();
+    for tool in ["analyze_change_impact", "find_dependencies"] {
+        let (text, err) = call(&mut server, 1, tool, json!({ "target": "no_such_symbol_anywhere" }));
+        assert!(
+            !err && text.contains("is called `no_such_symbol_anywhere`"),
+            "{tool}: {text}"
+        );
+    }
+    let (text, err) = call(
+        &mut server,
+        2,
+        "trace_execution_flow",
+        json!({ "symbol": "create_ordr" }),
+    );
+    assert!(!err && text.contains("is called `create_ordr`"), "{text}");
+    // A file named by its absolute path, or from another checkout.
+    let abs = server.root().join("orders_api/repo.py");
+    let (text, err) = call(
+        &mut server,
+        3,
+        "analyze_change_impact",
+        json!({ "target": abs.display().to_string() }),
+    );
+    assert!(!err && text.starts_with("# Impact of changing"), "{text}");
+    let (text, err) = call(
+        &mut server,
+        4,
+        "find_dependencies",
+        json!({ "target": "/tmp/worktrees/task-1/orders_api/repo.py" }),
+    );
+    assert!(!err && text.contains("# Dependencies of"), "{text}");
 }
