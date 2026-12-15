@@ -452,3 +452,69 @@ fn impact_flow_and_dependencies_answer_an_unknown_name_and_take_absolute_paths()
     );
     assert!(!err && text.contains("# Dependencies of"), "{text}");
 }
+
+#[test]
+fn files_named_from_a_sub_folder_or_by_name_alone_are_found_and_config_files_answered() {
+    let (_dir, mut server) = server();
+    let root = server.root().to_path_buf();
+    // The agent works in a sub-folder and names files from there.
+    server.set_cwd(Some(root.join("orders_api")));
+    let (text, err) = call(&mut server, 1, "get_file_outline", json!({ "file": "routes.py" }));
+    assert!(!err && text.starts_with("orders_api/routes.py: "), "{text}");
+    // Without a working folder: the one file whose path ends with what was named.
+    server.set_cwd(None);
+    let (text, err) = call(
+        &mut server,
+        2,
+        "get_file_outline",
+        json!({ "file": "routes.py", "budget": 1400 }),
+    );
+    assert!(!err && text.starts_with("orders_api/routes.py: "), "{text}");
+    let (text, err) = call(&mut server, 3, "analyze_change_impact", json!({ "target": "repo.py" }));
+    assert!(!err && text.starts_with("# Impact of changing"), "{text}");
+    // A file lge does not parse as code: where it is named, not a failure.
+    std::fs::create_dir_all(root.join("deploy")).unwrap();
+    std::fs::write(
+        root.join("deploy/compose.local.yaml"),
+        "services:\n  api:\n    build: .\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Makefile"),
+        "up:\n\tdocker compose -f deploy/compose.local.yaml up\n",
+    )
+    .unwrap();
+    let (text, err) = call(
+        &mut server,
+        4,
+        "analyze_change_impact",
+        json!({ "target": "compose.local.yaml" }),
+    );
+    assert!(!err, "{text}");
+    // Indexed as a document or not parsed at all: either way, where its name appears.
+    assert!(text.contains("compose.local.yaml` is named"), "{text}");
+    assert!(
+        text.contains("- Makefile:2: docker compose -f deploy/compose.local.yaml up"),
+        "{text}"
+    );
+    std::fs::write(root.join("deploy/Dockerfile"), "FROM python:3.12\n").unwrap();
+    std::fs::write(root.join("deploy/build.sh"), "docker build -f deploy/Dockerfile .\n").unwrap();
+    let (text, err) = call(
+        &mut server,
+        6,
+        "analyze_change_impact",
+        json!({ "target": "deploy/Dockerfile" }),
+    );
+    assert!(
+        !err && text.contains("- deploy/build.sh:1: docker build -f deploy/Dockerfile ."),
+        "{text}"
+    );
+    // A name no file ends with.
+    let (text, err) = call(
+        &mut server,
+        5,
+        "get_file_outline",
+        json!({ "file": "src/nowhere/at_all.py" }),
+    );
+    assert!(!err && text.contains("no file there ends with it"), "{text}");
+}

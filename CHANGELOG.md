@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.0.19 (2026-12-15)
+
+- Fix: the graph tools named files relative to the folder they index, while Codex names
+  them relative to where it works (a sub-folder of that folder, or another one), so
+  `src/modules/work/dao.py`, `svc/src/main.py`-style paths and bare file names were
+  "not a file" and the calls failed. A file is now found relative to the folder the
+  session works in (the daemon tells the tools), then relative to the indexed folder,
+  then as the one file whose path ends with what was named (one under the session's
+  folder first; several candidates are listed). Files on disk that the graph does not
+  hold (Dockerfiles, `.env.example`, compose and JSON files) are found too, without
+  `.git`, dependency and build folders.
+- `analyze_change_impact` on a file nothing in the code depends on (a configuration file,
+  a Dockerfile, a document) adds the lines that name it (a Makefile, compose, CI,
+  manifests), and a file lge does not parse at all gets that answer instead of "nothing
+  in the graph is called". `get_file_outline` answers a file it cannot find instead of
+  failing.
+
 ## v0.0.18 (2026-12-15)
 
 - A Codex worktree task (`~/.codex/worktrees/<task>/`, holding several checkouts) or a

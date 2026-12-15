@@ -39,6 +39,23 @@ Read raw files only for lines these tools located. Edges marked inferred or unre
 /// Protocol revisions this server speaks. The tool methods are the same in all.
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BUDGET: usize = 20_000;
+/// Directory entries read at most when looking for a file on disk.
+const MAX_WALK: usize = 30_000;
+/// Folders never searched for a file: version control, dependencies, builds.
+const SKIP_DIRS: [&str; 12] = [
+    ".git",
+    "node_modules",
+    "vendor",
+    "target",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    ".terraform",
+    ".idea",
+];
 /// Default for [`Server::fresh_for`].
 const FRESH_FOR: Duration = Duration::from_millis(250);
 /// MCP sessions remembered at once; the oldest is forgotten first.
@@ -227,6 +244,9 @@ pub struct Server {
     session_order: VecDeque<String>,
     /// The session of the call being answered.
     current: Option<String>,
+    /// The folder the agent works in, when the caller knows it: a relative
+    /// path the agent gives is read from there first.
+    cwd: Option<PathBuf>,
     /// Where pages are mirrored as markdown; `None` keeps them in the database only.
     pub pages_dir: Option<PathBuf>,
     /// Re-index a changed tree before answering. Off for a read-only snapshot.
@@ -276,6 +296,7 @@ impl Server {
             sessions: HashMap::new(),
             session_order: VecDeque::new(),
             current: None,
+            cwd: None,
             pages_dir: None,
             keep_fresh: true,
             fresh_for: FRESH_FOR,
@@ -426,9 +447,26 @@ impl Server {
     /// failing the call (`Err` holds that answer).
     fn lookup(&self, text: &str) -> Result<std::result::Result<Vec<NodeRec>, String>> {
         let mut nodes = resolve_targets(self.store.as_ref(), text)?;
-        if nodes.is_empty() && (text.contains('/') || text.contains('\\')) {
+        if nodes.is_empty() {
             if let Ok(rel) = self.resolve_file(text) {
                 nodes = resolve_targets(self.store.as_ref(), &rel)?;
+                if nodes.is_empty() {
+                    // A file that is not code lge parses: say where it is named.
+                    let name = Path::new(&rel)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| rel.clone());
+                    let found = self.mentions(&name, 15);
+                    return Ok(Err(format!(
+                        "`{rel}` is not code lge parses (configuration, a Dockerfile, data), so the graph has no dependency edges for it. {}\n{}",
+                        if found.is_empty() {
+                            format!("Nothing in the repository names `{name}`.")
+                        } else {
+                            format!("Where `{name}` is named ({} lines shown):", found.len())
+                        },
+                        found.iter().map(|l| format!("- {l}\n")).collect::<String>()
+                    )));
+                }
             }
         }
         if !nodes.is_empty() {
@@ -490,11 +528,29 @@ impl Server {
             Err(answer) => return Ok(answer),
         };
         let found = impact(self.store.as_ref(), &ids, &WalkOptions::default())?;
-        Ok(render_impact(
-            &found,
-            &self.commit(),
-            budget_arg(args, DEFAULT_TOOL_BUDGET),
-        ))
+        let mut text = render_impact(&found, &self.commit(), budget_arg(args, DEFAULT_TOOL_BUDGET));
+        // Nothing in the code depends on it (a configuration file, a Dockerfile,
+        // a document): where its name appears is what a change can break.
+        if found.affected.is_empty() {
+            if let Ok(rel) = self.resolve_file(target) {
+                let name = Path::new(&rel)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| rel.clone());
+                let lines: Vec<String> = self
+                    .mentions(&name, 15)
+                    .into_iter()
+                    .filter(|l| !l.starts_with(&format!("{rel}:")))
+                    .collect();
+                if !lines.is_empty() {
+                    text.push_str(&format!("\nWhere `{name}` is named ({} lines shown):\n", lines.len()));
+                    for l in lines {
+                        text.push_str(&format!("- {l}\n"));
+                    }
+                }
+            }
+        }
+        Ok(text)
     }
 
     fn find_dependencies(&mut self, args: &Value) -> Result<String> {
@@ -521,43 +577,167 @@ impl Server {
         Ok(out)
     }
 
+    /// The folder the agent works in (`None`: unknown), for relative paths.
+    pub fn set_cwd(&mut self, cwd: Option<PathBuf>) {
+        self.cwd = cwd;
+    }
+
+    /// The agent's working folder relative to the root, when it is under it.
+    fn cwd_rel(&self) -> Option<PathBuf> {
+        let cwd = self.cwd.as_ref()?;
+        [Some(self.root.clone()), self.root.canonicalize().ok()]
+            .into_iter()
+            .flatten()
+            .find_map(|root| cwd.strip_prefix(&root).ok().map(Path::to_path_buf))
+            .filter(|r| !r.as_os_str().is_empty())
+    }
+
     /// The path, relative to the repository root, of a file the agent named:
-    /// a relative path, an absolute one under the root, or a path from another
-    /// checkout or a parent folder whose tail is a file under the root (the
-    /// longest such tail). Never a path outside the root.
+    /// relative to the folder the agent works in, to the root, or written from
+    /// another folder or checkout (an absolute path, `src/x.py` said from a
+    /// sub-folder, a bare file name): then the files whose path ends with it,
+    /// one under the agent's folder first. Never a path outside the root.
     fn resolve_file(&self, file: &str) -> Result<String> {
         let given = file.trim().trim_start_matches("./");
         let path = Path::new(given);
         let normal = |p: &Path| !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)));
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        let exists = |rel: &Path| normal(rel) && self.root.join(rel).is_file();
+        let as_str = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let cwd_rel = self.cwd_rel();
         if path.is_absolute() {
             for root in [Some(self.root.clone()), self.root.canonicalize().ok()]
                 .into_iter()
                 .flatten()
             {
                 if let Ok(rel) = path.strip_prefix(&root) {
-                    candidates.push(rel.to_path_buf());
+                    if exists(rel) {
+                        return Ok(as_str(rel));
+                    }
                 }
             }
-        } else if path.components().any(|c| !matches!(c, Component::Normal(_))) {
-            bail!("`{file}` must be a path inside the repository");
-        }
-        let parts: Vec<Component> = path
-            .components()
-            .filter(|c| matches!(c, Component::Normal(_)))
-            .collect();
-        for i in 0..parts.len() {
-            candidates.push(parts[i..].iter().collect());
-        }
-        for rel in candidates {
-            if normal(&rel) && self.root.join(&rel).is_file() {
-                return Ok(rel.to_string_lossy().to_string());
+        } else {
+            if path.components().any(|c| !matches!(c, Component::Normal(_))) {
+                bail!("`{file}` must be a path inside the repository");
+            }
+            if let Some(rel) = cwd_rel.as_ref().map(|c| c.join(path)).filter(|r| exists(r)) {
+                return Ok(as_str(&rel));
+            }
+            if exists(path) {
+                return Ok(as_str(path));
             }
         }
+        // Written from another folder: the files whose path ends with it, the
+        // longest tail that matches any (an absolute path from another
+        // checkout loses its leading folders one by one).
+        let parts: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(p) => Some(p.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect();
+        if parts.is_empty() {
+            bail!("`{file}` is not a file");
+        }
+        let starts = if path.is_absolute() { 0..parts.len() } else { 0..1 };
+        let mut files: Option<Vec<String>> = None;
+        for start in starts {
+            let tail = parts[start..].join("/");
+            let all = files.get_or_insert_with(|| self.all_files());
+            let found: Vec<&String> = all
+                .iter()
+                .filter(|p| **p == tail || p.ends_with(&format!("/{tail}")))
+                .collect();
+            if found.is_empty() {
+                continue;
+            }
+            if found.len() == 1 {
+                return Ok(found[0].clone());
+            }
+            if let Some(c) = &cwd_rel {
+                let under: Vec<&&String> = found.iter().filter(|p| Path::new(p.as_str()).starts_with(c)).collect();
+                if under.len() == 1 {
+                    return Ok(under[0].to_string());
+                }
+            }
+            let list: Vec<&str> = found.iter().take(8).map(|p| p.as_str()).collect();
+            bail!(
+                "`{file}` matches {} files: {}{}; give one of them",
+                found.len(),
+                list.join(", "),
+                if found.len() > 8 { ", ..." } else { "" }
+            );
+        }
         bail!(
-            "`{file}` is not a file in {}; give a path relative to it (search_symbols finds where a name lives)",
+            "`{file}` is not a file in {} (no file there ends with it)",
             self.root.display()
         )
+    }
+
+    /// Every file of the repository, relative to the root: the files of the
+    /// graph, and the other files on disk (configuration, Dockerfiles), at
+    /// most [`MAX_WALK`] entries, without `.git`, dependency and build folders.
+    fn all_files(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .store
+            .file_hashes()
+            .map(|m| m.into_keys().collect())
+            .unwrap_or_default();
+        let mut seen: std::collections::HashSet<String> = out.iter().cloned().collect();
+        let mut stack = vec![self.root.clone()];
+        let mut entries = 0usize;
+        while let Some(dir) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&dir) else { continue };
+            for e in read.flatten() {
+                entries += 1;
+                if entries > MAX_WALK {
+                    return out;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                let Ok(kind) = e.file_type() else { continue };
+                if kind.is_dir() {
+                    if !SKIP_DIRS.contains(&name.as_str()) {
+                        stack.push(e.path());
+                    }
+                } else if kind.is_file() {
+                    if let Ok(rel) = e.path().strip_prefix(&self.root) {
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        if seen.insert(rel.clone()) {
+                            out.push(rel);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Lines of the repository's files that name `needle` (`path:line: text`),
+    /// at most `limit`: small text files only.
+    fn mentions(&self, needle: &str, limit: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for rel in self.all_files() {
+            let path = self.root.join(&rel);
+            if std::fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(true) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for (i, line) in text.lines().enumerate() {
+                if line.contains(needle) {
+                    let mut l: String = line.trim().chars().take(140).collect();
+                    if line.trim().chars().count() > 140 {
+                        l.push('…');
+                    }
+                    out.push(format!("{rel}:{}: {l}", i + 1));
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Lines `start..=end` of a file under the repository root.
@@ -608,7 +788,10 @@ impl Server {
             .find_map(|k| opt_text(args, k))
             .ok_or_else(|| anyhow!("`file` is required"))?;
         let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
-        let rel = self.resolve_file(file)?;
+        let rel = match self.resolve_file(file) {
+            Ok(rel) => rel,
+            Err(e) => return Ok(format!("{e}\n")),
+        };
         let lines = std::fs::read_to_string(self.root.join(&rel))
             .map(|t| t.lines().count())
             .unwrap_or(0);

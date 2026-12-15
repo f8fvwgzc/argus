@@ -2915,7 +2915,10 @@ impl Daemon {
                     if let Some(other) = other {
                         let mut state = lock(&other.state);
                         if let RepoState::Ready(server) = &mut *state {
-                            let answer = server.call_in(session.as_deref(), name, args)?;
+                            let answer = {
+                                server.set_cwd(lock(&self.last_cwd).clone());
+                                server.call_in(session.as_deref(), name, args)
+                            }?;
                             return Ok(format!(
                                 "note: {} is still being indexed; this answer comes from the graph of {} (another checkout, maybe another branch).\n{answer}",
                                 repo.root.display(),
@@ -2926,7 +2929,10 @@ impl Daemon {
                 }
                 let mut state = lock(&repo.state);
                 match &mut *state {
-                    RepoState::Ready(server) => server.call_in(session.as_deref(), name, args),
+                    RepoState::Ready(server) => {
+                                server.set_cwd(lock(&self.last_cwd).clone());
+                                server.call_in(session.as_deref(), name, args)
+                            },
                     RepoState::Indexing => bail!(
                         "{} is still being indexed (a large repository takes a few minutes the first time); try again shortly",
                         repo.root.display()
