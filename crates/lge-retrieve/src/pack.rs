@@ -230,6 +230,21 @@ fn pick<'a>(
     v
 }
 
+/// A task as the first line of an answer names it: its first line, cut at
+/// [`HEADLINE_CHARS`]. The client has the whole text already; sending a long
+/// one back costs its tokens a second time. For [`PackOptions::header`].
+const HEADLINE_CHARS: usize = 200;
+
+pub fn headline(task: &str) -> String {
+    let first = task.trim().lines().next().unwrap_or("").trim();
+    let total = task.trim().chars().count();
+    if first.chars().count() <= HEADLINE_CHARS && first.chars().count() == total {
+        return first.to_string();
+    }
+    let cut: String = first.chars().take(HEADLINE_CHARS).collect();
+    format!("{cut}… ({total} characters)")
+}
+
 /// Build the evidence pack for a task.
 pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> Result<EvidencePack> {
     let (root, commit) = store.repository()?.unwrap_or_default();
@@ -248,7 +263,8 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
     };
     if seeds.is_empty() {
         pack.text = format!(
-            "# Context for: {task}\nNo symbol in the code graph matches this task. Search with other words, or name a file or symbol.\n{}",
+            "{}\nNo symbol in the code graph matches this task. Search with other words, or name a file or symbol.\n{}",
+            opts.header.clone().unwrap_or_else(|| format!("# Context for: {task}")),
             commit_line(&commit)
         );
         pack.tokens = count(&pack.text);

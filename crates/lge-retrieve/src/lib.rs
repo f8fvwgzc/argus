@@ -9,8 +9,11 @@ mod report;
 mod seeds;
 mod traverse;
 
-pub use pack::{commit_line, evidence_pack, EvidencePack, PackOptions, SHOWN_EARLIER};
-pub use pipeline::{index_repo, refresh_if_stale, resolve_edges, unix_now, Freshness, IndexOptions, IndexReport};
+pub use pack::{commit_line, evidence_pack, headline, EvidencePack, PackOptions, SHOWN_EARLIER};
+pub use pipeline::{
+    index_repo, index_repo_fresh, index_repo_with, refresh_if_stale, refresh_if_stale_with, resolve_edges, unix_now,
+    Freshness, IndexOptions, IndexReport,
+};
 pub use render::{render_deps, render_impact, render_trace};
 pub use report::{
     architecture, compute_metrics, overview, refresh_graph_views, repo_map, Community, ARCHITECTURE_SLUG,

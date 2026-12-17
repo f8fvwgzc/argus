@@ -1,5 +1,89 @@
 # Changelog
 
+## v0.0.20 (2026-12-17)
+
+A graph tool call now always comes back with an answer, and quickly. Calls to
+`analyze_change_impact` and `search_code_context` were still shown as failed in Codex
+after v0.0.19, most of all on a large folder that holds several repositories.
+
+- Fix: a folder that is not a git repository itself (a folder of several repositories)
+  was indexed again on every graph tool call: each call read and hashed every file
+  (seconds on a large folder), inside the lock all calls of the folder share, so four
+  calls sent together ran four checks one after another. The check now compares the
+  size and modification time of the files and opens none; an unchanged folder is not
+  indexed again. The interval between checks is counted from the end of a check. For
+  the context lge adds to a request, a check that took long is repeated less often; a
+  graph tool call always looks at the folder again after a quarter of a second.
+- Fix: after one changed file the next call waited for the whole index run (the edges
+  of the whole graph are resolved again: 15 seconds and more on a large graph), and the
+  calls and requests behind it waited too, up to Codex's time limit for a tool. The
+  daemon now runs that index beside the calls. A call waits for it at most 3 seconds,
+  then answers from the graph as it was, with a first line that says the index is being
+  brought up to date. While that run writes the changed files and their edges, the
+  graph is not whole: `analyze_change_impact`, `find_dependencies` and
+  `trace_execution_flow` then say to ask again in a few seconds instead of an answer
+  that could say nothing depends on the code just edited, the other tools say in their
+  first line what can be missing, and a request waits for the graph (up to 30 seconds)
+  before lge adds context from it. On a graph of 198,000 symbols, four calls sent together right
+  after a change came back in 4 to 7 seconds instead of 14 to 20, and in 1 to 2.5
+  seconds with nothing changed instead of 2 to 8.5.
+- Fix: a wrong name for the one thing a tool needs failed the call ("`target` is
+  required"). The tools now accept the names the other tools use for it (`query` for
+  `question`; `file`, `path`, `symbol`, `name` for `target`; and so on), a list or a
+  number where one name is expected, several names in one string, the arguments sent as
+  a JSON string or wrapped once more, one bare string, and a tool name with the
+  server's name in front (`local_graph.search_code_context`). A call that still does not
+  say what it is about is answered with what the tool needs, the argument names the
+  call carried and one call that works, instead of an error. `retain_memory` is the
+  exception, because it writes: it stores only what is given as `text` (or `fact`,
+  `content`, `memory`, `statement`, `note`), and only under its own name.
+- Names are found the way a model writes them: `create_order()`, back-ticks, `def
+  create_order(`, `path:12`, `path:10-20`, `path#L10`, `path::name`, `Type.method`,
+  backslashes, doubled slashes, a folder (the symbols of its first 30 files; a larger
+  folder is said in the first line). The part in front of a name is never dropped
+  without a word: `Type#name` is that type's method, and a file that does not exist in
+  front of a name several things have is answered with those things. A file name that
+  several files have is answered with those files instead of "nothing in the graph is
+  called". `get_relevant_source` reads the line range written after a path or given as
+  `lines`.
+- `trace_execution_flow` on a service or a table is answered (it failed before), and
+  `direction` understands `up`, `callers`, `incoming`, `down`, `callees` and `both`;
+  before, any word but `upstream` traced downstream without saying so. `budget`,
+  `limit` and `max_depth` given as text are used; before, they were dropped.
+- A `service` the graph does not have is said in the first line and the call is
+  answered for the whole graph; before, the answer looked like an empty graph.
+- A question longer than 1,500 characters is searched by its first 1,500, the answer's
+  first line no longer repeats a long question, and the search that is used when the
+  full-text index has no hit looks for the first 12 words only. A pasted page as the
+  question took up to 48 seconds before.
+- A database error or a file that cannot be read inside a tool is now an answer that
+  says so (with the reason in the daemon's log); a panic inside a tool is an answered
+  error with a log line, not a closed connection. A folder still being indexed, one
+  that could not be indexed, no indexed folder, and a graph kept busy by other calls
+  for 20 seconds are answers too. Only a tool name that does not exist is an error.
+- The status page no longer holds up every graph tool message and request while a call
+  uses a folder's graph (it kept the list of folders locked while it waited for the
+  graph); it shows the last counts instead.
+- A call that names a file by its absolute path is answered from the folder that
+  holds it. The session's later calls go by the working folder of the newest
+  conversation again, and by the folder it last named only while no conversation has
+  said where it works.
+- A folder indexed when the daemon starts or when it is added: a file saved while that
+  index ran is indexed by the first check after it (the folder is looked at before the
+  index reads it, not after).
+- An answer the client never received (it had gone before the answer was ready) is no
+  longer remembered: the same call again gets the whole answer, not "same answer as
+  call N".
+- The list of a folder's files that file names are looked up in is kept for 20
+  seconds instead of read from disk for every call, and the search for lines that name
+  a file stops after 1.5 seconds.
+- The daemon's log says more: a failed call with the names and types of its arguments
+  (never their values), a call over 5 seconds with how long it waited for the folder's
+  graph, and a call whose client had gone. `/lge/api/status` lists the last 30 graph
+  tool calls with their time and outcome under `graph_calls`.
+- The tool schemas no longer forbid extra arguments, `resources/templates/list` and
+  `logging/setLevel` are answered, and a response message from the client is ignored.
+
 ## v0.0.19 (2026-12-15)
 
 - Fix: the graph tools named files relative to the folder they index, while Codex names

@@ -30,6 +30,8 @@ fn server() -> (tempfile::TempDir, Server) {
     let store = Store::open(&dir.path().join("graph.lbug")).unwrap();
     let mut server = Server::new(Box::new(store), &root, IndexOptions::default());
     server.fresh_for = Duration::ZERO;
+    // These tests create a file and ask about it at once.
+    server.listing_for = Duration::ZERO;
     (dir, server)
 }
 
@@ -517,4 +519,792 @@ fn files_named_from_a_sub_folder_or_by_name_alone_are_found_and_config_files_ans
         json!({ "file": "src/nowhere/at_all.py" }),
     );
     assert!(!err && text.contains("no file there ends with it"), "{text}");
+}
+
+#[test]
+fn other_names_lists_and_envelopes_for_the_arguments_are_understood() {
+    let (_dir, mut server) = server();
+    let id = std::cell::Cell::new(0u64);
+    let ask = |server: &mut Server, name: &str, args: Value| {
+        id.set(id.get() + 1);
+        call(server, id.get(), name, args)
+    };
+    // The one thing a tool needs, under the name another tool uses for it.
+    for key in ["question", "query", "q", "text", "prompt", "task"] {
+        let (text, err) = ask(
+            &mut server,
+            "search_code_context",
+            json!({ key: "create_order", "budget": 700 + id.get() }),
+        );
+        assert!(!err && text.starts_with("# Context for: create_order"), "{key}: {text}");
+    }
+    for key in ["target", "file", "path", "file_path", "files"] {
+        let (text, err) = ask(
+            &mut server,
+            "analyze_change_impact",
+            json!({ key: "orders_api/repo.py", "budget": 900 + id.get() }),
+        );
+        assert!(!err && text.starts_with("# Impact of changing"), "{key}: {text}");
+    }
+    for key in ["symbol", "name", "targets", "symbols"] {
+        for tool in ["analyze_change_impact", "find_dependencies"] {
+            let (text, err) = ask(
+                &mut server,
+                tool,
+                json!({ key: "create_order", "budget": 900 + id.get() }),
+            );
+            assert!(
+                !err && (text.starts_with("# Impact of changing") || text.starts_with("# Dependencies of")),
+                "{tool} {key}: {text}"
+            );
+        }
+    }
+    for key in ["symbol", "target", "name"] {
+        let (text, err) = ask(
+            &mut server,
+            "trace_execution_flow",
+            json!({ key: "orders_api.routes.create_order", "budget": 900 + id.get() }),
+        );
+        assert!(!err && text.starts_with("# Flow: "), "{key}: {text}");
+    }
+    for key in ["query", "question", "name", "symbol", "pattern"] {
+        let (text, err) = ask(
+            &mut server,
+            "search_symbols",
+            json!({ key: "create_order", "limit": 3 + id.get() % 5 }),
+        );
+        assert!(!err && text.contains("orders_api.routes.create_order"), "{key}: {text}");
+        let (_, err) = ask(&mut server, "recall_memory", json!({ key: "orders" }));
+        assert!(!err, "recall_memory {key}");
+    }
+    for key in ["file", "path", "file_path", "filename", "target"] {
+        let (text, err) = ask(
+            &mut server,
+            "get_file_outline",
+            json!({ key: "orders_api/routes.py", "budget": 900 + id.get() }),
+        );
+        assert!(!err && text.starts_with("orders_api/routes.py: "), "{key}: {text}");
+    }
+
+    // A list where one name is expected, names in one string, a number.
+    let (text, err) = ask(
+        &mut server,
+        "analyze_change_impact",
+        json!({ "target": ["create_order", "insert_order"] }),
+    );
+    assert!(
+        !err && text.starts_with("# Impact of changing")
+            && text.contains("create_order")
+            && text.contains("insert_order"),
+        "{text}"
+    );
+    let (text, err) = ask(
+        &mut server,
+        "analyze_change_impact",
+        json!({ "target": "create_order, insert_order, no_such_name_x" }),
+    );
+    assert!(
+        !err && text.starts_with("# Impact of changing") && text.contains("is called `no_such_name_x`"),
+        "{text}"
+    );
+    let (text, err) = ask(
+        &mut server,
+        "analyze_change_impact",
+        json!({ "target": "orders_api/routes.py orders_api/repo.py" }),
+    );
+    assert!(!err && text.starts_with("# Impact of changing"), "{text}");
+    let (text, err) = ask(&mut server, "analyze_change_impact", json!({ "target": 123 }));
+    assert!(!err && text.contains("is called `123`"), "{text}");
+    let (text, err) = ask(
+        &mut server,
+        "search_code_context",
+        json!({ "question": ["create_order", "payload"] }),
+    );
+    assert!(
+        !err && text.starts_with("# Context for: create_order payload"),
+        "{text}"
+    );
+
+    // Numbers in strings count; before, they were dropped without a word.
+    let (text, err) = ask(&mut server, "search_symbols", json!({ "query": "order", "limit": "2" }));
+    assert!(!err && text.lines().count() == 2, "{text}");
+    let (small, _) = ask(
+        &mut server,
+        "search_code_context",
+        json!({ "question": "create_order must validate the payload", "budget": "300" }),
+    );
+    assert!(lge_retrieve::budget::count(&small) <= 330, "{small}");
+
+    // The arguments as a JSON string, wrapped once more, or one bare string.
+    let raw = |server: &mut Server, params: Value| {
+        let answers = exchange(
+            server,
+            &[json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params })],
+        );
+        let result = answers[0]["result"].clone();
+        (
+            result["content"][0]["text"].as_str().unwrap().to_string(),
+            result["isError"].as_bool().unwrap(),
+        )
+    };
+    for arguments in [
+        json!("{\"target\":\"insert_order\",\"budget\":1111}"),
+        json!({ "arguments": { "target": "insert_order", "budget": 1112 } }),
+        json!({ "input": "{\"target\":\"insert_order\",\"budget\":1113}" }),
+        json!("insert_order"),
+        json!(["insert_order"]),
+    ] {
+        let (text, err) = raw(
+            &mut server,
+            json!({ "name": "analyze_change_impact", "arguments": arguments.clone() }),
+        );
+        assert!(!err && text.starts_with("# Impact of changing"), "{arguments}: {text}");
+    }
+
+    // The tool's name with the server's in front, or written another way.
+    for (i, name) in [
+        "local_graph.analyze_change_impact",
+        "local_graph__analyze_change_impact",
+        "mcp__local_graph__analyze_change_impact",
+        "Analyze_Change_Impact",
+        "analyze-change-impact",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (text, err) = raw(
+            &mut server,
+            json!({ "name": name, "arguments": { "target": "find_order", "budget": 1200 + i } }),
+        );
+        assert!(!err && text.starts_with("# Impact of changing"), "{name}: {text}");
+    }
+    let (text, err) = raw(&mut server, json!({ "name": "local_graph.nope", "arguments": {} }));
+    assert!(err && text.contains("the tools are: search_code_context"), "{text}");
+}
+
+#[test]
+fn a_call_without_what_it_is_about_is_told_how_to_call_not_failed() {
+    let (_dir, mut server) = server();
+    let cases = [
+        ("search_code_context", "question"),
+        ("trace_execution_flow", "symbol"),
+        ("analyze_change_impact", "target"),
+        ("find_dependencies", "target"),
+        ("get_relevant_source", "symbols"),
+        ("get_file_outline", "file"),
+        ("search_symbols", "query"),
+        ("recall_memory", "query"),
+        ("retain_memory", "text"),
+    ];
+    for (i, (tool, needs)) in cases.iter().enumerate() {
+        let (text, err) = call(&mut server, i as u64, tool, json!({ "budget": 500, "service": "  " }));
+        assert!(!err, "{tool}: {text}");
+        assert!(
+            text.contains(&format!("`{tool}` needs `{needs}`"))
+                && text.contains("This call carried: budget: number, service: string")
+                && text.contains("Call it like: {"),
+            "{tool}: {text}"
+        );
+        // Told again in full, never "same answer as call N".
+        let (again, _) = call(
+            &mut server,
+            100 + i as u64,
+            tool,
+            json!({ "budget": 500, "service": "  " }),
+        );
+        assert_eq!(again, text);
+    }
+    // Two strings that are not options: the server does not guess which one is meant.
+    let (text, err) = call(
+        &mut server,
+        50,
+        "analyze_change_impact",
+        json!({ "a": "create_order", "b": "find_order" }),
+    );
+    assert!(
+        !err && text.contains("needs `target`") && text.contains("a: string, b: string"),
+        "{text}"
+    );
+    // One string under a name of the caller's own is the target.
+    let (text, err) = call(
+        &mut server,
+        51,
+        "analyze_change_impact",
+        json!({ "thing": "create_order", "budget": 900 }),
+    );
+    assert!(!err && text.starts_with("# Impact of changing"), "{text}");
+}
+
+#[test]
+fn names_written_the_way_a_model_writes_them_are_found() {
+    let (_dir, mut server) = server();
+    let root = server.root().to_path_buf();
+    let mut id = 0;
+    for target in [
+        "create_order()",
+        "`create_order`",
+        "def create_order(payload: dict):",
+        "orders_api/routes.py::create_order",
+        "orders_api/routes.py#create_order",
+        "routes.py::create_order",
+    ] {
+        id += 1;
+        let (text, err) = call(&mut server, id, "analyze_change_impact", json!({ "target": target }));
+        assert!(
+            !err && text.starts_with("# Impact of changing") && text.contains("create_order"),
+            "{target}: {text}"
+        );
+        assert!(
+            !text.contains("find_order  "),
+            "{target}: only the symbol named: {text}"
+        );
+    }
+    // The end of a qualified name: `module.function`, `Type::method`.
+    for target in [
+        "routes.create_order",
+        "AuditLog.recordDelivery",
+        "AuditLog::recordDelivery()",
+    ] {
+        id += 1;
+        let (text, err) = call(&mut server, id, "find_dependencies", json!({ "target": target }));
+        assert!(!err && text.starts_with("# Dependencies of"), "{target}: {text}");
+    }
+    for target in [
+        "orders_api/routes.py:12",
+        "orders_api/routes.py:10-20",
+        "orders_api/routes.py#L10",
+        "file:orders_api/routes.py",
+        "orders_api\\routes.py",
+        "orders_api//routes.py",
+        "orders_api/./routes.py",
+        "./orders_api/routes.py",
+        "\"orders_api/routes.py\"",
+        "orders_api/",
+        "orders_api",
+    ] {
+        id += 1;
+        for tool in ["analyze_change_impact", "find_dependencies"] {
+            let (text, err) = call(&mut server, id, tool, json!({ "target": target }));
+            assert!(
+                !err && (text.starts_with("# Impact of changing") || text.starts_with("# Dependencies of")),
+                "{tool} {target}: {text}"
+            );
+        }
+    }
+    let (text, err) = call(
+        &mut server,
+        90,
+        "get_file_outline",
+        json!({ "file": "orders_api/routes.py:12" }),
+    );
+    assert!(!err && text.starts_with("orders_api/routes.py: "), "{text}");
+    // A line range after the path, or as `lines`, is the range that is read.
+    let (text, err) = call(
+        &mut server,
+        91,
+        "get_relevant_source",
+        json!({ "file": "orders_api/routes.py:3-5" }),
+    );
+    assert!(!err && text.starts_with("orders_api/routes.py:3-5\n"), "{text}");
+    let (text, err) = call(
+        &mut server,
+        92,
+        "get_relevant_source",
+        json!({ "file": "orders_api/routes.py", "lines": "4-6" }),
+    );
+    assert!(!err && text.starts_with("orders_api/routes.py:4-6\n"), "{text}");
+
+    // A file name that several files have: which ones, instead of "nothing is called".
+    for dir in ["deploy/one", "deploy/two"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("Dockerfile"), "FROM python:3.12\n").unwrap();
+    }
+    for tool in ["analyze_change_impact", "find_dependencies", "trace_execution_flow"] {
+        let (text, err) = call(
+            &mut server,
+            93,
+            tool,
+            json!({ "target": "Dockerfile", "symbol": "Dockerfile" }),
+        );
+        assert!(
+            !err && text.contains("matches 2 files: ") && text.contains("deploy/one/Dockerfile"),
+            "{tool}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_flow_from_a_service_and_other_words_for_the_direction_are_answered() {
+    let (_dir, mut server) = server();
+    let (text, err) = call(&mut server, 1, "trace_execution_flow", json!({ "symbol": "notifier" }));
+    assert!(
+        !err && (text.contains("`notifier` is a service of the graph") && text.contains("find_dependencies")),
+        "a service is answered, not failed: {text}"
+    );
+    let (down, _) = call(
+        &mut server,
+        2,
+        "trace_execution_flow",
+        json!({ "symbol": "orders_api.repo.insert_order" }),
+    );
+    let (up, _) = call(
+        &mut server,
+        3,
+        "trace_execution_flow",
+        json!({ "symbol": "orders_api.repo.insert_order", "direction": "upstream" }),
+    );
+    assert_ne!(down, up);
+    for word in ["up", "callers", "incoming", "Upstream", "reverse"] {
+        let (text, err) = call(
+            &mut server,
+            4,
+            "trace_execution_flow",
+            json!({ "symbol": "orders_api.repo.insert_order", "direction": word, "max_depth": "4" }),
+        );
+        assert!(!err, "{text}");
+        assert_eq!(text.lines().next(), up.lines().next(), "{word} is upstream");
+    }
+    for word in ["down", "callees", "forward"] {
+        let (text, _) = call(
+            &mut server,
+            5,
+            "trace_execution_flow",
+            json!({ "symbol": "orders_api.repo.insert_order", "direction": word, "depth": 4 }),
+        );
+        assert_eq!(text.lines().next(), down.lines().next(), "{word} is downstream");
+    }
+    let (both, err) = call(
+        &mut server,
+        6,
+        "trace_execution_flow",
+        json!({ "symbol": "orders_api.repo.insert_order", "direction": "both" }),
+    );
+    assert!(
+        !err && both.contains(up.lines().next().unwrap()) && both.contains(down.lines().next().unwrap()),
+        "{both}"
+    );
+}
+
+#[test]
+fn a_service_the_graph_does_not_have_is_said_and_the_whole_graph_answers() {
+    let (_dir, mut server) = server();
+    let (text, err) = call(
+        &mut server,
+        1,
+        "search_code_context",
+        json!({ "question": "create_order", "service": "backend" }),
+    );
+    assert!(
+        !err && text.starts_with("note: no service is called `backend` (services: "),
+        "{text}"
+    );
+    assert!(text.contains("orders_api") && text.contains("## Start here"), "{text}");
+    let (text, err) = call(
+        &mut server,
+        2,
+        "get_architecture_context",
+        json!({ "service": "backend" }),
+    );
+    assert!(
+        !err && text.starts_with("note: no service is called `backend`") && text.contains("# Architecture"),
+        "{text}"
+    );
+    // Another spelling of a service that exists is that service.
+    let (text, err) = call(
+        &mut server,
+        3,
+        "search_code_context",
+        json!({ "question": "create_order", "service": "work/Orders_API/" }),
+    );
+    assert!(!err && text.starts_with("# Context for: create_order"), "{text}");
+}
+
+#[test]
+fn a_long_question_is_cut_for_the_search_and_not_sent_back() {
+    let (_dir, mut server) = server();
+    let mut question = String::from("create_order must validate the payload before it is stored. ");
+    for i in 0..400 {
+        question.push_str(&format!(
+            "paragraph{i} of a pasted page that names nothing in the code; "
+        ));
+    }
+    let started = std::time::Instant::now();
+    let (text, err) = call(&mut server, 1, "search_code_context", json!({ "question": question }));
+    assert!(
+        !err && text.contains("## Start here") && text.contains("create_order"),
+        "{text}"
+    );
+    assert!(
+        text.starts_with(&format!(
+            "note: the question has {} characters; its first 1500 were searched.",
+            question.trim().chars().count()
+        )),
+        "{text}"
+    );
+    assert!(
+        !text.contains("paragraph9 "),
+        "the question is not sent back whole: {text}"
+    );
+    assert!(
+        text.len() < question.len() / 2,
+        "{} bytes for a question of {}",
+        text.len(),
+        question.len()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "took {:?}",
+        started.elapsed()
+    );
+    // Odd characters are words to search, never a query error.
+    for odd in [
+        "\"create_order\" AND (payload OR *) NOT -x",
+        "MATCH (n) DETACH DELETE n; //",
+        "a:b/c\\d `e` 'f' {g} [h] \u{0} 訂單 заказ",
+    ] {
+        let (text, err) = call(&mut server, 2, "search_code_context", json!({ "question": odd }));
+        assert!(!err && text.starts_with("# Context for: "), "{odd}: {text}");
+        let (text, err) = call(&mut server, 3, "analyze_change_impact", json!({ "target": odd }));
+        assert!(!err, "{odd}: {text}");
+    }
+}
+
+#[test]
+fn a_slow_refresh_runs_beside_the_call_which_answers_from_the_graph_as_it_is() {
+    let (dir, mut server) = server();
+    let (before, _) = call(&mut server, 1, "search_symbols", json!({ "query": "quibble_zephyr" }));
+    assert!(before.starts_with("No symbol matches"), "{before}");
+    // No time at all is allowed for the refresh: the call answers at once.
+    server.refresh_wait = Some(Duration::ZERO);
+    let file = dir.path().join("repo/orders_api/routes.py");
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str("\n\ndef quibble_zephyr(order_id):\n    return find_order(order_id)\n");
+    std::fs::write(&file, text).unwrap();
+    let (first, err) = call(&mut server, 2, "search_symbols", json!({ "query": "quibble_zephyr" }));
+    assert!(!err, "{first}");
+    if !first.contains("orders_api.routes.quibble_zephyr") {
+        assert!(
+            first.starts_with("note: the index is being brought up to date in the background")
+                || first.starts_with("note: the graph is being rebuilt after a change to the code"),
+            "an answer from the graph as it was says so: {first}"
+        );
+    }
+    // The refresh goes on by itself; a call that may wait for it has the
+    // new symbol and no note.
+    server.refresh_wait = Some(Duration::from_secs(120));
+    let (text, err) = call(&mut server, 3, "search_symbols", json!({ "query": "quibble_zephyr" }));
+    assert!(
+        !err && text.starts_with("function orders_api.routes.quibble_zephyr"),
+        "{text}"
+    );
+    assert!(!server.refreshing());
+}
+
+#[test]
+fn an_answer_the_client_never_received_is_sent_whole_again() {
+    let (_dir, mut server) = server();
+    let args = json!({ "target": "insert_order" });
+    let first = server.call_in(Some("s1"), "analyze_change_impact", &args).unwrap();
+    assert!(first.starts_with("# Impact of changing"), "{first}");
+    // The transport could not deliver it (the client had gone).
+    server.forget(Some("s1"), "local_graph.analyze_change_impact", &args);
+    let again = server.call_in(Some("s1"), "analyze_change_impact", &args).unwrap();
+    assert_eq!(again, first);
+    let third = server.call_in(Some("s1"), "analyze_change_impact", &args).unwrap();
+    assert!(third.starts_with("Same answer as call"), "{third}");
+}
+
+#[test]
+fn the_list_of_files_is_not_read_from_disk_for_every_call() {
+    let (_dir, mut server) = server();
+    let root = server.root().to_path_buf();
+    server.listing_for = Duration::from_secs(600);
+    std::fs::write(root.join("Makefile"), "up:\n\tdocker compose -f compose.dev.yaml up\n").unwrap();
+    std::fs::write(root.join("compose.dev.yaml"), "services: {}\n").unwrap();
+    let (text, _) = call(
+        &mut server,
+        1,
+        "analyze_change_impact",
+        json!({ "target": "compose.dev.yaml" }),
+    );
+    assert!(
+        text.contains("- Makefile:2: docker compose -f compose.dev.yaml up"),
+        "{text}"
+    );
+    // A file made after the list was read is still found by its name: a name
+    // that is not in the list is looked for on disk again.
+    std::fs::create_dir_all(root.join("deploy")).unwrap();
+    std::fs::write(root.join("deploy/later.toml"), "x = 1\n").unwrap();
+    let (text, err) = call(&mut server, 2, "get_file_outline", json!({ "file": "later.toml" }));
+    assert!(!err && text.starts_with("deploy/later.toml: "), "{text}");
+}
+
+#[test]
+fn optional_methods_and_a_client_s_own_responses_are_answered_or_ignored() {
+    let (_dir, mut server) = server();
+    let answers = exchange(
+        &mut server,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/templates/list" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "logging/setLevel", "params": { "level": "info" } }),
+            json!({ "jsonrpc": "2.0", "id": 9, "result": {} }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "prompts/list" }),
+        ],
+    );
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(answers[0]["result"]["resourceTemplates"], json!([]));
+    assert_eq!(answers[1]["result"], json!({}));
+    assert_eq!(answers[2]["id"], 3);
+    // A client that checks arguments against the schema lets extra ones through.
+    for t in tools() {
+        assert!(t.input_schema.get("additionalProperties").is_none(), "{}", t.name);
+    }
+}
+
+#[test]
+fn only_an_argument_that_says_it_is_the_fact_is_stored() {
+    let (_dir, mut server) = server();
+    // Arguments meant for recall_memory, one bare string, another tool's
+    // argument: each is told how to call, and nothing is stored.
+    for args in [
+        json!({ "query": "what did we decide about token expiry" }),
+        json!("where are orders created"),
+        json!({ "question": "is the cart cleared after checkout?", "kind": "decision" }),
+        json!(["tokens", "expire"]),
+    ] {
+        let (text, err) = call(&mut server, 1, "retain_memory", args.clone());
+        assert!(
+            !err && text.contains("`retain_memory` needs `text`") && text.contains("Nothing was looked up"),
+            "{args}: {text}"
+        );
+        assert!(!text.contains("stored;"), "{args}: {text}");
+    }
+    let (text, _) = call(
+        &mut server,
+        2,
+        "recall_memory",
+        json!({ "query": "token expiry cart orders" }),
+    );
+    assert!(!text.contains("[world]") && !text.contains("[decision]"), "{text}");
+    for word in ["token expiry", "orders created", "cart cleared"] {
+        assert!(!text.contains(word), "{word} was stored: {text}");
+    }
+    // A longer name that only ends in the tool's name is not the write tool.
+    let (text, err) = call(
+        &mut server,
+        3,
+        "xx_retain_memory",
+        json!({ "text": "Carts are cleared after checkout." }),
+    );
+    assert!(err && text.contains("unknown tool"), "{text}");
+    assert_eq!(lge_mcp::tool_name("xx_retain_memory"), "xx_retain_memory");
+    assert_eq!(lge_mcp::tool_name("xx_search_symbols"), "search_symbols");
+    // Its own name, also with the server's name in front, and the names a
+    // fact goes by, store.
+    let (text, err) = call(
+        &mut server,
+        4,
+        "local_graph.retain_memory",
+        json!({ "text": "Tokens expire after 15 minutes.", "kind": "decision" }),
+    );
+    assert!(!err && text.starts_with("stored"), "{text}");
+    let (text, err) = call(
+        &mut server,
+        5,
+        "mcp__local_graph__retain_memory",
+        json!({ "fact": "Carts are cleared after checkout." }),
+    );
+    assert!(!err && text.starts_with("stored"), "{text}");
+    let (text, _) = call(&mut server, 6, "recall_memory", json!({ "query": "token expiry" }));
+    assert!(text.contains("Tokens expire after 15 minutes."), "{text}");
+}
+
+#[test]
+fn a_folder_with_more_files_than_are_read_says_so_in_the_first_line() {
+    let (dir, mut server) = server();
+    let pkg = dir.path().join("repo/bulk/pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    for i in 1..=40 {
+        std::fs::write(
+            pkg.join(format!("n{i}.py")),
+            format!("def bulk_fn_{i}():\n    return {i}\n"),
+        )
+        .unwrap();
+    }
+    for (tool, id) in [("analyze_change_impact", 1), ("find_dependencies", 2)] {
+        let (text, err) = call(&mut server, id, tool, json!({ "target": "bulk/pkg" }));
+        assert!(
+            !err && text.starts_with(
+                "note: `bulk/pkg` holds 40 indexed files; only the first 30 (by path, up to bulk/pkg/n36.py) were taken"
+            ),
+            "{tool}: {text}"
+        );
+        assert!(text.contains("NOT for the whole folder"), "{tool}: {text}");
+    }
+    // A folder that is read whole has no such line.
+    let small = dir.path().join("repo/bulk/few");
+    std::fs::create_dir_all(&small).unwrap();
+    for i in 1..=3 {
+        std::fs::write(
+            small.join(format!("m{i}.py")),
+            format!("def few_fn_{i}():\n    return {i}\n"),
+        )
+        .unwrap();
+    }
+    let (text, err) = call(&mut server, 3, "analyze_change_impact", json!({ "target": "bulk/few" }));
+    assert!(!err && text.starts_with("# Impact of changing"), "{text}");
+    assert!(!text.contains("note:"), "{text}");
+}
+
+#[test]
+fn the_part_in_front_of_a_name_is_never_dropped_without_a_word() {
+    let (dir, mut server) = server();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join("ledger")).unwrap();
+    std::fs::write(
+        root.join("ledger/models.py"),
+        "class Entry:\n    def persist_row(self):\n        return 1\n\n\ndef lone_helper_fn():\n    return Entry().persist_row()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("ledger/basket.py"),
+        "class Basket:\n    def persist_row(self):\n        return 2\n",
+    )
+    .unwrap();
+    // `Type#name`: that type's method only (both were taken before).
+    let (text, err) = call(
+        &mut server,
+        1,
+        "analyze_change_impact",
+        json!({ "target": "Entry#persist_row" }),
+    );
+    let head = text.lines().next().unwrap_or("");
+    assert!(
+        !err && head.starts_with("# Impact of changing") && head.contains("Entry.persist_row"),
+        "{text}"
+    );
+    assert!(!head.contains("Basket"), "{text}");
+    // A file that does not exist in front of a name several things have:
+    // which they are, not the impact of all of them.
+    let (text, err) = call(
+        &mut server,
+        2,
+        "analyze_change_impact",
+        json!({ "target": "nofile.py::persist_row" }),
+    );
+    assert!(!err && !text.contains("# Impact of changing"), "{text}");
+    assert!(
+        text.contains("is called `nofile.py`") && text.contains("`persist_row` alone names 2 things"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Entry.persist_row") && text.contains("Basket.persist_row"),
+        "{text}"
+    );
+    // In front of a name only one thing has: answered, with a line that says so.
+    let (text, err) = call(
+        &mut server,
+        3,
+        "analyze_change_impact",
+        json!({ "target": "nofile.py::lone_helper_fn" }),
+    );
+    assert!(
+        !err && text.starts_with("note: nothing in the graph is called `nofile.py`; `lone_helper_fn` is taken as "),
+        "{text}"
+    );
+    assert!(text.contains("# Impact of changing"), "{text}");
+    // A file that has no such symbol: the whole file, said.
+    let (text, err) = call(
+        &mut server,
+        4,
+        "analyze_change_impact",
+        json!({ "target": "ledger/models.py::no_such_thing" }),
+    );
+    assert!(
+        !err && text.starts_with(
+            "note: `ledger/models.py` has no symbol called `no_such_thing`; this is answered for the whole file."
+        ),
+        "{text}"
+    );
+    // The file's own symbol is found as before, with no note.
+    let (text, err) = call(
+        &mut server,
+        5,
+        "analyze_change_impact",
+        json!({ "target": "ledger/basket.py::persist_row" }),
+    );
+    let head = text.lines().next().unwrap_or("");
+    assert!(
+        !err && head.starts_with("# Impact of changing")
+            && head.contains("Basket.persist_row")
+            && !head.contains("Entry"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_graph_that_is_being_rebuilt_gives_no_answer_made_of_edges() {
+    let (_dir, mut server) = server();
+    let (whole, _) = call(
+        &mut server,
+        1,
+        "analyze_change_impact",
+        json!({ "target": "insert_order" }),
+    );
+    assert!(whole.starts_with("# Impact of changing"), "{whole}");
+    // The refresh beside the calls has taken a changed file out of the graph
+    // and not stored the edges again yet (no check of its own in between).
+    server.keep_fresh = false;
+    server.set_rebuilding(true);
+    assert!(server.rebuilding());
+    for (tool, args) in [
+        ("analyze_change_impact", json!({ "target": "insert_order" })),
+        ("find_dependencies", json!({ "target": "insert_order" })),
+        (
+            "trace_execution_flow",
+            json!({ "symbol": "insert_order", "direction": "upstream" }),
+        ),
+    ] {
+        let (text, err) = call(&mut server, 2, tool, args);
+        assert!(
+            !err && text.starts_with("The graph is being rebuilt after a change to the code.")
+                && text.contains("Ask again in a few seconds"),
+            "{tool}: {text}"
+        );
+        assert!(
+            !text.contains("symbol(s) affected") && !text.contains("# Impact") && !text.contains("commit"),
+            "{tool}: {text}"
+        );
+    }
+    // The other tools answer, and say what can be missing.
+    let (text, err) = call(&mut server, 3, "search_symbols", json!({ "query": "insert_order" }));
+    assert!(
+        !err && text.starts_with("note: the graph is being rebuilt after a change to the code")
+            && text.contains("insert_order"),
+        "{text}"
+    );
+    let (text, err) = call(
+        &mut server,
+        4,
+        "search_code_context",
+        json!({ "question": "insert_order" }),
+    );
+    assert!(
+        !err && text.starts_with("note: the graph is being rebuilt") && text.contains("# Context for: "),
+        "{text}"
+    );
+    // Done: the answer is whole again, not a pointer to the notice.
+    server.set_rebuilding(false);
+    let (text, _) = call(
+        &mut server,
+        5,
+        "analyze_change_impact",
+        json!({ "target": "insert_order" }),
+    );
+    assert!(
+        text.starts_with("# Impact of changing") || text.starts_with("Same answer as call 1"),
+        "{text}"
+    );
+    let (text, _) = call(&mut server, 6, "search_symbols", json!({ "query": "insert_order" }));
+    assert!(!text.contains("note:"), "{text}");
 }

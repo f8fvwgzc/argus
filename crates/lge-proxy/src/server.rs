@@ -24,7 +24,7 @@ use crate::rules::{
 use crate::session::{Graph, Ledger, Options, PrefixStats, Saved, Session};
 use anyhow::{anyhow, bail, Context, Result};
 use lge_core::{content_hash, outcome, stable_id, Level, UsageRecord};
-use lge_retrieve::{index_repo, unix_now, IndexOptions};
+use lge_retrieve::{unix_now, IndexOptions};
 use lge_store::{GraphStore, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -39,9 +39,21 @@ use tiny_http::{Header, Method, Request, Response};
 const UI: &str = include_str!("ui.html");
 /// How long the first request in a new repository waits for its index.
 const FIRST_INDEX_WAIT: Duration = Duration::from_secs(10);
-/// How long a graph tool call waits for its folder's index before it fails:
-/// below Codex's tool timeout, so the call returns an answer, not a timeout.
-const MCP_INDEX_WAIT: Duration = Duration::from_secs(45);
+/// How long a graph tool call waits for its folder's first index before it
+/// answers that the folder is still being indexed: well below Codex's tool
+/// timeout (60 seconds), also when four calls arrive together.
+const MCP_INDEX_WAIT: Duration = Duration::from_secs(20);
+/// How long a graph tool call waits for the folder's graph while other calls
+/// and requests use it, before it answers that the graph is busy.
+const MCP_LOCK_WAIT: Duration = Duration::from_secs(20);
+/// A graph tool call that took this long is logged with where the time went.
+/// The longest a request someone typed waits for a folder's graph to be
+/// whole again after a change (see `lge_mcp::Server::rebuilding`), before
+/// it is sent without new graph context.
+const REBUILD_WAIT: Duration = Duration::from_secs(30);
+const MCP_SLOW: Duration = Duration::from_secs(5);
+/// Graph tool calls kept for the status page.
+const MCP_CALLS_KEPT: usize = 30;
 /// How long the prompt templates read from disk are used before reading again.
 const TEMPLATES_FRESH: Duration = Duration::from_secs(10);
 /// Rewritten prompts the page shows.
@@ -92,6 +104,10 @@ pub struct Config {
     /// unchanged (always on in the daemon; tests whose first request carries
     /// tool outputs turn it off to exercise the rules).
     pub untouched_copies: bool,
+    /// How long a graph tool call or a request waits for a changed folder to
+    /// be indexed again before it is answered from the graph as it is, while
+    /// the index goes on in the background.
+    pub refresh_wait: Duration,
 }
 
 impl Config {
@@ -106,6 +122,7 @@ impl Config {
             codex_home: None,
             enhance_prompts: true,
             untouched_copies: true,
+            refresh_wait: Duration::from_secs(3),
         }
     }
 }
@@ -477,6 +494,9 @@ struct Repo {
     /// Seconds the last index took (the first index of a worktree decides
     /// whether the first message waits for it).
     index_seconds: Mutex<Option<f64>>,
+    /// The counts of the graph as last read, for a status call that arrives
+    /// while a graph tool call or a request uses the graph.
+    stats: Mutex<Vec<(String, i64)>>,
 }
 
 /// What each rule did in a session, as stored in `UsageRecord.rule_stats`.
@@ -826,6 +846,12 @@ pub struct Daemon {
     /// works in (not one of Codex's background requests), whether or not its
     /// graph is ready: the folder the graph tools answer for.
     last_cwd: Mutex<Option<PathBuf>>,
+    /// The folder a graph tool session last named a file of by its absolute
+    /// path: its later calls are answered from that folder's graph while no
+    /// conversation has said which folder it works in.
+    mcp_folders: Mutex<HashMap<String, PathBuf>>,
+    /// The newest graph tool calls: tool, seconds, outcome. For the status page.
+    mcp_calls: Mutex<VecDeque<Value>>,
     /// The prompt templates, read again from `<data dir>/prompts` at most
     /// every [`TEMPLATES_FRESH`].
     templates: Mutex<Option<(Instant, Arc<crate::enhance::Templates>)>>,
@@ -858,6 +884,38 @@ pub struct Daemon {
 /// A poisoned lock means another request panicked; its data is still the best there is.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The lock when nobody holds it (a poisoned one too), else `None`.
+fn lock_now<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The lock, waited for at most `limit`.
+fn lock_within<T>(m: &Mutex<T>, limit: Duration) -> Option<MutexGuard<'_, T>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(guard) = lock_now(m) {
+            return Some(guard);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What a panic said, for a log line.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string())
 }
 
 fn header(name: &str, value: &str) -> Option<Header> {
@@ -1585,6 +1643,8 @@ impl Daemon {
             settings_error: Mutex::new(settings_error),
             last_repo: Mutex::new(None),
             last_cwd: Mutex::new(None),
+            mcp_folders: Mutex::new(HashMap::new()),
+            mcp_calls: Mutex::new(VecDeque::new()),
             templates: Mutex::new(None),
             prompts: Mutex::new(std::collections::VecDeque::new()),
             tools: Mutex::new(BTreeMap::new()),
@@ -1736,6 +1796,7 @@ impl Daemon {
             state: Mutex::new(RepoState::Indexing),
             bulky: Mutex::new(Vec::new()),
             index_seconds: Mutex::new(None),
+            stats: Mutex::new(Vec::new()),
         });
         if lock(&self.repos).insert(root.clone(), repo.clone()).is_some() {
             // Already known: index again with the existing entry replaced.
@@ -1777,17 +1838,34 @@ impl Daemon {
         let dir = self.graph_dir(root);
         std::fs::create_dir_all(&dir)?;
         crate::graphs::write_root(&dir, root);
-        let store = Store::open(&dir.join("graph.lbug"))?;
+        // The graph of a folder that is added again may still be held for a
+        // moment by a refresh that runs in the background for the old entry.
+        let opened = Instant::now();
+        let store = loop {
+            match Store::open(&dir.join("graph.lbug")) {
+                Ok(store) => break store,
+                Err(e) if format!("{e:#}").contains("already open") && opened.elapsed() < Duration::from_secs(60) => {
+                    std::thread::sleep(Duration::from_millis(200))
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let index = IndexOptions {
             service_depth: guess_service_depth(root),
             ..IndexOptions::default()
         };
-        index_repo(&store, root, &index)?;
+        // The tree is looked at before the index reads it: a file that
+        // changes while the index runs is then indexed by the first check.
+        let (_, seen) = lge_retrieve::index_repo_fresh(&store, root, &index)?;
         // Recent commits and merged pull requests, as facts linked to their files.
         let _ = lge_memory::ingest_repo_history(&store, root, lge_retrieve::unix_now());
         let _ = lge_memory::export_pages(&store, &dir.join("pages"));
         let mut server = lge_mcp::Server::new(Box::new(store), root, index);
         server.pages_dir = Some(dir.join("pages"));
+        // A changed folder is indexed again beside the calls, which wait for
+        // it only this long; the index above is the first check.
+        server.refresh_wait = Some(self.cfg.refresh_wait);
+        server.set_fresh(seen);
         Ok(server)
     }
 
@@ -2118,11 +2196,42 @@ impl Daemon {
                     }
                     c.repo = Some(repo.root.clone());
                     let mut state = lock(&repo.state);
+                    if !again && !is_background {
+                        // The index is brought up to date beside the calls.
+                        // While that run writes, the graph is not whole (a
+                        // changed file's symbols have no edges yet), and
+                        // context read from it would stay in the
+                        // conversation: the request waits for the graph,
+                        // without holding it from the graph tools.
+                        let deadline = Instant::now() + REBUILD_WAIT;
+                        loop {
+                            let rebuilding = match &mut *state {
+                                RepoState::Ready(server) => {
+                                    let _ = server.freshen_unhurried();
+                                    server.rebuilding()
+                                }
+                                _ => false,
+                            };
+                            if !rebuilding || Instant::now() >= deadline {
+                                break;
+                            }
+                            drop(state);
+                            std::thread::sleep(Duration::from_millis(100));
+                            state = lock(&repo.state);
+                        }
+                    }
                     match &mut *state {
+                        // A graph that is still being rebuilt (the wait above
+                        // ran out, or this request did not wait) is not read:
+                        // the request goes as for a folder without a graph.
+                        RepoState::Ready(server) if server.rebuilding() => {
+                            seen = transform(&mut value, &mut c.session, None, &options);
+                        }
                         RepoState::Ready(server) => {
-                            if !again && !is_background {
-                                let _ = server.freshen();
-                                // New commits since the last request (Codex may have committed, a PR may have been merged).
+                            // New commits since the last request (Codex may
+                            // have committed, a PR may have been merged); a
+                            // refresh that is running reads them itself.
+                            if !again && !is_background && !server.refreshing() {
                                 let _ = lge_memory::ingest_repo_history(
                                     server.store(),
                                     server.root(),
@@ -2820,28 +2929,157 @@ impl Daemon {
     }
 
     /// The folder a graph tool call answers for: the one named in the URL,
-    /// else the registered folder that holds the working folder of the newest
-    /// conversation (ready or still being indexed: the call waits for it), else
-    /// the folder of the newest answered request, else the only folder.
-    fn mcp_repo(&self, query: &str) -> Option<Arc<Repo>> {
+    /// else the registered folder that holds a file the call names by its
+    /// absolute path (for that call), else the registered folder that holds
+    /// the working folder of the newest conversation (ready or still being
+    /// indexed: the call waits for it), else the folder the session last
+    /// named a file of, else the folder of the newest answered request, else
+    /// the only folder.
+    fn mcp_repo(&self, query: &str, session: Option<&str>, message: &Value) -> Option<Arc<Repo>> {
+        let holding = |path: &Path| {
+            lock(&self.repos)
+                .iter()
+                .filter(|(root, _)| path.starts_with(root))
+                .max_by_key(|(root, _)| root.as_os_str().len())
+                .map(|(_, r)| r.clone())
+        };
         let named = query_value(query, "repo").map(PathBuf::from);
         if named.is_none() {
-            if let Some(cwd) = lock(&self.last_cwd).clone() {
-                let holding = lock(&self.repos)
-                    .iter()
-                    .filter(|(root, _)| cwd.starts_with(root))
-                    .max_by_key(|(root, _)| root.as_os_str().len())
-                    .map(|(_, r)| r.clone());
-                if holding.is_some() {
-                    return holding;
+            let mut paths: Vec<PathBuf> = Vec::new();
+            let calls: Vec<&Value> = match message {
+                Value::Array(batch) => batch.iter().collect(),
+                single => vec![single],
+            };
+            for m in calls {
+                if m.get("method").and_then(Value::as_str) != Some("tools/call") {
+                    continue;
                 }
+                let args = lge_mcp::arguments(m.get("params").unwrap_or(&Value::Null));
+                let values: Vec<&Value> = match &args {
+                    Value::Object(o) => o.values().collect(),
+                    other => vec![other],
+                };
+                for v in values {
+                    let texts: Vec<&str> = match v {
+                        Value::String(s) => vec![s.as_str()],
+                        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+                        _ => Vec::new(),
+                    };
+                    paths.extend(
+                        texts
+                            .into_iter()
+                            .map(|t| PathBuf::from(t.trim()))
+                            .filter(|p| p.is_absolute()),
+                    );
+                }
+            }
+            // A path decides for the call that names it. One call that reads
+            // a file of another folder (a sibling checkout) must not move the
+            // session there: its later calls go by the working folder again.
+            if let Some(repo) = paths.iter().find_map(|p| holding(p)) {
+                if let Some(id) = session {
+                    let mut folders = lock(&self.mcp_folders);
+                    if folders.len() >= 512 {
+                        folders.clear();
+                    }
+                    folders.insert(id.to_string(), repo.root.clone());
+                }
+                return Some(repo);
+            }
+            if let Some(repo) = lock(&self.last_cwd).clone().and_then(|cwd| holding(&cwd)) {
+                return Some(repo);
+            }
+            // No conversation has said where it works (the daemon was
+            // restarted, say): the folder the session last named a file of.
+            let remembered = session.and_then(|id| lock(&self.mcp_folders).get(id).cloned());
+            if let Some(repo) = remembered.and_then(|root| lock(&self.repos).get(&root).cloned()) {
+                return Some(repo);
             }
         }
         let root = named.or_else(|| lock(&self.last_repo).clone()).or_else(|| {
             let repos = lock(&self.repos);
             (repos.len() == 1).then(|| repos.keys().next().cloned()).flatten()
         })?;
-        lock(&self.repos).get(&root).cloned()
+        let found = lock(&self.repos).get(&root).cloned();
+        found
+    }
+
+    /// Answer one graph tool call from the graph of `repo`. Every way this
+    /// can go without the graph (no folder, a folder still being indexed or
+    /// that could not be, a graph other calls keep busy) is an answer that
+    /// says so, not an error: the client's turn goes on, and the model knows
+    /// to ask again or to read the files. `waited` is the time spent waiting
+    /// for the folder, before the tool ran.
+    fn mcp_call(
+        &self,
+        repo: Option<&Arc<Repo>>,
+        asked: Option<&str>,
+        session: Option<&str>,
+        name: &str,
+        args: &Value,
+        waited: &mut Duration,
+    ) -> Result<String> {
+        let started = Instant::now();
+        let Some(repo) = repo else {
+            let folder = match asked {
+                Some(asked) => asked.to_string(),
+                None => lock(&self.last_cwd)
+                    .clone()
+                    .map_or("the working folder".to_string(), |c| c.display().to_string()),
+            };
+            return Ok(format!(
+                "No indexed folder holds {folder}, so the graph has no answer yet. A folder is indexed the first time Codex works in a git repository in it (or add it on the lge page); ask again in a minute, and read the files for this step.\n"
+            ));
+        };
+        // A folder still being indexed: wait for it rather than fail.
+        let indexing = || lock_now(&repo.state).is_some_and(|s| matches!(*s, RepoState::Indexing));
+        let deadline = started + MCP_INDEX_WAIT;
+        while indexing() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if indexing() {
+            // Its first index is not ready yet: answer from another
+            // checkout's graph (the newest folder answered from), and say so.
+            let other = lock(&self.last_repo).clone().filter(|r| *r != repo.root);
+            let other = other.and_then(|r| lock(&self.repos).get(&r).cloned());
+            if let Some(other) = other {
+                if let Some(mut state) = lock_within(&other.state, Duration::from_secs(5)) {
+                    if let RepoState::Ready(server) = &mut *state {
+                        *waited = started.elapsed();
+                        server.set_cwd(lock(&self.last_cwd).clone());
+                        let answer = server.call_in(session, name, args)?;
+                        return Ok(format!(
+                            "note: {} is still being indexed; this answer comes from the graph of {} (another checkout, maybe another branch).\n{answer}",
+                            repo.root.display(),
+                            other.root.display()
+                        ));
+                    }
+                }
+            }
+        }
+        let state = lock_within(&repo.state, MCP_LOCK_WAIT);
+        *waited = started.elapsed();
+        let Some(mut state) = state else {
+            return Ok(format!(
+                "The graph of {} is busy with other calls and did not come free in {} seconds, so nothing was looked up. Ask again in a moment, one call at a time, or read the files for this step.\n",
+                repo.root.display(),
+                MCP_LOCK_WAIT.as_secs()
+            ));
+        };
+        match &mut *state {
+            RepoState::Ready(server) => {
+                server.set_cwd(lock(&self.last_cwd).clone());
+                server.call_in(session, name, args)
+            }
+            RepoState::Indexing => Ok(format!(
+                "{} is still being indexed (a large folder takes a few minutes the first time), so the graph has no answer yet. Ask again shortly, and read the files for this step.\n",
+                repo.root.display()
+            )),
+            RepoState::Failed(e) => Ok(format!(
+                "{} could not be indexed, so its graph has no answer: {e}. Remove the folder on the lge page and add it again; read the files for this step.\n",
+                repo.root.display()
+            )),
+        }
     }
 
     fn mcp(&self, mut request: Request) {
@@ -2850,12 +3088,15 @@ impl Daemon {
             let _ = request.respond(Response::empty(405));
             return;
         }
-        let (_, query) = split_url(request.url());
-        let repo = self.mcp_repo(query);
+        let url = request.url().to_string();
+        let (_, query) = split_url(&url);
+        let asked = query_value(query, "repo");
         // Streamable HTTP sessions: an id is given with the answer to
         // `initialize` and sent back by the client with every later request.
         // What a session received (source, answers) is remembered per id, so
         // one Codex session is never told it already has what another got.
+        // An id this daemon did not give (one from before a restart) is
+        // taken as it is.
         let mut session = request
             .headers()
             .iter()
@@ -2878,6 +3119,13 @@ impl Daemon {
                 &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "invalid JSON" } }),
             );
         };
+        if message.as_array().is_some_and(Vec::is_empty) {
+            return respond_json(
+                request,
+                200,
+                &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "an empty batch" } }),
+            );
+        }
         let initialize = |m: &Value| m.get("method").and_then(Value::as_str) == Some("initialize");
         let initializing = match &message {
             Value::Array(batch) => batch.iter().any(initialize),
@@ -2887,73 +3135,60 @@ impl Daemon {
         if issued.is_some() {
             session = issued.clone();
         }
+        let repo = self.mcp_repo(query, session.as_deref(), &message);
+        let folder = repo
+            .as_ref()
+            .map_or("(no folder)".to_string(), |r| r.root.display().to_string());
+        // The calls of this message, to take back what they are remembered
+        // by when the answer cannot be delivered.
+        let mut made: Vec<(String, Value, Duration)> = Vec::new();
         let mut call = |name: &str, args: &Value| -> Result<String> {
             let started = Instant::now();
-            let answer = (|| {
-                let Some(repo) = &repo else {
-                    let cwd = lock(&self.last_cwd).clone();
-                    bail!(
-                        "no indexed folder holds {}; it is indexed the first time Codex works in a git repository (or add it on the lge page); try again in a minute",
-                        cwd.map_or("the working folder".to_string(), |c| c.display().to_string())
-                    )
-                };
-                // A folder still being indexed: wait for it rather than fail.
-                if matches!(*lock(&repo.state), RepoState::Indexing) {
-                    let deadline = Instant::now() + MCP_INDEX_WAIT;
-                    while matches!(*lock(&repo.state), RepoState::Indexing) && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                }
-                let still_indexing = matches!(*lock(&repo.state), RepoState::Indexing);
-                if still_indexing {
-                    // Its first index is not ready yet: answer from another
-                    // checkout's graph (the newest folder answered from), and say so.
-                    let other = lock(&self.last_repo)
-                        .clone()
-                        .filter(|r| *r != repo.root)
-                        .and_then(|r| lock(&self.repos).get(&r).cloned());
-                    if let Some(other) = other {
-                        let mut state = lock(&other.state);
-                        if let RepoState::Ready(server) = &mut *state {
-                            let answer = {
-                                server.set_cwd(lock(&self.last_cwd).clone());
-                                server.call_in(session.as_deref(), name, args)
-                            }?;
-                            return Ok(format!(
-                                "note: {} is still being indexed; this answer comes from the graph of {} (another checkout, maybe another branch).\n{answer}",
-                                repo.root.display(),
-                                other.root.display()
-                            ));
-                        }
-                    }
-                }
-                let mut state = lock(&repo.state);
-                match &mut *state {
-                    RepoState::Ready(server) => {
-                                server.set_cwd(lock(&self.last_cwd).clone());
-                                server.call_in(session.as_deref(), name, args)
-                            },
-                    RepoState::Indexing => bail!(
-                        "{} is still being indexed (a large repository takes a few minutes the first time); try again shortly",
-                        repo.root.display()
-                    ),
-                    RepoState::Failed(e) => bail!("{} could not be indexed: {e}", repo.root.display()),
-                }
-            })();
+            let mut waited = Duration::ZERO;
+            // A panic in a tool is an answered error with its reason in the
+            // log, not a connection closed without a word.
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.mcp_call(
+                    repo.as_ref(),
+                    asked.as_deref(),
+                    session.as_deref(),
+                    name,
+                    args,
+                    &mut waited,
+                )
+            }))
+            .unwrap_or_else(|panic| Err(anyhow!("internal error in {name}: {}", panic_text(panic.as_ref()))));
             let took = started.elapsed();
-            let folder = repo
-                .as_ref()
-                .map_or("(no folder)".to_string(), |r| r.root.display().to_string());
+            made.push((name.to_string(), args.clone(), took));
             match &answer {
                 Err(e) => eprintln!(
-                    "lge: graph tool {name} in {folder} failed after {:.1}s: {e:#}",
-                    took.as_secs_f64()
+                    "lge: graph tool {name} in {folder} failed after {:.1}s ({}): {e:#}",
+                    took.as_secs_f64(),
+                    lge_mcp::shape(args)
                 ),
-                Ok(_) if took > Duration::from_secs(10) => {
-                    eprintln!("lge: graph tool {name} in {folder} took {:.1}s", took.as_secs_f64())
-                }
+                Ok(_) if took > MCP_SLOW => eprintln!(
+                    "lge: graph tool {name} in {folder} took {:.1}s ({:.1}s of it waiting for the folder's graph)",
+                    took.as_secs_f64(),
+                    waited.as_secs_f64()
+                ),
                 Ok(_) => {}
             }
+            let mut calls = lock(&self.mcp_calls);
+            if calls.len() >= MCP_CALLS_KEPT {
+                calls.pop_front();
+            }
+            calls.push_back(json!({
+                "at": self.now(),
+                "tool": name,
+                "folder": folder,
+                "seconds": (took.as_secs_f64() * 10.0).round() / 10.0,
+                "waited": (waited.as_secs_f64() * 10.0).round() / 10.0,
+                "arguments": lge_mcp::shape(args),
+                "outcome": match &answer {
+                    Ok(_) => "answered".to_string(),
+                    Err(e) => format!("failed: {e:#}"),
+                },
+            }));
             answer
         };
         let answer = match &message {
@@ -2963,7 +3198,7 @@ impl Daemon {
             }
             single => lge_mcp::reply(single, &mut call),
         };
-        match answer {
+        let delivered = match answer {
             Some(v) => {
                 let mut response = Response::from_string(v.to_string()).with_status_code(200);
                 if let Some(h) = header("Content-Type", "application/json") {
@@ -2972,10 +3207,35 @@ impl Daemon {
                 if let Some(h) = issued.as_deref().and_then(|id| header("Mcp-Session-Id", id)) {
                     response = response.with_header(h);
                 }
-                let _ = request.respond(response);
+                request.respond(response)
             }
-            None => {
-                let _ = request.respond(Response::empty(202));
+            None => request.respond(Response::empty(202)),
+        };
+        // The client had gone (its own time limit, a cancelled turn): it
+        // shows the call as failed, and never saw the answer. Say so in the
+        // log, and do not point the same call to "the answer you have".
+        if let Err(e) = delivered {
+            for (name, _, took) in &made {
+                eprintln!(
+                    "lge: graph tool {name} in {folder}: the client had gone when the answer was ready after {:.1}s ({e})",
+                    took.as_secs_f64()
+                );
+                if let Some(entry) = lock(&self.mcp_calls)
+                    .iter_mut()
+                    .rev()
+                    .find(|c| c["tool"] == name.as_str())
+                {
+                    entry["outcome"] = json!("answered, but the client had gone");
+                }
+            }
+            if let Some(repo) = repo.as_ref().filter(|_| !made.is_empty()) {
+                if let Some(mut state) = lock_within(&repo.state, Duration::from_secs(2)) {
+                    if let RepoState::Ready(server) = &mut *state {
+                        for (name, args, _) in &made {
+                            server.forget(session.as_deref(), name, args);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2983,8 +3243,10 @@ impl Daemon {
     // ---- the page and its API ----------------------------------------------
 
     fn repo_json(&self, repo: &Repo) -> Value {
-        let state = lock(&repo.state);
-        let (word, detail, stats) = match &*state {
+        // A graph that a call or a request is using is not waited for: only
+        // a ready folder is held that long, and its last counts are shown.
+        let state = lock_now(&repo.state);
+        let (word, detail, stats) = match state.as_deref() {
             // Deleted or moved since it was added: its graph is stale, and no
             // request can come from it any more.
             _ if !repo.root.is_dir() => (
@@ -2992,10 +3254,16 @@ impl Daemon {
                 "The folder no longer exists (deleted or moved). Remove it from the list.".to_string(),
                 Vec::new(),
             ),
-            RepoState::Indexing => ("indexing", String::new(), Vec::new()),
-            RepoState::Failed(e) => ("failed", e.clone(), Vec::new()),
-            RepoState::Ready(server) => ("ready", String::new(), server.store().stats().unwrap_or_default()),
+            None => ("ready", String::new(), lock(&repo.stats).clone()),
+            Some(RepoState::Indexing) => ("indexing", String::new(), Vec::new()),
+            Some(RepoState::Failed(e)) => ("failed", e.clone(), Vec::new()),
+            Some(RepoState::Ready(server)) => {
+                let stats = server.store().stats().unwrap_or_default();
+                *lock(&repo.stats) = stats.clone();
+                ("ready", String::new(), stats)
+            }
         };
+        drop(state);
         let stat = |k: &str| stats.iter().find(|(n, _)| n == k).map(|(_, v)| *v).unwrap_or(0);
         let bulky: Vec<Value> = lock(&repo.bulky)
             .iter()
@@ -3153,7 +3421,11 @@ impl Daemon {
     }
 
     fn status(&self) -> Value {
-        let repos: Vec<Value> = lock(&self.repos).values().map(|r| self.repo_json(r)).collect();
+        // The list is copied first: reading a folder's state can wait for a
+        // call that uses its graph, and nothing else may wait for the list
+        // meanwhile (every graph tool message and request reads it).
+        let listed: Vec<Arc<Repo>> = lock(&self.repos).values().cloned().collect();
+        let repos: Vec<Value> = listed.iter().map(|r| self.repo_json(r)).collect();
         let mut records = self.usage.list_usage(0).unwrap_or_else(|e| {
             eprintln!("lge: the usage log could not be read: {e:#}");
             Vec::new()
@@ -3466,6 +3738,8 @@ impl Daemon {
             "settings": settings,
             "settings_error": *lock(&self.settings_error),
             "repos": repos,
+            // The newest graph tool calls, for telling a slow call from a failed one.
+            "graph_calls": lock(&self.mcp_calls).iter().cloned().collect::<Vec<Value>>(),
             "graphs": self.graphs_json(),
             "stored_records": records.len(),
             "modes": modes,
@@ -3844,6 +4118,33 @@ fn browse_listing(path: Option<&str>, workspaces: &[PathBuf], home: Option<&Path
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_busy_or_poisoned_lock_never_holds_a_graph_call_for_long() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        let m = Arc::new(Mutex::new(1));
+        // Held by another call: not waited for past the limit, then given.
+        let held = m.lock().unwrap();
+        assert!(super::lock_now(&m).is_none());
+        let started = Instant::now();
+        assert!(super::lock_within(&m, Duration::from_millis(60)).is_none());
+        assert!(started.elapsed() >= Duration::from_millis(60) && started.elapsed() < Duration::from_secs(5));
+        drop(held);
+        assert_eq!(super::lock_within(&m, Duration::ZERO).map(|g| *g), Some(1));
+        // A call that panicked while it held the lock does not fail the next ones.
+        let other = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = other.lock().unwrap();
+            panic!("a tool panicked");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(super::lock_now(&m).map(|g| *g), Some(1));
+        assert_eq!(super::lock_within(&m, Duration::from_millis(10)).map(|g| *g), Some(1));
+        let caught = std::panic::catch_unwind(|| panic!("slice index out of range")).unwrap_err();
+        assert_eq!(super::panic_text(caught.as_ref()), "slice index out of range");
+    }
+
     #[test]
     fn a_background_session_stored_before_the_upgrade_keeps_its_counts_when_more_requests_are_added() {
         let mut monitor = MonitorJson {

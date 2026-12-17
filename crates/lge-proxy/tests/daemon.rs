@@ -231,6 +231,8 @@ fn config(dir: &Path, repo: &Path, provider_port: u16) -> Config {
     cfg.enhance_prompts = false;
     // Their first requests carry tool outputs, to exercise the rules.
     cfg.untouched_copies = false;
+    // These tests read a changed file's graph right after the change.
+    cfg.refresh_wait = Duration::from_secs(120);
     cfg
 }
 
@@ -4287,4 +4289,194 @@ fn the_page_says_when_cached_counts_cover_fewer_input_tokens_and_shows_no_estima
     assert!(page.contains("b.cached_basis_tokens < b.request_input_tokens"));
     assert!(page.contains("input tokens</span>"));
     assert!(page.contains("c.delta_pct == null ? `At ${n(c.limit)}: no estimate.`"));
+}
+
+#[test]
+fn a_graph_tool_call_is_answered_whatever_its_shape_and_from_the_folder_it_names() {
+    let r = start();
+    let other = r.repo.parent().unwrap().join("billing");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(
+        other.join("invoices.py"),
+        "def total_due(invoice):\n    return invoice.amount\n",
+    )
+    .unwrap();
+    let other = other.canonicalize().unwrap();
+    r.api("/lge/api/repos", &json!({ "path": r.repo.to_string_lossy() }));
+    r.api("/lge/api/repos", &json!({ "path": other.to_string_lossy() }));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = r.json("/lge/api/status");
+        let repos = status["repos"].as_array().unwrap();
+        if repos.len() == 2 && repos.iter().all(|x| x["state"] == "ready") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not ready: {status}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The newest request someone typed came from the shop.
+    r.send_with(&request_body(&r.repo.join("orders_api"), "fg-shop", ABOUT_ROUTES), &[]);
+
+    let post = |path: &str, session: Option<&str>, message: Value| -> (Vec<(String, String)>, Value) {
+        let mut headers = vec![
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+        ];
+        if let Some(id) = session {
+            headers.push(("mcp-session-id", id));
+        }
+        let (status, headers, body) = r.post(path, message.to_string().as_bytes(), &headers);
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        (headers, serde_json::from_slice(&body).unwrap())
+    };
+    let call = |path: &str, session: Option<&str>, name: &str, arguments: Value| -> (String, bool) {
+        let (_, answer) = post(
+            path,
+            session,
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": name, "arguments": arguments } }),
+        );
+        let result = &answer["result"];
+        (
+            result["content"][0]["text"].as_str().unwrap_or("").to_string(),
+            result["isError"].as_bool().unwrap_or(true),
+        )
+    };
+    let (headers, _) = post(
+        "/mcp",
+        None,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }),
+    );
+    let session = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id"))
+        .map(|(_, v)| v.clone())
+        .expect("a session id");
+    let session = Some(session.as_str());
+
+    // Other names for the argument, the server's name in front of the
+    // tool's, the arguments as a JSON string: answered, not failed.
+    let (text, err) = call(
+        "/mcp",
+        session,
+        "local_graph.analyze_change_impact",
+        json!({ "file": "orders_api/repo.py" }),
+    );
+    assert!(!err && text.starts_with("# Impact of changing"), "{text}");
+    let (text, err) = call(
+        "/mcp",
+        session,
+        "search_code_context",
+        json!("{\"query\":\"where is create_order\"}"),
+    );
+    assert!(!err && text.contains("orders_api"), "{text}");
+    let (text, err) = call("/mcp", session, "analyze_change_impact", json!({ "budget": 900 }));
+    assert!(!err && text.contains("needs `target`"), "{text}");
+
+    // A file named by its absolute path decides the folder for that call.
+    // The session's later calls go by the working folder again: one look at
+    // a file of another folder does not move the session there.
+    let (text, err) = call(
+        "/mcp",
+        session,
+        "get_file_outline",
+        json!({ "path": other.join("invoices.py").to_string_lossy() }),
+    );
+    assert!(!err && text.starts_with("invoices.py: "), "{text}");
+    let (text, err) = call("/mcp", session, "search_symbols", json!({ "name": "total_due" }));
+    assert!(!err && !text.contains("invoices.total_due"), "{text}");
+    let (text, err) = call(
+        "/mcp",
+        session,
+        "analyze_change_impact",
+        json!({ "target": "orders_api/routes.py" }),
+    );
+    assert!(!err && text.starts_with("# Impact of changing"), "{text}");
+    // A session that named no file is answered for the newest request's folder.
+    let (text, err) = call("/mcp", None, "analyze_change_impact", json!({ "target": "total_due" }));
+    assert!(
+        !err && text.contains(&format!("Nothing in the graph of {}", r.repo.display())),
+        "{text}"
+    );
+
+    // A folder that is not indexed is an answer that names it.
+    let (text, err) = call(
+        "/mcp?repo=/nowhere/at/all",
+        session,
+        "search_symbols",
+        json!({ "query": "x" }),
+    );
+    assert!(
+        !err && text.starts_with("No indexed folder holds /nowhere/at/all"),
+        "{text}"
+    );
+    // An empty batch and an optional method are answered at once.
+    let (_, answer) = post("/mcp", session, json!([]));
+    assert_eq!(answer["error"]["code"], -32600, "{answer}");
+    let (_, answer) = post(
+        "/mcp",
+        Some("a-session-of-before-a-restart"),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/templates/list" }),
+    );
+    assert_eq!(answer["result"]["resourceTemplates"], json!([]), "{answer}");
+
+    // The status page lists the calls: tool, time, the shape of the
+    // arguments (never their values) and how each ended.
+    let status = r.json("/lge/api/status");
+    let calls = status["graph_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 8, "{calls:?}");
+    assert_eq!(calls[0]["tool"], "analyze_change_impact");
+    assert_eq!(calls[0]["arguments"], "file: string");
+    assert_eq!(calls[0]["outcome"], "answered");
+    assert_eq!(calls[0]["folder"], r.repo.to_string_lossy().as_ref());
+    assert_eq!(calls[3]["folder"], other.to_string_lossy().as_ref());
+    assert!(calls
+        .iter()
+        .all(|c| c["seconds"].is_number() && c["waited"].is_number()));
+    assert!(!status.to_string().contains("where is create_order"));
+}
+
+#[test]
+fn a_changed_file_is_indexed_beside_the_calls_when_the_wait_for_it_is_short() {
+    // No wait at all for the index: every call answers from the graph as it is.
+    let r = start_tuned(provider(), |_| {}, |cfg| cfg.refresh_wait = Duration::ZERO);
+    r.add_repo();
+    let call = |name: &str, arguments: Value| -> (String, bool) {
+        let (status, _, body) = r.post(
+            "/mcp",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
+                .to_string()
+                .as_bytes(),
+            &[("content-type", "application/json")],
+        );
+        assert_eq!(status, 200);
+        let answer: Value = serde_json::from_slice(&body).unwrap();
+        (
+            answer["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            answer["result"]["isError"].as_bool().unwrap_or(true),
+        )
+    };
+    let (text, err) = call("search_symbols", json!({ "query": "quibble_zephyr" }));
+    assert!(!err && !text.contains("orders_api.routes.quibble_zephyr"), "{text}");
+    let file = r.repo.join("orders_api/routes.py");
+    let mut source = std::fs::read_to_string(&file).unwrap();
+    source.push_str("\n\ndef quibble_zephyr(order_id):\n    return find_order(order_id)\n");
+    std::fs::write(&file, source).unwrap();
+    // The index catches up in the background; no call fails or waits for it,
+    // and the status page answers meanwhile.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let started = Instant::now();
+        let (text, err) = call("search_symbols", json!({ "query": "quibble_zephyr" }));
+        assert!(!err, "{text}");
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+        assert_eq!(r.json("/lge/api/status")["repos"][0]["state"], "ready");
+        if text.contains("orders_api.routes.quibble_zephyr") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never indexed: {text}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

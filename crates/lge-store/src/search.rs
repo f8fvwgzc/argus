@@ -119,7 +119,16 @@ pub(crate) fn search_in(
             }
         }
     }
-    search_substring(conn, &words, service, limit)
+    search_substring(conn, fallback_words(&words), service, limit)
+}
+
+/// Words the substring fallback looks for at most. It reads the whole symbol
+/// table once per word, so a pasted page of text must not cost a scan per
+/// word of it: the first words of a question say what it is about.
+pub(crate) const MAX_FALLBACK_WORDS: usize = 12;
+
+fn fallback_words(words: &[String]) -> &[String] {
+    &words[..words.len().min(MAX_FALLBACK_WORDS)]
 }
 
 /// The condition both backends share: real symbols, of one service when one is asked for.
@@ -242,4 +251,23 @@ pub(crate) fn find_prefix(conn: &Connection, prefix: &str, limit: usize) -> Resu
 
 fn sort_by_name(hits: &mut [Hit]) {
     hits.sort_by(|a, b| (&a.qualified_name, &a.file_path, &a.id).cmp(&(&b.qualified_name, &b.file_path, &b.id)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fallback_scans_for_a_bounded_number_of_words() {
+        // A pasted page: hundreds of words, each of which would be one scan of the symbol table.
+        let page: String = (0..400).map(|i| format!("word{i} ")).collect();
+        let words = query_words(&page);
+        assert!(words.len() >= 400);
+        let searched = fallback_words(&words);
+        assert_eq!(searched.len(), MAX_FALLBACK_WORDS);
+        assert_eq!(searched[0], "word0", "the first words are the ones kept");
+        // A short question is searched whole.
+        let short = query_words("create order payload");
+        assert_eq!(fallback_words(&short), short.as_slice());
+    }
 }

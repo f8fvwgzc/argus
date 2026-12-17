@@ -11,20 +11,22 @@
 //! commit. The server process owns the database: before answering it re-indexes
 //! a working tree that changed.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use lge_core::{content_hash, NodeLabel, NodeRec};
 use lge_memory::{recall, refresh_pages, retain, search_pages, Outcome, RecallOptions, RetainInput};
 use lge_retrieve::budget::{count, truncate_lines, DEFAULT_TOOL_BUDGET};
 use lge_retrieve::{
-    architecture, commit_line, dependencies, evidence_pack, impact, refresh_if_stale, render_deps, render_impact,
+    architecture, commit_line, dependencies, evidence_pack, impact, refresh_if_stale_with, render_deps, render_impact,
     render_trace, repo_map, resolve_targets, trace, unix_now, Freshness, IndexOptions, PackOptions, WalkOptions,
 };
 use lge_store::GraphStore;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Told to the client at `initialize`. Short on purpose: it is part of every
 /// session's prompt.
@@ -58,6 +60,84 @@ const SKIP_DIRS: [&str; 12] = [
 ];
 /// Default for [`Server::fresh_for`].
 const FRESH_FOR: Duration = Duration::from_millis(250);
+/// Default for [`Server::listing_for`].
+const LISTING_FOR: Duration = Duration::from_secs(20);
+/// The longest one call reads files for lines that name a file.
+const MENTIONS_TIME: Duration = Duration::from_millis(1500);
+/// Characters of a question that are searched: the rest of a pasted page
+/// adds search time and no better starting points.
+const MAX_QUESTION_CHARS: usize = 1500;
+/// Targets of one call that are looked up; a folder gives the symbols of this many files.
+const MAX_TARGETS: usize = 8;
+const MAX_FOLDER_FILES: usize = 30;
+
+// The names a model gives the one thing each tool needs. The first is the
+// published one; the others are what the same idea is called in the other
+// tools and in other agents' tools, accepted so a slip is not a failed call.
+const QUESTION: &[&str] = &[
+    "question",
+    "query",
+    "q",
+    "text",
+    "prompt",
+    "task",
+    "description",
+    "input",
+];
+const TARGET: &[&str] = &[
+    "target",
+    "file",
+    "path",
+    "file_path",
+    "symbol",
+    "name",
+    "targets",
+    "files",
+    "symbols",
+    "paths",
+    "names",
+    "filename",
+];
+const SYMBOL: &[&str] = &[
+    "symbol",
+    "target",
+    "name",
+    "endpoint",
+    "function",
+    "symbols",
+    "qualified_name",
+    "query",
+];
+const QUERY: &[&str] = &[
+    "query", "q", "question", "name", "symbol", "pattern", "text", "search", "keyword",
+];
+const FILE: &[&str] = &["file", "path", "file_path", "filename", "target", "files"];
+const FACT: &[&str] = &["text", "fact", "content", "memory", "statement", "note"];
+const BUDGET: &[&str] = &["budget", "max_tokens", "token_budget", "tokens"];
+/// Arguments that never hold the thing a tool is asked about.
+const OPTIONS: &[&str] = &[
+    "budget",
+    "max_tokens",
+    "token_budget",
+    "tokens",
+    "service",
+    "direction",
+    "max_depth",
+    "depth",
+    "limit",
+    "max_results",
+    "top_k",
+    "kind",
+    "key",
+    "tags",
+    "start_line",
+    "end_line",
+    "start",
+    "end",
+    "line",
+    "lines",
+    "range",
+];
 /// MCP sessions remembered at once; the oldest is forgotten first.
 const MAX_SESSIONS: usize = 64;
 /// Answers remembered per session for [`Server::dedup`].
@@ -81,8 +161,11 @@ pub struct ToolDef {
     pub input_schema: Value,
 }
 
+/// Extra properties are allowed: the server ignores what it does not know, and
+/// a client that checks arguments against the schema must not refuse a call
+/// for one.
 fn schema(properties: Value, required: &[&str]) -> Value {
-    json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
+    json!({ "type": "object", "properties": properties, "required": required })
 }
 
 /// The tools, in the order they are listed to the client. Descriptions are one
@@ -94,7 +177,7 @@ pub fn tools() -> Vec<ToolDef> {
             name: "search_code_context",
             description: "Ranked code context for a task or question: starting symbols with source, what they use, what uses them, tests.",
             input_schema: schema(
-                json!({ "question": { "type": "string" }, "service": { "type": "string", "description": "Restrict to one service" }, "budget": budget }),
+                json!({ "question": { "type": "string", "description": "The task, in words or names" }, "service": { "type": "string", "description": "Restrict to one service" }, "budget": budget }),
                 &["question"],
             ),
         },
@@ -119,7 +202,7 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "find_dependencies",
             description: "Direct upstream and downstream edges of a symbol, file, service, endpoint, table or queue, with provenance.",
-            input_schema: schema(json!({ "target": { "type": "string" }, "budget": budget }), &["target"]),
+            input_schema: schema(json!({ "target": { "type": "string", "description": "Symbol, file path or service" }, "budget": budget }), &["target"]),
         },
         ToolDef {
             name: "get_relevant_source",
@@ -144,7 +227,7 @@ pub fn tools() -> Vec<ToolDef> {
             name: "search_symbols",
             description: "Symbols whose name matches a word or part of a name, with file and lines.",
             input_schema: schema(
-                json!({ "query": { "type": "string" }, "limit": { "type": "integer", "minimum": 1, "maximum": 50 } }),
+                json!({ "query": { "type": "string", "description": "Name or part of one" }, "limit": { "type": "integer", "minimum": 1, "maximum": 50 } }),
                 &["query"],
             ),
         },
@@ -180,6 +263,10 @@ pub fn tools() -> Vec<ToolDef> {
 pub fn reply(message: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<String>) -> Option<Value> {
     let id = message.get("id").cloned();
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+    // A response of the client (to a request this server never sends) is not answered.
+    if method.is_empty() && (message.get("result").is_some() || message.get("error").is_some()) {
+        return None;
+    }
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let reply = |result: Value| {
         id.clone()
@@ -214,8 +301,8 @@ pub fn reply(message: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<Strin
             reply(json!({ "tools": list }))
         }
         "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let name = tool_name(params.get("name").and_then(Value::as_str).unwrap_or(""));
+            let args = arguments(&params);
             let (text, is_error) = match call(&name, &args) {
                 Ok(text) => (text, false),
                 Err(e) => (format!("error: {e}\n"), true),
@@ -223,7 +310,9 @@ pub fn reply(message: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<Strin
             reply(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
         }
         "resources/list" => reply(json!({ "resources": [] })),
+        "resources/templates/list" => reply(json!({ "resourceTemplates": [] })),
         "prompts/list" => reply(json!({ "prompts": [] })),
+        "logging/setLevel" => reply(json!({})),
         // A notification gets no answer, whatever it is.
         _ if id.is_none() => None,
         "" => fail(-32600, "not a JSON-RPC request".to_string()),
@@ -231,11 +320,94 @@ pub fn reply(message: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<Strin
     }
 }
 
+/// The tool a client means by `raw`: its name, also when it comes with the
+/// server's name in front (`local_graph.search_code_context`,
+/// `mcp__local_graph__search_code_context`), in other case or with dashes.
+/// A name that is no tool is returned as it came. `retain_memory` writes, so
+/// it is run only under its own name or with a server's name in front, never
+/// for a longer name that merely ends in it.
+pub fn tool_name(raw: &str) -> String {
+    let names: Vec<&str> = tools().iter().map(|t| t.name).collect();
+    let lower = raw.trim().to_lowercase().replace(['-', ' '], "_");
+    if names.contains(&lower.as_str()) {
+        return lower;
+    }
+    let tail = lower.rsplit(['.', '/', ':']).next().unwrap_or("");
+    let tail = tail.rsplit("__").next().unwrap_or("");
+    if names.contains(&tail) {
+        return tail.to_string();
+    }
+    match names.iter().find(|n| **n != "retain_memory" && lower.ends_with(*n)) {
+        Some(n) => n.to_string(),
+        None => raw.to_string(),
+    }
+}
+
+/// The arguments of a `tools/call`, as an object whenever they can be read as
+/// one: sent as a JSON string, or wrapped once more in `arguments`, `args`,
+/// `input` or `params`. Anything else (a bare string, a list) is passed on
+/// and taken as the one thing the tool needs.
+pub fn arguments(params: &Value) -> Value {
+    let mut args = ["arguments", "args", "input"]
+        .iter()
+        .find_map(|k| params.get(*k).filter(|v| !v.is_null()))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    for _ in 0..2 {
+        if let Value::String(text) = &args {
+            match serde_json::from_str::<Value>(text) {
+                Ok(parsed) if parsed.is_object() || parsed.is_array() => args = parsed,
+                _ => break,
+            }
+        }
+        let inner = args.as_object().filter(|o| o.len() == 1).and_then(|o| {
+            ["arguments", "args", "input", "params"]
+                .iter()
+                .find_map(|k| o.get(*k))
+                .filter(|v| v.is_object() || v.as_str().is_some_and(|s| s.trim_start().starts_with('{')))
+                .cloned()
+        });
+        match inner {
+            Some(inner) => args = inner,
+            None => break,
+        }
+    }
+    args
+}
+
+/// What a refresh of the index is doing, shared with the thread that runs it.
+#[derive(Default)]
+struct Refresh {
+    state: Mutex<RefreshState>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct RefreshState {
+    fresh: Freshness,
+    /// When the refresh that is running started.
+    running: Option<Instant>,
+    /// Why the last refresh failed.
+    error: Option<String>,
+    /// The running refresh is writing: it has taken changed files out of
+    /// the graph and has not stored the edges again yet, so the graph is
+    /// not whole (see [`lge_retrieve::index_repo_with`]).
+    writing: bool,
+    /// How many times a refresh started to write.
+    writes: u64,
+}
+
+/// A poisoned lock means a thread panicked while it held it; the data is
+/// still the best there is, and one panic must not fail every later call.
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct Server {
-    store: Box<dyn GraphStore>,
+    store: Arc<dyn GraphStore>,
     root: PathBuf,
     index: IndexOptions,
-    fresh: Freshness,
+    refresh: Arc<Refresh>,
     /// What each MCP session received, by session id. A call without a
     /// session (an HTTP client that sent no `Mcp-Session-Id`) is answered
     /// in full, with nothing remembered: one client is never told that it
@@ -247,20 +419,103 @@ pub struct Server {
     /// The folder the agent works in, when the caller knows it: a relative
     /// path the agent gives is read from there first.
     cwd: Option<PathBuf>,
+    /// The files of the repository as last listed, and when.
+    listing: RefCell<Option<(Instant, Arc<Vec<String>>)>>,
+    /// When the call being answered started.
+    call_started: Instant,
+    /// The answer being built is not a plain answer of the graph (a note
+    /// about a refresh, how to call the tool, a failure): it is not
+    /// remembered for [`Server::dedup`].
+    passing: bool,
     /// Where pages are mirrored as markdown; `None` keeps them in the database only.
     pub pages_dir: Option<PathBuf>,
     /// Re-index a changed tree before answering. Off for a read-only snapshot.
     pub keep_fresh: bool,
     /// A tree that was checked this recently is not checked again.
     pub fresh_for: Duration,
+    /// How long a call waits for the index to be brought up to date before it
+    /// answers from the graph as it is (with a line that says so), while the
+    /// refresh goes on in the background. `None` waits until it is done: one
+    /// client on a pipe, where nothing else queues behind the call.
+    pub refresh_wait: Option<Duration>,
+    /// The list of the repository's files is read from disk at most this
+    /// often, unless a name is not in it.
+    pub listing_for: Duration,
 }
 
-fn text_arg<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
-    args.get(name)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("`{name}` is required"))
+/// The JSON type of a value, for a line that says what a call carried.
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "list",
+        Value::Object(_) => "object",
+    }
+}
+
+/// The argument names of a call with the type of each value, never the
+/// values (they hold names from the user's code): `file: string, budget: number`.
+pub fn shape(args: &Value) -> String {
+    match args {
+        Value::Object(o) if o.is_empty() => "no arguments".to_string(),
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, v)| format!("{k}: {}", json_type(v)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => format!("a bare {}", json_type(other)),
+    }
+}
+
+fn usable(v: &Value) -> Vec<String> {
+    let one = |v: &Value| match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    match v {
+        Value::Array(a) => a.iter().filter_map(one).collect(),
+        other => one(other).into_iter().collect(),
+    }
+}
+
+/// The values of the first of `keys` the call carries: a string, a number
+/// (as text) or a list of them. Without any of the keys: arguments that are
+/// one bare string or list, or the one string among arguments that are not
+/// options.
+fn strings(args: &Value, keys: &[&str]) -> Vec<String> {
+    for k in keys {
+        let found = args.get(*k).map(usable).unwrap_or_default();
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    match args {
+        Value::Object(o) => {
+            let mut rest = o
+                .iter()
+                .filter(|(k, v)| !OPTIONS.contains(&k.as_str()) && (v.is_string() || v.is_array()))
+                .map(|(_, v)| usable(v))
+                .filter(|v| !v.is_empty());
+            match (rest.next(), rest.next()) {
+                (Some(only), None) => only,
+                _ => Vec::new(),
+            }
+        }
+        other => usable(other),
+    }
+}
+
+/// The values of the first of `keys` the call carries, and nothing else: for
+/// a tool that writes, where a call that does not name what to store must
+/// not have another argument, or a bare string, stored in its place.
+fn named(args: &Value, keys: &[&str]) -> Vec<String> {
+    keys.iter()
+        .map(|k| args.get(*k).map(usable).unwrap_or_default())
+        .find(|found| !found.is_empty())
+        .unwrap_or_default()
 }
 
 fn opt_text<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
@@ -270,12 +525,154 @@ fn opt_text<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// A count a call gives under one of `keys`: a number, or a number in a string.
+fn num(args: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| match args.get(*k) {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)),
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            s.parse::<u64>()
+                .ok()
+                .or_else(|| s.parse::<f64>().ok().filter(|f| *f >= 0.0).map(|f| f as u64))
+        }
+        _ => None,
+    })
+}
+
 fn budget_arg(args: &Value, default: usize) -> usize {
-    args.get("budget")
-        .and_then(Value::as_u64)
-        .map(|b| b as usize)
+    num(args, BUDGET)
+        .map(|b| b.min(MAX_BUDGET as u64) as usize)
         .unwrap_or(default)
         .clamp(100, MAX_BUDGET)
+}
+
+/// `Some(true)` downstream, `Some(false)` upstream, `None` both ways.
+fn direction(args: &Value) -> Option<bool> {
+    let word = opt_text(args, "direction").unwrap_or("").to_lowercase();
+    match word.as_str() {
+        "up" | "upstream" | "callers" | "caller" | "incoming" | "inbound" | "in" | "backward" | "backwards"
+        | "reverse" | "to" | "called_by" | "before" => Some(false),
+        "both" | "all" | "bidirectional" | "any" => None,
+        _ => Some(true),
+    }
+}
+
+/// A target as a model writes it, cleaned of what is not part of the name:
+/// back-ticks and quotes, `def `/`fn `/`class ` in front, a call's
+/// parentheses, `file:` in front, a `:line`, `:from-to` or `#L10` at the end,
+/// backslashes, `./` and doubled slashes. `path::name` and `path#name` are
+/// split into the file and the symbol in it.
+#[derive(Debug, PartialEq)]
+struct Target {
+    text: String,
+    symbol: Option<String>,
+    /// The line or line range that was written after the path.
+    lines: Option<(usize, usize)>,
+}
+
+fn clean_target(raw: &str) -> Target {
+    let mut t = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\''))
+        .trim()
+        .to_string();
+    for lead in [
+        "file:",
+        "def ",
+        "fn ",
+        "func ",
+        "function ",
+        "class ",
+        "async def ",
+        "pub fn ",
+    ] {
+        if let Some(rest) = t.strip_prefix(lead) {
+            t = rest.trim().to_string();
+        }
+    }
+    // An endpoint (`GET /orders/{id}`) keeps its spaces and braces.
+    let endpoint = t
+        .split_once(' ')
+        .is_some_and(|(verb, _)| verb.chars().all(|c| c.is_ascii_uppercase()) && !verb.is_empty());
+    let mut symbol = None;
+    let mut lines = None;
+    if !endpoint {
+        if let Some(at) = t.find('(').filter(|at| *at > 0) {
+            t.truncate(at);
+        }
+        if t.contains('\\') {
+            t = t.replace('\\', "/");
+        }
+        let range = |text: &str| -> Option<(usize, usize)> {
+            let text = text.trim_start_matches(['L', 'l']);
+            let (a, b) = text.split_once('-').unwrap_or((text, text));
+            let a = a.parse::<usize>().ok()?;
+            let b = b.trim_start_matches(['L', 'l']).parse::<usize>().ok()?;
+            Some((a, b.max(a)))
+        };
+        if let Some((left, right)) = t.rsplit_once('#') {
+            if !left.is_empty() && !right.is_empty() {
+                match range(right) {
+                    Some(r) => lines = Some(r),
+                    None => symbol = Some(right.to_string()),
+                }
+                t = left.to_string();
+            }
+        }
+        let pathlike = |p: &str| {
+            p.contains('/')
+                || p.rsplit_once('.').is_some_and(|(stem, ext)| {
+                    !stem.is_empty() && (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                })
+        };
+        if let Some((left, right)) = t.split_once("::") {
+            if pathlike(left) && !right.is_empty() && !right.contains('/') {
+                symbol = Some(right.to_string());
+                t = left.to_string();
+            }
+        }
+        // `path:12`, `path:10-20`, `path:12:5` (line and column).
+        for _ in 0..2 {
+            let Some((left, right)) = t.rsplit_once(':') else { break };
+            if left.is_empty() || left.ends_with(':') || !right.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                break;
+            }
+            let Some(r) = range(right) else { break };
+            lines = Some(r);
+            t = left.to_string();
+        }
+        if t.contains('/') {
+            let absolute = t.starts_with('/') || t.starts_with("~/");
+            let parts: Vec<&str> = t
+                .split('/')
+                .filter(|p| !p.is_empty() && *p != "." && *p != "~")
+                .collect();
+            t = format!("{}{}", if absolute { "/" } else { "" }, parts.join("/"));
+        }
+    }
+    Target {
+        text: t.trim().to_string(),
+        symbol,
+        lines,
+    }
+}
+
+/// The lines of a lookup's note that say the answer is for less, or for
+/// something else, than what was named (they start with `note:` and go in
+/// front of the answer), and the other lines (names that were not found,
+/// which go after it).
+fn front_notes(note: &str) -> (String, String) {
+    let (mut front, mut rest) = (String::new(), String::new());
+    for line in note.split_inclusive('\n') {
+        if line.starts_with("note:") {
+            front.push_str(line);
+        } else {
+            rest.push_str(line);
+        }
+    }
+    (front, rest)
 }
 
 fn label_of(n: &NodeRec) -> &str {
@@ -289,17 +686,22 @@ fn label_of(n: &NodeRec) -> &str {
 impl Server {
     pub fn new(store: Box<dyn GraphStore>, root: &Path, index: IndexOptions) -> Server {
         Server {
-            store,
+            store: Arc::from(store),
             root: root.to_path_buf(),
             index,
-            fresh: Freshness::default(),
+            refresh: Arc::new(Refresh::default()),
             sessions: HashMap::new(),
             session_order: VecDeque::new(),
             current: None,
             cwd: None,
+            listing: RefCell::new(None),
+            call_started: Instant::now(),
+            passing: false,
             pages_dir: None,
             keep_fresh: true,
             fresh_for: FRESH_FOR,
+            refresh_wait: None,
+            listing_for: LISTING_FOR,
         }
     }
 
@@ -321,26 +723,152 @@ impl Server {
             .unwrap_or_default()
     }
 
-    /// Bring the index up to date. A failure does not block the answer; it is
-    /// reported in front of it, because the answer may then be stale.
+    /// Take the working tree as `seen` saw it as indexed: for a caller that
+    /// ran the index itself before it made this server, so the first call
+    /// does not run it again. `seen` is from before that index run started
+    /// ([`lge_retrieve::index_repo_fresh`]), so a file that changed while it
+    /// ran is indexed by the first check.
+    pub fn set_fresh(&mut self, seen: Freshness) {
+        locked(&self.refresh.state).fresh = seen;
+    }
+
+    /// True while a refresh of the index runs in the background.
+    pub fn refreshing(&self) -> bool {
+        locked(&self.refresh.state).running.is_some()
+    }
+
+    /// True while a refresh is writing changed files and their edges: the
+    /// graph is not whole then. Symbols of the changed files can be missing,
+    /// and so can every edge from or to them, also in code that did not
+    /// change. A caller that keeps what it reads (context added to a
+    /// conversation) must not read the graph while this is true.
+    pub fn rebuilding(&self) -> bool {
+        locked(&self.refresh.state).writing
+    }
+
+    /// For tests: take the graph as being rebuilt (or no longer).
+    #[doc(hidden)]
+    pub fn set_rebuilding(&self, on: bool) {
+        let mut state = locked(&self.refresh.state);
+        state.writing = on;
+        if on {
+            state.writes += 1;
+        }
+    }
+
+    /// Whether the graph is being rebuilt, and how many rebuilds have started.
+    fn rebuild_mark(&self) -> (bool, u64) {
+        let state = locked(&self.refresh.state);
+        (state.writing, state.writes)
+    }
+
+    /// Bring the index up to date, waiting at most [`Server::refresh_wait`]
+    /// for it. The check and the index run are on a thread of their own with
+    /// the shared store, so a slow one (a large folder, a changed file whose
+    /// edges are resolved again) never holds the answer longer than that:
+    /// the answer then comes from the graph as it is, with the returned line
+    /// in front. A failure does not block the answer either; it is reported
+    /// in front of it, because the answer may then be stale.
+    ///
+    /// Past [`Server::fresh_for`] the tree is always looked at: the answer
+    /// of a graph tool is read as the code as it is now.
     pub fn freshen(&mut self) -> Option<String> {
+        self.freshen_as(false)
+    }
+
+    /// [`Server::freshen`] for context that is added to a request, not asked
+    /// for by a tool call: on a folder where looking at the tree is slow,
+    /// the look is repeated less often ([`Freshness::due_unhurried`]).
+    pub fn freshen_unhurried(&mut self) -> Option<String> {
+        self.freshen_as(true)
+    }
+
+    fn freshen_as(&mut self, unhurried: bool) -> Option<String> {
         if !self.keep_fresh {
             return None;
         }
-        match refresh_if_stale(
-            self.store.as_ref(),
-            &self.root,
-            &self.index,
-            &mut self.fresh,
-            self.fresh_for,
-        ) {
-            Ok(_) => {
-                // New commits and merged pull requests since the last call.
-                let _ = lge_memory::ingest_repo_history(self.store.as_ref(), &self.root, unix_now());
-                None
+        let shared = self.refresh.clone();
+        let mut state = locked(&shared.state);
+        if state.running.is_none() {
+            let due = if unhurried {
+                state.fresh.due_unhurried(self.fresh_for)
+            } else {
+                state.fresh.due(self.fresh_for)
+            };
+            if !due {
+                return None;
             }
-            Err(e) => Some(format!("warning: index not refreshed, answer may be stale: {e}\n")),
+            state.running = Some(Instant::now());
+            state.error = None;
+            let mut fresh = std::mem::take(&mut state.fresh);
+            let (store, root, index, min) = (
+                self.store.clone(),
+                self.root.clone(),
+                self.index.clone(),
+                self.fresh_for,
+            );
+            let thread = self.refresh.clone();
+            let spawned = std::thread::Builder::new()
+                .name("lge-refresh".to_string())
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let writing = |on: bool| {
+                            let mut state = locked(&thread.state);
+                            state.writing = on;
+                            if on {
+                                state.writes += 1;
+                            }
+                        };
+                        let report = refresh_if_stale_with(store.as_ref(), &root, &index, &mut fresh, min, &writing);
+                        // Also after a failure: what the run left is all there is
+                        // until the next one, and the warning says the index failed.
+                        writing(false);
+                        let report = report?;
+                        // New commits and merged pull requests since the last call.
+                        let _ = lge_memory::ingest_repo_history(store.as_ref(), &root, unix_now());
+                        Ok::<_, anyhow::Error>(report)
+                    }));
+                    let mut state = locked(&thread.state);
+                    state.fresh = fresh;
+                    state.running = None;
+                    state.writing = false;
+                    state.error = match result {
+                        Ok(Ok(_)) => None,
+                        Ok(Err(e)) => Some(format!("{e:#}")),
+                        Err(_) => Some("the index run stopped unexpectedly".to_string()),
+                    };
+                    thread.done.notify_all();
+                });
+            if let Err(e) = spawned {
+                state.running = None;
+                return Some(format!("warning: index not refreshed, answer may be stale: {e}\n"));
+            }
         }
+        // Calls that arrive while a refresh runs wait for what is left of
+        // the one allowance, not for a new one each.
+        while let Some(started) = state.running {
+            match self.refresh_wait {
+                None => state = shared.done.wait(state).unwrap_or_else(|e| e.into_inner()),
+                Some(wait) => {
+                    let left = wait.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return Some(
+                            "note: the index is being brought up to date in the background; this answer is from the graph as it was a moment ago, so code changed in the last seconds may be missing or shown as it was.\n"
+                                .to_string(),
+                        );
+                    }
+                    state = shared
+                        .done
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            }
+        }
+        state
+            .error
+            .as_ref()
+            .map(|e| format!("warning: index not refreshed, answer may be stale: {e}\n"))
     }
 
     /// The state of the session being answered, created on first use.
@@ -363,11 +891,26 @@ impl Server {
     }
 
     /// Run one tool for an MCP session (`None`: a client without one) and
-    /// return its text.
+    /// return its text. The name and the arguments are taken as
+    /// [`tool_name`] and [`arguments`] read them.
     pub fn call_in(&mut self, session: Option<&str>, name: &str, args: &Value) -> Result<String> {
+        let name = tool_name(name);
+        let args = arguments(&json!({ "arguments": args }));
         self.current = session.map(str::to_string);
-        let text = self.run(name, args)?;
-        Ok(self.dedup(name, args, text))
+        self.call_started = Instant::now();
+        self.passing = false;
+        let text = self.run(&name, &args)?;
+        Ok(self.dedup(&name, &args, text))
+    }
+
+    /// Forget the answer a call got: the client never received it (it had
+    /// gone before the answer was written), so the same call again must get
+    /// the answer whole, not a pointer to it.
+    pub fn forget(&mut self, session: Option<&str>, name: &str, args: &Value) {
+        let key = format!("{} {}", tool_name(name), arguments(&json!({ "arguments": args })));
+        if let Some(s) = session.and_then(|id| self.sessions.get_mut(id)) {
+            s.answers.remove(&key);
+        }
     }
 
     /// The same call with the same answer as earlier in the session gets a
@@ -375,7 +918,7 @@ impl Server {
     /// fetch). Asked again, the answer is sent whole: the client evidently
     /// no longer has it.
     fn dedup(&mut self, name: &str, args: &Value, text: String) -> String {
-        if name == "retain_memory" || text.starts_with("error") {
+        if name == "retain_memory" || self.passing || text.starts_with("error") {
             return text;
         }
         let Some(s) = self.session() else {
@@ -401,33 +944,162 @@ impl Server {
     }
 
     fn run(&mut self, name: &str, args: &Value) -> Result<String> {
+        if !tools().iter().any(|t| t.name == name) {
+            let names: Vec<&str> = tools().iter().map(|t| t.name).collect();
+            bail!("unknown tool `{name}`; the tools are: {}", names.join(", "));
+        }
         // Recall needs the latest commits too; storing a fact needs nothing fresh.
         let warning = if name == "retain_memory" { None } else { self.freshen() };
-        let text = match name {
-            "search_code_context" => self.search_code_context(args)?,
-            "trace_execution_flow" => self.trace_execution_flow(args)?,
-            "analyze_change_impact" => self.analyze_change_impact(args)?,
-            "find_dependencies" => self.find_dependencies(args)?,
-            "get_relevant_source" => self.get_relevant_source(args)?,
-            "get_file_outline" => self.get_file_outline(args)?,
-            "search_symbols" => self.search_symbols(args)?,
-            "get_architecture_context" => self.get_architecture_context(args)?,
-            "recall_memory" => self.recall_memory(args)?,
-            "retain_memory" => self.retain_memory(args)?,
-            other => bail!("unknown tool `{other}`"),
+        // While the refresh that runs beside the calls is writing, the graph
+        // is not whole: changed files have lost their edges, in both
+        // directions. A tool whose whole answer is edges does not answer
+        // from that (it would say nothing depends on the code that was just
+        // edited); it says to ask again. The other tools answer, with a
+        // line that says what can be missing. A rebuild that started while
+        // the answer was being read counts the same.
+        let edges = matches!(
+            name,
+            "analyze_change_impact" | "find_dependencies" | "trace_execution_flow"
+        );
+        let before = self.rebuild_mark();
+        let answer = if before.0 && edges {
+            None
+        } else {
+            Some(match name {
+                "search_code_context" => self.search_code_context(args),
+                "trace_execution_flow" => self.trace_execution_flow(args),
+                "analyze_change_impact" => self.analyze_change_impact(args),
+                "find_dependencies" => self.find_dependencies(args),
+                "get_relevant_source" => self.get_relevant_source(args),
+                "get_file_outline" => self.get_file_outline(args),
+                "search_symbols" => self.search_symbols(args),
+                "get_architecture_context" => self.get_architecture_context(args),
+                "recall_memory" => self.recall_memory(args),
+                _ => self.retain_memory(args),
+            })
         };
+        let after = self.rebuild_mark();
+        let rebuilt = name != "retain_memory" && (before.0 || after.0 || before.1 != after.1);
+        let answer = match answer {
+            Some(answer) if !(rebuilt && edges) => answer,
+            _ => Ok(format!(
+                "The graph is being rebuilt after a change to the code. `{name}` answers from the links between symbols (calls, imports, tests), and those of the changed files are not stored again yet: an answer now could say that nothing depends on code that has dependents, so nothing was looked up. Ask again in a few seconds; search_symbols, get_file_outline and get_relevant_source answer meanwhile.\n"
+            )),
+        };
+        // The line about an index that is behind gives way to the one about
+        // a rebuild; a failed refresh is said either way.
+        let mut warning = warning.filter(|w| !rebuilt || w.starts_with("warning:"));
+        if rebuilt {
+            self.passing = true;
+            if !edges {
+                warning = Some(
+                    warning.unwrap_or_default()
+                        + "note: the graph is being rebuilt after a change to the code: for some seconds, symbols of the changed files and the links from and to them (callers, dependents, tests) can be missing from this answer.\n",
+                );
+            }
+        }
+        // A query the database refused, a file that cannot be read: the call
+        // is answered with what happened. The client's turn goes on, and the
+        // reason is in the log of the process.
+        let text = match answer {
+            Ok(text) => text,
+            Err(e) => {
+                self.passing = true;
+                eprintln!("lge: graph tool {name} could not answer ({}): {e:#}", shape(args));
+                format!(
+                    "`{name}` could not answer this call: {e:#}. The arguments were understood; the graph could not be read for it. Ask again, use another graph tool, or read the files for this step.\n"
+                )
+            }
+        };
+        if warning.is_some() {
+            self.passing = true;
+        }
         Ok(warning.unwrap_or_default() + &text)
     }
 
+    /// The answer to a call that did not say what it is about: what the tool
+    /// needs, what the call carried, and one call that works. An answer, not
+    /// an error: the next call is then the right one.
+    fn usage(&mut self, tool: &str, needs: &str, what: &str, args: &Value, example: Value) -> String {
+        self.passing = true;
+        eprintln!("lge: graph tool {tool} was called without `{needs}` ({})", shape(args));
+        format!(
+            "`{tool}` needs `{needs}`: {what}. This call carried: {}. Nothing was looked up. Call it like: {example}\n",
+            shape(args)
+        )
+    }
+
+    /// The service a call names, as the graph spells it, and a line for the
+    /// answer when the graph has no such service (the call is then answered
+    /// for the whole graph: a model working in a sub-folder often gives the
+    /// folder's name).
+    fn service_arg(&self, args: &Value) -> (Option<String>, String) {
+        let Some(given) = opt_text(args, "service") else {
+            return (None, String::new());
+        };
+        let Ok(services) = self.store.nodes_by_label(NodeLabel::Service, 1000) else {
+            return (Some(given.to_string()), String::new());
+        };
+        let names: Vec<&str> = services.iter().map(|n| n.name.as_str()).collect();
+        if names.contains(&given) {
+            return (Some(given.to_string()), String::new());
+        }
+        let last = |s: &str| s.trim_matches('/').rsplit('/').next().unwrap_or("").to_lowercase();
+        let wanted = last(given);
+        if let Some(n) = names
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(given))
+            .or_else(|| names.iter().find(|n| !wanted.is_empty() && last(n) == wanted))
+        {
+            return (Some(n.to_string()), String::new());
+        }
+        let shown: Vec<&str> = names.iter().take(12).copied().collect();
+        (
+            None,
+            format!(
+                "note: no service is called `{given}`{}; this is answered for the whole graph.\n",
+                if shown.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " (services: {}{})",
+                        shown.join(", "),
+                        if names.len() > shown.len() { ", ..." } else { "" }
+                    )
+                }
+            ),
+        )
+    }
+
     fn search_code_context(&mut self, args: &Value) -> Result<String> {
-        let question = text_arg(args, "question")?;
+        let question = strings(args, QUESTION).join(" ");
+        if question.is_empty() {
+            return Ok(self.usage(
+                "search_code_context",
+                "question",
+                "the task or question in words, or names from the code",
+                args,
+                json!({ "question": "where are orders created" }),
+            ));
+        }
+        let (service, mut note) = self.service_arg(args);
+        let total = question.chars().count();
+        let question: String = if total > MAX_QUESTION_CHARS {
+            note.push_str(&format!(
+                "note: the question has {total} characters; its first {MAX_QUESTION_CHARS} were searched.\n"
+            ));
+            question.chars().take(MAX_QUESTION_CHARS).collect()
+        } else {
+            question
+        };
         let opts = PackOptions {
             budget: budget_arg(args, DEFAULT_TOOL_BUDGET),
-            service: opt_text(args, "service").map(str::to_string),
+            service,
             shown: self.session().map(|s| s.sent.clone()).unwrap_or_default(),
+            header: Some(format!("# Context for: {}", lge_retrieve::headline(&question))),
             ..PackOptions::default()
         };
-        let pack = evidence_pack(self.store.as_ref(), question, &opts)?;
+        let pack = evidence_pack(self.store.as_ref(), &question, &opts)?;
         // The source the pack showed whole is remembered, so a later request
         // for the same symbol gets a pointer; one already pointed to is
         // forgotten, so asking for it gets it whole.
@@ -437,19 +1109,56 @@ impl Server {
                 s.sent.remove(id);
             }
         }
-        Ok(pack.text)
+        Ok(note + &pack.text)
     }
 
-    /// The nodes a tool argument names, or a short error that says how to be specific.
-    /// The nodes a tool argument names: a symbol, endpoint, service or file,
-    /// a file given by an absolute path or one from another checkout too. A
-    /// name the graph does not have is answered with similar names instead of
-    /// failing the call (`Err` holds that answer).
-    fn lookup(&self, text: &str) -> Result<std::result::Result<Vec<NodeRec>, String>> {
-        let mut nodes = resolve_targets(self.store.as_ref(), text)?;
-        if nodes.is_empty() {
-            if let Ok(rel) = self.resolve_file(text) {
-                nodes = resolve_targets(self.store.as_ref(), &rel)?;
+    /// The nodes one name stands for: a symbol, endpoint, service or file, a
+    /// file given by an absolute path or one from another checkout, a folder
+    /// (the symbols of its files), and the same written the way a model
+    /// often does (see [`clean_target`]). A name the graph does not have is
+    /// answered with similar names instead of failing the call (`Err` holds
+    /// that answer). With the nodes comes a line for the answer when they
+    /// are not all of what was named, or more than it: a folder with more
+    /// files than are read, a `file::name` whose file has no such symbol.
+    fn lookup(&self, raw: &str) -> Result<std::result::Result<(Vec<NodeRec>, String), String>> {
+        let whole = |nodes: Vec<NodeRec>| Ok(Ok((nodes, String::new())));
+        let nodes = resolve_targets(self.store.as_ref(), raw)?;
+        if !nodes.is_empty() {
+            return whole(nodes);
+        }
+        let target = clean_target(raw);
+        let text = target.text.as_str();
+        if text.is_empty() {
+            return Ok(Err(format!("`{raw}` names nothing.\n")));
+        }
+        if target.symbol.is_none() {
+            for name in [text.to_string(), text.replace("::", ".")] {
+                if name != raw {
+                    let nodes = resolve_targets(self.store.as_ref(), &name)?;
+                    if !nodes.is_empty() {
+                        return whole(nodes);
+                    }
+                }
+            }
+        }
+        // `Type.method`, `module.function`: the end of a qualified name.
+        let dotted = text.replace("::", ".");
+        if let Some((_, last)) = dotted.rsplit_once('.').filter(|(a, b)| !a.is_empty() && !b.is_empty()) {
+            if target.symbol.is_none() && !dotted.contains('/') {
+                let tail = format!(".{dotted}");
+                let named: Vec<NodeRec> = resolve_targets(self.store.as_ref(), last)?
+                    .into_iter()
+                    .filter(|n| n.label == NodeLabel::Symbol && n.qualified_name.ends_with(&tail))
+                    .collect();
+                if !named.is_empty() {
+                    return whole(named);
+                }
+            }
+        }
+        let mut several = None;
+        match self.resolve_file(text) {
+            Ok(rel) => {
+                let nodes = resolve_targets(self.store.as_ref(), &rel)?;
                 if nodes.is_empty() {
                     // A file that is not code lge parses: say where it is named.
                     let name = Path::new(&rel)
@@ -467,14 +1176,86 @@ impl Server {
                         found.iter().map(|l| format!("- {l}\n")).collect::<String>()
                     )));
                 }
+                // `path::name`, `path#name`: that symbol of the file, when it has it.
+                if let Some(symbol) = &target.symbol {
+                    let last = symbol.rsplit(['.', ':']).next().unwrap_or(symbol);
+                    let named: Vec<NodeRec> = nodes.iter().filter(|n| n.name == last).cloned().collect();
+                    if !named.is_empty() {
+                        return whole(named);
+                    }
+                    return Ok(Ok((
+                        nodes,
+                        format!(
+                            "note: `{rel}` has no symbol called `{symbol}`; this is answered for the whole file.\n"
+                        ),
+                    )));
+                }
+                return whole(nodes);
+            }
+            Err(e) => {
+                let e = e.to_string();
+                if e.contains(" matches ") {
+                    several = Some(e);
+                }
             }
         }
-        if !nodes.is_empty() {
-            return Ok(Ok(nodes));
+        if let Some(found) = self.folder_symbols(text) {
+            return Ok(Ok(found));
+        }
+        // `Type#name`, `file::name` whose left part is no file: the symbols
+        // of that name inside what the left part names. The left part is
+        // never dropped without a word: every symbol of a common name
+        // (`save`, `get`, `run`) is not what was asked about.
+        if let Some(symbol) = &target.symbol {
+            let nodes = resolve_targets(self.store.as_ref(), symbol)?;
+            let owner = format!(".{}.", text.replace("::", "."));
+            let file = format!("/{}", text.trim_start_matches('/'));
+            let (inside, others): (Vec<NodeRec>, Vec<NodeRec>) = nodes.into_iter().partition(|n| {
+                format!(".{}.", n.qualified_name).contains(&owner)
+                    || n.file_path == text
+                    || n.file_path.ends_with(&file)
+            });
+            if !inside.is_empty() {
+                return whole(inside);
+            }
+            match others.as_slice() {
+                [] => {}
+                [one] => {
+                    let note = format!(
+                        "note: nothing in the graph is called `{text}`; `{symbol}` is taken as {} ({}:{}), the only thing of that name.\n",
+                        label_of(one),
+                        one.file_path,
+                        one.start_line
+                    );
+                    return Ok(Ok((others, note)));
+                }
+                many => {
+                    let shown: Vec<String> = many
+                        .iter()
+                        .take(12)
+                        .map(|n| format!("- {}  ({}:{})\n", label_of(n), n.file_path, n.start_line))
+                        .collect();
+                    return Ok(Err(format!(
+                        "Nothing in the graph of {} is called `{text}`, so `{raw}` names no one symbol. `{symbol}` alone names {} things{}; ask again with one of them:\n{}",
+                        self.root.display(),
+                        many.len(),
+                        if many.len() > shown.len() {
+                            format!(" (the first {} are listed)", shown.len())
+                        } else {
+                            String::new()
+                        },
+                        shown.concat()
+                    )));
+                }
+            }
+        }
+        // A file name several files have: which they are, so the next call names one.
+        if let Some(several) = several {
+            return Ok(Err(format!("{several}\n")));
         }
         let similar = self.similar(text, 5);
         Ok(Err(format!(
-            "Nothing in the graph of {} is called `{text}`{}\n",
+            "Nothing in the graph of {} is called `{raw}`{}\n",
             self.root.display(),
             if similar.is_empty() {
                 "; search_symbols finds a name from part of it.".to_string()
@@ -484,13 +1265,131 @@ impl Server {
         )))
     }
 
+    /// The symbols of the files under a folder of the repository (the first
+    /// [`MAX_FOLDER_FILES`] files, with a line that says so when the folder
+    /// has more), `None` when `text` is not such a folder.
+    fn folder_symbols(&self, text: &str) -> Option<(Vec<NodeRec>, String)> {
+        let path = Path::new(text);
+        let normal = |p: &Path| !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)));
+        let mut tried: Vec<PathBuf> = Vec::new();
+        if path.is_absolute() {
+            for root in [Some(self.root.clone()), self.root.canonicalize().ok()]
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(rel) = path.strip_prefix(&root) {
+                    tried.push(rel.to_path_buf());
+                }
+            }
+        } else {
+            tried.extend(self.cwd_rel().map(|c| c.join(path)));
+            tried.push(path.to_path_buf());
+        }
+        let rel = tried.into_iter().find(|r| normal(r) && self.root.join(r).is_dir())?;
+        let prefix = format!("{}/", rel.to_string_lossy().replace('\\', "/"));
+        let mut files: Vec<String> = self
+            .store
+            .file_hashes()
+            .ok()?
+            .into_keys()
+            .filter(|f| f.starts_with(&prefix))
+            .collect();
+        files.sort();
+        let mut nodes = Vec::new();
+        for file in files.iter().take(MAX_FOLDER_FILES) {
+            nodes.extend(
+                self.store
+                    .symbols_in_file(file)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|n| n.kind != "module"),
+            );
+        }
+        if nodes.is_empty() {
+            return None;
+        }
+        let note = if files.len() > MAX_FOLDER_FILES {
+            format!(
+                "note: `{}` holds {} indexed files; only the first {MAX_FOLDER_FILES} (by path, up to {}) were taken, so this answer is NOT for the whole folder. Ask for a sub-folder or for single files to cover the rest.\n",
+                prefix.trim_end_matches('/'),
+                files.len(),
+                files[MAX_FOLDER_FILES - 1]
+            )
+        } else {
+            String::new()
+        };
+        Some((nodes, note))
+    }
+
+    /// The nodes several names stand for, with a line for each name that
+    /// stands for nothing; `Err` (an answer) when none of them does. One name
+    /// that stands for nothing is read as a list when it is one: names
+    /// separated by commas or spaces.
+    fn lookup_all(&self, targets: &[String]) -> Result<std::result::Result<(Vec<NodeRec>, String), String>> {
+        let mut nodes: Vec<NodeRec> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut missing = String::new();
+        let mut first_answer = None;
+        let mut names: Vec<String> = targets.iter().take(MAX_TARGETS).cloned().collect();
+        if let [one] = names.as_slice() {
+            match self.lookup(one)? {
+                Ok(found) => return Ok(Ok(found)),
+                Err(answer) => {
+                    let verb = one
+                        .split_once(' ')
+                        .is_some_and(|(v, _)| v.chars().all(|c| c.is_ascii_uppercase()));
+                    let parts: Vec<String> = if one.contains(',') {
+                        one.split(',').map(|p| p.trim().to_string()).collect()
+                    } else if !verb && one.split_whitespace().all(|p| p.contains(['/', '.', '_'])) {
+                        one.split_whitespace().map(str::to_string).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+                    if parts.len() < 2 || parts.len() > MAX_TARGETS {
+                        return Ok(Err(answer));
+                    }
+                    first_answer = Some(answer);
+                    names = parts;
+                }
+            }
+        }
+        for name in &names {
+            match self.lookup(name)? {
+                Ok((found, note)) => {
+                    nodes.extend(found.into_iter().filter(|n| seen.insert(n.id.clone())));
+                    missing.push_str(&note);
+                }
+                Err(answer) => missing.push_str(&answer),
+            }
+        }
+        if nodes.is_empty() {
+            return Ok(Err(first_answer.unwrap_or(missing)));
+        }
+        if targets.len() > MAX_TARGETS {
+            missing.push_str(&format!(
+                "{} names were given; the first {MAX_TARGETS} were looked up.\n",
+                targets.len()
+            ));
+        }
+        Ok(Ok((nodes, missing)))
+    }
+
     fn trace_execution_flow(&mut self, args: &Value) -> Result<String> {
-        let symbol = text_arg(args, "symbol")?;
-        let downstream = opt_text(args, "direction") != Some("upstream");
-        let depth = args.get("max_depth").and_then(Value::as_u64).unwrap_or(4).clamp(1, 6) as u8;
+        let Some(symbol) = strings(args, SYMBOL).into_iter().next() else {
+            return Ok(self.usage(
+                "trace_execution_flow",
+                "symbol",
+                "a symbol name, a qualified name, or an endpoint like `POST /orders`",
+                args,
+                json!({ "symbol": "create_order", "direction": "upstream" }),
+            ));
+        };
+        let symbol = symbol.as_str();
+        let depth = num(args, &["max_depth", "depth"]).unwrap_or(4).clamp(1, 6) as u8;
         let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
-        let nodes = match self.lookup(symbol)? {
-            Ok(nodes) => nodes,
+        let (nodes, note) = match self.lookup(symbol)? {
+            Ok(found) => found,
             Err(answer) => return Ok(answer),
         };
         let starts: Vec<&NodeRec> = nodes
@@ -504,27 +1403,61 @@ impl Server {
                 .map(|n| format!("- {}  ({}:{})", label_of(n), n.file_path, n.start_line))
                 .collect();
             return Ok(format!(
-                "`{symbol}` names {} things. Ask again with one qualified name:\n{}\n",
+                "{note}`{symbol}` names {} things. Ask again with one qualified name:\n{}\n",
                 starts.len(),
                 names.join("\n")
             ));
         }
         let Some(start) = starts.first() else {
-            bail!("`{symbol}` is not a symbol, endpoint or queue")
+            // A service, a table: no call path starts there.
+            let what = match nodes.first().map(|n| n.label) {
+                Some(NodeLabel::Service) => "service",
+                Some(NodeLabel::DbTable) => "table",
+                Some(NodeLabel::File) => "file",
+                Some(NodeLabel::Repository) => "repository",
+                _ => "node",
+            };
+            return Ok(format!(
+                "`{symbol}` is a {what} of the graph, not a symbol, endpoint or queue, so no call path starts or ends at it. find_dependencies shows what it uses and what uses it; get_architecture_context shows its endpoints and key symbols, which can be traced.\n"
+            ));
         };
         let opts = WalkOptions {
             depth,
             ..WalkOptions::default()
         };
-        let found = trace(self.store.as_ref(), &start.id, downstream, &opts)?
-            .ok_or_else(|| anyhow!("`{symbol}` is no longer in the graph"))?;
-        Ok(render_trace(&found, &self.commit(), budget))
+        let ways: &[bool] = match direction(args) {
+            Some(true) => &[true],
+            Some(false) => &[false],
+            None => &[false, true],
+        };
+        let commit = self.commit();
+        let mut out = note;
+        for downstream in ways {
+            match trace(self.store.as_ref(), &start.id, *downstream, &opts)? {
+                Some(found) => out.push_str(&render_trace(&found, &commit, budget / ways.len())),
+                None => {
+                    return Ok(format!(
+                        "`{symbol}` was in the graph a moment ago and is not any more (its file was just changed or removed); search_symbols finds its name now.\n"
+                    ))
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn analyze_change_impact(&mut self, args: &Value) -> Result<String> {
-        let target = text_arg(args, "target")?;
-        let ids: Vec<String> = match self.lookup(target)? {
-            Ok(nodes) => nodes.into_iter().map(|n| n.id).collect(),
+        let targets = strings(args, TARGET);
+        let Some(target) = targets.first().cloned() else {
+            return Ok(self.usage(
+                "analyze_change_impact",
+                "target",
+                "the symbol or the file path that is about to change (a list of them works too)",
+                args,
+                json!({ "target": "orders_api/routes.py" }),
+            ));
+        };
+        let (ids, note): (Vec<String>, String) = match self.lookup_all(&targets)? {
+            Ok((nodes, note)) => (nodes.into_iter().map(|n| n.id).collect(), note),
             Err(answer) => return Ok(answer),
         };
         let found = impact(self.store.as_ref(), &ids, &WalkOptions::default())?;
@@ -532,7 +1465,7 @@ impl Server {
         // Nothing in the code depends on it (a configuration file, a Dockerfile,
         // a document): where its name appears is what a change can break.
         if found.affected.is_empty() {
-            if let Ok(rel) = self.resolve_file(target) {
+            if let Ok(rel) = self.resolve_file(&clean_target(&target).text) {
                 let name = Path::new(&rel)
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -550,13 +1483,23 @@ impl Server {
                 }
             }
         }
-        Ok(text)
+        let (front, rest) = front_notes(&note);
+        Ok(front + &text + &rest)
     }
 
     fn find_dependencies(&mut self, args: &Value) -> Result<String> {
-        let target = text_arg(args, "target")?;
-        let nodes = match self.lookup(target)? {
-            Ok(nodes) => nodes,
+        let targets = strings(args, TARGET);
+        let Some(target) = targets.first().cloned() else {
+            return Ok(self.usage(
+                "find_dependencies",
+                "target",
+                "a symbol, file path, service, endpoint, table or queue",
+                args,
+                json!({ "target": "create_order" }),
+            ));
+        };
+        let (nodes, note) = match self.lookup_all(&targets)? {
+            Ok(found) => found,
             Err(answer) => return Ok(answer),
         };
         let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
@@ -574,7 +1517,13 @@ impl Server {
                 nodes.len()
             ));
         }
-        Ok(out)
+        if out.is_empty() {
+            out = format!(
+                "`{target}` was in the graph a moment ago and is not any more (its file was just changed or removed); search_symbols finds its name now.\n"
+            );
+        }
+        let (front, rest) = front_notes(&note);
+        Ok(front + &out + &rest)
     }
 
     /// The folder the agent works in (`None`: unknown), for relative paths.
@@ -598,8 +1547,8 @@ impl Server {
     /// sub-folder, a bare file name): then the files whose path ends with it,
     /// one under the agent's folder first. Never a path outside the root.
     fn resolve_file(&self, file: &str) -> Result<String> {
-        let given = file.trim().trim_start_matches("./");
-        let path = Path::new(given);
+        let given = clean_target(file).text;
+        let path = Path::new(&given);
         let normal = |p: &Path| !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)));
         let exists = |rel: &Path| normal(rel) && self.root.join(rel).is_file();
         let as_str = |p: &Path| p.to_string_lossy().replace('\\', "/");
@@ -640,33 +1589,40 @@ impl Server {
             bail!("`{file}` is not a file");
         }
         let starts = if path.is_absolute() { 0..parts.len() } else { 0..1 };
-        let mut files: Option<Vec<String>> = None;
-        for start in starts {
-            let tail = parts[start..].join("/");
-            let all = files.get_or_insert_with(|| self.all_files());
-            let found: Vec<&String> = all
-                .iter()
-                .filter(|p| **p == tail || p.ends_with(&format!("/{tail}")))
-                .collect();
-            if found.is_empty() {
-                continue;
+        // The list of files is kept for a while; a name that is not in a
+        // list made before this call is looked for in a new one (the file
+        // may have been created since).
+        for again in [false, true] {
+            if again && !self.listing_is_old() {
+                break;
             }
-            if found.len() == 1 {
-                return Ok(found[0].clone());
-            }
-            if let Some(c) = &cwd_rel {
-                let under: Vec<&&String> = found.iter().filter(|p| Path::new(p.as_str()).starts_with(c)).collect();
-                if under.len() == 1 {
-                    return Ok(under[0].to_string());
+            let all = self.all_files(again);
+            for start in starts.clone() {
+                let tail = parts[start..].join("/");
+                let found: Vec<&String> = all
+                    .iter()
+                    .filter(|p| **p == tail || p.ends_with(&format!("/{tail}")))
+                    .collect();
+                if found.is_empty() {
+                    continue;
                 }
+                if found.len() == 1 {
+                    return Ok(found[0].clone());
+                }
+                if let Some(c) = &cwd_rel {
+                    let under: Vec<&&String> = found.iter().filter(|p| Path::new(p.as_str()).starts_with(c)).collect();
+                    if under.len() == 1 {
+                        return Ok(under[0].to_string());
+                    }
+                }
+                let list: Vec<&str> = found.iter().take(8).map(|p| p.as_str()).collect();
+                bail!(
+                    "`{file}` matches {} files: {}{}; give one of them",
+                    found.len(),
+                    list.join(", "),
+                    if found.len() > 8 { ", ..." } else { "" }
+                );
             }
-            let list: Vec<&str> = found.iter().take(8).map(|p| p.as_str()).collect();
-            bail!(
-                "`{file}` matches {} files: {}{}; give one of them",
-                found.len(),
-                list.join(", "),
-                if found.len() > 8 { ", ..." } else { "" }
-            );
         }
         bail!(
             "`{file}` is not a file in {} (no file there ends with it)",
@@ -674,16 +1630,39 @@ impl Server {
         )
     }
 
+    /// True when the kept list of files was made before this call started.
+    fn listing_is_old(&self) -> bool {
+        self.listing
+            .borrow()
+            .as_ref()
+            .is_none_or(|(at, _)| *at < self.call_started)
+    }
+
     /// Every file of the repository, relative to the root: the files of the
     /// graph, and the other files on disk (configuration, Dockerfiles), at
-    /// most [`MAX_WALK`] entries, without `.git`, dependency and build folders.
-    fn all_files(&self) -> Vec<String> {
+    /// most [`MAX_WALK`] entries, without `.git`, dependency and build
+    /// folders. Read from disk at most every [`Server::listing_for`], or now
+    /// with `again`: a call must not walk a large folder each time.
+    fn all_files(&self, again: bool) -> Arc<Vec<String>> {
+        if !again {
+            if let Some((at, files)) = self.listing.borrow().as_ref() {
+                if at.elapsed() < self.listing_for {
+                    return files.clone();
+                }
+            }
+        }
+        let files = Arc::new(self.walk_files());
+        *self.listing.borrow_mut() = Some((Instant::now(), files.clone()));
+        files
+    }
+
+    fn walk_files(&self) -> Vec<String> {
         let mut out: Vec<String> = self
             .store
             .file_hashes()
             .map(|m| m.into_keys().collect())
             .unwrap_or_default();
-        let mut seen: std::collections::HashSet<String> = out.iter().cloned().collect();
+        let mut seen: HashSet<String> = out.iter().cloned().collect();
         let mut stack = vec![self.root.clone()];
         let mut entries = 0usize;
         while let Some(dir) = stack.pop() {
@@ -713,11 +1692,16 @@ impl Server {
     }
 
     /// Lines of the repository's files that name `needle` (`path:line: text`),
-    /// at most `limit`: small text files only.
+    /// at most `limit`: small text files only, and for at most
+    /// [`MENTIONS_TIME`], so a large repository gives the lines found by then.
     fn mentions(&self, needle: &str, limit: usize) -> Vec<String> {
+        let started = Instant::now();
         let mut out = Vec::new();
-        for rel in self.all_files() {
-            let path = self.root.join(&rel);
+        for rel in self.all_files(false).iter() {
+            if started.elapsed() > MENTIONS_TIME {
+                break;
+            }
+            let path = self.root.join(rel);
             if std::fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(true) {
                 continue;
             }
@@ -783,12 +1767,17 @@ impl Server {
     }
 
     fn get_file_outline(&mut self, args: &Value) -> Result<String> {
-        let file = ["file", "path", "file_path"]
-            .iter()
-            .find_map(|k| opt_text(args, k))
-            .ok_or_else(|| anyhow!("`file` is required"))?;
+        let Some(file) = strings(args, FILE).into_iter().next() else {
+            return Ok(self.usage(
+                "get_file_outline",
+                "file",
+                "the path of one file",
+                args,
+                json!({ "file": "orders_api/routes.py" }),
+            ));
+        };
         let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
-        let rel = match self.resolve_file(file) {
+        let rel = match self.resolve_file(&file) {
             Ok(rel) => rel,
             Err(e) => return Ok(format!("{e}\n")),
         };
@@ -835,9 +1824,20 @@ impl Server {
     }
 
     fn search_symbols(&mut self, args: &Value) -> Result<String> {
-        let query = text_arg(args, "query")?;
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50) as usize;
-        let mut seen = std::collections::HashSet::new();
+        let query = strings(args, QUERY).join(" ");
+        if query.is_empty() {
+            return Ok(self.usage(
+                "search_symbols",
+                "query",
+                "a name or a part of one",
+                args,
+                json!({ "query": "create_order" }),
+            ));
+        }
+        let query = clean_target(&query).text;
+        let query = query.as_str();
+        let limit = num(args, &["limit", "max_results", "top_k"]).unwrap_or(20).clamp(1, 50) as usize;
+        let mut seen = HashSet::new();
         let mut rows: Vec<String> = Vec::new();
         let hits = self
             .store
@@ -878,22 +1878,28 @@ impl Server {
         let mut out = String::new();
         let mut left = budget.saturating_sub(count(&commit_line(&commit)));
 
-        let num = |keys: &[&str]| {
-            keys.iter().find_map(|k| match args.get(*k) {
-                Some(Value::Number(n)) => n.as_u64(),
-                Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
-                _ => None,
-            })
-        };
-        let file = ["file", "path", "file_path"].iter().find_map(|k| opt_text(args, k));
+        let num = |keys: &[&str]| num(args, keys);
+        let file = ["file", "path", "file_path", "filename"]
+            .iter()
+            .find_map(|k| opt_text(args, k));
+        // `lines: "10-20"`, or the range written after the path (`a.py:10-20`).
+        let range = ["lines", "range", "line_range"]
+            .iter()
+            .find_map(|k| opt_text(args, k))
+            .and_then(|r| clean_target(&format!("x:{r}")).lines)
+            .or_else(|| file.and_then(|f| clean_target(f).lines));
         if let Some(file) = file {
             match self.resolve_file(file) {
                 Ok(rel) => {
                     let total = std::fs::read_to_string(self.root.join(&rel))
                         .map(|t| t.lines().count())
                         .unwrap_or(0);
-                    let start = num(&["start_line", "start", "line"]).unwrap_or(1).max(1) as usize;
+                    let start = num(&["start_line", "start", "line"])
+                        .or(range.map(|r| r.0 as u64))
+                        .unwrap_or(1)
+                        .max(1) as usize;
                     let end = num(&["end_line", "end"])
+                        .or(range.filter(|r| r.1 > r.0).map(|r| r.1 as u64))
                         .map(|e| e as usize)
                         .filter(|e| *e >= start)
                         .unwrap_or(start + 80)
@@ -922,7 +1928,13 @@ impl Server {
         };
         let names: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
         if names.is_empty() && file.is_none() {
-            bail!("give `symbols` (a list of names), or `file` with `start_line` and `end_line`");
+            return Ok(self.usage(
+                "get_relevant_source",
+                "symbols",
+                "a list of symbol names, or `file` with `start_line` and `end_line`",
+                args,
+                json!({ "file": "orders_api/routes.py", "start_line": 1, "end_line": 60 }),
+            ));
         }
         for name in names {
             let name = name.as_str();
@@ -952,7 +1964,7 @@ impl Server {
                     n.file_path, n.start_line, n.end_line, n.kind, n.qualified_name
                 );
                 // The stored body is capped; a longer symbol is read from the file.
-                let stored = self.store.symbol_body(&n.id)?.unwrap_or_default();
+                let stored = self.store.symbol_body(&n.id).ok().flatten().unwrap_or_default();
                 let lines = (n.end_line - n.start_line + 1).max(1) as usize;
                 let body = if stored.lines().count() >= lines {
                     stored
@@ -996,7 +2008,8 @@ impl Server {
 
     fn get_architecture_context(&mut self, args: &Value) -> Result<String> {
         let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
-        let service = opt_text(args, "service");
+        let (service, note) = self.service_arg(args);
+        let service = service.as_deref();
         let (mut text, used) = truncate_lines(&architecture(self.store.as_ref(), service)?, budget);
         if !text.ends_with('\n') {
             text.push('\n');
@@ -1008,11 +2021,21 @@ impl Server {
                 text.push_str(&map);
             }
         }
-        Ok(text)
+        Ok(note + &text)
     }
 
     fn recall_memory(&mut self, args: &Value) -> Result<String> {
-        let query = text_arg(args, "query")?;
+        let query = strings(args, QUERY).join(" ");
+        if query.is_empty() {
+            return Ok(self.usage(
+                "recall_memory",
+                "query",
+                "what to remember about, in words",
+                args,
+                json!({ "query": "token expiry" }),
+            ));
+        }
+        let query = query.as_str();
         let budget = budget_arg(args, 800);
         let found = recall(
             self.store.as_ref(),
@@ -1049,8 +2072,20 @@ impl Server {
     }
 
     fn retain_memory(&mut self, args: &Value) -> Result<String> {
+        // Only an argument that says it is the fact is stored: a question
+        // meant for recall_memory, or a bare string, must not become one.
+        let fact = named(args, FACT).join(" ");
+        if fact.is_empty() {
+            return Ok(self.usage(
+                "retain_memory",
+                "text",
+                "one statement to keep, under that name; nothing was stored",
+                args,
+                json!({ "text": "Tokens expire after 15 minutes.", "kind": "decision" }),
+            ));
+        }
         let input = RetainInput {
-            text: text_arg(args, "text")?.to_string(),
+            text: fact,
             kind: opt_text(args, "kind").unwrap_or_default().to_string(),
             key: opt_text(args, "key").unwrap_or_default().to_string(),
             tags: args
