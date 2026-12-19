@@ -1,8 +1,8 @@
 # Argus
 
 Argus (command name `argus`) sits between your
-coding agent and the model. It builds a graph of your code, and
-uses it to send the model less text for the same work:
+coding agent and the model. It builds a graph of your code and gives
+the model the code that matters for your request:
 
 ```
 Codex (desktop app or CLI)  ──►  argus on 127.0.0.1:8787  ──►  OpenAI
@@ -17,7 +17,8 @@ Codex (desktop app or CLI)  ──►  argus on 127.0.0.1:8787  ──►  OpenA
 - Your login stays as it is. Credentials pass through and are never stored.
 - If anything goes wrong inside Argus, the original request is sent unchanged.
 - Argus, its graph and its memory run on your machine: one Rust binary, one embedded
-  database. The code a model needs goes to the provider you chose.
+  database. What a model needs for its work goes to the provider you chose: your request or
+  issue, the conversation, code, and facts from the memory.
 - **Argus.app** (new in 0.1.0, optional): a native macOS menu-bar app with the page's
   numbers, every Codex project on the Mac (sessions, worktrees, branches), running sessions
   as they work, an issue board per project that plans and works with Codex or Claude, a code
@@ -955,12 +956,13 @@ hoc; with `ARGUS_SIGN_IDENTITY` and `ARGUS_NOTARY_PROFILE` set it is signed with
 and notarized.
 
 Release: `scripts/release-macos.sh v<version>` builds the `.dmg`, the `argus` archive and
-`SHA256SUMS`, and uploads them to an existing GitHub release (`--no-upload` to only
-build them).
+`SHA256SUMS`, and uploads them to an existing GitHub release. `--no-upload` only builds them;
+`--upload-only` uploads the files of the last build as they are. Every build gives new
+checksums, so use these two when a checksum is already written somewhere.
 
 More: `docs/PROXY.md` (the proxy in detail), `docs/ARCHITECTURE.md` (what each crate
-promises), `docs/CONTEXT_GRAPH.md` (how tokens are saved at a fixed model and reasoning
-level), `docs/PRIOR_ART.md` (what came from which project), `docs/PLAN.md` (the plan),
+promises), `docs/CONTEXT_GRAPH.md` (ideas for using fewer tokens at a fixed model and
+reasoning level, not measured), `docs/PRIOR_ART.md` (what came from which project), `docs/PLAN.md` (the plan),
 `docs/DESKTOP.md` (Argus.app), `docs/ROADMAP.md` (phases 3 and 4: boards, AI-DLC, Codex
 skills, graph upgrades and the graph view), `desktop/DESIGN.md` (the app's design and API
 contracts).

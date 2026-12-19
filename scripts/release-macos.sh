@@ -3,6 +3,7 @@
 #
 #   scripts/release-macos.sh v0.1.1               build, package, upload
 #   scripts/release-macos.sh v0.1.1 --no-upload   build and package only
+#   scripts/release-macos.sh v0.1.1 --upload-only upload the files of the last build, unchanged
 #
 # Files, in target/release-files/<tag>/ (arch is this Mac's: aarch64 on Apple silicon):
 #   Argus-<version>-<arch>.dmg                         the desktop app with the daemon inside
@@ -14,15 +15,19 @@
 #
 # The release must exist already (gh release create <tag> ...), and the tag must be the
 # workspace version of Cargo.toml with a `v` in front. Uploading replaces files of the same
-# name (gh release upload --clobber). The repository is f8fvwgzc/argus, or ARGUS_RELEASE_REPO.
+# name (gh release upload --clobber). Every build gives new checksums: to test or publish a
+# checksum first, build with --no-upload and then use --upload-only. The repository is
+# f8fvwgzc/argus, or ARGUS_RELEASE_REPO.
 set -euo pipefail
 
 TAG=""
 UPLOAD=1
+BUILD=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-upload) UPLOAD=0; shift ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    --upload-only) BUILD=0; shift ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     *) [ -z "$TAG" ] || { echo "one tag only (see --help)" >&2; exit 2; }; TAG="$1"; shift ;;
   esac
@@ -32,6 +37,7 @@ say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 fail() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ -n "$TAG" ] || fail "give the release tag, such as v0.1.1 (see --help)"
+[ "$BUILD" = 1 ] || [ "$UPLOAD" = 1 ] || fail "--no-upload and --upload-only leave nothing to do"
 [ "$(uname -s)" = "Darwin" ] || fail "the macOS release files are built on a Mac"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -54,6 +60,19 @@ if [ "$UPLOAD" = 1 ]; then
   gh release view "$TAG" --repo "$GH_REPO" >/dev/null || fail "no release $TAG in $GH_REPO: create it first (gh release create $TAG)"
 fi
 
+upload() {
+  say "Uploading to $GH_REPO release $TAG"
+  (cd "$OUT" && gh release upload "$TAG" "$DMG" "$CLI_NAME.tar.gz" SHA256SUMS --repo "$GH_REPO" --clobber)
+  say "Done: https://github.com/$GH_REPO/releases/tag/$TAG"
+}
+
+if [ "$BUILD" = 0 ]; then
+  [ -f "$OUT/SHA256SUMS" ] || fail "no files in $OUT: build them first with --no-upload"
+  (cd "$OUT" && shasum -a 256 -c SHA256SUMS) || fail "the files in $OUT do not match SHA256SUMS"
+  upload
+  exit 0
+fi
+
 rm -rf "$OUT"
 mkdir -p "$OUT"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/argus-release.XXXXXX")"
@@ -69,20 +88,19 @@ cp "$REPO/dist/$DMG" "$OUT/"
 mkdir -p "$WORK/$CLI_NAME"
 cp "$REPO/target/dmg/image/Argus.app/Contents/Helpers/argus" "$WORK/$CLI_NAME/argus"
 cp "$REPO/LICENSE" "$REPO/THIRD_PARTY_NOTICES.md" "$REPO/README.md" "$REPO/CHANGELOG.md" "$WORK/$CLI_NAME/"
-# One folder in the archive; `argus update` finds the binary in it.
-COPYFILE_DISABLE=1 tar -czf "$OUT/$CLI_NAME.tar.gz" -C "$WORK" "$CLI_NAME"
+# One folder in the archive; `argus update` finds the binary in it. Without the owner options
+# every file would carry the login name of the person who built the release.
+COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 --uname root --gname wheel \
+  -czf "$OUT/$CLI_NAME.tar.gz" -C "$WORK" "$CLI_NAME"
 say "Made $OUT/$CLI_NAME.tar.gz"
 FILES=("$DMG" "$CLI_NAME.tar.gz")
 
 # ---- checksums and upload --------------------------------------------------------------
 (cd "$OUT" && shasum -a 256 "${FILES[@]}" > SHA256SUMS)
-FILES+=("SHA256SUMS")
 cat "$OUT/SHA256SUMS"
 
 if [ "$UPLOAD" = 1 ]; then
-  say "Uploading to $GH_REPO release $TAG"
-  (cd "$OUT" && gh release upload "$TAG" "${FILES[@]}" --repo "$GH_REPO" --clobber)
-  say "Done: https://github.com/$GH_REPO/releases/tag/$TAG"
+  upload
 else
   say "Done (not uploaded): $OUT"
 fi

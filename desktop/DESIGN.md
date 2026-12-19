@@ -382,7 +382,8 @@ The app talks to `http://127.0.0.1:8787` by default; `ARGUS_DAEMON` or Settings 
 
 Everything in sections 2, 8 and 9 that is not listed here. The window was looked at page by page with the
 sample data of `desktop/fixtures` and against a real daemon; the board and the Reviewer ran there with
-stand-ins for Codex, the model provider and GitHub.
+test programs in place of Codex, the model provider and GitHub. The board was also used with a real
+Codex. Claude and the two APIs were not yet tested with real accounts.
 
 Not built yet:
 
