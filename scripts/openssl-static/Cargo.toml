@@ -1,0 +1,14 @@
+# Builds the static OpenSSL that the `argus` of the .dmg is linked with (scripts/build-dmg.sh).
+#
+# Its own workspace, so that OpenSSL's source never enters the lock file of Argus.
+[workspace]
+
+[package]
+name = "openssl-static"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+openssl-src = "300"

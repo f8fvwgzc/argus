@@ -1,0 +1,59 @@
+{
+ "at": 1797480000,
+ "sessions": [
+  {
+   "id": "75101dcd-fc88-455b-aafc-9e53e0b06689",
+   "project_id": "a1b2c3d4e5f60718",
+   "project": "argus-demo",
+   "title": "Group the trace events by turn and show exit codes",
+   "model": "gpt-5.5",
+   "status": "running",
+   "started_at": 1797478740,
+   "updated_at": 1797479996,
+   "turns": 3,
+   "tokens": {
+    "input": 1840000,
+    "cached": 1690000,
+    "output": 21400,
+    "reasoning": 9800
+   },
+   "context_fill": 0.42
+  },
+  {
+   "id": "cb05cab6-5afe-4ab8-ad38-31d92cfc68be",
+   "project_id": "a1b2c3d4e5f60718",
+   "project": "argus-demo",
+   "title": "Add a retry budget to the webhook sender",
+   "model": "gpt-5.5",
+   "status": "waiting",
+   "started_at": 1797476100,
+   "updated_at": 1797479690,
+   "turns": 6,
+   "tokens": {
+    "input": 4120000,
+    "cached": 3830000,
+    "output": 48200,
+    "reasoning": 20100
+   },
+   "context_fill": 0.88
+  },
+  {
+   "id": "1ba8aba1-a88b-4c65-a57f-4a4e1b3cad3d",
+   "project_id": "a1b2c3d4e5f60718",
+   "project": "argus-demo",
+   "title": "Port the lane graph from the design notes",
+   "model": "gpt-5.5-codex",
+   "status": "done",
+   "started_at": 1797471000,
+   "updated_at": 1797479100,
+   "turns": 4,
+   "tokens": {
+    "input": 2270000,
+    "cached": 2040000,
+    "output": 30900,
+    "reasoning": 14700
+   },
+   "context_fill": 0.31
+  }
+ ]
+}

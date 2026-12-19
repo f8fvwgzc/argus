@@ -1,0 +1,56 @@
+{
+ "error": null,
+ "default_branch": "main",
+ "branches": [
+  "main",
+  "feat/lanes",
+  "codex/fix-trace",
+  "spike/x"
+ ],
+ "prs": [
+  {
+   "number": 42,
+   "title": "Add a retry budget to the webhook sender",
+   "author": "dev",
+   "base": "main",
+   "head": "feat/retry-budget",
+   "url": "https://github.com/example/argus-demo/pull/42",
+   "draft": false,
+   "updated_at": 1797474600,
+   "checks": "fail"
+  },
+  {
+   "number": 41,
+   "title": "Port the lane graph",
+   "author": "robin",
+   "base": "main",
+   "head": "feat/lanes",
+   "url": "https://github.com/example/argus-demo/pull/41",
+   "draft": true,
+   "updated_at": 1797390000,
+   "checks": "pass"
+  }
+ ],
+ "commits": [
+  {
+   "sha": "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+   "subject": "Keep the retry count across restarts",
+   "at": 1797472800
+  },
+  {
+   "sha": "1a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+   "subject": "Send webhooks from a queue",
+   "at": 1797465600
+  },
+  {
+   "sha": "2a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+   "subject": "Fix the trace reader",
+   "at": 1797458400
+  },
+  {
+   "sha": "3a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+   "subject": "Show the branch in the header",
+   "at": 1797451200
+  }
+ ]
+}

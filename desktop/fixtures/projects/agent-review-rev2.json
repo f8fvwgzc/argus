@@ -1,0 +1,69 @@
+{
+ "review": {
+  "project_id": "a1b2c3d4e5f60718",
+  "project": "argus-demo",
+  "skipped": [],
+  "findings": [],
+  "error": null,
+  "posted_url": null,
+  "provider": "openai",
+  "model": "gpt-5.5",
+  "effort": "high",
+  "id": "rev2",
+  "target": {
+   "kind": "branches",
+   "number": null,
+   "base": "main",
+   "head": "feat/lanes",
+   "path": null
+  },
+  "title": "main ← feat/lanes",
+  "state": "running",
+  "verdict": null,
+  "summary": "",
+  "base": "1111111111111111111111111111111111111111",
+  "head": "2222222222222222222222222222222222222222",
+  "files": 4,
+  "additions": 96,
+  "deletions": 12,
+  "stage": {
+   "checks": "none",
+   "merged": false,
+   "deployed": null
+  },
+  "tokens": {
+   "input": 61000,
+   "cached": 40000,
+   "output": 1200,
+   "reasoning": 800
+  },
+  "created_at": 1797479940,
+  "updated_at": 1797479998
+ },
+ "items": [
+  {
+   "seq": 1,
+   "at": 1797478520000,
+   "kind": "tool",
+   "text": "",
+   "tool": "list_changes",
+   "args": "main…feat/lanes",
+   "output": "4 files",
+   "ms": 40,
+   "ok": true,
+   "running": false
+  },
+  {
+   "seq": 2,
+   "at": 1797478540000,
+   "kind": "tool",
+   "text": "",
+   "tool": "read_diff",
+   "args": "src/ui/lanes.rs",
+   "output": null,
+   "ms": null,
+   "ok": null,
+   "running": true
+  }
+ ]
+}

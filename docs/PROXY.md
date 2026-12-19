@@ -1,10 +1,10 @@
-# The proxy: lge between the agent and the model
+# The proxy: Argus between the agent and the model
 
 ```
-Codex desktop app / Codex CLI  ->  lge on 127.0.0.1:8787  ->  OpenAI
+Codex desktop app / Codex CLI  ->  argus on 127.0.0.1:8787  ->  OpenAI
 ```
 
-`lge serve` is one local process (or one container) that is:
+`argus serve` is one local process (or one container) that is:
 
 - a **proxy** for the provider's Responses API: it forwards every request, shortens
   what it understands, and relays the streamed answer untouched;
@@ -13,7 +13,7 @@ Codex desktop app / Codex CLI  ->  lge on 127.0.0.1:8787  ->  OpenAI
 - a **page** (`/`) that shows input, cached, output and reasoning tokens per session,
   what each rule did, the packs, Codex's background requests, the cache monitor, the
   fixed prefix, the holdout comparison and the folders in the graph.
-  `lge report` prints the same page as plain text (`--redact` to share it, `--json` for
+  `argus report` prints the same page as plain text (`--redact` to share it, `--json` for
   the status JSON).
 
 The model is whatever the agent asked for. So is the reasoning level, unless
@@ -38,16 +38,17 @@ The model is whatever the agent asked for. So is the reasoning level, unless
   tool call or tool output, assistant message, compaction item or item reference, no
   second typed message, no compaction summary or turn-aborted notice, no
   `previous_response_id`, and it is not the request for a compaction's summary. A
-  conversation lge first meets midway (a resumed or forked thread, one started before lge
+  conversation Argus first meets midway (a resumed or forked thread, one started before Argus
   was connected, a lost record) keeps the client's effort for good; its reason says "not
-  applied: the conversation was already under way when lge first saw it".
+  applied: the conversation was already under way when Argus first saw it".
 - The decision is stored at once, before the answer, and every later request of the
   conversation, the request for a compaction's summary included, gets the same effort,
   even if the setting changes or the daemon restarts, so the prompt cache is never broken
   by it.
 - Held-out conversations and Codex's background requests (and background sessions) are
-  never changed. The holdout arm measures the rules, the packs and, with `router_apply` on,
-  the effort together; `lge ab` measures those and the prompt enhancer. Neither isolates
+  never changed, and neither are runs of the issue board: their level is the one chosen on
+  the issue or in a rule. The recommendation is still logged. The holdout arm measures the rules, the packs and, with `router_apply` on,
+  the effort together; `argus ab` measures those and the prompt enhancer. Neither isolates
   the effort.
 - If the provider refuses a request sent at the lowered effort (400, 413, 422), the first
   one or a later one (for example after the thread moved to a model that does not take
@@ -58,7 +59,7 @@ The model is whatever the agent asked for. So is the reasoning level, unless
   the applied level (`top` = the client's effort kept).
 
 There is no automatic retry at a higher effort: the proxy cannot tell whether a task
-succeeded. `lge run` in routed mode does retry after failed local checks.
+succeeded. `argus run` in routed mode does retry after failed local checks.
 
 ## What it changes in a request
 
@@ -66,8 +67,8 @@ Only two kinds of item in the conversation, and nothing else in the body:
 
 - **a tool output**, which a rule may replace (below);
 - **a message the user typed**. The request in it is put into its template by the prompt
-  enhancer (`~/.lge/prompts`), and one context item may be added after it: the evidence
-  pack for that message, in `<lge_context>` tags, when it names a symbol or clearly
+  enhancer (`~/.argus/prompts`), and one context item may be added after it: the evidence
+  pack for that message, in `<argus_context>` tags, when it names a symbol or clearly
   matches one (a search hit that shares at least two words with it). Small talk gets
   no pack, and Codex's background requests get neither a template nor a new pack (see
   "Codex's background requests"). When a pack is added, how large it is and how long it
@@ -76,7 +77,7 @@ Only two kinds of item in the conversation, and nothing else in the body:
 A typed request is enhanced once, in the request that brings it: while it is the newest
 message and the model has answered nothing after it. Every later request of the
 conversation sends the same text, the request for a compaction's summary and the ones
-after a restart included. A request lge first meets with an answer after it went out as it
+after a restart included. A request Argus first meets with an answer after it went out as it
 was typed, and stays so. The short form of a template, which points back at the method and
 format given before, is used only while the message with the full template is still in the
 history; a request that went out in the short form and is typed again once that message is
@@ -85,20 +86,20 @@ gone gets the full one.
 ### Copies of a conversation
 
 A fork, a side chat or a thread under a new id starts with the history of another
-conversation. The provider has that history cached as lge sent it for the parent: with its
+conversation. The provider has that history cached as Argus sent it for the parent: with its
 shortened outputs, packs and enhanced requests. So when the first request of a
-conversation already has a history, lge looks among the conversations it has in memory for
+conversation already has a history, Argus looks among the conversations it has in memory for
 the one whose last request starts with the most of the same items, and takes over its
 decisions: the shared items go out with the same bytes, and the cache serves them. They
 must share an item of a turn the model answered, or the parent's whole last request: the
-same first words alone make no copy. `serve.log` has a line for it (`lge: conversation
+same first words alone make no copy. `serve.log` has a line for it (`argus: conversation
 1a2b3c4d is a copy of 5e6f7a8b: its first 120 items go out as they did there`). Nothing is
 counted twice, and what the parent did after the copy was made is not taken over. While
 the parent is in a request of its own, the copy waits for it (35 seconds at most).
 
-A copy is put in its parent's arm of the holdout, since what lge changed in the parent is
+A copy is put in its parent's arm of the holdout, since what Argus changed in the parent is
 in its history; with `holdout_share` at 0 again, a copy of a held-out conversation is an
-ordinary one. A background session of Codex is never a parent, and a parent lge has not
+ordinary one. A background session of Codex is never a parent, and a parent Argus has not
 seen since it started is not looked up. A history without a parent goes out exactly as
 Codex sends it.
 
@@ -109,18 +110,18 @@ nothing was replaced or added is forwarded as the exact bytes that came in.
 
 ### The rules for tool outputs
 
-| Rule | What it does | Default | Its `lge:` line | How to get the content back |
+| Rule | What it does | Default | Its `argus:` line | How to get the content back |
 |---|---|---|---|---|
-| `check` | A test, lint, type-check or build run (pytest, cargo `test`/`build`/`check`/`clippy`/`nextest`, jest, vitest, tsc, eslint, pyright, mypy, ruff, flake8, go `test`/`build`/`vet`, golangci-lint `run`, Maven, Gradle, gcc, clang) becomes every failure, every warning grouped by rule with all its locations, or one line when it passed (see "When a pass is stated") | on | ``lge: output of `cargo` reduced to its result and its 3 warnings (every location listed). Running the same command again before changing anything prints it whole.`` | Run the same command again before changing anything |
-| `search_cap` | An `rg`, `grep`, `git grep` or `ag` search (alone, or piped only into `head`, `tail`, `sort`, `uniq`, `grep` or `rg`) with 60 or more matching lines that make up at least half of its non-blank lines is capped: the files the task is about first, then the files with the most matches, 6 lines per file, 60 in all. Lines that are not matches stay where they are | on | `path: (+4 more matching lines in this file)` after a capped file, and a closing line: ``lge: 60 of 412 matching lines shown, from 14 of 37 files. Not shown: a.py (12), b.py (3), ... Narrow the pattern or search one file to see the rest, or run the same search again before changing anything to see it whole.`` Every file left out is named with its count while the list fits in about 1,000 tokens, then `, and k more files (m matching lines; rg -l with the same pattern lists them)` | Narrow the pattern, search one file, or run the same search again before changing anything |
-| `repeat_pointer` | The same output of 2,000 bytes or more a second time, while the first copy, sent whole, is still in the request, becomes one line. Never a pointer to a shortened copy | on | ``lge: identical to the output of run 2 of `cargo test` earlier in this conversation (304 lines, first line: "running 12 tests"); it is not repeated here.`` | The first copy is in the conversation; once it is gone (after a compaction) the item is decided again |
-| `skeleton` | A read of a whole indexed file (`cat`, `cat -n`, `nl -ba`, or a range from line 1): definitions the task is not about keep their signature and first docstring line; each body of 8 or more lines is replaced by a marker. Only when the file inside the repository is exactly what was indexed and the output is exactly its lines from the top | shadow | `# lge: shortened view of svc/orders.py (lines 1-120): 2 definition(s) this task does not involve are reduced to their signature.` and ``# lge: 31 lines of function `create_order` left out; read them with: sed -n '5,35p' svc/orders.py`` | The `sed -n` in the marker; once a file's skeleton was sent, every later read of it is sent whole |
-| `inert` | Escape codes removed, carriage-return redraws applied, trailing blanks trimmed, and runs of 3 or more identical lines of 8 or more characters collapsed. Runs first, on every output except reads, diffs and JSON | on | `lge: the line above repeats 41 more times` | Nothing is lost: the line and its count are there |
-| `path_fold` | A list of 40 or more plain paths (`rg --files`, `rg -l`, `grep -l`, `git ls-files`, `git ls-tree --name-only`, `fd`, `find` without `-exec`, `-printf`, `-print0`, ...) writes each run of files in one folder as `dir/ a b c`, in the original order. Sent only when unfolding it gives back the input byte for byte | on | `lge: paths grouped by folder; a line "dir/ a b" stands for dir/a and dir/b.` | Nothing is lost |
+| `check` | A test, lint, type-check or build run (pytest, cargo `test`/`build`/`check`/`clippy`/`nextest`, jest, vitest, tsc, eslint, pyright, mypy, ruff, flake8, go `test`/`build`/`vet`, golangci-lint `run`, Maven, Gradle, gcc, clang) becomes every failure, every warning grouped by rule with all its locations, or one line when it passed (see "When a pass is stated") | on | ``argus: output of `cargo` reduced to its result and its 3 warnings (every location listed). Running the same command again before changing anything prints it whole.`` | Run the same command again before changing anything |
+| `search_cap` | An `rg`, `grep`, `git grep` or `ag` search (alone, or piped only into `head`, `tail`, `sort`, `uniq`, `grep` or `rg`) with 60 or more matching lines that make up at least half of its non-blank lines is capped: the files the task is about first, then the files with the most matches, 6 lines per file, 60 in all. Lines that are not matches stay where they are | on | `path: (+4 more matching lines in this file)` after a capped file, and a closing line: ``argus: 60 of 412 matching lines shown, from 14 of 37 files. Not shown: a.py (12), b.py (3), ... Narrow the pattern or search one file to see the rest, or run the same search again before changing anything to see it whole.`` Every file left out is named with its count while the list fits in about 1,000 tokens, then `, and k more files (m matching lines; rg -l with the same pattern lists them)` | Narrow the pattern, search one file, or run the same search again before changing anything |
+| `repeat_pointer` | The same output of 2,000 bytes or more a second time, while the first copy, sent whole, is still in the request, becomes one line. Never a pointer to a shortened copy | on | ``argus: identical to the output of run 2 of `cargo test` earlier in this conversation (304 lines, first line: "running 12 tests"); it is not repeated here.`` | The first copy is in the conversation; once it is gone (after a compaction) the item is decided again |
+| `skeleton` | A read of a whole indexed file (`cat`, `cat -n`, `nl -ba`, or a range from line 1): definitions the task is not about keep their signature and first docstring line; each body of 8 or more lines is replaced by a marker. Only when the file inside the repository is exactly what was indexed and the output is exactly its lines from the top | shadow | `# argus: shortened view of svc/orders.py (lines 1-120): 2 definition(s) this task does not involve are reduced to their signature.` and ``# argus: 31 lines of function `create_order` left out; read them with: sed -n '5,35p' svc/orders.py`` | The `sed -n` in the marker; once a file's skeleton was sent, every later read of it is sent whole |
+| `inert` | Escape codes removed, carriage-return redraws applied, trailing blanks trimmed, and runs of 3 or more identical lines of 8 or more characters collapsed. Runs first, on every output except reads, diffs and JSON | on | `argus: the line above repeats 41 more times` | Nothing is lost: the line and its count are there |
+| `path_fold` | A list of 40 or more plain paths (`rg --files`, `rg -l`, `grep -l`, `git ls-files`, `git ls-tree --name-only`, `fd`, `find` without `-exec`, `-printf`, `-print0`, ...) writes each run of files in one folder as `dir/ a b c`, in the original order. Sent only when unfolding it gives back the input byte for byte | on | `argus: paths grouped by folder; a line "dir/ a b" stands for dir/a and dir/b.` | Nothing is lost |
 | `json_minify` | One whole JSON object or array of at most 8 MB loses the whitespace outside its strings; keys, values, number spellings, escapes and key order stay byte for byte. For commands that print JSON (`gh api`, `curl`, `jq`, `kubectl -o json`, `aws`, `--json`, `--format json`, ...) and for tools that are neither a shell nor a file reader | on | none | Nothing is lost |
-| `line_clip` | A numbered search match (`path:line:text`, or rg's heading layout) whose text is over 500 characters keeps 300 characters from 100 before the pattern's first match (from the start when the pattern does not match) | shadow | `...[lge: +4210 chars; whole line: sed -n '17p' dist/app.js]` | The `sed -n` in the marker |
-| `noise` | Progress lines of a command that exited with code 0, from a table of entries: installs (npm, pnpm, yarn, bun, pip, uv, poetry, bundle, composer, brew, `cargo fetch`/`update`/`install`), `git push`/`pull`/`fetch`/`clone`, the hints of a long `git status`, wget, `docker build`/`pull`, make, `terraform plan`, pre-commit. A line that mentions an error, a warning, a failure, a deprecation, a vulnerability, security, a denial, a conflict, a fatal condition or a URL is always kept, and so is a `remote:` line that is not git's own progress counter. There is never a cap on lines | shadow | ``lge: 214 progress lines of `npm install` left out (exit code 0).`` | Run the same command again before changing anything |
-| `lockfile` | A whole read of `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml` or `yarn.lock` becomes its sorted `name@version` list | shadow | ``lge: Cargo.lock shown as its package list (60 packages, name@version, sorted); hashes, sources and dependency lists are left out. Find an entry with: rg -n -A4 'name = "NAME"' Cargo.lock`` | The `rg` in the marker, or a range read |
+| `line_clip` | A numbered search match (`path:line:text`, or rg's heading layout) whose text is over 500 characters keeps 300 characters from 100 before the pattern's first match (from the start when the pattern does not match) | shadow | `...[argus: +4210 chars; whole line: sed -n '17p' dist/app.js]` | The `sed -n` in the marker |
+| `noise` | Progress lines of a command that exited with code 0, from a table of entries: installs (npm, pnpm, yarn, bun, pip, uv, poetry, bundle, composer, brew, `cargo fetch`/`update`/`install`), `git push`/`pull`/`fetch`/`clone`, the hints of a long `git status`, wget, `docker build`/`pull`, make, `terraform plan`, pre-commit. A line that mentions an error, a warning, a failure, a deprecation, a vulnerability, security, a denial, a conflict, a fatal condition or a URL is always kept, and so is a `remote:` line that is not git's own progress counter. There is never a cap on lines | shadow | ``argus: 214 progress lines of `npm install` left out (exit code 0).`` | Run the same command again before changing anything |
+| `lockfile` | A whole read of `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml` or `yarn.lock` becomes its sorted `name@version` list | shadow | ``argus: Cargo.lock shown as its package list (60 packages, name@version, sorted); hashes, sources and dependency lists are left out. Find an entry with: rg -n -A4 'name = "NAME"' Cargo.lock`` | The `rg` in the marker, or a range read |
 | `rerun_delta` | What a diff against the latest copy of the same command sent whole in the request would save. Measured only, never sent | measured | none (never sent) | - |
 | `read_delta` | What a diff against an earlier whole read covering the same lines would save: a read inside an earlier one is compared with its own lines of it, so a narrower re-read after an edit counts. Measured only, never sent | measured | none (never sent) | - |
 
@@ -138,7 +139,7 @@ was for:
 | Another whole read, or a read from line 1 | `skeleton` (when the repository has a graph) |
 | A read further down, a diff | none |
 | `rtk <cmd>`, or output with RTK's markers | `inert` only |
-| `LGE_RAW=1 <cmd>` | none |
+| `ARGUS_RAW=1 <cmd>` | none |
 | Any other command | `inert`, then `check` judged by the content; if the output is not a check run and the exit code is known to be 0, `noise` |
 | No known command (another tool, a script the proxy cannot read) | escape codes and carriage returns only, `check` by content, `search_cap` for numbered matches only, and `json_minify` for a tool that is not a shell, `write_stdin`, or a tool whose name looks like a file reader |
 
@@ -176,38 +177,38 @@ A check run is replaced by one `ok` line only when all of these hold:
   `vet`, `golangci-lint` for `run`.
 
 A run with failures is reduced to its failures and warnings even when its status is
-hidden. A non-zero exit with no failure found is sent as it is: lge does not know why it
+hidden. A non-zero exit with no failure found is sent as it is: Argus does not know why it
 failed. When no exit code is known (a code-mode part that printed only the output, a tool
 that is not a shell), a run can be called passed only by its closing line and the other
 checks above.
 
 ## Getting back what was left out
 
-Every `lge:` line names a way back (the table above). Two ways work for any command the
+Every `argus:` line names a way back (the table above). Two ways work for any command the
 proxy can read:
 
 - **Run the same command again with nothing changed in between.** When an earlier call
   in the conversation ran the same normalised command, its output was shortened by a
   lossy rule, and no call that may have changed files lies between them, the new output
   is sent whole. A change is any shell command that is not read-only, `apply_patch`, a
-  code-mode script that may write, and any tool except lge's own graph tools and Codex's
+  code-mode script that may write, and any tool except Argus's own graph tools and Codex's
   `update_plan`, `view_image`, `list_mcp_resources`, `list_mcp_resource_templates`,
   `read_mcp_resource` and `tool_search`. A third identical run points at the second, which
   was sent whole. A re-run after an edit is shortened again: it checks the change.
-- **`LGE_RAW=1 <command>`** is never shortened, in a chain too. Codex matches its saved
-  approvals against the start of a command, so a command that starts with `LGE_RAW=1` may
+- **`ARGUS_RAW=1 <command>`** is never shortened, in a chain too. Codex matches its saved
+  approvals against the start of a command, so a command that starts with `ARGUS_RAW=1` may
   not match an approval saved for the command alone and may ask again.
 
 ## Packs: when they are added and how long they stay
 
-A pack is one context item, a user message in `<lge_context>` tags placed right after the
+A pack is one context item, a user message in `<argus_context>` tags placed right after the
 typed message it is for: what the code graph says about the message (its conclusions
 first, then the places to start from) and, when they fit, up to 300 tokens of remembered
 facts (decisions, conventions, recent commits). Codex re-sends it on every later request,
 so a pack costs its tokens once per request after it, and a long conversation pays for
 its packs hundreds of times. The rules below bound that cost.
 
-The graph is that of the folder in lge that holds the request's working folder: the
+The graph is that of the folder in Argus that holds the request's working folder: the
 `<cwd>` of Codex's environment context, read only from a message part that opens with
 `<environment_context>`. A `<cwd>` quoted in a typed message or in pasted output never
 decides it.
@@ -222,6 +223,10 @@ only when all of these hold (in brackets, what the page counts when that check f
   requests");
 - a graph of the repository Codex works in is ready; a message first seen while none is
   gets no pack, for good;
+- the message has no Argus context of its own: the first message of a run on the issue
+  board brings its brief (`brief.rs`: the code the issue is about, remembered facts and
+  earlier runs) in the same `<argus_context>` frame. Nothing inside a brief can end that
+  frame: a tag of that name in a fact or a title loses its `<`;
 - the message is at most 8,000 bytes, and the conversation has had fewer than 6 packs;
 - the message names a symbol or clearly matches one (a search hit that shares at least
   two words with it);
@@ -230,7 +235,7 @@ only when all of these hold (in brackets, what the page counts when that check f
   ("already known");
 - those packs leave at least 300 tokens of `pack_conversation_budget` (3,000 by default)
   ("no room", `over_budget`);
-- for a follow-up (any pack after the conversation's first), one of its starting points
+- for a follow-up (any pack after the conversation's first pack or brief), one of its starting points
   is in a file that nothing before the message in the request named: no tool call's
   arguments, no tool output as it was sent, no pack. A file counts as named when its
   whole path relative to the repository root appears, not as part of a longer name
@@ -243,7 +248,7 @@ only when all of these hold (in brackets, what the page counts when that check f
 
 Its size: the code-graph part is built to at most `context_budget` (1,500 by default), or
 600 when its starting points are all in one file that nothing outside it uses. The frame
-(the `<lge_context>` tags and their opening lines) and up to 300 tokens of remembered
+(the `<argus_context>` tags and their opening lines) and up to 300 tokens of remembered
 facts come on top. The whole item is at most the room the packs before it leave in
 `pack_conversation_budget` and, for a follow-up, at most 600. Remembered facts are left
 out first when they do not fit. A pack opens with "# Context for the message above": the
@@ -289,8 +294,8 @@ starting points, so a later message about the same code may get a pack again.
   history. The provider's cache cannot match from there on anyway, so leaving the pack
   out costs no cached token, and every item before it, packs included, keeps its bytes.
   The newest message's pack, which may stay, is at or after that item too. The cache
-  monitor counts such a request as the client's break; any change lge made before the
-  client's break is counted as lge's (a bug).
+  monitor counts such a request as the client's break; any change Argus made before the
+  client's break is counted as Argus's (a bug).
 - After a restart, the ledger (see "Why the prompt cache keeps working") gives each pack
   that is still inserted its exact text, the packs retired, and a hash of the client's
   items up to each message, so the daemon sends the same packs and retires the same ones
@@ -312,7 +317,7 @@ not added as already known, not added for lack of room (`over_budget`), not adde
 large for a follow-up (`too_large`; records written before this version count those
 under `over_budget`), and retired after the history was rewritten (a compaction, an
 edit, a rollback), and apart what held-out sessions would have added. The tokens of packs
-present in the requests are the session's "Added"; their total over those sessions
+present in the requests, and of the brief of a board run, are the session's "Added"; their total over those sessions
 (`tokens_sent`, every version) comes with how much of it is in sessions whose packs no
 count covers (`tokens_sent_uncounted`: no pack count and no pack in the ledger, recorded
 before v0.0.2), how much in Codex's background sessions (`tokens_sent_background`), and
@@ -322,7 +327,7 @@ counted as added, from its ledger, and never as already known, no room or too la
 ## Codex's background requests
 
 Codex makes requests that no one works in: the approval reviewer, `/review`, task titles
-and recaps, memory consolidation. lge takes a request for one when
+and recaps, memory consolidation. Argus takes a request for one when
 
 - its `x-openai-subagent` header (or the same key of the body's `client_metadata`) names
   a sub-agent other than `collab_spawn`: Codex sends `review`, `memory_consolidation`,
@@ -390,7 +395,7 @@ effort `router_apply` lowered holds for it as for every request of the conversat
 Codex and its IDE integration put context in front of what you type: the open files and
 the selection under `# Context from my IDE setup:`, referenced chats, and (in the desktop
 app) mentioned files. The part you typed follows the line `## My request for Codex:`.
-When a typed message starts with a `#` heading and has such a line, lge reads what comes
+When a typed message starts with a `#` heading and has such a line, Argus reads what comes
 after the first one for the task shown on the page, for the router, and for a new
 decision about a pack (starting points, the size check, the words of the conversation). A
 message that does not start with a `#` heading, or has no such line, is read whole, as
@@ -408,12 +413,12 @@ tokens over its requests); a session recorded before v0.0.2 stored no request co
 shows "–" for both. The table lists the newest 50 sessions that are not Codex's background
 ones and the newest 10 background ones, so hundreds of approval reviews cannot push a long
 session out of it. Under it, a note names every stored session (not only those of the
-table), background ones and those of an `lge ab` run left out, with at least 50 requests and more
+table), background ones and those of an `argus ab` run left out, with at least 50 requests and more
 than 150,000 input tokens per request on average, the latest first, each with when its
 last request was recorded: every request of such a session re-sends that many tokens. The
 status gives the same list (`long_sessions`, with `started_at` and `finished_at`).
 
-It is a report only. lge never edits Codex's configuration; what to do is your choice.
+It is a report only. Argus never edits Codex's configuration; what to do is your choice.
 Two things make each request smaller:
 
 - a new session per task;
@@ -423,7 +428,7 @@ Two things make each request smaller:
   keeps later requests smaller. The cost: after a compaction Codex works from its summary
   and the messages it kept, not the whole history, so it may have to read files again;
   each compaction is one more model request over the whole history; and the compacted
-  history is new to the provider's cache. At a compaction lge retires the packs of older
+  history is new to the provider's cache. At a compaction Argus retires the packs of older
   messages (see "How long a pack stays").
 
 ## Code mode
@@ -466,7 +471,7 @@ parts and every part that is not text stay as they are.
 ## RTK
 
 [RTK](https://github.com/rtk-ai/rtk) condenses command output before the agent sees it.
-lge never shortens an output twice:
+Argus never shortens an output twice:
 
 - `rtk proxy <cmd>` and `rtk bypass <cmd>` print the raw output: read as `<cmd>`.
 - `rtk <cmd>` has been condensed by RTK: only `inert` applies.
@@ -504,12 +509,12 @@ counts.
 ## Recovery rate and demotion
 
 For each item a lossy or measure-only rule changed (or, in shadow, would have changed),
-lge watches the next calls in the same conversation, read from the history each request
+Argus watches the next calls in the same conversation, read from the history each request
 carries: 3 calls, 5 for a skeleton. The item is judged once that many calls exist. It
 counts as recovered when one of those calls:
 
 - runs its producer again (program and arguments) with no change in between; an
-  `LGE_RAW=1` re-run counts even after a change;
+  `ARGUS_RAW=1` re-run counts even after a change;
 - reads a range one of its markers named (`sed -n 'A,Bp' file`; a whole read of that file
   covers it);
 - searches or reads a file its note listed as left out;
@@ -523,7 +528,7 @@ bytes, the reason (`recovery 18.5% over 214 items since 2026-11-02`) is saved in
 `daemon.json` (`demoted`) and logged. A rule with at least 200 judged items and a rate
 below **5%** is shown as healthy. "Re-enable" on the page removes the demotion and sets
 `rule_since` to now, so earlier items no longer count. These numbers are fixed in code
-(`crates/lge-proxy/src/rules.rs`: `FOLLOW_UP_CALLS`, `SKELETON_FOLLOW_UP_CALLS`,
+(`crates/argus-proxy/src/rules.rs`: `FOLLOW_UP_CALLS`, `SKELETON_FOLLOW_UP_CALLS`,
 `MIN_JUDGED`, `DEMOTE_ABOVE`, `HEALTHY_BELOW`) and were set before any data.
 
 If `daemon.json` cannot be read, the daemon starts from the default settings (rules at
@@ -533,21 +538,21 @@ page. The file's settings are left as written until settings are saved from the 
 
 ## Measurements added in v0.0.6 (counts only, nothing is changed)
 
-- **Scripts lge could not read.** An output of a code-mode script that lge cannot split
+- **Scripts Argus could not read.** An output of a code-mode script that Argus cannot split
   per command (a loop over a command array, outputs joined in one `text(...)`, computed
   `cmd` or `workdir`, an `apply_patch` and an `exec` in one script) is judged by its
   content only. The page counts those outputs of 400 tokens or more (smaller ones could
   never be shortened), once each, and shows their tokens and share of tool output ("Scripts
-  lge could not read"). Restoring an item from the ledger or a later request counts
+  Argus could not read"). Restoring an item from the ledger or a later request counts
   nothing again. The count does not enter any rule's items or "Removed from tool output".
   Nothing is built to read such scripts until this count shows a large share.
 - **The approval reviewer (guardian).** The page says its sessions are reviewer threads (one
   per fork or replaced trunk), not approvals, and its requests include resampled denials and
   retries, and shows parents, threads, single-request threads and requests per parent. For
-  each guardian request lge also compares, per item (instructions, tools, each input item),
+  each guardian request Argus also compares, per item (instructions, tools, each input item),
   its start with the previous request of the same parent and sets that against the
   provider's cached tokens: "shareable but not cached" is an upper bound, split by overlap,
-  gap over 300 s, same or different cache key, same or new thread, and whether lge changed
+  gap over 300 s, same or different cache key, same or new thread, and whether Argus changed
   bytes. Memory keeps only hashes and token estimates for the last request of up to 64
   parents, each dropped after an hour. No text is stored and no request changes.
 - **Packs.** The packs line also counts typed messages that reached the 6-pack limit of a
@@ -555,9 +560,9 @@ page. The file's settings are left as written until settings are saved from the 
   added, and typed messages first seen while their folder had no graph yet (no pack, for
   good). The folder list shows how long its last index took.
 - **Graphs on disk.** Each graph folder records the project folder it was built for
-  (`root.txt`). The page and `lge graphs` list every graph with its size and whether its
+  (`root.txt`). The page and `argus graphs` list every graph with its size and whether its
   folder is listed; removing a folder from the list says how big its graph is and where.
-  Nothing deletes a graph by itself: `lge graphs --delete <name> --yes` (or the page's
+  Nothing deletes a graph by itself: `argus graphs --delete <name> --yes` (or the page's
   button) does, after you confirm, and refuses a graph of a listed folder.
 - **The background table** shows cached and uncached input per label (a "-" for sessions
   recorded without it), and the compaction row shows "-" instead of 0 when none of its
@@ -567,7 +572,7 @@ page. The file's settings are left as written until settings are saved from the 
   groups Codex has a switch for (all sub-agent tools: `[agents] enabled = false`;
   `request_user_input`; an MCP server or the plugin that declares it). Keys were checked
   against Codex 0.160.0 and may differ in other versions; a tool with no known switch has an
-  empty cell. lge never writes the file.
+  empty cell. Argus never writes the file.
 - **Task labels.** On the page, a mention link such as `[$name](path)` shows as `$name`.
   Image and audio label lines of an attachment are left out of the text the task and the
   pack are read from. What is stored and sent does not change.
@@ -585,11 +590,11 @@ shares between a parent and its sub-agents); a share of 1 holds out every conver
 copy of a conversation goes into its parent's arm (see "Copies of a conversation").
 The arm is stored with the session (`proxy` or `proxy-holdout`) and kept across restarts.
 A background session (see "Codex's background requests") is never held out and is left
-out of the comparison.
+out of the comparison. So is a run of the issue board: it has its brief in either arm.
 
 The page compares the two arms over the sessions of the last 30 days that were placed in
 an arm at random: those that started while the holdout share was above 0 (stored as
-`randomized`). A session that started while the share was 0, or was stored before lge
+`randomized`). A session that started while the share was 0, or was stored before Argus
 recorded this, is left out, and so is one recorded before v0.0.2, which has no request
 count; the page says how many were left out and why (`left_out`, `left_out_note`). It
 shows per-session medians of input, cached, uncached, output and reasoning tokens, model
@@ -598,30 +603,30 @@ bootstrap interval (2,000 resamples, fixed seed). No difference is shown while e
 has fewer than 30 sessions. A held-out conversation gives up whatever the rules would
 have saved in it. The arms differ in the rules, the packs and, with `router_apply` on, the
 effort, so the difference is that of all of it together. It does not include the prompt
-enhancer, which both arms have; `lge ab` does, whose off arm goes without it.
+enhancer, which both arms have; `argus ab` does, whose off arm goes without it.
 
-`lge ab` names its arm in the settings (`ab_arm`, `on` or `off`, never read back from
+`argus ab` names its arm in the settings (`ab_arm`, `on` or `off`, never read back from
 `daemon.json`, so a restart ends it). A conversation that starts while it is set keeps it:
 it is listed in the session table, and left out of the cards (sessions, tokens, tool
 output removed and packs added; `saved` in the status), the long-session note and the
 proxy's row of "Before and after", which shows it on a row of its own. Runs recorded
-before lge tagged them cannot be told apart.
+before Argus tagged them cannot be told apart.
 
 ## Cache monitor and fixed prefix
 
-For each conversation lge keeps, in memory, a hash per input item as Codex sent it and as
-lge forwarded it. On each request it compares them with the previous request's: the
+For each conversation Argus keeps, in memory, a hash per input item as Codex sent it and as
+Argus forwarded it. On each request it compares them with the previous request's: the
 first item Codex changed is a **client break** (a compaction, an edit of the history);
-before it, an item Codex left alone but lge forwarded differently is a **break caused by
-lge**, which is a bug: it is logged (`lge: cache break caused by lge at item 12
+before it, an item Codex left alone but Argus forwarded differently is a **break caused by
+Argus**, which is a bug: it is logged (`argus: cache break caused by Argus at item 12
 (conversation 1a2b3c4d)`) and counted. Each break is counted under what changed at that
 item, with the input tokens the provider did not read from its cache in that request: a
 compaction, an image, a typed message, Codex's own context (instructions, environment), a
 tool output, a tool call, reasoning, an assistant message. The page, the status
-(`monitor.causes`) and `lge report` list them; breaks counted before v0.0.21 have no
+(`monitor.causes`) and `argus report` list them; breaks counted before v0.0.21 have no
 cause. The first request of a conversation that started with a history (a copy) has no
 request before it to compare with, so a miss there is no break: its input and how much of
-it was cached are shown apart (`monitor.copies`), by whether lge had in memory a parent
+it was cached are shown apart (`monitor.copies`), by whether Argus had in memory a parent
 whose shared items it had changed. A **cold restart** is a response to a request sent more
 than 5 minutes after the previous response of the conversation ended (the time the model
 and the tools took is not idle time), after a request of at least 4,096 input tokens,
@@ -639,21 +644,21 @@ called from inside an `exec` script (code mode: `tools.name(...)`) counts as cal
 the name Codex gives it there (the bare name, `namespace__name`, or the namespace and the
 name joined when the namespace ends with `_` or the name starts with `_`); a name in a
 comment or a string counts too. This is a
-report only: lge never changes tool definitions or your configuration.
+report only: Argus never changes tool definitions or your configuration.
 
 The page also shows, per session, the tokens not sent: over every request, the tokens
 before less the tokens after of each replaced item present in it, next to the tokens of
-lge's own packs present in it, and the net of the two.
+Argus's own packs present in it, and the net of the two.
 
 ## Retry after a rejected request
 
-When the provider answers 400, 413 or 422 to a body lge changed, and the request made new
+When the provider answers 400, 413 or 422 to a body Argus changed, and the request made new
 changes (a replaced output, a pointer, a pack or an enhanced request first decided in it) or went out at a
-reasoning effort `router_apply` lowered, before anything is relayed, lge:
+reasoning effort `router_apply` lowered, before anything is relayed, argus:
 
 1. reads at most 64 KB of the error body and logs only its status, error type and code;
 2. makes the request's new decisions "send as is" for the rest of the conversation, and
-   gives the conversation the client's effort from then on when lge had lowered it;
+   gives the conversation the client's effort from then on when Argus had lowered it;
    decisions from earlier requests stay, so the cached prefix survives;
 3. sends the request once more: rewritten with the older decisions, or the client's own
    bytes and headers when nothing is changed any more;
@@ -709,20 +714,20 @@ client gets a 502 with a message that names the proxy.
 In the usage log (`usage.lbug` in the data directory), one record per conversation:
 
 - token counts (input, cached, output, reasoning), the model name, the first typed
-  message cut to 200 characters, the router's recommendation, the tokens of lge's packs,
+  message cut to 200 characters, the router's recommendation, the tokens of Argus's packs,
   timestamps, and the arm (`proxy`, `proxy-holdout`, or `proxy-background` for Codex's
   background requests);
 - per-rule counts: items, tokens before and after, the same in shadow, judged and
   recovered items, the skeleton cohorts (language and size band), and how many outputs
   arrived condensed by RTK;
-- monitor counts: cache breaks and the item index of the first one lge caused, retries,
+- monitor counts: cache breaks and the item index of the first one Argus caused, retries,
   cold restarts and their tokens, packs a held-out conversation would have added, packs
   added, not added as already known, for lack of room or as too large, and retired,
   model requests, the background label, background requests and their input tokens by
-  label, whether the session was placed in an arm at random, the `lge ab` arm, and the
+  label, whether the session was placed in an arm at random, the `argus ab` arm, and the
   decision ledger above (hash prefixes, rule ids, pack sizes and starting points, for each
-  pack a hash of the client's items up to its message, and the text of each pack lge
-  added that is still inserted: lge's own text built from the graph, which in a
+  pack a hash of the client's items up to its message, and the text of each pack Argus
+  added that is still inserted: Argus's own text built from the graph, which in a
   conversation of v0.0.4 or older opens with the typed message; no tool output);
 - in the same ledger, the whole text of each enhanced request as it was sent, with what
   was typed in it, so that a restart sends the same bytes; a copy of a conversation keeps
@@ -732,51 +737,54 @@ In the usage log (`usage.lbug` in the data directory), one record per conversati
 In `daemon.json`: the folders and the settings below, including demotions and their
 dates; `daemon.json.unreadable` only when the file could not be read. In `serve.log`: one
 line per model request without any content (sizes, status, usage, and the label of a
-background request), and lines for cache breaks lge caused, retries (status, error type
+background request), and lines for cache breaks Argus caused, retries (status, error type
 and code) and demotions.
 
 Kept in memory only, never written: the request traces (below), the item hashes of the
 cache monitor, the tool list of the fixed-prefix report, and the results of replaying
-past sessions. "Replay past sessions" on the page and `lge usage discover` read
-`~/.codex` and store nothing; `lge usage discover --retain`, only when asked, stores each
+past sessions. "Replay past sessions" on the page and `argus usage discover` read
+`~/.codex` and store nothing; `argus usage discover --retain`, only when asked, stores each
 command correction seen at least twice as a convention fact in the repository's graph
 (``Use `right` instead of `wrong` (class; seen N times).``, commands cut to 200
 characters, from sessions that worked inside the repository).
 
 Nothing else of a conversation is written to disk. Credentials are passed through and
-never stored or logged. `lge ab` writes its own files in its work dir; see `docs/AB.md`.
+never stored or logged. `argus ab` writes its own files in its work dir; see `docs/AB.md`.
 
 ## The page's API
 
 | Endpoint | What it does |
 |---|---|
-| `GET /lge/api/status` | Settings, folders, `saved` (what the conversations live in this daemon saved, each change counted once, with `since`, the unix time the daemon started), sessions (the newest 50 ordinary and 10 background ones; with their background label, `lge ab` arm, requests and mean input per request, null when unknown, and pack counts), rules with their counts and rates, cohorts, holdout comparison (with the sessions left out and why), cache monitor, fixed prefix, unused tools, packs (over the sessions not held out, with what held-out ones would have added, and the tokens sent split into those of sessions whose packs no count covers and those of background sessions), background requests by label (with their input tokens), long sessions (with when each ran) |
-| `POST /lge/api/settings` | Changes only the keys the JSON body names. `clear_demotion: "<rule>"` re-enables a demoted rule; `demoted` and `rule_since` in a body are ignored; an unknown rule id is ignored, an unknown mode is an error. `ab_arm` (`"on"`, `"off"` or `""`) is set by `lge ab`. Saving clears an unreadable-file warning |
-| `POST /lge/api/discover` | Replays the Codex sessions of the last 30 days through every rule, in memory |
-| `GET /lge/api/sessions/<thread-id>/requests` | The traces of one conversation, oldest first: per request its status, whether it was retried, the usage, the tokens lge added and removed, and its three largest new tool outputs (command cut to 120 characters, tokens, whether lge shortened it; no output text). Keyed by Codex's `thread-id` header, else the `prompt_cache_key`; the last 500 requests of the last 200 conversations, in memory |
-| `POST /lge/api/import-history` | Reads the token counts of past Codex sessions, leaving out Codex's background threads |
-| `GET /lge/api/browse` | Folders under a path, for the folder picker |
-| `POST`/`DELETE /lge/api/repos` | Adds or removes a folder |
+| `GET /argus/api/status` | Settings, folders, `saved` (what the conversations live in this daemon saved, each change counted once, with `since`, the unix time the daemon started), sessions (the newest 50 ordinary and 10 background ones; with their background label, `argus ab` arm, requests and mean input per request, null when unknown, and pack counts), rules with their counts and rates, cohorts, holdout comparison (with the sessions left out and why), cache monitor, fixed prefix, unused tools, packs (over the sessions not held out, with what held-out ones would have added, and the tokens sent split into those of sessions whose packs no count covers and those of background sessions), background requests by label (with their input tokens), long sessions (with when each ran) |
+| `POST /argus/api/settings` | Changes only the keys the JSON body names. `clear_demotion: "<rule>"` re-enables a demoted rule; `demoted` and `rule_since` in a body are ignored; an unknown rule id is ignored, an unknown mode is an error. `ab_arm` (`"on"`, `"off"` or `""`) is set by `argus ab`. Saving clears an unreadable-file warning |
+| `POST /argus/api/discover` | Replays the Codex sessions of the last 30 days through every rule, in memory |
+| `GET /argus/api/sessions/<thread-id>/requests` | The traces of one conversation, oldest first: per request its status, whether it was retried, the usage, the tokens Argus added and removed, and its three largest new tool outputs (command cut to 120 characters, tokens, whether Argus shortened it; no output text). Keyed by Codex's `thread-id` header, else the `prompt_cache_key`; the last 500 requests of the last 200 conversations, in memory |
+| `POST /argus/api/import-history` | Reads the token counts of past Codex sessions, leaving out Codex's background threads |
+| `GET /argus/api/browse` | Folders under a path, for the folder picker |
+| `POST`/`DELETE /argus/api/repos` | Adds or removes a folder |
 
 A request whose `Host` is not a loopback name or the configured host is refused, and so
-is a non-GET request from another origin or a POST that is not `application/json`.
+is one that a page of another site sends (its `Origin` is not this computer, or the browser
+says `Sec-Fetch-Site: cross-site`) and a POST that is not `application/json`. The same holds
+for `/mcp`; only where the daemon listens for other machines too (a container) does `/mcp`
+take any `Host`. Codex and Claude Code send no `Origin`.
 
 ## Run it
 
 Directly:
 
-    lge serve                       # 127.0.0.1:8787, data in ~/.lge
+    Argus serve                       # 127.0.0.1:8787, data in ~/.argus
 
 In Docker (the same layout as a Headroom container):
 
-    export LGE_WORKSPACE=$HOME/code # the folder that holds your repositories
+    export ARGUS_WORKSPACE=$HOME/code # the folder that holds your repositories
     docker compose up -d --build
     open http://127.0.0.1:8787
 
 The workspace is mounted read-only at the same path it has on the host, so the paths
 the agent reports are the paths the daemon reads. `~/.codex` is mounted read-only for
 the "import past sessions" and "replay past sessions" buttons. Graphs and the usage
-log live in the `lge-data` volume.
+log live in the `lge-data` volume (its name from before the rename, kept so an update finds them).
 
 ## Connect Codex
 
@@ -808,6 +816,14 @@ Optional, for the graph tools:
 
     codex mcp add local_graph --url http://127.0.0.1:8787/mcp
 
+`/mcp?repo=<folder>` (percent-encoded) answers for that folder, or for the indexed folder
+that holds it. The issue board names the folder of its run this way. A checkout that is not
+indexed yet is indexed then (with `auto_index` on) when it belongs to a project Argus shows
+or was made for an issue; any other folder is not. Until its graph is ready, a tool is
+answered from another checkout of the same project, and the answer says so; with no such
+graph it says that the folder is still being indexed. A graph of another project is never
+used, and a fact to remember always waits for the folder's own graph.
+
 ## Settings
 
 On the page, or `daemon.json` in the data directory. Every key may be missing: it then
@@ -824,7 +840,7 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
 | `auto_index` | Index a git repository the first time | `true` | A git repository inside the workspace is indexed the first time the agent works in it in a conversation someone works in: never for one of Codex's background requests, and never a folder Codex keeps for itself (a `.git` with Codex's `codex-baseline-version` marker, or any folder inside `<CODEX_HOME>` such as `memories`, `memories_v2`, `.tmp/plugins` and `vendor_imports/skills`, except `<CODEX_HOME>/worktrees`, where the desktop app checks out your own repositories), which is not indexed even when added on the page and is dropped from the saved list when the daemon starts |
 | `holdout_share` | Holdout | `0` | The share of new conversations held out, from 0 to 1; any other value is 0 |
 | `router_apply` | Lower the reasoning effort when the router recommends it | `"off"` | `"off"`, `"low-only"` or `"low-and-medium"`; any other value is refused. See "Lowering the reasoning effort" |
-| `ab_arm` | - | `""` | The arm of a running `lge ab` (`"on"` or `"off"`); set by `lge ab` and never read from the file. See "Holdout" |
+| `ab_arm` | - | `""` | The arm of a running `argus ab` (`"on"` or `"off"`); set by `argus ab` and never read from the file. See "Holdout" |
 | `demoted` | The rule's status | `{}` | Rules the recovery check moved to shadow, with the reason. Written by the daemon |
 | `rule_since` | - | `{}` | Per rule, the time from which its recovery rate counts. Set by "Re-enable" |
 
@@ -835,12 +851,12 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
   the JSON exec lines, the place of the base instructions and the MCP tool names are
   built from Codex's source; they need a real Codex 0.160 capture.
 - No saving has been measured. The page shows real token counts per session and what
-  each rule removed; the holdout arm (without the prompt enhancer) and `lge ab` are how a
+  each rule removed; the holdout arm (without the prompt enhancer) and `argus ab` are how a
   difference is measured, of all of it together.
 - The rules in shadow (`skeleton`, `line_clip`, `noise`, `lockfile`) are measured, not
   sent, until their counts and recovery rates have been reviewed.
-- The terse-replies skill and the batch line of `lge init` are unmeasured until
-  `lge ab --variant terse` and `--variant batch` measure them.
+- The terse-replies skill and the batch line of `argus init` are unmeasured until
+  `argus ab --variant terse` and `--variant batch` measure them.
 - Background requests are told apart by what Codex's source sends (the sub-agent header
   and `client_metadata`, the turn metadata's `thread_source` and `request_kind`, the
   reviewer's model, a rollout's `session_meta` source) and by the prompts of the desktop
@@ -849,14 +865,14 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
   request a conversation's genuine first one, are built as Codex's source builds them.
   None of it is checked against a real Codex capture yet. What the pack budget, the
   follow-up rules and the retirement save is unmeasured until the holdout arm or
-  `lge ab` measures it.
+  `argus ab` measures it.
 
 
 ## What if Codex compacted sooner? (an estimate)
 
-`lge usage compact-whatif [--days 30] [--limits 100000,150000,200000] [--session <id-prefix>]
+`Argus usage compact-whatif [--days 30] [--limits 100000,150000,200000] [--session <id-prefix>]
 [--rework-tokens 0] [--json] [--explain]` and the collapsed block under the long-session note
-(`GET /lge/api/compact-whatif`, read only, cached in memory for ten minutes and made again when a
+(`GET /argus/api/compact-whatif`, read only, cached in memory for ten minutes and made again when a
 rollout changes, never computed inside the status call) replay the long sessions (at least 50
 requests and more than 150,000 input tokens each on average, background threads left out) of
 Codex's own session files at other values of `model_auto_compact_token_limit`.
@@ -877,13 +893,13 @@ compactions seen (approximate: within about one growth step, possibly low by tok
 that the last response did not report), else the default. A session whose own error is over 10%,
 whose limit is only assumed or with under 200 requests is marked low confidence. It is exact on
 a clean synthetic series and within 5% on a noisy one. Codex would work from a summary after each
-compaction, which cannot be modelled: the figure is an estimate and lge never writes your
+compaction, which cannot be modelled: the figure is an estimate and Argus never writes your
 configuration. `--explain` says what each rollout held (compacted lines, events, usage records).
 A session is matched to a stored session by id; when there is no match the page says so.
 
-## What if lge trimmed old tool outputs? (an estimate)
+## What if Argus trimmed old tool outputs? (an estimate)
 
-`lge usage trim-whatif [--days 30] [--session <id-prefix>] [--json]` and `GET /lge/api/trim-whatif`
+`argus usage trim-whatif [--days 30] [--session <id-prefix>] [--json]` and `GET /argus/api/trim-whatif`
 (read only, cached in memory for ten minutes like the compaction what-if) replay the same long
 sessions under a "checkpoint trim": once a request's input reaches a threshold T, every tool output
 (`function_call_output`, `custom_tool_call_output`) at least S tokens large from a user turn at least
@@ -894,4 +910,4 @@ the request before it; after a compaction it is unknown and the whole prefix is 
 later request saves the trimmed tokens at the cached price; a later call with the same command or file as a trimmed output counts as a recovery
 and adds that output uncached. A compaction (or input falling below half) empties the history.
 Policies: T 100k/150k, K 2/4, S 500/2000, R 20k. An estimate from a replay, not a measured saving;
-quality effects are not measured, and lge does not trim anything today.
+quality effects are not measured, and Argus does not trim anything today.

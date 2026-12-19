@@ -1,0 +1,82 @@
+{
+ "project": {
+  "id": "d4e5f60718293a4b",
+  "name": "scratch",
+  "root": "/Users/dev/scratch",
+  "key_kind": "folder",
+  "missing": false,
+  "remote_url": null,
+  "default_branch": null,
+  "current_branch": null,
+  "sessions": 2,
+  "running": 0,
+  "waiting": 0,
+  "worktrees": 0,
+  "dirty_worktrees": 0,
+  "last_activity": 1797307200,
+  "state": "idle",
+  "graph": null
+ },
+ "sessions": [
+  {
+   "id": "c932a303-9afc-4d27-acab-222528c1bef2",
+   "title": "Task 1 in scratch",
+   "client": "cli",
+   "cwd": "/Users/dev/scratch",
+   "worktree": "/Users/dev/scratch",
+   "branch": null,
+   "start_sha": "32d332da761f",
+   "model": "gpt-5.5",
+   "effort": "medium",
+   "created_at": 1797472400,
+   "updated_at": 1797476000,
+   "ended_at": 1797476000,
+   "turns": 1,
+   "status": "done",
+   "tokens": {
+    "input": 100000,
+    "cached": 80000,
+    "output": 2000,
+    "reasoning": 700,
+    "total": 102000
+   },
+   "context_fill": 0.1,
+   "parent_id": null,
+   "background": false,
+   "archived": false,
+   "files_touched": 2,
+   "commits": 0
+  },
+  {
+   "id": "8f1f292c-9f62-4514-aefd-de80c8f45d04",
+   "title": "Task 2 in scratch",
+   "client": "desktop",
+   "cwd": "/Users/dev/scratch",
+   "worktree": "/Users/dev/scratch",
+   "branch": null,
+   "start_sha": "32d332da761f",
+   "model": "gpt-5.5",
+   "effort": "medium",
+   "created_at": 1797468400,
+   "updated_at": 1797472000,
+   "ended_at": 1797472000,
+   "turns": 2,
+   "status": "done",
+   "tokens": {
+    "input": 200000,
+    "cached": 160000,
+    "output": 2000,
+    "reasoning": 700,
+    "total": 202000
+   },
+   "context_fill": 0.2,
+   "parent_id": null,
+   "background": false,
+   "archived": false,
+   "files_touched": 4,
+   "commits": 0
+  }
+ ],
+ "worktrees": [],
+ "branches": []
+}

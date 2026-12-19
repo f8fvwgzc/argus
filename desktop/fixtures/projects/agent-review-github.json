@@ -1,0 +1,16 @@
+{
+ "event": "REQUEST_CHANGES",
+ "body": "The budget is never enforced and one test fails.",
+ "comments": [
+  {
+   "path": "src/webhook/sender.rs",
+   "line": 88,
+   "body": "**A retry is sent even when the budget is used up**\n\n`take()` returns `false` when the budget is empty, but the result is ignored, so the request goes out anyway.\n\nWith 30 failing receivers this sends 30 requests a second."
+  },
+  {
+   "path": "tests/webhook.rs",
+   "line": 41,
+   "body": "**`webhook::gives_up` fails**\n\nThe test expects three attempts and gets four. The first attempt is counted twice."
+  }
+ ]
+}

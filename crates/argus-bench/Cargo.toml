@@ -1,0 +1,31 @@
+[package]
+name = "argus-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Reads the benchmark task file. Parsing only.
+toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
+# The A/B runner talks to the local daemon's settings API over plain HTTP.
+ureq = { version = "3", default-features = false }
+argus-core = { path = "../argus-core" }
+argus-store = { path = "../argus-store" }
+argus-retrieve = { path = "../argus-retrieve" }
+argus-router = { path = "../argus-router" }
+argus-session = { path = "../argus-session" }
+argus-usage = { path = "../argus-usage" }
+
+[target.'cfg(unix)'.dependencies]
+# Ctrl-C during an A/B run: restore the daemon's settings before exiting.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tiny_http = "0.12.0"
+argus-mcp = { path = "../argus-mcp" }

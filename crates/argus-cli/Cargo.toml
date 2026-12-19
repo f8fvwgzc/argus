@@ -1,0 +1,42 @@
+[package]
+name = "argus-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+argus-core = { path = "../argus-core" }
+argus-index = { path = "../argus-index" }
+argus-store = { path = "../argus-store" }
+argus-router = { path = "../argus-router" }
+argus-retrieve = { path = "../argus-retrieve" }
+argus-memory = { path = "../argus-memory" }
+argus-session = { path = "../argus-session" }
+argus-mcp = { path = "../argus-mcp" }
+argus-bench = { path = "../argus-bench" }
+argus-usage = { path = "../argus-usage" }
+argus-filter = { path = "../argus-filter" }
+argus-proxy = { path = "../argus-proxy" }
+clap = { version = "4.6.7", features = ["derive", "env"] }
+serde.workspace = true
+toml_edit.workspace = true
+# `argus update`: GitHub's release API and the download (TLS), the local daemon's /health (plain HTTP).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# SHA-256 of a downloaded release (already in the tree through rustls).
+ring = "0.17"
+
+[[bin]]
+name = "argus"
+path = "src/main.rs"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target.'cfg(unix)'.dependencies]
+# `localtime_r`: the local time `argus report` prints (already in the tree through argus-bench).
+libc = "0.2"
+# `argus serve` ends the Codex runs of the issue board before it goes (SIGTERM, SIGINT).
+signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }

@@ -1,0 +1,41 @@
+{
+ "models": [
+  {
+   "id": "gpt-6-sol",
+   "name": "GPT-6-Sol",
+   "effort": "medium",
+   "efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra"
+   ]
+  },
+  {
+   "id": "gpt-6-luna",
+   "name": "GPT-6-Luna",
+   "effort": "high",
+   "efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  },
+  {
+   "id": "gpt-6-terra",
+   "name": "GPT-6-Terra",
+   "effort": "medium",
+   "efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  }
+ ]
+}

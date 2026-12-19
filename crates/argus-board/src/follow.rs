@@ -1,0 +1,387 @@
+//! A run of a CLI: its process is started, its output read, and how it ends
+//! put into words.
+
+use crate::cli::{dialect, Dialect, Start};
+use crate::events::{each_line, Event};
+use crate::git::tail;
+use crate::job::{Job, Outcome, Task};
+use crate::model::{Mode, Told};
+use crate::process::{has_exited, Ending, Patience};
+use crate::run::{Slot, Stopper};
+use crate::{Host, Shared};
+use anyhow::{Context as _, Result};
+use argus_core::process::{signal_group, Signal};
+use argus_providers::{sign_in_command, Heard, Tokens};
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::Child;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long the output of an ended CLI is waited for: a process it left
+/// behind can hold the pipe open. Of a stopped run nobody needs the answer.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+const STOPPED_DRAIN: Duration = Duration::from_millis(300);
+/// The end of stderr kept for an error, in bytes.
+const STDERR_KEPT: usize = 8 * 1024;
+
+/// To the thread that follows a process.
+pub(crate) enum Message {
+    /// End it.
+    Stop(Patience),
+    /// It closed its output.
+    Output(Report),
+}
+
+/// What the output of a run said.
+#[derive(Debug, Default)]
+pub(crate) struct Report {
+    /// The thread it is in, so one to go on with was found.
+    thread: Option<String>,
+    done: bool,
+    failed: Option<String>,
+    /// The last error on the way. The CLI retries some, so it counts only when
+    /// the run fails.
+    error: Option<String>,
+    answer: Option<String>,
+    tokens: Option<Tokens>,
+}
+
+/// Start a CLI and follow it in threads of its own. `told` is what its thread
+/// knows once it has the prompt.
+pub(crate) fn start(
+    slot: Slot,
+    shared: &Arc<Shared>,
+    host: &Arc<dyn Host>,
+    task: Task,
+    start: Start,
+    told: Told,
+) -> Result<()> {
+    let name = start.pick.provider.name();
+    let (mut child, sender, messages) = slot.launch(|| {
+        let child = start.command().spawn();
+        let child = child.with_context(|| format!("{name} could not be started"))?;
+        let (sender, messages) = channel();
+        Ok(((child, sender.clone(), messages), Stopper::Process(sender)))
+    })?;
+    let began = Instant::now();
+    let job = Job::begin(shared, host, task);
+    if let Some(mut stdin) = child.stdin.take() {
+        let prompt = start.prompt.clone();
+        // In a thread: a long prompt waits for the CLI to read it. The pipe is
+        // closed at the end, it reads until then.
+        std::thread::spawn(move || stdin.write_all(prompt.as_bytes()));
+    }
+    let stderr = keep_tail(child.stderr.take());
+    let start = Arc::new(start);
+    if let Some(stdout) = child.stdout.take() {
+        let (job, start) = (job.clone(), start.clone());
+        std::thread::spawn(move || {
+            let report = read(&job, &start, BufReader::new(stdout), told);
+            let _ = sender.send(Message::Output(report));
+        });
+    }
+    std::thread::spawn(move || follow(&job, &start, child, &messages, &stderr, began));
+    Ok(())
+}
+
+/// Read what a CLI says until it closes its output.
+fn read(job: &Job, start: &Start, stdout: impl BufRead, told: Told) -> Report {
+    let dialect = dialect(start.pick.provider);
+    let mut report = Report::default();
+    let mut told = Some(told);
+    // What the thread had used when this run began.
+    let mut before: Option<Tokens> = None;
+    each_line(stdout, |line| {
+        let line = start.redact(&String::from_utf8_lossy(line));
+        let Ok(line) = serde_json::from_str::<Value>(&line) else {
+            return;
+        };
+        for event in (dialect.read)(&line, &start.dir) {
+            match event {
+                Event::Thread(id) if report.thread.as_ref() != Some(&id) => {
+                    job.change_thread("the thread", |thread| {
+                        if thread.id.as_ref() != Some(&id) {
+                            thread.id = Some(id.clone());
+                            thread.used = Some(Tokens::default());
+                        }
+                    });
+                    report.thread = Some(id);
+                }
+                Event::Thread(_) => {}
+                Event::Turn => {
+                    // Only now the prompt is part of the thread.
+                    if let Some(told) = told.take() {
+                        before = job.has_read(told);
+                    }
+                }
+                Event::Heard(heard) => {
+                    if let Heard::Text { text, .. } = &heard {
+                        report.answer = Some(text.clone());
+                    }
+                    job.hear(heard);
+                }
+                Event::Output { id, text, ok } => {
+                    job.with_steps(|steps, host| steps.output(host, &id, &text, None, ok));
+                }
+                Event::Used(tokens) if dialect.counts_thread => {
+                    report.tokens = before.map(|before| since(before, tokens));
+                    job.change_thread("the tokens", |thread| thread.used = Some(tokens));
+                }
+                Event::Used(tokens) => report.tokens = Some(tokens),
+                Event::Done => report.done = true,
+                Event::Failed(error) => report.failed = Some(error),
+                Event::Error(error) => {
+                    job.note(&error);
+                    report.error = Some(error);
+                }
+            }
+        }
+        // A CLI says a message in one piece.
+        job.with_steps(|steps, host| steps.settle(host));
+    });
+    report
+}
+
+/// What was used between two counts of a thread. One that went back was begun anew.
+fn since(before: Tokens, now: Tokens) -> Tokens {
+    if now.total() < before.total() {
+        return now;
+    }
+    Tokens {
+        input: now.input.saturating_sub(before.input),
+        cached: now.cached.saturating_sub(before.cached),
+        output: now.output.saturating_sub(before.output),
+        reasoning: now.reasoning.saturating_sub(before.reasoning),
+    }
+}
+
+/// Wait for the process, stop it when asked, and record how it ended.
+fn follow(
+    job: &Job,
+    start: &Start,
+    mut child: Child,
+    messages: &Receiver<Message>,
+    stderr: &Receiver<String>,
+    began: Instant,
+) {
+    let mut report: Option<Report> = None;
+    let mut ending: Option<Ending> = None;
+    loop {
+        // A CLI ends right after its output does.
+        let pause = match (&report, &ending) {
+            (_, Some(_)) => Duration::from_millis(50),
+            (Some(_), None) => Duration::from_millis(10),
+            (None, None) => Duration::from_millis(200),
+        };
+        match messages.recv_timeout(pause) {
+            Ok(Message::Output(r)) => report = Some(r),
+            Ok(Message::Stop(patience)) => match &mut ending {
+                Some(ending) => ending.patience = patience,
+                None => ending = Some(Ending::begin(&child, patience)),
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            // Every sender is gone: only the process is left to wait for.
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(pause),
+        }
+        let over = match &mut ending {
+            Some(ending) => ending.is_over(&mut child),
+            None => has_exited(&mut child),
+        };
+        if over {
+            break;
+        }
+    }
+    let stopped = ending.is_some();
+    // What the CLI left in its own group (an MCP server, say) ends with it.
+    let group = i32::try_from(child.id()).unwrap_or(0);
+    signal_group(group, Signal::Term);
+    let drained = Instant::now() + if stopped { STOPPED_DRAIN } else { DRAIN_GRACE };
+    while report.is_none() {
+        let left = drained.saturating_duration_since(Instant::now());
+        match messages.recv_timeout(left) {
+            Ok(Message::Output(r)) => report = Some(r),
+            Ok(Message::Stop(_)) => {}
+            Err(_) => break,
+        }
+    }
+    signal_group(group, Signal::Kill);
+    let code = child.wait().ok().and_then(|s| s.code());
+    let stderr = match stopped {
+        true => String::new(),
+        false => stderr.recv_timeout(DRAIN_GRACE).unwrap_or_default(),
+    };
+    eprintln!(
+        "argus: issue {}: {} run of {} {} after {} s, exit code {}",
+        job.task.issue,
+        job.task.mode.name(),
+        start.pick.provider.name(),
+        if stopped { "stopped" } else { "ended" },
+        began.elapsed().as_secs(),
+        code.map_or("none".to_string(), |c| c.to_string()),
+    );
+    let report = report.unwrap_or_default();
+    let error = match stopped {
+        true => None,
+        false => failure(job, start, code, &report, &start.redact(&stderr)),
+    };
+    job.finish(
+        stopped,
+        Outcome {
+            error,
+            answer: report.answer,
+            tokens: report.tokens,
+        },
+    );
+}
+
+/// Why a run that nobody stopped failed, and what to do about it; `None` when
+/// it went well.
+fn failure(job: &Job, start: &Start, code: Option<i32>, report: &Report, stderr: &str) -> Option<String> {
+    let dialect = dialect(start.pick.provider);
+    let name = start.pick.provider.name();
+    let error = error_of(name, job.task.mode, code, report, stderr)?;
+    let lost = [&error, stderr].iter().any(|said| said.contains(dialect.lost));
+    if report.thread.is_none() && start.thread.is_some() && lost {
+        // The user deleted the thread: the next run starts a new one.
+        job.change_thread("the lost thread", |thread| *thread = Default::default());
+        return Some(format!(
+            "the {name} thread of this issue is gone, run again to start a new one"
+        ));
+    }
+    if needs_sign_in(dialect, &error) {
+        return Some(match start.cli.key {
+            Some(_) => {
+                format!("{name} could not use the API key. Check it in Settings > AI providers, then try again.")
+            }
+            None => format!(
+                "{name} is not signed in. Run `{}` in Terminal, then try again.",
+                sign_in_command(start.pick.provider)
+            ),
+        });
+    }
+    Some(error)
+}
+
+fn needs_sign_in(dialect: &Dialect, error: &str) -> bool {
+    dialect.signed_out.iter().any(|said| error.contains(said))
+}
+
+/// The best explanation of a failure; `None` for a run that went well.
+fn error_of(name: &str, mode: Mode, code: Option<i32>, report: &Report, stderr: &str) -> Option<String> {
+    if code == Some(0) && report.failed.is_none() && (report.done || report.answer.is_some()) {
+        // Work shows in its changes, and a plan that is missing has an error of its own.
+        let silent = mode == Mode::Discuss && report.answer.is_none();
+        return silent.then(|| format!("{name} ended without an answer, ask again"));
+    }
+    let stderr = tail(stderr);
+    Some(match (&report.failed, &report.error) {
+        (Some(error), _) | (None, Some(error)) => error.clone(),
+        (None, None) if !stderr.is_empty() => stderr,
+        _ => match code {
+            Some(0) => format!("{name} ended without an answer"),
+            Some(code) => format!("{name} ended with exit code {code}"),
+            None => format!("{name} was ended by another program"),
+        },
+    })
+}
+
+/// Read a pipe to its end in a thread and keep the last [`STDERR_KEPT`] bytes.
+fn keep_tail(pipe: Option<impl Read + Send + 'static>) -> Receiver<String> {
+    let (done, kept) = channel();
+    if let Some(mut pipe) = pipe {
+        std::thread::spawn(move || {
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        bytes.extend_from_slice(&chunk[..n]);
+                        let extra = bytes.len().saturating_sub(STDERR_KEPT);
+                        bytes.drain(..extra);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = done.send(String::from_utf8_lossy(&bytes).into_owned());
+        });
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use argus_providers::ProviderId;
+
+    #[test]
+    fn the_best_explanation_of_a_failure_wins() {
+        let says = |code, report: &Report, stderr| error_of("Codex", Mode::Work, code, report, stderr);
+        let none = Report::default();
+        assert_eq!(says(Some(2), &none, "\nbad flag\n").unwrap(), "bad flag");
+        assert_eq!(says(Some(2), &none, "").unwrap(), "Codex ended with exit code 2");
+        assert_eq!(says(Some(0), &none, "").unwrap(), "Codex ended without an answer");
+        let retried = Report {
+            error: Some("reconnecting".into()),
+            done: true,
+            ..Report::default()
+        };
+        assert_eq!(says(Some(0), &retried, ""), None);
+        let silent = error_of("Codex", Mode::Discuss, Some(0), &retried, "log").unwrap();
+        assert_eq!(silent, "Codex ended without an answer, ask again");
+        assert_eq!(says(Some(1), &retried, "log").unwrap(), "reconnecting");
+        let failed = Report {
+            failed: Some("no credit".into()),
+            error: Some("reconnecting".into()),
+            ..Report::default()
+        };
+        assert_eq!(says(Some(0), &failed, "").unwrap(), "no credit");
+    }
+
+    #[test]
+    fn a_missing_sign_in_is_known_by_its_words() {
+        for (provider, said) in [
+            (ProviderId::Codex, "Not logged in"),
+            (
+                ProviderId::Codex,
+                "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header",
+            ),
+            (
+                ProviderId::Codex,
+                "Your access token could not be refreshed. Please log out and sign in again.",
+            ),
+            (ProviderId::Claude, "Not logged in · Please run /login"),
+            (
+                ProviderId::Claude,
+                "Failed to authenticate: OAuth session expired and could not be refreshed",
+            ),
+        ] {
+            assert!(needs_sign_in(dialect(provider), said), "{said}");
+        }
+        assert!(!needs_sign_in(dialect(ProviderId::Claude), "API Error: 529 Overloaded"));
+        assert!(!needs_sign_in(dialect(ProviderId::Codex), "no credit left"));
+    }
+
+    #[test]
+    fn a_thread_is_counted_from_where_it_was() {
+        let tokens = |input, output| Tokens {
+            input,
+            cached: input / 2,
+            output,
+            reasoning: 0,
+        };
+        assert_eq!(since(tokens(100, 10), tokens(160, 12)), tokens(60, 2));
+        assert_eq!(since(tokens(100, 10), tokens(40, 2)), tokens(40, 2));
+    }
+
+    #[test]
+    fn only_the_end_of_stderr_is_kept() {
+        let text = "x".repeat(STDERR_KEPT * 3) + "end";
+        let kept = keep_tail(Some(std::io::Cursor::new(text))).recv().unwrap();
+        assert_eq!(kept.len(), STDERR_KEPT);
+        assert!(kept.ends_with("end"));
+    }
+}

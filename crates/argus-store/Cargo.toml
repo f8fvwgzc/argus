@@ -1,0 +1,15 @@
+[package]
+name = "argus-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+lbug.workspace = true
+argus-core = { path = "../argus-core" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

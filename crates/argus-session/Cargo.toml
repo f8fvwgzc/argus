@@ -1,0 +1,23 @@
+[package]
+name = "argus-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+# Reads the `[session]` table of `argus.toml` (or `lge.toml`). Parsing only.
+toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
+argus-core = { path = "../argus-core" }
+argus-store = { path = "../argus-store" }
+argus-retrieve = { path = "../argus-retrieve" }
+argus-router = { path = "../argus-router" }
+argus-memory = { path = "../argus-memory" }
+argus-usage = { path = "../argus-usage" }
+argus-filter = { path = "../argus-filter" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

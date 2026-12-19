@@ -1,0 +1,101 @@
+{
+ "range": "7d",
+ "bucket": "day",
+ "buckets": [
+  {
+   "t": 1796947200,
+   "requests": 143,
+   "input": 6609525,
+   "cached": 5947897,
+   "output": 76810,
+   "reasoning": 38931,
+   "saved": 499695
+  },
+  {
+   "t": 1797033600,
+   "requests": 83,
+   "input": 3859760,
+   "cached": 3399971,
+   "output": 46216,
+   "reasoning": 20705,
+   "saved": 288446
+  },
+  {
+   "t": 1797120000,
+   "requests": 71,
+   "input": 3291973,
+   "cached": 2880892,
+   "output": 38215,
+   "reasoning": 17300,
+   "saved": 237993
+  },
+  {
+   "t": 1797206400,
+   "requests": 232,
+   "input": 10686851,
+   "cached": 9846938,
+   "output": 127080,
+   "reasoning": 54701,
+   "saved": 1082204
+  },
+  {
+   "t": 1797292800,
+   "requests": 34,
+   "input": 1592705,
+   "cached": 1389291,
+   "output": 25632,
+   "reasoning": 14831,
+   "saved": 178285
+  },
+  {
+   "t": 1797379200,
+   "requests": 40,
+   "input": 1845810,
+   "cached": 1603249,
+   "output": 21435,
+   "reasoning": 9614,
+   "saved": 173188
+  },
+  {
+   "t": 1797465600,
+   "requests": 223,
+   "input": 10302116,
+   "cached": 9026135,
+   "output": 114750,
+   "reasoning": 65430,
+   "saved": 1210943
+  }
+ ],
+ "totals": {
+  "requests": 826,
+  "input": 38188740,
+  "cached": 34094373,
+  "output": 450138,
+  "reasoning": 221512,
+  "saved": 3670754,
+  "t": 1796947200
+ },
+ "by_model": [
+  {
+   "model": "gpt-5.5",
+   "input": 27114005,
+   "cached": 24207004,
+   "output": 319597,
+   "reasoning": 157273
+  },
+  {
+   "model": "gpt-5.5-codex",
+   "input": 9165297,
+   "cached": 8182649,
+   "output": 108033,
+   "reasoning": 53162
+  },
+  {
+   "model": "gpt-5.5-mini",
+   "input": 1909437,
+   "cached": 1704718,
+   "output": 22506,
+   "reasoning": 11075
+  }
+ ]
+}

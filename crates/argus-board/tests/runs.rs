@@ -1,0 +1,700 @@
+//! Codex runs, with a fake Codex: how it is called and what comes of it.
+
+// Symbolic links and a shell script as Codex.
+#![cfg(unix)]
+
+mod common;
+
+use common::{commit, git, until, Bench, ANSWER, HANG};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// The arguments of a run in the git project `dir`; `rest` is what follows the graph tools.
+fn args(sandbox: &str, dir: &Path, rest: &[&str]) -> Vec<String> {
+    let mut all: Vec<String> = ["exec", "--json", "-s", sandbox, "-C"].map(String::from).into();
+    all.push(dir.to_str().unwrap().to_string());
+    all.extend(["-c".to_string(), graph_tools(dir)]);
+    all.extend(rest.iter().map(|s| s.to_string()));
+    all
+}
+
+/// Where a Codex that works in `dir` finds the graph tools.
+fn graph_tools(dir: &Path) -> String {
+    format!(
+        "mcp_servers.local_graph.url=\"http://127.0.0.1:1/mcp?repo={}\"",
+        dir.display()
+    )
+}
+
+fn alive(pid_file: &Path) -> bool {
+    let pid = std::fs::read_to_string(pid_file).unwrap();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid.trim()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+#[test]
+fn a_talk_starts_a_thread_and_goes_on_in_it() {
+    let b = Bench::new();
+    let note = b.post(
+        "board/contexts",
+        json!({ "project_id": "p1", "title": "Meeting", "body": "Keep it small." }),
+    );
+    let issue = b.post(
+        "board/issues",
+        json!({ "project_id": "p1", "title": "Fix the cache", "body": "It forgets.", "contexts": [note["id"]] }),
+    );
+    let id = issue["id"].as_str().unwrap();
+    let running = b.run(id, json!({ "mode": "discuss", "message": "Why?" }));
+    assert_eq!(running["run"]["state"], "running");
+    assert_eq!(running["run"]["mode"], "discuss");
+    assert!(running["run"]["started_at"].as_i64().unwrap() > 0);
+
+    let done = b.ended(id);
+    assert_eq!(done["run"]["state"], "idle", "{done}");
+    assert_eq!(
+        (&done["run"]["error"], &done["run"]["last"]),
+        (&Value::Null, &json!("All good."))
+    );
+    assert_eq!(
+        (&done["session_id"], &done["status"], &done["plan"]),
+        (&json!("thread-1"), &json!("backlog"), &json!(""))
+    );
+    let call = b.called(1);
+    assert_eq!(call.args, args("read-only", &b.repo(), &["-"]));
+    assert_eq!(call.cwd, b.repo());
+    let bin = b.host.dir.join("bin");
+    assert!(call.path.starts_with(bin.to_str().unwrap()), "{}", call.path);
+    for part in ["Issue #1: Fix the cache", "It forgets.", "Keep it small.", "Why?"] {
+        assert!(call.stdin.contains(part), "{part} is missing in {}", call.stdin);
+    }
+
+    b.run(id, json!({ "mode": "discuss", "message": "And now?" }));
+    b.ended(id);
+    let call = b.called(2);
+    assert_eq!(call.args, args("read-only", &b.repo(), &["resume", "thread-1", "-"]));
+    assert_eq!(call.cwd, b.repo());
+    assert_eq!(call.stdin, "And now?\n");
+}
+
+#[test]
+fn a_codex_that_starts_graph_tools_itself_is_not_told_of_others() {
+    let b = Bench::new();
+    b.host.codex_starts_graph_tools.store(true, Ordering::SeqCst);
+    let id = b.issue("One");
+    b.discuss(&id, "Why?");
+    let plain = [
+        "exec",
+        "--json",
+        "-s",
+        "read-only",
+        "-C",
+        b.repo().to_str().unwrap(),
+        "-",
+    ]
+    .map(String::from);
+    assert_eq!(b.called(1).args, plain);
+    // It is about Codex only.
+    b.choose(&id, "claude", "");
+    b.discuss(&id, "Sure?");
+    assert!(b.called(2).args.contains(&"--mcp-config".to_string()));
+}
+
+#[test]
+fn a_plan_is_saved_and_makes_the_issue_ready() {
+    let b = Bench::new();
+    let waiting = b.issue("Waiting");
+    b.post(&format!("board/issues/{waiting}"), json!({ "status": "todo" }));
+    let id = b.issue("Plan me");
+    // Not `echo`: some shells turn the `\n` in it into a line break.
+    b.behave(
+        r##"
+cat <<'END'
+{"type":"thread.started","thread_id":"thread-1"}
+{"type":"turn.started"}
+no JSON at all
+{"type":"moon.rose","item":7}
+{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"Let me look."}}
+{"type":"error","message":"Reconnecting... 1/5"}
+{"type":"item.completed","item":{"id":"2","type":"agent_message","text":"\n# Goal\nKeep entries.\n"}}
+{"type":"turn.completed","usage":{}}
+END
+"##,
+    );
+    b.run(&id, json!({ "mode": "plan" }));
+    let done = b.ended(&id);
+    assert_eq!(done["run"]["state"], "idle", "{done}");
+    assert_eq!(done["plan"], "# Goal\nKeep entries.");
+    assert_eq!(
+        (done["status"].as_str(), done["position"].as_f64()),
+        (Some("todo"), Some(2.0))
+    );
+    assert_eq!(b.called(1).args, args("read-only", &b.repo(), &["-"]));
+
+    // An issue the user has moved on stays where it is, and a failed run keeps the plan.
+    b.post(&format!("board/issues/{id}"), json!({ "status": "hold" }));
+    b.run(&id, json!({ "mode": "plan", "message": "Smaller" }));
+    assert_eq!(b.ended(&id)["status"], "hold");
+    b.behave("echo '{\"type\":\"turn.started\"}'\necho '{\"type\":\"turn.completed\"}'\n");
+    b.run(&id, json!({ "mode": "plan" }));
+    let failed = b.ended(&id);
+    assert_eq!(failed["run"]["state"], "failed");
+    assert_eq!(failed["run"]["error"], "Codex ended without a plan, ask again");
+    assert_eq!(failed["plan"], "# Goal\nKeep entries.");
+}
+
+#[test]
+fn a_run_shown_as_ended_comes_with_its_plan() {
+    // The app stops asking once a run is idle: it must have the plan by then.
+    let b = Bench::new();
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let pollers: Vec<_> = (0..4)
+            .map(|_| {
+                s.spawn(|| {
+                    while !over.load(Ordering::SeqCst) {
+                        for i in b.get("board")["issues"].as_array().unwrap() {
+                            let ended = i["run"]["mode"] == "plan" && i["run"]["state"] == "idle";
+                            if ended && i["plan"] == "" {
+                                return Err(i.to_string());
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for n in 0..15 {
+            let id = b.issue(&format!("Issue {n}"));
+            b.run(&id, json!({ "mode": "plan" }));
+            b.ended(&id);
+        }
+        over.store(true, Ordering::SeqCst);
+        for poller in pollers {
+            assert_eq!(poller.join().unwrap(), Ok(()));
+        }
+    });
+}
+
+#[test]
+fn a_folder_without_git_is_only_read() {
+    let b = Bench::new();
+    let issue = b.post("board/issues", json!({ "project_id": "p2", "title": "Sort" }));
+    let id = issue["id"].as_str().unwrap();
+    b.run(id, json!({ "mode": "discuss", "message": "How?" }));
+    b.ended(id);
+    let dir = b.host.dir.join("notes");
+    let mut expected = args("read-only", &dir, &["-"]);
+    expected.insert(6, "--skip-git-repo-check".into());
+    assert_eq!(b.called(1).args, expected);
+    let error = b.refused("POST", &format!("board/issues/{id}/run"), json!({ "mode": "work" }));
+    assert!(error.contains("notes is not a git repository"), "{error}");
+    assert_eq!((b.calls(), b.read(id)["run"]["state"].as_str()), (1, Some("idle")));
+}
+
+#[test]
+fn work_happens_in_a_worktree_of_its_own() {
+    let b = Bench::new();
+    let id = b.issue("Fix the Cache, please!");
+    let path = format!("board/issues/{id}");
+    b.post(&path, json!({ "plan": "1. Do it" }));
+    let worktree = b.host.dir.join("data/worktrees/repo-a/1-fix-the-cache-please");
+
+    let running = b.run(&id, json!({ "mode": "work" }));
+    assert_eq!(running["status"], "in_progress");
+    assert_eq!(running["branch"], "argus/1-fix-the-cache-please");
+    assert_eq!(running["worktree"], json!(worktree));
+    b.ended(&id);
+    let call = b.called(1);
+    assert_eq!(call.args, args("workspace-write", &worktree, &["-"]));
+    assert_eq!(call.cwd, worktree);
+    assert!(call.stdin.contains("<plan>\n1. Do it\n</plan>"), "{}", call.stdin);
+    assert_eq!(
+        git(&worktree, &["branch", "--show-current"]),
+        "argus/1-fix-the-cache-please"
+    );
+    assert_eq!(
+        git(&worktree, &["rev-parse", "HEAD"]),
+        git(&b.repo(), &["rev-parse", "main"])
+    );
+    assert!(worktree.join("a.rs").exists());
+
+    // It goes on in the same worktree, and other modes read there too.
+    b.run(&id, json!({ "mode": "work", "message": "Go on" }));
+    b.ended(&id);
+    let resume = ["resume", "thread-1", "-"];
+    assert_eq!(b.called(2).args, args("workspace-write", &worktree, &resume));
+    assert!(!b.called(2).stdin.contains("<plan>"), "the thread has the plan");
+    b.run(&id, json!({ "mode": "discuss", "message": "Why so?" }));
+    b.ended(&id);
+    assert_eq!(b.called(3).args, args("read-only", &worktree, &resume));
+    assert_eq!(b.called(3).cwd, worktree);
+
+    // Deleting the issue leaves the work alone.
+    b.delete(&path);
+    assert!(worktree.join("a.rs").exists());
+    git(&b.repo(), &["rev-parse", "--verify", "argus/1-fix-the-cache-please"]);
+}
+
+#[test]
+fn a_taken_name_is_never_reused() {
+    let b = Bench::new();
+    let repo = b.repo();
+    git(&repo, &["branch", "argus/1-fix"]);
+    let parent = b.host.dir.join("data/worktrees/repo-a");
+    std::fs::create_dir_all(parent.join("1-fix-2")).unwrap();
+    std::fs::write(parent.join("1-fix-2/mine.txt"), "keep").unwrap();
+    let taken = git(&repo, &["rev-parse", "argus/1-fix"]);
+    let newer = commit(&repo, "b.rs", "");
+
+    let id = b.issue("Fix");
+    let running = b.run(&id, json!({ "mode": "work" }));
+    assert_eq!(running["branch"], "argus/1-fix-3");
+    assert_eq!(running["worktree"], json!(parent.join("1-fix-3")));
+    b.ended(&id);
+    assert_eq!(git(&repo, &["rev-parse", "argus/1-fix"]), taken);
+    assert_eq!(git(&repo, &["rev-parse", "argus/1-fix-3"]), newer);
+    let kept = std::fs::read_to_string(parent.join("1-fix-2/mine.txt")).unwrap();
+    assert_eq!(kept, "keep");
+}
+
+#[test]
+fn a_new_branch_starts_from_the_newest_default_branch() {
+    let b = Bench::new();
+    let repo = b.repo();
+    // Not pulled for a while: `origin/main` is ahead of `main`.
+    let old = git(&repo, &["rev-parse", "main"]);
+    let newer = commit(&repo, "b.rs", "");
+    git(&repo, &["update-ref", "refs/remotes/origin/main", &newer]);
+    git(&repo, &["reset", "-q", "--hard", &old]);
+    git(&repo, &["config", "remote.origin.url", "nowhere"]);
+    git(
+        &repo,
+        &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+    );
+    b.host.projects.lock().unwrap()[0].default_branch = Some(("main".into(), "origin/main".into()));
+    let work = |title: &str, change: Value| -> PathBuf {
+        let id = b.issue(title);
+        b.post(&format!("board/issues/{id}"), change);
+        b.run(&id, json!({ "mode": "work" }));
+        PathBuf::from(b.ended(&id)["worktree"].as_str().unwrap())
+    };
+    let head = |dir: &Path| git(dir, &["rev-parse", "HEAD"]);
+
+    let first = work("Behind", json!({}));
+    assert_eq!(head(&first), newer);
+    let upstream = git(&first, &["for-each-ref", "--format=%(upstream)", "refs/heads/argus"]);
+    assert_eq!(upstream, "", "a push from there must not aim at main");
+    // Commits that are not pushed yet are part of it.
+    let unpushed = commit(&repo, "c.rs", "");
+    assert_eq!(head(&work("Ahead", json!({}))), unpushed);
+    // The issue's own branch is where it starts, and stays as it is.
+    git(&repo, &["branch", "feat/x", &old]);
+    let own = work("On a branch", json!({ "branch": "feat/x" }));
+    assert_eq!(head(&own), old);
+    assert_eq!(git(&own, &["branch", "--show-current"]), "argus/3-on-a-branch");
+
+    let id = b.issue("Typo");
+    b.post(&format!("board/issues/{id}"), json!({ "branch": "feat/y" }));
+    let error = b.refused("POST", &format!("board/issues/{id}/run"), json!({ "mode": "work" }));
+    assert!(error.contains("repo-a has no branch feat/y"), "{error}");
+}
+
+#[test]
+fn a_failed_worktree_changes_nothing() {
+    let b = Bench::new();
+    let repo = b.repo();
+    // Git makes the worktree, then this hook makes it fail.
+    let hooks = repo.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    common::write_program(
+        &hooks.join("post-checkout"),
+        "#!/bin/sh\necho 'no checkout today' >&2\nexit 1\n",
+    );
+    // A user's own setting of the hooks folder must not hide it.
+    git(&repo, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    let id = b.issue("Fix");
+    let before = b.read(&id);
+    let run = format!("board/issues/{id}/run");
+    let error = b.refused("POST", &run, json!({ "mode": "work" }));
+    assert!(
+        error.contains("git could not make a worktree") && error.contains("no checkout today"),
+        "{error}"
+    );
+    assert_eq!(b.read(&id), before);
+    assert_eq!(b.calls(), 0, "Codex is not started");
+    assert_eq!(git(&repo, &["branch", "--list", "argus/*"]), "");
+    assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+    assert!(!b.host.dir.join("data/worktrees/repo-a/1-fix").exists());
+
+    // A repository without a commit has nothing to check out.
+    let empty = b.host.dir.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    git(&empty, &["init", "-q", "-b", "main"]);
+    {
+        let mut projects = b.host.projects.lock().unwrap();
+        projects[0].root = empty;
+        projects[0].default_branch = None;
+    }
+    let error = b.refused("POST", &run, json!({ "mode": "work" }));
+    assert!(error.contains("has no commit yet"), "{error}");
+    assert_eq!(b.read(&id), before);
+}
+
+#[test]
+fn a_failure_is_explained() {
+    let b = Bench::new();
+    let id = b.issue("Fail");
+    let talk = json!({ "mode": "discuss", "message": "x" });
+    let error_after = |script: &str| {
+        b.behave(script);
+        b.run(&id, talk.clone());
+        let issue = b.ended(&id);
+        assert_eq!(issue["run"]["state"], "failed", "{issue}");
+        assert_eq!(issue["run"]["mode"], "discuss");
+        issue["run"]["error"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        error_after("echo 'log line' >&2\necho 'Not logged in' >&2\nexit 1\n"),
+        "Codex is not signed in. Run `codex login` in Terminal, then try again."
+    );
+    assert_eq!(error_after("exit 3\n"), "Codex ended with exit code 3");
+    assert_eq!(error_after("kill -9 $$\n"), "Codex was ended by another program");
+    assert_eq!(
+        error_after(
+            "echo '{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}'\n\
+             echo '{\"type\":\"turn.failed\",\"error\":{\"message\":\"no credit left\"}}'\necho noise >&2\nexit 1\n"
+        ),
+        "no credit left"
+    );
+    assert_eq!(b.read(&id)["session_id"], "thread-1", "stored although the run failed");
+
+    // The thread never read its prompt, so the next run sends all of it again.
+    b.behave(ANSWER);
+    b.run(&id, talk.clone());
+    let issue = b.ended(&id);
+    assert_eq!(
+        (&issue["run"]["state"], &issue["run"]["error"]),
+        (&json!("idle"), &Value::Null)
+    );
+    assert!(b.called(5).stdin.contains("Issue #1: Fail"));
+
+    // The user deleted the thread: the next run starts another.
+    let gone = error_after("echo 'Error: thread/resume: no rollout found for thread id thread-1' >&2\nexit 1\n");
+    assert!(gone.contains("run again to start a new one"), "{gone}");
+    assert_eq!(b.read(&id)["session_id"], Value::Null);
+    b.behave(ANSWER);
+    b.run(&id, talk);
+    b.ended(&id);
+    assert_eq!(b.called(7).args, args("read-only", &b.repo(), &["-"]));
+    assert!(b.called(7).stdin.contains("Issue #1: Fail"));
+}
+
+/// Like Codex, this runs its command in a group of its own (`set -m`), with
+/// what Codex does on SIGINT and what both do on SIGTERM.
+fn busy(on_interrupt: &str, on_term: &str) -> String {
+    format!(
+        r#"
+trap 'echo INT >> "$call/signals"; {on_interrupt}' INT
+trap '{on_term}' TERM
+echo '{{"type":"thread.started","thread_id":"thread-1"}}'
+echo '{{"type":"turn.started"}}'
+set -m
+sh -c 'trap "{on_term}" TERM; echo $$ > "$0/inner"; while :; do sleep 0.1; done' "$call" &
+set +m
+echo $$ > "$call/outer"
+while :; do sleep 0.1; done
+"#
+    )
+}
+
+/// The files with the process ids of [`busy`] in its first call, once both run.
+fn busy_pids(b: &Bench) -> [PathBuf; 2] {
+    let pids = ["outer", "inner"].map(|name| b.host.dir.join("bin/calls/1").join(name));
+    let written = |p: &PathBuf| std::fs::read_to_string(p).is_ok_and(|s| s.ends_with('\n'));
+    until("both run", || pids.iter().all(written).then_some(()));
+    assert!(pids.iter().all(|p| alive(p)));
+    pids
+}
+
+fn signals(b: &Bench) -> String {
+    std::fs::read_to_string(b.host.dir.join("bin/calls/1/signals")).unwrap_or_default()
+}
+
+#[test]
+fn stop_ends_codex_and_what_it_started() {
+    common::default_sigint();
+    let b = Bench::new();
+    let id = b.issue("Endless");
+    // The worst case: it only notes the SIGINT, and ignores SIGTERM like its command.
+    b.behave(&busy("", ""));
+    b.run(&id, json!({ "mode": "discuss", "message": "x" }));
+    let [outer, inner] = busy_pids(&b);
+
+    let began = Instant::now();
+    let stopping = b.post(&format!("board/issues/{id}/stop"), json!({}));
+    assert!(began.elapsed() < Duration::from_secs(2), "the caller does not wait");
+    assert_eq!(
+        (stopping["run"]["state"].as_str(), stopping["run"]["last"].as_str()),
+        (Some("running"), Some("Stopping"))
+    );
+    let stopped = b.ended(&id);
+    let took = began.elapsed();
+    assert!(
+        took >= Duration::from_secs(8),
+        "3 s for SIGINT and 5 s for SIGTERM: {took:?}"
+    );
+    assert_eq!(signals(&b), "INT\n", "interrupted once, and first");
+    assert_eq!(
+        stopped["run"],
+        json!({ "state": "idle", "mode": "discuss", "use": { "provider": "codex", "model": "", "effort": "" },
+                "started_at": stopping["run"]["started_at"], "error": null, "last": "Stopped" })
+    );
+    assert!(!alive(&outer), "Codex is gone");
+    assert!(!alive(&inner), "and its command");
+    assert_eq!(stopped["session_id"], "thread-1", "the talk can go on");
+
+    // Nothing runs any more: stopping again is no error.
+    assert_eq!(b.post(&format!("board/issues/{id}/stop"), json!({})), stopped);
+}
+
+#[test]
+fn a_codex_that_ends_when_interrupted_is_not_waited_for() {
+    common::default_sigint();
+    let b = Bench::new();
+    let id = b.issue("Endless");
+    // It leaves its command behind, which then gets the SIGTERM.
+    b.behave(&busy("exit 1", "exit 0"));
+    b.run(&id, json!({ "mode": "discuss", "message": "x" }));
+    let [outer, inner] = busy_pids(&b);
+    let began = Instant::now();
+    b.post(&format!("board/issues/{id}/stop"), json!({}));
+    let stopped = b.ended(&id);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert_eq!(signals(&b), "INT\n");
+    assert_eq!(
+        (&stopped["run"]["state"], &stopped["run"]["error"]),
+        (&json!("idle"), &Value::Null)
+    );
+    assert!(!alive(&outer) && !alive(&inner));
+}
+
+#[test]
+fn one_run_per_issue_and_four_at_once() {
+    let b = Bench::new();
+    b.behave(HANG);
+    let ids: Vec<String> = (1..=5).map(|n| b.issue(&format!("Issue {n}"))).collect();
+    let talk = json!({ "mode": "discuss", "message": "x" });
+    let path = |i: usize, what: &str| format!("board/issues/{}{what}", ids[i]);
+    b.run(&ids[0], talk.clone());
+    let error = b.refused("POST", &path(0, "/run"), talk.clone());
+    assert!(error.contains("already works on this issue"), "{error}");
+    let error = b.refused("DELETE", &path(0, ""), Value::Null);
+    assert!(error.contains("stop the run first"), "{error}");
+    for id in &ids[1..4] {
+        b.run(id, talk.clone());
+    }
+    let error = b.refused("POST", &path(4, "/run"), talk.clone());
+    assert!(error.contains("4 runs are active already"), "{error}");
+    assert_eq!(b.read(&ids[4])["run"]["state"], "idle");
+    // Everything else goes on while Codex works.
+    b.post(&path(0, ""), json!({ "title": "Renamed" }));
+
+    b.post(&path(1, "/stop"), json!({}));
+    b.ended(&ids[1]);
+    b.run(&ids[4], talk);
+    until("the thread is stored", || {
+        let issue = b.read(&ids[0]);
+        (issue["session_id"] == "thread-1" && issue["title"] == "Renamed").then_some(())
+    });
+    b.delete(&path(1, ""));
+}
+
+#[test]
+fn closing_the_board_ends_its_runs_in_time_and_starts_no_more() {
+    common::default_sigint();
+    let b = Bench::new();
+    let other = Bench::new();
+    let began = Instant::now();
+    other.board.close();
+    let idle = began.elapsed();
+
+    b.behave(&busy("", ""));
+    let id = b.issue("Endless");
+    b.run(&id, json!({ "mode": "discuss", "message": "x" }));
+    let [outer, inner] = busy_pids(&b);
+    // Also when somebody has just asked for a patient stop.
+    b.post(&format!("board/issues/{id}/stop"), json!({}));
+    let began = Instant::now();
+    b.board.close();
+    let took = began.elapsed();
+    assert!(!alive(&outer) && !alive(&inner));
+    assert!(took < Duration::from_secs(5), "launchd waits no longer: {took:?}");
+    assert_eq!(signals(&b), "INT\n");
+    assert_eq!(b.read(&id)["run"]["last"], "Stopped");
+
+    let error = b.refused("POST", &format!("board/issues/{id}/run"), json!({ "mode": "plan" }));
+    assert!(error.contains("Argus is stopping"), "{error}");
+    assert_eq!(b.calls(), 1);
+    assert!(idle < Duration::from_millis(500), "nothing ran: {idle:?}");
+}
+
+#[test]
+fn dropping_the_board_ends_its_runs() {
+    let b = Bench::new();
+    b.behave(&format!("echo $$ > \"$call/pid\"\n{HANG}"));
+    let id = b.issue("Endless");
+    b.run(&id, json!({ "mode": "discuss", "message": "x" }));
+    let pid = b.host.dir.join("bin/calls/1/pid");
+    until("the thread is stored", || {
+        (b.read(&id)["session_id"] == "thread-1").then_some(())
+    });
+    assert!(alive(&pid));
+    let host = b.host.clone();
+    drop(b.board);
+    assert!(!alive(&pid));
+    drop(host);
+}
+
+#[test]
+fn a_run_that_cannot_start_leaves_no_trace() {
+    let b = Bench::new();
+    let id = b.issue("One");
+    let before = b.read(&id);
+    let run = format!("board/issues/{id}/run");
+    let talk = json!({ "mode": "discuss", "message": "x" });
+    for (body, says) in [
+        (json!({ "mode": "discuss" }), "`message` is required"),
+        (json!({ "mode": "discuss", "message": " \n" }), "`message` is required"),
+        (json!({ "mode": "review" }), "`mode` must be discuss, plan or work"),
+        (json!({}), "`mode` must be discuss, plan or work"),
+    ] {
+        let error = b.refused("POST", &run, body);
+        assert!(error.contains(says), "{error}");
+    }
+    let error = b.refused_from_elsewhere(&run, talk.clone());
+    assert!(error.contains("on the computer Argus runs on"), "{error}");
+    let error = b.refused("POST", "board/issues/nope/run", talk.clone());
+    assert!(error.contains("no such issue"), "{error}");
+
+    // A prompt Codex would refuse: five notes of the longest body and an issue of one.
+    let long = "x".repeat(200_000);
+    let notes: Vec<Value> = (0..5)
+        .map(|n| {
+            let body = json!({ "project_id": "p1", "title": format!("Note {n}"), "body": long });
+            b.post("board/contexts", body)["id"].clone()
+        })
+        .collect();
+    let body = json!({ "project_id": "p1", "title": "Long", "body": long, "contexts": notes });
+    let heavy = b.post("board/issues", body);
+    let heavy_id = heavy["id"].as_str().unwrap();
+    let error = b.refused(
+        "POST",
+        &format!("board/issues/{heavy_id}/run"),
+        json!({ "mode": "work" }),
+    );
+    assert!(error.contains("unlink a context"), "{error}");
+    assert_eq!(b.read(heavy_id), heavy, "no worktree was made for it");
+
+    // It is there when it is looked at, and gone when it is to run.
+    let (codex, away) = (b.host.dir.join("bin/codex"), b.host.dir.join("away"));
+    std::fs::rename(&codex, &away).unwrap();
+    std::fs::create_dir(&codex).unwrap();
+    let error = b.refused("POST", &run, talk.clone());
+    assert!(error.contains("Codex could not be started"), "{error}");
+    std::fs::remove_dir(&codex).unwrap();
+    let error = b.refused("POST", &run, talk.clone());
+    assert!(error.contains("Codex is not installed"), "{error}");
+    std::fs::rename(&away, &codex).unwrap();
+    assert_eq!(b.read(&id), before);
+    assert_eq!(b.talk(&id), [""; 0]);
+    assert_eq!(b.calls(), 0);
+}
+
+#[test]
+fn a_worktree_that_is_gone_stops_only_the_work() {
+    let b = Bench::new();
+    let id = b.issue("One");
+    let path = format!("board/issues/{id}");
+    b.run(&id, json!({ "mode": "work" }));
+    let worktree = b.ended(&id)["worktree"].as_str().unwrap().to_string();
+    std::fs::remove_dir_all(&worktree).unwrap();
+    // It is merged, say: what is asked now is about the project.
+    b.run(&id, json!({ "mode": "discuss", "message": "x" }));
+    assert_eq!(b.ended(&id)["worktree"], json!(worktree));
+    b.run(&id, json!({ "mode": "plan" }));
+    b.ended(&id);
+    for n in [2, 3] {
+        assert_eq!(b.called(n).cwd, b.repo());
+    }
+    assert_eq!(b.host.briefs_asked.lock().unwrap().len(), 1);
+    let work = json!({ "mode": "work" });
+    let error = b.refused("POST", &format!("{path}/run"), work.clone());
+    assert!(
+        error.contains("there is no folder") && error.contains("clear it"),
+        "{error}"
+    );
+    b.post(&path, json!({ "worktree": null }));
+    b.run(&id, work);
+    let again = b.ended(&id);
+    assert_eq!(
+        (&again["run"]["state"], &again["branch"]),
+        (&json!("idle"), &json!("argus/1-one-2"))
+    );
+    assert_eq!(json!(b.called(4).cwd), again["worktree"]);
+}
+
+#[test]
+fn work_never_happens_in_the_projects_own_folder() {
+    let b = Bench::new();
+    let id = b.issue("One");
+    let path = format!("board/issues/{id}");
+    b.post(&path, json!({ "worktree": b.repo() }));
+    let error = b.refused("POST", &format!("{path}/run"), json!({ "mode": "work" }));
+    assert!(error.contains("is the main folder of repo-a"), "{error}");
+    assert_eq!((b.calls(), &b.read(&id)["status"]), (0, &json!("backlog")));
+    b.discuss(&id, "Why?");
+    assert_eq!(b.called(1).cwd, b.repo());
+}
+
+#[test]
+fn a_run_stopped_before_it_starts_never_starts() {
+    let b = Bench::new();
+    let (repo, dir) = (b.repo(), b.host.dir.clone());
+    let hooks = repo.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let wait = format!(
+        "#!/bin/sh\n: > '{0}/making'\nwhile [ ! -e '{0}/go' ]; do sleep 0.02; done\n",
+        dir.display()
+    );
+    common::write_program(&hooks.join("post-checkout"), &wait);
+    git(&repo, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    let id = b.issue("One");
+    let path = format!("board/issues/{id}");
+    let error = std::thread::scope(|s| {
+        let run = s.spawn(|| b.refused("POST", &format!("{path}/run"), json!({ "mode": "work" })));
+        until("the worktree is being made", || {
+            dir.join("making").exists().then_some(())
+        });
+        let stopping = b.post(&format!("{path}/stop"), json!({}));
+        assert_eq!(stopping["run"]["last"], "Stopping");
+        std::fs::write(dir.join("go"), "").unwrap();
+        run.join().unwrap()
+    });
+    assert!(error.contains("stopped before it started"), "{error}");
+    let issue = b.read(&id);
+    assert_eq!(
+        (&issue["status"], &issue["run"]["state"]),
+        (&json!("backlog"), &json!("idle"))
+    );
+    assert_eq!((b.calls(), b.talk(&id)), (0, Vec::new()));
+    // The worktree is there for the next start.
+    b.run(&id, json!({ "mode": "work" }));
+    assert_eq!(b.ended(&id)["worktree"], issue["worktree"]);
+}

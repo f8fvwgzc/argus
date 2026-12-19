@@ -1,0 +1,308 @@
+{
+ "range": "30d",
+ "bucket": "day",
+ "buckets": [
+  {
+   "t": 1794960000,
+   "requests": 98,
+   "input": 4530257,
+   "cached": 4142092,
+   "output": 50567,
+   "reasoning": 24556,
+   "saved": 716075
+  },
+  {
+   "t": 1795046400,
+   "requests": 230,
+   "input": 10593729,
+   "cached": 9848138,
+   "output": 133128,
+   "reasoning": 60352,
+   "saved": 900824
+  },
+  {
+   "t": 1795132800,
+   "requests": 213,
+   "input": 9820594,
+   "cached": 8968748,
+   "output": 153931,
+   "reasoning": 68642,
+   "saved": 884577
+  },
+  {
+   "t": 1795219200,
+   "requests": 220,
+   "input": 10155385,
+   "cached": 9733861,
+   "output": 163661,
+   "reasoning": 88575,
+   "saved": 1458820
+  },
+  {
+   "t": 1795305600,
+   "requests": 51,
+   "input": 2387331,
+   "cached": 2107234,
+   "output": 33675,
+   "reasoning": 15191,
+   "saved": 173339
+  },
+  {
+   "t": 1795392000,
+   "requests": 19,
+   "input": 881586,
+   "cached": 782797,
+   "output": 11068,
+   "reasoning": 5738,
+   "saved": 137603
+  },
+  {
+   "t": 1795478400,
+   "requests": 153,
+   "input": 7073546,
+   "cached": 6746055,
+   "output": 119742,
+   "reasoning": 68372,
+   "saved": 727282
+  },
+  {
+   "t": 1795564800,
+   "requests": 112,
+   "input": 5155111,
+   "cached": 4550337,
+   "output": 62790,
+   "reasoning": 26426,
+   "saved": 650399
+  },
+  {
+   "t": 1795651200,
+   "requests": 237,
+   "input": 10906608,
+   "cached": 10296312,
+   "output": 151349,
+   "reasoning": 77278,
+   "saved": 1548388
+  },
+  {
+   "t": 1795737600,
+   "requests": 87,
+   "input": 4007225,
+   "cached": 3710925,
+   "output": 65953,
+   "reasoning": 35381,
+   "saved": 551044
+  },
+  {
+   "t": 1795824000,
+   "requests": 159,
+   "input": 7334157,
+   "cached": 6438305,
+   "output": 115401,
+   "reasoning": 51526,
+   "saved": 1041993
+  },
+  {
+   "t": 1795910400,
+   "requests": 62,
+   "input": 2877555,
+   "cached": 2588602,
+   "output": 38583,
+   "reasoning": 21967,
+   "saved": 389137
+  },
+  {
+   "t": 1795996800,
+   "requests": 25,
+   "input": 1182057,
+   "cached": 1031585,
+   "output": 14074,
+   "reasoning": 7895,
+   "saved": 168543
+  },
+  {
+   "t": 1796083200,
+   "requests": 98,
+   "input": 4526634,
+   "cached": 4267036,
+   "output": 76417,
+   "reasoning": 39083,
+   "saved": 459619
+  },
+  {
+   "t": 1796169600,
+   "requests": 172,
+   "input": 7931663,
+   "cached": 6925122,
+   "output": 87926,
+   "reasoning": 50485,
+   "saved": 1018986
+  },
+  {
+   "t": 1796256000,
+   "requests": 168,
+   "input": 7744875,
+   "cached": 7383673,
+   "output": 105352,
+   "reasoning": 58401,
+   "saved": 1118003
+  },
+  {
+   "t": 1796342400,
+   "requests": 110,
+   "input": 5075418,
+   "cached": 4492676,
+   "output": 64751,
+   "reasoning": 27720,
+   "saved": 623156
+  },
+  {
+   "t": 1796428800,
+   "requests": 119,
+   "input": 5484226,
+   "cached": 4946230,
+   "output": 64639,
+   "reasoning": 36327,
+   "saved": 558516
+  },
+  {
+   "t": 1796515200,
+   "requests": 38,
+   "input": 1791510,
+   "cached": 1645206,
+   "output": 29426,
+   "reasoning": 13657,
+   "saved": 273375
+  },
+  {
+   "t": 1796601600,
+   "requests": 40,
+   "input": 1883487,
+   "cached": 1719967,
+   "output": 26634,
+   "reasoning": 10220,
+   "saved": 206451
+  },
+  {
+   "t": 1796688000,
+   "requests": 105,
+   "input": 4839092,
+   "cached": 4163522,
+   "output": 76433,
+   "reasoning": 31679,
+   "saved": 544951
+  },
+  {
+   "t": 1796774400,
+   "requests": 204,
+   "input": 9425135,
+   "cached": 8630101,
+   "output": 122111,
+   "reasoning": 59061,
+   "saved": 1130919
+  },
+  {
+   "t": 1796860800,
+   "requests": 215,
+   "input": 9924945,
+   "cached": 8640765,
+   "output": 142539,
+   "reasoning": 61248,
+   "saved": 942100
+  },
+  {
+   "t": 1796947200,
+   "requests": 213,
+   "input": 9823328,
+   "cached": 8946806,
+   "output": 141164,
+   "reasoning": 75099,
+   "saved": 1494363
+  },
+  {
+   "t": 1797033600,
+   "requests": 153,
+   "input": 7039881,
+   "cached": 6485510,
+   "output": 98792,
+   "reasoning": 47660,
+   "saved": 931698
+  },
+  {
+   "t": 1797120000,
+   "requests": 38,
+   "input": 1779211,
+   "cached": 1625004,
+   "output": 24674,
+   "reasoning": 14022,
+   "saved": 236509
+  },
+  {
+   "t": 1797206400,
+   "requests": 58,
+   "input": 2676372,
+   "cached": 2553842,
+   "output": 33608,
+   "reasoning": 16531,
+   "saved": 414554
+  },
+  {
+   "t": 1797292800,
+   "requests": 226,
+   "input": 10396398,
+   "cached": 9083472,
+   "output": 121946,
+   "reasoning": 57122,
+   "saved": 795627
+  },
+  {
+   "t": 1797379200,
+   "requests": 115,
+   "input": 5325803,
+   "cached": 4619133,
+   "output": 79976,
+   "reasoning": 42930,
+   "saved": 802770
+  },
+  {
+   "t": 1797465600,
+   "requests": 99,
+   "input": 4596618,
+   "cached": 4282264,
+   "output": 68772,
+   "reasoning": 28099,
+   "saved": 686987
+  }
+ ],
+ "totals": {
+  "requests": 3837,
+  "input": 177169737,
+  "cached": 161355320,
+  "output": 2479082,
+  "reasoning": 1221243,
+  "saved": 21586608,
+  "t": 1794960000
+ },
+ "by_model": [
+  {
+   "model": "gpt-5.5",
+   "input": 125790513,
+   "cached": 114562277,
+   "output": 1760148,
+   "reasoning": 867082
+  },
+  {
+   "model": "gpt-5.5-codex",
+   "input": 42520736,
+   "cached": 38725276,
+   "output": 594979,
+   "reasoning": 293098
+  },
+  {
+   "model": "gpt-5.5-mini",
+   "input": 8858486,
+   "cached": 8067766,
+   "output": 123954,
+   "reasoning": 61062
+  }
+ ]
+}

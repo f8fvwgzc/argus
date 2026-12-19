@@ -1,0 +1,160 @@
+{
+ "path": "src/api/trace.rs",
+ "truncated": false,
+ "hunks": [
+  {
+   "header": "@@ -1,9 +1,8 @@ fn step_0()",
+   "lines": [
+    {
+     "kind": "ctx",
+     "old": 1,
+     "new": 1,
+     "text": "    let value_0_0 = compute(&input, 0);"
+    },
+    {
+     "kind": "ctx",
+     "old": 2,
+     "new": 2,
+     "text": "    let value_0_1 = compute(&input, 1);"
+    },
+    {
+     "kind": "del",
+     "old": 3,
+     "new": null,
+     "text": "    old_call(value_0_2, \"tab\tseparated\");"
+    },
+    {
+     "kind": "del",
+     "old": 4,
+     "new": null,
+     "text": "    old_call(value_0_3, \"tab\tseparated\");"
+    },
+    {
+     "kind": "add",
+     "old": null,
+     "new": 3,
+     "text": "    new_call(value_0_4).with_context(|| format!(\"step 4\"))?;"
+    },
+    {
+     "kind": "ctx",
+     "old": 5,
+     "new": 4,
+     "text": "    let value_0_5 = compute(&input, 5);"
+    },
+    {
+     "kind": "add",
+     "old": null,
+     "new": 5,
+     "text": "    new_call(value_0_6).with_context(|| format!(\"step 6\"))?;"
+    },
+    {
+     "kind": "ctx",
+     "old": 6,
+     "new": 6,
+     "text": "    let value_0_7 = compute(&input, 7);"
+    },
+    {
+     "kind": "ctx",
+     "old": 7,
+     "new": 7,
+     "text": "    let value_0_8 = compute(&input, 8);"
+    },
+    {
+     "kind": "del",
+     "old": 8,
+     "new": null,
+     "text": "    old_call(value_0_9, \"tab\tseparated\");"
+    },
+    {
+     "kind": "del",
+     "old": 9,
+     "new": null,
+     "text": "    old_call(value_0_10, \"tab\tseparated\");"
+    },
+    {
+     "kind": "add",
+     "old": null,
+     "new": 8,
+     "text": "    new_call(value_0_11).with_context(|| format!(\"step 11\"))?;"
+    }
+   ]
+  },
+  {
+   "header": "@@ -30,9 +29,9 @@ fn step_1()",
+   "lines": [
+    {
+     "kind": "ctx",
+     "old": 30,
+     "new": 29,
+     "text": "    let value_1_0 = compute(&input, 0);"
+    },
+    {
+     "kind": "add",
+     "old": null,
+     "new": 30,
+     "text": "    new_call(value_1_1).with_context(|| format!(\"step 1\"))?;"
+    },
+    {
+     "kind": "ctx",
+     "old": 31,
+     "new": 31,
+     "text": "    let value_1_2 = compute(&input, 2);"
+    },
+    {
+     "kind": "ctx",
+     "old": 32,
+     "new": 32,
+     "text": "    let value_1_3 = compute(&input, 3);"
+    },
+    {
+     "kind": "del",
+     "old": 33,
+     "new": null,
+     "text": "    old_call(value_1_4, \"tab\tseparated\");"
+    },
+    {
+     "kind": "del",
+     "old": 34,
+     "new": null,
+     "text": "    old_call(value_1_5, \"tab\tseparated\");"
+    },
+    {
+     "kind": "add",
+     "old": null,
+     "new": 33,
+     "text": "    new_call(value_1_6).with_context(|| format!(\"step 6\"))?;"
+    },
+    {
+     "kind": "ctx",
+     "old": 35,
+     "new": 34,
+     "text": "    let value_1_7 = compute(&input, 7);"
+    },
+    {
+     "kind": "add",
+     "old": null,
+     "new": 35,
+     "text": "    new_call(value_1_8).with_context(|| format!(\"step 8\"))?;"
+    },
+    {
+     "kind": "ctx",
+     "old": 36,
+     "new": 36,
+     "text": "    let value_1_9 = compute(&input, 9);"
+    },
+    {
+     "kind": "ctx",
+     "old": 37,
+     "new": 37,
+     "text": "    let value_1_10 = compute(&input, 10);"
+    },
+    {
+     "kind": "del",
+     "old": 38,
+     "new": null,
+     "text": "    old_call(value_1_11, \"tab\tseparated\");"
+    }
+   ]
+  }
+ ]
+}

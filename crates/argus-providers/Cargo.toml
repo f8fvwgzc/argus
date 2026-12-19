@@ -1,0 +1,22 @@
+[package]
+name = "argus-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+# preserve_order: the JSON answers keep the key order of the contract (desktop/DESIGN.md section 10).
+serde_json = { workspace = true, features = ["preserve_order"] }
+argus-core = { path = "../argus-core" }
+argus-projects = { path = "../argus-projects" }
+anthropic = { version = "0.3.0", default-features = false, features = ["reqwest", "rt-tokio", "rustls"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "time", "net"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tiny_http = "0.12.0"

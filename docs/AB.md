@@ -1,12 +1,12 @@
-# A/B test: lge off against lge on
+# A/B test: Argus off against Argus on
 
-`lge ab` measures what the proxy saves on your own tasks. Every task runs as one Codex
-session with lge's features off and one with them on, each in a fresh copy of the
+`argus ab` measures what the proxy saves on your own tasks. Every task runs as one Codex
+session with Argus's features off and one with them on, each in a fresh copy of the
 repository, and the task's own check says whether the work was done right. With
-`--variant` it compares two versions of the text lge puts in `AGENTS.md` instead.
+`--variant` it compares two versions of the text Argus puts in `AGENTS.md` instead.
 
 ```
-lge ab tasks.toml [--repo DIR] [--base REV] [--runs N] [--model M] [--daemon http://127.0.0.1:8787]
+argus ab tasks.toml [--repo DIR] [--base REV] [--runs N] [--model M] [--daemon http://127.0.0.1:8787]
                   [--sandbox MODE] [--no-approve-for-me] [--no-note] [--work-dir DIR] [--json]
                   [--variant features|terse|batch] [--no-preflight | --preflight-only]
                   [--resume WORK_DIR [--force]] [--weights IN,CACHED,OUT]
@@ -37,8 +37,8 @@ without spending its finished sessions again (see "Results, resume and traces").
 
 ## Before you start
 
-- `lge serve` is running, and `~/.codex/config.toml` sends Codex to it
-  (`openai_base_url = "http://127.0.0.1:8787/v1"`, see the README, section 4). `lge ab`
+- `argus serve` is running, and `~/.codex/config.toml` sends Codex to it
+  (`openai_base_url = "http://127.0.0.1:8787/v1"`, see the README, section 4). `argus ab`
   checks this line before any session and stops when it is missing, because both arms
   would then be the same; `--no-codex-check` skips the check (for a profile or another
   way of setting the address).
@@ -48,7 +48,7 @@ without spending its finished sessions again (see "Results, resume and traces").
 - Nothing else uses the daemon while the test runs: its settings are switched for each
   session.
 - If you added the graph tools to Codex (`codex mcp add local_graph ...`), the arm with
-  lge off can still call them: the proxy's settings do not switch MCP. For a clean
+  Argus off can still call them: the proxy's settings do not switch MCP. For a clean
   comparison remove them for the test (`codex mcp remove local_graph`) and add them back
   afterwards; with them left in, the test measures what the proxy adds on top of the tools.
 
@@ -95,9 +95,9 @@ nothing whatever the file says. The report says which note was used.
    refused). With `--repo` pointing at a folder inside a repository, the session starts
    in that folder of the copy.
 2. The daemon is switched to the arm's settings through its page API
-   (`POST /lge/api/settings`):
+   (`POST /argus/api/settings`):
 
-   | Setting | lge off | lge on |
+   | Setting | Argus off | Argus on |
    |---|---|---|
    | Add graph context (`inject_context`) | off | on |
    | Apply the rules to tool output (`shorten_outputs`) | off: no rule runs, not even in shadow | on |
@@ -126,7 +126,7 @@ nothing whatever the file says. The report says which note was used.
    instead of stopping on them (Codex refuses the two flags together).
    `--no-approve-for-me` passes `-s workspace-write` as before; another `--sandbox` is
    passed as it is. The model is `--model`, else `model` from the `[session]` table of
-   `lge.toml`, else Codex's own, and `codex_bin` there names the binary.
+   `argus.toml`, else Codex's own, and `codex_bin` there names the binary.
 4. The token usage is read from the session's event stream: input (of which cached),
    output (of which reasoning), and turns. The daemon's status gives the number of model
    requests, and shows whether the session went through it at all.
@@ -147,23 +147,23 @@ When the run ends, for any reason, the daemon gets its original settings back: a
 error, a panic, or Ctrl-C. The first Ctrl-C stops the session and the check that are
 running (they receive it too), removes the copy and restores the settings; whatever
 failed because of it is listed as interrupted, never as a result. A second Ctrl-C ends
-`lge ab` at once, without restoring the settings: set them back on the daemon's page.
-`SIGTERM` and `SIGHUP` stop the run the same way, but they reach only `lge ab`: a
+`argus ab` at once, without restoring the settings: set them back on the daemon's page.
+`SIGTERM` and `SIGHUP` stop the run the same way, but they reach only `argus ab`: a
 session already running is not stopped and ends first.
 
 ## Variants
 
 `--variant` says what the two arms differ in:
 
-| Variant | lge off arm | lge on arm |
+| Variant | Argus off arm | Argus on arm |
 |---|---|---|
 | `features` (default) | graph context, the rules and the prompt enhancer off | all three on |
-| `terse` | `AGENTS.md` with the lge block and without the terse-replies section | the same with the terse-replies section (`lge init --terse=always`) |
-| `batch` | the lge block without the batch line | the lge block with the batch line (`lge init --batch`) |
+| `terse` | `AGENTS.md` with the Argus block and without the terse-replies section | the same with the terse-replies section (`argus init --terse=always`) |
+| `batch` | the Argus block without the batch line | the Argus block with the batch line (`argus init --batch`) |
 
 For `terse` and `batch` the runner writes `AGENTS.md` in the folder the session starts in
 (the copy's root, or the `--repo` subfolder), before setup, with the same bytes
-`lge init` writes; everything outside lge's markers stays as the commit has it. A check
+`argus init` writes; everything outside Argus's markers stays as the commit has it. A check
 that needs a clean `git status` sees that file as changed, in both arms alike. The
 variant is printed at the start and in the report (`variant` in `--json`). These texts are
 unmeasured until such a run measures them.
@@ -190,7 +190,7 @@ the preflight runs only for the tasks that still have sessions to run.
 
 ## Results, resume and traces
 
-The work dir (`--work-dir`, else a new `lge-ab-<pid>` folder in the system's temporary
+The work dir (`--work-dir`, else a new `argus-ab-<pid>` folder in the system's temporary
 folder) holds the copies while they exist, and two things that stay:
 
 - **`results.jsonl`**: one JSON line per session, appended and synced to the disk as soon
@@ -201,19 +201,19 @@ folder) holds the copies while they exist, and two things that stay:
   session that was interrupted or ended in an error before its check is written too, and
   run again on a resume.
 - **`traces/<NN>-<task>-<run>-<arm>.json`**: the daemon's trace of the session
-  (`GET /lge/api/sessions/<thread-id>/requests`, see `docs/PROXY.md`): per request its
-  status, input, cached, output and reasoning tokens, the tokens lge added and removed,
+  (`GET /argus/api/sessions/<thread-id>/requests`, see `docs/PROXY.md`): per request its
+  status, input, cached, output and reasoning tokens, the tokens Argus added and removed,
   and its three largest new tool outputs, named by their command cut to 120 characters,
-  with their tokens and whether lge shortened them. No output text. The thread id comes
+  with their tokens and whether Argus shortened them. No output text. The thread id comes
   from the agent's event stream; one with characters outside letters, digits and
   `-_.:` is not asked for.
 
-At the start, and again after an interruption, `lge ab` prints the work dir and the
+At the start, and again after an interruption, `argus ab` prints the work dir and the
 command that resumes the run. `--resume <work-dir>` reads `results.jsonl` back, skips the
 sessions that finished, runs the rest, and reports on all of them (`resumed` counts the
 sessions read back). It refuses earlier results of another base commit, task file,
 model, variant, prompt note or sandbox, unless `--force` is given. A line cut short
-(`lge ab` killed while writing) is skipped. A run that is not a resume refuses a work dir
+(`argus ab` killed while writing) is skipped. A run that is not a resume refuses a work dir
 that already holds `results.jsonl`. To add runs to a finished result, resume it with a
 higher `--runs`.
 
@@ -222,11 +222,11 @@ higher `--runs`.
 The layout, with illustrative numbers (not a measurement):
 
 ```
-variant: features: lge's graph context and output shortening off against on
+variant: features: argus's graph context and output shortening off against on
 base commit: 4f9c2a1e0b7d4c3a9e8f1b2c3d4e5f60718293a4
 note appended to every prompt: Do not install, download or sync dependencies and do not run long test suites: the task's check runs after you finish.
 sessions ran with --approve-for-me (workspace-write sandbox, approvals reviewed automatically)
-results and traces: /tmp/lge-ab-4242
+results and traces: /tmp/argus-ab-4242
 
 task                    run  arm        input       cached     output  reasoning        total  turns   reqs  result
 validate-order-payload    1  off      182,410      120,064      6,120      3,904      188,530      9     14  pass
@@ -249,10 +249,10 @@ validate-order-payload    1  off     14       13,029       21,870
 ...
 
 compared over 2 of 2 task(s) where both arms succeeded
-total tokens with lge against without: median -29.4%, mean -29.4%
+total tokens with argus against without: median -29.4%, mean -29.4%
 geometric mean of the tasks' on/off ratios: 0.705 (-29.5%)
 billed-equivalent tokens (uncached input x1, cached input x0.1, output x8): median -30.0%, mean -30.0%
-success: without lge 2/2 (100%), with lge 2/2 (100%)
+success: without argus 2/2 (100%), with argus 2/2 (100%)
 second reading, on billed-equivalent tokens (not the verdict): target met (...)
 verdict: target met (at least 25% lower median total tokens with no drop in success): ...
 ```
@@ -269,7 +269,7 @@ verdict: target met (at least 25% lower median total tokens with no drop in succ
 - A successful session whose event stream reported no token usage (cut off before
   `turn.completed`) counts for success but is left out of the medians (`unmeasured`):
   it would read as a session that cost nothing.
-- The target is met when the median change is -25% or lower and the arm with lge
+- The target is met when the median change is -25% or lower and the arm with Argus
   succeeded at least as often as the arm without. A change printed in the verdict
   never rounds across the target: a miss by a hair reads `24.99% lower`, not `25.0%`.
 - With `--runs N` each task runs N times in each arm, and a task's numbers are medians
@@ -313,7 +313,7 @@ These help read a result; none of them changes the `verdict:` line.
   adds them).
 - **Context per request**: from each session's trace, its requests, the mean and largest
   input per request (cached included), and the three largest tool outputs with a flag
-  when lge shortened them.
+  when Argus shortened them.
 
 ## Managed machines
 
@@ -330,7 +330,7 @@ What a run on a managed Mac needed, so yours does not:
 
   After a failed build, `cargo clean -p lbug` before building again.
 - **Approval requests.** Some environments reject approval requests in `codex exec`, and a
-  session that asks for one stalls. `lge ab` passes `--approve-for-me` automatically when
+  session that asks for one stalls. `argus ab` passes `--approve-for-me` automatically when
   your Codex has it (see step 3); no wrapper script is needed. With an older Codex the
   sessions get `-s workspace-write` as before.
 - **Paths with spaces in checks.** `check` and `setup` are run by `sh -c`, so a path with
@@ -356,6 +356,6 @@ session, such as after a failed preflight). Delete it when you no longer need to
 the run. A copy that cannot be removed (the session or
 the check left a folder without write permission) is named at the end of the run, with
 the `git worktree prune` to run after deleting it. The graph the daemon built for each copy stays
-in its data folder, named after the copy: `~/.lge/graphs/lge-ab-*`. Delete those folders
+in its data folder, named after the copy: `~/.argus/graphs/argus-ab-*`. Delete those folders
 after the run, while the daemon is stopped or after it dropped the copies (it does so at
 the end of each session).

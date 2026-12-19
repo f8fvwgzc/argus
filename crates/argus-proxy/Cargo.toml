@@ -1,0 +1,41 @@
+[package]
+name = "argus-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+# preserve_order: a body that is parsed and written back keeps its key order.
+serde_json = { workspace = true, features = ["preserve_order"] }
+# The local HTTP server. Synchronous: one thread per request, no async runtime.
+tiny_http = "0.12.0"
+# The client towards the provider. No automatic decompression: bytes are relayed as they come.
+# cookies: the ChatGPT backend sets load-balancer cookies the client cannot keep over plain HTTP.
+ureq = { version = "3", default-features = false, features = ["rustls", "cookies"] }
+# Decodes a zstd-compressed request body. Pure Rust.
+ruzstd = "0.8"
+argus-core = { path = "../argus-core" }
+argus-store = { path = "../argus-store" }
+argus-retrieve = { path = "../argus-retrieve" }
+argus-index = { path = "../argus-index" }
+argus-filter = { path = "../argus-filter" }
+argus-mcp = { path = "../argus-mcp" }
+argus-memory = { path = "../argus-memory" }
+argus-usage = { path = "../argus-usage" }
+argus-router = { path = "../argus-router" }
+# The desktop app's Projects API: Codex sessions, worktrees, branches, traces (read-only).
+argus-projects = { path = "../argus-projects" }
+# Its issue board and its Reviewer agent.
+argus-board = { path = "../argus-board" }
+argus-agent = { path = "../argus-agent" }
+regex = "1.13.1"
+# Reads Codex's config.toml (read-only) to tell which configuration entry a tool comes from.
+toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
+argus-providers = { version = "0.1.0", path = "../argus-providers" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,0 +1,193 @@
+{
+ "items": [
+  {
+   "seq": 1,
+   "at": 1797479581000,
+   "kind": "user",
+   "text": "Why is a failed command not visible today?"
+  },
+  {
+   "seq": 2,
+   "at": 1797479582000,
+   "kind": "run",
+   "text": "discuss",
+   "use": {
+    "provider": "claude",
+    "model": "opus",
+    "effort": "high"
+   },
+   "label": "Opus · high",
+   "provider": "Claude",
+   "why": "Rule: discussions in argus-demo",
+   "ms": 21400,
+   "tokens": {
+    "input": 18200,
+    "cached": 12100,
+    "output": 640,
+    "reasoning": 210
+   },
+   "ok": true,
+   "running": false
+  },
+  {
+   "seq": 3,
+   "at": 1797479583000,
+   "kind": "tool",
+   "text": "",
+   "tool": "search_code",
+   "args": "exit_code",
+   "output": " src/api/trace.rs:41: pub exit_code: Option<i64>,",
+   "ms": 400,
+   "ok": true,
+   "running": false
+  },
+  {
+   "seq": 4,
+   "at": 1797479584000,
+   "kind": "tool",
+   "text": "",
+   "tool": "read_file",
+   "args": "src/api/trace.rs",
+   "output": "pub struct TraceEvent {\n    pub exit_code: Option<i64>,\n}",
+   "ms": 400,
+   "ok": true,
+   "running": false
+  },
+  {
+   "seq": 5,
+   "at": 1797479585000,
+   "kind": "assistant",
+   "text": "The trace has the exit code, but the row only shows the title. `src/ui/trace.rs` drops it when it builds the row.\n\nI would show it only when it is not 0."
+  },
+  {
+   "seq": 6,
+   "at": 1797479586000,
+   "kind": "user",
+   "text": "Make a plan"
+  },
+  {
+   "seq": 7,
+   "at": 1797479587000,
+   "kind": "run",
+   "text": "plan",
+   "use": {
+    "provider": "codex",
+    "model": "gpt-6-luna",
+    "effort": "xhigh"
+   },
+   "label": "GPT-6-Luna · xhigh",
+   "provider": "Codex",
+   "why": "Rule: plans in argus-demo",
+   "ms": 48200,
+   "tokens": {
+    "input": 41000,
+    "cached": 30500,
+    "output": 1900,
+    "reasoning": 1200
+   },
+   "ok": true,
+   "running": false
+  },
+  {
+   "seq": 8,
+   "at": 1797479588000,
+   "kind": "reasoning",
+   "text": "**Looking at how a row is built**"
+  },
+  {
+   "seq": 9,
+   "at": 1797479589000,
+   "kind": "tool",
+   "text": "",
+   "tool": "shell",
+   "args": "rg exit_code src",
+   "output": "src/api/trace.rs\nsrc/ui/trace.rs",
+   "ms": 120,
+   "ok": true,
+   "running": false
+  },
+  {
+   "seq": 10,
+   "at": 1797479590000,
+   "kind": "assistant",
+   "text": "### Steps\n1. Read the exit code of every command.\n2. Show it in the row when it is not 0."
+  },
+  {
+   "seq": 11,
+   "at": 1797479591000,
+   "kind": "user",
+   "text": "Do the work"
+  },
+  {
+   "seq": 12,
+   "at": 1797479592000,
+   "kind": "run",
+   "text": "work",
+   "use": {
+    "provider": "codex",
+    "model": "gpt-6-luna",
+    "effort": "high"
+   },
+   "label": "GPT-6-Luna · high",
+   "provider": "Codex",
+   "why": "The default",
+   "ms": null,
+   "tokens": {
+    "input": 0,
+    "cached": 0,
+    "output": 0,
+    "reasoning": 0
+   },
+   "ok": null,
+   "running": true
+  },
+  {
+   "seq": 13,
+   "at": 1797479593000,
+   "kind": "tool",
+   "text": "",
+   "tool": "edit",
+   "args": "src/ui/trace.rs",
+   "output": null,
+   "ms": 0,
+   "ok": true,
+   "running": false
+  },
+  {
+   "seq": 14,
+   "at": 1797479594000,
+   "kind": "tool",
+   "text": "",
+   "tool": "shell",
+   "args": "cargo test trace",
+   "output": "test trace::shows_exit_code ... FAILED",
+   "ms": 5300,
+   "ok": false,
+   "running": false
+  },
+  {
+   "seq": 15,
+   "at": 1797479595000,
+   "kind": "tool",
+   "text": "",
+   "tool": "edit",
+   "args": "src/ui/trace.rs",
+   "output": null,
+   "ms": 0,
+   "ok": true,
+   "running": false
+  },
+  {
+   "seq": 16,
+   "at": 1797479596000,
+   "kind": "tool",
+   "text": "",
+   "tool": "shell",
+   "args": "cargo test trace",
+   "output": null,
+   "ms": null,
+   "ok": null,
+   "running": true
+  }
+ ]
+}

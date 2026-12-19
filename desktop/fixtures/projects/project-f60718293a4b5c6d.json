@@ -1,0 +1,76 @@
+{
+ "project": {
+  "id": "f60718293a4b5c6d",
+  "name": "ml-notebooks",
+  "root": "/Users/dev/src/ml-notebooks",
+  "key_kind": "git",
+  "missing": false,
+  "remote_url": "git@github.com:example/ml-notebooks.git",
+  "default_branch": "master",
+  "current_branch": "master",
+  "sessions": 1,
+  "running": 0,
+  "waiting": 0,
+  "worktrees": 1,
+  "dirty_worktrees": 0,
+  "last_activity": 1796961600,
+  "state": "idle",
+  "graph": {
+   "files": 31,
+   "symbols": 0
+  }
+ },
+ "sessions": [
+  {
+   "id": "50c61cad-e960-44cf-a7ea-17f57c36492f",
+   "title": "Task 1 in ml-notebooks",
+   "client": "cli",
+   "cwd": "/Users/dev/src/ml-notebooks",
+   "worktree": "/Users/dev/src/ml-notebooks",
+   "branch": "master",
+   "start_sha": "32d332da761f",
+   "model": "gpt-5.5",
+   "effort": "medium",
+   "created_at": 1797472400,
+   "updated_at": 1797476000,
+   "ended_at": 1797476000,
+   "turns": 1,
+   "status": "done",
+   "tokens": {
+    "input": 100000,
+    "cached": 80000,
+    "output": 2000,
+    "reasoning": 700,
+    "total": 102000
+   },
+   "context_fill": 0.1,
+   "parent_id": null,
+   "background": false,
+   "archived": false,
+   "files_touched": 2,
+   "commits": 0
+  }
+ ],
+ "worktrees": [
+  {
+   "path": "/Users/dev/src/ml-notebooks",
+   "name": "ml-notebooks",
+   "kind": "main",
+   "branch": "master",
+   "head": "b9e269130052577c6c6179ecfaf7cb4b5c51a9d1",
+   "detached": false,
+   "locked": false,
+   "missing": false,
+   "dirty": 0,
+   "changed_files": [],
+   "upstream": "origin/master",
+   "ahead": 0,
+   "behind": 0,
+   "ahead_default": 0,
+   "behind_default": 0,
+   "owner_session": null,
+   "created_at": 1794024000
+  }
+ ],
+ "branches": []
+}

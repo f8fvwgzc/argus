@@ -1,27 +1,33 @@
 [workspace]
 resolver = "2"
+exclude = ["desktop"]
 members = [
-    "crates/lge-core",
-    "crates/lge-index",
-    "crates/lge-resolve",
-    "crates/lge-store",
-    "crates/lge-retrieve",
-    "crates/lge-memory",
-    "crates/lge-router",
-    "crates/lge-usage",
-    "crates/lge-filter",
-    "crates/lge-session",
-    "crates/lge-mcp",
-    "crates/lge-proxy",
-    "crates/lge-bench",
-    "crates/lge-cli",
+    "crates/argus-core",
+    "crates/argus-index",
+    "crates/argus-resolve",
+    "crates/argus-store",
+    "crates/argus-retrieve",
+    "crates/argus-memory",
+    "crates/argus-router",
+    "crates/argus-usage",
+    "crates/argus-filter",
+    "crates/argus-session",
+    "crates/argus-mcp",
+    "crates/argus-proxy",
+    "crates/argus-projects",
+    "crates/argus-providers",
+    "crates/argus-board",
+    "crates/argus-agent",
+    "crates/argus-bench",
+    "crates/argus-cli",
 ]
 
 [workspace.package]
-version = "0.0.21"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.88"
+rust-version = "1.94.1"
+publish = false
 
 [workspace.dependencies]
 anyhow = "1"
@@ -29,3 +35,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 blake3 = "1"
 lbug = "=0.22.3"
+# Edits Codex's config.toml keeping its comments and layout (`argus codex connect`).
+toml_edit = "0.25.22"

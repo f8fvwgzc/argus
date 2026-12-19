@@ -1,0 +1,182 @@
+//! The `argus` that an app from the .dmg brings, next to the installed one.
+
+use std::fs::File;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use super::{command, is_executable_file, locate_in};
+
+/// The `argus` that this app brings, next to the installed one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Engine {
+    /// `Contents/Helpers/argus`.
+    pub helper: PathBuf,
+    /// What is installed under the home folder; a version that cannot be read is empty.
+    pub installed: Option<String>,
+    /// The installed one was built from other code than the helper, whatever its version says.
+    pub other_build: bool,
+    /// The app runs from the disk image or from the read-only copy macOS makes of a downloaded app
+    /// that was not moved: it is gone after a restart.
+    pub from_image: bool,
+}
+
+impl Engine {
+    /// The version of the app and of its helper: scripts/build-dmg.sh refuses two versions.
+    pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    /// What the app whose executable is `exe` brings, or `None` when it has no helper. Blocks.
+    pub fn find(exe: &Path, home: Option<&Path>) -> Option<Self> {
+        let helper = exe.parent()?.with_file_name("Helpers").join("argus");
+        if !is_executable_file(&helper) {
+            return None;
+        }
+        let installed = locate_in(None, home).ok();
+        let builds = installed
+            .as_deref()
+            .and_then(|cli| build_id(cli).zip(build_id(&helper)));
+        Some(Self {
+            helper,
+            installed: installed.map(|cli| version_of(&cli)),
+            other_build: builds.is_some_and(|(installed, helper)| installed != helper),
+            from_image: exe.starts_with("/Volumes") || exe.iter().any(|part| part == "AppTranslocation"),
+        })
+    }
+
+    /// No engine is installed, an older one, or another build of the same version.
+    pub fn is_wanted(&self) -> bool {
+        let Some(installed) = self.installed.as_deref().map(version_number) else {
+            return true;
+        };
+        let own = version_number(Self::VERSION);
+        installed < own || (installed == own && self.other_build)
+    }
+
+    /// The installed one is newer, and stays.
+    pub fn is_outdated(&self) -> bool {
+        let installed = self.installed.as_deref();
+        installed.is_some_and(|version| version_number(version) > version_number(Self::VERSION))
+    }
+}
+
+/// The last word of `<cli> --version` (`argus 0.1.0`), empty when it does not run.
+fn version_of(cli: &Path) -> String {
+    let output = command(cli).arg("--version").output();
+    let text = output.map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+    let text = text.unwrap_or_default();
+    text.split_whitespace().last().unwrap_or_default().to_string()
+}
+
+/// `0.1.0` as numbers to compare; what is not a number counts as 0.
+fn version_number(version: &str) -> [u64; 3] {
+    let mut parts = version.split(['.', '-', '+']).map(|part| part.parse().unwrap_or(0));
+    [(); 3].map(|()| parts.next().unwrap_or(0))
+}
+
+/// The id that the linker makes from the code (`LC_UUID` of a 64-bit Mach-O file). Signing and
+/// `strip` keep it, so the `argus` of `argus update` and of the .dmg of one release have the same.
+fn build_id(binary: &Path) -> Option<[u8; 16]> {
+    const MACH_O_64: u32 = 0xfeed_facf;
+    const LC_UUID: u32 = 0x1b;
+    let number = |bytes: &[u8], at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let mut file = File::open(binary).ok()?;
+    let mut header = [0; 32];
+    file.read_exact(&mut header).ok()?;
+    if number(&header, 0)? != MACH_O_64 {
+        return None;
+    }
+    let mut commands = Vec::new();
+    file.take(number(&header, 20)?.into()).read_to_end(&mut commands).ok()?;
+    let mut rest = commands.as_slice();
+    loop {
+        let (kind, size) = (number(rest, 0)?, number(rest, 4)? as usize);
+        if kind == LC_UUID {
+            return rest.get(8..24)?.try_into().ok();
+        }
+        rest = rest.get(size.max(8)..)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{make_executable, make_script, temp_dir};
+    use super::*;
+
+    #[test]
+    fn the_engine_of_the_app_is_wanted_until_it_is_installed() {
+        let home = temp_dir("engine");
+        let exe = home.join("Argus.app/Contents/MacOS/Argus");
+        assert_eq!(Engine::find(&exe, Some(&home)), None, "a bundle without the helper");
+
+        let helper = home.join("Argus.app/Contents/Helpers/argus");
+        make_executable(&helper);
+        let find = || Engine::find(&exe, Some(&home)).unwrap();
+        let first = find();
+        assert_eq!((&first.helper, first.installed.as_deref()), (&helper, None));
+        assert!(first.is_wanted() && !first.from_image);
+
+        for (version, wanted, outdated) in [
+            ("0.0.21", true, false),
+            (Engine::VERSION, false, false),
+            ("99.0.0", false, true),
+        ] {
+            let say = format!("echo argus {version}");
+            make_script(&home.join(".local/bin/argus"), &say);
+            let mut engine = find();
+            assert_eq!(engine.installed.as_deref(), Some(version));
+            let is = |engine: &Engine| (engine.is_wanted(), engine.is_outdated());
+            assert_eq!(is(&engine), (wanted, outdated), "{version}");
+            // An older build of the same version is replaced, a newer version never.
+            engine.other_build = true;
+            assert_eq!(is(&engine), (!outdated, outdated), "{version}");
+        }
+        make_script(&home.join(".local/bin/argus"), "exit 1");
+        assert!(find().is_wanted(), "one that does not run is replaced");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn another_build_is_noticed_and_another_signature_is_not() {
+        let home = temp_dir("build");
+        let (helper, installed) = (
+            home.join("Argus.app/Contents/Helpers/argus"),
+            home.join(".local/bin/argus"),
+        );
+        make_executable(&helper);
+        make_executable(&installed);
+        let other_build = || {
+            let exe = home.join("Argus.app/Contents/MacOS/Argus");
+            Engine::find(&exe, Some(&home)).unwrap().other_build
+        };
+        assert!(!other_build(), "no id to compare");
+
+        // Two builds: this test, and the same with another id.
+        let build = std::env::current_exe().unwrap();
+        let id = build_id(&build).expect("the linker gives an id");
+        let mut bytes = std::fs::read(&build).unwrap();
+        std::fs::write(&helper, &bytes).unwrap();
+        bytes.push(0);
+        std::fs::write(&installed, &bytes).unwrap();
+        assert!(!other_build(), "only bytes after the code differ, as with a signature");
+        let at = bytes.windows(16).position(|part| part == id).unwrap();
+        bytes[at] ^= 1;
+        std::fs::write(&installed, &bytes).unwrap();
+        assert!(other_build());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_app_that_was_not_moved_is_noticed() {
+        let root = temp_dir("image");
+        let moved = root.join("AppTranslocation/1234/d/Argus.app/Contents");
+        make_executable(&moved.join("Helpers/argus"));
+        assert!(Engine::find(&moved.join("MacOS/Argus"), None).unwrap().from_image);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn versions_compare_by_number() {
+        assert!(version_number("0.9.0") < version_number("0.10.0"));
+        assert!(version_number("1.0") == version_number("1.0.0"));
+        assert!(version_number("") < version_number("0.0.1"));
+    }
+}

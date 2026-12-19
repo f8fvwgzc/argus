@@ -1,6 +1,6 @@
 # Notes for coding agents
 
-## Installing token-reasoner (lge) for a user
+## Installing Argus for a user
 
 Follow "Instructions for agents" in README.md, section 1. In short, on macOS:
 
@@ -15,8 +15,12 @@ user asked, and report the page URL `http://127.0.0.1:8787` and the undo command
 ## Working on this repository
 
 - Read `docs/ARCHITECTURE.md` first; its "Rules that never bend" apply to every change:
-  LadybugDB is the only database, only `crates/lge-store` touches it, and every graph edge
+  LadybugDB is the only database, only `crates/argus-store` touches it, and every graph edge
   keeps its provenance (`static`, `inferred`, `unresolved`). A guess is never stored as
   `static`.
 - Before you commit: `cargo test --workspace` and
   `cargo clippy --workspace --all-targets -- -D warnings` must pass.
+- `desktop/` (Argus.app) is a separate Cargo workspace pinned to its own Rust version; its
+  design and API contracts are in `desktop/DESIGN.md`. It talks to the daemon over HTTP only
+  and never links `argus-store`. Its gates: `cd desktop && cargo test` and
+  `cargo clippy --all-targets -- -D warnings`.

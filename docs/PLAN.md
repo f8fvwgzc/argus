@@ -1,4 +1,4 @@
-# Local Graph Intelligence Engine: Rust Development Plan
+# Argus (formerly the Local Graph Intelligence Engine): Rust Development Plan
 
 Nov 12, 2026
 
@@ -183,25 +183,25 @@ prepared statements inside one transaction.
 local-graph-engine/
   Cargo.toml              workspace
   crates/
-    lge-core/             node and edge types, ids, confidence, errors
-    lge-index/            scanner, git diff, tree-sitter parsing, extractors
-    lge-resolve/          import resolution, call graph, API, DB and queue edges
-    lge-store/            GraphStore trait, LadybugDB adapter, schema migrations
-    lge-retrieve/         seeds, BFS, PageRank, RRF, compression, token budget
-    lge-mcp/              rmcp server and the six tool schemas
-    lge-cli/              binary: lge index | query | trace | impact | mcp | watch
-    lge-bench/            task runner and token accounting
-    lge-usage/            reads Codex usage per task; stores tokens with the task result
-    lge-router/           the reasoning router
-    lge-session/          evidence pack, handoff note, stable prompt prefix; one Codex session per task
-    lge-filter/           runs lint, type checks and tests locally; reduces output to failures and relevant diff hunks
+    argus-core/             node and edge types, ids, confidence, errors
+    argus-index/            scanner, git diff, tree-sitter parsing, extractors
+    argus-resolve/          import resolution, call graph, API, DB and queue edges
+    argus-store/            GraphStore trait, LadybugDB adapter, schema migrations
+    argus-retrieve/         seeds, BFS, PageRank, RRF, compression, token budget
+    argus-mcp/              rmcp server and the six tool schemas
+    argus-cli/              binary: argus index | query | trace | impact | mcp | watch
+    argus-bench/            task runner and token accounting
+    argus-usage/            reads Codex usage per task; stores tokens with the task result
+    argus-router/           the reasoning router
+    argus-session/          evidence pack, handoff note, stable prompt prefix; one Codex session per task
+    argus-filter/           runs lint, type checks and tests locally; reduces output to failures and relevant diff hunks
   tests/fixtures/         small Python and TypeScript sample repos
 ```
 
-All database access goes through the `GraphStore` trait in lge-store. No other crate
+All database access goes through the `GraphStore` trait in argus-store. No other crate
 imports `lbug`. This keeps the storage decision in one place.
 
-New commands: `lge run "<task>"`, `lge check`, `lge usage report`.
+New commands: `argus run "<task>"`, `argus check`, `argus usage report`.
 
 ## 6. Retrieval pipeline and token budget
 
@@ -249,28 +249,28 @@ server re-indexes that file before answering.
 
 ```toml
 [mcp_servers.local_graph]
-command = "lge"
+command = "argus"
 args = ["mcp", "--repo", "/path/to/repo"]
 startup_timeout_sec = 20
 ```
 
 ## 8. Roadmap
 
-- **Phase 0: Measure and decide.** lge-usage logs input, cached input, reasoning and
+- **Phase 0: Measure and decide.** argus-usage logs input, cached input, reasoning and
   output tokens, the reasoning level used and task success per task. Classify past
   tasks by hand. Benchmark GitNexus. Prove LadybugDB from Rust.
 - **Phase 1: Indexer, store and router v0.** Scanner, content hashing, Tree-sitter for
-  Python and TypeScript; GraphStore trait, LadybugDB adapter, BM25 index, `lge index`
-  and `lge query`; router v0; `lge run` starts a session at that level and logs the choice.
+  Python and TypeScript; GraphStore trait, LadybugDB adapter, BM25 index, `argus index`
+  and `argus query`; router v0; `argus run` starts a session at that level and logs the choice.
 - **Phase 2: Resolution, change impact and router v1.** Imports to files and calls to
   symbols across files with a confidence per edge. API routes, HTTP client calls,
   database table reads and writes, RabbitMQ publish and consume, test-to-symbol links.
-  Bounded BFS for `lge trace` and `lge impact`. Router v1 uses the impact result.
-- **Phase 3: Short sessions and evidence pack.** lge-session: evidence pack with the
+  Bounded BFS for `argus trace` and `argus impact`. Router v1 uses the impact result.
+- **Phase 3: Short sessions and evidence pack.** argus-session: evidence pack with the
   token budget controller, handoff note written at the end of each task, fixed prompt
   prefix. One session per task.
 - **Phase 4: MCP tools, output filter and incremental indexing.** rmcp stdio server
-  with the six tools, file watcher and freshness check. lge-filter and `lge check`.
+  with the six tools, file watcher and freshness check. argus-filter and `argus check`.
 - **Phase 5: Benchmark each lever.** Switch the levers on one at a time on live work.
 - **Phase 6: Deferred.** Personalized PageRank and rank fusion, Louvain or Leiden
   communities, vector search, CodeQL data flow, runtime graphs, history across commits.

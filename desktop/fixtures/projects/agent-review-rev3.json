@@ -1,0 +1,69 @@
+{
+ "review": {
+  "project_id": "a1b2c3d4e5f60718",
+  "project": "argus-demo",
+  "skipped": [],
+  "findings": [],
+  "error": null,
+  "posted_url": null,
+  "provider": "openai",
+  "model": "gpt-5.5",
+  "effort": "high",
+  "id": "rev3",
+  "target": {
+   "kind": "commits",
+   "number": null,
+   "base": "3333333333333333333333333333333333333333",
+   "head": "4444444444444444444444444444444444444444",
+   "path": null
+  },
+  "title": "Send webhooks from a queue",
+  "state": "idle",
+  "verdict": "approve",
+  "summary": "Looks right.",
+  "base": "3333333333333333333333333333333333333333",
+  "head": "4444444444444444444444444444444444444444",
+  "files": 3,
+  "additions": 51,
+  "deletions": 9,
+  "stage": {
+   "checks": "pass",
+   "merged": true,
+   "deployed": "production, v1.8.2"
+  },
+  "tokens": {
+   "input": 188000,
+   "cached": 150000,
+   "output": 3900,
+   "reasoning": 2200
+  },
+  "created_at": 1797390000,
+  "updated_at": 1797391000
+ },
+ "items": [
+  {
+   "seq": 1,
+   "at": 1797478520000,
+   "kind": "tool",
+   "text": "",
+   "tool": "read_diff",
+   "args": "src/jobs/queue.rs",
+   "output": "…",
+   "ms": 12,
+   "ok": true,
+   "running": false
+  },
+  {
+   "seq": 2,
+   "at": 1797478540000,
+   "kind": "verdict",
+   "text": "Looks right.",
+   "tool": null,
+   "args": "approve",
+   "output": null,
+   "ms": null,
+   "ok": null,
+   "running": false
+  }
+ ]
+}

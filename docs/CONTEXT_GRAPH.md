@@ -9,26 +9,26 @@ Since v0.0.4 the proxy has one opt-in exception, `router_apply` (off by default)
 can lower the reasoning effort of a conversation the graph bounds to one file (or one
 service). With it off, everything below holds as written.
 
-No figure in `docs/PLAN.md` is measured yet. `lge usage report` exists so that every
+No figure in `docs/PLAN.md` is measured yet. `argus usage report` exists so that every
 lever below is switched on separately and judged against a baseline.
 
 ## Where the tokens go, and what cuts them
 
 | Cost | Why it is large today | What cuts it | Crate |
 |---|---|---|---|
-| Input tokens re-sent every turn | Long sessions; every exploration result stays in context | One short session per task, started from an evidence pack | lge-session |
-| Exploration turns (grep, list, read whole files) | The model has to find the code before it can think about it | Evidence pack up front; MCP tools that answer with ranked snippets | lge-retrieve, lge-mcp |
-| Reasoning and output tokens spent on exploration | Each exploration turn is reasoned about | Fewer turns: the first answer already has callers, callees, tests, APIs, tables, queues | lge-retrieve |
-| Uncached input | The prompt start changes between sessions | Byte-identical prefix, task text last | lge-session |
-| Repeated content | The same snippet is returned by several tool calls | Per-session dedupe: a snippet is sent once, later results refer to it | lge-mcp |
-| Raw lint, type and test output | Thousands of passing lines | Failures and the relevant diff hunks only | lge-filter |
+| Input tokens re-sent every turn | Long sessions; every exploration result stays in context | One short session per task, started from an evidence pack | argus-session |
+| Exploration turns (grep, list, read whole files) | The model has to find the code before it can think about it | Evidence pack up front; MCP tools that answer with ranked snippets | argus-retrieve, argus-mcp |
+| Reasoning and output tokens spent on exploration | Each exploration turn is reasoned about | Fewer turns: the first answer already has callers, callees, tests, APIs, tables, queues | argus-retrieve |
+| Uncached input | The prompt start changes between sessions | Byte-identical prefix, task text last | argus-session |
+| Repeated content | The same snippet is returned by several tool calls | Per-session dedupe: a snippet is sent once, later results refer to it | argus-mcp |
+| Raw lint, type and test output | Thousands of passing lines | Failures and the relevant diff hunks only | argus-filter |
 
 The reasoning router stays, in **shadow mode**: it always computes and logs the level
 it would choose, and the session runs at the user's fixed level unless
 `level_mode = "routed"` is set. The shadow log shows what routing would have saved
 without risking quality.
 
-## Using LadybugDB fully (lge-store, schema version 3)
+## Using LadybugDB fully (argus-store, schema version 3)
 
 - **Identifier-aware BM25.** `Symbol.search_text` holds the words of the name, the
   qualified name and the file path split on case, `_`, `-`, `.`, `/` and digits
@@ -69,7 +69,7 @@ fn symbol_graph(&self) -> Result<Vec<(String, String, f64)>>;
 `UsageRecord` gains `recommended_level` (what the router would have chosen) and `mode`
 (`baseline`, `pack`, `pack+mcp`, ... : which levers were on), so the report can compare.
 
-## Retrieval (lge-retrieve)
+## Retrieval (argus-retrieve)
 
 ```
 task text
@@ -92,7 +92,7 @@ task text
 - `impact`, `trace`, `dependencies` and `architecture` as in `docs/ARCHITECTURE.md`.
 - Everything is deterministic for a given graph, so packs are cacheable and testable.
 
-## MCP server (lge-mcp)
+## MCP server (argus-mcp)
 
 - Six tools, one-line descriptions, compact text results, each under a token budget
   (default 1,500, caller may raise it) and each ending with `commit <sha>`.
@@ -102,21 +102,21 @@ task text
 - Freshness: changed files are re-indexed before a tool answers; the watcher runs in
   the same process.
 
-## Sessions and Codex CLI on macOS (lge-session, lge-cli)
+## Sessions and Codex CLI on macOS (argus-session, argus-cli)
 
-- `lge init`: prints (and with `--write` applies) the `[mcp_servers.local_graph]` entry
+- `argus init`: prints (and with `--write` applies) the `[mcp_servers.local_graph]` entry
   for `~/.codex/config.toml` and an `AGENTS.md` block that tells Codex to ask the graph
   first and to read snippets, not whole files.
-- `lge run "<task>"`: route (shadow), build the pack, start one Codex session with
+- `argus run "<task>"`: route (shadow), build the pack, start one Codex session with
   `STABLE_PREFIX + pack + handoff + task`, run the checks, write the usage record and
   the handoff note. `level_mode = "fixed"` (default) passes no reasoning override, so
   Codex keeps the configured model and effort; `level_mode = "routed"` applies the
   router's level and escalates on failed checks.
-- `lge pack "<task>"`: print the evidence pack only, for use with any agent.
-- `lge usage report`: tokens per task by class, cached share, by mode, plus what the
+- `argus pack "<task>"`: print the evidence pack only, for use with any agent.
+- `argus usage report`: tokens per task by class, cached share, by mode, plus what the
   shadow router would have chosen.
 
-## Long-term memory and pages (lge-memory)
+## Long-term memory and pages (argus-memory)
 
 Modelled on hindsight and graphiti (see `docs/PRIOR_ART.md`), without an LLM in the loop.
 
@@ -145,7 +145,7 @@ Modelled on hindsight and graphiti (see `docs/PRIOR_ART.md`), without an LLM in 
   `convention`, `decision`, `feature-work`) and rebuilt, deterministically, only when a
   newer in-scope fact exists (`last_memory_seen_at` watermark). Graph pages
   (`graph-overview`, one per community) are rebuilt after each index run. Pages are
-  exported to `.lge/pages/<slug>.md` with YAML front matter and searched by keyword;
+  exported to `.argus/pages/<slug>.md` with YAML front matter and searched by keyword;
   a search returns 280-character snippets, never a list of titles.
 - **Vectors** are optional. The store keeps embeddings and answers cosine search; an
   embedder is plugged in behind a trait. Without one, recall and search use the other arms.

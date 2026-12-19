@@ -1,0 +1,17 @@
+[package]
+name = "argus-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+argus-core = { path = "../argus-core" }
+argus-store = { path = "../argus-store" }
+
+argus-retrieve = { path = "../argus-retrieve" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

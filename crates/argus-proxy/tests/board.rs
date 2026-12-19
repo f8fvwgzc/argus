@@ -1,0 +1,383 @@
+//! The issue board (desktop/DESIGN.md section 8) through a real daemon and
+//! socket, over a fake Codex home, a temporary repository and a fake `codex`.
+
+use argus_proxy::enhance::{enhance, Templates};
+use argus_proxy::server::{bind, Config, Daemon};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Writes down how it was called, then answers; a run that may write changes a
+/// file, and one asked to wait does so until it is ended.
+const CODEX: &str = r#"#!/bin/sh
+here=$(cd "$(dirname "$0")" && pwd)
+case "$*" in
+    --version) echo "codex-cli 0.160.0"; exit ;;
+    "login status") echo "Logged in using ChatGPT"; exit ;;
+esac
+printf '%s\n' "$*" >> "$here/calls"
+prompt=$(cat)
+printf '%s' "$prompt" > "$here/prompt"
+echo '{"type":"thread.started","thread_id":"board-thread"}'
+echo '{"type":"turn.started"}'
+case "$prompt" in *"wait for me"*) exec sleep 60 ;; esac
+case "$*" in *workspace-write*) echo 'fn b() {}' > b.rs ;; esac
+echo '{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"The answer."}}'
+echo '{"type":"turn.completed","usage":{}}'
+"#;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Dev")
+        .env("GIT_AUTHOR_EMAIL", "dev@example.com")
+        .env("GIT_COMMITTER_NAME", "Dev")
+        .env("GIT_COMMITTER_EMAIL", "dev@example.com")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git {args:?}: {error}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+struct Served {
+    server: Arc<tiny_http::Server>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    base: String,
+    agent: ureq::Agent,
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.server.unblock();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn serve(daemon: Arc<Daemon>) -> Served {
+    let (server, addr) = bind(&daemon).unwrap();
+    let server = Arc::new(server);
+    let listening = server.clone();
+    let thread = std::thread::spawn(move || {
+        for request in listening.incoming_requests() {
+            let daemon = daemon.clone();
+            std::thread::spawn(move || daemon.handle(request));
+        }
+    });
+    let config = ureq::Agent::config_builder().http_status_as_error(false).build();
+    Served {
+        server,
+        thread: Some(thread),
+        base: format!("http://{addr}/argus/api/"),
+        agent: ureq::Agent::new_with_config(config),
+    }
+}
+
+/// A model provider that keeps the body of every request, and where it is.
+fn provider() -> (String, Arc<Mutex<Vec<Value>>>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", server.server_addr().to_ip().unwrap());
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let log = received.clone();
+    std::thread::spawn(move || {
+        for mut request in server.incoming_requests() {
+            let body = serde_json::from_reader(request.as_reader()).unwrap_or(Value::Null);
+            log.lock().unwrap().push(body);
+            let _ = request.respond(tiny_http::Response::from_string("{}"));
+        }
+    });
+    (base, received)
+}
+
+type Answer = (u16, Value);
+
+fn read(response: ureq::http::Response<ureq::Body>) -> Answer {
+    let status = response.status().as_u16();
+    let body = response.into_body().read_to_vec().unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+impl Served {
+    fn get(&self, path: &str) -> Value {
+        let (status, body) = read(self.agent.get(format!("{}{path}", self.base)).call().unwrap());
+        assert_eq!(status, 200, "GET {path}: {body}");
+        body
+    }
+
+    fn send(&self, path: &str, headers: &[(&str, &str)], body: &Value) -> Answer {
+        let mut request = self.agent.post(format!("{}{path}", self.base));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        read(request.send(body.to_string()).unwrap())
+    }
+
+    fn try_post(&self, path: &str, body: Value) -> Answer {
+        self.send(path, &[("Content-Type", "application/json")], &body)
+    }
+
+    fn post(&self, path: &str, body: Value) -> Value {
+        let (status, answer) = self.try_post(path, body);
+        assert_eq!(status, 200, "POST {path}: {answer}");
+        answer
+    }
+
+    fn delete(&self, path: &str) -> Answer {
+        read(self.agent.delete(format!("{}{path}", self.base)).call().unwrap())
+    }
+
+    /// Call a graph tool as a CLI does that works in `root`; the text of the answer.
+    fn tool(&self, root: &Path, name: &str, arguments: Value) -> String {
+        let url = self.base.replace("/argus/api/", "/mcp");
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": { "name": name, "arguments": arguments } });
+        let request = self
+            .agent
+            .post(format!("{url}?repo={}", root.display()))
+            .header("Content-Type", "application/json");
+        let (_, answer) = read(request.send(call.to_string()).unwrap());
+        let text = answer["result"]["content"][0]["text"].as_str();
+        text.unwrap_or_else(|| panic!("{answer}")).to_string()
+    }
+
+    /// The issue once its run has ended.
+    fn ended(&self, id: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let board = self.get("board");
+            let mut issues = board["issues"].as_array().unwrap().iter();
+            let issue = issues.find(|i| i["id"] == id).unwrap();
+            if issue["run"]["state"] != "running" {
+                return issue.clone();
+            }
+            assert!(Instant::now() < deadline, "the run does not end: {issue}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+// The only test of this file: it changes PATH, which is the whole process's.
+#[test]
+fn the_board_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (repo, bin, day) = (
+        root.join("work/repo-a"),
+        root.join("bin"),
+        root.join("codex/sessions/2026/01/01"),
+    );
+    for folder in [&repo, &bin, &day] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.rs"), "fn warm_cache() {}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "Add a"]);
+    let meta = json!({
+        "timestamp": "2026-01-01T00:00:00.000Z", "type": "session_meta",
+        "payload": { "id": "thread-1", "timestamp": "2026-01-01T00:00:00.000Z", "cwd": repo,
+                     "originator": "codex_cli_rs", "source": "cli" }
+    });
+    std::fs::write(
+        day.join("rollout-2026-01-01T00-00-00-00000000-0000-0000-0000-000000000001.jsonl"),
+        format!("{meta}\n"),
+    )
+    .unwrap();
+
+    // The daemon looks for `codex` on PATH; the one found must be the fake.
+    let codex = bin.join("codex");
+    let mut sh = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
+        .arg(&codex)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sh.stdin.take().unwrap().write_all(CODEX.as_bytes()).unwrap();
+    assert!(sh.wait().unwrap().success());
+    let path = std::env::var_os("PATH").unwrap();
+    let dirs = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
+    std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+
+    let mut cfg = Config::new(root.join("data"));
+    cfg.port = 0;
+    cfg.codex_home = Some(root.join("codex"));
+    let (upstream, received) = provider();
+    cfg.upstream_api = upstream;
+    let api = serve(Daemon::open(cfg).unwrap());
+
+    let project = api.get("projects")["projects"][0]["id"].as_str().unwrap().to_string();
+    let board = format!("board?project={project}");
+    assert_eq!(
+        api.get(&board),
+        json!({ "issues": [], "contexts": [], "codex": { "path": codex } }),
+        "the fake Codex, and nothing else yet"
+    );
+
+    // A page on another site cannot create anything or start Codex.
+    let new = json!({ "project_id": project, "title": "Fix the cache" });
+    let json_type = ("Content-Type", "application/json");
+    for headers in [
+        vec![],
+        vec![("Content-Type", "text/plain")],
+        vec![json_type, ("Origin", "https://evil.example")],
+    ] {
+        let (status, answer) = api.send("board/issues", &headers, &new);
+        assert_eq!(status, 403, "{headers:?}: {answer}");
+    }
+    assert_eq!(api.get(&board)["issues"], json!([]));
+
+    let context = api.post(
+        "board/contexts",
+        json!({ "project_id": project, "title": "Decision", "body": "Keep it small.", "worktree": repo }),
+    );
+    assert_eq!(context["worktree"], json!(repo));
+    let issue = api.post("board/issues", new);
+    assert_eq!(
+        (issue["number"].as_i64(), issue["status"].as_str()),
+        (Some(1), Some("backlog"))
+    );
+    let id = issue["id"].as_str().unwrap();
+    let path = format!("board/issues/{id}");
+    let linked = api.post(&path, json!({ "contexts": [context["id"]], "body": "It forgets." }));
+    assert_eq!(linked["contexts"], json!([context["id"]]));
+    for (path, body) in [
+        ("board/issues", json!({ "project_id": "nope", "title": "x" })),
+        ("board/issues", json!({ "project_id": project, "title": "" })),
+        (path.as_str(), json!({ "status": "open" })),
+        (path.as_str(), json!({ "worktree": "/" })),
+        (&format!("{path}/run"), json!({ "mode": "yolo" })),
+        (&format!("{path}/run"), json!({ "mode": "discuss" })),
+    ] {
+        let (status, answer) = api.try_post(path, body);
+        assert_eq!(status, 400, "{path}: {answer}");
+        assert!(answer["error"].is_string(), "{path}: {answer}");
+    }
+
+    // Nobody added the project: the new issue did. The first run waits for its
+    // graph, and what that says goes in front of the first message.
+    assert_eq!(api.get("status")["repos"][0]["root"], json!(repo));
+    api.post(&path, json!({ "body": "warm_cache forgets what it has read." }));
+
+    // Ask, then work: one thread, first in the project, then in a worktree.
+    let asked = api.post(&format!("{path}/run"), json!({ "mode": "discuss", "message": "Why?" }));
+    assert_eq!(asked["run"]["state"], "running", "{asked}");
+    let answered = api.ended(id);
+    assert_eq!(
+        (&answered["run"]["state"], &answered["run"]["last"]),
+        (&json!("idle"), &json!("The answer.")),
+        "{answered}"
+    );
+    assert_eq!(answered["session_id"], "board-thread");
+    for mode in ["discuss", "plan", "work"] {
+        assert_eq!(answered["routes"][mode]["use"]["provider"], "codex", "{answered}");
+    }
+    assert_eq!(answered["use"], Value::Null);
+    let told = std::fs::read_to_string(bin.join("prompt")).unwrap();
+    assert!(
+        told.contains("<argus_context>") && told.contains("a.rs:1  function a.warm_cache"),
+        "{told}"
+    );
+    // The proxy sends that message on as it is: no template around it, and no pack behind it.
+    let message = |text: &str| json!([{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] }]);
+    let through = |thread: &str, text: &str| {
+        let body = json!({ "model": "gpt-test", "prompt_cache_key": thread, "input": [
+            message(&format!("<environment_context>\n  <cwd>{}</cwd>\n</environment_context>", repo.display()))[0],
+            message(text)[0],
+        ] });
+        let url = api.base.replace("/argus/api/", "/v1/responses");
+        let request = api
+            .agent
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer test");
+        request.send(body.to_string()).unwrap();
+        (body, received.lock().unwrap().last().cloned().unwrap())
+    };
+    let (sent, forwarded) = through("board-thread", &told);
+    assert_eq!(forwarded["input"], sent["input"]);
+    let (sent, forwarded) = through("another-thread", "warm_cache forgets what it has read.");
+    assert_ne!(forwarded["input"], sent["input"], "a typed message gets its pack");
+    api.post(&format!("{path}/run"), json!({ "mode": "work" }));
+    let worked = api.ended(id);
+    let worktree = root.join("data/worktrees/repo-a/1-fix-the-cache");
+    assert_eq!(
+        (&worked["status"], &worked["branch"], &worked["worktree"]),
+        (&json!("in_progress"), &json!("argus/1-fix-the-cache"), &json!(worktree)),
+        "{worked}"
+    );
+    let calls = std::fs::read_to_string(bin.join("calls")).unwrap();
+    let in_folder = |dir: &Path| {
+        let mcp = api.base.replace("/argus/api/", "/mcp");
+        format!(
+            "-C {0} -c mcp_servers.local_graph.url=\"{mcp}?repo={0}\"",
+            dir.display()
+        )
+    };
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            format!("exec --json -s read-only {} -", in_folder(&repo)),
+            format!(
+                "exec --json -s workspace-write {} resume board-thread -",
+                in_folder(&worktree)
+            ),
+        ]
+    );
+    // Its graph tools answer for the new worktree, which was never indexed before.
+    let found = api.tool(&worktree, "search_symbols", json!({ "query": "warm_cache" }));
+    assert!(found.contains("a.warm_cache"), "{found}");
+    // A folder of no project is not indexed because a call names it.
+    let private = root.join("private");
+    std::fs::create_dir(&private).unwrap();
+    git(&private, &["init", "-q"]);
+    for folder in [private, root.join("nowhere")] {
+        let answer = api.tool(&folder, "search_symbols", json!({ "query": "warm_cache" }));
+        assert!(answer.starts_with("No indexed folder holds"), "{answer}");
+    }
+    assert_eq!(api.get("status")["repos"].as_array().unwrap().len(), 2);
+    // Its instructions reach the model as they are, without a template of the proxy around them.
+    let told = std::fs::read_to_string(bin.join("prompt")).unwrap();
+    assert!(told.contains("do not commit"), "{told}");
+    assert!(enhance("Add a cache to the cart total", &Templates::default()).is_some());
+    assert!(enhance(&told, &Templates::default()).is_none());
+    // The change is there for the review, not committed, and the main checkout is untouched.
+    assert_eq!(git(&worktree, &["status", "--porcelain"]), "?? b.rs");
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    // The worktree can be linked elsewhere at once, as the project list knows it or not.
+    let note = json!({ "worktree": worktree });
+    let context_path = format!("board/contexts/{}", context["id"].as_str().unwrap());
+    assert_eq!(api.post(&context_path, note)["worktree"], json!(worktree));
+
+    // Stop, and what is refused while it runs.
+    api.post(
+        &format!("{path}/run"),
+        json!({ "mode": "discuss", "message": "wait for me" }),
+    );
+    let (status, answer) = api.delete(&path);
+    assert_eq!(status, 400, "{answer}");
+    let (status, answer) = api.try_post(&format!("{path}/run"), json!({ "mode": "plan" }));
+    assert_eq!(status, 400, "{answer}");
+    api.post(&format!("{path}/stop"), json!({}));
+    let stopped = api.ended(id);
+    assert_eq!(
+        (&stopped["run"]["state"], &stopped["run"]["last"]),
+        (&json!("idle"), &json!("Stopped"))
+    );
+
+    assert_eq!(api.delete(&context_path), (200, json!({ "deleted": true })));
+    assert_eq!(api.get(&board)["issues"][0]["contexts"], json!([]));
+    assert_eq!(api.delete(&path), (200, json!({ "deleted": true })));
+    assert_eq!(api.delete(&path).0, 400);
+    assert!(worktree.join("b.rs").exists(), "the work stays");
+    let next = api.post("board/issues", json!({ "project_id": project, "title": "Next" }));
+    assert_eq!(next["number"], 2);
+}

@@ -1,0 +1,19 @@
+[package]
+name = "argus-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+argus-core = { path = "../argus-core" }
+argus-store = { path = "../argus-store" }
+argus-retrieve = { path = "../argus-retrieve" }
+argus-index = { path = "../argus-index" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

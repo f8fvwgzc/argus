@@ -1,0 +1,4 @@
+# gpui 0.3.0 uses std::mem::DropGuard and str::trim_prefix, both stable only since Rust 1.100.0.
+# The root workspace keeps the user's default toolchain; only this folder is pinned.
+[toolchain]
+channel = "1.100.1"

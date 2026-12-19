@@ -1,0 +1,302 @@
+//! A run begins: which model does it, what it is told, and where it works.
+
+use crate::cli::Start;
+use crate::job::Task;
+use crate::model::{Context, Fields, Issue, Mode, Status, Told};
+use crate::prompt::{self, Question};
+use crate::route::{route, Names};
+use crate::rows::Rows;
+use crate::run::Slot;
+use crate::talk::Ran;
+use crate::{ask, end_of, follow, git, lock, project, Board, Brief, BriefAsk, Call, Host};
+use anyhow::{bail, Result};
+use argus_projects::ProjectInfo;
+use argus_providers::{ApiAsk, ProviderId};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long a run waits for the first index of its project.
+const INDEX_WAIT: Duration = Duration::from_secs(15);
+
+/// The words of a button that was clicked without a message.
+fn words(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Work => "Do the work",
+        _ => "Make a plan",
+    }
+}
+
+/// The folder a run can work in before one is made for it: the issue's
+/// worktree while it is there, else the project's.
+fn folder(project: &ProjectInfo, issue: &Issue) -> PathBuf {
+    let worktree = issue.worktree.as_ref().map(PathBuf::from);
+    worktree
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| project.root.clone())
+}
+
+/// What Argus knows about the work, once the first index of its project is
+/// there. `late`: the conversation began without it, so what is asked now says
+/// best which code matters, and a question does not wait once more.
+fn brief(host: &dyn Host, slot: &Slot, project: &ProjectInfo, asked: &Question, late: bool) -> Result<Brief> {
+    let issue = asked.issue;
+    let root = folder(project, issue);
+    let deadline = Instant::now() + INDEX_WAIT;
+    let waits = !late || asked.mode != Mode::Discuss;
+    while waits && host.indexing(project, &root) && Instant::now() < deadline {
+        slot.note("Reading the code");
+        slot.still_wanted()?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let message = Some(asked.message).filter(|message| late && !message.is_empty());
+    let notes = asked.notes.iter().flat_map(|note| [&note.title, &note.body]);
+    let issues_own = [&issue.title, &issue.body].into_iter().chain(notes);
+    let texts: Vec<&str> = message.into_iter().chain(issues_own.map(String::as_str)).collect();
+    Ok(host.brief(&BriefAsk {
+        project,
+        root: &root,
+        text: &texts.join("\n\n"),
+        contexts: &issue.contexts,
+        skip: &issue.id,
+    }))
+}
+
+/// The brief of an issue's questions to an API: the same each time once it is
+/// whole, so that the provider has the start of the question in its cache.
+fn kept_brief(
+    host: &dyn Host,
+    slot: &Slot,
+    project: &ProjectInfo,
+    asked: &Question,
+    late: bool,
+) -> Result<Option<String>> {
+    let rows = Rows(host.store());
+    if let Some(kept) = rows.brief(&asked.issue.id)? {
+        return Ok(Some(kept));
+    }
+    let brief = brief(host, slot, project, asked, late)?;
+    if let Some(text) = brief.text.as_ref().filter(|_| brief.whole) {
+        rows.put_brief(&asked.issue.id, text, host.now())?;
+    }
+    Ok(brief.text)
+}
+
+/// The brief for the thread of a CLI: at its start, and once more when the
+/// graph was not ready then. `None` when it needs none any more.
+fn thread_brief(
+    host: &dyn Host,
+    slot: &Slot,
+    project: &ProjectInfo,
+    asked: &Question,
+    told: Option<&Told>,
+) -> Result<Option<Brief>> {
+    if told.is_some_and(|told| !told.no_code) {
+        return Ok(None);
+    }
+    let mut brief = brief(host, slot, project, asked, told.is_some())?;
+    if told.is_some() && !brief.whole {
+        // All there is now, it was told at its start.
+        brief.text = None;
+    }
+    Ok(Some(brief))
+}
+
+fn check_length(prompt: &str) -> Result<()> {
+    let length = prompt.chars().count();
+    if length > prompt::PROMPT_MAX {
+        bail!(
+            "the issue and its contexts have {length} characters, at most {} are possible: \
+             shorten or unlink a context",
+            prompt::PROMPT_MAX
+        );
+    }
+    Ok(())
+}
+
+impl Board {
+    /// Start a model on an issue. The answer comes once it runs.
+    pub(crate) fn run(&self, host: &Arc<dyn Host>, id: &str, call: &Call) -> Result<Value> {
+        if !call.local {
+            bail!("a run can only be started on the computer Argus runs on");
+        }
+        let f = Fields::of(call.body)?;
+        let mode = f.mode()?;
+        let message = f.long("message")?.unwrap_or_default();
+        if mode == Mode::Discuss && message.trim().is_empty() {
+            bail!("`message` is required, write what you want to ask");
+        }
+        let rows = Rows(host.store());
+        rows.issue(id)?;
+        let slot = Slot::take(&self.shared, id, mode, host.now())?;
+        // Read after the slot is taken: from here on the issue cannot be deleted.
+        let issue = {
+            let _writes = lock(&self.shared.writes);
+            rows.issue(id)?
+        };
+        let project = project(&**host, &issue.project_id)?;
+        host.prepare(&project.root);
+        let notes: Vec<Context> = issue
+            .contexts
+            .iter()
+            .map(|id| rows.context(id))
+            .collect::<Result<_>>()?;
+        let route = route(&Names::of(&**host), &issue, mode);
+        let (label, provider, why) = (route.label.clone(), route.provider.clone(), route.why.clone());
+        let pick = route.usable()?;
+        slot.uses(&pick);
+        let asked = Question {
+            issue: &issue,
+            notes: &notes,
+            mode,
+            message: message.trim(),
+            brief: None,
+            said: &[],
+        };
+        let task = Task {
+            issue: id.to_string(),
+            talk: self.shared.talks.of(&**host, id)?,
+            mode,
+            asked: match asked.message {
+                "" => words(mode).to_string(),
+                message => message.to_string(),
+            },
+            dir: folder(&project, &issue),
+            ran: Ran {
+                pick,
+                label,
+                provider,
+                why,
+            },
+        };
+        if task.ran.pick.provider.is_cli() {
+            self.run_cli(host, slot, &project, asked, task)?;
+        } else {
+            self.ask_api(host, slot, &project, asked, task)?;
+        }
+        if mode != Mode::Work {
+            return self.answer(&**host, id, || rows.issue(id));
+        }
+        let begin = |rows: &Rows, issue: &mut Issue| {
+            if issue.status != Status::InProgress {
+                issue.status = Status::InProgress;
+                issue.position = end_of(&rows.issues(&issue.project_id)?, Status::InProgress);
+                issue.updated_at = host.now();
+            }
+            Ok(())
+        };
+        self.answer(&**host, id, || self.shared.change_issue(&**host, id, begin))
+    }
+
+    /// Go on in the thread the CLI has of the issue, or begin one.
+    fn run_cli(
+        &self,
+        host: &Arc<dyn Host>,
+        slot: Slot,
+        project: &ProjectInfo,
+        asked: Question,
+        mut task: Task,
+    ) -> Result<()> {
+        let pick = task.ran.pick.clone();
+        let cli = host.providers().cli(pick.provider)?;
+        let thread = asked.issue.threads.get(&pick.provider).cloned().unwrap_or_default();
+        // What the thread has it is not told again.
+        let brief = thread_brief(&**host, &slot, project, &asked, thread.told.as_ref())?;
+        let reads = thread.told.is_some();
+        let said = task.talk.said(thread.seen, reads.then_some(pick.provider));
+        let asked = Question {
+            brief: brief.as_ref().and_then(|brief| brief.text.as_deref()),
+            said: &said,
+            ..asked
+        };
+        let mut prompt = prompt::build(&asked, &thread);
+        prompt.told.no_code = brief.as_ref().is_some_and(|brief| !brief.whole);
+        check_length(&prompt.text)?;
+        // Last, as it is the only step before the start that changes anything.
+        task.dir = self.place(&**host, &slot, project, asked.issue, task.mode)?;
+        let tells = pick.provider != ProviderId::Codex || !host.codex_starts_graph_tools();
+        let start = Start {
+            cli,
+            pick,
+            mode: task.mode,
+            dir: task.dir.clone(),
+            project: project.root.clone(),
+            git: project.git,
+            repository: match task.mode {
+                Mode::Work => git::repository(&task.dir),
+                _ => None,
+            },
+            thread: thread.id,
+            mcp_url: host.mcp_url().filter(|_| tells),
+            prompt: prompt.text,
+        };
+        follow::start(slot, &self.shared, host, task, start, prompt.told)
+    }
+
+    /// Put the whole talk to an API, which keeps nothing of it.
+    fn ask_api(
+        &self,
+        host: &Arc<dyn Host>,
+        slot: Slot,
+        project: &ProjectInfo,
+        asked: Question,
+        mut task: Task,
+    ) -> Result<()> {
+        let said = task.talk.said(0, None);
+        let brief = kept_brief(&**host, &slot, project, &asked, !said.is_empty())?;
+        let prompt = prompt::build_whole(&Question {
+            brief: brief.as_deref(),
+            said: &said,
+            ..asked
+        });
+        check_length(&prompt)?;
+        task.dir = self.place(&**host, &slot, project, asked.issue, task.mode)?;
+        let question = ApiAsk {
+            pick: task.ran.pick.clone(),
+            project_id: project.id.clone(),
+            root: task.dir.clone(),
+            instructions: prompt::INSTRUCTIONS.to_string(),
+            prompt,
+            cache_key: format!("argus-issue-{}", task.issue),
+            cancel: Arc::default(),
+        };
+        ask::start(slot, &self.shared, host, task, question)
+    }
+
+    /// The folder of a run: the issue's worktree, made now for the first work,
+    /// or the project's folder for a run that only reads and has no worktree,
+    /// as none was made yet or it was removed once the work was merged.
+    fn place(&self, host: &dyn Host, slot: &Slot, project: &ProjectInfo, issue: &Issue, mode: Mode) -> Result<PathBuf> {
+        if mode == Mode::Work && !project.git {
+            bail!(
+                "{} is not a git repository, so there is no worktree to work in: run `git init` there and commit first",
+                project.name
+            );
+        }
+        let there = folder(project, issue);
+        if mode != Mode::Work && there == project.root {
+            return Ok(there);
+        }
+        if let Some(path) = &issue.worktree {
+            // Looked at again: the folder may be gone, or be something else by now.
+            let found = git::worktree_of(project, &host.data_dir(), path)?;
+            if mode == Mode::Work && found.canonicalize().ok() == project.root.canonicalize().ok() {
+                bail!(
+                    "{path} is the main folder of {}, clear the worktree of the issue to get a new one for the work",
+                    project.name
+                );
+            }
+            return Ok(found);
+        }
+        slot.note("Making the worktree");
+        let made = git::add_worktree(project, &host.data_dir(), issue.number, &issue.title, &issue.branch)?;
+        self.shared.change_issue(host, &issue.id, |_, issue| {
+            issue.branch.clone_from(&made.branch);
+            issue.worktree = Some(made.path.to_string_lossy().into_owned());
+            issue.updated_at = host.now();
+            Ok(())
+        })?;
+        Ok(made.path)
+    }
+}

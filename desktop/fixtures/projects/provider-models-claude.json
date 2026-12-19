@@ -1,0 +1,52 @@
+{
+ "models": [
+  {
+   "id": "opus",
+   "name": "Opus",
+   "effort": "medium",
+   "efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  },
+  {
+   "id": "sonnet",
+   "name": "Sonnet",
+   "effort": "medium",
+   "efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  },
+  {
+   "id": "haiku",
+   "name": "Haiku",
+   "effort": "medium",
+   "efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  },
+  {
+   "id": "fable",
+   "name": "Fable",
+   "effort": "medium",
+   "efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  }
+ ]
+}

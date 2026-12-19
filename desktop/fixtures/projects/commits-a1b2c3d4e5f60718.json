@@ -1,0 +1,876 @@
+{
+ "head": "dd43186d84cb2a94322d06bb4aa6a95514dde3d7",
+ "commits": [
+  {
+   "sha": "ba7bfa56319c2cb60f96537b5e032e291ab838e0",
+   "parents": [
+    "c09bb890b096f7306f688cc6d1dad34e7e52a223"
+   ],
+   "refs": [
+    "feat/lanes"
+   ],
+   "author": "dev-one",
+   "at": 1797479400,
+   "subject": "lanes: draw merge dots and halos",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "2c7c1a727ad282aaae5b102dd7e4e463fae22dd5",
+   "parents": [
+    "16d4afa270ff905221b8edc8c851e6275a3f7da4"
+   ],
+   "refs": [],
+   "author": "Codex",
+   "at": 1797477000,
+   "subject": "trace: group events by turn",
+   "agent": "codex",
+   "session": "75101dcd-fc88-455b-aafc-9e53e0b06689"
+  },
+  {
+   "sha": "dd43186d84cb2a94322d06bb4aa6a95514dde3d7",
+   "parents": [
+    "ae23b94ccaf714337e4ce5ba99ef3dc257e300df"
+   ],
+   "refs": [
+    "HEAD -> main"
+   ],
+   "author": "dev-one",
+   "at": 1797474600,
+   "subject": "proxy: keep the cache prefix stable across compactions",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "16d4afa270ff905221b8edc8c851e6275a3f7da4",
+   "parents": [
+    "ae23b94ccaf714337e4ce5ba99ef3dc257e300df"
+   ],
+   "refs": [],
+   "author": "Codex",
+   "at": 1797472200,
+   "subject": "trace: parse exec durations and exit codes",
+   "agent": "codex",
+   "session": "75101dcd-fc88-455b-aafc-9e53e0b06689"
+  },
+  {
+   "sha": "ae23b94ccaf714337e4ce5ba99ef3dc257e300df",
+   "parents": [
+    "32d332da761f44df7959e5887b6b94cb4667d781"
+   ],
+   "refs": [
+    "origin/main"
+   ],
+   "author": "dev-one",
+   "at": 1797469800,
+   "subject": "docs: explain the projects API",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "c09bb890b096f7306f688cc6d1dad34e7e52a223",
+   "parents": [
+    "cf1126f67238bf3e85fcc8c8737b72e80ddcfddb"
+   ],
+   "refs": [
+    "origin/feat/lanes"
+   ],
+   "author": "Codex",
+   "at": 1797467400,
+   "subject": "lanes: port the lane allocator",
+   "agent": "codex",
+   "session": "1ba8aba1-a88b-4c65-a57f-4a4e1b3cad3d"
+  },
+  {
+   "sha": "32d332da761f44df7959e5887b6b94cb4667d781",
+   "parents": [
+    "862a51f8b6294a4b0729a7c5c929bfd67068d962"
+   ],
+   "refs": [],
+   "author": "Codex",
+   "at": 1797465000,
+   "subject": "store: index commits by session",
+   "agent": "codex",
+   "session": null
+  },
+  {
+   "sha": "cf1126f67238bf3e85fcc8c8737b72e80ddcfddb",
+   "parents": [
+    "619aae029dda528253a6af0ba619b45baa1df115",
+    "f5e6c84556d2c0bed9a257e3981632b0e27095f0"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797462600,
+   "subject": "Merge branch 'main' into feat/lanes",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "862a51f8b6294a4b0729a7c5c929bfd67068d962",
+   "parents": [
+    "0e5bc0a684c7afe47fa66cdf21a4dfa33742f9c3",
+    "1197955e4244c18bdb9b375076bcb6ca05414672"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797460200,
+   "subject": "Merge branch 'codex/fix-trace'",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "1197955e4244c18bdb9b375076bcb6ca05414672",
+   "parents": [
+    "2f22765d04931a078909145ca628d2264c852d7d"
+   ],
+   "refs": [
+    "codex/fix-trace",
+    "origin/codex/fix-trace"
+   ],
+   "author": "Codex",
+   "at": 1797457800,
+   "subject": "trace: keep the byte offset per thread",
+   "agent": "codex",
+   "session": "8ab87d4f-b360-4cc5-afc0-c5c958a250b1"
+  },
+  {
+   "sha": "2f22765d04931a078909145ca628d2264c852d7d",
+   "parents": [
+    "6b1f53303a732ccc8c6aae6640399827c15250e3"
+   ],
+   "refs": [],
+   "author": "Codex",
+   "at": 1797455400,
+   "subject": "trace: re-read only the new tail",
+   "agent": "codex",
+   "session": "8ab87d4f-b360-4cc5-afc0-c5c958a250b1"
+  },
+  {
+   "sha": "619aae029dda528253a6af0ba619b45baa1df115",
+   "parents": [
+    "adfec5772ae8932aa10896037b0779bec915015b"
+   ],
+   "refs": [],
+   "author": "Codex",
+   "at": 1797453000,
+   "subject": "branches: ref pills and agent chips",
+   "agent": "codex",
+   "session": "1ba8aba1-a88b-4c65-a57f-4a4e1b3cad3d"
+  },
+  {
+   "sha": "6b1f53303a732ccc8c6aae6640399827c15250e3",
+   "parents": [
+    "ec4c91afbf23e886603daadfa3e7d16aa13fd0b7"
+   ],
+   "refs": [],
+   "author": "Codex",
+   "at": 1797450600,
+   "subject": "trace: add the seq field to events",
+   "agent": "codex",
+   "session": "8ab87d4f-b360-4cc5-afc0-c5c958a250b1"
+  },
+  {
+   "sha": "0e5bc0a684c7afe47fa66cdf21a4dfa33742f9c3",
+   "parents": [
+    "ec4c91afbf23e886603daadfa3e7d16aa13fd0b7"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797448200,
+   "subject": "ci: cache the cargo registry",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "adfec5772ae8932aa10896037b0779bec915015b",
+   "parents": [
+    "60018f2177591071fcc9a67ea59f5dcd4d69e7ec"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797445800,
+   "subject": "branches: first cut of the lane graph view",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "ec4c91afbf23e886603daadfa3e7d16aa13fd0b7",
+   "parents": [
+    "5ad436a1dca33823a8d6bf33785511c4bf00d99a"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797443400,
+   "subject": "projects: scan worktrees with GIT_OPTIONAL_LOCKS=0",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "5ad436a1dca33823a8d6bf33785511c4bf00d99a",
+   "parents": [
+    "91eb264d913b88bf37713ee4c023b95e403c1380"
+   ],
+   "refs": [],
+   "author": "Codex",
+   "at": 1797441000,
+   "subject": "projects: roll up session states",
+   "agent": "codex",
+   "session": null
+  },
+  {
+   "sha": "91eb264d913b88bf37713ee4c023b95e403c1380",
+   "parents": [
+    "f5e6c84556d2c0bed9a257e3981632b0e27095f0"
+   ],
+   "refs": [
+    "tag: v0.1.0"
+   ],
+   "author": "dev-two",
+   "at": 1797438600,
+   "subject": "release 0.1.0",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "f5e6c84556d2c0bed9a257e3981632b0e27095f0",
+   "parents": [
+    "60018f2177591071fcc9a67ea59f5dcd4d69e7ec"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797436200,
+   "subject": "proxy: answer /health with the api prefix",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "60018f2177591071fcc9a67ea59f5dcd4d69e7ec",
+   "parents": [
+    "86ef3e57fc04e813cd6c34b5e06e0045427ed332"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797433800,
+   "subject": "cli: daemon status --json",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "86ef3e57fc04e813cd6c34b5e06e0045427ed332",
+   "parents": [
+    "a2583cf386ef113d138bc18eb132457eb1872ecf"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797431400,
+   "subject": "core: small change number 20",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "a2583cf386ef113d138bc18eb132457eb1872ecf",
+   "parents": [
+    "13aeee512b3f8971081351655efe3186ef8cbe98"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797429000,
+   "subject": "core: small change number 21",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "13aeee512b3f8971081351655efe3186ef8cbe98",
+   "parents": [
+    "b254e964f522ac8efb7efa685867a2d362499093"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797426600,
+   "subject": "core: small change number 22",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "b254e964f522ac8efb7efa685867a2d362499093",
+   "parents": [
+    "e68250dc91baaa3721efed719133b84476c93998"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797424200,
+   "subject": "core: small change number 23",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "e68250dc91baaa3721efed719133b84476c93998",
+   "parents": [
+    "b629a3e807a9e53fa297241653f86e6efa3a20c4"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797421800,
+   "subject": "core: small change number 24",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "b629a3e807a9e53fa297241653f86e6efa3a20c4",
+   "parents": [
+    "9da459f266e0ca89b5f8186f7ca5074e76536fad"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797419400,
+   "subject": "core: small change number 25",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "9da459f266e0ca89b5f8186f7ca5074e76536fad",
+   "parents": [
+    "b32b303bea922fd9faae4339b606c7dc005eba3a"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797417000,
+   "subject": "core: small change number 26",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "b32b303bea922fd9faae4339b606c7dc005eba3a",
+   "parents": [
+    "cf98bf396847f1f093daa2f98e04a5e64d51ffe1"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797414600,
+   "subject": "core: small change number 27",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "cf98bf396847f1f093daa2f98e04a5e64d51ffe1",
+   "parents": [
+    "a33f2e1cf3bdf75fa83162abf74aeb3eb571256c"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797412200,
+   "subject": "core: small change number 28",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "a33f2e1cf3bdf75fa83162abf74aeb3eb571256c",
+   "parents": [
+    "5ab3c90753596b6ee04fe40a508fbbedfeffb9f8"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797409800,
+   "subject": "core: small change number 29",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "5ab3c90753596b6ee04fe40a508fbbedfeffb9f8",
+   "parents": [
+    "cc569f8fcb14bfaf09fab2e648bf157ae1e9b4c2"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797407400,
+   "subject": "core: small change number 30",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "cc569f8fcb14bfaf09fab2e648bf157ae1e9b4c2",
+   "parents": [
+    "cb76646915315bef43571c098a3ceb175e297f6c"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797405000,
+   "subject": "core: small change number 31",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "cb76646915315bef43571c098a3ceb175e297f6c",
+   "parents": [
+    "cab834b005aaf7c03fb4c6f315f209543ccc88f0"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797402600,
+   "subject": "core: small change number 32",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "cab834b005aaf7c03fb4c6f315f209543ccc88f0",
+   "parents": [
+    "fdd149be67455bec59d97b0efa9d863ba8590641"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797400200,
+   "subject": "core: small change number 33",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "fdd149be67455bec59d97b0efa9d863ba8590641",
+   "parents": [
+    "493869383deffd81ff2c704452fd5130abd503b2"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797397800,
+   "subject": "core: small change number 34",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "493869383deffd81ff2c704452fd5130abd503b2",
+   "parents": [
+    "1a7bb350527352d50408a0ecdcf4ecd1bfdcd7ee"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797395400,
+   "subject": "core: small change number 35",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "1a7bb350527352d50408a0ecdcf4ecd1bfdcd7ee",
+   "parents": [
+    "24b50a906b768ccbb1c0c45697ccbf57c98ef00d"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797393000,
+   "subject": "core: small change number 36",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "24b50a906b768ccbb1c0c45697ccbf57c98ef00d",
+   "parents": [
+    "507728a03cfdacb9fa5ff447930fa50c9eda6159"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797390600,
+   "subject": "core: small change number 37",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "507728a03cfdacb9fa5ff447930fa50c9eda6159",
+   "parents": [
+    "a05d86e946427d114fa62dcb5e378238893d4765"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797388200,
+   "subject": "core: small change number 38",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "a05d86e946427d114fa62dcb5e378238893d4765",
+   "parents": [
+    "77be5ecd9762a4604ea66b702a2f6ea4d0134c7d"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797385800,
+   "subject": "core: small change number 39",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "77be5ecd9762a4604ea66b702a2f6ea4d0134c7d",
+   "parents": [
+    "0efbd5c1f34acb0e6b8462c448fc043c0196b7fa"
+   ],
+   "refs": [
+    "tag: v0.0.9"
+   ],
+   "author": "dev-one",
+   "at": 1797383400,
+   "subject": "core: small change number 40",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "0efbd5c1f34acb0e6b8462c448fc043c0196b7fa",
+   "parents": [
+    "a0b29a548b585516196a65004d0656dfe3aa02c4"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797381000,
+   "subject": "core: small change number 41",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "a0b29a548b585516196a65004d0656dfe3aa02c4",
+   "parents": [
+    "4ff4ae9096fd7ce6733cda2a0b9750c532e23304"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797378600,
+   "subject": "core: small change number 42",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "4ff4ae9096fd7ce6733cda2a0b9750c532e23304",
+   "parents": [
+    "0f551afc64ec53c062c8985eeeefa6fd19f83bca"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797376200,
+   "subject": "core: small change number 43",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "0f551afc64ec53c062c8985eeeefa6fd19f83bca",
+   "parents": [
+    "9bc6cbe970ee34ac52577a5bce22494e753ab8ad"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797373800,
+   "subject": "core: small change number 44",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "9bc6cbe970ee34ac52577a5bce22494e753ab8ad",
+   "parents": [
+    "77707764e414995026ff69b9cb771de0e289253a"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797371400,
+   "subject": "core: small change number 45",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "77707764e414995026ff69b9cb771de0e289253a",
+   "parents": [
+    "f6245e3ae3445415b1e885c0a60681431cef2e15"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797369000,
+   "subject": "core: small change number 46",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "f6245e3ae3445415b1e885c0a60681431cef2e15",
+   "parents": [
+    "5088c53ae496017273da6540065b28ab380b8fa2"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797366600,
+   "subject": "core: small change number 47",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "5088c53ae496017273da6540065b28ab380b8fa2",
+   "parents": [
+    "d439f9edca92cbadcf59fad42b3f9e72ed49d088"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797364200,
+   "subject": "core: small change number 48",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "d439f9edca92cbadcf59fad42b3f9e72ed49d088",
+   "parents": [
+    "16b6c13925eb7f979eee2b5cc37844bc0450eab3"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797361800,
+   "subject": "core: small change number 49",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "16b6c13925eb7f979eee2b5cc37844bc0450eab3",
+   "parents": [
+    "e85c142eee7b94b38ec18747c22a6163b4e4e004"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797359400,
+   "subject": "core: small change number 50",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "e85c142eee7b94b38ec18747c22a6163b4e4e004",
+   "parents": [
+    "4d339400ffb7172b8ba8b5962f3f3aa9c39f0513"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797357000,
+   "subject": "core: small change number 51",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "4d339400ffb7172b8ba8b5962f3f3aa9c39f0513",
+   "parents": [
+    "f22235df254a57d747d1f07fe16a1c0d449d31de"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797354600,
+   "subject": "core: small change number 52",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "f22235df254a57d747d1f07fe16a1c0d449d31de",
+   "parents": [
+    "162a16020c5103b7ae28ed097e8048c4cb03b42a"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797352200,
+   "subject": "core: small change number 53",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "162a16020c5103b7ae28ed097e8048c4cb03b42a",
+   "parents": [
+    "4bde374fe8acea9357f169cdb4c5733506a76e68"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797349800,
+   "subject": "core: small change number 54",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "4bde374fe8acea9357f169cdb4c5733506a76e68",
+   "parents": [
+    "4661295605d45a3461c189af5510804c0c1b6831"
+   ],
+   "refs": [
+    "spike/x"
+   ],
+   "author": "dev-two",
+   "at": 1797347400,
+   "subject": "core: small change number 55",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "4661295605d45a3461c189af5510804c0c1b6831",
+   "parents": [
+    "98568c6c162e724e43be7f0187b1c5e038ee7fba"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797345000,
+   "subject": "core: small change number 56",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "98568c6c162e724e43be7f0187b1c5e038ee7fba",
+   "parents": [
+    "8a9f884df98d875c929e71ca8ba9df0d9ead10c8"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797342600,
+   "subject": "core: small change number 57",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "8a9f884df98d875c929e71ca8ba9df0d9ead10c8",
+   "parents": [
+    "3e5e4e7cf4f19a2887847263dc37482dc35f3c0f"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797340200,
+   "subject": "core: small change number 58",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "3e5e4e7cf4f19a2887847263dc37482dc35f3c0f",
+   "parents": [
+    "221f57a00481c6291e9adff191e8a41ff6249fb2"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797337800,
+   "subject": "core: small change number 59",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "221f57a00481c6291e9adff191e8a41ff6249fb2",
+   "parents": [
+    "759c45349309f43bc9d11c036f9949a283892bc0"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797335400,
+   "subject": "core: small change number 60",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "759c45349309f43bc9d11c036f9949a283892bc0",
+   "parents": [
+    "f2dde09d2463871576e3c17f38af6d369e53ab38"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797333000,
+   "subject": "core: small change number 61",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "f2dde09d2463871576e3c17f38af6d369e53ab38",
+   "parents": [
+    "fdf004c6e4b316c2054762f00294d3beed29b59b"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797330600,
+   "subject": "core: small change number 62",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "fdf004c6e4b316c2054762f00294d3beed29b59b",
+   "parents": [
+    "dd67ad57c251de91ece2f2af201991f4d9e76c3f"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797328200,
+   "subject": "core: small change number 63",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "dd67ad57c251de91ece2f2af201991f4d9e76c3f",
+   "parents": [
+    "92d33fe74d0628a39d2203d8d0d945f2404f85bd"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797325800,
+   "subject": "core: small change number 64",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "92d33fe74d0628a39d2203d8d0d945f2404f85bd",
+   "parents": [
+    "271a4761ea0edf688e54b735b82f61fa4c07555e"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797323400,
+   "subject": "core: small change number 65",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "271a4761ea0edf688e54b735b82f61fa4c07555e",
+   "parents": [
+    "112a9cb94c379f2711fe5403f3d9452b547af74b"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797321000,
+   "subject": "core: small change number 66",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "112a9cb94c379f2711fe5403f3d9452b547af74b",
+   "parents": [
+    "777b21286770cfa115f3bb792f592baed0ef4fc0"
+   ],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797318600,
+   "subject": "core: small change number 67",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "777b21286770cfa115f3bb792f592baed0ef4fc0",
+   "parents": [
+    "c434efed351be9456180778b758214611e2f5b6a"
+   ],
+   "refs": [],
+   "author": "dev-one",
+   "at": 1797316200,
+   "subject": "core: small change number 68",
+   "agent": null,
+   "session": null
+  },
+  {
+   "sha": "c434efed351be9456180778b758214611e2f5b6a",
+   "parents": [],
+   "refs": [],
+   "author": "dev-two",
+   "at": 1797313800,
+   "subject": "core: small change number 69",
+   "agent": null,
+   "session": null
+  }
+ ],
+ "wip": [
+  {
+   "worktree": "/Users/dev/.codex/worktrees/7f3a/argus-demo",
+   "branch": null,
+   "head": "2c7c1a727ad282aaae5b102dd7e4e463fae22dd5",
+   "dirty": 3
+  },
+  {
+   "worktree": "/Users/dev/src/argus-demo-feat-lanes",
+   "branch": "feat/lanes",
+   "head": "ba7bfa56319c2cb60f96537b5e032e291ab838e0",
+   "dirty": 1
+  }
+ ]
+}

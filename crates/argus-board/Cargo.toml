@@ -1,0 +1,23 @@
+[package]
+name = "argus-board"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+# preserve_order: the JSON answers keep the key order of the contract (desktop/DESIGN.md section 8).
+serde_json = { workspace = true, features = ["preserve_order"] }
+# Process groups: stopping a run stops what Codex started too.
+libc = "0.2"
+argus-core = { path = "../argus-core" }
+argus-store = { path = "../argus-store" }
+argus-projects = { path = "../argus-projects" }
+argus-providers = { version = "0.1.0", path = "../argus-providers" }
+argus-memory = { version = "0.1.0", path = "../argus-memory" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

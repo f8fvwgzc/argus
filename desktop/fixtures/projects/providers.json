@@ -1,0 +1,209 @@
+{
+ "providers": [
+  {
+   "id": "codex",
+   "name": "Codex",
+   "kind": "cli",
+   "can": [
+    "discuss",
+    "plan",
+    "work"
+   ],
+   "enabled": true,
+   "state": "ready",
+   "detail": "Signed in with ChatGPT",
+   "path": "/Users/dev/.local/bin/codex",
+   "version": "0.160.0",
+   "key": "file",
+   "use_key": false,
+   "base_url": null,
+   "models": [
+    {
+     "id": "gpt-6-luna",
+     "name": "GPT-6-Luna",
+     "effort": "high",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ]
+    },
+    {
+     "id": "gpt-6-sol",
+     "name": "GPT-6-Sol",
+     "effort": "medium",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "claude",
+   "name": "Claude",
+   "kind": "cli",
+   "can": [
+    "discuss",
+    "plan",
+    "work"
+   ],
+   "enabled": true,
+   "state": "not_signed_in",
+   "detail": "Nobody is signed in. Run `claude auth login` in Terminal, then check again.",
+   "path": "/Users/dev/.local/share/a-long-folder-name-for-programs/claude/versions/2.4.0/bin/claude",
+   "version": "2.4.0",
+   "key": null,
+   "use_key": false,
+   "base_url": null,
+   "models": [
+    {
+     "id": "opus",
+     "name": "Opus",
+     "effort": "high",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "openai",
+   "name": "OpenAI API",
+   "kind": "api",
+   "can": [
+    "discuss",
+    "plan",
+    "review"
+   ],
+   "enabled": true,
+   "state": "ready",
+   "detail": "Connected, the API key works",
+   "path": null,
+   "version": null,
+   "key": "file",
+   "use_key": false,
+   "base_url": "https://api.openai.com/v1",
+   "models": [
+    {
+     "id": "gpt-5.5",
+     "name": "gpt-5.5",
+     "effort": "high",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+     ]
+    },
+    {
+     "id": "gpt-6-luna-2026-11-03-extended-context-preview",
+     "name": "gpt-6-luna-2026-11-03-extended-context-preview",
+     "effort": "medium",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "anthropic",
+   "name": "Anthropic API",
+   "kind": "api",
+   "can": [
+    "discuss",
+    "plan",
+    "review"
+   ],
+   "enabled": true,
+   "state": "no_key",
+   "detail": "No API key yet. Add one to use it.",
+   "path": null,
+   "version": null,
+   "key": null,
+   "use_key": false,
+   "base_url": "https://api.anthropic.com",
+   "models": []
+  }
+ ],
+ "default": {
+  "provider": "codex",
+  "model": "gpt-6-luna",
+  "effort": "high"
+ },
+ "rules": [
+  {
+   "id": "r1",
+   "project": "a1b2c3d4e5f60718",
+   "context": null,
+   "status": null,
+   "work": "plan",
+   "use": {
+    "provider": "codex",
+    "model": "gpt-6-luna",
+    "effort": "xhigh"
+   }
+  },
+  {
+   "id": "r2",
+   "project": null,
+   "context": "ctx1",
+   "status": "todo",
+   "work": null,
+   "use": {
+    "provider": "claude",
+    "model": "opus",
+    "effort": "high"
+   }
+  },
+  {
+   "id": "r3",
+   "project": null,
+   "context": null,
+   "status": null,
+   "work": "review",
+   "use": {
+    "provider": "openai",
+    "model": "gpt-5.5",
+    "effort": "high"
+   }
+  },
+  {
+   "id": "r4",
+   "project": "0000000000000000",
+   "context": null,
+   "status": null,
+   "work": "work",
+   "use": {
+    "provider": "codex",
+    "model": "gpt-6-sol",
+    "effort": "medium"
+   }
+  },
+  {
+   "id": "r5",
+   "project": "d4e5f60718293a4b",
+   "context": null,
+   "status": null,
+   "work": "review",
+   "use": {
+    "provider": "openai",
+    "model": "gpt-6-luna-2026-11-03-extended-context-preview",
+    "effort": "medium"
+   }
+  }
+ ]
+}

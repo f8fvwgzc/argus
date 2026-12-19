@@ -1,0 +1,181 @@
+{
+ "reviews": [
+  {
+   "project_id": "a1b2c3d4e5f60718",
+   "project": "argus-demo",
+   "skipped": [],
+   "findings": [],
+   "error": null,
+   "posted_url": null,
+   "provider": "openai",
+   "model": "gpt-5.5",
+   "effort": "high",
+   "id": "rev2",
+   "target": {
+    "kind": "branches",
+    "number": null,
+    "base": "main",
+    "head": "feat/lanes",
+    "path": null
+   },
+   "title": "main ← feat/lanes",
+   "state": "running",
+   "verdict": null,
+   "summary": "",
+   "base": "1111111111111111111111111111111111111111",
+   "head": "2222222222222222222222222222222222222222",
+   "files": 4,
+   "additions": 96,
+   "deletions": 12,
+   "stage": {
+    "checks": "none",
+    "merged": false,
+    "deployed": null
+   },
+   "tokens": {
+    "input": 61000,
+    "cached": 40000,
+    "output": 1200,
+    "reasoning": 800
+   },
+   "created_at": 1797479940,
+   "updated_at": 1797479998
+  },
+  {
+   "project_id": "a1b2c3d4e5f60718",
+   "project": "argus-demo",
+   "skipped": [
+    {
+     "path": "Cargo.lock",
+     "reason": "generated"
+    }
+   ],
+   "findings": [
+    {
+     "id": "f1",
+     "kind": "bug",
+     "severity": "high",
+     "title": "A retry is sent even when the budget is used up",
+     "body": "`take()` returns `false` when the budget is empty, but the result is ignored, so the request goes out anyway.\n\nWith 30 failing receivers this sends 30 requests a second.",
+     "file": "src/webhook/sender.rs",
+     "line": 88,
+     "end_line": 90,
+     "side": "new",
+     "quote": "self.budget.take();\nself.send(&event).await?;",
+     "confidence": "high",
+     "fix": "Return early when `take()` is `false`:\n\n```rust\nif !self.budget.take() {\n    return Ok(Delivery::Later);\n}\n```",
+     "state": "open",
+     "reason": ""
+    },
+    {
+     "id": "f2",
+     "kind": "failing_test",
+     "severity": "high",
+     "title": "`webhook::gives_up` fails",
+     "body": "The test expects three attempts and gets four. The first attempt is counted twice.",
+     "file": "tests/webhook.rs",
+     "line": 41,
+     "end_line": 41,
+     "side": "new",
+     "quote": "assert_eq!(attempts, 3);",
+     "confidence": "high",
+     "fix": "Start the counter at 0 in `Delivery::new`.",
+     "state": "open",
+     "reason": ""
+    },
+    {
+     "id": "f3",
+     "kind": "risk",
+     "severity": "medium",
+     "title": "The wait is not capped",
+     "body": "After ten failures the wait is longer than a day.",
+     "file": "src/webhook/backoff.rs",
+     "line": 12,
+     "end_line": 12,
+     "side": "new",
+     "quote": "Duration::from_secs(4u64.pow(n))",
+     "confidence": "medium",
+     "fix": "Cap it at one hour.",
+     "state": "dismissed",
+     "reason": "Three attempts at most, so this cannot happen."
+    }
+   ],
+   "error": null,
+   "posted_url": null,
+   "provider": "openai",
+   "model": "gpt-5.5",
+   "effort": "high",
+   "id": "rev1",
+   "target": {
+    "kind": "pr",
+    "number": 42,
+    "base": "main",
+    "head": "feat/retry-budget",
+    "path": null
+   },
+   "title": "Add a retry budget to the webhook sender",
+   "state": "idle",
+   "verdict": "request_changes",
+   "summary": "The budget is never enforced and one test fails. The rest of the change is sound.",
+   "base": "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+   "head": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+   "files": 7,
+   "additions": 214,
+   "deletions": 38,
+   "stage": {
+    "checks": "fail",
+    "merged": false,
+    "deployed": null
+   },
+   "tokens": {
+    "input": 412000,
+    "cached": 338000,
+    "output": 9700,
+    "reasoning": 6100
+   },
+   "created_at": 1797478500,
+   "updated_at": 1797479100
+  },
+  {
+   "project_id": "a1b2c3d4e5f60718",
+   "project": "argus-demo",
+   "skipped": [],
+   "findings": [],
+   "error": null,
+   "posted_url": null,
+   "provider": "openai",
+   "model": "gpt-5.5",
+   "effort": "high",
+   "id": "rev3",
+   "target": {
+    "kind": "commits",
+    "number": null,
+    "base": "3333333333333333333333333333333333333333",
+    "head": "4444444444444444444444444444444444444444",
+    "path": null
+   },
+   "title": "Send webhooks from a queue",
+   "state": "idle",
+   "verdict": "approve",
+   "summary": "Looks right.",
+   "base": "3333333333333333333333333333333333333333",
+   "head": "4444444444444444444444444444444444444444",
+   "files": 3,
+   "additions": 51,
+   "deletions": 9,
+   "stage": {
+    "checks": "pass",
+    "merged": true,
+    "deployed": "production, v1.8.2"
+   },
+   "tokens": {
+    "input": 188000,
+    "cached": 150000,
+    "output": 3900,
+    "reasoning": 2200
+   },
+   "created_at": 1797390000,
+   "updated_at": 1797391000
+  }
+ ]
+}

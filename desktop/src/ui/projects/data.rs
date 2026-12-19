@@ -1,0 +1,484 @@
+//! Data of the selected project, shared by its views and the list column: `GET projects/<id>` (sessions,
+//! worktrees, branches) and, once the Branches view asked for it, `GET projects/<id>/commits`.
+//!
+//! - **Off the main thread.** HTTP and JSON parsing run on the background executor.
+//! - **Notify only on change.** An answer whose bytes hash like the last one is not parsed and
+//!   does not notify; a refetch that fails keeps the last good value (shown dimmed by the views).
+//! - **When it refetches.** On a project switch, when the project's row in the 5 s `GET projects`
+//!   poll changed (new activity, new counts), on the "show background" toggle and on demand.
+//! - **Every project's sessions** (`GET sessions`) are kept too, for "All sessions" and the
+//!   search: asked for again whenever the project list changed while one of them is shown.
+//! - **Fixtures.** With `ARGUS_DESKTOP_FIXTURES=1` (debug builds) every call goes to
+//!   [`super::fixtures`] instead of the daemon, and the fixture project list is put into
+//!   `AppState`, since the shared projects poll talks to the daemon.
+
+use std::sync::Arc;
+
+use gpui::{AppContext as _, Context, Entity, SharedString, Subscription, Task};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use super::{fixtures, selftest};
+use crate::api::models::from_value;
+use crate::api::projects::{
+    CodexSession, CommitsResponse, Project, ProjectDetail, ProjectsResponse, SessionsResponse, Worktree, commits_path,
+    project_path, projects_path, sessions_path,
+};
+use crate::api::{ApiError, Client};
+use crate::log::{debug, info};
+use crate::state::{AppState, Section, content_hash};
+
+/// Commits asked for by the Branches view.
+pub const COMMITS_LIMIT: usize = 300;
+
+/// Raw answer of an API path: the daemon, or a fixture when the fixture switch is on.
+pub fn fetch_bytes(client: &Client, path: &str) -> Result<Vec<u8>, ApiError> {
+    if fixtures::enabled() {
+        fixtures::get_bytes(path)
+    } else {
+        client.get_bytes(path)
+    }
+}
+
+/// `GET path`, parsed leniently into `T`. Blocking: call it on the background executor.
+pub fn get<T: DeserializeOwned + Default>(client: &Client, path: &str) -> Result<T, ApiError> {
+    let value: Value =
+        serde_json::from_slice(&fetch_bytes(client, path)?).map_err(|e| ApiError::Decode(e.to_string()))?;
+    Ok(from_value(&value))
+}
+
+/// Like [`get`] for answers that wait for a program or a provider.
+pub fn get_slow<T: DeserializeOwned + Default>(client: &Client, path: &str) -> Result<T, ApiError> {
+    if fixtures::enabled() {
+        return get(client, path);
+    }
+    client.get_slow(path)
+}
+
+/// `POST path` with a JSON body; fixtures are read-only.
+pub fn post<T: DeserializeOwned + Default>(client: &Client, path: &str, body: &Value) -> Result<T, ApiError> {
+    if fixtures::enabled() {
+        return Err(fixtures::read_only());
+    }
+    client.post(path, body)
+}
+
+/// Like [`post`] for calls that can take minutes (a worktree of a large repository).
+pub fn post_slow<T: DeserializeOwned + Default>(client: &Client, path: &str, body: &Value) -> Result<T, ApiError> {
+    if fixtures::enabled() {
+        return Err(fixtures::read_only());
+    }
+    client.post_slow(path, body)
+}
+
+/// `DELETE path`; fixtures are read-only.
+pub fn delete(client: &Client, path: &str) -> Result<Value, ApiError> {
+    if fixtures::enabled() {
+        return Err(fixtures::read_only());
+    }
+    client.delete(path)
+}
+
+/// Result of one fetch.
+pub enum Fetch<T> {
+    /// Same bytes as the previous answer.
+    Unchanged,
+    /// New value and the hash of its bytes.
+    Changed(Arc<T>, u64),
+}
+
+/// `GET path`, parsed leniently into `T` unless the bytes hash to `previous`. Blocking: call it
+/// on the background executor.
+pub fn fetch<T: DeserializeOwned + Default>(client: &Client, path: &str, previous: u64) -> Result<Fetch<T>, ApiError> {
+    let bytes = fetch_bytes(client, path)?;
+    let hash = content_hash(&bytes);
+    if hash == previous {
+        return Ok(Fetch::Unchanged);
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))?;
+    Ok(Fetch::Changed(Arc::new(from_value(&value)), hash))
+}
+
+/// A value fetched from the daemon: the last good value, the last error, a loading flag.
+pub struct Remote<T> {
+    pub value: Option<Arc<T>>,
+    pub error: Option<SharedString>,
+    /// A fetch is in flight.
+    pub loading: bool,
+    /// The API path the value belongs to.
+    pub key: String,
+    hash: u64,
+    task: Option<Task<()>>,
+}
+
+impl<T> Default for Remote<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            error: None,
+            loading: false,
+            key: String::new(),
+            hash: 0,
+            task: None,
+        }
+    }
+}
+
+impl<T> Remote<T> {
+    /// Forgets everything and cancels the fetch in flight.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// True while nothing has arrived for the current key and a fetch is running.
+    pub fn is_first_load(&self) -> bool {
+        self.loading && self.value.is_none() && self.error.is_none()
+    }
+
+    /// Starts a fetch of `key`: a new key drops the old value. Returns the hash to compare with.
+    fn begin(&mut self, key: &str) -> u64 {
+        if self.key != key {
+            self.value = None;
+            self.error = None;
+            self.hash = 0;
+            self.key = key.to_string();
+        }
+        self.loading = true;
+        self.hash
+    }
+
+    /// Applies an answer for `key`; true when what the views show changed.
+    fn finish(&mut self, key: &str, result: Result<Fetch<T>, ApiError>) -> bool {
+        if self.key != key {
+            return false;
+        }
+        let was_first = self.is_first_load();
+        self.loading = false;
+        match result {
+            Ok(Fetch::Unchanged) => self.error.take().is_some() || was_first,
+            Ok(Fetch::Changed(value, hash)) => {
+                self.value = Some(value);
+                self.hash = hash;
+                self.error = None;
+                true
+            }
+            Err(error) => {
+                let text: SharedString = error.to_string().into();
+                let changed = was_first || self.error.as_ref() != Some(&text);
+                self.error = Some(text);
+                changed
+            }
+        }
+    }
+}
+
+/// Fetches `path` into the [`Remote`] that `field` selects on `this`, off the main thread.
+/// `on_change` runs (and the entity is notified) only when the shown value changed. A newer
+/// load of the same field cancels the older one.
+pub fn load<V, T>(
+    this: &mut V,
+    cx: &mut Context<V>,
+    client: Arc<Client>,
+    path: String,
+    field: fn(&mut V) -> &mut Remote<T>,
+    on_change: fn(&mut V, &mut Context<V>),
+) where
+    V: 'static,
+    T: DeserializeOwned + Default + Send + Sync + 'static,
+{
+    let remote = field(this);
+    let previous = remote.begin(&path);
+    let first = remote.value.is_none();
+    let key = path.clone();
+    let fetched = cx.background_spawn(async move { fetch::<T>(&client, &path, previous) });
+    field(this).task = Some(cx.spawn(async move |weak, cx| {
+        let result = fetched.await;
+        weak.update(cx, |this, cx| {
+            if field(this).finish(&key, result) {
+                on_change(this, cx);
+                cx.notify();
+            }
+        })
+        .ok();
+    }));
+    if first {
+        cx.notify();
+    }
+}
+
+/// The selected project's shared data (one entity per project view).
+pub struct ProjectData {
+    state: Entity<AppState>,
+    /// The project the data belongs to.
+    pub project_id: Option<SharedString>,
+    /// Its row in `GET projects` when the detail was last asked for.
+    summary: Option<Project>,
+    /// Background threads (title, review, compaction, …) are listed too.
+    pub show_background: bool,
+    pub detail: Remote<ProjectDetail>,
+    pub commits: Remote<CommitsResponse>,
+    commits_wanted: bool,
+    /// The sessions of every project.
+    pub all: Remote<SessionsResponse>,
+    /// The project list `all` was asked for with.
+    all_for: Option<Arc<ProjectsResponse>>,
+    /// The search shows them as well.
+    searching: bool,
+    /// Worktree the Review view shows (set by "Review its work").
+    pub review_worktree: Option<String>,
+    /// The fixture list (fixture mode only), kept in `AppState`.
+    fixture: Option<Arc<ProjectsResponse>>,
+    selftest_started: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ProjectData {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![cx.observe(&state, |this, _, cx| this.sync(cx))];
+        let mut data = Self {
+            state,
+            project_id: None,
+            summary: None,
+            show_background: false,
+            detail: Remote::default(),
+            commits: Remote::default(),
+            commits_wanted: false,
+            all: Remote::default(),
+            all_for: None,
+            searching: false,
+            review_worktree: None,
+            fixture: None,
+            selftest_started: false,
+            _subscriptions: subscriptions,
+        };
+        if fixtures::enabled() {
+            data.load_fixtures(cx);
+        }
+        data.sync(cx);
+        data
+    }
+
+    fn load_fixtures(&mut self, cx: &mut Context<Self>) {
+        let client = self.state.read(cx).client();
+        let task = cx.background_spawn(async move { fetch::<ProjectsResponse>(&client, &projects_path(), 0) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(Fetch::Changed(projects, _)) => {
+                    info!(
+                        "projects: fixture mode, {} projects from desktop/fixtures/projects",
+                        projects.projects.len()
+                    );
+                    this.fixture = Some(projects);
+                    this.keep_fixtures(cx);
+                }
+                Ok(Fetch::Unchanged) => {}
+                Err(error) => info!("projects: fixture mode, but the fixtures did not load: {error}"),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Puts the fixture list back into `AppState` whenever the poll replaced it. The poll's own
+    /// fields (`projects_supported`, `projects_error`) are left alone: changing them would make it
+    /// ask again on every round instead of once a minute. The views ignore them in fixture mode.
+    fn keep_fixtures(&mut self, cx: &mut Context<Self>) {
+        let Some(fixture) = self.fixture.clone() else { return };
+        if !same(&self.state.read(cx).projects, &Some(fixture.clone())) {
+            self.state.update(cx, |s, cx| {
+                s.projects = Some(fixture);
+                cx.notify();
+            });
+        }
+    }
+
+    /// `ARGUS_DESKTOP_SELFTEST=projects`: open the first project once the list is there.
+    fn start_selftest(&mut self, cx: &mut Context<Self>) {
+        if !selftest() || self.selftest_started {
+            return;
+        }
+        let first = self.state.read(cx).projects_sorted().first().map(|p| p.id.clone());
+        if let Some(id) = first {
+            self.selftest_started = true;
+            info!("selftest: opening the most recent project");
+            self.state.update(cx, |s, cx| s.select_project(id, cx));
+        }
+    }
+
+    /// Follows the selection and the project's row in the projects poll.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        self.keep_fixtures(cx);
+        self.start_selftest(cx);
+        self.sync_all(cx);
+        let (id, summary) = {
+            let state = self.state.read(cx);
+            (state.place.project.clone(), state.current_project().cloned())
+        };
+        if id != self.project_id {
+            self.project_id = id;
+            self.summary = summary;
+            self.detail.clear();
+            self.commits.clear();
+            self.review_worktree = None;
+            self.reload(cx);
+            cx.notify();
+        } else if summary != self.summary {
+            self.summary = summary;
+            debug!("projects: project row changed, refreshing its data");
+            self.reload(cx);
+        }
+    }
+
+    /// Asks for every project's sessions when the project list changed while they are shown.
+    fn sync_all(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let shown = state.main_window_visible && (state.place.section == Section::Projects || self.searching);
+        let projects = state.projects.clone();
+        if shown && projects.is_some() && !same(&projects, &self.all_for) {
+            self.all_for = projects;
+            self.load_all(cx);
+        }
+    }
+
+    fn load_all(&mut self, cx: &mut Context<Self>) {
+        let client = self.state.read(cx).client();
+        load(self, cx, client, sessions_path().into(), |d| &mut d.all, |_, _| {});
+    }
+
+    /// The search is open: it looks through every session.
+    pub fn set_searching(&mut self, searching: bool, cx: &mut Context<Self>) {
+        self.searching = searching;
+        self.sync_all(cx);
+    }
+
+    /// The sessions of the list column, newest first: those of the selected project, or all.
+    pub fn listed(&self) -> Vec<&CodexSession> {
+        let sessions = match &self.project_id {
+            Some(_) => self.detail.value.as_ref().map(|d| &d.sessions),
+            None => self.all.value.as_ref().map(|a| &a.sessions),
+        };
+        let mut list: Vec<&CodexSession> = sessions
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.archived && (self.show_background || !s.background))
+            .collect();
+        list.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+        list
+    }
+
+    /// Refetches what the Projects section shows.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        match self.project_id {
+            Some(_) => self.reload(cx),
+            None => self.load_all(cx),
+        }
+    }
+
+    /// Refetches the detail (and the commits once the Branches view wanted them).
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.load_detail(cx);
+        if self.commits_wanted {
+            self.load_commits(cx);
+        }
+    }
+
+    fn load_detail(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.project_id.clone() else { return };
+        let client = self.state.read(cx).client();
+        let path = project_path(&id, self.show_background);
+        load(self, cx, client, path, |d| &mut d.detail, |_, _| {});
+    }
+
+    fn load_commits(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.project_id.clone() else { return };
+        let client = self.state.read(cx).client();
+        let path = commits_path(&id, COMMITS_LIMIT);
+        load(self, cx, client, path, |d| &mut d.commits, |_, _| {});
+    }
+
+    /// The Branches view is shown: fetch the commits from now on.
+    pub fn want_commits(&mut self, cx: &mut Context<Self>) {
+        if !self.commits_wanted {
+            self.commits_wanted = true;
+            self.load_commits(cx);
+        }
+    }
+
+    /// Lists background threads too (or not), refetching the detail.
+    pub fn set_show_background(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_background != show {
+            self.show_background = show;
+            self.load_detail(cx);
+            cx.notify();
+        }
+    }
+
+    /// Picks the worktree the Review view shows.
+    pub fn set_review_worktree(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        if self.review_worktree != path {
+            self.review_worktree = path;
+            cx.notify();
+        }
+    }
+
+    /// Shows a session of the list as a transcript.
+    pub fn open_session(&mut self, id: SharedString, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| s.read_session(Some(id), cx));
+    }
+
+    /// A session that is loaded, of the selected project or of any.
+    pub fn session(&self, id: &str) -> Option<&CodexSession> {
+        let detail = self.detail.value.iter().flat_map(|d| &d.sessions);
+        let all = self.all.value.iter().flat_map(|a| &a.sessions);
+        detail.chain(all).find(|s| s.id == id)
+    }
+
+    /// A worktree of the loaded detail.
+    pub fn worktree(&self, path: &str) -> Option<&Worktree> {
+        self.detail.value.as_ref()?.worktrees.iter().find(|w| w.path == path)
+    }
+
+    /// The shared state.
+    pub fn app_state(&self) -> &Entity<AppState> {
+        &self.state
+    }
+}
+
+/// Whether two optional values are the same allocation.
+fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_keeps_the_last_good_value_and_reports_changes() {
+        let mut remote: Remote<i64> = Remote::default();
+        let previous = remote.begin("a");
+        assert_eq!(previous, 0);
+        assert!(remote.is_first_load());
+        assert!(remote.finish("a", Ok(Fetch::Changed(Arc::new(5), 7))));
+        assert_eq!(remote.value.as_deref(), Some(&5));
+        assert_eq!(remote.begin("a"), 7);
+        assert!(!remote.finish("a", Ok(Fetch::Unchanged)), "same bytes do not notify");
+        remote.begin("a");
+        assert!(remote.finish("a", Err(ApiError::Unreachable("down".into()))));
+        assert_eq!(remote.value.as_deref(), Some(&5), "an error keeps the value");
+        remote.begin("a");
+        assert!(
+            !remote.finish("a", Err(ApiError::Unreachable("down".into()))),
+            "the same error does not notify again"
+        );
+        // A late answer for an older key is ignored.
+        remote.begin("b");
+        assert!(remote.value.is_none());
+        assert!(!remote.finish("a", Ok(Fetch::Changed(Arc::new(9), 1))));
+    }
+}

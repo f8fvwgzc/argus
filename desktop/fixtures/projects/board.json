@@ -1,0 +1,690 @@
+{
+ "contexts": [
+  {
+   "id": "ctx1",
+   "project_id": "a1b2c3d4e5f60718",
+   "title": "Webhook rules",
+   "body": "Receivers may be down for an hour.\n\nNever send the same event twice within a minute.",
+   "branch": "main",
+   "worktree": "/Users/dev/src/argus-demo",
+   "created_at": 1796580000,
+   "updated_at": 1797400000
+  },
+  {
+   "id": "ctx2",
+   "project_id": "a1b2c3d4e5f60718",
+   "title": "Design notes for the lane graph",
+   "body": "Lanes keep their colour for the whole branch. Merges join from the right.",
+   "branch": "feat/lanes",
+   "worktree": "/Users/dev/src/argus-demo-feat-lanes",
+   "created_at": 1796780000,
+   "updated_at": 1797420000
+  }
+ ],
+ "issues": [
+  {
+   "id": "iss12a1b2",
+   "project_id": "a1b2c3d4e5f60718",
+   "number": 12,
+   "title": "Show exit codes in the trace",
+   "body": "A failed command must be visible without opening it.",
+   "status": "in_progress",
+   "position": 1,
+   "contexts": [],
+   "branch": null,
+   "worktree": "/Users/dev/.codex/worktrees/7f3a/argus-demo",
+   "session_id": "75101dcd-fc88-455b-aafc-9e53e0b06689",
+   "plan": "### Steps\n1. Read the exit code of every command.\n2. Show it in the row when it is not 0.",
+   "created_at": 1796443200,
+   "updated_at": 1797436800,
+   "run": {
+    "state": "running",
+    "mode": "work",
+    "started_at": 1797479580,
+    "error": null,
+    "last": "Running cargo test trace",
+    "use": {
+     "provider": "codex",
+     "model": "gpt-6-luna",
+     "effort": "high"
+    }
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "Rule: plans in argus-demo",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   }
+  },
+  {
+   "id": "iss11a1b2",
+   "project_id": "a1b2c3d4e5f60718",
+   "number": 11,
+   "title": "Retry budget for the webhook sender",
+   "body": "Webhooks that fail are dropped today.",
+   "status": "todo",
+   "position": 1,
+   "contexts": [
+    "ctx1"
+   ],
+   "branch": "main",
+   "worktree": "/Users/dev/src/argus-demo",
+   "session_id": "cb05cab6-5afe-4ab8-ad38-31d92cfc68be",
+   "plan": "### Goal\nFailed webhooks are tried again without flooding the receiver.\n\n### Steps\n1. Add `RetryBudget` to `src/webhook/sender.rs`: at most 20 retries a minute for each receiver.\n2. Wait longer after each failure (1 s, 4 s, 16 s) and stop after three.\n3. Record every attempt in the delivery log.\n\n### Checks\n- `cargo test webhook` covers a receiver that fails twice and one that never answers.\n- The delivery log shows the attempts in order.\n",
+   "created_at": 1796529600,
+   "updated_at": 1797440400,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "Claude is not signed in, so the default is used",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "Claude is not signed in, so the rule for plans in argus-demo is used",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "Claude is not signed in, so the default is used",
+     "error": null
+    }
+   }
+  },
+  {
+   "id": "iss10a1b2",
+   "project_id": "a1b2c3d4e5f60718",
+   "number": 10,
+   "title": "Port the lane graph",
+   "body": "",
+   "status": "in_progress",
+   "position": 2,
+   "contexts": [
+    "ctx2"
+   ],
+   "branch": "feat/lanes",
+   "worktree": "/Users/dev/src/argus-demo-feat-lanes",
+   "session_id": "1ba8aba1-a88b-4c65-a57f-4a4e1b3cad3d",
+   "plan": "### Steps\n1. Lanes\n2. Merges",
+   "created_at": 1796616000,
+   "updated_at": 1797444000,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "Rule: plans in argus-demo",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   }
+  },
+  {
+   "id": "iss09a1b2",
+   "project_id": "a1b2c3d4e5f60718",
+   "number": 9,
+   "title": "Flaky proxy test on CI",
+   "body": "Waiting for the logs of the next failure.",
+   "status": "hold",
+   "position": 1,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1796702400,
+   "updated_at": 1797447600,
+   "run": {
+    "state": "failed",
+    "mode": "discuss",
+    "started_at": 1797473000,
+    "error": "OpenAI API stopped: the usage limit is reached",
+    "last": null,
+    "use": {
+     "provider": "openai",
+     "model": "gpt-5.5",
+     "effort": "high"
+    }
+   },
+   "use": {
+    "provider": "openai",
+    "model": "gpt-5.5",
+    "effort": "high"
+   },
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "openai",
+      "model": "gpt-5.5",
+      "effort": "high"
+     },
+     "provider": "OpenAI API",
+     "label": "gpt-5.5 · high",
+     "why": "Chosen for this issue",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "openai",
+      "model": "gpt-5.5",
+      "effort": "high"
+     },
+     "provider": "OpenAI API",
+     "label": "gpt-5.5 · high",
+     "why": "Chosen for this issue",
+     "error": null
+    },
+    "work": {
+     "use": null,
+     "provider": "OpenAI API",
+     "label": "gpt-5.5 · high",
+     "why": "",
+     "error": "OpenAI API cannot change files. Choose another model."
+    }
+   }
+  },
+  {
+   "id": "iss08a1b2",
+   "project_id": "a1b2c3d4e5f60718",
+   "number": 8,
+   "title": "Say which worktree a session ran in",
+   "body": "",
+   "status": "backlog",
+   "position": 1,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1796788800,
+   "updated_at": 1797451200,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": {
+    "provider": "claude",
+    "model": "opus",
+    "effort": "high"
+   },
+   "routes": {
+    "discuss": {
+     "use": null,
+     "provider": "Claude",
+     "label": "Opus · high",
+     "why": "",
+     "error": "Claude is not signed in. Run `claude auth login` in Terminal, or choose another model."
+    },
+    "plan": {
+     "use": null,
+     "provider": "Claude",
+     "label": "Opus · high",
+     "why": "",
+     "error": "Claude is not signed in. Run `claude auth login` in Terminal, or choose another model."
+    },
+    "work": {
+     "use": null,
+     "provider": "Claude",
+     "label": "Opus · high",
+     "why": "",
+     "error": "Claude is not signed in. Run `claude auth login` in Terminal, or choose another model."
+    }
+   }
+  },
+  {
+   "id": "iss07a1b2",
+   "project_id": "a1b2c3d4e5f60718",
+   "number": 7,
+   "title": "Keep the list width between starts",
+   "body": "It goes back to the default each time.",
+   "status": "backlog",
+   "position": 2,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1796875200,
+   "updated_at": 1797454800,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "Rule: plans in argus-demo",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   }
+  },
+  {
+   "id": "iss06a1b2",
+   "project_id": "a1b2c3d4e5f60718",
+   "number": 6,
+   "title": "Search in transcripts",
+   "body": "",
+   "status": "backlog",
+   "position": 3,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1796961600,
+   "updated_at": 1797458400,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "Rule: plans in argus-demo",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   }
+  },
+  {
+   "id": "iss05a1b2",
+   "project_id": "a1b2c3d4e5f60718",
+   "number": 5,
+   "title": "Upgrade the HTTP client",
+   "body": "",
+   "status": "canceled",
+   "position": 1,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1797048000,
+   "updated_at": 1797462000,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "Rule: plans in argus-demo",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   }
+  },
+  {
+   "id": "iss04a1b2",
+   "project_id": "a1b2c3d4e5f60718",
+   "number": 4,
+   "title": "Read only the new lines of a trace",
+   "body": "",
+   "status": "done",
+   "position": 1,
+   "contexts": [],
+   "branch": "codex/fix-trace",
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1797134400,
+   "updated_at": 1797465600,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "Rule: plans in argus-demo",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   }
+  },
+  {
+   "id": "iss03a1b2",
+   "project_id": "a1b2c3d4e5f60718",
+   "number": 3,
+   "title": "Open a file from a diff",
+   "body": "",
+   "status": "done",
+   "position": 2,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1797220800,
+   "updated_at": 1797469200,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "Rule: plans in argus-demo",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   }
+  },
+  {
+   "id": "iss02b2c3",
+   "project_id": "b2c3d4e5f6071829",
+   "number": 2,
+   "title": "Refund webhooks arrive twice",
+   "body": "",
+   "status": "todo",
+   "position": 1,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1797307200,
+   "updated_at": 1797472800,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   }
+  }
+ ]
+}

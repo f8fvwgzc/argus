@@ -1,0 +1,676 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Argus</title>
+<style>
+  :root { --bg:#f3f4f6; --card:#fff; --ink:#15181d; --dim:#667085; --line:#e3e6eb; --accent:#1d6f5c; --accent-soft:#e3f2ee; --warn:#b54708; --bad:#b42318; --shadow:0 10px 40px rgba(16,24,40,.18); }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0e1115; --card:#171b21; --ink:#e8eaed; --dim:#98a2b3; --line:#262c34; --accent:#4cc2a4; --accent-soft:#16302a; --warn:#f0a35e; --bad:#f97066; --shadow:0 10px 40px rgba(0,0,0,.5); } }
+  * { box-sizing:border-box; }
+  html, body { height:100%; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow:hidden; }
+  .app { height:100vh; display:flex; flex-direction:column; gap:8px; padding:8px 10px; }
+  .app > * { flex:none; } .app > .panels { flex:1 1 auto; min-height:0; }
+  .top { display:flex; align-items:center; gap:10px; min-width:0; }
+  h1 { font-size:17px; margin:0; letter-spacing:-.01em; }
+  #sub { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; flex:0 1 auto; }
+  .tabs { display:flex; gap:2px; background:var(--card); border:1px solid var(--line); border-radius:9px; padding:2px; margin-left:auto; flex:none; }
+  .tabs button { border:0; background:transparent; padding:5px 11px; border-radius:7px; color:var(--dim); }
+  .tabs button.on { background:var(--accent-soft); color:var(--ink); font-weight:600; }
+  .dim { color:var(--dim); } .mono { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:8px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:9px 11px; min-width:0; }
+  #cards .card { padding:7px 10px; cursor:help; } #cards .big { font-size:18px; }
+  #cards .card > .dim:last-child { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; font-size:11.5px; }
+  #p_sessions .pane:first-child .foot { max-height:84px; }
+  .big { font-size:20px; font-weight:650; } .ok { color:var(--accent); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  .panels { min-height:0; }
+  .panel { display:none; height:100%; min-height:0; gap:8px; }
+  .panel.on { display:grid; }
+  .pane { background:var(--card); border:1px solid var(--line); border-radius:10px; min-height:0; min-width:0; display:flex; flex-direction:column; overflow:hidden; }
+  .pane > h2 { font-size:11.5px; margin:0; padding:8px 11px; color:var(--dim); font-weight:650; text-transform:uppercase; letter-spacing:.05em; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; }
+  .pane > h2 .row { margin-left:auto; text-transform:none; letter-spacing:0; font-weight:400; }
+  .fill { flex:1 1 auto; min-height:0; overflow:auto; }
+  .foot { padding:7px 11px; border-top:1px solid var(--line); max-height:34%; overflow:auto; flex:none; }
+  .note { padding:7px 11px; border-bottom:1px solid var(--line); flex:none; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:5px 9px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--dim); font-weight:600; font-size:11.5px; position:sticky; top:0; background:var(--card); z-index:1; box-shadow:0 1px 0 var(--line); }
+  td.n, th.n { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  tr.click { cursor:pointer; } tr.click:hover td { background:var(--accent-soft); }
+  .scroll { overflow:auto; }
+  input[type=text] { width:100%; padding:6px 9px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--ink); font:inherit; }
+  button { padding:5px 11px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--ink); font:inherit; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; } button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; } .grow { flex:1 1 260px; }
+  pre { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:9px 11px; overflow-x:auto; margin:8px 0 0; }
+  .folders { max-height:200px; overflow:auto; border:1px solid var(--line); border-radius:8px; margin-top:8px; }
+  .folders div { padding:5px 10px; border-bottom:1px solid var(--line); cursor:pointer; display:flex; justify-content:space-between; gap:8px; }
+  .folders div:hover { background:var(--bg); }
+  label.switch { display:flex; gap:8px; align-items:center; }
+  #msg { min-height:18px; }
+  .banner { background:var(--card); border:1px solid var(--bad); color:var(--bad); border-radius:10px; padding:8px 12px; }
+  select, input[type=number] { padding:4px 8px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--ink); font:inherit; }
+  input[type=number] { width:90px; }
+  .tag { display:inline-block; padding:1px 7px; border-radius:999px; border:1px solid var(--line); font-size:11.5px; }
+  .sub { margin-top:10px; } .sub h3 { font-size:12px; margin:0 0 4px; color:var(--dim); font-weight:600; }
+  dialog { border:1px solid var(--line); border-radius:12px; background:var(--card); color:var(--ink); padding:0; width:min(760px, calc(100vw - 32px)); max-height:calc(100vh - 48px); box-shadow:var(--shadow); }
+  dialog::backdrop { background:rgba(0,0,0,.35); }
+  .dhead { display:flex; align-items:center; gap:8px; padding:10px 14px; border-bottom:1px solid var(--line); }
+  .dhead h2 { font-size:14px; margin:0; } .dhead button { margin-left:auto; }
+  .dbody { padding:12px 14px; overflow:auto; display:grid; gap:12px; }
+  .drawer { position:fixed; top:0; right:0; height:100vh; width:min(620px, 100vw); background:var(--card); border-left:1px solid var(--line); box-shadow:var(--shadow); transform:translateX(100%); transition:transform .18s ease; display:flex; flex-direction:column; z-index:10; }
+  .drawer.open { transform:none; }
+  .drawer .dbody { flex:1; }
+  .kv td:first-child { color:var(--dim); width:42%; }
+  /* Layouts of the panels */
+  #p_sessions { grid-template-rows:minmax(0,1fr) minmax(0,34%); }
+  #p_sessions .bottom { display:grid; grid-template-columns:1fr 1fr; gap:8px; min-height:0; }
+  #p_rules { grid-template-columns:minmax(0,3fr) minmax(0,2fr); }
+  #p_savings { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
+  #p_cache { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
+  #p_folders { grid-template-columns:minmax(0,3fr) minmax(0,2fr); }
+  #p_replay { grid-template-columns:minmax(0,1fr); }
+  #p_prompts { grid-template-columns:minmax(0,1fr); }
+  .clip { max-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  pre.wrap { white-space:pre-wrap; word-break:break-word; margin:0; }
+  @media (max-width: 900px) {
+    body { overflow:auto; } .app { height:auto; min-height:100vh; }
+    .top { flex-wrap:wrap; } .tabs { margin-left:0; overflow-x:auto; max-width:100%; }
+    .panel.on { display:flex; flex-direction:column; height:auto; } .pane { max-height:70vh; }
+    #p_sessions .bottom { grid-template-columns:1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="top">
+    <h1>Argus</h1>
+    <span class="dim" id="sub">connecting…</span>
+    <nav class="tabs" id="tabs">
+      <button data-tab="sessions">Sessions</button>
+      <button data-tab="rules">Rules</button>
+      <button data-tab="savings">Savings</button>
+      <button data-tab="cache">Cache</button>
+      <button data-tab="folders">Folders</button>
+      <button data-tab="replay">Replay</button>
+      <button data-tab="prompts">Prompts</button>
+    </nav>
+    <button id="open_connect">Connect Codex</button>
+    <button id="open_settings">Settings</button>
+  </div>
+
+  <div class="banner" id="down" hidden><b>Argus is not running.</b> The numbers below stopped at the last answer, and Codex's requests and the graph tools fail or bypass Argus until it runs again. Start it with <span class="mono">scripts/install-macos.sh --connect-codex --autostart</span> in the argus folder (with --autostart it also starts after a restart or a logout).</div>
+  <div class="banner" id="settings_error" hidden></div>
+
+  <div class="grid" id="cards"></div>
+
+  <main class="panels">
+    <section class="panel" id="p_sessions">
+      <div class="pane">
+        <h2>Sessions through the proxy <span class="row dim">click a row for its details</span></h2>
+        <div class="fill"><table id="sessions"></table></div>
+        <div class="foot">
+          <div class="warn" id="long_note" hidden></div>
+          <details id="whatif_box" hidden><summary>What if Codex compacted sooner? (an estimate, read from Codex's own session files)</summary><div class="dim" id="whatif_body">Open to load.</div></details>
+          <div class="dim" id="packs_line" style="margin-top:6px"></div>
+          <div class="dim" id="unread_line" style="margin-top:4px"></div>
+        </div>
+      </div>
+      <div class="bottom">
+        <div class="pane">
+          <h2>Codex's background requests</h2>
+          <div class="note dim">Approval reviews, reviews, titles, recaps, memory: no pack, left out of the holdout comparison and of before and after. Requests for a compaction's summary are counted under compaction and stay in their session (each re-sends the history: its input is counted per request).</div>
+          <div class="fill"><table id="background"></table></div>
+          <div class="foot dim" id="guardian_line"></div>
+        </div>
+        <div class="pane">
+          <h2>Before and after</h2>
+          <div class="fill"><table id="modes"></table></div>
+          <div class="foot dim">Over every stored session. Sessions of an <span class="mono">argus ab</span> run are counted apart; runs recorded before Argus tagged them cannot be told apart and count as through the proxy.
+            <div class="row" style="margin-top:6px"><button id="import">Import past Codex sessions</button><span>Reads token counts from the agent's session files to get a baseline. No conversation text is stored.</span></div></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="p_rules">
+      <div class="pane">
+        <h2>Rules</h2>
+        <div class="note"><span class="dim">Each rule runs <b>off</b>, in <b>shadow</b> (what it would save is counted, the output is sent as it is) or <b>on</b>. A change applies to outputs seen from then on; outputs already sent keep their bytes. A lossy rule whose outputs are recovered (re-run, re-read) more than <span id="th_demote"></span> of the time over at least <span id="th_min"></span> judged outputs moves to shadow by itself; below <span id="th_healthy"></span> it is healthy. Counts are over the stored sessions of the last <span id="th_days"></span> days.</span></div>
+        <div class="fill"><table id="rules"></table></div>
+      </div>
+      <div class="pane">
+        <h2>Skeletons of first reads, by language and size (measured)</h2>
+        <div class="fill"><table id="cohorts"></table></div>
+      </div>
+    </section>
+
+    <section class="panel" id="p_savings">
+      <div class="pane">
+        <h2>Holdout <span class="row"><span class="dim">share held out</span><input type="number" id="holdout_share" min="0" max="1" step="0.05"><button id="holdout_save">Save</button></span></h2>
+        <div class="note dim">Share of new conversations held out: every rule in shadow, no pack added. The two arms measure what Argus saves without the prompt enhancer, which both have.</div>
+        <div class="fill"><table id="holdout"></table></div>
+        <div class="foot dim" id="holdout_note"></div>
+      </div>
+      <div class="pane">
+        <h2>Prompt cache</h2>
+        <div class="note"><div class="grid" id="monitor"></div></div>
+        <div class="note dim">A break caused by Argus is a bug: the bytes Argus sent for an earlier item changed. A client break is Codex changing its own history (a compaction, an edit). A cold restart is a response after more than 5 idle minutes that read less than half of the previous request from the cache.</div>
+        <div class="fill"><table id="causes"></table><table id="copies"></table><table id="breaks"></table></div>
+      </div>
+    </section>
+
+    <section class="panel" id="p_cache">
+      <div class="pane">
+        <h2>Fixed prefix</h2>
+        <div class="note dim">What Codex sends at the start of every request, by tool group, since the daemon started. Report only: Argus never changes tool definitions or your configuration. To drop a server you do not use, remove its <span class="mono">[mcp_servers.&lt;name&gt;]</span> entry from <span class="mono">~/.codex/config.toml</span>.</div>
+        <div class="fill"><table id="groups"></table></div>
+      </div>
+      <div class="pane">
+        <h2>Tools never called since the daemon started</h2>
+        <div class="note dim">A call inside an exec script counts by its name there.</div>
+        <div class="fill"><table id="ghosts"></table></div>
+      </div>
+    </section>
+
+    <section class="panel" id="p_folders">
+      <div class="pane">
+        <h2>Folders in the graph</h2>
+        <div class="fill"><table id="repos"></table></div>
+        <div class="foot">
+          <div class="row">
+            <input class="grow" type="text" id="path" placeholder="/path/to/a/repository" autocomplete="off">
+            <button id="browse">Browse</button>
+            <button class="primary" id="add">Add and index</button>
+          </div>
+          <div class="folders" id="folders" hidden></div>
+          <div id="msg" class="dim" style="margin-top:6px"></div>
+        </div>
+      </div>
+      <div class="pane">
+        <h2>Graphs on disk <span class="row"><button id="prune_now">Delete unused now</button></span></h2>
+        <div class="note row"><span>Delete unused graphs every day, after</span>
+          <input type="number" id="prune_graphs_days" min="0" step="1"> <span>days</span> <button id="prune_save">Save</button>
+          <span class="dim">0 = never. Unused: not a listed folder, and not written for that many days or its folder is gone. A graph also holds the facts learned in its folder.</span></div>
+        <div class="note dim" id="graphs_line"></div>
+        <div class="fill"><table id="graphs"></table></div>
+      </div>
+    </section>
+
+    <section class="panel" id="p_prompts">
+      <div class="pane">
+        <h2>Prompts as sent <span class="row dim">click a row to see both texts in full</span></h2>
+        <div class="note dim" id="prompts_note"></div>
+        <div class="fill"><table id="prompts"></table></div>
+      </div>
+    </section>
+
+    <section class="panel" id="p_replay">
+      <div class="pane">
+        <h2>Past sessions replayed <span class="row"><button id="discover">Replay past sessions</button></span></h2>
+        <div class="note dim">Runs every rule over the tool outputs of your Codex sessions of the last 30 days, in memory. Nothing is stored.</div>
+        <div class="fill" style="padding:8px 11px"><div id="discovered"></div></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<dialog id="connect_dialog">
+  <div class="dhead"><h2>Connect Codex</h2><button data-close>Close</button></div>
+  <div class="dbody">
+    <div>Add this to <span class="mono">~/.codex/config.toml</span>. One line: model requests go through this proxy, your ChatGPT or API-key login stays as it is, and the CLI and the desktop app both read this file. Remove the line to stop.</div>
+    <pre class="mono" id="snippet"></pre>
+    <div class="dim">Optional: the graph tools for the agent: <span class="mono" id="mcpcmd"></span></div>
+  </div>
+</dialog>
+
+<dialog id="settings_dialog">
+  <div class="dhead"><h2>Settings</h2><button data-close>Close</button></div>
+  <div class="dbody">
+    <label class="switch"><input type="checkbox" id="s_inject"> Add graph context after a message about the code</label>
+    <label class="switch"><input type="checkbox" id="s_shorten"> Apply the rules to tool output (each rule's own switch is on the Rules tab)</label>
+    <label class="switch"><input type="checkbox" id="s_auto"> Index a git repository the first time the agent works in it</label>
+    <div class="row"><span>Tokens of graph context in one request at most (every pack is re-sent on every later request):</span>
+      <input type="number" id="pack_conversation_budget" min="0" step="100"> <button id="pack_budget_save">Save</button></div>
+    <div class="row"><span>Lower the reasoning effort when the router recommends it:</span>
+      <select id="router_apply">
+        <option value="off">off (log the recommendation only)</option>
+        <option value="low-only">low only (a change in one file)</option>
+        <option value="low-and-medium">low and medium (one service)</option>
+      </select></div>
+    <div class="dim">Never raises the effort. Decided on a conversation's first request (only when Argus sees it from its start) and kept for all of it, the request for a compaction's summary included. Held-out and background sessions are never changed.</div>
+  </div>
+</dialog>
+
+<aside class="drawer" id="drawer" aria-hidden="true">
+  <div class="dhead"><h2 id="drawer_title">Session</h2><button id="drawer_close">Close</button></div>
+  <div class="dbody" id="drawer_body"></div>
+</aside>
+<script>
+const $ = id => document.getElementById(id);
+const n = v => (v || 0).toLocaleString();
+// A count that may be unknown (null): '–', not 0.
+const nn = v => v == null ? '–' : n(v);
+const when = t => t ? new Date(t * 1000).toLocaleString() : '–';
+const pct = (a, b) => b > 0 ? Math.round(100 * a / b) + '%' : '–';
+const size = b => { const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; b = b || 0; while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; } return (i ? b.toFixed(b < 10 ? 1 : 0) : b) + ' ' + u[i]; };
+// Folders that searches would read: the folder, its size, why, and the line that hides it.
+const bulky = r => {
+  const list = r.bulky || [];
+  if (!list.length) return '';
+  const rows = list.slice(0, 5).map(d => `<div class="warn">Searches would read <span class="mono">${esc(d.path)}/</span> (${size(d.bytes)}, ${n(d.files)} files): ${esc(d.reason)}. Add <span class="mono">${esc(d.ignore_line)}</span> to <span class="mono">${esc(d.ignore_file || (r.root + '/.gitignore'))}</span></div>`);
+  if (list.length > 5) rows.push(`<div class="warn">and ${list.length - 5} more such folders</div>`);
+  return rows.join('');
+};
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let state = null, settingsDirty = false;
+// The folder whose indexing the note under the folder list reports, until it is done.
+let pending = null;
+// Status requests are numbered: one started before the folder was added (or
+// sent to be indexed again) cannot tell about it, and an answer older than the
+// one shown is dropped.
+let statusSeq = 0, shownSeq = 0, pendingAfter = 0;
+function watch(root) { pending = root; pendingAfter = statusSeq; }
+const rate = r => r == null ? '–' : (100 * r).toFixed(1) + '%';
+const MODES = ['off', 'shadow', 'on'];
+function table(id, head, rows, empty) {
+  $(id).innerHTML = '<tr>' + head.map(h => h.startsWith('#') ? `<th class="n">${h.slice(1)}</th>` : `<th>${h}</th>`).join('') + '</tr>' +
+    (rows.length ? rows.join('') : `<tr><td colspan="${head.length}" class="dim">${empty}</td></tr>`);
+}
+
+async function api(path, method = 'GET', body) {
+  const r = await fetch('/argus/api/' + path, { method, headers: body ? {'Content-Type': 'application/json'} : {}, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+function say(text, cls = 'dim') { const m = $('msg'); m.className = cls; m.textContent = text; }
+
+// Codex writes a mention into the text the model sees as [$name](path) or
+// [@name](path). Shown by its label only (display only: nothing sent or stored changes).
+function clean_task(s) { return String(s == null ? '' : s).replace(/\[([$@][^\]\n]+)\]\([^)\n]+\)/g, (m, label) => label); }
+
+function render(s, seq) {
+  state = s;
+  $('sub').textContent = `v${s.version} · listening on ${s.listen} · up ${Math.floor(s.uptime_seconds / 60)} min`;
+  const proxy = (s.modes.find(m => m.mode === 'proxy')) || {};
+  const sv = s.saved;
+  const removed = sv.tokens_before - sv.tokens_after;
+  const an = s.annuity || {};
+  const since = sv.since ? `at ${new Date(sv.since * 1000).toLocaleString()} (up ${Math.floor(s.uptime_seconds / 60)} min)` : '';
+  $('cards').innerHTML = [
+    ['Sessions', n(proxy.sessions), 'all stored; background and argus ab runs apart'],
+    ['Input tokens', n(proxy.input_tokens), `cached ${pct(proxy.cached_input_tokens, proxy.input_tokens)}`],
+    ['Output tokens', n(proxy.output_tokens), `reasoning ${pct(proxy.reasoning_tokens, proxy.output_tokens)}`],
+    ['Removed from tool output', n(removed), `${n(sv.outputs_shortened)} outputs, ${pct(removed, sv.tokens_before)} smaller; since the daemon started ${since}, each change counted once`],
+    ['Graph context added', n(sv.context_tokens), `${n(sv.contexts_added)} packs, and the briefs of board runs; since the daemon started ${since}, each counted once`],
+    ['Kept out of requests', n(an.removed_tokens_sent), 'all stored sessions, on every request that carried the change'],
+    ['Packs sent', n(an.added_tokens_sent), 'all stored sessions, on every request that carried a pack or a brief'],
+  ].map(([k, v, d]) => `<div class="card" title="${esc(String(d || '').replace(/<[^>]*>/g, ''))}"><div class="dim">${k}</div><div class="big">${v}</div><div class="dim">${d}</div></div>`).join('');
+
+  const origin = location.origin;
+  $('snippet').textContent = `openai_base_url = "${origin}/v1"`;
+  $('mcpcmd').textContent = `codex mcp add local_graph --url ${origin}/mcp`;
+
+  $('repos').innerHTML = '<tr><th>Folder</th><th>State</th><th class="n">Files</th><th class="n">Symbols</th><th class="n">Facts</th><th></th></tr>' +
+    (s.repos.length ? s.repos.map(r => `<tr><td><b>${esc(r.name)}</b><div class="dim mono">${esc(r.root)}</div>${bulky(r)}</td>
+      <td class="${r.state === 'ready' ? 'ok' : r.state === 'failed' ? 'bad' : 'warn'}">${r.state}${r.detail ? '<div class="dim">' + esc(r.detail) + '</div>' : ''}${r.index_seconds != null ? `<div class="dim">last index ${r.index_seconds.toFixed(1)} s</div>` : ''}</td>
+      <td class="n">${n(r.files)}</td><td class="n">${n(r.symbols)}</td><td class="n">${n(r.memories)}</td>
+      <td class="n"><button data-reindex="${esc(r.root)}">Re-index</button> <button data-remove="${esc(r.root)}">Remove</button></td></tr>`).join('')
+      : '<tr><td colspan="6" class="dim">No folder yet. Add one below, or start Codex in a git repository.</td></tr>');
+  // Graphs on disk. Nothing deletes one by itself: a graph also holds the facts learned in its folder.
+  const gr = s.graphs || {};
+  const mb = b => (b / 1048576).toFixed(b >= 10485760 ? 0 : 1) + ' MB';
+  $('graphs_line').textContent = `Graphs on disk: ${n((gr.graphs || []).length)}, ${mb(gr.total_bytes || 0)}; ${n(gr.unlisted)} for folders not in the list, ${mb(gr.unlisted_bytes || 0)} (sizes read once a minute). Removing a folder from the list keeps its graph, and the facts learned in it; delete one here only when you no longer need it. Deleting cannot be undone.`;
+  table('graphs', ['Graph folder', 'Built for', '#Size', 'State', ''],
+    (gr.graphs || []).map(g => `<tr><td class="mono">${esc(g.path)}</td><td class="mono">${g.root ? esc(g.root) : '<span class="dim">unknown (built before Argus recorded it)</span>'}</td><td class="n">${mb(g.bytes)}</td>
+      <td>${g.listed ? '<span class="ok">listed</span>' : (g.exists === false ? '<span class="warn">not listed, folder no longer exists</span>' : '<span class="dim">not listed</span>')}</td>
+      <td class="n">${g.listed ? '' : `<button data-delete-graph="${esc(g.dir)}">Delete</button>`}</td></tr>`),
+    'No graph on disk.');
+  // The note of a folder being added or re-indexed, once it is done, read
+  // only from a status requested after the folder was sent.
+  if (pending && seq > pendingAfter) {
+    const r = s.repos.find(x => x.root === pending);
+    if (!r) pending = null;
+    else if (r.state !== 'indexing') {
+      pending = null;
+      say(r.state === 'ready' ? `${r.name} is indexed: ${n(r.files)} files, ${n(r.symbols)} symbols.` : `${r.name}: ${r.state}${r.detail ? ' (' + r.detail + ')' : ''}`, r.state === 'ready' ? 'ok' : 'bad');
+    }
+  }
+
+  // Packs of a session, when it had any decision about one.
+  const packsOf = x => (x.packs_added || x.packs_known || x.packs_over_budget || x.packs_too_large || x.packs_retired)
+    ? ` · packs: ${n(x.packs_added)} added, ${n(x.packs_known)} already known, ${n(x.packs_over_budget)} no room, ${n(x.packs_too_large)} too large, ${n(x.packs_retired)} retired after a rewrite of the history` : '';
+  const pr = s.prompts || { recent: [] };
+  shownPrompts = pr.recent || [];
+  $('prompts_note').innerHTML = `Every request you type is cleaned of filler words and placed into the template of its kind (git, debug, review, refactor, test, docs, api, performance, security, sql, diagram, cloud, architecture, research, feature, explain, general) on this machine, before it is sent. Short replies (yes, go on) and pasted material over 6,000 characters are sent as typed. The templates are files you can edit: <span class="mono">${esc(pr.dir || '~/.argus/prompts')}</span> (<span class="mono">{request}</span> is where your text goes). The newest ${n(shownPrompts.length)} rewrites since Argus started:`;
+  table('prompts', ['When', 'Kind', 'You typed', 'Sent'], shownPrompts.map((p, i) =>
+    `<tr class="click" data-p="${i}"><td class="n">${esc(when(p.at))}</td><td><span class="tag">${esc(p.kind)}</span></td><td class="clip" style="width:35%">${esc(p.original)}</td><td class="clip" style="width:45%">${esc((p.sent || '').replace(/\n+/g, ' · '))}</td></tr>`),
+    'No request rewritten since Argus started. Type one in Codex.');
+  shownSessions = s.sessions;
+  $('sessions').innerHTML = '<tr><th>Task</th><th class="n">Requests</th><th class="n">Input / request</th><th class="n">Input</th><th class="n">Cached</th><th class="n">Output</th><th class="n">Reasoning</th><th class="n">Kept out (all requests)</th><th class="n">Added</th><th class="n">Net</th><th class="n">Net share</th></tr>' +
+    (s.sessions.length ? s.sessions.map((x, i) => `<tr class="click" data-i="${i}"><td>${x.background ? `<span class="tag">background: ${esc(x.background)}</span> ` : ''}${esc(clean_task(x.task) || '(no typed message)')}<div class="dim">${esc(x.model || '')}${x.repo ? ' · ' + esc(x.repo.split('/').pop()) : ''}${x.recommended_level ? ' · router: ' + esc(x.recommended_level) + (x.applied_level ? ' (applied)' : '') : ''}${x.mode === 'proxy-holdout' ? ' · held out' : ''}${x.ab_arm ? ' · Argus ab arm ' + esc(x.ab_arm) : ''}${packsOf(x)}</div></td>
+      <td class="n">${nn(x.requests)}</td><td class="n">${nn(x.mean_input_tokens)}</td><td class="n">${n(x.input_tokens)}</td><td class="n">${pct(x.cached_input_tokens, x.input_tokens)}</td>
+      <td class="n">${n(x.output_tokens)}</td><td class="n">${n(x.reasoning_tokens)}</td>
+      <td class="n">${n(x.removed_tokens_sent)}</td><td class="n">${n(x.added_tokens_sent)}</td><td class="n">${n(x.net_tokens)}</td><td class="n">${rate(x.net_share)}</td></tr>`).join('')
+      : '<tr><td colspan="11" class="dim">No session has gone through the proxy yet.</td></tr>');
+  // Sessions whose every request re-sends a large input (a report: Argus never edits Codex's configuration).
+  const ls = s.long_sessions || {};
+  const longList = ls.sessions || [];
+  $('long_note').hidden = !longList.length;
+  $('long_note').innerHTML = longList.length ? `${longList.map(l => `<b>${esc(clean_task(l.task) || l.id)}</b> (${n(l.requests)} requests, ${n(l.mean_input_tokens)} input tokens each on average, last request ${esc(when(l.finished_at))})`).join(', ')}. ${esc(ls.note)}` : '';
+  $('whatif_box').hidden = !longList.length;
+  const pk = s.packs || {};
+  $('packs_line').textContent = `Packs (sessions not held out): ${n(pk.added)} added, ${n(pk.known)} not added as already known, ${n(pk.over_budget)} not added: no room left in the conversation budget, ${n(pk.too_large)} not added: larger than a follow-up pack may be (600 tokens), ${n(pk.retired)} retired after the history was rewritten (compaction, edit, rollback). ${n(pk.tokens_sent)} tokens of packs sent over all requests since ${esc(when(pk.since))}, every version; ${n(pk.tokens_sent_uncounted)} of them in sessions whose records count no pack (recorded before v0.0.2: their packs are not counted above), ${n(pk.tokens_sent_background)} in Codex's background sessions. Sessions recorded by v0.0.2 count their packs as added (from their ledger), never as already known, no room or too large. Held-out sessions would have added ${n(pk.holdout_would_add)}. ${n(pk.no_graph)} typed messages were first seen while their folder had no graph yet (no pack, for good; see the last index time of each folder). ${n(pk.at_limit)} typed messages with a strong starting point got no pack because their conversation was at its limit of 6 packs (retired ones count); a limit on live packs only would have let ${n(pk.at_limit_live_would_add)} of them through (a measure: nothing was changed, and retired packs are counted since the daemon started only).`;
+  const us = s.unread_scripts || {};
+  $('unread_line').textContent = us.outputs || us.tool_output_tokens ? `Scripts Argus could not read: ${n(us.outputs)} outputs, ${n(us.tokens)} tokens (${us.share == null ? '–' : (us.share * 100).toFixed(1) + '% of tool output'}; outputs of 400 tokens or more, counted once each). These are scripts that loop over commands, compute the command or merge several prints: their output is judged by its content only. A count, nothing was changed. Run \`Argus usage discover --days 3\` to see the same share in Codex's own rollouts.` : 'Scripts Argus could not read: none counted yet (outputs of 400 tokens or more, counted once each; a count, nothing was changed).';
+  const bgInput = b => {
+    if (!b.input_counted_requests) return '–';
+    const missing = b.requests - b.input_counted_requests;
+    return n(b.request_input_tokens) + (missing > 0 ? ` <span class="dim">+ ${n(missing)} requests not counted (before v0.0.5)</span>` : '');
+  };
+  const bgCached = b => {
+    if (b.cached_tokens == null) return ['–', '–'];
+    // Cached counts exist for fewer input tokens than the input column shows.
+    const part = b.cached_basis_tokens < b.request_input_tokens ? ` <span class="dim">over ${n(b.cached_basis_tokens)} of ${n(b.request_input_tokens)} input tokens</span>` : '';
+    return [n(b.cached_tokens) + part, n(b.uncached_tokens)];
+  };
+  table('background', ['Label', '#Sessions', '#Requests', '#Input tokens of these requests', '#Cached', '#Uncached', '#Removed by Argus', '#Input tokens of its sessions'],
+    (s.background || []).map(b => `<tr><td class="mono">${esc(b.label)}</td><td class="n">${nn(b.sessions)}</td><td class="n">${n(b.requests)}</td><td class="n">${bgInput(b)}</td><td class="n">${bgCached(b)[0]}</td><td class="n">${bgCached(b)[1]}</td><td class="n">${n(b.removed_tokens)}</td><td class="n">${b.sessions == null ? '–' : n(b.input_tokens)}</td></tr>`),
+    'No background request yet.');
+  const gd = s.guardian || {};
+  const split = k => { const b = (gd.splits || {})[k]; return b ? `${n(b.requests)} requests, ${n(b.shareable_uncached)} tokens` : '0'; };
+  $('guardian_line').innerHTML = gd.threads ? `Guardian: its sessions are reviewer threads (one for each fork or replaced trunk), not approvals, and its requests include resampled denials and retries. ${n(gd.threads)} threads for ${n(gd.parents)} parent threads${gd.threads_without_parent ? ` (${n(gd.threads_without_parent)} threads recorded without a parent)` : ''}, ${n(gd.requests)} requests${gd.requests_per_parent == null ? '' : ` (${gd.requests_per_parent.toFixed(1)} per parent)`}; ${n(gd.single_request_threads)} threads had a single request (${pct(gd.single_request_input_tokens, gd.thread_input_tokens)} of the threads' input).
+    <br>Common prefix with the previous request of the same parent (a measurement, nothing was changed; token counts of prefixes are estimates by item, and cached tokens are the provider's): ${n(gd.with_previous)} requests had a previous sibling, ${n(gd.long_prefix)} of them shared 1,024 tokens or more. At most ${n(gd.shareable_uncached)} tokens (about ${n(gd.shareable_uncached_weighted)} weighted) were shared with the previous request and yet not cached: an upper bound, since a transcript window that slid cannot be recovered by any key. By cause: overlapped (the previous response still streaming) ${split('overlapped')}; gap over 300 s ${split('gap_over_300s')}; key the same ${split('key_same')}, key different ${split('key_different')}; Argus changed bytes ${split('proxy_changed_bytes')}; same thread ${split('same_thread')}, new thread ${split('new_thread')}.` : '';
+
+  const err = $('settings_error');
+  err.hidden = !s.settings_error; err.textContent = s.settings_error || '';
+
+  const th = s.thresholds || {};
+  $('th_demote').textContent = rate(th.demote_above); $('th_healthy').textContent = rate(th.healthy_below);
+  $('th_min').textContent = n(th.min_judged); $('th_days').textContent = th.window_days;
+  table('rules', ['Rule', 'Mode', '#Outputs', '#Tokens before', '#After', '#Shadow would save', '#Recovered', '#Judged', 'Status'],
+    (s.rules || []).map(r => {
+      const st = r.stats || {};
+      const modes = r.kind === 'measure_only' ? ['off', 'shadow'] : MODES;
+      const select = `<select data-rule="${esc(r.id)}">${modes.map(m => `<option${(r.mode === m || (r.kind === 'measure_only' && m === 'shadow' && r.mode === 'on')) ? ' selected' : ''}>${m}</option>`).join('')}</select>`;
+      const status = r.demoted ? `<span class="warn">in shadow: ${esc(r.demoted)}</span> <button data-enable="${esc(r.id)}">Re-enable</button>`
+        : r.healthy ? '<span class="ok">healthy</span>' : (r.kind === 'lossy' && st.judged ? '<span class="dim">judging</span>' : '');
+      return `<tr><td class="mono">${esc(r.id)}<div class="dim">${esc(r.kind.replace('_', ' '))}</div></td><td>${select}</td>
+        <td class="n">${n(st.items)}</td><td class="n">${n(st.tokens_before)}</td><td class="n">${n(st.tokens_after)}</td>
+        <td class="n">${n((st.shadow_tokens_before || 0) - (st.shadow_tokens_after || 0))}</td>
+        <td class="n">${rate(r.rate)}</td><td class="n">${n(st.judged)}</td><td>${status}</td></tr>`;
+    }), 'No rule data yet.');
+  table('cohorts', ['Language and size', '#Reads', '#Would save', '#Patched within 5 calls'],
+    (s.cohorts || []).map(c => `<tr><td class="mono">${esc(c.cohort)}</td><td class="n">${n(c.reads)}</td><td class="n">${n(c.would_save_tokens)}</td><td class="n">${n(c.patched_within_5)}</td></tr>`),
+    'No first read of an indexed file of 16 KB or more yet.');
+
+  const h = s.holdout || {};
+  if (document.activeElement !== $('holdout_share')) $('holdout_share').value = s.settings.holdout_share;
+  const med = (m, k) => m && m[k] != null ? n(Math.round(m[k])) : '–';
+  const metric = { input_tokens: 'Input / session', cached_input_tokens: 'Cached', uncached_input_tokens: 'Uncached', output_tokens: 'Output', reasoning_tokens: 'Reasoning', requests: 'Requests', removed_tokens_sent: 'Kept out by Argus' };
+  const diffs = Object.fromEntries((h.differences || []).map(d => [d.metric, d]));
+  table('holdout', ['Median per session', '#Through Argus (' + n(h.proxy && h.proxy.sessions) + ')', '#Held out (' + n(h.holdout && h.holdout.sessions) + ')', '#Difference (95% interval)'],
+    Object.keys(metric).map(k => { const d = diffs[k];
+      return `<tr><td>${metric[k]}</td><td class="n">${med((h.proxy || {}).medians, k)}</td><td class="n">${med((h.holdout || {}).medians, k)}</td>
+        <td class="n">${d ? `${n(Math.round(d.difference))} (${n(Math.round(d.low))} to ${n(Math.round(d.high))})` : '–'}</td></tr>`; }), '');
+  $('holdout_note').textContent = [h.note ? `${h.note}: each arm needs 30 sessions of the last 30 days.` : '', h.left_out_note ? h.left_out_note + '. The arms measure the rules, the packs and, with router_apply on, the effort together, not the prompt enhancer, which both have.' : ''].filter(Boolean).join(' ');
+
+  const m = s.monitor || {};
+  $('monitor').innerHTML = [
+    ['Breaks caused by Argus', n(m.proxy_breaks), m.proxy_breaks ? 'bad' : 'ok'],
+    ['Client breaks', n(m.client_breaks), ''],
+    ['Cold restarts', n(m.cold_restarts), ''],
+    ['Tokens not cached after them', n(m.cold_tokens), ''],
+    ['Requests sent again', n(m.raw_retries), ''],
+  ].map(([k, v, c]) => `<div class="card"><div class="dim">${k}</div><div class="big ${c}">${v}</div></div>`).join('');
+  // What changed at each break, most first; breaks counted before causes were recorded have none.
+  const causes = m.causes || [];
+  const named = causes.reduce((a, c) => a + (c.breaks || 0), 0);
+  const unnamed = (m.proxy_breaks || 0) + (m.client_breaks || 0) - named;
+  table('causes', ['What changed', '#Breaks', '#Input not cached in those requests'],
+    causes.map(c => `<tr><td>${esc(c.cause)}</td><td class="n">${n(c.breaks)}</td><td class="n">${n(c.uncached_tokens)}</td></tr>`)
+      .concat(unnamed > 0 ? [`<tr><td class="dim">cause not recorded (counted before v0.0.21)</td><td class="n">${n(unnamed)}</td><td class="n"></td></tr>`] : []),
+    'No cache break.');
+  // Copies miss the cache without a break: their first request has no request before it to compare with.
+  const cp = m.copies || {};
+  const copyRow = (label, c) => c && c.sessions ? [`<tr><td>${label}</td><td class="n">${n(c.sessions)}</td><td class="n">${n(c.input_tokens)}</td><td class="n">${pct(c.cached_input_tokens, c.input_tokens)}</td></tr>`] : [];
+  table('copies', ['Sessions that started with a history, first request', '#Sessions', '#Input', '#Cached'],
+    copyRow('a copy, sent as its parent was', cp.from_parent).concat(copyRow('no parent in memory that Argus had changed', cp.no_parent)),
+    'No session started with a history since v0.0.21.');
+  const top = c => Object.entries(c.causes || {}).sort((a, b) => b[1].breaks - a[1].breaks).slice(0, 3).map(([k, v]) => `${esc(k)} ${n(v.breaks)}`).join(' · ');
+  const conv = ((s.prefix || {}).conversations || []).filter(c => c.proxy_breaks || c.client_breaks || c.cold_restarts);
+  table('breaks', ['Session', '#Argus breaks', '#Client breaks', '#Cold restarts'],
+    conv.map(c => `<tr><td>${esc(clean_task(c.task) || c.id)}${top(c) ? `<div class="dim">${top(c)}</div>` : ''}${c.proxy_breaks ? `<div class="bad">Argus changed item ${c.first_proxy_break_item}: a bug, please report it</div>` : ''}</td>
+      <td class="n ${c.proxy_breaks ? 'bad' : ''}">${n(c.proxy_breaks)}</td><td class="n">${n(c.client_breaks)}</td><td class="n">${n(c.cold_restarts)}</td></tr>`), 'No cache break and no cold restart.');
+
+  const fixed = (s.prefix || {}).fixed || {};
+  table('groups', ['Group', '#Tools', '#Tokens per request', 'Configuration entry'],
+    [`<tr><td>Instructions</td><td class="n"></td><td class="n">${n(fixed.instructions_tokens)}</td><td></td></tr>`].concat((fixed.groups || []).map(g =>
+      `<tr><td>${esc(g.group)}${g.mcp ? ' <span class="tag">MCP</span>' : ''}</td><td class="n">${n(g.tools)}</td><td class="n">${n(g.tokens)}</td><td class="mono">${esc(g.config)}</td></tr>`)), '');
+  table('ghosts', ['Tool', 'Group', '#Tokens per request', '#Requests seen', 'Configuration entry'],
+    (s.ghost_tools || []).slice(0, 50).map(g => `<tr><td class="mono">${esc(g.name)}</td><td>${esc(g.group)}</td><td class="n">${n(g.tokens)}</td><td class="n">${n(g.requests_seen)}</td><td class="mono">${esc(g.config)}</td></tr>`),
+    (fixed.groups || []).length ? 'Every tool in the definitions was called.' : 'No request seen since the daemon started.');
+
+  const label = { history: 'Past sessions (before Argus)', proxy: 'Through the proxy', 'proxy-holdout': 'Held out (rules in shadow)', ab: 'argus ab runs (both arms)' };
+  $('modes').innerHTML = '<tr><th></th><th class="n">Sessions</th><th class="n">Input / session</th><th class="n">Cached</th><th class="n">Output / session</th><th class="n">Reasoning / session</th></tr>' +
+    (s.modes.length ? s.modes.map(m => `<tr><td>${esc(label[m.mode] || m.mode)}</td><td class="n">${n(m.sessions)}</td>
+      <td class="n">${n(Math.round(m.input_tokens / Math.max(1, m.sessions)))}</td><td class="n">${pct(m.cached_input_tokens, m.input_tokens)}</td>
+      <td class="n">${n(Math.round(m.output_tokens / Math.max(1, m.sessions)))}</td><td class="n">${n(Math.round(m.reasoning_tokens / Math.max(1, m.sessions)))}</td></tr>`).join('')
+      : '<tr><td colspan="6" class="dim">Nothing measured yet.</td></tr>');
+
+  if (!settingsDirty) {
+    $('s_inject').checked = s.settings.inject_context; $('s_shorten').checked = s.settings.shorten_outputs; $('s_auto').checked = s.settings.auto_index;
+  }
+  if (document.activeElement !== $('pack_conversation_budget')) $('pack_conversation_budget').value = s.settings.pack_conversation_budget;
+  if (document.activeElement !== $('prune_graphs_days')) $('prune_graphs_days').value = s.settings.prune_graphs_days || 0;
+  if (document.activeElement !== $('router_apply')) $('router_apply').value = s.settings.router_apply || 'off';
+}
+
+async function refresh() {
+  const seq = ++statusSeq;
+  try {
+    const s = await api('status');
+    if (seq < shownSeq) return;
+    shownSeq = seq;
+    render(s, seq);
+    $('down').hidden = true;
+  } catch (e) {
+    $('sub').textContent = 'not reachable: ' + e.message;
+    $('down').hidden = false;
+  }
+}
+
+async function addRepo(path) {
+  if (!path) return say('Type or pick a folder first.', 'warn');
+  try { const a = await api('repos', 'POST', { path }); watch(a.root); say('Indexing ' + a.root + ' …', 'ok'); $('path').value = ''; $('folders').hidden = true; refresh(); }
+  catch (e) { pending = null; say(e.message, 'bad'); }
+}
+async function browse(path) {
+  try {
+    const b = await api('browse?path=' + encodeURIComponent(path || ''));
+    const rows = (b.parent ? [`<div data-path="${esc(b.parent)}"><span>‹ up</span></div>`] : []).concat(
+      b.folders.map(f => `<div data-path="${esc(f.path)}"><span>${esc(f.name)}</span><span class="dim">${f.git ? 'git' : ''}</span></div>`));
+    $('folders').innerHTML = rows.join('') || '<div class="dim">No folders here.</div>';
+    $('folders').hidden = false;
+    if (b.path) $('path').value = b.path;
+    if (b.error) { pending = null; say(b.error, 'bad'); }
+    else if (b.note) { pending = null; say(b.note, 'warn'); }
+  } catch (e) { pending = null; say(e.message, 'bad'); }
+}
+
+$('add').onclick = () => addRepo($('path').value.trim());
+$('browse').onclick = () => browse($('path').value.trim());
+$('folders').onclick = e => { const d = e.target.closest('[data-path]'); if (d) browse(d.dataset.path); };
+// The compaction what-if: one fetch when the block is opened; read only.
+function whatif_html(w) {
+  if (!w.sessions || !w.sessions.length) return 'No long session in Codex\'s session files of the last ' + n(w.days) + ' days.';
+  const one = a => {
+    const known = (state && state.sessions || []).find(x => x.id === a.session_id);
+    const rows = a.candidates.filter(c => c.limit != null && !(c.flags || []).includes('session limit')).map(c =>
+      c.thrash ? `At ${n(c.limit)}: Codex would compact every few requests; no saving is shown.`
+        : c.delta_pct == null ? `At ${n(c.limit)}: no estimate.`
+        : `At ${n(c.limit)}: about ${Math.abs(c.delta_pct).toFixed(0)}% ${c.delta_pct <= 0 ? 'less' : 'more'} weighted input cost, ${n(c.run.compactions - a.model_run.compactions)} more compactions, Codex works from a summary after each.`);
+    return `<div style="margin-top:8px"><b>${known ? esc(clean_task(known.task)) : 'session ' + esc(a.session_id.slice(0, 8)) + ' <span class="dim">(not matched to a stored session)</span>'}</b> (${n(a.work_requests)} requests, limit ${n(a.limit)}, ${esc(a.limit_source)}, confidence ${esc(a.confidence)})
+      <div>${rows.map(esc).join('<br>')}</div>
+      <div class="dim">The model at the current limit is off by ${a.error_pct.cost.toFixed(1)}% from your measured totals.</div></div>`;
+  };
+  return w.sessions.map(one).join('') + `<div class="dim" style="margin-top:8px">${esc((w.caveats || []).join(' '))} Set model_auto_compact_token_limit in ~/.codex/config.toml yourself if you decide to: Argus never writes that file.</div>`;
+}
+$('whatif_box').addEventListener('toggle', async () => {
+  const box = $('whatif_box'); if (!box.open || box.dataset.loaded) return;
+  box.dataset.loaded = '1'; $('whatif_body').textContent = 'Reading the session files …';
+  try { $('whatif_body').innerHTML = whatif_html(await api('compact-whatif')); }
+  catch (e) { delete box.dataset.loaded; $('whatif_body').textContent = 'Could not compute: ' + e.message; }
+});
+
+$('repos').onclick = async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  try {
+    if (b.dataset.reindex) { await api('repos', 'POST', { path: b.dataset.reindex }); watch(b.dataset.reindex); say('Re-indexing …', 'ok'); }
+    if (b.dataset.remove) {
+      pending = null;
+      const g = ((state.graphs || {}).graphs || []).find(x => x.root === b.dataset.remove);
+      await api('repos?path=' + encodeURIComponent(b.dataset.remove), 'DELETE');
+      say(`Removed from the list. Its graph${g ? ` (${(g.bytes / 1048576).toFixed(1)} MB, ${g.path})` : ''} stays on disk; delete it under the graphs table when you no longer need it.`, 'dim');
+    }
+    refresh();
+  } catch (err) { pending = null; say(err.message, 'bad'); }
+};
+$('graphs').onclick = async e => {
+  const b = e.target.closest('button'); if (!b || !b.dataset.deleteGraph) return;
+  if (!confirm('Delete this graph and the facts learned in it? This cannot be undone.')) return;
+  try { const r = await api('graphs?dir=' + encodeURIComponent(b.dataset.deleteGraph), 'DELETE'); say(`Deleted ${r.deleted} (${(r.bytes / 1048576).toFixed(1)} MB).`, 'ok'); refresh(); }
+  catch (err) { say(err.message, 'bad'); }
+};
+$('import').onclick = async () => {
+  $('import').disabled = true;
+  pending = null;
+  try { const r = await api('import-history', 'POST', {}); say(`Imported ${r.imported} past sessions (${r.skipped} skipped, ${r.background || 0} of Codex's background threads left out, ${r.unreadable} unreadable).`, 'ok'); refresh(); }
+  catch (e) { say(e.message, 'bad'); }
+  $('import').disabled = false;
+};
+for (const id of ['s_inject', 's_shorten', 's_auto']) $(id).onchange = async () => {
+  settingsDirty = true;
+  const body = { inject_context: $('s_inject').checked, shorten_outputs: $('s_shorten').checked, auto_index: $('s_auto').checked };
+  try { await api('settings', 'POST', body); } catch (e) { pending = null; say(e.message, 'bad'); }
+  settingsDirty = false; refresh();
+};
+$('rules').onchange = async e => {
+  const sel = e.target.closest('select[data-rule]'); if (!sel) return;
+  try { await api('settings', 'POST', { rules: { [sel.dataset.rule]: sel.value } }); } catch (err) { pending = null; say(err.message, 'bad'); }
+  refresh();
+};
+$('rules').onclick = async e => {
+  const b = e.target.closest('button[data-enable]'); if (!b) return;
+  try { await api('settings', 'POST', { clear_demotion: b.dataset.enable }); } catch (err) { pending = null; say(err.message, 'bad'); }
+  refresh();
+};
+$('pack_budget_save').onclick = async () => {
+  const v = Math.max(0, Math.round(Number($('pack_conversation_budget').value) || 0));
+  try { await api('settings', 'POST', { pack_conversation_budget: v }); } catch (err) { pending = null; say(err.message, 'bad'); }
+  refresh();
+};
+$('router_apply').onchange = async e => {
+  try { await api('settings', 'POST', { router_apply: e.target.value }); }
+  catch (err) {
+    pending = null; say(err.message, 'bad');
+    // Not saved: show the daemon's value again, focused or not.
+    e.target.value = (state && state.settings && state.settings.router_apply) || 'off';
+  }
+  refresh();
+};
+$('holdout_save').onclick = async () => {
+  try { await api('settings', 'POST', { holdout_share: Number($('holdout_share').value) || 0 }); } catch (err) { pending = null; say(err.message, 'bad'); }
+  refresh();
+};
+$('discover').onclick = async () => {
+  $('discover').disabled = true; $('discovered').innerHTML = '<div class="dim">Reading…</div>';
+  try {
+    const d = await api('discover', 'POST', {});
+    const rules = Object.entries(d.by_rule || {}).sort((a, b) => b[1] - a[1]);
+    const rq = d.requests || {}, sc = d.scripts || {};
+    $('discovered').innerHTML = `<div class="dim" style="margin-top:10px">${n(d.files)} sessions (${n(d.unreadable)} unreadable), ${n(d.outputs)} tool outputs, ${n(d.output_tokens)} tokens; ${n(d.unrecognised_tokens)} of them in outputs no rule changes. Requests per session: median ${n(rq.median)}, most ${n(rq.max)}. Code-mode scripts: ${n(sc.scripts)} (${n(sc.single_exec)} ran a single command).</div>
+      <div class="sub"><h3>Tokens each rule would remove</h3><div class="scroll"><table id="d_rules"></table></div></div>
+      <div class="sub"><h3>Command families, largest output first</h3><div class="scroll"><table id="d_families"></table></div></div>
+      <div class="sub"><h3>Commands corrected after a usage error</h3><div class="scroll"><table id="d_corrected"></table></div></div>`;
+    table('d_rules', ['Rule', '#Tokens'], rules.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="n">${n(v)}</td></tr>`), 'No rule would change anything.');
+    table('d_families', ['Family', '#Outputs', '#Tokens', '#Rules would remove', '#No rule'], (d.families || []).slice(0, 25).map(f =>
+      `<tr><td class="mono">${esc(f.family)}</td><td class="n">${n(f.outputs)}</td><td class="n">${n(f.output_tokens)}</td><td class="n">${n(Object.values(f.by_rule || {}).reduce((a, b) => a + b, 0))}</td><td class="n">${n(f.unrecognised_tokens)}</td></tr>`), 'No tool output found.');
+    table('d_corrected', ['Wrong', 'Right', 'Said', '#Times'], (d.corrected || []).slice(0, 25).map(c =>
+      `<tr><td class="mono">${esc(c.wrong)}</td><td class="mono">${esc(c.right)}</td><td>${esc(c.class)}</td><td class="n">${n(c.count)}</td></tr>`), 'None found.');
+  } catch (e) { $('discovered').innerHTML = `<div class="bad">${esc(e.message)}</div>`; }
+  $('discover').disabled = false;
+};
+
+// ---- tabs, dialogs and the session drawer ---------------------------------
+let shownSessions = [], shownPrompts = [];
+function showTab(name) {
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('on', p.id === 'p_' + name));
+  try { localStorage.setItem('argus_tab', name); } catch (e) {}
+}
+$('tabs').onclick = e => { const b = e.target.closest('button[data-tab]'); if (b) showTab(b.dataset.tab); };
+let firstTab = 'sessions';
+try { firstTab = localStorage.getItem('argus_tab') || localStorage.getItem('lge_tab') || 'sessions'; } catch (e) {}
+if (!document.getElementById('p_' + firstTab)) firstTab = 'sessions';
+showTab(firstTab);
+$('open_settings').onclick = () => $('settings_dialog').showModal();
+$('open_connect').onclick = () => $('connect_dialog').showModal();
+document.querySelectorAll('dialog').forEach(d => {
+  d.addEventListener('click', e => { if (e.target === d || e.target.closest('[data-close]')) d.close(); });
+});
+const closeDrawer = () => { $('drawer').classList.remove('open'); $('drawer').setAttribute('aria-hidden', 'true'); };
+$('drawer_close').onclick = closeDrawer;
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+const LABELS = { id: 'Conversation', task: 'Task', model: 'Model', repo: 'Folder', mode: 'Mode', requests: 'Requests',
+  mean_input_tokens: 'Input per request', input_tokens: 'Input tokens', cached_input_tokens: 'Cached input tokens',
+  output_tokens: 'Output tokens', reasoning_tokens: 'Reasoning tokens', removed_tokens_sent: 'Kept out (all requests)',
+  added_tokens_sent: 'Added (all requests)', net_tokens: 'Net', net_share: 'Net share', started_at: 'Started', finished_at: 'Last request' };
+function kvValue(k, v) {
+  if (v == null || v === '') return '–';
+  if (k.endsWith('_at')) return esc(when(v));
+  if (k === 'net_share') return rate(v);
+  if (typeof v === 'number') return n(v);
+  if (typeof v === 'object') return `<span class="mono">${esc(JSON.stringify(v))}</span>`;
+  return esc(k === 'task' ? clean_task(v) : v);
+}
+async function openSession(x) {
+  $('drawer_title').textContent = clean_task(x.task) || '(no typed message)';
+  const keys = Object.keys(x);
+  const first = Object.keys(LABELS).filter(k => k in x);
+  const rest = keys.filter(k => !(k in LABELS));
+  const rows = first.concat(rest).map(k => `<tr><td>${esc(LABELS[k] || k.replace(/_/g, ' '))}</td><td class="${typeof x[k] === 'number' ? 'n' : ''}">${kvValue(k, x[k])}</td></tr>`).join('');
+  $('drawer_body').innerHTML = `<table class="kv">${rows}</table><div><h3 class="dim" style="font-size:12px;margin:0 0 6px">Requests</h3><div id="drawer_requests" class="dim">Loading…</div></div>`;
+  $('drawer').classList.add('open'); $('drawer').setAttribute('aria-hidden', 'false');
+  try {
+    const r = await api('sessions/' + encodeURIComponent(x.id) + '/requests');
+    const list = r.requests || [];
+    if (!list.length) { $('drawer_requests').textContent = 'No request trace is kept for this conversation.'; return; }
+    const cols = Object.keys(list[0]).filter(k => typeof list[0][k] !== 'object');
+    $('drawer_requests').innerHTML = `<div class="scroll"><table><tr>${cols.map(c => `<th>${esc(c.replace(/_/g, ' '))}</th>`).join('')}</tr>` +
+      list.map(q => `<tr>${cols.map(c => `<td class="${typeof q[c] === 'number' ? 'n' : ''}">${typeof q[c] === 'number' ? n(q[c]) : esc(q[c])}</td>`).join('')}</tr>`).join('') + '</table></div>';
+  } catch (err) { $('drawer_requests').textContent = err.message; }
+}
+$('prompts').onclick = e => {
+  const r = e.target.closest('tr[data-p]'); const p = r && shownPrompts[+r.dataset.p];
+  if (!p) return;
+  $('drawer_title').textContent = 'Prompt (' + p.kind + ')';
+  $('drawer_body').innerHTML = `<div><h3 class="dim" style="font-size:12px;margin:0 0 6px">You typed</h3><pre class="wrap mono">${esc(p.original)}</pre></div><div><h3 class="dim" style="font-size:12px;margin:0 0 6px">Sent to the model</h3><pre class="wrap mono">${esc(p.sent)}</pre></div><div class="dim">${esc(when(p.at))}</div>`;
+  $('drawer').classList.add('open'); $('drawer').setAttribute('aria-hidden', 'false');
+};
+$('sessions').onclick = e => { const r = e.target.closest('tr[data-i]'); if (r && shownSessions[+r.dataset.i]) openSession(shownSessions[+r.dataset.i]); };
+$('prune_save').onclick = async () => {
+  const v = Math.max(0, Math.round(Number($('prune_graphs_days').value) || 0));
+  try { await api('settings', 'POST', { prune_graphs_days: v }); say(v ? `Unused graphs are deleted every day after ${v} days.` : 'Unused graphs are kept.'); refresh(); } catch (err) { say(err.message, 'bad'); }
+};
+$('prune_now').onclick = async () => {
+  const days = Math.max(1, Math.round(Number($('prune_graphs_days').value) || 14));
+  if (!confirm(`Delete every graph that is not a listed folder and was not used for ${days} days (or whose folder is gone)? The facts learned in them go too. This cannot be undone.`)) return;
+  try { const r = await api('graphs/prune', 'POST', { days }); say(`Deleted ${r.deleted.length} graph(s), ${(r.bytes / 1048576).toFixed(0)} MB.`); refresh(); } catch (err) { say(err.message, 'bad'); }
+};
+refresh(); setInterval(refresh, 3000);
+</script>
+</body>
+</html>

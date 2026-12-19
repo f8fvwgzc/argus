@@ -1,0 +1,11 @@
+{
+ "worktree": "/Users/dev/src/argus-demo",
+ "branch": "main",
+ "base": "dd43186d84cb2a94322d06bb4aa6a95514dde3d7",
+ "base_ref": "origin/main",
+ "head": "dd43186d84cb2a94322d06bb4aa6a95514dde3d7",
+ "snapshot": null,
+ "dirty": 0,
+ "commits": [],
+ "files": []
+}

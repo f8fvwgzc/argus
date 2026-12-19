@@ -1,11 +1,11 @@
-# token-reasoner
+# Argus
 
-token-reasoner (command name `lge`, the Local Graph Intelligence Engine) sits between your
+Argus (command name `argus`) sits between your
 coding agent and the model. It builds a graph of your code, and
 uses it to send the model less text for the same work:
 
 ```
-Codex (desktop app or CLI)  ──►  lge on 127.0.0.1:8787  ──►  OpenAI
+Codex (desktop app or CLI)  ──►  argus on 127.0.0.1:8787  ──►  OpenAI
                                   │
                                   ├─ code graph of your repositories (LadybugDB)
                                   ├─ long-term project memory
@@ -15,11 +15,31 @@ Codex (desktop app or CLI)  ──►  lge on 127.0.0.1:8787  ──►  OpenAI
 - The model stays what you chose, and so does the reasoning level unless you switch on
   `router_apply` (off by default), which can only lower it for small tasks.
 - Your login stays as it is. Credentials pass through and are never stored.
-- If anything goes wrong inside lge, the original request is sent unchanged.
-- Everything runs on your machine. One Rust binary, one embedded database.
+- If anything goes wrong inside Argus, the original request is sent unchanged.
+- Argus, its graph and its memory run on your machine: one Rust binary, one embedded
+  database. The code a model needs goes to the provider you chose.
+- **Argus.app** (new in 0.1.0, optional): a native macOS menu-bar app with the page's
+  numbers, every Codex project on the Mac (sessions, worktrees, branches), running sessions
+  as they work, an issue board per project that plans and works with Codex or Claude, a code
+  review agent, and start, stop, connect and update buttons. See
+  [docs/DESKTOP.md](docs/DESKTOP.md).
+
+**Install on a Mac** (Apple silicon, macOS 13.3 or later): download the `.dmg` of the
+[latest release](https://github.com/f8fvwgzc/argus/releases/latest), drag Argus to
+Applications, open it and follow "Set up Argus". Nothing else is needed, neither Homebrew nor
+Rust: [section 2](#2-install-on-macos). Product page: <https://f8fvwgzc.github.io/>.
+
+**Renamed in 0.1.0.** Argus was called lge (token-reasoner, the Local Graph Intelligence
+Engine) before. The old names keep working until at least 0.4.0: the `lge` command (a link
+to `argus` that prints a one-line notice), the `LGE_*` environment variables, the
+`/lge/api/` page API, a repository's `.lge` folder and `lge.toml`. The daemon's data
+folder `~/.lge` moves to `~/.argus` the first time `argus serve` (or `argus migrate`) starts
+while nothing else uses it, and a link stays at `~/.lge`. Conversations started before the
+update keep their `lge:` notes and `<lge_context>` packs byte for byte, so their prompt cache
+holds. See CHANGELOG.md.
 
 No saving is claimed here: the page shows the real token counts of your own sessions,
-and two ways of measuring a difference are built in: `lge ab` runs your own tasks with lge
+and two ways of measuring a difference are built in: `argus ab` runs your own tasks with Argus
 off and on, and a holdout share of conversations runs with every rule measured but not
 applied.
 
@@ -27,17 +47,17 @@ What v0.0.6 adds (details in [CHANGELOG.md](CHANGELOG.md) and [docs/PROXY.md](do
 
 - **A pack is read from what you asked.** When Codex puts context before your text
   (`## My request for Codex:`), the task, the router and a new pack use the request, not
-  the context; what lge sends for earlier messages stays the same bytes.
+  the context; what Argus sends for earlier messages stays the same bytes.
 - **Fewer wrong numbers.** `read_delta` measures a narrower re-read against its own lines;
   the skeleton shadow counts a file once; the "Never called" table sees tools called from
   inside `exec` scripts; a cold restart is judged on idle time before the request; a long
   session is no longer hidden by hundreds of background sessions; the cards say what they
   count; Codex's own folders under its home are never indexed; compressed (`.zst`)
   rollouts are imported.
-- **New measurements.** Scripts lge could not read, the approval reviewer's shareable
+- **New measurements.** Scripts Argus could not read, the approval reviewer's shareable
   prefix, packs lost to the limit or a missing graph, graph sizes (with a confirmed delete),
   cached input of background labels, and advice for turning tool groups off.
-- **`lge usage compact-whatif`**, and a page block: what a different Codex compaction limit
+- **`argus usage compact-whatif`**, and a page block: what a different Codex compaction limit
   would have cost, replayed from your rollouts. An estimate only.
 
 What v0.0.5 added (details in [CHANGELOG.md](CHANGELOG.md) and [docs/PROXY.md](docs/PROXY.md)):
@@ -46,7 +66,7 @@ What v0.0.5 added (details in [CHANGELOG.md](CHANGELOG.md) and [docs/PROXY.md](d
   stored by older versions (told by Codex's own prompts) count as background ones; a
   session recorded before v0.0.2 shows "–" for its requests instead of 0; the holdout
   comparison takes only sessions placed in an arm at random and says how many it left
-  out; the sessions of an `lge ab` run are listed but kept out of the cards; the packs
+  out; the sessions of an `argus ab` run are listed but kept out of the cards; the packs
   line tells "no room" from "too large"; compactions are counted with their input
   tokens; and the long-session note says when each session last ran.
 - **Codex's background requests leave your folders alone.** They never add a folder to
@@ -55,7 +75,7 @@ What v0.0.5 added (details in [CHANGELOG.md](CHANGELOG.md) and [docs/PROXY.md](d
 - **Packs.** A pack no longer repeats the message it follows; a follow-up too large with
   4 starting points is built with fewer; and each pack's text is kept, so a restart sends
   the same bytes whatever changed in the graph.
-- **Effort lowering fixed** (`router_apply`, off by default): decided only when lge sees a
+- **Effort lowering fixed** (`router_apply`, off by default): decided only when Argus sees a
   conversation from its start, from the first 4,000 characters of its first message,
   stored at once, the same for a compaction's request, and back to your effort after a
   refusal on any request.
@@ -69,8 +89,8 @@ What v0.0.4 added:
   effort is only ever lowered, decided once on a conversation's first request and kept
   for all of it (a restart included), and never changed for held-out or background
   sessions. If the provider refuses the request, the conversation goes back to your
-  effort. No saving or quality effect is measured yet; the holdout arm and `lge ab`
-  measure the effort only together with the rest of lge's changes.
+  effort. No saving or quality effect is measured yet; the holdout arm and `argus ab`
+  measure the effort only together with the rest of Argus's changes.
 - **Tests that pass on Linux and as root**: the A/B preflight test accepts dash's
   `not found`, and the read-only-folder test is skipped where root can delete it.
 
@@ -101,20 +121,20 @@ What v0.0.2 added:
   changed in between returns its output whole.
 - **Measurement.** A recovery rate per rule (a rule whose cuts are fetched back too often
   moves to shadow by itself), a holdout arm, a prompt-cache monitor, the fixed prefix of
-  every request and the tools never called, and `lge usage discover` to replay your past
+  every request and the tools never called, and `argus usage discover` to replay your past
   Codex sessions through every rule.
 - **Codex.** Code-mode scripts with several commands, exec results printed as JSON, RTK's
   output recognised, and one retry without the new rewrites when the provider refuses a
   request.
-- **Tools.** `lge init --terse` (an opt-in terse-replies skill), `lge init --batch`, and
-  `lge ab --variant`, `--resume`, a preflight, traces and bootstrap intervals.
+- **Tools.** `argus init --terse` (an opt-in terse-replies skill), `argus init --batch`, and
+  `argus ab --variant`, `--resume`, a preflight, traces and bootstrap intervals.
 
 ---
 
 ## Contents
 
 1. [Install with one prompt (for AI agents)](#1-install-with-one-prompt-for-ai-agents)
-2. [Install by hand on macOS](#2-install-by-hand-on-macos)
+2. [Install on macOS](#2-install-on-macos)
 3. [Install with Docker](#3-install-with-docker)
 4. [Connect your agent](#4-connect-your-agent)
 5. [Use it](#5-use-it)
@@ -133,9 +153,9 @@ Paste this into Codex, Qwen Code, Claude Code or any agent that can run shell co
 your Mac:
 
 ```text
-Install token-reasoner (lge) on this Mac and connect Codex to it.
+Install Argus on this Mac and connect Codex to it.
 Follow the "Instructions for agents" section of
-https://github.com/f8fvwgzc/token-reasoner/blob/main/README.md exactly.
+https://github.com/f8fvwgzc/argus/blob/main/README.md exactly.
 Do not improvise other steps. When done, show me the page URL and the last lines of
 the install output.
 ```
@@ -151,19 +171,19 @@ Run these steps in order. Stop and report if a step fails; do not work around it
    confirm), wait for them, then continue.
 3. **Get the code.**
    ```bash
-   git clone https://github.com/f8fvwgzc/token-reasoner.git ~/token-reasoner
-   cd ~/token-reasoner
+   git clone https://github.com/f8fvwgzc/argus.git ~/argus
+   cd ~/argus
    ```
-   If `~/token-reasoner` already exists, run `git -C ~/token-reasoner pull` instead.
+   If `~/argus` already exists, run `git -C ~/argus pull` instead.
 4. **Run the installer.**
    ```bash
    scripts/install-macos.sh --connect-codex
    ```
-   It installs Rust and OpenSSL 3 (through Homebrew) if missing, builds lge (a few minutes the first time), copies it to
-   `~/.local/bin/lge`, starts the daemon on `127.0.0.1:8787`, adds one line to
-   `~/.codex/config.toml` (backup in `~/.codex/config.toml.before-lge`), and registers the
+   It installs Rust and OpenSSL 3 (through Homebrew) if missing, builds Argus (a few minutes the first time), copies it to
+   `~/.local/bin/argus`, starts the daemon on `127.0.0.1:8787`, adds one line to
+   `~/.codex/config.toml` (backup in `~/.codex/config.toml.before-argus`), and registers the
    graph tools with Codex.
-   - Add `--autostart` only if the user asked for lge to start at login.
+   - Add `--autostart` only if the user asked for Argus to start at login.
    - If it reports that port 8787 is in use (another proxy such as Headroom), ask the user
      whether to stop that program or to use `--port 8788`.
    - If it reports that `openai_base_url` is already set to something else, ask the user
@@ -172,38 +192,74 @@ Run these steps in order. Stop and report if a step fails; do not work around it
    ```bash
    curl -s http://127.0.0.1:8787/health
    ```
-   must print `{"ok":true}`. `head -3 ~/.codex/config.toml` must show
+   must print a line that starts with `{"ok":true`. `head -3 ~/.codex/config.toml` must show
    `openai_base_url = "http://127.0.0.1:8787/v1"`.
 6. **Report** to the user: the page URL `http://127.0.0.1:8787`, that the change is undone
-   with `~/token-reasoner/scripts/install-macos.sh --uninstall`, and that lge stops at logout
+   with `~/argus/scripts/install-macos.sh --uninstall`, and that Argus stops at logout
    unless `--autostart` was used.
 
-The installer is safe to run again. It changes nothing outside `~/.local/bin/lge`,
-`~/.lge`, `~/.codex/config.toml` (one line plus the `local_graph` tool entry) and, with
-`--autostart`, `~/Library/LaunchAgents/dev.lge.daemon.plist`.
+The installer is safe to run again. It changes nothing outside `~/.local/bin/argus` (and
+the `lge` link beside it), `~/.argus` (and `~/.lge`, which it moves there),
+`~/.codex/config.toml` (one line plus the `local_graph` tool entry) and, with
+`--autostart`, `~/Library/LaunchAgents/io.github.f8fvwgzc.argus.daemon.plist` (the
+LaunchAgent of an install before the rename, `dev.lge.daemon`, is removed).
 
 ---
 
-## 2. Install by hand on macOS
+## 2. Install on macOS
 
-Requirements: macOS on Apple silicon or Intel, the Xcode Command Line Tools
-(`xcode-select --install`), Rust 1.88 or later (`curl https://sh.rustup.rs -sSf | sh`), and
+### From the disk image
+
+Requirements: macOS 13.3 or later on Apple silicon.
+
+1. Download `Argus-<version>-arm64.dmg` from the
+   [releases](https://github.com/f8fvwgzc/argus/releases), open it, drag Argus to Applications
+   and eject the image.
+2. Open Argus. macOS refuses the first start, because the app is not signed by Apple: choose
+   **Done**, go to System Settings > Privacy & Security, choose **Open Anyway** next to the message
+   about Argus, and confirm.
+3. The window shows **Set up Argus**. Nothing is installed or changed before you press a button:
+   - **Install the engine** copies `argus` to `~/.local/bin`, starts it on `127.0.0.1:8787` and
+     at every login, and moves the data of an install from before the rename.
+   - **Connect Codex** shows the lines it adds to `~/.codex/config.toml`, and keeps a backup.
+   - **Connect your AI** opens the settings of the AI providers: your own Codex or Claude with the
+     sign-in they have, or the OpenAI or Anthropic API with your key. Add a model and press **Make
+     default** on the one that should do the work.
+4. Write the first issue: open the Board (⌘4), choose a project, press **+** in Todo, type a title,
+   Enter, and click the card. Ask about it, let the model make a plan, then press **Start work**.
+
+[docs/DESKTOP.md](docs/DESKTOP.md#1-install) has the same steps in more detail.
+
+A newer app, or one with another build of the same version, offers to update the engine the same
+way; whether it starts at login stays as you have it. An installed engine that is newer than the
+app's is left alone. From a terminal, the same is
+`/Applications/Argus.app/Contents/Helpers/argus install` (`--no-login-item` to not add the start
+at login).
+
+### From source
+
+Requirements: macOS 13.3 or later on Apple silicon or Intel, the Xcode Command Line Tools
+(`xcode-select --install`), Rust 1.94.1 or later (`curl https://sh.rustup.rs -sSf | sh`), and
 OpenSSL 3 (`brew install openssl@3`).
 
 ```bash
-git clone https://github.com/f8fvwgzc/token-reasoner.git ~/token-reasoner
-cd ~/token-reasoner
+git clone https://github.com/f8fvwgzc/argus.git ~/argus
+cd ~/argus
 scripts/install-macos.sh --connect-codex --autostart
 ```
+
+Add `--desktop` to also build the menu-bar app from `desktop/` and install it as
+`~/Applications/Argus.app` (it pins its own Rust version, which the script installs with
+rustup). The app's guide: [docs/DESKTOP.md](docs/DESKTOP.md).
 
 Or every step yourself:
 
 ```bash
 export OPENSSL_DIR="$(brew --prefix openssl@3)"   # LadybugDB links against OpenSSL 3, not 4
-cargo build --release -p lge-cli         # downloads the prebuilt LadybugDB library
-cp target/release/lge ~/.local/bin/lge   # any folder on your PATH
-lge --db ~/.lge/setup/graph.lbug setup   # full-text search extension, once
-lge serve                                # 127.0.0.1:8787, data in ~/.lge
+cargo build --release -p argus-cli         # downloads the prebuilt LadybugDB library
+cp target/release/argus ~/.local/bin/argus   # any folder on your PATH
+argus --db ~/.argus/setup/graph.lbug setup   # full-text search extension, once
+argus serve                                # 127.0.0.1:8787, data in ~/.argus
 ```
 
 The build downloads LadybugDB 0.22.3 from its GitHub releases (the version is pinned in
@@ -216,16 +272,18 @@ The build downloads LadybugDB 0.22.3 from its GitHub releases (the version is pi
 The same layout as a Headroom container: one container, the page and proxy on port 8787.
 
 ```bash
-git clone https://github.com/f8fvwgzc/token-reasoner.git ~/token-reasoner
-cd ~/token-reasoner
-export LGE_WORKSPACE=$HOME/code     # the folder that holds your repositories
+git clone https://github.com/f8fvwgzc/argus.git ~/argus
+cd ~/argus
+export ARGUS_WORKSPACE=$HOME/code     # the folder that holds your repositories
 docker compose up -d --build
 ```
 
 - Your workspace is mounted read-only at the same path it has on the Mac, so the paths
-  Codex reports are the paths lge reads.
+  Codex reports are the paths Argus reads.
 - `~/.codex` is mounted read-only, for the "import past sessions" button.
-- Graphs and the usage log live in the `lge-data` volume.
+- Graphs and the usage log live in the `lge-data` volume (its name from before the rename,
+  kept so an update finds them). Updating from a version before 0.1.0, run
+  `docker compose up -d --build --remove-orphans` once, so the old `lge` container goes.
 - The image needs about 3 GB of free space in Docker Desktop to build.
 
 Then connect Codex as in the next section.
@@ -249,26 +307,26 @@ key keep working. Remove the line to stop. Optional, the graph tools for the age
 codex mcp add local_graph --url http://127.0.0.1:8787/mcp
 ```
 
-### The AGENTS.md rule and the terse-replies skill (`lge init`)
+### The AGENTS.md rule and the terse-replies skill (`argus init`)
 
-`lge init` prints what connects a repository to Codex; with `--write` it puts the lge block
-into the repository's `AGENTS.md` (replacing an earlier lge block, keeping everything
-outside lge's markers byte for byte). The block tells the agent to ask the graph first,
-and that a line starting with `lge:` says what was left out and how to get it back.
+`argus init` prints what connects a repository to Codex; with `--write` it puts the Argus block
+into the repository's `AGENTS.md` (replacing an earlier Argus block, keeping everything
+outside Argus's markers byte for byte). The block tells the agent to ask the graph first,
+and that a line starting with `argus:` says what was left out and how to get it back.
 
 ```bash
-lge init --write                 # the lge block in AGENTS.md
-lge init --write --batch         # with one more line: batch related read-only commands into one exec script
-lge init --terse                 # the terse-replies skill in .agents/skills/terse-replies/SKILL.md
-lge init --terse --global        # the same skill in ~/.agents/skills, for every repository
-lge init --terse=always --write  # the skill, and a short section in AGENTS.md so every reply is short
-lge init --terse=off             # removes the skill and the section, where lge wrote them
+argus init --write                 # the argus block in AGENTS.md
+argus init --write --batch         # with one more line: batch related read-only commands into one exec script
+argus init --terse                 # the terse-replies skill in .agents/skills/terse-replies/SKILL.md
+argus init --terse --global        # the same skill in ~/.agents/skills, for every repository
+argus init --terse=always --write  # the skill, and a short section in AGENTS.md so every reply is short
+argus init --terse=off             # removes the skill and the section, where argus wrote them
 ```
 
 The batch line and the terse-replies skill are opt-in and unmeasured: compare with
-`lge ab --variant batch` and `--variant terse` before keeping them. A skill file lge did not
+`argus ab --variant batch` and `--variant terse` before keeping them. A skill file Argus did not
 write is never overwritten or removed. Codex's own `model_verbosity` setting also changes
-how long its replies are; lge never sets it.
+how long its replies are; Argus never sets it.
 
 ### Other agents (Qwen Code, Claude Code, Cursor, ...)
 
@@ -277,9 +335,9 @@ use other APIs get the graph through MCP or the command line instead:
 
 | Agent | How |
 |---|---|
-| Any MCP client | Add the HTTP MCP server `http://127.0.0.1:8787/mcp` (or the stdio server `lge mcp`, started in the repository) |
-| Any agent with a shell | `lge pack "<task>"` prints the evidence pack for a task; `lge impact <symbol>` the change impact |
-| Another provider that speaks the Responses API | Start the daemon with `LGE_UPSTREAM_API=https://your-provider/v1` and point the agent's base URL at `http://127.0.0.1:8787/v1` |
+| Any MCP client | Add the HTTP MCP server `http://127.0.0.1:8787/mcp` (or the stdio server `argus mcp`, started in the repository) |
+| Any agent with a shell | `argus pack "<task>"` prints the evidence pack for a task; `argus impact <symbol>` the change impact |
+| Another provider that speaks the Responses API | Start the daemon with `ARGUS_UPSTREAM_API=https://your-provider/v1` and point the agent's base URL at `http://127.0.0.1:8787/v1` |
 
 Tools the agent gets over MCP:
 
@@ -290,6 +348,8 @@ Tools the agent gets over MCP:
 | `trace_execution_flow` | The call path from or to a symbol or endpoint, across services and queues |
 | `find_dependencies` | The direct edges of a symbol, file, service, endpoint, table or queue |
 | `get_relevant_source` | The exact source of symbols or a line range, never sent twice in one session |
+| `get_file_outline` | A file's symbols with line ranges and signatures, without the whole file |
+| `search_symbols` | Symbols whose name matches a word or part of a name, with file and lines |
 | `get_architecture_context` | Services and what connects them |
 | `recall_memory` | Decisions, conventions and facts from earlier sessions |
 | `retain_memory` | Store one fact for later sessions |
@@ -299,7 +359,7 @@ Tools the agent gets over MCP:
 ## 5. Use it
 
 1. Open **http://127.0.0.1:8787**.
-2. Add the folders of your projects, or just start Codex in a git repository: lge indexes
+2. Add the folders of your projects, or just start Codex in a git repository: Argus indexes
    it the first time Codex works there.
 3. Use Codex as usual.
 
@@ -308,11 +368,11 @@ stored session; "Removed from tool output" and "Graph context added" cover the
 conversations live in this daemon since it started, each change counted once (the cards
 "Kept out of requests" and "Packs sent" give the stored totals, on every request that
 carried them). The page shows, per session: requests and input tokens per request, input tokens, the
-share that was cached, output and reasoning tokens, what lge removed from tool output,
-what graph context it added, and the tokens not sent over every request net of lge's own
+share that was cached, output and reasoning tokens, what Argus removed from tool output,
+what graph context it added, and the tokens not sent over every request net of Argus's own
 packs. Codex's background requests (the approval reviewer, reviews, task titles and
 recaps, memory) are tagged, get no pack and are counted by label with their input
-tokens; sessions of an `lge ab` run are tagged with their arm and kept out of the cards.
+tokens; sessions of an `argus ab` run are tagged with their arm and kept out of the cards.
 A session recorded before v0.0.2 shows "–" for its requests. Under the table, a line
 counts the packs (added, already known, not added for lack of room or as too large for a
 follow-up, retired after the history was rewritten), and a note names the sessions that
@@ -323,7 +383,7 @@ re-send a very large input on every request, with when each last ran. Below that
   and the skeleton counts by language and file size;
 - **Holdout**: the share of new conversations held out, and the comparison of the two arms
   over the sessions placed in an arm at random (started while the share was above 0);
-- **Prompt cache**: cache breaks caused by lge (a bug), breaks caused by Codex changing its
+- **Prompt cache**: cache breaks caused by Argus (a bug), breaks caused by Codex changing its
   own history, what changed at each break (a compaction, an image, an edited message, ...)
   and how much input was not read from the cache then, and cold restarts after an idle gap;
 - **Fixed prefix**: what Codex sends at the start of every request, by tool group, and the
@@ -336,13 +396,13 @@ re-send a very large input on every request, with when each last ran. Below that
 
 **Long sessions.** Every request re-sends the whole conversation, so a long session costs
 its input again on every request. The page names the sessions (background ones and
-`lge ab` runs aside) with at least 50 requests and more than 150,000 input tokens per
+`argus ab` runs aside) with at least 50 requests and more than 150,000 input tokens per
 request on average, the latest first, with when each last ran. What to do about it is
-your choice; lge only reports it and never edits Codex's configuration.
-`lge usage compact-whatif [--days 30] [--limits 100000,150000,200000] [--session <id>] [--json] [--explain]`,
+your choice; Argus only reports it and never edits Codex's configuration.
+`argus usage compact-whatif [--days 30] [--limits 100000,150000,200000] [--session <id>] [--json] [--explain]`,
 and the collapsed "What if Codex compacted sooner?" block on the page, replay the long sessions of
 `~/.codex` at other limits: an estimate, never a measured saving (see docs/PROXY.md).
-`lge usage trim-whatif [--days 30] [--session <id>] [--json]` replays the same sessions as if lge
+`argus usage trim-whatif [--days 30] [--session <id>] [--json]` replays the same sessions as if Argus
 stubbed old, bulky tool outputs once the input passed a threshold: also an estimate, nothing is trimmed.
 Two options:
 
@@ -365,23 +425,23 @@ repositories) and for a folder inside a repository nested below the folder you a
 because `rg` reads `.gitignore` only inside a git repository and only up to the nearest
 repository root, while it reads `.ignore` everywhere. Nothing is wrong when the warning
 shows: it only points at search output that could be smaller, and a folder you need
-searched should stay as it is. `lge index` prints the same warning.
+searched should stay as it is. `argus index` prints the same warning.
 
-Every model request also leaves one line in `~/.lge/serve.log`, without any content:
+Every model request also leaves one line in `~/.argus/serve.log`, without any content:
 
 ```
-lge: POST /v1/responses 200 | zstd 23075B read -> 65089B | | usage in 13143 (cached 6144) out 5 (reasoning 0)
+argus: POST /v1/responses 200 | zstd 23075B read -> 65089B | | usage in 13143 (cached 6144) out 5 (reasoning 0)
 ```
 
 **Sharing a report.** To show someone what the page shows, do not copy the page: run
 
 ```bash
-lge report                                   # every section of the page as plain text
-lge report --redact                          # the same, safe to share beyond your own chat
-lge report --json --out lge-report.json      # the status JSON, for a script or a bug report
+argus report                                   # every section of the page as plain text
+argus report --redact                          # the same, safe to share beyond your own chat
+argus report --json --out argus-report.json    # the status JSON, for a script or a bug report
 ```
 
-`lge report` reads the running daemon (`--url`, default `http://127.0.0.1:8787`), works with
+`argus report` reads the running daemon (`--url`, default `http://127.0.0.1:8787`), works with
 older daemons too (sections they do not have are left out), and shows the 25 sessions with
 the most input (`--sessions N`). `--redact` replaces each session's task with a label
 (`session 1`, `session 2`, ... in the table's order, the same in every section) and every
@@ -391,27 +451,27 @@ Read the output before you post it: names of MCP servers and tools stay as they 
 Commands, for scripts and other agents:
 
 ```bash
-lge index                       # index the repository you are in
-lge pack "create_order must validate the payload"   # evidence pack for a task
-lge impact create_order         # what a change affects
-lge trace "POST /api/orders"    # execution flow across services
-lge arch                        # services, endpoints, queues, tables
-lge memory retain "Tokens expire after 15 minutes" --kind decision --key auth.token-expiry
-lge memory recall "token expiry"
-lge usage report                # tokens per task
-lge usage discover              # past Codex sessions through every rule (reads only)
-lge usage compact-whatif        # what a lower compaction limit would cost: an estimate (reads only)
-lge usage trim-whatif           # what stubbing old tool outputs would save: an estimate (reads only)
-lge report --redact             # the daemon's page as plain text, safe to share
-lge check                       # lint, types, tests: failures only
-lge ab tasks.toml               # A/B: each task with lge off and on (spends tokens)
-lge init --write                # the AGENTS.md rule; --terse, --batch: see section 4
+argus index                       # index the repository you are in
+argus pack "create_order must validate the payload"   # evidence pack for a task
+argus impact create_order         # what a change affects
+argus trace "POST /api/orders"    # execution flow across services
+argus arch                        # services, endpoints, queues, tables
+argus memory retain "Tokens expire after 15 minutes" --kind decision --key auth.token-expiry
+argus memory recall "token expiry"
+argus usage report                # tokens per task
+argus usage discover              # past Codex sessions through every rule (reads only)
+argus usage compact-whatif        # what a lower compaction limit would cost: an estimate (reads only)
+argus usage trim-whatif           # what stubbing old tool outputs would save: an estimate (reads only)
+argus report --redact             # the daemon's page as plain text, safe to share
+argus check                       # lint, types, tests: failures only
+argus ab tasks.toml               # A/B: each task with argus off and on (spends tokens)
+argus init --write                # the AGENTS.md rule; --terse, --batch: see section 4
 ```
 
-`lge --help` lists everything.
+`argus --help` lists everything.
 
-To measure the saving on your own work, `lge ab tasks.toml` runs each task as one Codex
-session with lge's features off and one with them on, checks the result with the task's
+To measure the saving on your own work, `argus ab tasks.toml` runs each task as one Codex
+session with Argus's features off and one with them on, checks the result with the task's
 own command, and reports tokens, success and a verdict against the target: at least 25%
 lower median total tokens with no drop in success. Every session runs in its own
 temporary git worktree of the base commit (`HEAD`, resolved once at the start, unless
@@ -425,7 +485,7 @@ that off). On a managed machine: build against OpenSSL 3, not 4
 `check` commands, and keep checks fast and offline. The task file and the details are in
 [docs/AB.md](docs/AB.md).
 
-What else `lge ab` does:
+What else `argus ab` does:
 
 - **Preflight**, on by default: before any session, each task's setup and check run on a
   fresh copy of the base commit, and the run stops when a check already passes there or
@@ -437,12 +497,94 @@ What else `lge ab` does:
   note or sandbox unless `--force` is given).
 - **Traces**: the daemon's record of each session's requests is saved under `traces/`, and
   the report shows the context per request and the largest tool outputs.
-- **Variants**: `--variant features` (default: lge's features off against on),
+- **Variants**: `--variant features` (default: Argus's features off against on),
   `--variant terse` (AGENTS.md without against with the terse-replies section) and
-  `--variant batch` (the lge block without against with the batch line).
+  `--variant batch` (the Argus block without against with the batch line).
 - **Readings beside the verdict**: billed-equivalent tokens (`--weights IN,CACHED,OUT`,
   default `1,0.1,8`), a bootstrap interval of the median change clustered by task, the
   geometric mean of the per-task ratios, and tasks whose runs varied too much.
+
+### The desktop app (Argus.app)
+
+On macOS, Argus.app shows the same numbers without a browser: an eye icon in the menu bar
+opens a panel with the proxy's state (Start / Stop), the tokens kept out of requests today
+and your most active Codex projects; the main window has every tab of the page, Settings
+(proxy, start at login, Codex connection, updates, appearance) and a **Projects** view:
+
+- every Codex project on the Mac, with a live state dot (working, waiting for you, finished);
+- per project: its Codex sessions with a timeline of each one (requests, commands with exit
+  codes, patches, token use), its worktrees and the Codex session that owns each, the commit
+  graph of its branches with Codex's commits marked, and a review of a worktree's work
+  against the default branch, file by file.
+
+Two more work with your projects:
+
+- **Board**: contexts and issues in columns. Discuss an issue with Codex, Claude or a model over
+  an API, let it write a plan, and let Codex or Claude work in a git worktree of that issue.
+  It stays one conversation when you change the model: every model gets the same brief from the
+  graph and the memory, and what it did is remembered for the next one. Argus never commits,
+  merges or pushes.
+- **Code review**: one agent, part of Argus, that reviews a pull request, two branches, two
+  commits or a worktree through the code graph, across repositories, and answers questions
+  about it. It needs your own OpenAI or Anthropic API key, and posts to GitHub only when you
+  press Post.
+
+Settings > AI providers connects Codex, Claude, the OpenAI API and the Anthropic API, and decides
+which model does what: the one you choose for an issue or a review, else your rules by project,
+context, status and kind of work, else the default
+([docs/DESKTOP.md](docs/DESKTOP.md#ai-providers)).
+
+The app reads everything from the daemon on `127.0.0.1` and runs the `argus` commands below
+for start, stop, connect and update; quitting it leaves the proxy running. Install it with
+a release's `.dmg`, which also brings the `argus` command, or with
+`scripts/install-macos.sh --desktop` ([section 2](#2-install-on-macos)).
+Guide: [docs/DESKTOP.md](docs/DESKTOP.md). The Projects data is also served to any client:
+`GET /argus/api/projects`, `projects/<id>`, `…/commits`, `…/review`,
+`sessions/<id>/trace`, `live` and `usage/series` (contracts in
+[desktop/DESIGN.md](desktop/DESIGN.md), section 4).
+
+### Control from the command line
+
+The desktop app runs these commands too; each takes `--json` and then prints one JSON
+object (exit code 1 and `{"ok": false, "error": ...}` when it fails). `--port N` picks the
+daemon (default: the port in `ARGUS_DAEMON`, else the installed LaunchAgent's, else 8787).
+
+```bash
+argus daemon status             # running? version, process, start at login, log path
+argus daemon start              # through launchd when installed, else in the background
+argus daemon stop               # stops only an argus serve; another program on the port is left alone
+argus daemon restart            # keeps its --workspace folders
+argus daemon install            # start at login (LaunchAgent io.github.f8fvwgzc.argus.daemon)
+argus daemon uninstall          # no longer at login; a running daemon runs until logout
+argus daemon logs --lines 50    # the end of serve.log
+
+argus codex status              # does Codex send its requests through Argus?
+argus codex connect [--force]   # the two lines at the top of config.toml, and the graph tools
+argus codex disconnect          # removes exactly those lines (and the graph tools' address entry)
+
+argus install                   # put this very binary in place and start it; never a downgrade
+
+argus update check              # a newer release? and how it would be installed
+argus update apply              # install it, restart the daemon, roll back if it does not come up
+```
+
+`argus codex` edits `$CODEX_HOME/config.toml` (default `~/.codex`) in one atomic write,
+keeps its mode, and copies it once to `config.toml.before-argus` before the first change
+(an existing `config.toml.before-lge` is kept and used instead). Another `openai_base_url`
+is replaced only with `--force`; when no backup holds the file as it is then, it is copied once
+more (`config.toml.before-argus-2`, and so on).
+
+`argus update` asks GitHub for the latest release of `f8fvwgzc/argus` (the answer is
+cached with its ETag in `update.json` in the data folder). It installs the release's
+`argus-cli-v<version>-<arch>-apple-darwin.tar.gz` after checking its SHA-256, keeping the
+old binary as `argus.prev`; without such a file it builds the release tag in the checkout
+`scripts/install-macos.sh` was run from (recorded in `source_dir` in the data folder; set
+`"source_dir"` in `update.json` to use another), and refuses when that checkout has local
+changes. `scripts/release-macos.sh <tag>` builds and uploads those files.
+
+`argus install` is what the app from the `.dmg` runs: the old binary stays as `argus.prev`, and
+it comes back and is started again when the new one does not answer (a first install is undone).
+Only one install or update runs at a time.
 
 ---
 
@@ -457,17 +599,17 @@ test output. Each of these turns is sent again on every later turn of the conver
 ### One request, step by step
 
 1. **You ask Codex** for a fix, a feature or a change, in your own words.
-2. **lge refreshes the graph.** Files that changed since the last request (including the
+2. **Argus refreshes the graph.** Files that changed since the last request (including the
    ones Codex just edited) are parsed again and their edges resolved again, so the graph
    always matches the code on disk. Unchanged files cost nothing.
-3. **lge finds what your message is about** in the graph: symbols you named, then
+3. **Argus finds what your message is about** in the graph: symbols you named, then
    full-text search over names, split identifier words, signatures, docs and comments.
-4. **lge gathers the answer Codex would otherwise go looking for:** the files and line
+4. **Argus gathers the answer Codex would otherwise go looking for:** the files and line
    ranges, the source of the starting symbols, what they call, what calls them, the tests
    that cover them, the endpoints, queues and tables they reach, decisions remembered
    from earlier sessions, and the recent commits and merged pull requests that touched
    that code.
-5. **lge adds that to your message** as one short context block, under a token budget,
+5. **Argus adds that to your message** as one short context block, under a token budget,
    with the conclusions first ("the change starts at X, it affects Y, tests Z cover it").
 6. **Codex starts from the answer** instead of listing folders, grepping and reading
    whole files. Its later tool output (test runs, searches, repeated reads) is shortened
@@ -476,7 +618,7 @@ test output. Each of these turns is sent again on every later turn of the conver
 ### Codex code mode
 
 Current Codex models run their commands inside a small JavaScript script
-(`tools.exec_command({cmd: "rg -n ..."})`). lge reads the commands out of such a script and
+(`tools.exec_command({cmd: "rg -n ..."})`). Argus reads the commands out of such a script and
 shortens each printed output as it would a plain command's: one command, or several when
 each is awaited once at the top level and printed once with its own `text()` call, and
 exec results the script prints as JSON lines. The script itself is never changed. Anything
@@ -485,7 +627,7 @@ it cannot read with certainty is judged by its content or left alone.
 ### Why reasoning tokens drop too
 
 With `router_apply` off, the model and its reasoning level do not change, but the model reasons again on every
-turn, over everything in front of it. lge lowers that in four ways:
+turn, over everything in front of it. Argus lowers that in four ways:
 
 - **Fewer turns.** Every search or file read the context replaces is one round of
   reasoning that never happens.
@@ -497,13 +639,13 @@ turn, over everything in front of it. lge lowers that in four ways:
   context instead of being worked out again.
 
 How much this saves depends on the task; the page shows reasoning tokens per session next
-to your sessions from before lge, so you can see it on your own work.
+to your sessions from before Argus, so you can see it on your own work.
 
-### What lge does with each request
+### What Argus does with each request
 
-lge reads the request Codex sends, changes only what it understands, and forwards it:
+Argus reads the request Codex sends, changes only what it understands, and forwards it:
 
-| In the conversation | What lge sends instead | Rule, default |
+| In the conversation | What Argus sends instead | Rule, default |
 |---|---|---|
 | Output of a test, lint, type-check or build run | Every failure and every warning with its locations, or one line when it certainly passed | `check`, on. Formats it recognises: pytest, jest, vitest, cargo (and nextest), tsc, eslint, ruff, flake8, mypy, pyright, go, golangci-lint, Maven, Gradle, gcc, clang |
 | A search with 60 or more matching lines that make up at least half of the output | The matches capped (6 per file, 60 in all), the files the task is about first, every other line kept in place, and a line naming every file left out | `search_cap`, on. `rg`, `grep`, `git grep`, `ag`, also inside Codex's code-mode scripts |
@@ -515,18 +657,18 @@ lge reads the request Codex sends, changes only what it understands, and forward
 | Search matches of hundreds of characters (minified code) | 300 characters around the match, with the `sed -n` for the whole line | `line_clip`, measured in shadow |
 | Progress lines of installs, downloads and builds that exited 0 | The rest of the output, with lines about errors and warnings always kept | `noise`, measured in shadow |
 | A lock file read whole | Its package list | `lockfile`, measured in shadow |
-| A request you typed | The request in the template for its kind (`~/.lge/prompts`). Slash commands and requests over 6,000 characters go out as typed; a short reply only loses its filler words | Always; never for Codex's background requests |
+| A request you typed | The request in the template for its kind (`~/.argus/prompts`). Slash commands, requests over 6,000 characters and the board's own instructions go out as typed; a short reply only loses its filler words | Always; never for Codex's background requests |
 | A message you typed about the code | That, followed by the graph's context for it (600 tokens for a one-file question, up to 1,500 when the change spans files; the packs in one request share 3,000, and a later pack is at most 600 and only for a file nothing before it named) | "Add graph context", on. When it names a symbol or clearly matches one; never for Codex's background requests |
 | Anything else | Exactly the same bytes | Always |
 
 Never touched: the system prompt, tool definitions, reasoning, tool calls, patches, diffs,
-and any output lge cannot classify with certainty. Every `lge:` line says what was left out
+and any output Argus cannot classify with certainty. Every `argus:` line says what was left out
 and how to get it back, and running the same command again with nothing changed in between
-returns the output whole (so does `LGE_RAW=1 <command>`).
+returns the output whole (so does `ARGUS_RAW=1 <command>`).
 
 **Modes and measurement.** In `shadow` a rule runs and its would-be saving is counted, but
 the output is sent as it is; switch a rule to `on` on the page once its counts look right.
-For every item a lossy rule shortens, lge watches the next 3 tool calls (5 for a skeleton)
+For every item a lossy rule shortens, Argus watches the next 3 tool calls (5 for a skeleton)
 for a recovery: a re-run, a read of a range a marker named, a search of a file a note
 listed. A rule in `on` recovered more than 15% of the time over at least 200 items moves to
 shadow for new items by itself. With a holdout share above 0, that share of new
@@ -534,31 +676,36 @@ conversations runs every rule in shadow, and the page compares the two arms (the
 you type are enhanced in both).
 
 **Prompt caching.** The agent resends the whole conversation every turn, and the provider
-charges much less for the unchanged start of it. lge decides how to rewrite each item
+charges much less for the unchanged start of it. Argus decides how to rewrite each item
 once, then sends the same bytes for it on every later turn, whatever the settings say by
 then, so the cached start stays cached; the page's cache monitor checks this on every
 request. A pack is left out only from the point where Codex itself changed its history
 (a compaction, an edit, a rollback), where the cache cannot match anyway. A request in
 which nothing changed is forwarded byte for byte. If the provider refuses a rewritten
-request (400, 413 or 422), lge sends it once more without the rewrites first made in that
+request (400, 413 or 422), Argus sends it once more without the rewrites first made in that
 request.
 
 ### Privacy: what is written to disk
 
-lge runs on your machine; the daemon forwards requests only to the provider your agent
-already uses. Per conversation it stores token counts, the model name, the first message
+Argus runs on your machine; the daemon forwards your agent's requests only to the provider it
+already uses. The board and the code reviews of Argus.app send their questions, with the code they
+need, to the AI provider that does the work. Their issues, conversations and findings are in the
+daemon's database in `~/.argus`, and an API key you add is in `~/.argus/secrets.json`, readable only
+by you. Per conversation of your agent the daemon stores token counts, the model name, the first message
 you typed cut to 200 characters, the router's recommendation, counts per rule and of the
 cache monitor, two token totals, and a ledger of decisions made of hash prefixes, rule
-ids, pack sizes, hashes of the history up to each pack, the text of each pack lge
-added that is still in the conversation (lge's own text from the graph; in a conversation
+ids, pack sizes, hashes of the history up to each pack, the text of each pack Argus
+added that is still in the conversation (Argus's own text from the graph; in a conversation
 started before v0.0.5 it opens with the message you typed), and each request you typed as
-lge sent it, so that a restart sends the same bytes. A copy of a conversation (a fork, a
-side chat) stores those of the history it shares. No tool output is stored. Settings go to `daemon.json`, and `serve.log` gets
-one line per model request without any content.
+Argus sent it, so that a restart sends the same bytes. A copy of a conversation (a fork, a
+side chat) stores those of the history it shares. No tool output of these conversations is
+stored; the board and the review agent keep the start of each tool output in their own
+conversations. Settings go to `daemon.json`, and `serve.log` gets one line per model request
+without any content.
 Request traces, the replay of past sessions and the fixed-prefix report stay in memory.
-Credentials pass through and are never stored or logged. `lge usage discover` stores
+The credentials of your agent pass through and are never stored or logged. `argus usage discover` stores
 nothing unless you add `--retain`, which keeps corrected commands as facts in the
-repository's graph. `lge ab` writes `results.jsonl` (token counts, success, the end of a
+repository's graph. `argus ab` writes `results.jsonl` (token counts, success, the end of a
 failing check's output) and `traces/` (token counts per request, commands cut to 120
 characters, no output text) in its work dir. The full list is in `docs/PROXY.md`, "What
 is stored".
@@ -620,18 +767,24 @@ A repeated fact raises a counter instead of adding a copy; a newer fact with the
 closes the older one, which is kept, not deleted. Two texts that read alike but differ in
 a number, an identifier (case included) or a negation are not repeats, so a changed value
 is a new fact; give facts that can change a key, since without one the old fact stays live
-next to the new one. `recall_memory` searches by keyword, by the code the facts mention
+next to the new one. A fact belongs to the project: one stored while working in a worktree
+is known in every other checkout of the same repository that Argus has indexed, marked with
+the branch it was learned on. `recall_memory` searches by keyword, by the code the facts mention
 (a fact about few things ranks above one about many), and by recency, merges the lists by
-rank, and packs the result into a token budget. Recency only ranks: the memory that lge
+rank, and packs the result into a token budget. Recency only ranks: the memory that Argus
 adds to a request on its own holds only facts that the keyword or the code search found,
 so a message that matches nothing gets no memory section. `recall_memory` and
-`lge memory recall` are explicit questions and still list the newest facts when nothing
+`argus memory recall` are explicit questions and still list the newest facts when nothing
 matches. A commit that changes more than 200 files is stored without links to files and
 tagged `mass-commit`, and a fact linked to more than 200 nodes is never returned by a
 search. Facts tagged as decisions, conventions or feature work are
-also written as markdown pages under `~/.lge/graphs/<repo>/pages/`. Every git commit, merges (merged pull requests) included, is
-also stored as a fact linked to the files it changed, so asking about code brings its
-recent history along without `git log`. No model is called to store or recall memory.
+also written as markdown pages under `~/.argus/graphs/<repo>/pages/`. Git commits, merges (merged pull requests) included, are
+also stored as facts linked to the files they changed (the latest 200 on the first read, then
+every new one), so asking about code brings its recent history along without `git log`. No model is called to store or recall memory.
+
+Finished runs of the board and finished code reviews are remembered as well: what was asked, how the
+answer ended, which files changed. At most four that share files, contexts or words with new work
+come back in its brief, whichever model does it.
 
 ### Where the ideas come from
 
@@ -645,17 +798,17 @@ each, and what was left out on purpose, is in `docs/PRIOR_ART.md`.
 
 ## 7. Configuration
 
-### The daemon (`lge serve`)
+### The daemon (`argus serve`)
 
 | Option | Environment | Default | Meaning |
 |---|---|---|---|
-| `--port` | `LGE_PORT` | 8787 | Port of the proxy, page and MCP endpoint |
-| `--host` | `LGE_HOST` | 127.0.0.1 | Address to listen on; keep it local |
-| `--data-dir` | `LGE_HOME` | `~/.lge` | Graphs, usage log, settings |
-| `--workspace` | `LGE_WORKSPACE` | any folder | Only folders under these may be indexed (`:`-separated) |
-| `--codex-home` | `LGE_CODEX_HOME` | `~/.codex` | Where past Codex sessions are read from |
-| `--upstream-api` | `LGE_UPSTREAM_API` | `https://api.openai.com/v1` | Where API-key requests go |
-| `--upstream-chatgpt` | `LGE_UPSTREAM_CHATGPT` | `https://chatgpt.com/backend-api/codex` | Where ChatGPT-login requests go |
+| `--port` | `ARGUS_PORT` | 8787 | Port of the proxy, page and MCP endpoint |
+| `--host` | `ARGUS_HOST` | 127.0.0.1 | Address to listen on; keep it local |
+| `--data-dir` | `ARGUS_HOME` | `~/.argus` | Graphs, usage log, settings |
+| `--workspace` | `ARGUS_WORKSPACE` | any folder | Only folders under these may be indexed (`:`-separated) |
+| `--codex-home` | `ARGUS_CODEX_HOME` | `$CODEX_HOME`, or `~/.codex` | Where past Codex sessions are read from |
+| `--upstream-api` | `ARGUS_UPSTREAM_API` | `https://api.openai.com/v1` | Where API-key requests go |
+| `--upstream-chatgpt` | `ARGUS_UPSTREAM_CHATGPT` | `https://chatgpt.com/backend-api/codex` | Where ChatGPT-login requests go |
 
 ### Settings on the page (`daemon.json`)
 
@@ -665,7 +818,7 @@ each, and what was left out on purpose, is in `docs/PRIOR_ART.md`.
 | Apply the rules to tool output | `shorten_outputs` | on | The master switch of every rule below; off, new outputs get no rule, not even in shadow |
 | Rules | `rules` | `check`, `search_cap`, `repeat_pointer`, `inert`, `path_fold`, `json_minify` on; `skeleton`, `line_clip`, `noise`, `lockfile` shadow; `rerun_delta`, `read_delta` measured only | The mode of each rule: off, shadow or on |
 | Holdout | `holdout_share` | 0 | The share of new conversations (0 to 1) that run every rule in shadow, for comparison |
-| Lower the reasoning effort when the router recommends it | `router_apply` | off | `off` logs the recommendation; `low-only` sends a one-file task at `low` effort; `low-and-medium` also sends a one-service task at `medium`. Only ever lowers, decided on a conversation's first request (when lge sees it from its start) and kept for all of it |
+| Lower the reasoning effort when the router recommends it | `router_apply` | off | `off` logs the recommendation; `low-only` sends a one-file task at `low` effort; `low-and-medium` also sends a one-service task at `medium`. Only ever lowers, decided on a conversation's first request (when Argus sees it from its start) and kept for all of it |
 | Index on first use | `auto_index` | on | A git repository is indexed the first time Codex works in it in a conversation someone works in (never for one of Codex's background requests, and never a folder Codex keeps for itself, such as its memory folder) |
 | - | `context_budget` | 1,500 | Tokens of one pack (at most 600 for a question about one file) |
 | Tokens of graph context in one request | `pack_conversation_budget` | 3,000 | The packs present in one request together; a new pack is built to fit in the room left and not added with less than 300 tokens of room. After a conversation's first pack, a pack is at most 600 and only for a file nothing before it named. Packs already sent keep their bytes |
@@ -676,15 +829,15 @@ Demotions (`demoted`, `rule_since`) are written by the daemon and lifted with Re
 An unreadable `daemon.json` is copied to `daemon.json.unreadable` and the defaults are
 used, with a warning on the page, until settings are saved from the page.
 
-### Per repository (`lge.toml`, optional)
+### Per repository (`argus.toml`, optional)
 
 ```toml
-[[check]]                 # what `lge check` and `lge run` run
+[[check]]                 # what `argus check` and `argus run` run
 name = "tests"
 kind = "tests"            # lint | types | tests
 command = "pytest -q"
 
-[prices]                  # per million tokens; adds cost columns to `lge usage report`
+[prices]                  # per million tokens; adds cost columns to `argus usage report`
 input_per_mtok = 0.0
 cached_input_per_mtok = 0.0
 output_per_mtok = 0.0
@@ -695,13 +848,25 @@ output_per_mtok = 0.0
 ## 8. Uninstall
 
 ```bash
-~/token-reasoner/scripts/install-macos.sh --uninstall           # keeps ~/.lge
-~/token-reasoner/scripts/install-macos.sh --uninstall --purge   # also deletes ~/.lge
+~/argus/scripts/install-macos.sh --uninstall           # keeps ~/.argus
+~/argus/scripts/install-macos.sh --uninstall --purge   # also deletes ~/.argus (and ~/.lge)
 ```
 
-This stops lge, removes the start-at-login entry, removes the lge line and the
-`local_graph` tool from `~/.codex/config.toml`, and deletes `~/.local/bin/lge`. Your
-config from before lge stays at `~/.codex/config.toml.before-lge`.
+This stops Argus, removes the start-at-login entry, removes the Argus line and the
+`local_graph` tool from `~/.codex/config.toml`, and deletes `~/.local/bin/argus` and the
+`lge` link beside it. Your config from before Argus stays at
+`~/.codex/config.toml.before-argus` (or `config.toml.before-lge`, from an install before
+the rename).
+
+Installed from the `.dmg`, without a checkout, the same is:
+
+```bash
+~/.local/bin/argus codex disconnect && ~/.local/bin/argus daemon uninstall && ~/.local/bin/argus daemon stop
+rm ~/.local/bin/argus ~/.local/bin/lge      # ~/.argus holds the data
+```
+
+Argus.app is left in place: quit it from its menu-bar icon and move it to the Trash (its
+preferences are `~/.argus/desktop.json`).
 
 Docker: `docker compose down` (add `-v` to delete the data volume).
 
@@ -711,16 +876,17 @@ Docker: `docker compose down` (add `-v` to delete the data volume).
 
 | Symptom | Cause and fix |
 |---|---|
-| Codex hangs or keeps retrying | The line is in `~/.codex/config.toml` but lge is not running. Start it (`lge serve`, or install with `--autostart`), or remove the line |
-| `The '<model>' model is not supported when using Codex with a ChatGPT account` | This comes from OpenAI, not lge: the model in your config is not available to your account in this Codex version. Pick one from `~/.codex/models_cache.json`, e.g. `codex -m <model>` |
-| Log shows `failed to connect to websocket: 426` | Expected: lge declines the WebSocket and Codex switches to HTTP, which lge can read |
+| Codex hangs or keeps retrying | The line is in `~/.codex/config.toml` but Argus is not running. Start it (`argus serve`, or install with `--autostart`), or remove the line |
+| `The '<model>' model is not supported when using Codex with a ChatGPT account` | This comes from OpenAI, not argus: the model in your config is not available to your account in this Codex version. Pick one from `~/.codex/models_cache.json`, e.g. `codex -m <model>` |
+| Log shows `failed to connect to websocket: 426` | Expected: Argus declines the WebSocket and Codex switches to HTTP, which Argus can read |
 | Requests go to another proxy | `HTTP_PROXY` or `ALL_PROXY` is set in your shell: add `127.0.0.1` to `NO_PROXY` |
-| `port 8787 is in use` | Another proxy (for example Headroom) holds the port. Stop it, or install with `--port 8788` and use that port in the config line |
+| `port 8787 is in use` | Another proxy (for example Headroom) holds the port. Quit it and try again, or install with `--port 8788` and use that port in the config line |
 | Build error `fatal error: 'format' file not found` | The C++ compiler is too old for LadybugDB's headers: update the Xcode Command Line Tools (on Linux, GCC 13 or later) |
 | Build error `library 'ssl' not found` | OpenSSL 3 is missing or not found: `brew install openssl@3` and `export OPENSSL_DIR="$(brew --prefix openssl@3)"`, then `cargo clean -p lbug` and build again |
 | Build tries to run cmake | The LadybugDB download failed. Check the network; the version is pinned in `.cargo/config.toml` |
-| The page shows no session after a request | Check `~/.lge/serve.log`: each model request leaves one line with the usage it read |
-| Search is weak | `lge --db ~/.lge/setup/graph.lbug setup` installs the full-text extension (needs network once) |
+| The page shows no session after a request | Check `~/.argus/serve.log`: each model request leaves one line with the usage it read |
+| Search is weak | `argus --db ~/.argus/setup/graph.lbug setup` installs the full-text extension (needs network once) |
+| Argus.app "cannot be opened" or "could not be verified" | The app of the disk image is signed ad hoc, not notarized: Control-click the app → Open (macOS 14 and earlier), or System Settings → Privacy & Security → Open Anyway (macOS 15 and later). More in [docs/DESKTOP.md](docs/DESKTOP.md#9-troubleshooting) |
 
 ---
 
@@ -734,17 +900,17 @@ Docker: `docker compose down` (add `-v` to delete the data volume).
 - **Proxy:** only the OpenAI Responses API is rewritten (Codex). Other APIs pass through
   unchanged.
 - **Savings are not measured yet.** The page shows real counts per session; judge from
-  your own numbers, or measure with `lge ab` and the holdout arm. The terse-replies skill
-  and the batch line are unmeasured until `lge ab --variant` measures them. The code-mode
+  your own numbers, or measure with `argus ab` and the holdout arm. The terse-replies skill
+  and the batch line are unmeasured until `argus ab --variant` measures them. The code-mode
   layouts for several commands and JSON exec lines are built from Codex's source, not from
   a real capture, and so is how Codex's background requests, its compacted history and a
   conversation's first request are recognised; Codex's prompts for approval reviews,
   titles and memory may change wording. Both Headroom and RTK report that shrinking tool
   output by 90% saves far less than 90% of the whole cost, because most of a request is
   the conversation itself.
-- **Edges marked inferred or unresolved are not verified.** lge says so in every answer.
+- **Edges marked inferred or unresolved are not verified.** Argus says so in every answer.
 - **One process owns each database.** While the daemon runs, use its page, API and MCP
-  tools rather than `lge index` on the same repository.
+  tools rather than `argus index` on the same repository.
 - The LadybugDB `algo` extension does not load on macOS arm64, so ranking and communities
   are computed in Rust.
 
@@ -754,20 +920,27 @@ Docker: `docker compose down` (add `-v` to delete the data volume).
 
 | Crate | Role |
 |---|---|
-| lge-core | Shared types: records, edges, provenance, ids |
-| lge-index | Scanner, git change detection, Tree-sitter extraction |
-| lge-resolve | Resolver: imports, calls, API, table and queue edges with provenance |
-| lge-store | `GraphStore` trait and the LadybugDB adapter; the only crate that touches the database |
-| lge-retrieve | Index pipeline, seeds, traversal, ranking, evidence packs, graph views |
-| lge-memory | Long-term memory: retain, recall, pages |
-| lge-router | Reasoning-level recommendation from change impact (logged; applied only with `router_apply`) |
-| lge-session | `lge run`: one Codex session per task from its evidence pack |
-| lge-filter | Lint, type, test and build output reduced to failures and warnings |
-| lge-usage | Codex token usage parsing and reports |
-| lge-mcp | MCP server |
-| lge-proxy | The daemon: proxy, rules, page, folder API, MCP over HTTP, replay of past sessions |
-| lge-bench | Benchmark runner, `lge ab`, and the AGENTS.md texts `lge init` writes |
-| lge-cli | The `lge` binary |
+| argus-core | Shared types: records, edges, provenance, ids |
+| argus-index | Scanner, git change detection, Tree-sitter extraction |
+| argus-resolve | Resolver: imports, calls, API, table and queue edges with provenance |
+| argus-store | `GraphStore` trait and the LadybugDB adapter; the only crate that touches the database |
+| argus-retrieve | Index pipeline, seeds, traversal, ranking, evidence packs, graph views |
+| argus-memory | Long-term memory: retain, recall, pages, and episodes (finished runs and reviews) |
+| argus-router | Reasoning-level recommendation from change impact (logged; applied only with `router_apply`) |
+| argus-session | `argus run`: one Codex session per task from its evidence pack |
+| argus-filter | Lint, type, test and build output reduced to failures and warnings |
+| argus-usage | Codex token usage parsing and reports |
+| argus-mcp | MCP server |
+| argus-proxy | The daemon: proxy, rules, page, folder API, MCP over HTTP, replay of past sessions |
+| argus-projects | The Projects API: Codex sessions, worktrees, branches, traces and reviews per project (read-only; no database) |
+| argus-providers | The AI providers (Codex, Claude, OpenAI API, Anthropic API): settings, keys, state, models, and which one does a piece of work |
+| argus-board | The issue board: issues, contexts, the conversation of an issue, and the runs (Codex, Claude or an API) that discuss, plan and do it |
+| argus-agent | The code review agent: its loop, prompt, read-only tools, checks of its findings, memory and GitHub access |
+| argus-bench | Benchmark runner, `argus ab`, and the AGENTS.md texts `argus init` writes |
+| argus-cli | The `argus` binary, including `argus daemon`, `argus codex`, `argus update` and `argus migrate` |
+
+`desktop/` is Argus.app, a separate Cargo workspace (GPUI, pinned to its own Rust version)
+that talks to the daemon over HTTP only.
 
 Development:
 
@@ -777,9 +950,20 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+`scripts/build-dmg.sh` makes `dist/Argus-<version>-arm64.dmg` (no Xcode needed). It is signed ad
+hoc; with `ARGUS_SIGN_IDENTITY` and `ARGUS_NOTARY_PROFILE` set it is signed with a Developer ID
+and notarized.
+
+Release: `scripts/release-macos.sh v<version>` builds the `.dmg`, the `argus` archive and
+`SHA256SUMS`, and uploads them to an existing GitHub release (`--no-upload` to only
+build them).
+
 More: `docs/PROXY.md` (the proxy in detail), `docs/ARCHITECTURE.md` (what each crate
 promises), `docs/CONTEXT_GRAPH.md` (how tokens are saved at a fixed model and reasoning
-level), `docs/PRIOR_ART.md` (what came from which project), `docs/PLAN.md` (the plan).
+level), `docs/PRIOR_ART.md` (what came from which project), `docs/PLAN.md` (the plan),
+`docs/DESKTOP.md` (Argus.app), `docs/ROADMAP.md` (phases 3 and 4: boards, AI-DLC, Codex
+skills, graph upgrades and the graph view), `desktop/DESIGN.md` (the app's design and API
+contracts).
 
 ## License
 

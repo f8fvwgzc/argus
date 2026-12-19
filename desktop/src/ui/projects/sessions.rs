@@ -1,0 +1,362 @@
+//! The list column of Projects: the sessions of the selected project, or of every project,
+//! newest first and grouped by day. A click reads the session.
+//!
+//! Titles are prompt text: never logged.
+
+use gpui::{
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    list, px,
+};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::skeleton::Skeleton;
+use gpui_component::tooltip::Tooltip;
+use gpui_component::v_flex;
+
+use super::data::ProjectData;
+use super::style;
+use crate::api::OLDER_ENGINE;
+use crate::api::projects::CodexSession;
+use crate::log::info;
+use crate::state::AppState;
+use crate::theme::{self, Palette};
+use crate::ui::{icons, parts, widgets};
+
+/// A line of the list.
+#[derive(Debug, Clone, PartialEq)]
+enum Item {
+    Day(SharedString),
+    Session(Row),
+}
+
+/// A session as the list shows it.
+#[derive(Debug, Clone, PartialEq)]
+struct Row {
+    id: SharedString,
+    title: SharedString,
+    /// The project, or the branch when the list is one project's.
+    badge: SharedString,
+    client: String,
+    status: String,
+    updated_at: i64,
+}
+
+impl Row {
+    fn new(session: &CodexSession, in_project: bool) -> Self {
+        let badge = if in_project {
+            session.branch.clone().unwrap_or_default()
+        } else {
+            session.project.clone()
+        };
+        Self {
+            id: session.id.clone().into(),
+            title: session_title(&session.title),
+            badge: badge.into(),
+            client: session.client.clone(),
+            status: session.status.clone(),
+            updated_at: session.updated_at,
+        }
+    }
+}
+
+/// A session's title as it is shown.
+pub fn session_title(title: &str) -> SharedString {
+    let title = widgets::task_name(title);
+    if title.is_empty() {
+        "Untitled session".into()
+    } else {
+        title.into()
+    }
+}
+
+/// The sessions under the day they were last active on.
+fn items(sessions: &[&CodexSession], in_project: bool, now: i64) -> Vec<Item> {
+    let mut items = Vec::with_capacity(sessions.len() + 6);
+    let mut day = String::new();
+    for session in sessions {
+        let group = widgets::day_group(session.updated_at, now);
+        if group != day {
+            items.push(Item::Day(group.clone().into()));
+            day = group;
+        }
+        items.push(Item::Session(Row::new(session, in_project)));
+    }
+    items
+}
+
+/// The list column of the Projects section.
+pub struct SessionListView {
+    state: Entity<AppState>,
+    data: Entity<ProjectData>,
+    /// The project the items belong to.
+    project: Option<SharedString>,
+    items: Vec<Item>,
+    list: ListState,
+    logged: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SessionListView {
+    pub fn new(state: Entity<AppState>, data: Entity<ProjectData>, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![
+            cx.observe(&state, |this: &mut Self, _, cx| this.follow(cx)),
+            cx.observe(&data, |this, _, cx| this.follow(cx)),
+        ];
+        let mut view = Self {
+            state,
+            data,
+            project: None,
+            items: Vec::new(),
+            list: ListState::new(0, ListAlignment::Top, px(600.)),
+            logged: false,
+            _subscriptions: subscriptions,
+        };
+        view.follow(cx);
+        view
+    }
+
+    /// Takes the sessions; the list stays where it was scrolled to unless another project came.
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let data = self.data.read(cx);
+        let project = data.project_id.clone();
+        let items = items(&data.listed(), project.is_some(), widgets::unix_now());
+        let other = project != self.project;
+        if other || items != self.items {
+            let top = (!other).then(|| self.list.logical_scroll_top());
+            self.list.splice(0..self.items.len(), items.len());
+            self.list.scroll_to(top.unwrap_or(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            }));
+            self.items = items;
+            self.project = project;
+        }
+        if !self.logged && !self.items.is_empty() {
+            self.logged = true;
+            info!("projects: session list built, {} lines", self.items.len());
+        }
+        cx.notify();
+    }
+
+    fn line(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::palette(cx);
+        match self.items.get(ix) {
+            None => div().into_any_element(),
+            Some(Item::Day(name)) => parts::list_section(name.clone(), &p).into_any_element(),
+            Some(Item::Session(row)) => {
+                let selected = self.state.read(cx).place.session.as_ref() == Some(&row.id);
+                let (data, id) = (self.data.clone(), row.id.clone());
+                div()
+                    .w_full()
+                    .px(theme::SM)
+                    .child(
+                        session_row("session", row, selected, &p)
+                            .on_click(move |_, _, cx| data.update(cx, |d, cx| d.open_session(id.clone(), cx))),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn header(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let state = self.state.read(cx);
+        let data = self.data.read(cx);
+        let sessions = self.items.iter().filter(|i| matches!(i, Item::Session(_))).count() as i64;
+        let (title, total, loading): (SharedString, i64, bool) = match &data.project_id {
+            Some(_) => (
+                state
+                    .current_project()
+                    .map_or_else(|| "Project".into(), |p| p.name.clone().into()),
+                sessions,
+                data.detail.loading,
+            ),
+            None => (
+                "All sessions".into(),
+                data.all.value.as_ref().map_or(0, |a| a.total.max(sessions)),
+                data.all.loading,
+            ),
+        };
+        let subtitle = match (total, sessions < total) {
+            (0, _) => String::new(),
+            (1, _) => "1 session".into(),
+            (n, true) => format!("{} sessions, the newest {} shown", widgets::n(n), widgets::n(sessions)),
+            (n, false) => format!("{} sessions", widgets::n(n)),
+        };
+        let mut actions = Vec::new();
+        if data.project_id.is_some() {
+            let (data, on) = (self.data.clone(), data.show_background);
+            actions.push(
+                parts::icon_button("sessions-menu", icons::more(), "What is listed")
+                    .dropdown_menu(move |menu, _, _| {
+                        let data = data.clone();
+                        menu.item(
+                            PopupMenuItem::new("Show background sessions")
+                                .checked(on)
+                                .on_click(move |_, _, cx| data.update(cx, |d, cx| d.set_show_background(!on, cx))),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+        let refresh = self.data.clone();
+        actions.push(parts::refresh_button("sessions-refresh", loading, move |_, _, cx| {
+            refresh.update(cx, |d, cx| d.refresh(cx))
+        }));
+        parts::page_header(title, subtitle, actions, parts::LIST_INSET, p).into_any_element()
+    }
+
+    /// Instead of rows: loading, why not, or nothing yet.
+    fn blank(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let state = self.state.read(cx);
+        let data = self.data.read(cx);
+        let (loading, error) = match &data.project_id {
+            Some(_) => (data.detail.value.is_none(), data.detail.error.clone()),
+            None => (data.all.value.is_none(), data.all.error.clone()),
+        };
+        let fixtures = super::fixtures::enabled();
+        let (title, text): (&str, SharedString) = if state.projects_supported == Some(false) && !fixtures {
+            ("A newer Argus is needed", OLDER_ENGINE.into())
+        } else if let Some(error) = error.filter(|_| loading) {
+            ("The sessions did not load", error)
+        } else if loading && state.is_up() {
+            return loading_rows(p);
+        } else {
+            ("No sessions", "What you do in Codex shows up here.".into())
+        };
+        div()
+            .size_full()
+            .px(theme::XXL)
+            .pt(px(64.))
+            .child(parts::placeholder(icons::inbox(), title, text, None, p))
+            .into_any_element()
+    }
+}
+
+/// Grey rows while the first answer is on its way.
+pub fn loading_rows(_p: &Palette) -> AnyElement {
+    v_flex()
+        .px(theme::XXL)
+        .pt(theme::LG)
+        .gap(px(26.))
+        .children((0..7).map(|i| {
+            v_flex()
+                .gap(theme::SM)
+                .child(Skeleton::new().w(px(240. - 34. * (i % 3) as f32)).h(px(13.)))
+                .child(Skeleton::new().w(px(120.)).h(px(9.)))
+        }))
+        .into_any_element()
+}
+
+/// The two lines of a session.
+fn session_row(id: &'static str, row: &Row, selected: bool, p: &Palette) -> gpui::Stateful<gpui::Div> {
+    let mut meta = vec![client_icon(&row.client).size(px(15.)).flex_none().into_any_element()];
+    if !row.badge.is_empty() {
+        meta.push(parts::badge(row.badge.clone(), p));
+    }
+    meta.push(parts::spacer());
+    meta.push(state_and_time(&row.id, &row.status, row.updated_at, p));
+    parts::list_row(
+        SharedString::from(format!("{id}-{}", row.id)),
+        selected,
+        row.title.clone(),
+        meta,
+        p,
+    )
+}
+
+/// What a session does now, or when it did something last.
+pub fn state_and_time(id: &str, status: &str, updated_at: i64, p: &Palette) -> AnyElement {
+    if style::is_live_status(status) {
+        return style::status_word(SharedString::from(format!("session-state-{id}")), status, p);
+    }
+    let full = widgets::when_long(updated_at);
+    div()
+        .id(SharedString::from(format!("session-time-{id}")))
+        .flex_none()
+        .child(widgets::when_short(updated_at, widgets::unix_now()))
+        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+        .into_any_element()
+}
+
+/// Where a session was started.
+pub fn client_icon(client: &str) -> gpui_component::Icon {
+    match client {
+        "cli" | "exec" => icons::terminal(),
+        "ide" => icons::file(),
+        _ => icons::message(),
+    }
+}
+
+impl Render for SessionListView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::palette(cx);
+        let body = if self.items.is_empty() {
+            self.blank(&p, cx)
+        } else {
+            list(
+                self.list.clone(),
+                cx.processor(|this, ix: usize, window, cx| this.line(ix, window, cx)),
+            )
+            .size_full()
+            .into_any_element()
+        };
+        v_flex().size_full().child(self.header(&p, cx)).child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(body)
+                .vertical_scrollbar(&self.list),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, updated_at: i64) -> CodexSession {
+        CodexSession {
+            id: id.into(),
+            project: "shop".into(),
+            branch: Some("main".into()),
+            updated_at,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sessions_stand_under_their_day() {
+        let now = widgets::unix_now();
+        let (a, b, c) = (
+            session("a", now),
+            session("b", now - 1),
+            session("c", now - 40 * 86_400),
+        );
+        let lines = items(&[&a, &b, &c], false, now);
+        // "a" and "b" can fall on two days when the test runs at midnight.
+        let days = lines.iter().filter(|i| matches!(i, Item::Day(_))).count();
+        assert!((2..=3).contains(&days), "{lines:?}");
+        assert_eq!(lines[0], Item::Day("Today".into()));
+        assert!(matches!(&lines[1], Item::Session(row) if row.id == "a" && row.badge == "shop"));
+        let inside = items(&[&a], true, now);
+        assert!(matches!(&inside[1], Item::Session(row) if row.badge == "main"));
+    }
+
+    #[test]
+    fn a_session_without_a_title_has_a_name() {
+        assert_eq!(session_title("  "), "Untitled session");
+        assert_eq!(session_title("Fix it"), "Fix it");
+        assert_eq!(
+            session_title("Issue #1: Round half up Write a concrete plan for this issue. Read th…"),
+            "Issue #1: Round half up"
+        );
+        assert_eq!(session_title("Issue #2: Fix it Do the work o…"), "Issue #2: Fix it");
+        assert_eq!(session_title("Issue #3: Do the work"), "Issue #3: Do the work");
+        assert_eq!(
+            session_title("Write a concrete plan for this issue"),
+            "Write a concrete plan for this issue"
+        );
+    }
+}

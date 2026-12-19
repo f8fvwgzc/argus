@@ -1,0 +1,2124 @@
+//! Settings: everything of the web page's Settings and Connect Codex dialogs, plus the groups
+//! the page never had (DESIGN.md §2 and §5). It is a window of its own with
+//! one page at a time, chosen in its sidebar:
+//!
+//! - **AI providers**: the connections and which model does the work, in `providers/`.
+//! - **Proxy**: status, Start / Stop / Restart, "start when you log in" (the LaunchAgent), the
+//!   log tail. Driven by `argus daemon status|start|stop|restart|install|uninstall|logs --json`.
+//! - **Codex**: connected?, Connect / Disconnect, the exact lines written (`argus codex …`), and
+//!   the web page's "Connect Codex" text for doing it by hand.
+//! - **Code review**: the Reviewer agent, in `reviewer/settings.rs`.
+//! - **Tokens**: the web page's Settings dialog, control for control (`POST settings` with the
+//!   same bodies: the three switches together, `pack_conversation_budget`, `router_apply`).
+//! - **Updates** (`argus update check|apply`), **Appearance**, and the app's own preferences
+//!   (daemon address, path of the command-line tool, what the menu-bar icon opens).
+//!
+//! The CLI commands are new; an older or missing CLI is reported in the group and the HTTP
+//! parts keep working. Destructive actions ask first (AlertDialog); every action ends with a
+//! toast and a status refresh. CLI output is read on the background executor; nothing here
+//! blocks the main thread. Spec: `.notes/map_web-ui.md` §6.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{
+    AnyElement, AppContext as _, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_component::notification::Notification;
+use gpui_component::radio::RadioGroup;
+use gpui_component::switch::Switch;
+use gpui_component::{Disableable as _, Icon, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex};
+use serde::de::DeserializeOwned;
+
+use crate::api::client::normalize_base;
+use crate::api::models::{Settings, SettingsPatch, Status};
+use crate::api::{self, DEFAULT_DAEMON};
+use crate::cli::{self, CliError, CodexStatus, DaemonAction, DaemonLogs, DaemonStatus, UpdateApply, UpdateCheck};
+use crate::log::info;
+use crate::state::{AppState, Connection, SettingsPage};
+use crate::theme::{self, Appearance, Palette};
+use crate::ui::icons;
+use crate::ui::parts::{self, SidebarRow};
+use crate::ui::prompts::{api_error_kind, api_error_text, copy_chip, pre_block, rich_text};
+use crate::ui::providers::ProvidersPage;
+use crate::ui::reviewer::{ReviewData, ReviewSettings};
+use crate::ui::setup::STOPS;
+use crate::ui::widgets::{self, DotState, Tone};
+
+/// Options of the router select, verbatim: (value, text).
+pub const ROUTER_OPTIONS: [(&str, &str); 3] = [
+    ("off", "off (log the recommendation only)"),
+    ("low-only", "low only (a change in one file)"),
+    ("low-and-medium", "low and medium (one service)"),
+];
+/// The dim help under the router select, verbatim.
+pub const ROUTER_HELP: &str = "Never raises the effort. Decided on a conversation's first request (only when Argus \
+                               sees it from its start) and kept for all of it, the request for a compaction's summary \
+                               included. Held-out and background sessions are never changed.";
+/// Labels of the three switches, verbatim.
+pub const INJECT_LABEL: &str = "Add graph context after a message about the code";
+pub const SHORTEN_LABEL: &str = "Apply the rules to tool output (each rule's own switch is on the Rules page)";
+pub const AUTO_INDEX_LABEL: &str = "Index a git repository the first time the agent works in it";
+/// Label of the budget row, verbatim.
+pub const BUDGET_LABEL: &str =
+    "Tokens of graph context in one request at most (every pack is re-sent on every later request):";
+/// Label of the router row, verbatim.
+pub const ROUTER_LABEL: &str = "Lower the reasoning effort when the router recommends it:";
+/// Lines of the proxy log shown.
+const LOG_LINES: usize = 200;
+/// The daemon's default port: `--port` is passed to the CLI only for another one.
+const DEFAULT_PORT: &str = "8787";
+
+/// The three switches, sent together like the page does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flags {
+    pub inject_context: bool,
+    pub shorten_outputs: bool,
+    pub auto_index: bool,
+}
+
+/// One of the three switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flag {
+    Inject,
+    Shorten,
+    AutoIndex,
+}
+
+impl Flags {
+    /// The switches as the snapshot has them.
+    pub fn of(settings: &Settings) -> Self {
+        Self {
+            inject_context: settings.inject_context,
+            shorten_outputs: settings.shorten_outputs,
+            auto_index: settings.auto_index,
+        }
+    }
+
+    /// With one switch changed.
+    pub fn with(mut self, flag: Flag, on: bool) -> Self {
+        match flag {
+            Flag::Inject => self.inject_context = on,
+            Flag::Shorten => self.shorten_outputs = on,
+            Flag::AutoIndex => self.auto_index = on,
+        }
+        self
+    }
+
+    /// `{inject_context, shorten_outputs, auto_index}`, all three, like the page.
+    pub fn patch(self) -> SettingsPatch {
+        SettingsPatch {
+            inject_context: Some(self.inject_context),
+            shorten_outputs: Some(self.shorten_outputs),
+            auto_index: Some(self.auto_index),
+            ..Default::default()
+        }
+    }
+}
+
+/// `{pack_conversation_budget: v}` where `v = Math.max(0, Math.round(Number(text) || 0))`.
+pub fn budget_value(text: &str) -> i64 {
+    let text = text.trim();
+    let number = if text.is_empty() {
+        0.0
+    } else {
+        text.parse::<f64>().unwrap_or(0.0)
+    };
+    if !number.is_finite() {
+        return 0;
+    }
+    widgets::js_round(number).clamp(0.0, i64::MAX as f64) as i64
+}
+
+/// `{pack_conversation_budget: v}`.
+pub fn budget_patch(v: i64) -> SettingsPatch {
+    SettingsPatch {
+        pack_conversation_budget: Some(v),
+        ..Default::default()
+    }
+}
+
+/// `{router_apply: value}`.
+pub fn router_patch(value: &str) -> SettingsPatch {
+    SettingsPatch {
+        router_apply: Some(value.to_string()),
+        ..Default::default()
+    }
+}
+
+/// The selected router option for a daemon value (`value || 'off'`; unknown values select
+/// nothing, like a `<select>` given a value it has no option for).
+pub fn router_index(value: &str) -> Option<usize> {
+    let value = if value.is_empty() { "off" } else { value };
+    ROUTER_OPTIONS.iter().position(|(v, _)| *v == value)
+}
+
+/// The two lines the page shows in "Connect Codex", for a daemon at `base`.
+pub fn connect_snippets(base: &str) -> (String, String) {
+    (
+        format!("openai_base_url = \"{base}/v1\""),
+        format!("codex mcp add local_graph --url {base}/mcp"),
+    )
+}
+
+/// What the user agrees to before an update is installed.
+fn update_text(to: &str) -> String {
+    format!("Argus {to} replaces the installed version and the proxy restarts. This {STOPS}")
+}
+
+/// `argus daemon install` arguments: the daemon's port when it is not the default, and its
+/// allowed folders, so the login item runs the proxy the way it runs now.
+pub fn install_args(port: Option<&str>, workspaces: &[String]) -> Vec<String> {
+    let mut args = vec!["daemon".to_string(), "install".to_string()];
+    if let Some(port) = port.filter(|p| *p != DEFAULT_PORT) {
+        args.extend(["--port".to_string(), port.to_string()]);
+    }
+    for folder in workspaces {
+        args.extend(["--workspace".to_string(), folder.clone()]);
+    }
+    args
+}
+
+/// `argus codex connect` arguments.
+pub fn connect_args(port: Option<&str>, force: bool) -> Vec<String> {
+    let mut args = vec!["codex".to_string(), "connect".to_string()];
+    if let Some(port) = port.filter(|p| *p != DEFAULT_PORT) {
+        args.extend(["--port".to_string(), port.to_string()]);
+    }
+    if force {
+        args.push("--force".to_string());
+    }
+    args
+}
+
+/// Safe to log: which kind of CLI failure (the message can hold paths).
+fn cli_error_kind(error: &CliError) -> &'static str {
+    match error {
+        CliError::Missing { .. } => "the CLI was not found",
+        CliError::Spawn(_) => "the CLI could not start",
+        CliError::Unsupported { .. } => "the CLI is too old",
+        CliError::Failed { .. } => "the command failed",
+        CliError::BadOutput { .. } => "unexpected CLI output",
+    }
+}
+
+/// The CLI cannot run this kind of command at all (missing or too old).
+fn cli_unusable(error: Option<&CliError>) -> bool {
+    matches!(error, Some(CliError::Missing { .. } | CliError::Unsupported { .. }))
+}
+
+/// A value the user just set, shown instead of the snapshot's until the daemon has answered and
+/// a snapshot with that value arrived (or two snapshots said otherwise: another client won).
+#[derive(Debug, Clone)]
+struct Pending<T> {
+    value: T,
+    in_flight: bool,
+    seq: u64,
+    misses: u8,
+}
+
+impl<T: Copy + PartialEq> Pending<T> {
+    /// What the control shows.
+    fn shown(pending: &Option<Self>, from_status: T) -> T {
+        pending.as_ref().map_or(from_status, |p| p.value)
+    }
+
+    /// Settles against a snapshot value; returns false when the pending value can go.
+    fn keep(&mut self, from_status: T) -> bool {
+        if self.in_flight {
+            return true;
+        }
+        if self.value == from_status {
+            return false;
+        }
+        self.misses += 1;
+        self.misses < 2
+    }
+}
+
+/// The result of one CLI query, kept with its last good value.
+#[derive(Debug, Clone)]
+struct CliSlot<T> {
+    value: Option<T>,
+    error: Option<CliError>,
+    loading: bool,
+}
+
+impl<T> Default for CliSlot<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            error: None,
+            loading: false,
+        }
+    }
+}
+
+impl<T> CliSlot<T> {
+    fn finish(&mut self, result: Result<T, CliError>) {
+        self.loading = false;
+        match result {
+            Ok(value) => {
+                self.value = Some(value);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+}
+
+/// A CLI action in flight (the daemon start/stop/restart use `AppState::daemon_busy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Busy {
+    Install,
+    Uninstall,
+    Connect,
+    Disconnect,
+    UpdateApply,
+}
+
+/// The parts of `AppState` besides the status snapshot this view draws; it re-renders only
+/// when they change (or when the parts of the snapshot it shows change).
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    connection: Connection,
+    daemon_busy: Option<DaemonAction>,
+    update: Option<UpdateCheck>,
+    appearance: Appearance,
+    panel: Option<String>,
+    cli_path: Option<String>,
+    daemon_url: Option<String>,
+    open: bool,
+    page: SettingsPage,
+}
+
+impl Seen {
+    fn of(state: &AppState) -> Self {
+        Self {
+            connection: state.connection,
+            daemon_busy: state.daemon_busy,
+            update: state.update.clone(),
+            appearance: state.prefs.appearance,
+            panel: state.prefs.panel.clone(),
+            cli_path: state.prefs.cli_path.clone(),
+            daemon_url: state.prefs.daemon_url.clone(),
+            open: state.settings_open,
+            page: state.settings_page,
+        }
+    }
+}
+
+/// The parts of a status snapshot this view shows.
+fn drawn(status: Option<&Arc<Status>>) -> Option<(&Settings, &str, &str)> {
+    status.map(|s| (&s.settings, s.listen.as_str(), s.version.as_str()))
+}
+
+/// Settings view.
+pub struct SettingsView {
+    state: Entity<AppState>,
+    providers: Entity<ProvidersPage>,
+    review: Entity<ReviewSettings>,
+    seen: Option<Seen>,
+    /// The status snapshot last looked at (compared by pointer).
+    status: Option<Arc<Status>>,
+    flags: Option<Pending<Flags>>,
+    router: Option<Pending<usize>>,
+    seq: u64,
+    budget: Entity<InputState>,
+    budget_saving: bool,
+    daemon: CliSlot<DaemonStatus>,
+    logs: CliSlot<DaemonLogs>,
+    codex: CliSlot<CodexStatus>,
+    busy: Option<Busy>,
+    checking_update: bool,
+    update_error: Option<CliError>,
+    daemon_url: Entity<InputState>,
+    cli_path: Entity<InputState>,
+    log_scroll: ScrollHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SettingsView {
+    /// Entry point (see `ui/mod.rs`).
+    pub fn new(
+        state: Entity<AppState>,
+        reviews: Entity<ReviewData>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let providers = reviews.read(cx).providers.clone();
+        let providers = cx.new(|cx| ProvidersPage::new(state.clone(), providers, window, cx));
+        let review = cx.new(|cx| ReviewSettings::new(state.clone(), reviews, window, cx));
+        let (budget, daemon_url, cli_path) = {
+            let s = state.read(cx);
+            (
+                s.status
+                    .as_ref()
+                    .map(|st| st.settings.pack_conversation_budget.to_string())
+                    .unwrap_or_default(),
+                s.prefs.daemon_url.clone().unwrap_or_default(),
+                s.prefs.cli_path.clone().unwrap_or_default(),
+            )
+        };
+        let budget = cx.new(|cx| InputState::new(window, cx).default_value(budget).step(100.).min(0.));
+        let daemon_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(DEFAULT_DAEMON)
+                .default_value(daemon_url)
+        });
+        let cli_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("~/.local/bin/argus")
+                .default_value(cli_path)
+        });
+        let enter = |save: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            move |this: &mut Self,
+                  _: &Entity<InputState>,
+                  event: &InputEvent,
+                  window: &mut Window,
+                  cx: &mut Context<Self>| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    save(this, window, cx);
+                }
+            }
+        };
+        let subscriptions = vec![
+            cx.observe_in(&state, window, |this, _, window, cx| this.on_state(window, cx)),
+            cx.subscribe_in(&budget, window, enter(Self::save_budget)),
+            cx.subscribe_in(&daemon_url, window, enter(Self::save_daemon_url)),
+            cx.subscribe_in(&cli_path, window, enter(Self::save_cli_path)),
+        ];
+        let mut this = Self {
+            state,
+            providers,
+            review,
+            seen: None,
+            status: None,
+            flags: None,
+            router: None,
+            seq: 0,
+            budget,
+            budget_saving: false,
+            daemon: CliSlot::default(),
+            logs: CliSlot::default(),
+            codex: CliSlot::default(),
+            busy: None,
+            checking_update: false,
+            update_error: None,
+            daemon_url,
+            cli_path,
+            log_scroll: ScrollHandle::new(),
+            _subscriptions: subscriptions,
+        };
+        this.on_state(window, cx);
+        this
+    }
+
+    /// Called when `AppState` notifies: settles pending values, keeps the budget field in step
+    /// with the daemon (unless it has focus), loads the CLI facts when the section is shown.
+    fn on_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (seen, status) = {
+            let s = self.state.read(cx);
+            (Seen::of(s), s.status.clone())
+        };
+        let status_changed = match (&status, &self.status) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        };
+        let seen_changed = self.seen.as_ref() != Some(&seen);
+        if !status_changed && !seen_changed {
+            return;
+        }
+        let mut redraw = seen_changed || drawn(status.as_ref()) != drawn(self.status.as_ref());
+        let previous = self.seen.replace(seen.clone());
+        let previous_status = std::mem::replace(&mut self.status, status.clone());
+        if status_changed && let Some(status) = &status {
+            let settings = &status.settings;
+            if let Some(pending) = &mut self.flags
+                && !pending.keep(Flags::of(settings))
+            {
+                self.flags = None;
+                redraw = true;
+            }
+            if let Some(pending) = &mut self.router
+                && !router_index(&settings.router_apply).is_some_and(|ix| pending.keep(ix))
+            {
+                self.router = None;
+                redraw = true;
+            }
+            let budget = settings.pack_conversation_budget.to_string();
+            let focused = self.budget.read(cx).focus_handle(cx).is_focused(window);
+            if !focused && self.budget.read(cx).value() != budget {
+                self.budget.update(cx, |input, cx| input.set_value(budget, window, cx));
+            }
+            if previous_status.is_none() {
+                info!(
+                    "settings: router_apply {}, budget {}, switches {:?}",
+                    if settings.router_apply.is_empty() {
+                        "off"
+                    } else {
+                        settings.router_apply.as_str()
+                    },
+                    settings.pack_conversation_budget,
+                    Flags::of(settings)
+                );
+            }
+        }
+        let visible = seen.open;
+        let was_visible = previous.as_ref().is_some_and(|p| p.open);
+        if visible && !was_visible {
+            self.load_cli(cx);
+        } else if visible
+            && previous
+                .as_ref()
+                .is_some_and(|p| p.connection != seen.connection && p.connection != Connection::Connecting)
+        {
+            // The proxy came up or went down: ask launchd's view again.
+            self.load_daemon(cx);
+            self.load_logs(cx);
+        }
+        if previous.as_ref().and_then(|p| p.cli_path.clone()) != seen.cli_path && previous.is_some() {
+            self.load_cli(cx);
+        }
+        if redraw {
+            cx.notify();
+        }
+    }
+
+    fn cli_path(&self, cx: &Context<Self>) -> Option<std::path::PathBuf> {
+        self.state.read(cx).cli_path()
+    }
+
+    fn port(&self, cx: &Context<Self>) -> Option<String> {
+        self.state
+            .read(cx)
+            .status
+            .as_ref()
+            .and_then(|s| s.port().map(str::to_string))
+    }
+
+    // ------------------------------------------------------------------ CLI queries
+
+    fn load_cli(&mut self, cx: &mut Context<Self>) {
+        self.load_daemon(cx);
+        self.load_codex(cx);
+        self.load_logs(cx);
+    }
+
+    fn load_daemon(&mut self, cx: &mut Context<Self>) {
+        if self.daemon.loading {
+            return;
+        }
+        self.daemon.loading = true;
+        let task = cli::daemon(cx, self.cli_path(cx), DaemonAction::Status);
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                match &result {
+                    Ok(d) => info!(
+                        "settings: daemon status: installed {}, running {}, launchd {}",
+                        d.installed, d.running, d.launchd
+                    ),
+                    Err(error) => info!("settings: daemon status unavailable: {}", cli_error_kind(error)),
+                }
+                this.daemon.finish(result);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_codex(&mut self, cx: &mut Context<Self>) {
+        if self.codex.loading {
+            return;
+        }
+        self.codex.loading = true;
+        let task = cli::spawn::<CodexStatus>(cx, self.cli_path(cx), vec!["codex".into(), "status".into()]);
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                match &result {
+                    Ok(c) => info!(
+                        "settings: codex status: connected {}, graph tools {}, {} lines",
+                        c.connected,
+                        c.mcp,
+                        c.lines.len()
+                    ),
+                    Err(error) => info!("settings: codex status unavailable: {}", cli_error_kind(error)),
+                }
+                this.codex.finish(result);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_logs(&mut self, cx: &mut Context<Self>) {
+        if self.logs.loading {
+            return;
+        }
+        self.logs.loading = true;
+        let task = cli::spawn::<DaemonLogs>(
+            cx,
+            self.cli_path(cx),
+            vec!["daemon".into(), "logs".into(), "--lines".into(), LOG_LINES.to_string()],
+        );
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                match &result {
+                    Ok(l) => info!("settings: proxy log: {} lines", l.lines.len()),
+                    Err(error) => info!("settings: proxy log unavailable: {}", cli_error_kind(error)),
+                }
+                let loaded = result.is_ok();
+                this.logs.finish(result);
+                if loaded {
+                    this.log_scroll.scroll_to_bottom();
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------ CLI actions
+
+    /// `argus daemon start|stop|restart`, sharing `AppState::daemon_busy` with the banner and
+    /// the menu-bar panel.
+    fn run_daemon(&mut self, action: DaemonAction, window: &mut Window, cx: &mut Context<Self>) {
+        let (busy, cli_path) = {
+            let s = self.state.read(cx);
+            (s.daemon_busy.is_some(), s.cli_path())
+        };
+        if busy {
+            return;
+        }
+        info!("settings: running `argus daemon {}`", action.word());
+        self.state.update(cx, |s, cx| {
+            s.daemon_busy = Some(action);
+            cx.notify();
+        });
+        let task = cli::daemon(cx, cli_path, action);
+        let state = self.state.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            state.update(cx, |s, cx| {
+                s.daemon_busy = None;
+                s.client().forget_prefix();
+                s.refresh(cx);
+                cx.notify();
+            });
+            let note = match &result {
+                Ok(answer) => {
+                    Notification::success(answer.message.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| {
+                        if answer.running {
+                            "Argus is running.".into()
+                        } else {
+                            "Argus is stopped.".into()
+                        }
+                    }))
+                }
+                Err(error) => {
+                    info!(
+                        "settings: `argus daemon {}` failed: {}",
+                        action.word(),
+                        cli_error_kind(error)
+                    );
+                    Notification::error(error.to_string())
+                }
+            };
+            cx.update(|window, cx| window.push_notification(note, cx)).ok();
+            this.update(cx, |this, cx| {
+                if let Ok(answer) = result {
+                    this.daemon.value = Some(answer);
+                    this.daemon.error = None;
+                }
+                this.load_logs(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Runs one CLI action; `done` turns its answer into a toast (and may store it).
+    fn run_action<T>(
+        &mut self,
+        busy: Busy,
+        args: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Result<T, CliError>, &mut Context<Self>) -> Notification + 'static,
+    ) where
+        T: DeserializeOwned + Default + Send + 'static,
+    {
+        if self.busy.is_some() {
+            return;
+        }
+        let words = args.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
+        info!("settings: running `argus {words}`");
+        self.busy = Some(busy);
+        cx.notify();
+        let task = cli::spawn::<T>(cx, self.cli_path(cx), args);
+        let state = self.state.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = &result {
+                info!("settings: `argus {words}` failed: {}", cli_error_kind(error));
+            }
+            let note = this
+                .update(cx, |this, cx| {
+                    this.busy = None;
+                    let note = done(this, result, cx);
+                    cx.notify();
+                    note
+                })
+                .ok();
+            state.update(cx, |s, cx| s.refresh(cx));
+            if let Some(note) = note {
+                cx.update(|window, cx| window.push_notification(note, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (port, workspaces) = {
+            let s = self.state.read(cx);
+            (
+                s.status.as_ref().and_then(|st| st.port().map(str::to_string)),
+                s.status.as_ref().map(|st| st.workspaces.clone()).unwrap_or_default(),
+            )
+        };
+        let args = install_args(port.as_deref(), &workspaces);
+        self.run_action::<DaemonStatus>(Busy::Install, args, window, cx, |this, result, cx| {
+            this.state.read(cx).client().forget_prefix();
+            this.load_logs(cx);
+            match result {
+                Ok(answer) => {
+                    let text = answer
+                        .message
+                        .clone()
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or_else(|| "Argus now starts when you log in.".into());
+                    this.daemon.value = Some(answer);
+                    this.daemon.error = None;
+                    Notification::success(text)
+                }
+                Err(error) => Notification::error(error.to_string()),
+            }
+        });
+    }
+
+    fn uninstall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let args = vec!["daemon".to_string(), "uninstall".to_string()];
+        self.run_action::<DaemonStatus>(Busy::Uninstall, args, window, cx, |this, result, cx| {
+            this.state.read(cx).client().forget_prefix();
+            this.load_daemon(cx);
+            this.load_logs(cx);
+            match result {
+                Ok(answer) => Notification::success(
+                    answer
+                        .message
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or_else(|| "Argus no longer starts when you log in.".into()),
+                ),
+                Err(error) => Notification::error(error.to_string()),
+            }
+        });
+    }
+
+    fn connect_codex(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let args = connect_args(self.port(cx).as_deref(), force);
+        self.run_action::<CodexStatus>(Busy::Connect, args, window, cx, |this, result, _| match result {
+            Ok(answer) => {
+                this.codex.value = Some(answer);
+                this.codex.error = None;
+                Notification::success("Codex is connected: its model requests go through Argus.")
+            }
+            Err(error) => Notification::error(error.to_string()),
+        });
+    }
+
+    fn disconnect_codex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let args = vec!["codex".to_string(), "disconnect".to_string()];
+        self.run_action::<CodexStatus>(Busy::Disconnect, args, window, cx, |this, result, _| match result {
+            Ok(answer) => {
+                this.codex.value = Some(answer);
+                this.codex.error = None;
+                Notification::success("Codex is disconnected: its model requests no longer go through Argus.")
+            }
+            Err(error) => Notification::error(error.to_string()),
+        });
+    }
+
+    fn check_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        cx.notify();
+        let task = cli::update_check(cx, self.cli_path(cx));
+        let state = self.state.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let note = match &result {
+                Ok(check) if check.available => Notification::info(format!(
+                    "Argus {} is available.",
+                    check.latest.clone().unwrap_or_default()
+                )),
+                Ok(check) => Notification::success(format!("Argus {} is up to date.", check.current)),
+                Err(error) => {
+                    info!("settings: update check failed: {}", cli_error_kind(error));
+                    Notification::error(error.to_string())
+                }
+            };
+            if let Ok(check) = &result {
+                let check = check.clone();
+                state.update(cx, |s, cx| {
+                    if s.update.as_ref() != Some(&check) {
+                        s.update = Some(check);
+                        cx.notify();
+                    }
+                });
+            }
+            this.update(cx, |this, cx| {
+                this.checking_update = false;
+                this.update_error = result.err();
+                cx.notify();
+            })
+            .ok();
+            cx.update(|window, cx| window.push_notification(note, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn apply_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let args = vec!["update".to_string(), "apply".to_string()];
+        self.run_action::<UpdateApply>(Busy::UpdateApply, args, window, cx, |this, result, cx| {
+            this.state.read(cx).client().forget_prefix();
+            this.load_daemon(cx);
+            this.load_logs(cx);
+            match result {
+                Ok(answer) => {
+                    let text = if answer.message.is_empty() {
+                        format!("Argus is updated from {} to {}.", answer.from, answer.to)
+                    } else {
+                        answer.message.clone()
+                    };
+                    if let Some(check) = &mut this.state.read(cx).update.clone() {
+                        check.available = false;
+                        check.current = answer.to.clone();
+                        let check = check.clone();
+                        this.state.update(cx, |s, cx| {
+                            s.update = Some(check);
+                            cx.notify();
+                        });
+                    }
+                    Notification::success(text)
+                }
+                Err(error) => Notification::error(error.to_string()),
+            }
+        });
+    }
+
+    /// Asks before a destructive action (AlertDialog with a danger OK button).
+    fn confirm(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        title: &'static str,
+        description: impl Into<SharedString>,
+        ok: &'static str,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let view = cx.entity().downgrade();
+        let description: SharedString = description.into();
+        let action = Rc::new(action);
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            let action = action.clone();
+            alert
+                .title(title)
+                .description(description.clone())
+                .show_cancel(true)
+                .ok_text(ok)
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| action(this, window, cx)).ok();
+                    true
+                })
+        });
+    }
+
+    // ------------------------------------------------------------------ POST settings
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    /// A switch changed: `POST settings {inject_context, shorten_outputs, auto_index}`.
+    fn set_flag(&mut self, flag: Flag, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(status) = self.state.read(cx).status.clone() else {
+            return;
+        };
+        let flags = Pending::shown(&self.flags, Flags::of(&status.settings)).with(flag, on);
+        let seq = self.next_seq();
+        self.flags = Some(Pending {
+            value: flags,
+            in_flight: true,
+            seq,
+            misses: 0,
+        });
+        cx.notify();
+        let patch = flags.patch();
+        let task = self
+            .state
+            .read(cx)
+            .call(cx, move |client| client.post::<Settings>(api::SETTINGS, &patch));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let note = match &result {
+                Ok(_) => Notification::success("Settings saved."),
+                Err(error) => {
+                    info!("settings: saving the switches failed: {}", api_error_kind(error));
+                    Notification::error(api_error_text(error))
+                }
+            };
+            this.update(cx, |this, cx| {
+                if let Some(pending) = &mut this.flags
+                    && pending.seq == seq
+                {
+                    match &result {
+                        Ok(saved) if Flags::of(saved) == pending.value => pending.in_flight = false,
+                        Ok(_) | Err(_) => this.flags = None,
+                    }
+                }
+                this.state.update(cx, |s, cx| s.refresh(cx));
+                cx.notify();
+            })
+            .ok();
+            cx.update(|window, cx| window.push_notification(note, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// The router select changed: `POST settings {router_apply}`; on error the daemon's value
+    /// shows again.
+    fn set_router(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((value, _)) = ROUTER_OPTIONS.get(ix).copied() else {
+            return;
+        };
+        if self.state.read(cx).status.is_none() {
+            return;
+        }
+        let seq = self.next_seq();
+        self.router = Some(Pending {
+            value: ix,
+            in_flight: true,
+            seq,
+            misses: 0,
+        });
+        cx.notify();
+        let patch = router_patch(value);
+        let task = self
+            .state
+            .read(cx)
+            .call(cx, move |client| client.post::<Settings>(api::SETTINGS, &patch));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let note = match &result {
+                Ok(_) => Notification::success("Settings saved."),
+                Err(error) => {
+                    info!("settings: saving router_apply failed: {}", api_error_kind(error));
+                    Notification::error(api_error_text(error))
+                }
+            };
+            this.update(cx, |this, cx| {
+                if let Some(pending) = &mut this.router
+                    && pending.seq == seq
+                {
+                    match &result {
+                        Ok(saved) if router_index(&saved.router_apply) == Some(pending.value) => {
+                            pending.in_flight = false
+                        }
+                        Ok(_) | Err(_) => this.router = None,
+                    }
+                }
+                this.state.update(cx, |s, cx| s.refresh(cx));
+                cx.notify();
+            })
+            .ok();
+            cx.update(|window, cx| window.push_notification(note, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Save next to the budget field: `POST settings {pack_conversation_budget: v}`.
+    fn save_budget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.budget_saving || self.state.read(cx).status.is_none() {
+            return;
+        }
+        let v = budget_value(&self.budget.read(cx).value());
+        self.budget_saving = true;
+        cx.notify();
+        let patch = budget_patch(v);
+        let task = self
+            .state
+            .read(cx)
+            .call(cx, move |client| client.post::<Settings>(api::SETTINGS, &patch));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let note = match &result {
+                Ok(_) => Notification::success("Settings saved."),
+                Err(error) => {
+                    info!("settings: saving the budget failed: {}", api_error_kind(error));
+                    Notification::error(api_error_text(error))
+                }
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.budget_saving = false;
+                if result.is_ok() {
+                    // Show what was saved (the page's field updates once it loses focus).
+                    this.budget
+                        .update(cx, |input, cx| input.set_value(v.to_string(), window, cx));
+                }
+                this.state.update(cx, |s, cx| s.refresh(cx));
+                cx.notify();
+            })
+            .ok();
+            cx.update(|window, cx| window.push_notification(note, cx)).ok();
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------ app preferences
+
+    fn save_daemon_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.daemon_url.read(cx).value().trim().to_string();
+        let value = if text.is_empty() {
+            Ok(None)
+        } else {
+            normalize_base(&text).map(Some)
+        };
+        match value {
+            Ok(value) => {
+                let shown = value.clone().unwrap_or_default();
+                self.state
+                    .update(cx, |s, cx| s.update_prefs(|prefs| prefs.daemon_url = value, cx));
+                self.daemon_url
+                    .update(cx, |input, cx| input.set_value(shown, window, cx));
+                window.push_notification(
+                    Notification::success("Saved. Argus.app uses this address from its next start."),
+                    cx,
+                );
+            }
+            Err(error) => window.push_notification(Notification::error(error.to_string()), cx),
+        }
+    }
+
+    fn save_cli_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.cli_path.read(cx).value().trim().to_string();
+        if !text.is_empty() && !std::path::Path::new(&text).is_absolute() {
+            window.push_notification(
+                Notification::error("Give the full path of the argus tool, starting with /."),
+                cx,
+            );
+            return;
+        }
+        let value = (!text.is_empty()).then_some(text);
+        self.state
+            .update(cx, |s, cx| s.update_prefs(|prefs| prefs.cli_path = value, cx));
+        window.push_notification(Notification::success("Saved."), cx);
+    }
+
+    // ------------------------------------------------------------------ rendering
+
+    fn proxy_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::palette(cx);
+        let (connection, daemon_busy, version, listen, base) = {
+            let s = self.state.read(cx);
+            (
+                s.connection,
+                s.daemon_busy,
+                s.version(),
+                s.status.as_ref().map(|st| st.listen.clone()),
+                s.client().base().to_string(),
+            )
+        };
+        let d = self.daemon.value.clone();
+        let error = self.daemon.error.clone();
+        let unusable = cli_unusable(error.as_ref());
+        let (dot, word) = match connection {
+            Connection::Up => (DotState::Up, "Running"),
+            Connection::Down => (DotState::Down, "Not running"),
+            Connection::Connecting => (DotState::Unknown, "Checking…"),
+        };
+        let mut facts: Vec<String> = Vec::new();
+        if connection == Connection::Up {
+            if let Some(version) = version {
+                facts.push(format!("v{version}"));
+            }
+            if let Some(listen) = listen.filter(|l| !l.is_empty()) {
+                facts.push(format!("listening on {listen}"));
+            }
+        }
+        if let Some(pid) = d.as_ref().and_then(|d| d.pid) {
+            facts.push(format!("process {pid}"));
+        }
+
+        let any_busy = daemon_busy.is_some() || self.busy.is_some();
+        let running = connection == Connection::Up;
+        let mut buttons = h_flex().gap(theme::SM);
+        if !running {
+            buttons = buttons.child(
+                Button::new("proxy-start")
+                    .label(if daemon_busy == Some(DaemonAction::Start) {
+                        DaemonAction::Start.progress()
+                    } else {
+                        "Start"
+                    })
+                    .primary()
+                    .small()
+                    .rounded(theme::RADIUS_BUTTON)
+                    .loading(daemon_busy == Some(DaemonAction::Start))
+                    .disabled(any_busy || unusable)
+                    .on_click(cx.listener(|this, _, window, cx| this.run_daemon(DaemonAction::Start, window, cx))),
+            );
+        } else {
+            buttons = buttons
+                .child(
+                    Button::new("proxy-restart")
+                        .label(if daemon_busy == Some(DaemonAction::Restart) {
+                            DaemonAction::Restart.progress()
+                        } else {
+                            "Restart"
+                        })
+                        .small()
+                        .rounded(theme::RADIUS_BUTTON)
+                        .loading(daemon_busy == Some(DaemonAction::Restart))
+                        .disabled(any_busy || unusable)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.run_daemon(DaemonAction::Restart, window, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("proxy-stop")
+                        .label(if daemon_busy == Some(DaemonAction::Stop) {
+                            DaemonAction::Stop.progress()
+                        } else {
+                            "Stop"
+                        })
+                        .danger()
+                        .small()
+                        .rounded(theme::RADIUS_BUTTON)
+                        .loading(daemon_busy == Some(DaemonAction::Stop))
+                        .disabled(any_busy || unusable)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm(
+                                window,
+                                cx,
+                                "Stop Argus?",
+                                "While the proxy is stopped, Codex's model requests and the graph tools fail until \
+                                 it runs again, unless you disconnect Codex first.",
+                                "Stop",
+                                |this, window, cx| this.run_daemon(DaemonAction::Stop, window, cx),
+                            )
+                        })),
+                );
+        }
+        buttons = buttons.child(
+            Button::new("proxy-reload")
+                .icon(icons::refresh())
+                .ghost()
+                .small()
+                .rounded(theme::RADIUS_BUTTON)
+                .tooltip("Check again")
+                .loading(self.daemon.loading)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.load_daemon(cx);
+                    this.load_logs(cx);
+                })),
+        );
+
+        let status_line = h_flex()
+            .gap(theme::SM)
+            .child(widgets::state_dot("settings-proxy-dot", dot, &p))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(word))
+            .children((!facts.is_empty()).then(|| {
+                div()
+                    .text_color(p.dim)
+                    .font_features(theme::tabular())
+                    .truncate()
+                    .child(facts.join(" · "))
+            }));
+
+        let mut body: Vec<AnyElement> = vec![
+            h_flex()
+                .w_full()
+                .gap(theme::LG)
+                .child(div().flex_1().min_w_0().child(status_line))
+                .child(buttons)
+                .into_any_element(),
+        ];
+        if let Some(error) = &error {
+            body.push(cli_banner(error, &p));
+        }
+        let installed = d.as_ref().is_some_and(|d| d.installed);
+        let login_busy = matches!(self.busy, Some(Busy::Install | Busy::Uninstall));
+        body.push(setting_row(
+            "Start Argus when you log in",
+            Some(
+                "A LaunchAgent starts the proxy at login and starts it again if it stops. Off: the proxy runs only \
+                 when you start it."
+                    .into(),
+            ),
+            Switch::new("proxy-login-item")
+                .checked(installed)
+                .disabled(d.is_none() || any_busy || login_busy)
+                .on_click(cx.listener(|this, on: &bool, window, cx| {
+                    if *on {
+                        this.install(window, cx);
+                    } else {
+                        this.confirm(
+                            window,
+                            cx,
+                            "Stop starting Argus at login?",
+                            "This removes the LaunchAgent and stops the proxy now. Codex's model requests fail \
+                             while it is stopped, unless you disconnect Codex first.",
+                            "Remove",
+                            |this, window, cx| this.uninstall(window, cx),
+                        );
+                    }
+                }))
+                .into_any_element(),
+            &p,
+        ));
+        let mono = |text: String| widgets::mono(text, cx).truncate().into_any_element();
+        body.push(widgets::kv_row("Address", mono(base), &p));
+        if let Some(d) = &d {
+            body.push(widgets::kv_row(
+                "LaunchAgent",
+                match d.plist.clone().filter(|p| !p.is_empty()) {
+                    Some(plist) => mono(plist),
+                    None => div().text_color(p.dim).child("not installed").into_any_element(),
+                },
+                &p,
+            ));
+            if !d.binary.is_empty() {
+                body.push(widgets::kv_row("Program", mono(d.binary.clone()), &p));
+            }
+            if !d.log.is_empty() {
+                body.push(widgets::kv_row("Log file", mono(d.log.clone()), &p));
+            }
+        }
+        body.push(self.log_tail(cx));
+        group(None, body, &p)
+    }
+
+    fn log_tail(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::palette(cx);
+        let mono = theme::mono(cx);
+        let header = h_flex()
+            .gap(theme::SM)
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(theme::CAPTION)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.dim)
+                    .child(format!("Log (last {LOG_LINES} lines)")),
+            )
+            .child(
+                Button::new("proxy-log-reload")
+                    .icon(icons::refresh())
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Read the log again")
+                    .loading(self.logs.loading)
+                    .on_click(cx.listener(|this, _, _, cx| this.load_logs(cx))),
+            );
+        let content: AnyElement = match (&self.logs.value, &self.logs.error) {
+            (Some(logs), _) if !logs.lines.is_empty() => div()
+                .id("proxy-log")
+                .w_full()
+                .max_h(px(260.))
+                .px(theme::MD)
+                .py(px(10.))
+                .rounded(theme::RADIUS_ROW)
+                .bg(p.muted)
+                .font_family(mono)
+                .text_size(theme::LABEL)
+                .overflow_y_scroll()
+                .track_scroll(&self.log_scroll)
+                .children(
+                    logs.lines
+                        .iter()
+                        .map(|line| div().child(SharedString::from(line.clone()))),
+                )
+                .into_any_element(),
+            (Some(_), _) => div().text_color(p.dim).child("The log is empty.").into_any_element(),
+            (None, Some(_)) => div()
+                .text_color(p.dim)
+                .child("The log needs the argus command-line tool (see above).")
+                .into_any_element(),
+            (None, None) => div().text_color(p.dim).child("Reading…").into_any_element(),
+        };
+        v_flex().gap(theme::SM).child(header).child(content).into_any_element()
+    }
+
+    fn codex_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::palette(cx);
+        let base = self.state.read(cx).client().base().to_string();
+        let c = self.codex.value.clone();
+        let error = self.codex.error.clone();
+        let unusable = cli_unusable(error.as_ref());
+        let busy = self.busy;
+        let any_busy = busy.is_some();
+        let mut body: Vec<AnyElement> = Vec::new();
+
+        let (dot, word, detail) = match &c {
+            Some(c) if c.connected => (DotState::Up, "Connected", "Codex's model requests go through Argus."),
+            Some(_) => (
+                DotState::Idle,
+                "Not connected",
+                "Codex sends its model requests straight to OpenAI.",
+            ),
+            None if self.codex.loading => (DotState::Unknown, "Checking…", ""),
+            None => (DotState::Unknown, "Unknown", ""),
+        };
+        let mut buttons = h_flex().gap(theme::SM);
+        match &c {
+            Some(c) if c.connected => {
+                buttons = buttons.child(
+                    Button::new("codex-disconnect")
+                        .label("Disconnect")
+                        .small()
+                        .rounded(theme::RADIUS_BUTTON)
+                        .loading(busy == Some(Busy::Disconnect))
+                        .disabled(any_busy || unusable)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm(
+                                window,
+                                cx,
+                                "Disconnect Codex?",
+                                "Argus removes its lines from Codex's config.toml. Codex's model requests then go \
+                                 straight to OpenAI and Argus no longer shortens them or adds graph context.",
+                                "Disconnect",
+                                |this, window, cx| this.disconnect_codex(window, cx),
+                            )
+                        })),
+                );
+            }
+            Some(c) if c.other_url.as_deref().is_some_and(|u| !u.is_empty()) => {
+                let other = c.other_url.clone().unwrap_or_default();
+                buttons = buttons.child(
+                    Button::new("codex-connect-force")
+                        .label("Connect anyway")
+                        .primary()
+                        .small()
+                        .rounded(theme::RADIUS_BUTTON)
+                        .loading(busy == Some(Busy::Connect))
+                        .disabled(any_busy || unusable)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.confirm(
+                                window,
+                                cx,
+                                "Replace Codex's model address?",
+                                format!(
+                                    "Codex's config.toml sends model requests to {other}. Connecting replaces that \
+                                     address with Argus (a backup of the file is kept)."
+                                ),
+                                "Connect",
+                                |this, window, cx| this.connect_codex(true, window, cx),
+                            )
+                        })),
+                );
+            }
+            _ => {
+                buttons = buttons.child(
+                    Button::new("codex-connect")
+                        .label("Connect")
+                        .primary()
+                        .small()
+                        .rounded(theme::RADIUS_BUTTON)
+                        .loading(busy == Some(Busy::Connect))
+                        .disabled(any_busy || unusable || c.is_none())
+                        .on_click(cx.listener(|this, _, window, cx| this.connect_codex(false, window, cx))),
+                );
+            }
+        }
+        buttons = buttons.child(
+            Button::new("codex-reload")
+                .icon(icons::refresh())
+                .ghost()
+                .small()
+                .rounded(theme::RADIUS_BUTTON)
+                .tooltip("Check again")
+                .loading(self.codex.loading)
+                .on_click(cx.listener(|this, _, _, cx| this.load_codex(cx))),
+        );
+        body.push(
+            h_flex()
+                .w_full()
+                .gap(theme::LG)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(theme::SM)
+                        .child(widgets::state_dot("settings-codex-dot", dot, &p))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(word))
+                        .children((!detail.is_empty()).then(|| div().text_color(p.dim).truncate().child(detail))),
+                )
+                .child(buttons)
+                .into_any_element(),
+        );
+        if let Some(error) = &error {
+            body.push(cli_banner(error, &p));
+        }
+        if let Some(c) = &c {
+            if let Some(other) = c.other_url.clone().filter(|u| !u.is_empty()) {
+                body.push(
+                    widgets::banner(Tone::Warn, &p)
+                        .child(div().flex_1().child(format!(
+                            "Codex's config sends model requests to another address: {other}"
+                        )))
+                        .into_any_element(),
+                );
+            }
+            let mono = |text: String| widgets::mono(text, cx).truncate().into_any_element();
+            let dash = || div().text_color(p.dim).child(widgets::UNKNOWN).into_any_element();
+            if !c.config.is_empty() {
+                body.push(widgets::kv_row("Config file", mono(c.config.clone()), &p));
+            }
+            body.push(widgets::kv_row(
+                "Model address",
+                c.base_url.clone().filter(|u| !u.is_empty()).map_or_else(dash, mono),
+                &p,
+            ));
+            body.push(widgets::kv_row(
+                "Graph tools",
+                div()
+                    .child(if c.mcp {
+                        "registered (local_graph)"
+                    } else {
+                        "not registered"
+                    })
+                    .into_any_element(),
+                &p,
+            ));
+            body.push(widgets::kv_row(
+                "Backup",
+                c.backup.clone().filter(|b| !b.is_empty()).map_or_else(dash, mono),
+                &p,
+            ));
+            if !c.lines.is_empty() {
+                let lines = c.lines.join("\n");
+                body.push(
+                    v_flex()
+                        .gap(theme::ICON_GAP)
+                        .child(
+                            h_flex()
+                                .gap(theme::SM)
+                                .child(sub_heading("The lines Argus writes into config.toml", &p))
+                                .child(copy_chip("codex-lines-copy", &lines)),
+                        )
+                        .child(pre_block(&lines, &p, cx))
+                        .into_any_element(),
+                );
+            }
+        }
+        body.push(self.connect_by_hand(&base, cx));
+        group(None, body, &p)
+    }
+
+    /// The web page's "Connect Codex" dialog, verbatim, for the daemon this app talks to.
+    fn connect_by_hand(&self, base: &str, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::palette(cx);
+        let (snippet, mcp) = connect_snippets(base);
+        let intro = rich_text(
+            &[
+                ("Add this to ".into(), false),
+                ("~/.codex/config.toml".into(), true),
+                (
+                    ". One line: model requests go through this proxy, your ChatGPT or API-key login stays as it is, \
+                     and the CLI and the desktop app both read this file. Remove the line to stop."
+                        .into(),
+                    false,
+                ),
+            ],
+            p.ink,
+            cx,
+        );
+        let optional = rich_text(
+            &[
+                ("Optional: the graph tools for the agent: ".into(), false),
+                (mcp.clone(), true),
+            ],
+            p.dim,
+            cx,
+        );
+        v_flex()
+            .gap(theme::SM)
+            .child(sub_heading("Connect by hand", &p))
+            .child(div().child(intro))
+            .child(
+                h_flex()
+                    .gap(theme::SM)
+                    .items_start()
+                    .child(div().flex_1().min_w_0().child(pre_block(&snippet, &p, cx)))
+                    .child(copy_chip("codex-snippet-copy", &snippet)),
+            )
+            .child(
+                h_flex()
+                    .gap(theme::SM)
+                    .child(div().flex_1().min_w_0().child(optional))
+                    .child(copy_chip("codex-mcp-copy", &mcp)),
+            )
+            .into_any_element()
+    }
+
+    fn requests_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::palette(cx);
+        let settings = self.state.read(cx).status.as_ref().map(|s| s.settings.clone());
+        let disabled = settings.is_none();
+        let settings = settings.unwrap_or_default();
+        let flags = Pending::shown(&self.flags, Flags::of(&settings));
+        let router = self
+            .router
+            .as_ref()
+            .map(|r| Some(r.value))
+            .unwrap_or_else(|| router_index(&settings.router_apply));
+
+        let switch = |id: &'static str, flag: Flag, on: bool, cx: &mut Context<Self>| -> AnyElement {
+            Switch::new(id)
+                .checked(on)
+                .disabled(disabled)
+                .on_click(cx.listener(move |this, on: &bool, window, cx| this.set_flag(flag, *on, window, cx)))
+                .into_any_element()
+        };
+        let inject = switch("settings-inject", Flag::Inject, flags.inject_context, cx);
+        let shorten = switch("settings-shorten", Flag::Shorten, flags.shorten_outputs, cx);
+        let auto = switch("settings-auto-index", Flag::AutoIndex, flags.auto_index, cx);
+        let budget = h_flex()
+            .gap(theme::SM)
+            .child(NumberInput::new(&self.budget).small().disabled(disabled).w(px(140.)))
+            .child(
+                Button::new("settings-budget-save")
+                    .label("Save")
+                    .small()
+                    .rounded(theme::RADIUS_BUTTON)
+                    .loading(self.budget_saving)
+                    .disabled(disabled || self.budget_saving)
+                    .on_click(cx.listener(|this, _, window, cx| this.save_budget(window, cx))),
+            )
+            .into_any_element();
+        let router_select = RadioGroup::vertical("settings-router-apply")
+            .selected_index(router)
+            .disabled(disabled)
+            .children(ROUTER_OPTIONS.map(|(_, text)| text))
+            .on_click(cx.listener(|this, ix: &usize, window, cx| this.set_router(*ix, window, cx)));
+        let body = vec![
+            setting_row(INJECT_LABEL, None, inject, &p),
+            setting_row(SHORTEN_LABEL, None, shorten, &p),
+            setting_row(AUTO_INDEX_LABEL, None, auto, &p),
+            setting_row(BUDGET_LABEL, None, budget, &p),
+            v_flex()
+                .gap(theme::SM)
+                .child(div().child(ROUTER_LABEL))
+                .child(div().pl(px(4.)).child(router_select))
+                .into_any_element(),
+            div()
+                .text_size(theme::LABEL)
+                .text_color(p.dim)
+                .child(ROUTER_HELP)
+                .into_any_element(),
+        ];
+        group(None, body, &p)
+    }
+
+    fn updates_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::palette(cx);
+        let (check, version) = {
+            let s = self.state.read(cx);
+            (s.update.clone(), s.version())
+        };
+        let current = check
+            .as_ref()
+            .map(|c| c.current.clone())
+            .filter(|c| !c.is_empty())
+            .or_else(|| version.map(|v| v.to_string()))
+            .unwrap_or_else(|| widgets::UNKNOWN.into());
+        let latest = check
+            .as_ref()
+            .and_then(|c| c.latest.clone())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| widgets::UNKNOWN.into());
+        let available = check.as_ref().is_some_and(|c| c.available);
+        let method = check.as_ref().map(|c| c.method.clone()).unwrap_or_default();
+        let can_apply = available && method != "none" && !method.is_empty();
+        let (dot, word) = match &check {
+            Some(_) if available => (DotState::Finished, format!("Argus {latest} is available")),
+            Some(_) => (DotState::Idle, "Argus is up to date".to_string()),
+            None => (DotState::Unknown, "Not checked yet".to_string()),
+        };
+        let how = match method.as_str() {
+            "download" => Some(
+                "Update now downloads the release, checks its SHA-256, installs it next to the old one and restarts \
+                 the proxy; if the new version does not answer, the old one comes back."
+                    .to_string(),
+            ),
+            "source" => Some(format!(
+                "Update now checks out the release in {} and runs scripts/install-macos.sh, then restarts the proxy.",
+                check
+                    .as_ref()
+                    .and_then(|c| c.source_dir.clone())
+                    .unwrap_or_else(|| "the source folder".into())
+            )),
+            "none" => Some("This install cannot update itself. Get the new version from the release page.".to_string()),
+            _ => None,
+        };
+        let url = check
+            .as_ref()
+            .map(|c| c.url.clone())
+            .filter(|u| u.starts_with("https://"));
+        let busy = self.busy;
+        let to = latest.clone();
+        let buttons = h_flex()
+            .gap(theme::SM)
+            .child(
+                Button::new("update-check")
+                    .label("Check now")
+                    .small()
+                    .rounded(theme::RADIUS_BUTTON)
+                    .loading(self.checking_update)
+                    .disabled(self.checking_update)
+                    .on_click(cx.listener(|this, _, window, cx| this.check_update(window, cx))),
+            )
+            .when(can_apply, |row| {
+                row.child(
+                    Button::new("update-apply")
+                        .label("Update now")
+                        .primary()
+                        .small()
+                        .rounded(theme::RADIUS_BUTTON)
+                        .loading(busy == Some(Busy::UpdateApply))
+                        .disabled(busy.is_some())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.confirm(
+                                window,
+                                cx,
+                                "Update Argus?",
+                                update_text(&to),
+                                "Update",
+                                |this, window, cx| this.apply_update(window, cx),
+                            )
+                        })),
+                )
+            })
+            .when_some(url, |row, url| {
+                row.child(
+                    Button::new("update-release-page")
+                        .label("Release page")
+                        .ghost()
+                        .small()
+                        .rounded(theme::RADIUS_BUTTON)
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+            });
+        let mut body = vec![
+            h_flex()
+                .w_full()
+                .gap(theme::LG)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(theme::SM)
+                        .child(widgets::state_dot("settings-update-dot", dot, &p))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(word)),
+                )
+                .child(buttons)
+                .into_any_element(),
+            widgets::kv_row(
+                "Installed",
+                div().font_features(theme::tabular()).child(current).into_any_element(),
+                &p,
+            ),
+            widgets::kv_row(
+                "Latest",
+                div().font_features(theme::tabular()).child(latest).into_any_element(),
+                &p,
+            ),
+        ];
+        if let Some(how) = how {
+            body.push(
+                div()
+                    .text_size(theme::LABEL)
+                    .text_color(p.dim)
+                    .child(how)
+                    .into_any_element(),
+            );
+        }
+        if let Some(error) = &self.update_error {
+            body.push(cli_banner(error, &p));
+        }
+        group(None, body, &p)
+    }
+
+    /// The way back to the page of the first start (`setup.rs`).
+    fn setup_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::palette(cx);
+        let open = Button::new("settings-setup")
+            .label("Open")
+            .small()
+            .rounded(theme::RADIUS_BUTTON)
+            .on_click(|_, _, cx| crate::ui::setup::open(cx));
+        group(
+            None,
+            vec![setting_row(
+                "Set up Argus",
+                Some("Shows the first steps again: install the engine, connect Codex, connect your AI.".into()),
+                open.into_any_element(),
+                &p,
+            )],
+            &p,
+        )
+    }
+
+    fn appearance_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::palette(cx);
+        let current = self.state.read(cx).prefs.appearance;
+        let choices = [Appearance::System, Appearance::Light, Appearance::Dark];
+        let selected = choices.iter().position(|a| *a == current);
+        let state = self.state.clone();
+        let choice = parts::segmented(
+            "settings-appearance",
+            choices.map(|a| a.label().into()).into(),
+            selected,
+            move |ix, _, cx| {
+                if let Some(appearance) = choices.get(ix).copied() {
+                    state.update(cx, |s, cx| s.set_appearance(appearance, cx));
+                }
+            },
+        );
+        group(
+            Some("Look"),
+            vec![setting_row("Colours", Some("System follows macOS.".into()), choice, &p)],
+            &p,
+        )
+    }
+
+    fn app_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::palette(cx);
+        let (base, from_env, panel) = {
+            let s = self.state.read(cx);
+            (
+                s.client().base().to_string(),
+                std::env::var("ARGUS_DAEMON").is_ok() || std::env::var("LGE_DAEMON").is_ok(),
+                s.prefs.panel.clone(),
+            )
+        };
+        let address_hint: SharedString = if from_env {
+            format!("Used from the next start of Argus.app. Now {base}, set by ARGUS_DAEMON, which wins.").into()
+        } else {
+            format!("Used from the next start of Argus.app. Now {base}.").into()
+        };
+        let address = h_flex()
+            .gap(theme::SM)
+            .child(Input::new(&self.daemon_url).small().w(px(260.)))
+            .child(
+                Button::new("settings-daemon-url-save")
+                    .label("Save")
+                    .small()
+                    .rounded(theme::RADIUS_BUTTON)
+                    .on_click(cx.listener(|this, _, window, cx| this.save_daemon_url(window, cx))),
+            )
+            .into_any_element();
+        let tool = h_flex()
+            .gap(theme::SM)
+            .child(Input::new(&self.cli_path).small().w(px(260.)))
+            .child(
+                Button::new("settings-cli-path-save")
+                    .label("Save")
+                    .small()
+                    .rounded(theme::RADIUS_BUTTON)
+                    .on_click(cx.listener(|this, _, window, cx| this.save_cli_path(window, cx))),
+            )
+            .into_any_element();
+        let menu = panel.as_deref() == Some("menu");
+        let state = self.state.clone();
+        let panel_choice = parts::segmented(
+            "settings-panel",
+            vec!["Panel".into(), "Menu".into()],
+            Some(usize::from(menu)),
+            move |ix, _, cx| {
+                let value = if ix == 1 { "menu" } else { "popup" };
+                state.update(cx, |s, cx| s.update_prefs(|prefs| prefs.panel = Some(value.into()), cx));
+            },
+        );
+        group(
+            Some("App"),
+            vec![
+                setting_row("Proxy address", Some(address_hint), address, &p),
+                setting_row(
+                    "Command-line tool",
+                    Some("Empty: ~/.local/bin/argus, then ~/.local/bin/lge.".into()),
+                    tool,
+                    &p,
+                ),
+                setting_row(
+                    "Clicking the menu-bar icon opens",
+                    Some(
+                        "The panel shows the proxy, today's savings and your projects; the menu lists commands.".into(),
+                    ),
+                    panel_choice,
+                    &p,
+                ),
+            ],
+            &p,
+        )
+    }
+}
+
+/// A settings group: its rows on one card. `title` is left out when the page says it already.
+pub(crate) fn group(title: Option<&'static str>, body: Vec<AnyElement>, p: &Palette) -> AnyElement {
+    let rows = body
+        .into_iter()
+        .map(|row| {
+            div()
+                .w_full()
+                .px(theme::LG)
+                .py(theme::MD)
+                .text_size(theme::MESSAGE)
+                .child(row)
+                .into_any_element()
+        })
+        .collect();
+    v_flex()
+        .w_full()
+        .flex_none()
+        .gap(theme::SM)
+        .children(title.map(|title| sub_heading(title, p)))
+        .child(parts::card_rows(rows, p))
+        .into_any_element()
+}
+
+/// Label (and dim hint) on the left, the control on the right.
+pub(crate) fn setting_row(
+    label: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    control: AnyElement,
+    p: &Palette,
+) -> AnyElement {
+    h_flex()
+        .w_full()
+        .min_h(px(28.))
+        .gap(theme::LG)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(div().child(label.into()))
+                .children(hint.map(|h| div().text_size(theme::CAPTION).text_color(p.dim).child(h))),
+        )
+        .child(div().flex_none().child(control))
+        .into_any_element()
+}
+
+fn sub_heading(text: &'static str, p: &Palette) -> AnyElement {
+    div()
+        .text_size(theme::CAPTION)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.dim)
+        .child(text)
+        .into_any_element()
+}
+
+/// Why a CLI-driven part cannot show: the tool is missing, too old, or the command failed.
+fn cli_banner(error: &CliError, p: &Palette) -> AnyElement {
+    let tone = if cli_unusable(Some(error)) {
+        Tone::Warn
+    } else {
+        Tone::Bad
+    };
+    widgets::banner(tone, p)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(theme::LABEL)
+                .child(error.to_string()),
+        )
+        .into_any_element()
+}
+
+/// What a page is for, under its title.
+fn page_text(page: SettingsPage) -> &'static str {
+    match page {
+        SettingsPage::Providers => "The models Argus can use, and which one does the work.",
+        SettingsPage::Proxy => "The program between Codex and OpenAI.",
+        SettingsPage::Codex => "Whether Codex's requests go through Argus.",
+        SettingsPage::Review => "The limit of a review, and GitHub.",
+        SettingsPage::Tokens => "What Argus may change in a request to save tokens.",
+        SettingsPage::Appearance => "How Argus looks and opens.",
+        SettingsPage::Updates => "The installed version and the newest one.",
+    }
+}
+
+fn page_icon(page: SettingsPage) -> Icon {
+    match page {
+        SettingsPage::Providers => icons::brain(),
+        SettingsPage::Proxy => icons::server(),
+        SettingsPage::Codex => icons::plug(),
+        SettingsPage::Review => icons::pull_request(),
+        SettingsPage::Tokens => icons::scissors(),
+        SettingsPage::Appearance => icons::palette(),
+        SettingsPage::Updates => icons::download(),
+    }
+}
+
+impl SettingsView {
+    /// A page in the window's sidebar.
+    fn nav_row(&self, page: SettingsPage, selected: bool, p: &Palette) -> AnyElement {
+        let state = self.state.clone();
+        SidebarRow::new(page_icon(page), page.label(), selected)
+            .build(SharedString::from(format!("settings-{page:?}")), p)
+            .h(px(34.))
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.show_settings_page(page, cx)))
+            .into_any_element()
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::palette(cx);
+        let page = self.state.read(cx).settings_page;
+        let groups = match page {
+            SettingsPage::Providers => vec![self.providers.clone().into_any_element()],
+            SettingsPage::Proxy => vec![self.proxy_group(cx)],
+            SettingsPage::Codex => vec![self.codex_group(cx)],
+            SettingsPage::Review => vec![self.review.clone().into_any_element()],
+            SettingsPage::Tokens => vec![self.requests_group(cx)],
+            SettingsPage::Appearance => vec![self.appearance_group(cx), self.app_group(cx)],
+            SettingsPage::Updates => vec![self.updates_group(cx), self.setup_group(cx)],
+        };
+        let row = |wanted: SettingsPage| self.nav_row(wanted, wanted == page, &p);
+        let (last, pages) = SettingsPage::ALL.split_last().expect("there are pages");
+        let nav = v_flex()
+            .flex_none()
+            .w(px(188.))
+            .h_full()
+            .bg(p.sidebar)
+            .text_color(p.sidebar_ink)
+            .border_r_1()
+            .border_color(p.sidebar_line)
+            .child(
+                TitleBar::new()
+                    .h(theme::TITLEBAR)
+                    .bg(gpui::transparent_black())
+                    .border_b_0(),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .pr(theme::LG)
+                    .pt(theme::XS)
+                    .pb(theme::LG)
+                    .child(parts::sidebar_title("Settings", window)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .px(px(parts::SIDEBAR_EDGE))
+                    .gap(px(2.))
+                    .children(pages.iter().copied().map(row)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(parts::SIDEBAR_EDGE))
+                    .pb(theme::SM)
+                    .child(row(*last)),
+            );
+        h_flex()
+            .size_full()
+            .items_start()
+            .bg(p.window)
+            .text_color(p.ink)
+            .text_size(theme::BODY)
+            .child(nav)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        v_flex()
+                            .flex_none()
+                            .px(theme::XXL)
+                            .pt(px(20.))
+                            .pb(theme::LG)
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(theme::TITLE)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(page.label()),
+                            )
+                            .child(div().text_size(theme::CAPTION).text_color(p.dim).child(page_text(page))),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("settings-scroll-{page:?}")))
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .px(theme::XXL)
+                                    .pb(theme::XXL)
+                                    .gap(theme::LG)
+                                    .children(groups),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_update_says_what_it_stops() {
+        assert_eq!(
+            update_text("0.1.1"),
+            "Argus 0.1.1 replaces the installed version and the proxy restarts. This pauses Codex's requests for a few \
+             seconds and stops the work on issues and the reviews that run now."
+        );
+    }
+
+    #[test]
+    fn switch_bodies_send_all_three_like_the_page() {
+        let flags = Flags {
+            inject_context: true,
+            shorten_outputs: true,
+            auto_index: true,
+        }
+        .with(Flag::Shorten, false);
+        assert_eq!(
+            serde_json::to_string(&flags.patch()).unwrap(),
+            r#"{"inject_context":true,"shorten_outputs":false,"auto_index":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&budget_patch(3000)).unwrap(),
+            r#"{"pack_conversation_budget":3000}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&router_patch("low-only")).unwrap(),
+            r#"{"router_apply":"low-only"}"#
+        );
+    }
+
+    #[test]
+    fn budget_is_rounded_and_never_negative() {
+        assert_eq!(budget_value("3000"), 3000);
+        assert_eq!(budget_value(" 1234.5 "), 1235);
+        assert_eq!(budget_value("1234.4"), 1234);
+        assert_eq!(budget_value("-50"), 0);
+        assert_eq!(budget_value("-0.4"), 0);
+        assert_eq!(budget_value(""), 0);
+        assert_eq!(budget_value("abc"), 0);
+        assert_eq!(budget_value("1e3"), 1000);
+        assert_eq!(budget_value("inf"), 0);
+    }
+
+    #[test]
+    fn router_options_match_the_page() {
+        assert_eq!(router_index(""), Some(0));
+        assert_eq!(router_index("off"), Some(0));
+        assert_eq!(router_index("low-only"), Some(1));
+        assert_eq!(router_index("low-and-medium"), Some(2));
+        assert_eq!(router_index("sideways"), None);
+        assert_eq!(ROUTER_OPTIONS[0].1, "off (log the recommendation only)");
+        assert_eq!(ROUTER_OPTIONS[1].1, "low only (a change in one file)");
+        assert_eq!(ROUTER_OPTIONS[2].1, "low and medium (one service)");
+    }
+
+    #[test]
+    fn connect_snippets_use_the_app_address() {
+        let (line, mcp) = connect_snippets("http://127.0.0.1:8787");
+        assert_eq!(line, r#"openai_base_url = "http://127.0.0.1:8787/v1""#);
+        assert_eq!(mcp, "codex mcp add local_graph --url http://127.0.0.1:8787/mcp");
+    }
+
+    #[test]
+    fn cli_arguments() {
+        assert_eq!(install_args(Some("8787"), &[]), ["daemon", "install"]);
+        assert_eq!(
+            install_args(Some("8890"), &["/w/a".to_string()]),
+            ["daemon", "install", "--port", "8890", "--workspace", "/w/a"]
+        );
+        assert_eq!(connect_args(None, false), ["codex", "connect"]);
+        assert_eq!(connect_args(Some("8787"), true), ["codex", "connect", "--force"]);
+        assert_eq!(
+            connect_args(Some("8894"), false),
+            ["codex", "connect", "--port", "8894"]
+        );
+    }
+
+    #[test]
+    fn pending_values_settle_on_a_matching_snapshot() {
+        let mut pending = Pending {
+            value: 2usize,
+            in_flight: true,
+            seq: 1,
+            misses: 0,
+        };
+        assert!(pending.keep(0), "kept while the POST is in flight");
+        pending.in_flight = false;
+        assert!(pending.keep(0), "one stale snapshot may still be on its way");
+        assert!(!pending.keep(0), "two snapshots disagree: another client won");
+        let mut pending = Pending {
+            value: 2usize,
+            in_flight: false,
+            seq: 1,
+            misses: 0,
+        };
+        assert!(!pending.keep(2));
+        assert_eq!(Pending::shown(&Some(pending), 0), 2);
+        assert_eq!(Pending::<usize>::shown(&None, 0), 0);
+    }
+
+    #[test]
+    fn old_cli_is_reported_as_unusable() {
+        let old = cli::parse_output(
+            "lge daemon status --json",
+            false,
+            b"",
+            b"error: unrecognized subcommand 'daemon'\n\nUsage: lge",
+        )
+        .unwrap_err();
+        assert!(cli_unusable(Some(&old)));
+        assert!(old.to_string().contains("too old"));
+        assert!(cli_unusable(Some(&CliError::Missing { searched: vec![] })));
+        assert!(!cli_unusable(Some(&CliError::Failed {
+            command: "x".into(),
+            message: "y".into()
+        })));
+        assert!(!cli_unusable(None));
+    }
+}

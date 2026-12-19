@@ -1,0 +1,20 @@
+[package]
+name = "argus-retrieve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+argus-core = { path = "../argus-core" }
+argus-index = { path = "../argus-index" }
+argus-resolve = { path = "../argus-resolve" }
+argus-store = { path = "../argus-store" }
+tiktoken-rs = "0.12.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"

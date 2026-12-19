@@ -1,0 +1,405 @@
+//! A host with a database, a temporary repository, and fakes of Codex, Claude
+//! Code and an API.
+
+// Each test file uses its own part of this.
+#![allow(dead_code)]
+
+use anyhow::bail;
+use argus_board::{Board, Brief, BriefAsk, Call, Host, ProjectInfo};
+use argus_providers::{Answer, ApiAsk, Heard, Providers};
+use argus_store::{GraphStore, Store};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Both CLIs. It says who it is like the real ones; any other call is recorded,
+/// its input read to the end (so it hangs when that is not closed), and then it
+/// does what the test wrote to `behave.<name>`.
+const CLI: &str = r#"#!/bin/sh
+here=$(cd "$(dirname "$0")" && pwd)
+name=$(basename "$0")
+case "$name $*" in
+  "codex --version") echo "codex-cli 0.160.0"; exit 0 ;;
+  "codex login status") echo "Logged in using ChatGPT"; exit 0 ;;
+  "claude --version") echo "2.1.302 (Claude Code)"; exit 0 ;;
+  "claude auth status") echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0 ;;
+esac
+n=1
+while ! mkdir "$here/calls/$n" 2>/dev/null; do n=$((n+1)); done
+call="$here/calls/$n"
+echo "$name" > "$call/name"
+printf '%s\n' "$@" > "$call/args"
+pwd -P > "$call/cwd"
+printf '%s' "$PATH" > "$call/path"
+cat > "$call/stdin"
+: > "$call/ready"
+. "$here/behave.$name"
+"#;
+
+/// A run that answers "All good." in the thread `thread-1`.
+pub const ANSWER: &str = r#"
+echo '{"type":"thread.started","thread_id":"thread-1"}'
+echo '{"type":"turn.started"}'
+echo '{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"/bin/zsh -lc '"'cargo test'"'"}}'
+echo '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"All good."}}'
+echo '{"type":"turn.completed","usage":{}}'
+"#;
+
+/// The same of Claude, in the session `session-1`.
+pub const CLAUDE_ANSWER: &str = r#"
+echo '{"type":"system","subtype":"init","session_id":"session-1","tools":["Read"]}'
+echo '{"type":"assistant","session_id":"session-1","parent_tool_use_id":null,"message":{"model":"m","content":[{"type":"text","text":"Claude agrees."}]}}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"Claude agrees.","session_id":"session-1","usage":{"input_tokens":2,"cache_read_input_tokens":30,"cache_creation_input_tokens":10,"output_tokens":4}}'
+"#;
+
+/// A run that goes on until it is ended.
+pub const HANG: &str = r#"
+echo '{"type":"thread.started","thread_id":"thread-1"}'
+echo '{"type":"turn.started"}'
+exec sleep 60
+"#;
+
+/// What the API answers in a test.
+pub type Api = dyn Fn(&ApiAsk, &mut dyn FnMut(Heard)) -> anyhow::Result<Answer> + Send + Sync;
+
+pub struct TestHost {
+    pub dir: PathBuf,
+    store: Store,
+    pub projects: Mutex<Vec<ProjectInfo>>,
+    /// Called whenever the projects are asked for.
+    pub on_projects: Mutex<Arc<dyn Fn() + Send + Sync>>,
+    pub codex: Mutex<Option<PathBuf>>,
+    providers: Providers,
+    /// What is known about every work, and the text and folder it was asked with.
+    pub brief: Mutex<Option<String>>,
+    pub briefs_asked: Mutex<Vec<(String, PathBuf)>>,
+    /// The graph of every project is ready, or its first index still runs.
+    pub graph: AtomicBool,
+    pub indexing: AtomicBool,
+    /// The folders whose index was to be started.
+    pub prepared: Mutex<Vec<PathBuf>>,
+    pub codex_starts_graph_tools: AtomicBool,
+    pub api: Mutex<Arc<Api>>,
+    pub asked: Mutex<Vec<ApiAsk>>,
+    clock: AtomicI64,
+    _temp: tempfile::TempDir,
+}
+
+impl Host for TestHost {
+    fn store(&self) -> &dyn GraphStore {
+        &self.store
+    }
+
+    fn projects(&self) -> Vec<ProjectInfo> {
+        let asked = self.on_projects.lock().unwrap().clone();
+        asked();
+        self.projects.lock().unwrap().clone()
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.dir.join("data")
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn codex(&self) -> Option<PathBuf> {
+        self.codex.lock().unwrap().clone()
+    }
+
+    fn providers(&self) -> &Providers {
+        &self.providers
+    }
+
+    fn prepare(&self, root: &Path) {
+        self.prepared.lock().unwrap().push(root.to_path_buf());
+    }
+
+    fn indexing(&self, _project: &ProjectInfo, _root: &Path) -> bool {
+        self.indexing.load(Ordering::SeqCst)
+    }
+
+    fn brief(&self, ask: &BriefAsk) -> Brief {
+        let asked = (ask.text.to_string(), ask.root.to_path_buf());
+        self.briefs_asked.lock().unwrap().push(asked);
+        Brief {
+            text: self.brief.lock().unwrap().clone(),
+            whole: self.graph.load(Ordering::SeqCst),
+        }
+    }
+
+    fn codex_starts_graph_tools(&self) -> bool {
+        self.codex_starts_graph_tools.load(Ordering::SeqCst)
+    }
+
+    fn mcp_url(&self) -> Option<String> {
+        Some("http://127.0.0.1:1/mcp".to_string())
+    }
+
+    fn ask(&self, ask: ApiAsk, hear: &mut dyn FnMut(Heard)) -> anyhow::Result<Answer> {
+        self.asked.lock().unwrap().push(ask.clone());
+        let api = self.api.lock().unwrap().clone();
+        api(&ask, hear)
+    }
+}
+
+/// How a fake CLI was called.
+pub struct Called {
+    pub name: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub path: String,
+    pub stdin: String,
+}
+
+/// The API key of every provider.
+pub const KEY: &str = "sk-test-0123456789";
+
+pub struct Bench {
+    pub host: Arc<TestHost>,
+    pub board: Board,
+}
+
+pub fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Dev")
+        .env("GIT_AUTHOR_EMAIL", "dev@example.com")
+        .env("GIT_COMMITTER_NAME", "Dev")
+        .env("GIT_COMMITTER_EMAIL", "dev@example.com")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git {args:?}: {error}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+pub fn commit(repo: &Path, file: &str, text: &str) -> String {
+    std::fs::write(repo.join(file), text).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "Change"]);
+    git(repo, &["rev-parse", "HEAD"])
+}
+
+/// Write a program through another process: this one must not hold it open for
+/// writing while a test in another thread forks (Linux refuses to run it then).
+pub fn write_program(path: &Path, text: &str) {
+    let mut sh = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(sh.wait().unwrap().success());
+}
+
+impl Bench {
+    /// `p1` is the git repository `repo-a` with one commit on `main`, `p2` the
+    /// plain folder `notes`.
+    pub fn new() -> Bench {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let (repo, notes) = (dir.join("repo-a"), dir.join("notes"));
+        for folder in [&repo, &notes, &dir.join("bin/calls")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        git(&repo, &["init", "-q", "-b", "main"]);
+        commit(&repo, "a.rs", "fn a() {}\n");
+        let codex = dir.join("bin/codex");
+        write_program(&codex, CLI);
+        write_program(&dir.join("bin/claude"), CLI);
+        let projects = vec![
+            ProjectInfo {
+                id: "p1".into(),
+                name: "repo-a".into(),
+                root: repo.clone(),
+                git: true,
+                default_branch: Some(("main".into(), "main".into())),
+                worktrees: vec![repo],
+            },
+            ProjectInfo {
+                id: "p2".into(),
+                name: "notes".into(),
+                root: notes,
+                ..ProjectInfo::default()
+            },
+        ];
+        let bin = dir.join("bin");
+        let find = move |name: &str| Some(bin.join(name)).filter(|p| p.exists());
+        let host = Arc::new(TestHost {
+            store: Store::open(&dir.join("test.lbug")).unwrap(),
+            // With a key in the environment, as no test may look at an API.
+            providers: Providers::with(dir.join("data"), find, |_| Some(KEY.to_string())),
+            brief: Mutex::default(),
+            briefs_asked: Mutex::default(),
+            graph: AtomicBool::new(true),
+            indexing: AtomicBool::default(),
+            prepared: Mutex::default(),
+            codex_starts_graph_tools: AtomicBool::default(),
+            api: Mutex::new(Arc::new(|_, _| bail!("no API in this test"))),
+            asked: Mutex::default(),
+            dir,
+            projects: Mutex::new(projects),
+            on_projects: Mutex::new(Arc::new(|| {})),
+            codex: Mutex::new(Some(codex)),
+            clock: AtomicI64::new(1_000),
+            _temp: temp,
+        });
+        let bench = Bench {
+            host,
+            board: Board::new(),
+        };
+        bench.behave(ANSWER);
+        bench.claude_does(CLAUDE_ANSWER);
+        bench
+    }
+
+    pub fn repo(&self) -> PathBuf {
+        self.host.dir.join("repo-a")
+    }
+
+    /// What the fake Codex does after it has read its input.
+    pub fn behave(&self, script: &str) {
+        std::fs::write(self.host.dir.join("bin/behave.codex"), script).unwrap();
+    }
+
+    pub fn claude_does(&self, script: &str) {
+        std::fs::write(self.host.dir.join("bin/behave.claude"), script).unwrap();
+    }
+
+    /// Choose a model for an issue; its JSON.
+    pub fn choose(&self, id: &str, provider: &str, model: &str) -> Value {
+        let pick = json!({ "use": { "provider": provider, "model": model, "effort": "high" } });
+        self.post(&format!("board/issues/{id}"), pick)
+    }
+
+    /// Ask in the talk of an issue and wait for the end of the run.
+    pub fn discuss(&self, id: &str, message: &str) -> Value {
+        self.run(id, json!({ "mode": "discuss", "message": message }));
+        self.ended(id)
+    }
+
+    /// The rows of an issue's conversation.
+    pub fn items(&self, id: &str) -> Vec<Value> {
+        let answer = self.get(&format!("board/issues/{id}/items"));
+        answer["items"].as_array().unwrap().clone()
+    }
+
+    /// The same as `kind: text`, with the tool and its arguments where there are some.
+    pub fn talk(&self, id: &str) -> Vec<String> {
+        let word = |v: &Value| v.as_str().unwrap_or("").to_string();
+        let line = |i: &Value| {
+            let words = [word(&i["tool"]), word(&i["args"]), word(&i["text"])].join(" ");
+            format!("{}: {}", word(&i["kind"]), words.trim())
+        };
+        self.items(id).iter().map(line).collect()
+    }
+
+    fn call(&self, method: &str, path: &str, body: &Value, local: bool) -> Result<Value, String> {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let host: Arc<dyn Host> = self.host.clone();
+        let call = Call {
+            method,
+            path,
+            query,
+            body,
+            local,
+        };
+        self.board.handle(&host, &call).map_err(|e| format!("{e:#}"))
+    }
+
+    pub fn get(&self, path: &str) -> Value {
+        self.call("GET", path, &Value::Null, true).unwrap()
+    }
+
+    pub fn post(&self, path: &str, body: Value) -> Value {
+        self.call("POST", path, &body, true)
+            .unwrap_or_else(|e| panic!("POST {path}: {e}"))
+    }
+
+    /// The error of a call that must fail.
+    pub fn refused(&self, method: &str, path: &str, body: Value) -> String {
+        match self.call(method, path, &body, true) {
+            Err(e) => e,
+            Ok(v) => panic!("{method} {path} {body} was answered: {v}"),
+        }
+    }
+
+    pub fn refused_from_elsewhere(&self, path: &str, body: Value) -> String {
+        self.call("POST", path, &body, false).unwrap_err()
+    }
+
+    pub fn delete(&self, path: &str) {
+        let answer = self.call("DELETE", path, &Value::Null, true).unwrap();
+        assert_eq!(answer, json!({ "deleted": true }));
+    }
+
+    /// A new issue of `p1`; its id.
+    pub fn issue(&self, title: &str) -> String {
+        let issue = self.post("board/issues", json!({ "project_id": "p1", "title": title }));
+        issue["id"].as_str().unwrap().to_string()
+    }
+
+    pub fn run(&self, id: &str, body: Value) -> Value {
+        self.post(&format!("board/issues/{id}/run"), body)
+    }
+
+    pub fn read(&self, id: &str) -> Value {
+        let board = self.get("board");
+        let mut issues = board["issues"].as_array().unwrap().iter();
+        issues.find(|i| i["id"] == id).unwrap().clone()
+    }
+
+    /// The issue once its run has ended.
+    pub fn ended(&self, id: &str) -> Value {
+        until("the run ends", || {
+            Some(self.read(id)).filter(|i| i["run"]["state"] != "running")
+        })
+    }
+
+    /// The call `n` (from 1) of a fake CLI, once it has read its input.
+    pub fn called(&self, n: usize) -> Called {
+        let dir = self.host.dir.join("bin/calls").join(n.to_string());
+        until("the CLI is called", || dir.join("ready").exists().then_some(()));
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        Called {
+            name: read("name").trim().to_string(),
+            args: read("args").lines().map(String::from).collect(),
+            cwd: PathBuf::from(read("cwd").trim()),
+            path: read("path"),
+            stdin: read("stdin"),
+        }
+    }
+
+    pub fn calls(&self) -> usize {
+        std::fs::read_dir(self.host.dir.join("bin/calls")).unwrap().count()
+    }
+}
+
+/// A shell cannot catch SIGINT when it was started with it ignored, and a test
+/// run in the background of a script is: give the children the default.
+pub fn default_sigint() {
+    // SAFETY: SIG_DFL installs no code of this process.
+    unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+}
+
+pub fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(found) = check() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "waited too long until {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

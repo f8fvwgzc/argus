@@ -1,0 +1,20 @@
+[package]
+name = "argus-usage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Reads the `[prices]` table of `argus.toml` (or `lge.toml`). Parsing only: nothing is written back.
+toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
+# Reads the rollouts Codex keeps compressed (`.jsonl.zst`). Pure Rust.
+ruzstd = "0.8"
+argus-core = { path = "../argus-core" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

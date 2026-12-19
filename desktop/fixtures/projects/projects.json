@@ -1,0 +1,125 @@
+{
+ "scanned_at": 1797480000,
+ "projects": [
+  {
+   "id": "a1b2c3d4e5f60718",
+   "name": "argus-demo",
+   "root": "/Users/dev/src/argus-demo",
+   "key_kind": "git",
+   "missing": false,
+   "remote_url": "git@github.com:example/argus-demo.git",
+   "default_branch": "main",
+   "current_branch": "main",
+   "sessions": 10,
+   "running": 1,
+   "waiting": 0,
+   "worktrees": 4,
+   "dirty_worktrees": 2,
+   "last_activity": 1797479960,
+   "state": "working",
+   "graph": {
+    "files": 812,
+    "symbols": 9120
+   }
+  },
+  {
+   "id": "b2c3d4e5f6071829",
+   "name": "payments-api",
+   "root": "/Users/dev/src/payments-api",
+   "key_kind": "git",
+   "missing": false,
+   "remote_url": "https://github.com/example/payments-api.git",
+   "default_branch": "main",
+   "current_branch": "fix/retry",
+   "sessions": 4,
+   "running": 0,
+   "waiting": 1,
+   "worktrees": 2,
+   "dirty_worktrees": 1,
+   "last_activity": 1797479700,
+   "state": "needs_you",
+   "graph": {
+    "files": 240,
+    "symbols": 3100
+   }
+  },
+  {
+   "id": "c3d4e5f60718293a",
+   "name": "docs-site",
+   "root": "/Users/dev/src/docs-site",
+   "key_kind": "git",
+   "missing": false,
+   "remote_url": "git@github.com:example/docs-site.git",
+   "default_branch": "main",
+   "current_branch": "main",
+   "sessions": 3,
+   "running": 0,
+   "waiting": 0,
+   "worktrees": 1,
+   "dirty_worktrees": 0,
+   "last_activity": 1797478200,
+   "state": "finished",
+   "graph": {
+    "files": 95,
+    "symbols": 410
+   }
+  },
+  {
+   "id": "d4e5f60718293a4b",
+   "name": "scratch",
+   "root": "/Users/dev/scratch",
+   "key_kind": "folder",
+   "missing": false,
+   "remote_url": null,
+   "default_branch": null,
+   "current_branch": null,
+   "sessions": 2,
+   "running": 0,
+   "waiting": 0,
+   "worktrees": 0,
+   "dirty_worktrees": 0,
+   "last_activity": 1797307200,
+   "state": "idle",
+   "graph": null
+  },
+  {
+   "id": "e5f60718293a4b5c",
+   "name": "old-prototype",
+   "root": "/Users/dev/src/old-prototype",
+   "key_kind": "remote",
+   "missing": true,
+   "remote_url": "git@github.com:example/old-prototype.git",
+   "default_branch": "main",
+   "current_branch": null,
+   "sessions": 5,
+   "running": 0,
+   "waiting": 0,
+   "worktrees": 0,
+   "dirty_worktrees": 0,
+   "last_activity": 1795665600,
+   "state": "idle",
+   "graph": null
+  },
+  {
+   "id": "f60718293a4b5c6d",
+   "name": "ml-notebooks",
+   "root": "/Users/dev/src/ml-notebooks",
+   "key_kind": "git",
+   "missing": false,
+   "remote_url": "git@github.com:example/ml-notebooks.git",
+   "default_branch": "master",
+   "current_branch": "master",
+   "sessions": 1,
+   "running": 0,
+   "waiting": 0,
+   "worktrees": 1,
+   "dirty_worktrees": 0,
+   "last_activity": 1796961600,
+   "state": "idle",
+   "graph": {
+    "files": 31,
+    "symbols": 0
+   }
+  }
+ ]
+}

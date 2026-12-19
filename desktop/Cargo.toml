@@ -1,0 +1,63 @@
+# Argus.app: the native macOS app for the Argus proxy (see DESIGN.md).
+#
+# This folder is its own Cargo workspace so GPUI's ~420 crates never enter the root build.
+# GPUI is pre-1.0 and its API moves, so the UI crates are pinned exactly.
+[workspace]
+
+[package]
+name = "argus-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Argus.app: menu-bar and window front end of the local Argus proxy"
+
+[[bin]]
+name = "argus-desktop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+futures = "0.3"
+gpui = "=0.3.0"
+# font-kit: without it gpui_platform_macos falls back to a text system that draws nothing.
+# runtime_shaders: compile Metal shaders at launch; the build-time path needs `xcrun metal` (full Xcode).
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+gpui-component = "=1.0.0"
+gpui-kit-assets = "=1.0.0"
+# localtime_r for the web page's toLocaleString() dates.
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+# preserve_order: the daemon serialises with preserve_order and the session sheet lists keys in that order.
+serde_json = { version = "1", features = ["preserve_order"] }
+# Plain HTTP to 127.0.0.1 only: no TLS stack (GitHub calls happen in the CLI).
+ureq = { version = "3", default-features = false }
+
+# Same objc2 versions as gpui_platform_macos 0.3.0 resolves to (see Cargo.lock).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSString", "NSObject", "NSGeometry", "NSDictionary", "NSValue"] }
+objc2-app-kit = { version = "0.3.2", features = [
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSControl",
+    "NSEvent",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSScreen",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+
+[profile.release]
+codegen-units = 16
+strip = "debuginfo"

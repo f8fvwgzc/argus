@@ -1,0 +1,97 @@
+{
+ "worktree": "/Users/dev/.codex/worktrees/7f3a/argus-demo",
+ "branch": null,
+ "base": "ae23b94ccaf714337e4ce5ba99ef3dc257e300df",
+ "base_ref": "origin/main",
+ "head": "2c7c1a727ad282aaae5b102dd7e4e463fae22dd5",
+ "snapshot": "c306942d26df65fc67f36bd517e7b4f8c5c0050c",
+ "dirty": 3,
+ "commits": [
+  {
+   "sha": "2c7c1a727ad282aaae5b102dd7e4e463fae22dd5",
+   "subject": "trace: group events by turn",
+   "at": 1797480000,
+   "agent": "codex"
+  },
+  {
+   "sha": "16d4afa270ff905221b8edc8c851e6275a3f7da4",
+   "subject": "trace: parse exec durations and exit codes",
+   "at": 1797479100,
+   "agent": "codex"
+  }
+ ],
+ "files": [
+  {
+   "path": "src/ui/trace.rs",
+   "old_path": null,
+   "status": "M",
+   "additions": 184,
+   "deletions": 37,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "src/api/trace.rs",
+   "old_path": null,
+   "status": "M",
+   "additions": 22,
+   "deletions": 4,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "tests/trace.rs",
+   "old_path": null,
+   "status": "A",
+   "additions": 61,
+   "deletions": 0,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "src/ui/timeline.rs",
+   "old_path": "src/ui/events.rs",
+   "status": "R",
+   "additions": 3,
+   "deletions": 3,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "src/ui/old_list.rs",
+   "old_path": null,
+   "status": "D",
+   "additions": 0,
+   "deletions": 88,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "assets/trace-icons.png",
+   "old_path": null,
+   "status": "A",
+   "additions": 0,
+   "deletions": 0,
+   "generated": false,
+   "binary": true
+  },
+  {
+   "path": "Cargo.lock",
+   "old_path": null,
+   "status": "M",
+   "additions": 40,
+   "deletions": 12,
+   "generated": true,
+   "binary": false
+  },
+  {
+   "path": "dist/bundle.js",
+   "old_path": null,
+   "status": "M",
+   "additions": 900,
+   "deletions": 870,
+   "generated": true,
+   "binary": false
+  }
+ ]
+}

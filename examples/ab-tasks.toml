@@ -1,9 +1,9 @@
-# A/B task file for `lge ab`: the kind of work where a code graph should pay off.
+# A/B task file for `argus ab`: the kind of work where a code graph should pay off.
 #
 # Copy this file next to your project, replace the prompts and checks with real
 # tasks from your backlog, and run from the repository root:
 #
-#   lge ab ab-tasks.toml --repo . --runs 2 --model <a model your account allows>
+#   argus ab ab-tasks.toml --repo . --runs 2 --model <a model your account allows>
 #
 # How to pick tasks (this decides whether the result means anything):
 # - Real work you would give Codex anyway, not toy changes.

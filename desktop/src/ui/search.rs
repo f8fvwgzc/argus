@@ -1,0 +1,579 @@
+//! ⌘K: one field that finds sessions, issues, reviews and projects by name.
+//!
+//! The panel is a dialog of the main window. What is typed is never logged: titles are prompt
+//! text.
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, UniformListScrollHandle, Window, actions, div, px, uniform_list,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex};
+
+use super::board::BoardData;
+use super::projects::data::ProjectData;
+use super::projects::sessions::{client_icon, session_title};
+use super::projects::style;
+use super::reviewer::{ReviewData, verdict};
+use super::{icons, parts, widgets};
+use crate::state::{AppState, Rail, Section};
+use crate::theme::{self, Palette};
+
+actions!(argus_search, [SearchUp, SearchDown, SearchNextTab, SearchPreviousTab]);
+
+/// Key context of the panel (bindings in `app.rs`).
+pub const KEY_CONTEXT: &str = "ArgusSearch";
+
+/// Width, distance from the top and height of the panel.
+const WIDTH: f32 = 680.;
+const TOP: f32 = 72.;
+const HEIGHT: f32 = 492.;
+/// Height of a result.
+const ROW: f32 = 60.;
+/// Results listed per tab.
+const MOST: usize = 100;
+
+/// What is searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Sessions,
+    Issues,
+    Reviews,
+    Projects,
+}
+
+impl Tab {
+    const ALL: [Tab; 4] = [Self::Sessions, Self::Issues, Self::Reviews, Self::Projects];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sessions => "Sessions",
+            Self::Issues => "Issues",
+            Self::Reviews => "Reviews",
+            Self::Projects => "Projects",
+        }
+    }
+
+    fn scope(self) -> &'static str {
+        match self {
+            Self::Sessions => "Scope: titles of every Codex session",
+            Self::Issues => "Scope: issues of every project",
+            Self::Reviews => "Scope: every code review",
+            Self::Projects => "Scope: every project",
+        }
+    }
+
+    /// The tab that fits the page the panel is opened on.
+    fn of(rail: Rail) -> Self {
+        match rail {
+            Rail::Board => Self::Issues,
+            Rail::Reviews => Self::Reviews,
+            _ => Self::Sessions,
+        }
+    }
+
+    fn step(self, by: usize) -> Self {
+        let at = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(at + by) % Self::ALL.len()]
+    }
+}
+
+/// Where a result leads.
+#[derive(Debug, Clone, PartialEq)]
+enum Target {
+    Session(SharedString),
+    Issue(SharedString, SharedString),
+    Review(SharedString),
+    Project(SharedString),
+}
+
+/// One result.
+#[derive(Clone)]
+struct Hit {
+    target: Target,
+    icon: Icon,
+    title: SharedString,
+    place: SharedString,
+    at: i64,
+    detail: SharedString,
+}
+
+/// Opens the panel, or closes it.
+pub fn open(cx: &mut App) {
+    crate::app::toggle_search(cx);
+}
+
+/// The panel.
+pub struct SearchPanel {
+    state: Entity<AppState>,
+    projects: Entity<ProjectData>,
+    board: Entity<BoardData>,
+    reviews: Entity<ReviewData>,
+    input: Entity<InputState>,
+    tab: Tab,
+    /// The results per tab, in the order of [`Tab::ALL`].
+    hits: [Vec<Hit>; 4],
+    selected: usize,
+    scroll: UniformListScrollHandle,
+    open: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SearchPanel {
+    pub fn new(
+        state: Entity<AppState>,
+        projects: Entity<ProjectData>,
+        board: Entity<BoardData>,
+        reviews: Entity<ReviewData>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions, issues, reviews and projects"));
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &input,
+                window,
+                |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        this.selected = 0;
+                        this.find(cx);
+                    }
+                    InputEvent::PressEnter { .. } => this.choose(this.selected, window, cx),
+                    _ => {}
+                },
+            ),
+            cx.observe(&projects, |this, _, cx| this.news(cx)),
+            cx.observe(&board, |this, _, cx| this.news(cx)),
+            cx.observe(&reviews, |this, _, cx| this.news(cx)),
+        ];
+        Self {
+            state,
+            projects,
+            board,
+            reviews,
+            input,
+            tab: Tab::Sessions,
+            hits: Default::default(),
+            selected: 0,
+            scroll: UniformListScrollHandle::new(),
+            open: false,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Opens the panel over the main window, or closes it.
+    pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+            return;
+        }
+        self.tab = Tab::of(self.state.read(cx).place.section.rail());
+        self.selected = 0;
+        self.open = true;
+        self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.projects.update(cx, |d, cx| d.set_searching(true, cx));
+        self.board.update(cx, |d, cx| d.reload(cx));
+        self.reviews.update(cx, |d, cx| d.reload(cx));
+        self.find(cx);
+        let panel = cx.entity();
+        window.open_dialog(cx, move |dialog, window, _| {
+            let height = px(HEIGHT).min(window.viewport_size().height - px(TOP + 48.));
+            let closed = panel.clone();
+            dialog
+                .w(px(WIDTH))
+                .margin_top(px(TOP))
+                .px(theme::XL)
+                .py(theme::LG)
+                .close_button(false)
+                .on_close(move |_, _, cx| closed.update(cx, |this, cx| this.closed(cx)))
+                .child(div().h(height).child(panel.clone()))
+        });
+        let focus = self.input.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+    }
+
+    fn closed(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        self.projects.update(cx, |d, cx| d.set_searching(false, cx));
+    }
+
+    fn news(&mut self, cx: &mut Context<Self>) {
+        if self.open {
+            self.find(cx);
+        }
+    }
+
+    /// Looks for what is typed in every tab.
+    fn find(&mut self, cx: &mut Context<Self>) {
+        let words = words(&self.input.read(cx).value());
+        self.hits = [
+            self.sessions(&words, cx),
+            self.issues(&words, cx),
+            self.reviews(&words, cx),
+            self.projects(&words, cx),
+        ];
+        self.selected = self.selected.min(self.found().len().saturating_sub(1));
+        cx.notify();
+    }
+
+    fn sessions(&self, words: &[String], cx: &App) -> Vec<Hit> {
+        let data = self.projects.read(cx);
+        let sessions = data.all.value.iter().flat_map(|all| &all.sessions);
+        sessions
+            .filter(|s| !s.background && matches(words, &[&s.title, &s.project, s.branch.as_deref().unwrap_or("")]))
+            .take(MOST)
+            .map(|s| Hit {
+                target: Target::Session(s.id.clone().into()),
+                icon: client_icon(&s.client),
+                title: session_title(&s.title),
+                place: s.project.clone().into(),
+                at: s.updated_at,
+                detail: [s.branch.as_deref().unwrap_or(""), &style::tilde(&s.cwd)]
+                    .into_iter()
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+                    .into(),
+            })
+            .collect()
+    }
+
+    fn issues(&self, words: &[String], cx: &App) -> Vec<Hit> {
+        let state = self.state.read(cx);
+        let issues = self.board.read(cx).issues().iter();
+        issues
+            .filter(|i| matches(words, &[&i.title, &i.body, &format!("#{}", i.number)]))
+            .take(MOST)
+            .map(|i| Hit {
+                target: Target::Issue(i.project_id.clone().into(), i.id.clone().into()),
+                icon: icons::kanban(),
+                title: format!("#{} {}", i.number, i.title).into(),
+                place: state
+                    .project(&i.project_id)
+                    .map_or_else(SharedString::default, |p| p.name.clone().into()),
+                at: i.updated_at,
+                detail: one_line(&i.body),
+            })
+            .collect()
+    }
+
+    fn reviews(&self, words: &[String], cx: &App) -> Vec<Hit> {
+        let p = theme::palette(cx);
+        let reviews = self.reviews.read(cx).reviews().iter();
+        reviews
+            .filter(|r| matches(words, &[&r.title, &r.project, &r.summary]))
+            .take(MOST)
+            .map(|r| Hit {
+                target: Target::Review(r.id.clone().into()),
+                icon: icons::pull_request(),
+                title: r.title.clone().into(),
+                place: r.project.clone().into(),
+                at: r.updated_at,
+                detail: match &r.verdict {
+                    Some(word) => format!("{} · {}", verdict(word, &p).0, one_line(&r.summary)).into(),
+                    None => r.target.label().into(),
+                },
+            })
+            .collect()
+    }
+
+    fn projects(&self, words: &[String], cx: &App) -> Vec<Hit> {
+        let projects = self.state.read(cx).projects_sorted();
+        projects
+            .into_iter()
+            .filter(|p| matches(words, &[&p.name, &p.root]))
+            .take(MOST)
+            .map(|p| Hit {
+                target: Target::Project(p.id.clone().into()),
+                icon: icons::folder(),
+                title: p.name.clone().into(),
+                place: widgets::counted(p.sessions, "session").into(),
+                at: p.last_activity,
+                detail: style::tilde(&p.root).into(),
+            })
+            .collect()
+    }
+
+    fn found(&self) -> &[Hit] {
+        let at = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0);
+        &self.hits[at]
+    }
+
+    fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        let n = self.found().len();
+        if n == 0 {
+            return;
+        }
+        self.selected = (self.selected + if down { 1 } else { n - 1 }) % n;
+        self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        self.selected = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// Goes to a result and closes the panel.
+    fn choose(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.found().get(ix).map(|h| h.target.clone()) else {
+            return;
+        };
+        window.close_dialog(cx);
+        self.closed(cx);
+        self.state.update(cx, |s, cx| match target {
+            Target::Project(id) => s.select_project(id, cx),
+            Target::Session(id) => s.go(
+                |place| {
+                    place.section = Section::Projects;
+                    place.project = None;
+                    place.session = Some(id);
+                },
+                cx,
+            ),
+            Target::Issue(project, id) => s.go(
+                |place| {
+                    place.section = Section::Board;
+                    // Keep the board that is open when the issue is on it.
+                    if place.board.as_ref() != Some(&project) {
+                        place.board = None;
+                    }
+                    place.issue = Some(id);
+                },
+                cx,
+            ),
+            Target::Review(id) => s.go(
+                |place| {
+                    place.section = Section::Reviews;
+                    place.review_project = None;
+                    place.review = Some(id);
+                },
+                cx,
+            ),
+        });
+    }
+
+    fn row(&self, ix: usize, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let Some(hit) = self.found().get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let when = match (hit.place.is_empty(), hit.at > 0) {
+            (_, false) => hit.place.clone(),
+            (true, true) => widgets::when_short(hit.at, widgets::unix_now()).into(),
+            (false, true) => format!("{} · {}", hit.place, widgets::when_short(hit.at, widgets::unix_now())).into(),
+        };
+        let (selected, hover) = (ix == self.selected, p.list_hover);
+        v_flex()
+            .id(("search-hit", ix))
+            .w_full()
+            .h(px(ROW))
+            .justify_center()
+            .px(theme::XL)
+            .gap(theme::ICON_GAP)
+            .rounded(theme::RADIUS_ROW)
+            .cursor_pointer()
+            .text_size(theme::CAPTION)
+            .when(selected, |s| s.bg(p.list_active))
+            .when(!selected, |s| s.hover(move |s| s.bg(hover)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(theme::ICON_GAP)
+                    .child(hit.icon.size(px(15.)).flex_none().text_color(p.dim))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.ink)
+                            .child(hit.title),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(p.dim)
+                            .font_features(theme::tabular())
+                            .child(when),
+                    ),
+            )
+            .child(div().w_full().truncate().text_color(p.dim).child(hit.detail))
+            .on_click(cx.listener(move |this, _, window, cx| this.choose(ix, window, cx)))
+            .into_any_element()
+    }
+
+    fn nothing(&self, p: &Palette, cx: &App) -> AnyElement {
+        let typed = self.input.read(cx).value();
+        let loading = self.tab == Tab::Sessions && self.projects.read(cx).all.value.is_none();
+        let elsewhere = self.hits.iter().any(|hits| !hits.is_empty());
+        let (title, text): (SharedString, &str) = if loading {
+            ("Loading the sessions…".into(), "")
+        } else if typed.trim().is_empty() {
+            (format!("No {} yet", self.tab.label().to_lowercase()).into(), "")
+        } else {
+            (
+                format!("Nothing found for “{}”", typed.trim()).into(),
+                if elsewhere {
+                    "Other tabs have results. Press Tab to switch."
+                } else {
+                    "Try fewer or shorter words."
+                },
+            )
+        };
+        h_flex()
+            .size_full()
+            .child(parts::placeholder(icons::inbox(), title, text, None, p))
+            .into_any_element()
+    }
+}
+
+/// The words that are looked for, in lower case.
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase().split_whitespace().map(str::to_string).collect()
+}
+
+/// Whether every word stands in one of the texts.
+fn matches(words: &[String], texts: &[&str]) -> bool {
+    words.is_empty() || {
+        let texts: Vec<String> = texts.iter().map(|t| t.to_lowercase()).collect();
+        words.iter().all(|word| texts.iter().any(|t| t.contains(word)))
+    }
+}
+
+/// The start of a longer text on one line.
+fn one_line(text: &str) -> SharedString {
+    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    text.chars().take(240).collect::<String>().into()
+}
+
+impl Render for SearchPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::palette(cx);
+        let typed = !self.input.read(cx).value().is_empty();
+        let tabs = Tab::ALL
+            .iter()
+            .zip(&self.hits)
+            .map(|(tab, hits)| (tab.label().into(), Some(hits.len() as i64)))
+            .collect();
+        let at = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0);
+        let view = cx.entity();
+        let n = self.found().len();
+        let results = if n == 0 {
+            self.nothing(&p, cx)
+        } else {
+            uniform_list(
+                "search-results",
+                n,
+                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    let p = theme::palette(cx);
+                    range.map(|ix| this.row(ix, &p, cx)).collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.scroll)
+            .size_full()
+            .into_any_element()
+        };
+        let key = |keys: &'static str, what: &'static str| {
+            h_flex()
+                .gap(theme::XS)
+                .child(
+                    div()
+                        .px(px(5.))
+                        .rounded(px(5.))
+                        .bg(p.muted)
+                        .text_color(p.dim)
+                        .child(keys),
+                )
+                .child(what)
+        };
+        let clear = self.input.clone();
+        v_flex()
+            .key_context(KEY_CONTEXT)
+            .size_full()
+            .gap(theme::MD)
+            .on_action(cx.listener(|this, _: &SearchUp, _, cx| this.step(false, cx)))
+            .on_action(cx.listener(|this, _: &SearchDown, _, cx| this.step(true, cx)))
+            .on_action(cx.listener(|this, _: &SearchNextTab, _, cx| this.set_tab(this.tab.step(1), cx)))
+            .on_action(
+                cx.listener(|this, _: &SearchPreviousTab, _, cx| this.set_tab(this.tab.step(Tab::ALL.len() - 1), cx)),
+            )
+            .child(
+                v_flex()
+                    .flex_none()
+                    .px(theme::SM)
+                    .border_b_1()
+                    .border_color(p.hairline)
+                    .child(
+                        Input::new(&self.input)
+                            .with_size(Size::Large)
+                            .appearance(false)
+                            .bordered(false)
+                            .prefix(icons::search().size(px(16.)).text_color(p.dim))
+                            .when(typed, |input| {
+                                input.suffix(
+                                    parts::icon_button("search-clear", icons::close(), "Clear")
+                                        .with_size(Size::Size(px(24.)))
+                                        .on_click(move |_, window, cx| {
+                                            clear.update(cx, |input, cx| {
+                                                input.set_value("", window, cx);
+                                                input.focus(window, cx);
+                                            });
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(div().px(theme::MD).child(parts::text_tabs(
+                        "search-tabs",
+                        tabs,
+                        at,
+                        &p,
+                        move |ix, _, cx| view.update(cx, |this, cx| this.set_tab(Tab::ALL[ix], cx)),
+                    ))),
+            )
+            .child(div().flex_1().min_h_0().child(results))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px(theme::XL)
+                    .gap(theme::LG)
+                    .text_size(theme::LABEL)
+                    .text_color(p.dim)
+                    .child(div().flex_1().min_w_0().truncate().child(self.tab.scope()))
+                    .child(key("↑↓", "choose"))
+                    .child(key("↵", "open"))
+                    .child(key("esc", "close")),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_word_has_to_stand_somewhere() {
+        let typed = words("  Flaky SHOP ");
+        assert_eq!(typed, ["flaky", "shop"]);
+        assert!(matches(&typed, &["Fix the flaky test", "shop"]));
+        assert!(!matches(&typed, &["Fix the flaky test", "web"]));
+        assert!(matches(&[], &[""]), "nothing typed lists everything");
+    }
+
+    #[test]
+    fn tabs_go_round() {
+        assert_eq!(Tab::Projects.step(1), Tab::Sessions);
+        assert_eq!(Tab::Sessions.step(Tab::ALL.len() - 1), Tab::Projects);
+        assert_eq!(Tab::of(Rail::Board), Tab::Issues);
+    }
+
+    #[test]
+    fn a_body_is_shown_on_one_line() {
+        assert_eq!(one_line("a\n\n  b\tc"), "a b c");
+        assert_eq!(one_line(&"ü".repeat(400)).chars().count(), 240);
+    }
+}

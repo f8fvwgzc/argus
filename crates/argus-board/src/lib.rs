@@ -1,0 +1,447 @@
+//! The issue board (desktop/DESIGN.md sections 8 and 11): issues and contexts of
+//! a project, and the runs that discuss, plan and work on an issue, each by the
+//! model its route names. [`Board::handle`] answers the `board…` endpoints.
+//!
+//! | Part | What it does |
+//! |---|---|
+//! | `model`, `rows` | what is stored, and the checks on what a caller sends |
+//! | `start`, `route` | a run begins: which model, what it is told, where it works |
+//! | `prompt`, `quote`, `talk` | what a model is told; the conversation, whoever answers |
+//! | `run`, `job`, `steps` | the table of runs; one run, its rows and its result |
+//! | `follow`, `cli`, `codex`, `claude`, `permissions`, `events`, `process` | a run of a CLI: its process and what it prints |
+//! | `ask` | a run over an API |
+//! | `git` | the worktree and branch of an issue, where work happens |
+//!
+//! Nothing is logged but ids, modes, durations and exit codes.
+
+mod ask;
+mod claude;
+mod cli;
+mod codex;
+mod events;
+mod follow;
+mod git;
+mod job;
+mod model;
+mod permissions;
+mod process;
+mod prompt;
+mod quote;
+mod route;
+mod rows;
+mod run;
+mod start;
+mod steps;
+mod talk;
+
+use anyhow::{anyhow, bail, Result};
+use argus_memory::forget_episodes;
+pub use argus_projects::{Call, ProjectInfo};
+use argus_providers::{Answer, ApiAsk, Heard, ProviderId, Providers};
+use argus_store::GraphStore;
+use model::{Context, Fields, Issue, Status};
+pub use prompt::is_board_prompt;
+use route::Names;
+use rows::{new_id, Rows};
+use run::{Runs, Shown};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use talk::Talks;
+
+/// What the board needs of the daemon.
+pub trait Host: Send + Sync + 'static {
+    /// The daemon's own database.
+    fn store(&self) -> &dyn GraphStore;
+    fn projects(&self) -> Vec<ProjectInfo>;
+    /// Where the worktrees of issues go (`<data dir>/worktrees`).
+    fn data_dir(&self) -> PathBuf;
+    /// Unix seconds.
+    fn now(&self) -> i64;
+    /// The Codex CLI, as the board names it; `None` when it is not installed.
+    fn codex(&self) -> Option<PathBuf> {
+        argus_core::programs::find_program("codex")
+    }
+    /// Which model does the work, and how to reach it.
+    fn providers(&self) -> &Providers;
+    /// Start the index of the project in `root`, unless there is one or the user
+    /// does not want it. It goes on beside the caller.
+    fn prepare(&self, _root: &Path) {}
+    /// Whether the first index of `project` still runs, so that no graph can say
+    /// anything about `root`, the folder the work is in.
+    fn indexing(&self, _project: &ProjectInfo, _root: &Path) -> bool {
+        false
+    }
+    /// What Argus knows about new work, for the front of a conversation.
+    fn brief(&self, ask: &BriefAsk) -> Brief;
+    /// Whether Codex is set up to start graph tools itself, as a program. It
+    /// cannot be told where this daemon's are then.
+    fn codex_starts_graph_tools(&self) -> bool {
+        false
+    }
+    /// Where a CLI finds the graph tools; `None` when the daemon cannot be
+    /// reached from this machine.
+    fn mcp_url(&self) -> Option<String>;
+    /// Put one question to a model over an API; returns when it has answered.
+    fn ask(&self, ask: ApiAsk, hear: &mut dyn FnMut(Heard)) -> Result<Answer>;
+}
+
+/// What Argus knows about new work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Brief {
+    /// `None` when that is nothing.
+    pub text: Option<String>,
+    /// The graph was ready, so the code and the facts were looked up.
+    pub whole: bool,
+}
+
+/// The work a brief is for.
+pub struct BriefAsk<'a> {
+    pub project: &'a ProjectInfo,
+    /// The folder the work is in: the project's, or the issue's worktree.
+    pub root: &'a Path,
+    /// Title and text of the issue and its contexts; first of all what is asked
+    /// now, when the conversation had begun without a whole brief.
+    pub text: &'a str,
+    /// The ids of the contexts.
+    pub contexts: &'a [String],
+    /// The issue: what was done for it is in its conversation already.
+    pub skip: &'a str,
+}
+
+/// The board and its runs. One per daemon; dropping it ends the runs.
+#[derive(Default)]
+pub struct Board {
+    shared: Arc<Shared>,
+}
+
+/// What the board shares with the threads of its runs.
+#[derive(Default)]
+struct Shared {
+    /// Held while records are read and written back. It is taken before the
+    /// lock of `runs`, never the other way round, and never while a process is
+    /// started or waited for.
+    writes: Mutex<()>,
+    runs: Runs,
+    talks: Talks,
+}
+
+/// A poisoned lock only means another thread panicked; the data is still whole.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The position behind the last issue of a column.
+fn end_of(issues: &[Issue], column: Status) -> f64 {
+    issues
+        .iter()
+        .filter(|i| i.status == column)
+        .map(|i| i.position)
+        .fold(0.0, f64::max)
+        + 1.0
+}
+
+impl Shared {
+    /// Read the issue `id`, change it and store it, as one step.
+    fn change_issue(
+        &self,
+        host: &dyn Host,
+        id: &str,
+        change: impl FnOnce(&Rows, &mut Issue) -> Result<()>,
+    ) -> Result<Issue> {
+        let _writes = lock(&self.writes);
+        let rows = Rows(host.store());
+        let mut issue = rows.issue(id)?;
+        change(&rows, &mut issue)?;
+        rows.put_issue(&issue)?;
+        Ok(issue)
+    }
+}
+
+fn project(host: &dyn Host, id: &str) -> Result<ProjectInfo> {
+    host.projects()
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| anyhow!("no such project: {id}"))
+}
+
+/// The worktree a caller sent, as the project knows it.
+fn checked_worktree(host: &dyn Host, project_id: &str, sent: Option<&str>) -> Result<Option<String>> {
+    let Some(path) = sent else {
+        return Ok(None);
+    };
+    let found = git::worktree_of(&project(host, project_id)?, &host.data_dir(), path)?;
+    Ok(Some(found.to_string_lossy().into_owned()))
+}
+
+/// Refuse contexts that do not exist or are another project's.
+fn check_contexts(rows: &Rows, project_id: &str, ids: &[String]) -> Result<()> {
+    for id in ids {
+        if rows.context(id)?.project_id != project_id {
+            bail!("the context {id} belongs to another project");
+        }
+    }
+    Ok(())
+}
+
+/// `session_id` is Codex's thread: the app shows its trace for an issue from
+/// before the conversation was kept.
+fn issue_json(names: &Names, issue: &Issue, run: &Shown) -> Value {
+    let codex = issue.threads.get(&ProviderId::Codex).and_then(|t| t.id.as_ref());
+    json!({
+        "id": issue.id, "project_id": issue.project_id, "number": issue.number, "title": issue.title,
+        "body": issue.body, "status": issue.status, "position": issue.position, "contexts": issue.contexts,
+        "branch": issue.branch, "worktree": issue.worktree, "session_id": codex, "plan": issue.plan,
+        "created_at": issue.created_at, "updated_at": issue.updated_at, "run": run,
+        "use": issue.pick, "routes": route::all(names, issue),
+    })
+}
+
+fn context_json(c: &Context) -> Value {
+    json!({
+        "id": c.id, "project_id": c.project_id, "title": c.title, "body": c.body, "branch": c.branch,
+        "worktree": c.worktree, "created_at": c.created_at, "updated_at": c.updated_at,
+    })
+}
+
+impl Board {
+    pub fn new() -> Board {
+        Board::default()
+    }
+
+    /// True when `path` (after `/argus/api/`) is the board's.
+    pub fn handles(path: &str) -> bool {
+        path == "board" || path.starts_with("board/")
+    }
+
+    /// End every run and let no other start, for a daemon about to exit.
+    /// Returns once they are over: at once without any, and within 5 s, which
+    /// is what launchd gives a job it stops.
+    pub fn close(&self) {
+        self.shared.runs.close();
+    }
+
+    /// Answer one call. An error is the caller's (the daemon answers 400).
+    pub fn handle(&self, host: &Arc<dyn Host>, call: &Call) -> Result<Value> {
+        let path: Vec<&str> = call.path.trim_end_matches('/').split('/').collect();
+        match (call.method, &path[1..]) {
+            ("GET", []) => self.list(&**host, call.param("project").as_deref().unwrap_or("")),
+            ("POST", ["issues"]) => self.create_issue(&**host, call.body),
+            ("POST", ["issues", id]) => self.update_issue(&**host, id, call.body),
+            ("DELETE", ["issues", id]) => self.delete_issue(&**host, id),
+            ("POST", ["issues", id, "run"]) => self.run(host, id, call),
+            ("POST", ["issues", id, "stop"]) => {
+                self.shared.runs.stop(id);
+                self.answer(&**host, id, || Rows(host.store()).issue(id))
+            }
+            ("GET", ["issues", id, "items"]) => self.items(&**host, id, call.param("after")),
+            ("POST", ["contexts"]) => self.create_context(&**host, call.body),
+            ("POST", ["contexts", id]) => self.update_context(&**host, id, call.body),
+            ("DELETE", ["contexts", id]) => self.delete_context(&**host, id),
+            _ => bail!("no such endpoint"),
+        }
+    }
+
+    /// The issue `id` as `read` gives it, with its run. The run is looked at
+    /// first: what a run stores is stored before it shows as ended, so an ended
+    /// run never comes with an issue that lacks its result.
+    fn answer(&self, host: &dyn Host, id: &str, read: impl FnOnce() -> Result<Issue>) -> Result<Value> {
+        let run = self.shared.runs.shown(id);
+        Ok(issue_json(&Names::of(host), &read()?, &run))
+    }
+
+    /// The issue and the rows of its conversation after `after`, with those
+    /// before it that changed since.
+    fn items(&self, host: &dyn Host, id: &str, after: Option<String>) -> Result<Value> {
+        let after = after.map(|n| n.parse::<i64>()).transpose();
+        let after = after.map_err(|_| anyhow!("`after` must be a number"))?;
+        let issue = self.answer(host, id, || Rows(host.store()).issue(id))?;
+        let talk = self.shared.talks.of(host, id)?;
+        Ok(json!({ "issue": issue, "items": talk.rows(after) }))
+    }
+
+    /// The issues and contexts of one project or ("") of all, issues in the
+    /// order of the board.
+    fn list(&self, host: &dyn Host, project_id: &str) -> Result<Value> {
+        // The runs first, as in `answer`.
+        let runs = self.shared.runs.all_shown();
+        let rows = Rows(host.store());
+        let mut issues = rows.issues(project_id)?;
+        let contexts = rows.contexts(project_id)?;
+        // Asked often while a model works: the projects are looked at only when
+        // there is nothing to show.
+        if !project_id.is_empty() && issues.is_empty() && contexts.is_empty() {
+            project(host, project_id)?;
+        }
+        issues.sort_by(|a, b| {
+            (&a.project_id, a.status)
+                .cmp(&(&b.project_id, b.status))
+                .then(a.position.total_cmp(&b.position))
+                .then(a.number.cmp(&b.number))
+        });
+        let (none, names) = (Shown::default(), Names::of(host));
+        let shown = |i: &Issue| issue_json(&names, i, runs.get(&i.id).unwrap_or(&none));
+        Ok(json!({
+            "issues": issues.iter().map(shown).collect::<Vec<_>>(),
+            "contexts": contexts.iter().map(context_json).collect::<Vec<_>>(),
+            "codex": { "path": host.codex() },
+        }))
+    }
+
+    fn create_issue(&self, host: &dyn Host, body: &Value) -> Result<Value> {
+        let f = Fields::of(body)?;
+        let project = project(
+            host,
+            f.project_id()?.ok_or_else(|| anyhow!("`project_id` is required"))?,
+        )?;
+        let now = host.now();
+        let mut issue = Issue {
+            id: new_id("issue"),
+            title: f.new_title()?,
+            body: f.long("body")?.unwrap_or_default(),
+            status: f.status()?.unwrap_or_default(),
+            contexts: f.contexts()?.unwrap_or_default(),
+            branch: f.branch()?.unwrap_or_default(),
+            worktree: checked_worktree(host, &project.id, f.worktree()?.flatten())?,
+            project_id: project.id,
+            created_at: now,
+            updated_at: now,
+            ..Issue::default()
+        };
+        {
+            let _writes = lock(&self.shared.writes);
+            let rows = Rows(host.store());
+            check_contexts(&rows, &issue.project_id, &issue.contexts)?;
+            let others = rows.issues(&issue.project_id)?;
+            issue.position = end_of(&others, issue.status);
+            rows.add_issue(&mut issue, &others)?;
+        }
+        // Its first run finds the graph ready then, or almost.
+        host.prepare(&project.root);
+        // Without the lock: the name of a project can take git a while.
+        Ok(issue_json(&Names::of(host), &issue, &Shown::default()))
+    }
+
+    fn update_issue(&self, host: &dyn Host, id: &str, body: &Value) -> Result<Value> {
+        let f = Fields::of(body)?;
+        let project_id = Rows(host.store()).issue(id)?.project_id;
+        f.stays_in(&project_id)?;
+        let (title, text, plan) = (f.title()?, f.long("body")?, f.long("plan")?);
+        let (status, position, contexts) = (f.status()?, f.position()?, f.contexts()?);
+        let (branch, pick) = (f.branch()?, f.pick()?);
+        let worktree = match f.worktree()? {
+            Some(sent) => Some(checked_worktree(host, &project_id, sent)?),
+            None => None,
+        };
+        let change = |rows: &Rows, issue: &mut Issue| {
+            if let Some(contexts) = contexts {
+                check_contexts(rows, &project_id, &contexts)?;
+                issue.contexts = contexts;
+            }
+            let moved = status.filter(|s| *s != issue.status);
+            if let Some(status) = moved {
+                issue.status = status;
+                if position.is_none() {
+                    issue.position = end_of(&rows.issues(&project_id)?, status);
+                }
+            }
+            if let Some(position) = position {
+                issue.position = position;
+            }
+            if let Some(title) = title {
+                issue.title = title;
+            }
+            if let Some(text) = text {
+                issue.body = text;
+            }
+            if let Some(plan) = plan {
+                issue.plan = plan;
+            }
+            if let Some(branch) = branch {
+                issue.branch = branch;
+            }
+            if let Some(worktree) = worktree {
+                issue.worktree = worktree;
+            }
+            if let Some(pick) = pick {
+                issue.pick = pick;
+            }
+            issue.updated_at = host.now();
+            Ok(())
+        };
+        self.answer(host, id, || self.shared.change_issue(host, id, change))
+    }
+
+    /// Delete an issue, its conversation and what was remembered of its runs. Its
+    /// worktree, branch and the threads of the CLIs stay.
+    fn delete_issue(&self, host: &dyn Host, id: &str) -> Result<Value> {
+        let _writes = lock(&self.shared.writes);
+        let rows = Rows(host.store());
+        let project_id = rows.issue(id)?.project_id;
+        if self.shared.runs.running(id) {
+            bail!("a model works on this issue, stop the run first");
+        }
+        forget_episodes(host.store(), &project_id, id)?;
+        rows.delete_issue(id)?;
+        self.shared.runs.forget(id);
+        self.shared.talks.forget(id);
+        Ok(json!({ "deleted": true }))
+    }
+
+    fn create_context(&self, host: &dyn Host, body: &Value) -> Result<Value> {
+        let f = Fields::of(body)?;
+        let project = project(
+            host,
+            f.project_id()?.ok_or_else(|| anyhow!("`project_id` is required"))?,
+        )?;
+        let now = host.now();
+        let context = Context {
+            id: new_id("context"),
+            title: f.new_title()?,
+            body: f.long("body")?.unwrap_or_default(),
+            branch: f.branch()?.unwrap_or_default(),
+            worktree: checked_worktree(host, &project.id, f.worktree()?.flatten())?,
+            project_id: project.id,
+            created_at: now,
+            updated_at: now,
+        };
+        let _writes = lock(&self.shared.writes);
+        Rows(host.store()).add_context(&context)?;
+        Ok(context_json(&context))
+    }
+
+    fn update_context(&self, host: &dyn Host, id: &str, body: &Value) -> Result<Value> {
+        let f = Fields::of(body)?;
+        let rows = Rows(host.store());
+        let project_id = rows.context(id)?.project_id;
+        f.stays_in(&project_id)?;
+        let (title, text, branch) = (f.title()?, f.long("body")?, f.branch()?);
+        let worktree = match f.worktree()? {
+            Some(sent) => Some(checked_worktree(host, &project_id, sent)?),
+            None => None,
+        };
+        let _writes = lock(&self.shared.writes);
+        let mut c = rows.context(id)?;
+        c.title = title.unwrap_or(c.title);
+        c.body = text.unwrap_or(c.body);
+        c.branch = branch.unwrap_or(c.branch);
+        c.worktree = worktree.unwrap_or(c.worktree);
+        c.updated_at = host.now();
+        rows.replace_context(&c)?;
+        Ok(context_json(&c))
+    }
+
+    /// Delete a context, also from the issues that link it.
+    fn delete_context(&self, host: &dyn Host, id: &str) -> Result<Value> {
+        let _writes = lock(&self.shared.writes);
+        let rows = Rows(host.store());
+        rows.delete_context(&rows.context(id)?, host.now())?;
+        Ok(json!({ "deleted": true }))
+    }
+}
+
+impl Drop for Board {
+    fn drop(&mut self) {
+        self.close();
+    }
+}

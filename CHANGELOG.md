@@ -1,5 +1,186 @@
 # Changelog
 
+## v0.1.0 (2026-12-19)
+
+lge (token-reasoner, the Local Graph Intelligence Engine) is now **Argus**. The command
+is `argus`, the crates are `argus-*`, and the repository is github.com/f8fvwgzc/argus.
+Nothing needs to change on your side: every old name keeps working until at least 0.4.0.
+
+- The command: `argus`. The installer keeps the `lge` binary it finds as
+  `~/.local/bin/lge.prev` (to go back to), puts a link `~/.local/bin/lge -> argus`, and
+  Docker images have `/usr/local/bin/lge`; started as `lge`, it prints a one-line notice on
+  stderr and runs as usual (stdout stays clean for `lge mcp`).
+- Environment: `ARGUS_HOST`, `ARGUS_PORT`, `ARGUS_HOME`, `ARGUS_WORKSPACE`,
+  `ARGUS_CODEX_HOME`, `ARGUS_UPSTREAM_API`, `ARGUS_UPSTREAM_CHATGPT` and `ARGUS_DAEMON`. Each
+  `LGE_*` name is still read when the new one is not set, with one warning on stderr.
+- The data folder: `~/.argus`. `argus serve` moves `~/.lge` there on start, in one rename of
+  the whole folder (every database with its write-ahead log), and leaves a link `~/.lge ->
+  .argus`, so old paths (an old LaunchAgent's log, scripts, the old uninstaller) keep
+  working. Nothing is copied and deleted. The move is refused, and the daemon serves from
+  `~/.lge` as it is, while a daemon answers at the address, while `lsof` lists another
+  process with a file there open, or while another move runs (`~/.argus.migrating`). A
+  data folder given with `--data-dir`, `ARGUS_HOME` or `LGE_HOME` (Docker's `/data`) is never
+  moved. `argus migrate [--dry-run] [--json]` does the same on demand. Other commands read
+  `~/.argus`, or `~/.lge` until it moved. The prompt templates' record of defaults is now
+  `prompts/.argus-defaults` (an `.lge-defaults` is read and renamed).
+- A repository's folder: `.argus` (graph and pages). An existing `.lge` is used while no
+  `.argus` exists, with a hint to `git mv .lge .argus`; it is never moved for you. The
+  config file: `argus.toml`, and `lge.toml` while no `argus.toml` exists.
+- The page and its API: `/argus/api/`. `/lge/api/` answers the same. An unknown path under
+  either is a 400 "no such endpoint", never sent on to the provider. `/health` now says
+  `{"ok":true,"name":"argus","version":...,"api":"/argus/api"}`; `argus report` and `argus ab`
+  ask it which prefix to use, and use `/lge/api/` with a daemon from before the rename.
+- JSON fields with the old name in them have neutral names, read under the old ones too:
+  `proxy_breaks` and `first_proxy_break_item` (prefix counters), `proxy_added_tokens` and
+  `proxy_removed_tokens` (traces, A/B results), `proxy_changed_bytes` and
+  `proxy_unchanged_bytes` (guardian splits). The status JSON and the traces carry both the
+  old and the new keys for this release.
+  The causes of cache breaks that v0.0.21 stored as `lge: ...` are read and
+  counted as `argus: ...`.
+- What the model sees: notes in shortened outputs now start with `argus:` and packs are
+  framed by `<argus_context>`, in conversations that start after the update. A
+  conversation started before keeps `lge:` and `<lge_context>` byte for byte, after a
+  restart too, so its prompt cache holds: its ledger records which name it started with.
+  Both are recognised wherever they are read. `ARGUS_RAW=1` asks for an output whole, and
+  `LGE_RAW=1` still does.
+- AGENTS.md and the terse-replies skill: written with `argus` markers (`<!-- argus:start -->`,
+  `argus:terse-replies`); a block or skill written under the old markers is recognised and
+  replaced in place by `argus init`, and removed by `argus init --terse=off`. The AGENTS.md
+  block and the skill are 2 tokens longer.
+- MCP: the server key stays `local_graph` and the ten tool names stay as they were, so no
+  conversation's tools change; the server now names itself `argus`.
+- Memory: a fact belongs to the project. What is stored from one worktree is known in every
+  other checkout of the same repository, with the branch it was learned on; before, it stayed
+  in the graph of that worktree.
+- MCP: each tool now says what it does (`annotations`: nine only read, `retain_memory` adds
+  to Argus's own memory). Without that, `codex exec` refused all ten, as nobody is there to
+  be asked.
+- macOS install: the LaunchAgent is `io.github.f8fvwgzc.argus.daemon` (the old
+  `dev.lge.daemon` is booted out and removed), with absolute paths and its log in
+  `~/.argus/serve.log`. The Codex config comment says Argus (the old comment is recognised
+  when disconnecting), and a new backup is `config.toml.before-argus`; an existing
+  `config.toml.before-lge` is kept and used instead.
+- Docker: the image runs `argus serve` with `ARGUS_*` variables. The compose service is
+  `argus`; the data volume keeps its name (`<project>_lge-data`). Run
+  `docker compose up -d --build --remove-orphans` once to replace the old `lge` container.
+- A/B work folders are `argus-ab-*`; clean-up also removes copies named `lge-ab-*`.
+- The workspace is not published to crates.io (`publish = false`), and the `desktop/`
+  folder is outside the workspace.
+
+Also new in 0.1.0:
+
+- **Argus.app, the desktop app** (`desktop/`, a separate Cargo workspace on GPUI pinned to
+  its own Rust version; guide in docs/DESKTOP.md). A menu-bar eye icon opens a panel with the
+  proxy's state and Start / Stop, the tokens kept out of requests today, the most active
+  projects and an update badge; right-click opens a menu with the same commands. The main
+  window looks and works like [Wake](https://github.com/iAmCorey/Wake) (MIT, see
+  THIRD_PARTY_NOTICES.md), with colours of its own: a sidebar whose icons change what it
+  lists, a list beside it, the page, buttons to hide the sidebar and to go back and forward,
+  ⌘K search and Settings in a window of its own, light or dark. It has a dashboard
+  (tokens saved, cached input, reasoning share, token mix, a year day by day), every tab of the
+  page (Sessions with the session panel and request trace, Savings, Rules, Cache, Folders,
+  Replay, Prompts) with the same numbers, texts and actions, every running Codex session as a
+  chat that grows while it works (Live), the projects with their sessions, worktrees, branches
+  and review, and Settings: proxy start / stop / restart, start at login, the log, Codex
+  connect and disconnect with the exact lines written, the page's request switches,
+  updates, appearance, and the app's own daemon address and command path. The app reads
+  everything from the daemon over HTTP on 127.0.0.1 and runs the `argus` commands below; it
+  never opens a database file and keeps running in the menu bar when its window closes.
+  `scripts/install-macos.sh --desktop` builds it into `~/Applications/Argus.app`;
+  `desktop/scripts/bundle-macos.sh` makes an ad-hoc signed bundle.
+- **Projects API** (new crate `argus-projects`, no database): the daemon reads Codex's
+  session files under `~/.codex` read-only and runs `git` read-only
+  (`GIT_OPTIONAL_LOCKS=0`, a 5 s limit, never Codex's locks or the agent's index), and
+  serves `projects`, `projects/<id>` (sessions, worktrees, branches; background threads with
+  `?background=1`), `projects/<id>/commits`, `sessions` (of every project),
+  `sessions/<id>/trace` (with `?after=` for streaming), `live`, `usage/series` (24 hours, 7 or
+  30 days, a year), `projects/<id>/review` and `…/review/diff` under both
+  API prefixes. Sessions are grouped by git repository, else folder; a folder that no longer
+  exists stays listed, joined to its repository by remote URL when it had one (marked
+  inferred). A commit is linked to a session as `static` when the session's own
+  `git commit` printed it and as `inferred` when exactly one session of that worktree was
+  active at the time. The agent attribution and the work review are ported from ADAR (MIT;
+  see THIRD_PARTY_NOTICES.md). Rollouts are re-read only when they grow, from the last
+  offset; unknown ids, worktrees outside the project and files outside the review are a
+  400.
+- **Issue board** (new crate `argus-board`; `board`, `board/issues`, `board/contexts`): per
+  project, the columns Contexts, Backlog, Todo, In progress, Hold, Canceled and Done. An issue
+  links contexts (requirements, decisions, transcripts), a branch and a worktree, and is one
+  conversation with the AI the user's rules choose (AI providers, below): Ask and Make plan run
+  read-only, Start work (Codex or Claude) may write, only in the issue's own git worktree on a
+  branch `argus/<number>-<title>`. Argus never commits, merges or pushes. One run per issue,
+  four at once; a daemon that ends stops its runs first. Starting one needs a caller on this
+  machine. While a run is prepared the issue says what is done ("Reading the code", "Making the
+  worktree"); Stop works then too and gives the message back. An issue can let go of its worktree,
+  with or without its branch, so that work starts in a new one; nothing is deleted.
+- **Code review agent** (new crate `argus-agent`; `reviewer`, `reviews`): one agent written
+  here, no agent framework, on the OpenAI or the Anthropic API with the user's own key and
+  model. It reviews a pull request, two branches, two commits or a worktree with 22 read-only
+  tools: the diff, files and history from git objects, the code graph, callers of an endpoint in
+  other indexed repositories, CI checks and deployments through `gh`. The runtime refuses a
+  finding whose quoted line is not in the file, and a verdict while a changed file is neither
+  read nor named as skipped. It remembers past reviews and the reasons findings were dismissed
+  with. Instructions and tools stay the same bytes so the prompt cache holds; a review stops at
+  a token limit. The key is stored with mode 600 and is never returned or logged. Posting to
+  GitHub is a button of its own that shows the exact text first.
+- **AI providers** (new crate `argus-providers`; `providers`, `providers/<id>`): the user's own
+  Codex CLI and Claude Code, the OpenAI API and the Anthropic API (through the official
+  `anthropic` crate), each with any number of models. The user's rules, by project, context,
+  status and kind of work, then the default decide which model does a piece of work, and the
+  answer says why. One model is the default of the whole app and is marked so. When the saved
+  settings or keys cannot be read, the page says it, and a copy of the settings is kept. The
+  settings are in `providers.json`, the keys in `secrets.json` (mode 600); no answer holds a key,
+  and a key goes to the host it was given for only. The first start takes over the model and address
+  of `reviewer.json`, where only the token limit stays; `reviewer/models` is gone. Building needs
+  Rust 1.94.1 now.
+- **One memory for every model.** Whichever AI takes the next step of an issue gets the same
+  brief: the graph's evidence for the task, the long-term facts and what was done before. What
+  it did is remembered afterwards, and an issue stays one conversation when the AI changes: a quiet
+  line before every answer names the model. A project that has no graph yet is read first, which a
+  run waits for up to 15 seconds.
+- **A disk image for macOS.** `scripts/build-dmg.sh` makes `Argus-<version>-arm64.dmg` with the
+  app and the daemon inside, OpenSSL included, for macOS 13.3 or later on Apple silicon: no
+  Homebrew and no Rust. The app shows **Set up Argus** when no engine is installed or it brings
+  a newer one or another build of the same version. An update adds no start at login. Signed ad
+  hoc, or with a Developer ID and notarized when the script is given both.
+- `argus install [--port N] [--no-login-item] [--json]`: puts the binary it is run from in place
+  as `~/.local/bin/argus`, links `lge`, moves `~/.lge` and starts the daemon. It refuses to
+  replace a newer one, keeps `argus.prev`, and goes back to it when the new one does not answer;
+  a first install that does not start is undone. One install or `argus update apply` runs at a
+  time.
+- A daemon started by `argus daemon start` from inside a Claude Code or Codex session no longer
+  inherits that session's environment.
+- `argus daemon restart` ends the old process before it starts the new one (SIGTERM, up to
+  10 s; it is only killed when it does not go).
+- `argus serve` reads `$CODEX_HOME` too, like every other command; before, only `~/.codex` or
+  `--codex-home` counted, and projects and past usage stayed empty with Codex elsewhere.
+- While a folder is being indexed, `retain_memory` is refused there instead of saving the fact
+  in another folder's graph.
+- **Control from the command line**, each with `--json` (one JSON object, exit code 1 and
+  `"ok": false` on failure), shared by the app and scripts:
+  - `argus daemon status|start|stop|restart|install|uninstall|logs`: the LaunchAgent
+    `io.github.f8fvwgzc.argus.daemon` (absolute paths, `RunAtLoad`, `KeepAlive`; the old
+    `dev.lge.daemon` is removed first); `stop` ends only an argus serve found on the port;
+    `restart` keeps the running daemon's `--workspace` folders.
+  - `argus codex status|connect [--force]|disconnect`: edits only the `openai_base_url` line
+    of `$CODEX_HOME/config.toml` and the marker above it (atomic write, mode kept, a
+    one-time backup, and one more when `--force` replaces an address that is in none), registers or removes the graph tools (`codex mcp add|remove
+    local_graph`), and restores the file byte for byte on disconnect.
+  - `argus update check|apply`: asks GitHub for the latest release (cached with its ETag);
+    installs the release's archive after checking its SHA-256, keeps `argus.prev`, restarts
+    the daemon, confirms the version and rolls back on failure; without a release archive it
+    builds the tag in the checkout the installer ran from, and refuses local changes.
+  - `scripts/install-macos.sh` now uses these commands, takes `--workspace` more than once,
+    and records its checkout for `argus update`.
+- **Release script**: `scripts/release-macos.sh v<version>` builds the `.dmg`, the `argus`
+  archive with the same binary (`argus-cli-v<version>-<arch>-apple-darwin.tar.gz`, so `argus
+  update` works without Homebrew too) and `SHA256SUMS`, with this Mac's home folder mapped to
+  `~` in the binaries, and uploads them to an existing GitHub release (`--no-upload` builds
+  only).
+- docs/ROADMAP.md: phases 3 and 4 (a kanban board per project fed by requirements and
+  transcripts that Codex refines into issues and tasks, the AI-DLC mapping, a Codex skills
+  pack, graph engine upgrades and the graph view).
+
 ## v0.0.21 (2026-12-19)
 
 Fewer tokens paid twice: requests that missed the provider's prompt cache because of lge,

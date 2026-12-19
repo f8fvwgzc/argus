@@ -1,0 +1,18 @@
+{
+ "route": {
+  "use": {
+   "provider": "openai",
+   "model": "gpt-5.5",
+   "effort": "high"
+  },
+  "provider": "OpenAI API",
+  "label": "gpt-5.5 · high",
+  "why": "Rule: code reviews",
+  "error": null
+ },
+ "max_tokens": 2000000,
+ "gh": {
+  "path": "/usr/local/bin/gh",
+  "login": "dev"
+ }
+}

@@ -1,5 +1,9 @@
 target/
+# The .dmg of scripts/build-dmg.sh, and the desktop app with its build folder: the image needs neither.
+dist/
+desktop/
 .git/
+.argus/
 .lge/
 .claude/
 **/.DS_Store

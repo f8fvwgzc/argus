@@ -2,14 +2,14 @@
 
 This file is the working contract for the code. `docs/PLAN.md` is the product plan;
 this file says how the plan is cut into crates and what each crate promises the others.
-The shared types live in `crates/lge-core/src/lib.rs` and the storage trait in
-`crates/lge-store/src/graph_store.rs`. Read both before changing anything.
+The shared types live in `crates/argus-core/src/lib.rs` and the storage trait in
+`crates/argus-store/src/graph_store.rs`. Read both before changing anything.
 
 ## Rules that never bend
 
 1. **LadybugDB only.** No SQLite, no other database, no Python runtime, no external
    analyzer (LSP, SCIP, CodeQL).
-2. **All database access is inside `lge-store`.** No other crate depends on or imports
+2. **All database access is inside `argus-store`.** No other crate depends on or imports
    `lbug`. Other crates use the `GraphStore` trait.
 3. **Every edge keeps its provenance**: `method` is `static`, `inferred` or `unresolved`,
    with a confidence, an evidence file and a line range. A guess is never stored as
@@ -21,33 +21,37 @@ The shared types live in `crates/lge-core/src/lib.rs` and the storage trait in
 ## Crates and dependency order
 
 ```
-lge-core      types, ids, vocabulary                         (no deps on other lge crates)
-lge-index     scan, hash, git, tree-sitter extraction        -> core
-lge-resolve   pure resolver: ResolveInput -> Resolved        -> core
-lge-store     GraphStore trait + LadybugDB adapter           -> core
-lge-usage     Codex usage parsing and reports                -> core
-lge-filter    local checks and output reduction              (standalone)
-lge-retrieve  index pipeline, traversal, evidence packs      -> core, index, resolve, store
-lge-router    reasoning router v0 and v1                     -> core, store, retrieve
-lge-session   prompt builder and session runner              -> core, store, retrieve, router, usage, filter
-lge-mcp       rmcp stdio server, six tools, watcher          -> core, store, retrieve
-lge-bench     benchmark runner, lge ab, AGENTS.md texts       -> core, store, retrieve, router, session, usage
-lge-memory    long-term memory: retain, recall, pages          -> core, store, retrieve
-lge-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router
-lge-cli       the `lge` binary                               -> everything
+argus-core      types, ids, vocabulary                         (no deps on other argus crates)
+argus-index     scan, hash, git, tree-sitter extraction        -> core
+argus-resolve   pure resolver: ResolveInput -> Resolved        -> core
+argus-store     GraphStore trait + LadybugDB adapter           -> core
+argus-usage     Codex usage parsing and reports                -> core
+argus-filter    local checks and output reduction              (standalone)
+argus-retrieve  index pipeline, traversal, evidence packs      -> core, index, resolve, store
+argus-router    reasoning router v0 and v1                     -> core, store, retrieve
+argus-session   prompt builder and session runner              -> core, store, retrieve, router, usage, filter
+argus-mcp       rmcp stdio server, six tools, watcher          -> core, store, retrieve
+argus-bench     benchmark runner, argus ab, AGENTS.md texts       -> core, store, retrieve, router, session, usage
+argus-memory    long-term memory: retain, recall, pages, episodes -> core, store, retrieve, index
+argus-projects  Codex sessions, worktrees, branches, traces      -> core, usage
+argus-providers AI providers: settings, keys, models, routes     -> core, projects
+argus-board     issue board and its runs on every provider       -> core, store, projects, providers, memory
+argus-agent     Reviewer agent and the loop for an API provider  -> core, store, projects, providers, memory
+argus-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router, projects, providers, board, agent
+argus-cli       the `argus` binary                               -> everything
 ```
 
 ## Data flow of one index run
 
 ```
 scan(root) -> hash -> parse_file -> store.insert_parsed          (per changed file)
-store.load_resolve_input -> lge_resolve::resolve -> store.replace_edges   (once per run)
+store.load_resolve_input -> argus_resolve::resolve -> store.replace_edges   (once per run)
 ```
 
 Resolution is always repository-wide and always rebuilt from the staged call, import and
 fact sites, so an incremental run and a full run give the same graph.
 
-## lge-index
+## argus-index
 
 ```rust
 pub struct ScannedFile { pub rel_path: String, pub abs_path: PathBuf, pub service: String, pub lang: &'static str }
@@ -72,7 +76,7 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
   TypeScript/JavaScript: the file path without extension, with `/` replaced by `.`,
   then the symbol path (`web_gateway.src.routes.getOrderHandler`, `notifier.src.audit.AuditLog.recordDelivery`).
   A file named `index.*` drops the `index` segment, like `__init__.py`.
-- Every file gets a `module` symbol. Symbol ids use `lge_core::symbol_id`.
+- Every file gets a `module` symbol. Symbol ids use `argus_core::symbol_id`.
 - `SymbolRec.body` holds the definition's source text, cut at 4,000 bytes on a char
   boundary. Empty for modules.
 - `is_test`: Python as today; TS/JS when the file is `*.test.*`, `*.spec.*` or under
@@ -85,7 +89,7 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
   `import x = require("./x")` are namespace imports (`name = "*"`).
   `export { a } from "./b"` is recorded as an import of `a` (re-exports are followed one
   step by the resolver).
-- Fact sites (`lge_core::fact`). `literal` is true only when the key is a plain string
+- Fact sites (`argus_core::fact`). `literal` is true only when the key is a plain string
   literal with no interpolation.
   - `api_expose`: Flask `@app.route("/x", methods=[...])`, `@bp.get("/x")`; FastAPI
     `@app.get("/x")`, `@router.post("/x")` (join an `APIRouter(prefix=...)` or
@@ -120,7 +124,7 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
   - For SQL, `literal` describes the table name: a table written out in a template
     string or f-string that interpolates only values is still `literal = true`.
 
-## lge-resolve
+## argus-resolve
 
 ```rust
 pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; output sorted
@@ -170,7 +174,7 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
 - One edge per (from, to, type): the highest confidence wins. Self edges are dropped.
 - `stats` counts stored edges by `"TYPE/method"` plus `calls_external` and `imports_external`.
 
-## lge-store
+## argus-store
 
 `LadybugStore` implements `GraphStore` (`pub type Store = LadybugStore` is kept).
 `LadybugStore::open(path)` creates the schema, records `schema_version` and tries
@@ -181,14 +185,14 @@ tables `CallSite`, `ImportSite` and `FactSite` hold what the indexer extracted;
 Every relationship table except CONTAINS has the columns
 `confidence DOUBLE, method STRING, evidence_file STRING, start_line INT64, end_line INT64, commit STRING, created_at INT64`.
 An older schema version is migrated by dropping and recreating the graph tables (they
-are rebuilt by the next `lge index`); usage and handoff tables are kept. A kept table
+are rebuilt by the next `argus index`); usage and handoff tables are kept. A kept table
 that gained columns after its first release gets them added (`ADDED_COLUMNS`), and rows
 written before read the default: v0.0.2 added `UsageRecord.rule_stats` and `monitor`
 (JSON strings of counts, written by the proxy), `removed_tokens_sent` and
 `added_tokens_sent`. `GraphStore::get_usage(id)` reads one record, which the proxy uses to
 continue a conversation's counters after a restart.
 
-## lge-usage
+## argus-usage
 
 Parses Codex token usage (`codex exec --json` event stream and `rollout-*.jsonl` session
 files) into `TokenUsage { input_tokens, cached_input_tokens, reasoning_tokens, output_tokens }`,
@@ -202,11 +206,11 @@ outputs), `rollout_files` (the session files of the last days, archived ones inc
 (`proxy`, `proxy-holdout`) by per-session medians with `bootstrap_median_diff` (95%
 interval, 2,000 resamples, xorshift64* with a fixed seed), and only from 30 sessions per
 arm (`MIN_ARM_SESSIONS`); `bootstrap_interval` is the same resampling for any statistic,
-which `lge ab` uses for its interval clustered by task. Sessions of Codex's background
+which `argus ab` uses for its interval clustered by task. Sessions of Codex's background
 requests (`proxy-background`) are in neither arm, and `background_session` and
 `background_thread_source` tell such threads apart in rollouts and turn metadata.
 
-## lge-filter
+## argus-filter
 
 Runs the configured or auto-detected lint, type and test commands for a repository and
 reduces their output to failures: file, line, rule or test name, message, and a short
@@ -226,15 +230,15 @@ filtered sizes so the saving can be measured. Never drops a failing test.
   tool's own closing line is in it (`closed`), whether anything but the tool's epilogue
   follows that line (`trailing`), and how many failures the tool counted or a line said it
   had that no parser read (`unparsed`). With `keep_warnings`, warnings are kept, grouped by
-  rule with every location (`format::group_by_rule`), and never capped. `lge check`
+  rule with every location (`format::group_by_rule`), and never capped. `argus check`
   (`filter_output`, `filter_with`) is unchanged by these: its output stays byte-identical.
 - `normalize_terminal` (escape codes removed, carriage-return redraws applied, trailing
   blanks trimmed), `strip_ansi`, and `collapse_repeats` (`repeat.rs`: a run of 3 or more
   identical lines of 8 or more characters becomes the line and
-  `lge: the line above repeats N more times`). Each is idempotent and returns the input
+  `argus: the line above repeats N more times`). Each is idempotent and returns the input
   itself when nothing changes.
 
-## lge-retrieve
+## argus-retrieve
 
 - `index_repo(store, root, opts) -> IndexReport` and `reindex_stale(store, root) -> usize`
   (the pipeline above; the only place that calls both the indexer and the resolver).
@@ -250,7 +254,7 @@ filtered sizes so the saving can be measured. Never drops a failing test.
 - `architecture(store, service) -> Architecture`: services, their dependencies, APIs,
   queues and tables.
 
-## lge-memory
+## argus-memory
 
 `recall(store, query, opts, embedder) -> Recall` fuses the keyword, entity, recent and
 optional vector arms by rank. The recent arm only re-ranks: a fact that no
@@ -265,17 +269,37 @@ query-dependent arm returned is withheld unless `RecallOptions::admit_recent_onl
 `retain(store, input, now) -> Retained` folds a repeat into the stored fact only when
 `dedup::same_fact` holds: after a guard that compares numbers, identifiers (with their
 case) and negations, the texts normalize equally or reach a character-3-gram Jaccard of
-0.9. The id of a new fact is built from its exact text. Nothing in `lge-memory` calls a
+0.9. The id of a new fact is built from its exact text. Nothing in `argus-memory` calls a
 model.
 
-## lge-router
+An `Episode` says what a run or a review was about and how it ended; later briefs show the
+ones that share files, contexts or rare words. A project keeps its newest ones, and
+`forget_episodes(store, project_id, of)` removes those of an issue or a review that is
+deleted.
 
-`route(store, task, cfg) -> Route`. v1 uses `lge_retrieve::impact` from the BM25 seeds:
+## argus-providers
+
+The four AI providers (`desktop/DESIGN.md` section 10): which one can be used now, which
+model does what, and the API keys.
+
+| Module | Role |
+|---|---|
+| `file.rs`, `secrets.rs` | `providers.json` and `secrets.json`. A key is kept with the address it was given for and goes to no other. A file that cannot be read is said on the page and never written over without a copy |
+| `cli.rs` | Finds `codex` and `claude` and asks each whether it is signed in. A Codex with `CODEX_API_KEY` or a model provider of its own needs no sign-in |
+| `model.rs`, `route.rs`, `talk.rs` | The words of the contract, which model does a piece of work and why, what a talk over an API is asked with and what is heard of it |
+| `catalog.rs`, `api.rs` | The models of a provider, the endpoints, and why a provider cannot be reached, in plain words |
+
+What a CLI said holds for 5 minutes when it can be used and for 10 seconds when it cannot,
+so a sign-in is seen soon.
+
+## argus-router
+
+`route(store, task, cfg) -> Route`. v1 uses `argus_retrieve::impact` from the BM25 seeds:
 one file -> low, several files in one service -> medium, more than one service -> top.
 Safety rule: unresolved edges or low-confidence (inferred) paths around the seeds raise
 the level by one. No seeds -> top. `Level::escalate` gives the retry level.
 
-## lge-session
+## argus-session
 
 Builds the prompt as `STABLE_PREFIX` (a versioned constant, byte-identical across
 sessions) + evidence pack + latest handoff note + task, starts one session per task at
@@ -283,7 +307,7 @@ the routed level (Codex by default, behind a `SessionRunner` trait; `--dry-run` 
 the prompt and command), runs the local checks, retries one level higher on failure,
 writes a `UsageRecord` per attempt and a `HandoffNote` at the end.
 
-## lge-mcp
+## argus-mcp
 
 rmcp stdio server exposing `search_code_context`, `trace_execution_flow`,
 `analyze_change_impact`, `find_dependencies`, `get_relevant_source` and
@@ -291,7 +315,24 @@ rmcp stdio server exposing `search_code_context`, `trace_execution_flow`,
 files that changed since they were indexed are re-indexed. The server process owns all
 writes, including the file watcher.
 
-## lge-proxy
+## argus-board
+
+The issues of a project, their contexts, and the runs of a model on them
+(`desktop/DESIGN.md` sections 8, 10 and 11). What it needs of the daemon comes through its
+`Host` trait; its records are `AppRecord`s of `argus-store`.
+
+| Module | Role |
+|---|---|
+| `lib.rs`, `model.rs`, `rows.rs` | The endpoints, the checks of what they are given, the records |
+| `route.rs`, `start.rs`, `prompt.rs` | Which model does a run, what it is told (brief, issue, what was said since with another provider) and where it works |
+| `cli.rs`, `codex.rs`, `claude.rs`, `events.rs` | How each CLI is called, and its output lines read as one kind of event |
+| `process.rs`, `run.rs`, `follow.rs`, `ask.rs` | A CLI's process, the runs that are going on and their stop, following a CLI's run, asking an API through `Host::ask` |
+| `steps.rs`, `talk.rs`, `job.rs` | The run as rows of the issue's conversation, and what is kept at its end: the answer, the plan, the thread, the episode |
+
+A conversation has one row per message, reasoning, tool call and run, written when it is
+done; `after=<seq>` gives the rows behind it and the earlier ones that changed since.
+
+## argus-proxy
 
 The daemon (`server.rs`) and the decisions it makes on each Responses request.
 
@@ -300,13 +341,14 @@ The daemon (`server.rs`) and the decisions it makes on each Responses request.
 | `server.rs` | HTTP: the proxy, the page and its API, MCP over HTTP. Settings and `daemon.json`, conversations and their usage records (restored after a restart), the holdout bucket, the retry after a refused request, cold restarts, the periodic recovery check and demotion, the fixed-prefix tool registry, request traces in memory |
 | `responses.rs` | One request body: the history of tool calls (shell, code-mode script, patch, other tool; whether each may change files), the frames around an output (`Exit code:`, `Wall time ... Output:`, a JSON object, exec results as JSON lines), and `transform`, which rewrites tool outputs and adds packs in conversation order |
 | `session.rs` | What one conversation remembers: each item's decision, replayed first; the rule chain for a new item; follow-up judging (`judge`); the cache-break comparison (`compare_prefix`); the ledger of hash prefixes and rule ids, and the text of each pack still inserted, kept with the record; `begin_request` and `revert_new` for the retry; `shadow_decide` for replays |
+| `brief.rs` | What a run on an issue is told first: evidence pack, remembered facts and earlier runs, in the frame of a pack, which nothing inside it can end; a message that holds that frame gets no pack, and the next one at most a follow-up |
 | `rules.rs` | The twelve rule ids, their kinds (lossy, lossless, measure-only), modes and defaults, per-rule and per-cohort counters, and the fixed thresholds (`FOLLOW_UP_CALLS` 3, `SKELETON_FOLLOW_UP_CALLS` 5, `MIN_JUDGED` 200, `DEMOTE_ABOVE` 0.15, `HEALTHY_BELOW` 0.05) |
-| `command.rs` | What a shell command was for (`purpose`): normalisation (leading statements that print nothing, wrappers, `LGE_RAW=1`, `rtk`), whether it is one producer and whether its exit status is masked, subcommand allowlists, read forms, read-only commands, patch paths; `script_plan` for code-mode scripts with one or several commands |
+| `command.rs` | What a shell command was for (`purpose`): normalisation (leading statements that print nothing, wrappers, `ARGUS_RAW=1`, `rtk`), whether it is one producer and whether its exit status is masked, subcommand allowlists, read forms, read-only commands, patch paths; `script_plan` for code-mode scripts with one or several commands |
 | `shorten.rs` | The pure shorteners: skeleton, search cap, `check_run` (the pass rules), long-line clip, `inert`, `terminal_only`, `minify_json`, RTK marker detection, `worth_it` (at least 400 tokens, at most 70% after) |
 | `fold.rs` | Path lists folded by folder and unfolded again; a fold is sent only when unfolding gives back the input |
 | `noise.rs` | The table of progress lines per command, with the lines that are always kept |
 | `lockfile.rs` | Package lists of Cargo, npm, pnpm and yarn lock files |
-| `delta.rs` | lge's own Myers line diff; `rerun_delta` and `read_delta`, measured only |
+| `delta.rs` | Argus's own Myers line diff; `rerun_delta` and `read_delta`, measured only |
 | `discover.rs` | Replays past Codex sessions through `shadow_decide`, in memory: totals per rule and command family, code-mode scripts, requests per session, commands corrected after a usage error |
 
 ### How one tool output is decided
@@ -318,7 +360,7 @@ For each tool output of a request, in conversation order:
    request; otherwise it is decided again). This happens before any setting is read.
 2. **Ledger.** After a daemon restart, an item the stored ledger names is decided again
    with exactly the rules it got then, and is not counted, watched or reverted again.
-3. **Master switch and raw.** With "Apply the rules" off, or for `LGE_RAW=1`, the item is
+3. **Master switch and raw.** With "Apply the rules" off, or for `ARGUS_RAW=1`, the item is
    sent as it is.
 4. **Re-run recovery.** When an earlier call in the request ran the same normalised
    command, its output was shortened by a lossy rule, and no call that may change files
@@ -346,15 +388,15 @@ none, decided once (also when no graph is ready) and replayed after. After the p
 `judge` looks at the pending items whose window of later calls is complete, and
 `compare_prefix` compares the request's item hashes with the previous request's.
 
-## lge-bench
+## argus-bench
 
-The benchmark runner, and `lge ab` (`ab.rs`, `ab/`): arms and variants (`arm_settings`,
+The benchmark runner, and `argus ab` (`ab.rs`, `ab/`): arms and variants (`arm_settings`,
 `variant_agents`), the preflight (`ab/preflight.rs`), `results.jsonl` and resume
 (`ab/results.rs`), the daemon's traces (`ab/trace.rs`), and the report with its verdict,
 billed-equivalent tokens, clustered bootstrap interval, geometric mean and noise
 (`ab/report.rs`). `agents.rs` holds the AGENTS.md block, the batch line, the
-terse-replies section and skill, and the editors that put them between lge's markers;
-`lge init` and the A/B variants write the same bytes from it.
+terse-replies section and skill, and the editors that put them between Argus's markers;
+`argus init` and the A/B variants write the same bytes from it.
 
 ## Fixtures
 

@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Argus app icon: a watchful eye whose iris is a peacock-feather ocellus, in the accent
+     colour on a dark rounded square (macOS icon grid: 824 px body inside 1024). -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#202832"/>
+      <stop offset="1" stop-color="#0c0f13"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="512" cy="512" r="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4cc2a4" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#4cc2a4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="iris" cx="512" cy="512" r="150" gradientUnits="userSpaceOnUse">
+      <stop offset="0.55" stop-color="#2f9c83"/>
+      <stop offset="1" stop-color="#6fe0c2"/>
+    </radialGradient>
+    <linearGradient id="sclera" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#18303a"/>
+      <stop offset="1" stop-color="#0f1a20"/>
+    </linearGradient>
+    <clipPath id="lids">
+      <path d="M196 512 Q 512 214 828 512 Q 512 810 196 512 Z"/>
+    </clipPath>
+  </defs>
+
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <rect x="101" y="101" width="822" height="822" rx="185" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="2"/>
+  <circle cx="512" cy="512" r="380" fill="url(#glow)"/>
+
+  <!-- feather barbs around the eye -->
+  <g stroke="#4cc2a4" stroke-width="7" stroke-linecap="round" stroke-opacity="0.32">
+    <line x1="512" y1="214" x2="512" y2="168"/>
+    <line x1="426" y1="232" x2="408" y2="190"/>
+    <line x1="598" y1="232" x2="616" y2="190"/>
+    <line x1="346" y1="270" x2="316" y2="236"/>
+    <line x1="678" y1="270" x2="708" y2="236"/>
+    <line x1="276" y1="326" x2="238" y2="300"/>
+    <line x1="748" y1="326" x2="786" y2="300"/>
+    <line x1="512" y1="810" x2="512" y2="856"/>
+    <line x1="426" y1="792" x2="408" y2="834"/>
+    <line x1="598" y1="792" x2="616" y2="834"/>
+    <line x1="346" y1="754" x2="316" y2="788"/>
+    <line x1="678" y1="754" x2="708" y2="788"/>
+    <line x1="276" y1="698" x2="238" y2="724"/>
+    <line x1="748" y1="698" x2="786" y2="724"/>
+  </g>
+
+  <!-- the eye -->
+  <path d="M196 512 Q 512 214 828 512 Q 512 810 196 512 Z" fill="url(#sclera)"/>
+  <g clip-path="url(#lids)">
+    <circle cx="512" cy="512" r="158" fill="url(#iris)"/>
+    <circle cx="512" cy="512" r="112" fill="none" stroke="#e8c95e" stroke-opacity="0.85" stroke-width="9"/>
+    <circle cx="512" cy="512" r="96" fill="#1d6f5c"/>
+    <!-- ocellus heart: the dark blue centre of a peacock feather -->
+    <path d="M512 446 C 566 446 590 500 572 540 C 556 576 530 590 512 600 C 494 590 468 576 452 540 C 434 500 458 446 512 446 Z" fill="#14234a"/>
+    <circle cx="512" cy="522" r="34" fill="#0a1124"/>
+    <circle cx="540" cy="488" r="15" fill="#ffffff" fill-opacity="0.9"/>
+  </g>
+  <path d="M196 512 Q 512 214 828 512 Q 512 810 196 512 Z" fill="none" stroke="#4cc2a4" stroke-width="20" stroke-linejoin="round"/>
+</svg>
