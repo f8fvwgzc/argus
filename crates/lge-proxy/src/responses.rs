@@ -15,7 +15,9 @@
 
 use crate::command::{is_read_only, normalise, patch_paths, purpose, script_edits, script_plan, Purpose, ScriptPlan};
 use crate::rules::{Mode, RuleId};
-use crate::session::{output_key, producer_of, same_path, Before, CallView, Draft, Graph, Options, Session};
+use crate::session::{
+    output_key, producer_of, same_path, Before, CallView, Draft, Graph, ItemKind, Options, Session, What,
+};
 use crate::shorten::RunStatus;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -710,6 +712,84 @@ fn hash_of(parts: &[&Value]) -> u64 {
         bytes.push(b'\n');
     }
     u64::from_str_radix(&lge_core::content_hash(&bytes)[..16], 16).unwrap_or(0)
+}
+
+/// One hash per input item of a request body, as the client sent it: what
+/// [`Seen::client_hashes`] holds after [`transform`].
+pub fn client_hashes(body: &Value) -> Vec<u64> {
+    body.get("input")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().map(|item| hash_of(&[item])).collect())
+        .unwrap_or_default()
+}
+
+/// Where a request's typed part and its history start: the index of its first
+/// typed message, and of the first item that only a turn the model answered
+/// leaves (the number of items when there is none).
+pub fn opening(body: &Value) -> (usize, usize) {
+    let items = body
+        .get("input")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let first = |of: &dyn Fn(&Value) -> bool| items.iter().position(of).unwrap_or(items.len());
+    (first(&|item| typed_text(item).is_some()), first(&of_an_earlier_turn))
+}
+
+/// True when the message opens like the summary a compaction leaves, or like
+/// the notice of an interrupted turn: only a conversation under way has one.
+fn history_notice(text: &str) -> bool {
+    let lower = text.trim_start().to_ascii_lowercase();
+    HISTORY_STARTS.iter().any(|start| lower.starts_with(start))
+}
+
+/// True for an item that only a turn the model already answered leaves in a
+/// request: anything but a user, developer or system message and the tools
+/// added to it, and Codex's own notices of such a turn.
+fn of_an_earlier_turn(item: &Value) -> bool {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("message");
+    let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+    match (kind, role) {
+        ("message", "user") => message_text(item).is_some_and(|t| is_injected(item, &t) && history_notice(&t)),
+        ("message", "developer" | "system") | ("additional_tools", _) => false,
+        _ => true,
+    }
+}
+
+/// What an input item is, for the cause of a cache break.
+fn item_kind(item: &Value) -> ItemKind {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("message");
+    let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+    let what = match (kind, role) {
+        ("message", "user") => match message_text(item) {
+            Some(text) if !is_injected(item, &text) => What::Typed,
+            Some(text) if text.trim_start().to_ascii_lowercase().starts_with(HISTORY_STARTS[0]) => What::Summary,
+            _ => What::Context,
+        },
+        ("message", "assistant") => What::Assistant,
+        ("message", _) => What::Context,
+        ("reasoning", _) => What::Reasoning,
+        (k, _) if k.contains("compaction") => What::Summary,
+        (k, _) if k.ends_with("_output") => What::Output,
+        (k, _) if k.ends_with("_call") => What::Call,
+        _ => What::Other,
+    };
+    let parts = |field: &str| item.get(field).and_then(Value::as_array).into_iter().flatten();
+    let images: Vec<&Value> = parts("content")
+        .chain(parts("output"))
+        .filter(|part| {
+            part.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("image"))
+        })
+        .collect();
+    ItemKind {
+        what,
+        image: if images.is_empty() { 0 } else { hash_of(&images) },
+        text: match what {
+            What::Typed => hash_of(&[&Value::from(message_text(item))]),
+            _ => 0,
+        },
+    }
 }
 
 /// For each input item, a hash of the client's items up to and including it:
@@ -1544,8 +1624,7 @@ pub fn inspect(body: &Value) -> Seen {
             seen.cwd = environment_cwd(item);
         }
         if is_injected(item, &text) {
-            let lower = text.trim_start().to_ascii_lowercase();
-            if HISTORY_STARTS.iter().any(|start| lower.starts_with(start)) {
+            if history_notice(&text) {
                 seen.has_history = true;
             }
             continue;
@@ -1630,7 +1709,12 @@ pub fn transform(body: &mut Value, session: &mut Session, graph: Option<&Graph>,
         }
     }
     let client: Vec<u64> = items.iter().map(|item| hash_of(&[item])).collect();
+    let kinds: Vec<ItemKind> = items.iter().map(item_kind).collect();
+    // Where what the model has not answered yet starts: a typed message from
+    // here on is new in this request.
+    let unanswered = items.iter().rposition(of_an_earlier_turn).map_or(0, |last| last + 1);
     let previous = session.previous_client_hashes();
+    let previous_len = session.previous_len();
     let mut new_outputs: Vec<OutputFact> = Vec::new();
     // Where the client rewrote its history since the previous request (a
     // compaction, an edit, a rollback): packs of messages at or after it are
@@ -1703,7 +1787,7 @@ pub fn transform(body: &mut Value, session: &mut Session, graph: Option<&Graph>,
                     let copy = !typed_before.insert(text.clone());
                     (text, copy)
                 });
-                let typed_raw = typed.as_ref().map(|(t, _)| t.clone());
+                let typed_raw = typed.clone();
                 let context = match typed {
                     Some((text, copy)) if !copy || copies_replay => {
                         let earlier: &[Value] = &out;
@@ -1723,12 +1807,25 @@ pub fn transform(body: &mut Value, session: &mut Session, graph: Option<&Graph>,
                     _ => None,
                 };
                 // The prompt enhancer: the request the user typed, rewritten
-                // into its template, decided once and replayed as it was.
+                // into its template in the request that brings it, and
+                // replayed as it was in every request after that one,
+                // whether that request gets templates or not.
                 let mut rewritten = false;
-                if let (Some(text), Some(templates)) = (&typed_raw, &opts.enhance) {
+                if let Some((text, copy)) = &typed_raw {
                     let request = request_text(text).trim().to_string();
                     if !request.is_empty() && holds_request(&item, &request) {
-                        if let Some(sent) = known.session.enhanced_request(text, &request, at == newest, templates) {
+                        let fresh = at == newest && at >= unanswered;
+                        // Where the history changed and after it, the
+                        // provider's cache has nothing to match. Not told
+                        // after a restart (there is no previous request
+                        // then): the message is sent as it was.
+                        let new_here = client_break.is_some_and(|b| b <= at) || at >= previous_len;
+                        let retyped = !copy && previous_len > 0 && new_here;
+                        let sent =
+                            known
+                                .session
+                                .enhanced_request(text, &request, fresh, retyped, opts.enhance.as_deref());
+                        if let Some(sent) = sent {
                             rewritten = replace_request(&mut item, &request, &sent);
                         }
                     }
@@ -1762,7 +1859,7 @@ pub fn transform(body: &mut Value, session: &mut Session, graph: Option<&Graph>,
     let views: Vec<CallView> = calls.iter().map(Call::view).collect();
     session.judge(&views);
     let pairs: Vec<(u64, u64)> = client.iter().copied().zip(forwarded.iter().copied()).collect();
-    (seen.lge_break_item, seen.client_break_item) = session.compare_prefix(pairs);
+    (seen.lge_break_item, seen.client_break_item) = session.compare_prefix(pairs, kinds);
     (seen.removed_present, seen.added_present) = session.present_tokens();
     seen.new_decisions = session.new_this_request().len();
     seen.prompts = session.new_prompts().to_vec();

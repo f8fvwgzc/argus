@@ -16,9 +16,22 @@ pub trait GraphStore: Send + Sync {
 
     fn file_info(&self, path: &str) -> Result<Option<FileInfo>>;
 
+    /// Write the log back into the database file, so that a process stopped
+    /// from now on leaves nothing to recover. Waits a moment for what uses
+    /// the store to finish; false when something still did, and nothing was
+    /// done: the log stays, and the next checkpoint writes it back. (LadybugDB
+    /// can checkpoint beside a reader, but keeps the log then, and a process
+    /// killed at the wrong moment of it leaves a file that does not open.)
+    fn checkpoint(&self) -> Result<bool>;
+
     /// Remove a file and everything extracted from it (symbols, call sites,
     /// import sites, fact sites and the edges that touch its symbols).
     fn delete_file(&self, path: &str) -> Result<()>;
+
+    /// [`GraphStore::delete_file`] for many files: each table is read once
+    /// per few hundred files, not once per file. A path that is not indexed
+    /// removes nothing.
+    fn delete_files(&self, paths: &[String]) -> Result<()>;
 
     /// Insert one parsed file in a single transaction: the File node, its
     /// Symbols, the staged call, import and fact sites, the Service node for

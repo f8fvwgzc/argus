@@ -125,7 +125,12 @@ pub fn ingest_repo_history(store: &dyn GraphStore, root: &std::path::Path, now: 
             merge: c.merge,
         })
         .collect();
-    ingest_commits(store, &commits, now)
+    let stored = ingest_commits(store, &commits, now)?;
+    if stored > 0 {
+        // Nothing left to recover when the process is stopped after this.
+        let _ = store.checkpoint();
+    }
+    Ok(stored)
 }
 
 #[cfg(test)]

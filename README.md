@@ -324,7 +324,8 @@ re-send a very large input on every request, with when each last ran. Below that
 - **Holdout**: the share of new conversations held out, and the comparison of the two arms
   over the sessions placed in an arm at random (started while the share was above 0);
 - **Prompt cache**: cache breaks caused by lge (a bug), breaks caused by Codex changing its
-  own history, and cold restarts after an idle gap;
+  own history, what changed at each break (a compaction, an image, an edited message, ...)
+  and how much input was not read from the cache then, and cold restarts after an idle gap;
 - **Fixed prefix**: what Codex sends at the start of every request, by tool group, and the
   tools never called, with the `[mcp_servers.<name>]` entry that defines them (report
   only);
@@ -514,7 +515,8 @@ lge reads the request Codex sends, changes only what it understands, and forward
 | Search matches of hundreds of characters (minified code) | 300 characters around the match, with the `sed -n` for the whole line | `line_clip`, measured in shadow |
 | Progress lines of installs, downloads and builds that exited 0 | The rest of the output, with lines about errors and warnings always kept | `noise`, measured in shadow |
 | A lock file read whole | Its package list | `lockfile`, measured in shadow |
-| A message you typed about the code | Your message, followed by the graph's context for it (600 tokens for a one-file question, up to 1,500 when the change spans files; the packs in one request share 3,000, and a later pack is at most 600 and only for a file nothing before it named) | "Add graph context", on. When it names a symbol or clearly matches one; never for Codex's background requests |
+| A request you typed | The request in the template for its kind (`~/.lge/prompts`). Slash commands and requests over 6,000 characters go out as typed; a short reply only loses its filler words | Always; never for Codex's background requests |
+| A message you typed about the code | That, followed by the graph's context for it (600 tokens for a one-file question, up to 1,500 when the change spans files; the packs in one request share 3,000, and a later pack is at most 600 and only for a file nothing before it named) | "Add graph context", on. When it names a symbol or clearly matches one; never for Codex's background requests |
 | Anything else | Exactly the same bytes | Always |
 
 Never touched: the system prompt, tool definitions, reasoning, tool calls, patches, diffs,
@@ -528,7 +530,8 @@ For every item a lossy rule shortens, lge watches the next 3 tool calls (5 for a
 for a recovery: a re-run, a read of a range a marker named, a search of a file a note
 listed. A rule in `on` recovered more than 15% of the time over at least 200 items moves to
 shadow for new items by itself. With a holdout share above 0, that share of new
-conversations runs every rule in shadow, and the page compares the two arms.
+conversations runs every rule in shadow, and the page compares the two arms (the requests
+you type are enhanced in both).
 
 **Prompt caching.** The agent resends the whole conversation every turn, and the provider
 charges much less for the unchanged start of it. lge decides how to rewrite each item
@@ -546,10 +549,11 @@ lge runs on your machine; the daemon forwards requests only to the provider your
 already uses. Per conversation it stores token counts, the model name, the first message
 you typed cut to 200 characters, the router's recommendation, counts per rule and of the
 cache monitor, two token totals, and a ledger of decisions made of hash prefixes, rule
-ids, pack sizes, hashes of the history up to each pack, and the text of each pack lge
-added that is still in the conversation (lge's own text from the graph, so a restart
-sends the same bytes; in a conversation started before v0.0.5 it opens with the message
-you typed). No tool output is stored. Settings go to `daemon.json`, and `serve.log` gets
+ids, pack sizes, hashes of the history up to each pack, the text of each pack lge
+added that is still in the conversation (lge's own text from the graph; in a conversation
+started before v0.0.5 it opens with the message you typed), and each request you typed as
+lge sent it, so that a restart sends the same bytes. A copy of a conversation (a fork, a
+side chat) stores those of the history it shares. No tool output is stored. Settings go to `daemon.json`, and `serve.log` gets
 one line per model request without any content.
 Request traces, the replay of past sessions and the fixed-prefix report stay in memory.
 Credentials pass through and are never stored or logged. `lge usage discover` stores

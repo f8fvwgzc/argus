@@ -1173,7 +1173,7 @@ fn write_holdout(o: &mut String, s: &Value) {
     if let Some(share) = float(s, "/settings/holdout_share").or_else(|| float(h, "/share")) {
         let _ = writeln!(
             o,
-            "Share of new conversations held out (every rule in shadow, nothing added): {share}\n"
+            "Share of new conversations held out (every rule in shadow, no pack added): {share}\n"
         );
     }
     const METRICS: [(&str, &str); 7] = [
@@ -1216,7 +1216,7 @@ fn write_holdout(o: &mut String, s: &Value) {
         [
             text(h, "/note").map(|x| format!("{x}: each arm needs 30 sessions of the last 30 days.")),
             text(h, "/left_out_note").map(|x| {
-                format!("{x}. The arms measure all of lge's changes together (rules, packs and, with router_apply on, the effort).")
+                format!("{x}. The arms measure the rules, the packs and, with router_apply on, the effort together, not the prompt enhancer, which both have.")
             }),
         ],
         " ",
@@ -1248,6 +1248,8 @@ fn write_cache(o: &mut String, s: &Value) {
         }
         t.write(o, "");
         o.push('\n');
+        write_causes(o, m);
+        write_copies(o, m);
     }
     if let Some(conversations) = conversations {
         let mut t = Table::new(&["Session", "#lge breaks", "#Client breaks", "#Cold restarts"]);
@@ -1264,6 +1266,9 @@ fn write_cache(o: &mut String, s: &Value) {
                 n(c, "/client_breaks"),
                 n(c, "/cold_restarts"),
             ]);
+            if let Some(causes) = top_causes(c) {
+                notes.push(causes);
+            }
             if int(c, "/lge_breaks").unwrap_or(0) > 0 {
                 notes.push(format!(
                     "lge changed item {}: a bug, please report it",
@@ -1273,6 +1278,89 @@ fn write_cache(o: &mut String, s: &Value) {
         }
         t.write(o, "No cache break and no cold restart.");
     }
+}
+
+/// The cache breaks by what changed, most first. Breaks an older version
+/// counted have no cause, and are shown as such.
+fn write_causes(o: &mut String, monitor: &Value) {
+    let total = int(monitor, "/lge_breaks").unwrap_or(0) + int(monitor, "/client_breaks").unwrap_or(0);
+    if total == 0 {
+        return;
+    }
+    let mut t = Table::new(&["What changed", "#Breaks", "#Input not cached in those requests"]);
+    let mut named = 0;
+    for c in list(monitor, "/causes").unwrap_or(&[]) {
+        named += int(c, "/breaks").unwrap_or(0);
+        t.row(vec![
+            text(c, "/cause").unwrap_or(DASH).to_string(),
+            n(c, "/breaks"),
+            n(c, "/uncached_tokens"),
+        ]);
+    }
+    if total > named {
+        t.row(vec![
+            "Cause not recorded (counted before v0.0.21)".to_string(),
+            group(total - named),
+            String::new(),
+        ]);
+    }
+    t.write(o, "");
+    o.push('\n');
+}
+
+/// The first requests of sessions that started with a history (copies of a
+/// conversation, threads lge did not see start). They miss the cache without
+/// a break: there is no request before them to compare with.
+fn write_copies(o: &mut String, monitor: &Value) {
+    let mut t = Table::new(&[
+        "Sessions that started with a history, first request",
+        "#Sessions",
+        "#Input",
+        "#Cached",
+    ]);
+    let mut any = false;
+    for (label, ptr) in [
+        ("A copy, sent as its parent was", "/copies/from_parent"),
+        ("No parent in memory that lge had changed", "/copies/no_parent"),
+    ] {
+        let Some(c) = at(monitor, ptr).filter(|c| int(c, "/sessions").unwrap_or(0) > 0) else {
+            continue;
+        };
+        any = true;
+        let (input, cached) = (
+            int(c, "/input_tokens").unwrap_or(0),
+            int(c, "/cached_input_tokens").unwrap_or(0),
+        );
+        let share = if input > 0 {
+            format!("{:.0}%", cached as f64 * 100.0 / input as f64)
+        } else {
+            DASH.to_string()
+        };
+        t.row(vec![label.to_string(), n(c, "/sessions"), group(input), share]);
+    }
+    if any {
+        t.write(o, "");
+        o.push('\n');
+    }
+}
+
+/// The three most frequent causes of a session's breaks, on one line.
+fn top_causes(conversation: &Value) -> Option<String> {
+    let mut causes: Vec<(&String, i64)> = at(conversation, "/causes")?
+        .as_object()?
+        .iter()
+        .map(|(cause, count)| (cause, int(count, "/breaks").unwrap_or(0)))
+        .collect();
+    if causes.is_empty() {
+        return None;
+    }
+    causes.sort_by_key(|(cause, breaks)| (std::cmp::Reverse(*breaks), (*cause).clone()));
+    let line: Vec<String> = causes
+        .iter()
+        .take(3)
+        .map(|(cause, breaks)| format!("{cause} {}", group(*breaks)))
+        .collect();
+    Some(line.join(", "))
 }
 
 fn write_prefix(o: &mut String, s: &Value) {
@@ -1900,7 +1988,7 @@ mod tests {
                 "client_breaks": 1,
                 "conversations": [
                   {"id": "aaaa1111-0000", "task": "Rename the widget factory in [$lint](/Users/tester/.codex/skills/lint/SKILL.md) code", "lge_breaks": 0, "client_breaks": 1, "first_lge_break_item": null, "cold_restarts": 0},
-                  {"id": "bbbb2222-0000", "task": "Investigate the flaky checkout test", "lge_breaks": 1, "client_breaks": 0, "first_lge_break_item": 7, "cold_restarts": 2}
+                  {"id": "bbbb2222-0000", "task": "Investigate the flaky checkout test", "lge_breaks": 1, "client_breaks": 0, "first_lge_break_item": 7, "cold_restarts": 2, "causes": {"client: image": {"breaks": 3, "uncached_tokens": 88000}, "client: compaction": {"breaks": 9, "uncached_tokens": 1234500}}}
                 ],
                 "fixed": {
                   "instructions_tokens": 4100,
@@ -1914,7 +2002,9 @@ mod tests {
               "ghost_tools": [
                 {"name": "mcp__notes_server__search", "group": "notes_server", "mcp": true, "tokens": 1200, "requests_seen": 20, "config": "[mcp_servers.notes_server]"}
               ],
-              "monitor": {"raw_retries": 1, "cold_restarts": 2, "cold_tokens": 150000, "lge_breaks": 1, "client_breaks": 1},
+              "monitor": {"raw_retries": 1, "cold_restarts": 2, "cold_tokens": 150000, "lge_breaks": 1, "client_breaks": 14,
+                "causes": [{"cause": "client: compaction", "breaks": 9, "uncached_tokens": 1234500}, {"cause": "client: image", "breaks": 3, "uncached_tokens": 88000}],
+                "copies": {"from_parent": {"sessions": 12, "input_tokens": 1500000, "cached_input_tokens": 1395000}, "no_parent": {"sessions": 0, "input_tokens": 0, "cached_input_tokens": 0}}},
               "annuity": {"removed_tokens_sent": 5000, "added_tokens_sent": 1000, "net_tokens": 4000},
               "packs": {
                 "no_graph": 1,
@@ -2089,6 +2179,13 @@ mod tests {
             "40.0%",
             "-20,000 (-30,000 to -5,000)",
             "lge changed item 7: a bug, please report it",
+            "What changed",
+            "client: compaction                                9                           1,234,500",
+            "Cause not recorded (counted before v0.0.21)       3",
+            "client: compaction 9, client: image 3",
+            "A copy, sent as its parent was",
+            "1,500,000",
+            "93%",
             "notes_server [MCP]",
             "mcp__notes_server__search",
             "Past sessions (before lge)",

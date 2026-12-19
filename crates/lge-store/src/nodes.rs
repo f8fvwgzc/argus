@@ -130,6 +130,18 @@ pub(crate) fn by_label(conn: &Connection, label: NodeLabel, limit: usize) -> Res
     Ok(rows(conn, &q, vec![])?.iter().map(|r| node(label, r)).collect())
 }
 
+/// Every placeholder Symbol (kind `unresolved`).
+pub(crate) fn placeholders(conn: &Connection) -> Result<Vec<NodeRec>> {
+    let q = format!(
+        "MATCH (n:Symbol) WHERE n.kind = 'unresolved' RETURN {};",
+        columns(NodeLabel::Symbol)
+    );
+    Ok(rows(conn, &q, vec![])?
+        .iter()
+        .map(|r| node(NodeLabel::Symbol, r))
+        .collect())
+}
+
 /// Symbols defined in a file, ordered by start line; of two symbols that start
 /// on the same line the enclosing one comes first.
 pub(crate) fn symbols_in_file(conn: &Connection, path: &str) -> Result<Vec<NodeRec>> {

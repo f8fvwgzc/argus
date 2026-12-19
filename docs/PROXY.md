@@ -46,8 +46,9 @@ The model is whatever the agent asked for. So is the reasoning level, unless
   even if the setting changes or the daemon restarts, so the prompt cache is never broken
   by it.
 - Held-out conversations and Codex's background requests (and background sessions) are
-  never changed. The holdout arm and `lge ab` measure all of lge's changes together
-  (rules, packs and, with `router_apply` on, the effort); neither isolates the effort.
+  never changed. The holdout arm measures the rules, the packs and, with `router_apply` on,
+  the effort together; `lge ab` measures those and the prompt enhancer. Neither isolates
+  the effort.
 - If the provider refuses a request sent at the lowered effort (400, 413, 422), the first
   one or a later one (for example after the thread moved to a model that does not take
   that effort), it is sent again with the client's effort, and the conversation keeps the
@@ -64,12 +65,42 @@ succeeded. `lge run` in routed mode does retry after failed local checks.
 Only two kinds of item in the conversation, and nothing else in the body:
 
 - **a tool output**, which a rule may replace (below);
-- **a message the user typed**, after which one context item may be added: the evidence
+- **a message the user typed**. The request in it is put into its template by the prompt
+  enhancer (`~/.lge/prompts`), and one context item may be added after it: the evidence
   pack for that message, in `<lge_context>` tags, when it names a symbol or clearly
   matches one (a search hit that shares at least two words with it). Small talk gets
-  nothing, and Codex's background requests get no new pack (see "Codex's background
-  requests"). When a pack is added, how large it is and how long it stays: "Packs: when
-  they are added and how long they stay".
+  no pack, and Codex's background requests get neither a template nor a new pack (see
+  "Codex's background requests"). When a pack is added, how large it is and how long it
+  stays: "Packs: when they are added and how long they stay".
+
+A typed request is enhanced once, in the request that brings it: while it is the newest
+message and the model has answered nothing after it. Every later request of the
+conversation sends the same text, the request for a compaction's summary and the ones
+after a restart included. A request lge first meets with an answer after it went out as it
+was typed, and stays so. The short form of a template, which points back at the method and
+format given before, is used only while the message with the full template is still in the
+history; a request that went out in the short form and is typed again once that message is
+gone gets the full one.
+
+### Copies of a conversation
+
+A fork, a side chat or a thread under a new id starts with the history of another
+conversation. The provider has that history cached as lge sent it for the parent: with its
+shortened outputs, packs and enhanced requests. So when the first request of a
+conversation already has a history, lge looks among the conversations it has in memory for
+the one whose last request starts with the most of the same items, and takes over its
+decisions: the shared items go out with the same bytes, and the cache serves them. They
+must share an item of a turn the model answered, or the parent's whole last request: the
+same first words alone make no copy. `serve.log` has a line for it (`lge: conversation
+1a2b3c4d is a copy of 5e6f7a8b: its first 120 items go out as they did there`). Nothing is
+counted twice, and what the parent did after the copy was made is not taken over. While
+the parent is in a request of its own, the copy waits for it (35 seconds at most).
+
+A copy is put in its parent's arm of the holdout, since what lge changed in the parent is
+in its history; with `holdout_share` at 0 again, a copy of a held-out conversation is an
+ordinary one. A background session of Codex is never a parent, and a parent lge has not
+seen since it started is not looked up. A history without a parent goes out exactly as
+Codex sends it.
 
 Never touched: the system prompt, tool definitions, reasoning items, tool calls
 (code-mode scripts included), patches, diffs, reads of a line range that does not start
@@ -547,9 +578,11 @@ page. The file's settings are left as written until settings are saved from the 
 
 `holdout_share` (0 by default, from 0 to 1) holds out a share of new conversations: in
 them every rule runs in shadow and packs are decided and counted but not added, so the
-client's bytes are forwarded. A conversation is assigned once, when it is first seen,
+client's bytes are forwarded, except for the requests you typed: those are enhanced in
+both arms. A conversation is assigned once, when it is first seen,
 from the first 16 hex characters of the hash of its `prompt_cache_key` (which Codex
-shares between a parent and its sub-agents); a share of 1 holds out every conversation.
+shares between a parent and its sub-agents); a share of 1 holds out every conversation. A
+copy of a conversation goes into its parent's arm (see "Copies of a conversation").
 The arm is stored with the session (`proxy` or `proxy-holdout`) and kept across restarts.
 A background session (see "Codex's background requests") is never held out and is left
 out of the comparison.
@@ -563,8 +596,9 @@ shows per-session medians of input, cached, uncached, output and reasoning token
 requests, and tokens not sent, with the difference (proxy less holdout) and its 95%
 bootstrap interval (2,000 resamples, fixed seed). No difference is shown while either arm
 has fewer than 30 sessions. A held-out conversation gives up whatever the rules would
-have saved in it. The arms differ in everything lge changes (rules, packs and, with
-`router_apply` on, the effort), so the difference is that of all of it together.
+have saved in it. The arms differ in the rules, the packs and, with `router_apply` on, the
+effort, so the difference is that of all of it together. It does not include the prompt
+enhancer, which both arms have; `lge ab` does, whose off arm goes without it.
 
 `lge ab` names its arm in the settings (`ab_arm`, `on` or `off`, never read back from
 `daemon.json`, so a restart ends it). A conversation that starts while it is set keeps it:
@@ -580,7 +614,15 @@ lge forwarded it. On each request it compares them with the previous request's: 
 first item Codex changed is a **client break** (a compaction, an edit of the history);
 before it, an item Codex left alone but lge forwarded differently is a **break caused by
 lge**, which is a bug: it is logged (`lge: cache break caused by lge at item 12
-(conversation 1a2b3c4d)`) and counted. A **cold restart** is a response to a request sent more
+(conversation 1a2b3c4d)`) and counted. Each break is counted under what changed at that
+item, with the input tokens the provider did not read from its cache in that request: a
+compaction, an image, a typed message, Codex's own context (instructions, environment), a
+tool output, a tool call, reasoning, an assistant message. The page, the status
+(`monitor.causes`) and `lge report` list them; breaks counted before v0.0.21 have no
+cause. The first request of a conversation that started with a history (a copy) has no
+request before it to compare with, so a miss there is no break: its input and how much of
+it was cached are shown apart (`monitor.copies`), by whether lge had in memory a parent
+whose shared items it had changed. A **cold restart** is a response to a request sent more
 than 5 minutes after the previous response of the conversation ended (the time the model
 and the tools took is not idle time), after a request of at least 4,096 input tokens,
 that read less than half of that input from the cache; the uncached tokens are counted.
@@ -606,7 +648,7 @@ lge's own packs present in it, and the net of the two.
 ## Retry after a rejected request
 
 When the provider answers 400, 413 or 422 to a body lge changed, and the request made new
-changes (a replaced output, a pointer or a pack first decided in it) or went out at a
+changes (a replaced output, a pointer, a pack or an enhanced request first decided in it) or went out at a
 reasoning effort `router_apply` lowered, before anything is relayed, lge:
 
 1. reads at most 64 KB of the error body and logs only its status, error type and code;
@@ -645,7 +687,7 @@ them: for each item, the first 12 hex characters of its hash and the rules whose
 result was sent (for a typed message, whether a pack was added, the size it was built
 to fit in, its starting points when fewer than 4, the pack's text while it is inserted,
 a hash of the client's items up to the message when the pack was last inserted, and
-whether it was retired). After the daemon restarts, an item the ledger names is decided
+whether it was retired; and the text an enhanced request was sent with). After the daemon restarts, an item the ledger names is decided
 again with exactly those rules, whatever the settings say by then, and is not counted
 again; a pack is sent with its stored text. The result is the same unless what an item
 is built from changed in between (the file for a skeleton; for a pack of a ledger that
@@ -682,6 +724,9 @@ In the usage log (`usage.lbug` in the data directory), one record per conversati
   pack a hash of the client's items up to its message, and the text of each pack lge
   added that is still inserted: lge's own text built from the graph, which in a
   conversation of v0.0.4 or older opens with the typed message; no tool output);
+- in the same ledger, the whole text of each enhanced request as it was sent, with what
+  was typed in it, so that a restart sends the same bytes; a copy of a conversation keeps
+  those of the history it shares;
 - two token totals: tokens not sent and tokens added, summed over every request.
 
 In `daemon.json`: the folders and the settings below, including demotions and their
@@ -790,8 +835,8 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
   the JSON exec lines, the place of the base instructions and the MCP tool names are
   built from Codex's source; they need a real Codex 0.160 capture.
 - No saving has been measured. The page shows real token counts per session and what
-  each rule removed; the holdout arm and `lge ab` are how a difference is measured, of
-  all of lge's changes together.
+  each rule removed; the holdout arm (without the prompt enhancer) and `lge ab` are how a
+  difference is measured, of all of it together.
 - The rules in shadow (`skeleton`, `line_clip`, `noise`, `lockfile`) are measured, not
   sent, until their counts and recovery rates have been reviewed.
 - The terse-replies skill and the batch line of `lge init` are unmeasured until

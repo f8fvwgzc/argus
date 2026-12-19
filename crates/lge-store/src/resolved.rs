@@ -1,7 +1,8 @@
 //! Writing the resolver's output: derived nodes and every edge with its provenance.
 
+use crate::nodes::{placeholders, ID_CHUNK};
 use crate::schema::{quoted, rel_pairs};
-use crate::values::{col_s, int, rows, run, st, Prepared};
+use crate::values::{col_s, int, rows, run, st, strings, Prepared};
 use anyhow::{bail, Context, Result};
 use lbug::{Connection, Value};
 use lge_core::{kind, method, EdgeRec, EdgeType, NodeLabel, NodeRec, Resolved};
@@ -32,8 +33,8 @@ pub(crate) enum EdgeLoad {
 /// not exist (or because they were CONTAINS edges, which the indexer owns).
 pub(crate) fn replace(conn: &Connection, resolved: &Resolved, commit: &str, now: i64, load: EdgeLoad) -> Result<usize> {
     check(resolved)?;
-    clear(conn)?;
-    write_nodes(conn, &resolved.nodes)?;
+    let kept = clear(conn, &resolved.nodes)?;
+    write_nodes(conn, &resolved.nodes, &kept)?;
     let edges = storable(conn, &resolved.edges)?;
     if load == EdgeLoad::Bulk && edges.len() >= BULK_EDGES {
         copy_edges(conn, &edges, commit, now)?;
@@ -76,15 +77,37 @@ fn check(resolved: &Resolved) -> Result<()> {
     Ok(())
 }
 
-/// Delete every non-CONTAINS edge and every derived node.
-fn clear(conn: &Connection) -> Result<()> {
+/// Delete every non-CONTAINS edge and every derived node, except the
+/// placeholder Symbols that `wanted` writes again just as they are. Returns
+/// the ids of those.
+///
+/// Most placeholders stand for the same names after every run, and a run
+/// follows every edited file. The place of a deleted row is not used again
+/// and each row goes through the full-text index, so writing all of them
+/// anew made the table grow by their number with every edit.
+fn clear(conn: &Connection, wanted: &[NodeRec]) -> Result<HashSet<String>> {
     for t in EdgeType::ALL.into_iter().filter(|t| *t != EdgeType::Contains) {
         run(conn, &format!("MATCH ()-[r:{}]->() DELETE r;", t.as_str()))?;
     }
     for label in [NodeLabel::ApiEndpoint, NodeLabel::DbTable, NodeLabel::Queue] {
         run(conn, &format!("MATCH (n:{}) DELETE n;", label.as_str()))?;
     }
-    run(conn, "MATCH (s:Symbol) WHERE s.kind = 'unresolved' DETACH DELETE s;")
+    let mut again: HashMap<&str, &NodeRec> = HashMap::new();
+    for n in wanted.iter().filter(|n| n.label == NodeLabel::Symbol) {
+        // Of two nodes with one id the first is written.
+        again.entry(n.id.as_str()).or_insert(n);
+    }
+    let (same, gone): (Vec<NodeRec>, Vec<NodeRec>) = placeholders(conn)?
+        .into_iter()
+        .partition(|old| again.get(old.id.as_str()).is_some_and(|new| *new == old));
+    if !gone.is_empty() {
+        let mut delete = Prepared::new(conn, "UNWIND $ids AS x MATCH (s:Symbol {id:x}) DETACH DELETE s;")?;
+        let ids: Vec<&str> = gone.iter().map(|n| n.id.as_str()).collect();
+        for chunk in ids.chunks(ID_CHUNK) {
+            delete.run(vec![("ids", strings(chunk))])?;
+        }
+    }
+    Ok(same.into_iter().map(|n| n.id).collect())
 }
 
 /// Insert statement of a derived node table. The label decides the table; the
@@ -134,11 +157,15 @@ fn node_params(n: &NodeRec) -> Vec<(&'static str, Value)> {
     params
 }
 
-fn write_nodes(conn: &Connection, nodes: &[NodeRec]) -> Result<()> {
+/// Write the derived nodes, without the placeholders that are still there (`kept`).
+fn write_nodes(conn: &Connection, nodes: &[NodeRec], kept: &HashSet<String>) -> Result<()> {
     let mut stmts: HashMap<NodeLabel, Prepared> = HashMap::new();
     let mut seen: HashSet<(NodeLabel, &str)> = HashSet::new();
     // The same node may be derived from several facts; it is written once.
     for n in nodes.iter().filter(|n| seen.insert((n.label, n.id.as_str()))) {
+        if n.label == NodeLabel::Symbol && kept.contains(&n.id) {
+            continue;
+        }
         let stmt = match stmts.entry(n.label) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert(Prepared::new(conn, node_insert(n.label))?),

@@ -398,6 +398,512 @@ fn a_conversation_first_met_with_history_keeps_that_history_s_bytes() {
     );
 }
 
+/// The headers Codex sends with an API key.
+const CODEX: [(&str, &str); 3] = [
+    ("authorization", "Bearer test-key"),
+    ("content-type", "application/json"),
+    ("originator", "codex_cli_rs"),
+];
+
+/// The request `asked` as Codex sends it, in a folder lge has no graph of.
+fn turn(conversation: &str, items: &[Value]) -> Value {
+    let mut input = vec![user(
+        "<environment_context>\n  <cwd>/somewhere/else</cwd>\n</environment_context>",
+    )];
+    input.extend_from_slice(items);
+    json!({
+        "model": "gpt-test",
+        "prompt_cache_key": conversation,
+        "instructions": "You are a coding agent.",
+        "input": input,
+        "stream": true,
+    })
+}
+
+/// A run of the tests whose output lge shortens, as a call and its output.
+fn test_run(call: &str) -> [Value; 2] {
+    run_of_tests(call, "pytest -v")
+}
+
+/// [`test_run`] of another command line.
+fn run_of_tests(call: &str, command: &str) -> [Value; 2] {
+    [
+        json!({ "type": "function_call", "name": "shell", "call_id": call, "arguments": json!({ "command": ["bash", "-lc", command] }).to_string() }),
+        json!({ "type": "function_call_output", "call_id": call, "output": format!("Exit code: 0\nWall time: 9.9 seconds\nOutput:\n{}", passing_run()) }),
+    ]
+}
+
+impl Running {
+    /// Send `body` as Codex does and return the input items the provider got.
+    fn forwarded(&self, body: &Value, extra: &[(&str, &str)]) -> Vec<Value> {
+        let headers: Vec<(&str, &str)> = CODEX.iter().chain(extra).copied().collect();
+        let (status, _, _) = self.post("/v1/responses", &serde_json::to_vec(body).unwrap(), &headers);
+        assert_eq!(status, 200);
+        let sent: Value = serde_json::from_slice(&self.last().3).unwrap();
+        sent["input"].as_array().unwrap().clone()
+    }
+}
+
+/// The provider's cache of the first request serves the second: every item of
+/// it is there again, unchanged.
+#[track_caller]
+fn assert_extends(second: &[Value], first: &[Value]) {
+    for (i, item) in first.iter().enumerate() {
+        assert_eq!(second.get(i), Some(item), "item {i} changed between two requests");
+    }
+}
+
+const ASKED: &str = "fix the failing refund test in the orders service";
+const NEXT: &str = "explain why the refund total was rounded twice in the orders service";
+
+/// A daemon as it is installed: every typed request enhanced, and the history
+/// of a conversation first met midway left as the client has it.
+fn as_installed(provider: (u16, Received)) -> Running {
+    start_tuned(
+        provider,
+        |_| {},
+        |cfg| {
+            cfg.enhance_prompts = true;
+            cfg.untouched_copies = true;
+        },
+    )
+}
+
+fn text_of(item: &Value) -> &str {
+    item["content"][0]["text"].as_str().unwrap()
+}
+
+/// True when the item is `asked` in its template, not as it was typed.
+fn enhanced(item: &Value, asked: &str) -> bool {
+    let sent = text_of(item);
+    sent.to_lowercase().contains(&asked.to_lowercase()) && sent.len() > asked.len() + 20
+}
+
+fn shortened(item: &Value) -> bool {
+    item["output"].as_str().unwrap().len() < passing_run().len() / 2
+}
+
+fn answer(text: &str) -> Value {
+    json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": text }] })
+}
+
+fn breaks(r: &Running) -> (u64, u64) {
+    let monitor = r.json("/lge/api/status")["monitor"].clone();
+    (
+        monitor["lge_breaks"].as_u64().unwrap(),
+        monitor["client_breaks"].as_u64().unwrap(),
+    )
+}
+
+#[test]
+fn a_typed_request_reaches_the_provider_enhanced_and_stays_as_it_was() {
+    let r = as_installed(provider());
+    let first = r.forwarded(&turn("conv-enhanced", &[user(ASKED)]), &[]);
+    assert!(
+        enhanced(&first[1], ASKED),
+        "sent enhanced, though nothing else in the request changed: {}",
+        first[1]
+    );
+    // A command that ran, whose output is shortened.
+    let [call, output] = test_run("c1");
+    let items = [user(ASKED), call, output];
+    let second = r.forwarded(&turn("conv-enhanced", &items), &[]);
+    assert_extends(&second, &first);
+    assert!(shortened(&second[3]), "{}", second[3]);
+    // Codex asks for the summary of a compaction: a request of its own kind,
+    // and the largest of the conversation. Everything before its prompt is
+    // read from the cache.
+    let mut asking = items.to_vec();
+    asking.push(user("Write a handoff summary of the work so far for another model."));
+    let third = r.forwarded(
+        &turn("conv-enhanced", &asking),
+        &[("x-codex-turn-metadata", r#"{"request_kind":"compaction"}"#)],
+    );
+    assert_extends(&third, &second);
+    assert_eq!(third[4], asking[3], "Codex's own prompt goes as it is");
+    assert_eq!(breaks(&r), (0, 0));
+    let shown = r.json("/lge/api/status")["prompts"]["recent"].clone();
+    assert_eq!(shown.as_array().unwrap().len(), 1, "{shown}");
+}
+
+#[test]
+fn a_request_typed_in_a_conversation_met_midway_is_enhanced_and_its_history_is_not() {
+    let r = as_installed(provider());
+    let [call, output] = test_run("c1");
+    let history = [user(ASKED), call, output, answer("The refund test passes now.")];
+    let mut items = history.to_vec();
+    items.push(user(NEXT));
+    let first = r.forwarded(&turn("conv-midway", &items), &[]);
+    assert_eq!(
+        first[1..5],
+        history,
+        "what went out before lge saw it stays as it went out"
+    );
+    assert!(enhanced(&first[5], NEXT), "{}", first[5]);
+    // The turn goes on: the request typed last is not decided again.
+    let [call, output] = test_run("c2");
+    items.extend([call, output]);
+    let second = r.forwarded(&turn("conv-midway", &items), &[]);
+    assert_extends(&second, &first);
+    assert!(shortened(&second[7]), "a new output is shortened as usual");
+    // Met in the middle of a turn: the request was sent as typed before.
+    let [call, output] = test_run("c3");
+    let third = r.forwarded(&turn("conv-in-a-turn", &[user(ASKED), call, output]), &[]);
+    assert_eq!(third[1], user(ASKED));
+    assert_eq!(breaks(&r), (0, 0));
+}
+
+#[test]
+fn a_refused_enhanced_request_is_sent_again_as_typed_and_stays_so() {
+    let r = as_installed(provider_with(Box::new(|_, body, _| {
+        if String::from_utf8_lossy(body).contains("## Method") {
+            (400, REFUSAL.to_string())
+        } else {
+            (200, STREAM.to_string())
+        }
+    })));
+    let body = turn("conv-refused", &[user(ASKED)]);
+    let first = r.forwarded(&body, &[]);
+    assert_eq!(first[1], user(ASKED));
+    assert_eq!(r.last().3, serde_json::to_vec(&body).unwrap(), "the client's own bytes");
+    assert_eq!(r.sent().len(), 2, "sent enhanced once, then as typed");
+    let [call, output] = test_run("c1");
+    let second = r.forwarded(&turn("conv-refused", &[user(ASKED), call, output]), &[]);
+    assert_extends(&second, &first);
+    let status = r.json("/lge/api/status");
+    assert_eq!(status["monitor"]["raw_retries"], 1);
+    assert_eq!(status["monitor"]["lge_breaks"], 0);
+    assert_eq!(status["prompts"]["recent"], json!([]), "not shown as enhanced");
+}
+
+#[test]
+fn a_held_out_conversation_sends_its_requests_enhanced_and_nothing_else_changed() {
+    let r = as_installed(provider());
+    r.api("/lge/api/settings", &json!({ "holdout_share": 1.0 }));
+    let first = r.forwarded(&turn("conv-held", &[user(ASKED)]), &[]);
+    assert!(enhanced(&first[1], ASKED), "{}", first[1]);
+    let [call, output] = test_run("c1");
+    let second = r.forwarded(&turn("conv-held", &[user(ASKED), call, output.clone()]), &[]);
+    assert_extends(&second, &first);
+    assert_eq!(second[3], output, "every rule in shadow");
+    assert_eq!(r.json("/lge/api/status")["sessions"][0]["mode"], "proxy-holdout");
+}
+
+#[test]
+fn a_request_codex_makes_by_itself_is_never_enhanced() {
+    let r = as_installed(provider());
+    let body = turn("conv-review", &[user(ASKED)]);
+    let review = [("x-openai-subagent", "review")];
+    let sent = r.forwarded(&body, &review);
+    assert_eq!(sent[1], user(ASKED));
+    assert_eq!(r.last().3, serde_json::to_vec(&body).unwrap(), "byte-identical");
+    // In a conversation with an enhanced request, that one keeps its bytes.
+    let typed = r.forwarded(&turn("conv-typed", &[user(ASKED)]), &[]);
+    let items = [user(ASKED), answer("Done."), user(NEXT)];
+    let sent = r.forwarded(&turn("conv-typed", &items), &review);
+    assert_extends(&sent, &typed);
+    assert_eq!(sent[3], user(NEXT));
+}
+
+#[test]
+fn a_copy_of_a_conversation_goes_out_with_the_bytes_its_parent_sent() {
+    let r = as_installed(provider());
+    let [call, output] = test_run("c1");
+    let history = [user(ASKED), call, output];
+    r.forwarded(&turn("conv-parent", &[user(ASKED)]), &[]);
+    let parent = r.forwarded(&turn("conv-parent", &history), &[]);
+    assert!(enhanced(&parent[1], ASKED) && shortened(&parent[3]));
+
+    // A fork: the parent's history under a new id, and a new request.
+    let mut items = history.to_vec();
+    items.extend([answer("The refund test passes now."), user(NEXT)]);
+    let copy = r.forwarded(&turn("conv-copy", &items), &[]);
+    assert_extends(&copy, &parent);
+    assert_eq!(copy[4], items[3]);
+    assert!(enhanced(&copy[5], NEXT), "{}", copy[5]);
+    // The copy goes on by itself: another run is shortened, and the same
+    // run again is sent whole, as it would be in the parent (the model asked
+    // again for what the shortened one left out).
+    let [call, output] = run_of_tests("c2", "pytest -v tests/test_refunds.py");
+    items.extend([call, output]);
+    let [call, output] = test_run("c3");
+    items.extend([call, output.clone()]);
+    let next = r.forwarded(&turn("conv-copy", &items), &[]);
+    assert_extends(&next, &copy);
+    assert!(shortened(&next[7]));
+    assert_eq!(next[9], output);
+    // What the parent did after the copy was made is not the copy's.
+    let later = r.forwarded(
+        &turn(
+            "conv-parent",
+            &[history.as_slice(), &[user("thanks, ship it now")]].concat(),
+        ),
+        &[],
+    );
+    assert_extends(&later, &parent);
+    let status = r.json("/lge/api/status");
+    assert_eq!(status["monitor"]["lge_breaks"], 0, "{}", status["monitor"]);
+    let row = |id: &str| session_row(&status, id);
+    assert!(
+        row("conv-copy")["removed_tokens_sent"].as_i64().unwrap() > 0,
+        "what the copy's requests left out is counted for it: {}",
+        row("conv-copy")
+    );
+    assert_eq!(
+        status["monitor"]["copies"],
+        json!({
+            "from_parent": { "sessions": 1, "input_tokens": 1200, "cached_input_tokens": 1000 },
+            "no_parent": { "sessions": 0, "input_tokens": 0, "cached_input_tokens": 0 },
+        }),
+        "its first request only"
+    );
+
+    // A copy belongs in the arm of its parent, whatever its own bucket says:
+    // what lge changed in the parent is in its history.
+    r.api("/lge/api/settings", &json!({ "holdout_share": 1.0 }));
+    let again = r.forwarded(&turn("conv-second-copy", &items[..5]), &[]);
+    assert_extends(&again, &parent);
+    assert_eq!(
+        session_row(&r.json("/lge/api/status"), "conv-second-copy")["mode"],
+        "proxy"
+    );
+}
+
+#[test]
+fn a_copy_of_a_held_out_conversation_keeps_its_enhanced_requests() {
+    let r = as_installed(provider());
+    r.api("/lge/api/settings", &json!({ "holdout_share": 1.0 }));
+    let [call, output] = test_run("c1");
+    let mut items = vec![user(ASKED), call, output];
+    let parent = r.forwarded(&turn("conv-held", &items), &[]);
+    assert_eq!(parent[1..], items[..], "met midway: as the client has it");
+    let parent = r.forwarded(&turn("conv-held-new", &[user(ASKED)]), &[]);
+    assert!(enhanced(&parent[1], ASKED));
+    items.extend([answer("The refund test passes now."), user(NEXT)]);
+
+    // With a share held out the copy is held out like its parent.
+    let held = r.forwarded(&turn("conv-held-copy", &items), &[]);
+    assert_eq!(
+        held[1..5],
+        items[..4],
+        "the parent that shares the most sent it as it is"
+    );
+    assert!(enhanced(&held[5], NEXT), "and the request typed now enhanced");
+    // Without one, it is an ordinary conversation, with its parent's bytes.
+    r.api("/lge/api/settings", &json!({ "holdout_share": 0.0 }));
+    let free = r.forwarded(
+        &turn("conv-free-copy", &[user(ASKED), answer("Done."), user(NEXT)]),
+        &[],
+    );
+    assert_extends(&free, &parent);
+    let status = r.json("/lge/api/status");
+    let mode = |id: &str| session_row(&status, id)["mode"].clone();
+    assert_eq!(
+        (mode("conv-held-copy"), mode("conv-free-copy")),
+        (json!("proxy-holdout"), json!("proxy"))
+    );
+}
+
+#[test]
+fn a_conversation_that_only_opens_with_the_same_request_is_no_copy() {
+    let r = as_installed(provider());
+    let [call, output] = test_run("c1");
+    r.forwarded(&turn("conv-new", &[user(ASKED)]), &[]);
+    r.forwarded(&turn("conv-new", &[user(ASKED), call, output]), &[]);
+    // Another thread, under way before lge was connected, began with the same
+    // words. The provider has its history as the client sent it.
+    let items = [user(ASKED), answer("It was the rounding."), user(NEXT)];
+    let sent = r.forwarded(&turn("conv-older", &items), &[]);
+    assert_eq!(sent[1..3], items[..2]);
+    assert!(enhanced(&sent[3], NEXT));
+    assert_eq!(
+        r.json("/lge/api/status")["monitor"]["copies"]["no_parent"]["sessions"],
+        1
+    );
+}
+
+#[test]
+fn a_copy_of_a_conversation_that_opens_with_a_screenshot_is_found() {
+    let r = as_installed(provider());
+    let [call, output] = test_run("c1");
+    // Without the names Codex gives its parts, a message that opens with a tag
+    // is not taken for a typed one.
+    let shot = user("<image name=[Image #1]> what is wrong here");
+    r.forwarded(&turn("conv-shot", std::slice::from_ref(&shot)), &[]);
+    let parent = r.forwarded(&turn("conv-shot", &[shot.clone(), call.clone(), output.clone()]), &[]);
+    assert_ne!(parent[3], output, "shortened");
+    let items = [shot, call, output, answer("The test failed."), user(NEXT)];
+    let copy = r.forwarded(&turn("conv-shot-copy", &items), &[]);
+    assert_extends(&copy, &parent);
+    assert!(enhanced(&copy[5], NEXT));
+}
+
+#[test]
+fn a_run_with_lges_features_off_is_not_enhanced_either() {
+    let r = as_installed(provider());
+    let arm = |arm: &str, on: bool| {
+        r.api(
+            "/lge/api/settings",
+            &json!({ "inject_context": on, "shorten_outputs": on, "enhance_prompts": on, "ab_arm": arm }),
+        )
+    };
+    arm("off", false);
+    let body = turn("conv-off", &[user(ASKED)]);
+    r.forwarded(&body, &[]);
+    assert_eq!(r.last().3, serde_json::to_vec(&body).unwrap(), "byte-identical");
+    arm("on", true);
+    assert!(enhanced(&r.forwarded(&turn("conv-on", &[user(ASKED)]), &[])[1], ASKED));
+    // Outside of a run there is no switch.
+    arm("", false);
+    assert!(enhanced(
+        &r.forwarded(&turn("conv-typed", &[user(ASKED)]), &[])[1],
+        ASKED
+    ));
+}
+
+#[test]
+fn an_enhanced_request_keeps_its_bytes_after_a_restart() {
+    let (port, _received) = provider();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("work");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo = repo.canonicalize().unwrap().join("shop");
+    let mut cfg = config(dir.path(), &repo, port);
+    cfg.enhance_prompts = true;
+    cfg.untouched_copies = true;
+    let _slot = Slot::take();
+    let start = || {
+        let serving = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build());
+        let base = format!("http://{}", serving.addr);
+        (serving, agent, base)
+    };
+    let send = |agent: &ureq::Agent, base: &str, body: &Value| {
+        let mut request = agent.post(format!("{base}/v1/responses"));
+        for (name, value) in CODEX {
+            request = request.header(name, value);
+        }
+        let response = request.send(serde_json::to_vec(body).unwrap()).unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        response.into_body().read_to_vec().unwrap();
+    };
+    let last = || -> Vec<Value> {
+        let received = _received.lock().unwrap();
+        let sent: Value = serde_json::from_slice(&received.last().unwrap().3).unwrap();
+        sent["input"].as_array().unwrap().clone()
+    };
+    let first = {
+        let (_serving, agent, base) = start();
+        send(&agent, &base, &turn("conv-restart", &[user(ASKED)]));
+        last()
+    };
+    assert!(enhanced(&first[1], ASKED));
+    // A new daemon on the same data folder, in the middle of the turn.
+    let [call, output] = test_run("c1");
+    let turn = turn("conv-restart", &[user(ASKED), call, output]);
+    {
+        let (_serving, agent, base) = start();
+        send(&agent, &base, &turn);
+    }
+    assert_extends(&last(), &first);
+
+    // The record as v0.0.20 wrote it, with nothing shortened in it. That
+    // version sent the request enhanced only with a lowered effort.
+    for (level, enhanced_then) in [("low", true), ("top", false)] {
+        let store = Store::open(&cfg.data_dir.join("usage.lbug")).unwrap();
+        let mut record = store
+            .get_usage(&lge_core::stable_id(&["session", "conv-restart"]))
+            .unwrap()
+            .unwrap();
+        let mut monitor: Value = serde_json::from_str(&record.monitor).unwrap();
+        let ledger = monitor["ledger"].as_object_mut().unwrap();
+        assert_eq!(ledger.remove("prompts_on_wire"), Some(json!(true)));
+        ledger.insert("outputs".to_string(), json!({}));
+        record.monitor = monitor.to_string();
+        record.level = level.to_string();
+        store.put_usage(&record).unwrap();
+        drop(store);
+        let (_serving, agent, base) = start();
+        send(&agent, &base, &turn);
+        assert_eq!(enhanced(&last()[1], ASKED), enhanced_then, "{level}: {}", last()[1]);
+    }
+}
+
+#[test]
+fn a_cache_break_is_counted_under_what_changed() {
+    let r = start();
+    let image = |name: &str| {
+        json!({ "type": "message", "role": "user", "content": [
+            { "type": "input_text", "text": "what is wrong in this screenshot" },
+            { "type": "input_image", "image_url": format!("data:image/png;base64,{name}") },
+        ] })
+    };
+    let asked_with_image = |text: &str, name: &str| {
+        let mut item = image(name);
+        item["content"][0]["text"] = json!(text);
+        item
+    };
+    // Codex sends an attached image again with other bytes.
+    r.forwarded(&turn("conv-image", &[image("AAAA"), answer("a")]), &[]);
+    r.forwarded(&turn("conv-image", &[image("BBBB"), answer("a"), user("and now")]), &[]);
+    // A compaction: the history gives way to a summary.
+    let [call, output] = test_run("c1");
+    r.forwarded(&turn("conv-compacted", &[user(ASKED), call, output]), &[]);
+    let summary =
+        "Another language model started to solve this problem and produced a summary of its thinking process.";
+    r.forwarded(&turn("conv-compacted", &[user(ASKED), user(summary), user(NEXT)]), &[]);
+    // The person edits an earlier request.
+    r.forwarded(&turn("conv-edited", &[user(ASKED), answer("a")]), &[]);
+    r.forwarded(
+        &turn("conv-edited", &[user("fix the refund test, not the others")]),
+        &[],
+    );
+    // The same with a screenshot that stays: the words changed, not the image.
+    r.forwarded(
+        &turn("conv-edited-2", &[asked_with_image("what is wrong here", "AAAA")]),
+        &[],
+    );
+    r.forwarded(
+        &turn("conv-edited-2", &[asked_with_image("what is cut off here", "AAAA")]),
+        &[],
+    );
+
+    let status = r.json("/lge/api/status");
+    let causes: Vec<(String, u64, i64)> = status["monitor"]["causes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["cause"].as_str().unwrap().to_string(),
+                c["breaks"].as_u64().unwrap(),
+                c["uncached_tokens"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    let mut sorted = causes.clone();
+    sorted.sort();
+    // The provider of these tests reports 1,200 input tokens, 1,000 of them cached.
+    assert_eq!(
+        sorted,
+        [
+            ("client: compaction".to_string(), 1, 200),
+            ("client: image".to_string(), 1, 200),
+            ("client: typed message".to_string(), 2, 400),
+        ],
+        "{}",
+        status["monitor"]
+    );
+    assert_eq!(status["monitor"]["client_breaks"], 4);
+    let image_row = status["prefix"]["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "conv-image")
+        .unwrap();
+    assert_eq!(image_row["causes"]["client: image"]["breaks"], 1, "{image_row}");
+}
+
 #[test]
 fn a_request_is_shortened_relayed_and_measured() {
     let r = start();

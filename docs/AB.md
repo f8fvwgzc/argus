@@ -101,6 +101,7 @@ nothing whatever the file says. The report says which note was used.
    |---|---|---|
    | Add graph context (`inject_context`) | off | on |
    | Apply the rules to tool output (`shorten_outputs`) | off: no rule runs, not even in shadow | on |
+   | Enhance typed requests (`enhance_prompts`) | off: sent as typed | on |
    | Rule modes (`rules`, the skeleton's included) | as you set them, but switched off by the line above | as you set them on the page |
    | Holdout share (`holdout_share`) | 0 | 0 |
    | Index on first use (`auto_index`) | off | off |
@@ -156,7 +157,7 @@ session already running is not stopped and ends first.
 
 | Variant | lge off arm | lge on arm |
 |---|---|---|
-| `features` (default) | graph context and the rules off | graph context and the rules on |
+| `features` (default) | graph context, the rules and the prompt enhancer off | all three on |
 | `terse` | `AGENTS.md` with the lge block and without the terse-replies section | the same with the terse-replies section (`lge init --terse=always`) |
 | `batch` | the lge block without the batch line | the lge block with the batch line (`lge init --batch`) |
 

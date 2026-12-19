@@ -15,13 +15,13 @@
 //!   text).
 
 use crate::responses::{
-    background_label, compaction_request, inspect, transform, OutputFact, Seen, Usage, UsageScanner, SUBAGENT_HEADER,
-    TURN_METADATA_HEADER,
+    background_label, client_hashes, compaction_request, inspect, opening, transform, OutputFact, Seen, Usage,
+    UsageScanner, SUBAGENT_HEADER, TURN_METADATA_HEADER,
 };
 use crate::rules::{
     CohortStats, Mode, RuleId, RuleKind, RuleModes, RuleStats, DEMOTE_ABOVE, HEALTHY_BELOW, MIN_JUDGED,
 };
-use crate::session::{Graph, Ledger, Options, PrefixStats, Saved, Session};
+use crate::session::{shared_start, CauseCount, Graph, Ledger, Options, PrefixStats, Saved, SentItems, Session};
 use anyhow::{anyhow, bail, Context, Result};
 use lge_core::{content_hash, outcome, stable_id, Level, UsageRecord};
 use lge_retrieve::{unix_now, IndexOptions};
@@ -46,11 +46,14 @@ const MCP_INDEX_WAIT: Duration = Duration::from_secs(20);
 /// How long a graph tool call waits for the folder's graph while other calls
 /// and requests use it, before it answers that the graph is busy.
 const MCP_LOCK_WAIT: Duration = Duration::from_secs(20);
-/// A graph tool call that took this long is logged with where the time went.
 /// The longest a request someone typed waits for a folder's graph to be
 /// whole again after a change (see `lge_mcp::Server::rebuilding`), before
 /// it is sent without new graph context.
 const REBUILD_WAIT: Duration = Duration::from_secs(30);
+/// How much longer than that the first request of a copy waits for its parent
+/// to be done with a request of its own: the time that one is rewritten in.
+const PARENT_WAIT: Duration = Duration::from_secs(5);
+/// A graph tool call that took this long is logged with where the time went.
 const MCP_SLOW: Duration = Duration::from_secs(5);
 /// Graph tool calls kept for the status page.
 const MCP_CALLS_KEPT: usize = 30;
@@ -168,6 +171,11 @@ pub struct Settings {
     /// from `daemon.json`, so a restart ends it. Such conversations are kept
     /// out of the cards, the holdout comparison and before and after.
     pub ab_arm: String,
+    /// False in the arm of an `lge ab` run that has lge's features off: the
+    /// requests of its conversations are not enhanced either. Set by `lge ab`
+    /// with `ab_arm`, without effect outside a run, and never read from
+    /// `daemon.json`: outside of it every typed request is enhanced.
+    pub enhance_prompts: bool,
 }
 
 /// Which router recommendations are applied to the reasoning effort.
@@ -252,6 +260,7 @@ impl Default for Settings {
             rule_since: BTreeMap::new(),
             router_apply: RouterApply::Off,
             ab_arm: String::new(),
+            enhance_prompts: true,
         }
     }
 }
@@ -274,6 +283,8 @@ struct SettingsPatch {
     router_apply: Option<RouterApply>,
     /// Request only: the arm of an `lge ab` run, `on`, `off`, or "" to end it.
     ab_arm: Option<String>,
+    /// Request only, with `ab_arm`: false switches the enhancer off.
+    enhance_prompts: Option<bool>,
     /// Request only: lift the demotion of this rule.
     clear_demotion: Option<String>,
 }
@@ -397,6 +408,7 @@ impl Settings {
             }
             self.ab_arm = v;
         }
+        self.enhance_prompts = self.ab_arm.is_empty() || p.enhance_prompts.unwrap_or(self.enhance_prompts);
         if let Some(id) = p.clear_demotion {
             let rule = RuleId::parse(&id).ok_or_else(|| anyhow!("no rule `{id}`"))?;
             self.demoted.remove(rule.as_str());
@@ -592,6 +604,35 @@ struct MonitorJson {
     guardian: crate::guardian::Stats,
     /// Tokens lge removed from the requests of each background label.
     background_removed: BTreeMap<String, i64>,
+    /// Set when the conversation's first request already had a history.
+    copy: Option<CopyStart>,
+}
+
+/// The first request of a conversation that started with a history: a copy of
+/// another one (a fork, a side chat), or a thread lge did not see start. How
+/// much of it the provider had cached says whether the copy matched what lge
+/// sent for its parent.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct CopyStart {
+    /// Leading items that went out as they did in the parent; 0 = no parent
+    /// in memory whose items lge had changed.
+    from_parent: u64,
+    /// Packs among them: the parent added them, not this conversation.
+    packs: u64,
+    input_tokens: i64,
+    cached_tokens: i64,
+}
+
+/// What a later conversation is compared with to see whether it is a copy of
+/// this one. Kept beside the conversation, whose own lock is held while its
+/// request waits for a graph.
+#[derive(Debug, Clone, Default)]
+struct History {
+    /// The input items of its last request.
+    items: SentItems,
+    holdout: bool,
+    randomized: bool,
 }
 
 /// What a conversation's stored record had counted before this daemon
@@ -695,8 +736,9 @@ struct Conv {
     routed: bool,
     /// In the holdout arm: fixed when the conversation is first seen.
     holdout: bool,
-    /// First seen with history in it: that history was forwarded unchanged.
-    met_midway: bool,
+    /// First seen with history in it: that history was forwarded unchanged,
+    /// or as its parent sent it.
+    copy: Option<CopyStart>,
     /// A conversation of Codex's background requests, by label: fixed when
     /// the conversation is first seen.
     background: Option<String>,
@@ -734,11 +776,7 @@ impl Conv {
         let prefix = &self.session.prefix;
         let saved = &self.session.saved;
         MonitorJson {
-            prefix: PrefixStats {
-                lge_breaks: base.prefix.lge_breaks + prefix.lge_breaks,
-                client_breaks: base.prefix.client_breaks + prefix.client_breaks,
-                first_lge_break_item: base.prefix.first_lge_break_item.or(prefix.first_lge_break_item),
-            },
+            prefix: base.prefix.plus(prefix),
             raw_retries: self.raw_retries,
             cold_restarts: self.cold_restarts,
             cold_tokens: self.cold_tokens,
@@ -768,6 +806,7 @@ impl Conv {
             guardian_parent: self.guardian_parent.clone(),
             guardian: self.guardian.clone(),
             background_removed: self.background_removed.clone(),
+            copy: self.copy.clone(),
         }
     }
 
@@ -813,6 +852,12 @@ struct Rewritten {
     /// The label of a background request of Codex, or of the request for a
     /// compaction's summary, for the log line and the counts by label.
     background: Option<String>,
+    /// The cause of the cache break this request is, if it is one: the
+    /// input its response did not read from the cache is counted under it.
+    cause: Option<String>,
+    /// The requests the enhancer rewrote for the first time, as sent: taken
+    /// off the page again when the provider refuses the request.
+    new_prompts: Vec<String>,
     /// The request's reasoning effort was lowered (in this request or an
     /// earlier one): a refusal falls back to the client's effort.
     effort_changed: bool,
@@ -838,6 +883,9 @@ pub struct Daemon {
     usage: Store,
     repos: Mutex<BTreeMap<PathBuf, Arc<Repo>>>,
     convs: Mutex<HashMap<String, Arc<Mutex<Conv>>>>,
+    /// The last request of each conversation someone works in, by its key.
+    /// Never held while another lock is taken.
+    histories: Mutex<HashMap<String, History>>,
     settings: Mutex<Settings>,
     /// Why `daemon.json` could not be read, until the settings are saved.
     settings_error: Mutex<Option<String>>,
@@ -1639,6 +1687,7 @@ impl Daemon {
             usage,
             repos: Mutex::new(BTreeMap::new()),
             convs: Mutex::new(HashMap::new()),
+            histories: Mutex::new(HashMap::new()),
             settings: Mutex::new(saved.settings.unwrap_or_default()),
             settings_error: Mutex::new(settings_error),
             last_repo: Mutex::new(None),
@@ -1838,6 +1887,8 @@ impl Daemon {
         let dir = self.graph_dir(root);
         std::fs::create_dir_all(&dir)?;
         crate::graphs::write_root(&dir, root);
+        // A listing read between those two lines has the graph without its folder.
+        *lock(&self.graph_sizes) = None;
         // The graph of a folder that is added again may still be held for a
         // moment by a refresh that runs in the background for the old entry.
         let opened = Instant::now();
@@ -1990,6 +2041,10 @@ impl Daemon {
                     monitor.background_input.entry(label).or_insert(record.input_tokens);
                 }
                 seed_background_counts(&mut monitor);
+                // With a lowered effort an older version sent the rewritten
+                // request, enhanced requests and all.
+                let lowered = Level::parse(&record.level).is_some_and(|level| level != Level::Top);
+                monitor.ledger.prompts_on_wire |= lowered && record.mode == "proxy";
                 // The items decided before the restart keep their bytes and are not counted again.
                 session.restore(std::mem::take(&mut monitor.ledger));
                 session.restore_would_add(monitor.contexts_would_add as usize);
@@ -2046,7 +2101,7 @@ impl Daemon {
             repo: None,
             routed: false,
             holdout,
-            met_midway: false,
+            copy: carried.monitor.copy.clone(),
             background: carried.monitor.background.clone(),
             background_requests: carried.monitor.background_requests.clone(),
             background_input: carried.monitor.background_input.clone(),
@@ -2069,6 +2124,91 @@ impl Daemon {
             .clone()
     }
 
+    /// Start a conversation lge first meets with history in it from the
+    /// decisions of the conversation it is a copy of (a fork, a side chat, a
+    /// thread under a new id), when lge has that one.
+    ///
+    /// The provider's cache holds the history as lge sent it for the parent:
+    /// with its shortened outputs, its packs and its enhanced requests. Sent
+    /// as the client has it, the copy misses the cache from the first such
+    /// item on (measured: the median session, one request long, read 46% of
+    /// its input from the cache through lge, and 93% held out, where the
+    /// parent went out unchanged too). With the parent's decisions, the items
+    /// they share go out with the same bytes.
+    ///
+    /// The parent is the conversation whose last request starts with the most
+    /// of this request's items. They must share more than the opening every
+    /// conversation of a folder has, and more than the same first words: an
+    /// item of a turn the model answered, or the parent's whole last request.
+    /// Codex's background conversations are never a parent, and one no longer
+    /// in memory (the daemon restarted) is not looked up: the copy then goes
+    /// out as the client has it.
+    ///
+    /// The arms of the holdout are compared by what lge changes in them, so a
+    /// copy belongs in its parent's arm. With no share held out any more, it
+    /// does not join a held-out parent there.
+    fn start_as_copy(&self, conv: &Arc<Mutex<Conv>>, body: &Value) {
+        let key = {
+            let c = lock(conv);
+            if c.requests > 0 || c.background.is_some() || !c.session.decided_nothing() {
+                return;
+            }
+            c.key.clone()
+        };
+        let client = client_hashes(body);
+        let (typed, answered) = opening(body);
+        let found = lock(&self.histories)
+            .iter()
+            .filter(|(other, _)| **other != key)
+            .map(|(other, h)| (shared_start(&h.items, &client), other, h))
+            .filter(|((shared, _), _, h)| *shared > answered || (*shared > typed && *shared == h.items.len()))
+            .max_by_key(|(start, _, _)| *start)
+            .map(|(start, other, h)| (start, other.clone(), h.clone()));
+        let Some(((shared, changed), parent, history)) = found else {
+            return;
+        };
+        let name = |key: &str| key.chars().take(8).collect::<String>();
+        let decisions = if changed {
+            let parent_conv = lock(&self.convs).get(&parent).cloned();
+            let taken =
+                parent_conv.and_then(|p| Some(lock_within(&p, REBUILD_WAIT + PARENT_WAIT)?.session.for_copy(shared)));
+            if taken.is_none() {
+                eprintln!(
+                    "lge: conversation {} is a copy of {}, which is busy: its history goes out as the client has it",
+                    name(&key),
+                    name(&parent)
+                );
+            }
+            taken
+        } else {
+            None
+        };
+        // The parent is not held any more: no two conversations ever are.
+        let mut c = lock(conv);
+        if c.requests > 0 || !c.session.decided_nothing() {
+            return;
+        }
+        let randomized = c.carried.monitor.randomized;
+        if c.holdout != history.holdout && (randomized || !history.holdout) {
+            c.holdout = history.holdout;
+            c.record.mode = if history.holdout { "proxy-holdout" } else { "proxy" }.to_string();
+        }
+        // Its arm is as random as its parent's.
+        c.carried.monitor.randomized = randomized && history.randomized;
+        if let Some(decisions) = decisions {
+            c.session = decisions;
+            c.copy = Some(CopyStart {
+                from_parent: shared as u64,
+                ..CopyStart::default()
+            });
+            eprintln!(
+                "lge: conversation {} is a copy of {}: its first {shared} items go out as they did there",
+                name(&key),
+                name(&parent)
+            );
+        }
+    }
+
     /// Rewrite a Responses request body. Returns the bytes to forward and the
     /// conversation they belong to, or `None` to forward the original.
     /// `origin`: the request's `x-openai-subagent` and `x-codex-turn-metadata`
@@ -2088,9 +2228,13 @@ impl Daemon {
             .or_else(|| seen.conversation.clone())
             .unwrap_or_else(|| stable_id(&["conversation", &seen.first_user_raw, seen.cwd.as_deref().unwrap_or("")]));
         let conv = self.conv_for(&key, &seen, background.as_deref());
-        let (mut options, router_apply) = {
+        let arrived = Instant::now();
+        if self.cfg.untouched_copies && !again && seen.has_history && background.is_none() {
+            self.start_as_copy(&conv, &value);
+        }
+        let (mut options, router_apply, enhance) = {
             let settings = lock(&self.settings);
-            (settings.options(), settings.router_apply)
+            (settings.options(), settings.router_apply, settings.enhance_prompts)
         };
         // One of Codex's background requests, or a request of a background
         // session (a compaction's summary is not: it belongs to the
@@ -2136,6 +2280,7 @@ impl Daemon {
         let model = seen.model.clone();
         let seen;
         let mut new_changes;
+        let cause;
         let trace;
         let label;
         let mut effort_decided = false;
@@ -2157,8 +2302,9 @@ impl Daemon {
                 options.inject_context = false;
             }
             // Every request someone typed is enhanced; Codex's own background
-            // requests and a compaction's summary are sent as they are.
-            if self.cfg.enhance_prompts && !is_background && background.is_none() {
+            // requests and a compaction's summary are sent as they are, and
+            // so is the arm of an `lge ab` run with lge's features off.
+            if self.cfg.enhance_prompts && enhance && !is_background && background.is_none() {
                 options.enhance = Some(self.templates());
             }
             label = background.clone();
@@ -2176,10 +2322,16 @@ impl Daemon {
             // later requests replay those items unchanged; what comes after is
             // handled as usual. Measured: such one-request copies were 0-30%
             // cached through lge and 98% held out.
-            if self.cfg.untouched_copies && c.requests == 1 && has_history && !c.holdout && label.is_none() {
+            // A request typed now, at the end of such a history, is new to
+            // the provider and is enhanced like any other. A compaction's
+            // summary asked for first is such a history too. What a copy
+            // took over from its parent ([`Daemon::start_as_copy`]) is
+            // replayed whatever the options say.
+            if self.cfg.untouched_copies && c.requests == 1 && has_history && !c.holdout && !is_background {
                 options.holdout = true;
-                options.enhance = None;
-                c.met_midway = true;
+            }
+            if c.requests == 1 && has_history && !is_background {
+                c.copy.get_or_insert_default();
             }
             if c.record.task.is_empty() {
                 c.record.task = first.clone();
@@ -2203,7 +2355,8 @@ impl Daemon {
                         // context read from it would stay in the
                         // conversation: the request waits for the graph,
                         // without holding it from the graph tools.
-                        let deadline = Instant::now() + REBUILD_WAIT;
+                        // What a copy waited for its parent counts.
+                        let deadline = arrived + REBUILD_WAIT;
                         loop {
                             let rebuilding = match &mut *state {
                                 RepoState::Ready(server) => {
@@ -2288,6 +2441,18 @@ impl Daemon {
                 }
             }
             new_changes = c.session.new_changes();
+            if let (Some(packs), Some(copy)) = (c.session.keep_used(), &mut c.copy) {
+                copy.packs = packs as u64;
+            }
+            if !is_background {
+                let history = History {
+                    items: c.session.last_items(),
+                    holdout: c.holdout,
+                    randomized: c.carried.monitor.randomized,
+                };
+                lock(&self.histories).insert(key.clone(), history);
+            }
+            cause = c.session.break_cause().map(str::to_string);
             if !seen.prompts.is_empty() {
                 let mut shown = lock(&self.prompts);
                 for p in &seen.prompts {
@@ -2390,8 +2555,10 @@ impl Daemon {
                 }
             }
         }
-        // Nothing was replaced or added: send the bytes exactly as they came.
-        let changed = seen.outputs_replaced > 0 || seen.contexts_present > 0 || effort_changed;
+        // Nothing was replaced, added or rewritten: send the bytes exactly as
+        // they came. Told from the items themselves, so a request whose only
+        // change is an enhanced request goes out with it.
+        let changed = seen.forwarded_hashes != seen.client_hashes || effort_changed;
         let body = if changed {
             serde_json::to_vec(&value).ok()?
         } else {
@@ -2440,6 +2607,8 @@ impl Daemon {
             body,
             changed,
             new_changes,
+            cause,
+            new_prompts: seen.prompts.iter().map(|p| p.sent.clone()).collect(),
             background: label,
             effort_changed,
             decided_record,
@@ -2462,21 +2631,22 @@ impl Daemon {
     /// `label`: the request's background label (or `compaction`), whose
     /// input tokens are counted by label. Every [`CHECK_EVERY`] records, the
     /// rules' recovery rates are checked.
-    fn record_usage(
-        &self,
-        conv: &Arc<Mutex<Conv>>,
-        usage: Usage,
-        label: Option<&str>,
-        request_at: i64,
-        guardian: Option<&GuardianPending>,
-    ) {
+    fn record_usage(&self, r: &Rewritten, usage: Usage) {
         let now = self.now();
         let record = {
-            let mut c = lock(conv);
-            if let Some(o) = guardian.and_then(|g| g.observation.as_ref()) {
+            let mut c = lock(&r.conv);
+            if let Some(cause) = &r.cause {
+                c.session
+                    .charge_break(cause, usage.input_tokens - usage.cached_input_tokens);
+            }
+            if let Some(copy) = c.copy.as_mut().filter(|_| r.trace.request == 1) {
+                copy.input_tokens = usage.input_tokens;
+                copy.cached_tokens = usage.cached_input_tokens;
+            }
+            if let Some(o) = r.guardian.as_ref().and_then(|g| g.observation.as_ref()) {
                 c.guardian.add(o, usage.input_tokens, usage.cached_input_tokens);
             }
-            if let Some(label) = label {
+            if let Some(label) = &r.background {
                 *c.background_input.entry(label.to_string()).or_default() += usage.input_tokens;
                 *c.background_cached.entry(label.to_string()).or_default() += usage.cached_input_tokens;
                 *c.background_input_requests.entry(label.to_string()).or_default() += 1;
@@ -2484,7 +2654,7 @@ impl Daemon {
                 let removed = c.last_sent.0;
                 *c.background_removed.entry(label.to_string()).or_default() += removed;
             }
-            c.observe_response(request_at, now, &usage);
+            c.observe_response(r.request_at, now, &usage);
             c.record.input_tokens += usage.input_tokens;
             c.record.cached_input_tokens += usage.cached_input_tokens;
             c.record.output_tokens += usage.output_tokens;
@@ -2718,6 +2888,16 @@ impl Daemon {
                 let reset = {
                     let mut c = lock(&r.conv);
                     c.session.revert_new();
+                    // Sent as typed after all: not shown as enhanced.
+                    if !r.new_prompts.is_empty() {
+                        let id = c.record.session_id.as_str();
+                        lock(&self.prompts).retain(|p| {
+                            p["conversation"].as_str() != Some(id)
+                                || !p["sent"]
+                                    .as_str()
+                                    .is_some_and(|sent| r.new_prompts.iter().any(|n| n == sent))
+                        });
+                    }
                     // The provider may have refused the lowered effort (on
                     // any request: the thread may have moved to a model that
                     // does not take it): the conversation keeps the client's
@@ -2851,13 +3031,7 @@ impl Daemon {
         // the numbers right after the answer ends sees them.
         if let Some(r) = &rewritten {
             if let Some(usage) = usage {
-                self.record_usage(
-                    &r.conv,
-                    usage,
-                    r.background.as_deref(),
-                    r.request_at,
-                    r.guardian.as_ref(),
-                );
+                self.record_usage(r, usage);
             }
             if let Some(g) = &r.guardian {
                 lock(&self.guardian_prev).ended(&g.parent, g.seq, self.now());
@@ -3076,7 +3250,7 @@ impl Daemon {
                 repo.root.display()
             )),
             RepoState::Failed(e) => Ok(format!(
-                "{} could not be indexed, so its graph has no answer: {e}. Remove the folder on the lge page and add it again; read the files for this step.\n",
+                "{} could not be indexed, so its graph has no answer: {e}. On the lge page, press Re-index for the folder; if it fails again, remove the folder, delete its graph under Graphs on disk, and add it again. Read the files for this step.\n",
                 repo.root.display()
             )),
         }
@@ -3499,10 +3673,12 @@ impl Daemon {
         }
         // Packs a conversation added, from its ledger as well: a session of
         // v0.0.2 had no pack counts, and a pack restored after a restart is
-        // not counted again, while its retirement is.
+        // not counted again, while its retirement is. The packs a copy took
+        // over are its parent's.
         let packs_added_of = |m: &MonitorJson| -> u64 {
-            m.packs_added
-                .max(m.ledger.contexts.values().filter(|added| **added).count() as u64)
+            let in_ledger = m.ledger.contexts.values().filter(|added| **added).count() as u64;
+            let taken_over = m.copy.as_ref().map_or(0, |copy| copy.packs);
+            m.packs_added.max(in_ledger.saturating_sub(taken_over))
         };
         let mut recent: Vec<&UsageRecord> = records.iter().filter(|r| is_proxy_mode(&r.mode)).collect();
         recent.sort_by_key(|r| std::cmp::Reverse(r.finished_at));
@@ -3604,14 +3780,36 @@ impl Daemon {
 
         // The cache monitor over every proxy session.
         let (mut lge_breaks, mut client_breaks, mut raw_retries, mut cold_restarts, mut cold_tokens) = (0, 0, 0, 0, 0);
+        // First requests that already had a history: sessions, input tokens
+        // and cached ones, by whether lge had a parent in memory whose items
+        // it had changed.
+        let mut copies = [(0u64, 0i64, 0i64); 2];
+        let mut break_causes: BTreeMap<String, CauseCount> = BTreeMap::new();
         for r in records.iter().filter(|r| is_proxy_mode(&r.mode)) {
             let m = monitor_of(r);
             lge_breaks += m.prefix.lge_breaks;
             client_breaks += m.prefix.client_breaks;
+            if let Some(copy) = m.copy.as_ref().filter(|c| c.input_tokens > 0) {
+                let of = &mut copies[usize::from(copy.from_parent == 0)];
+                *of = (of.0 + 1, of.1 + copy.input_tokens, of.2 + copy.cached_tokens);
+            }
+            for (cause, n) in &m.prefix.causes {
+                let sum = break_causes.entry(cause.clone()).or_default();
+                sum.breaks += n.breaks;
+                sum.uncached_tokens += n.uncached_tokens;
+            }
             raw_retries += m.raw_retries;
             cold_restarts += m.cold_restarts;
             cold_tokens += m.cold_tokens;
         }
+        // The breaks by what changed, most first. Breaks an older version
+        // counted have no cause: the totals above include them.
+        let mut cause_rows: Vec<Value> = break_causes
+            .iter()
+            .map(|(cause, n)| json!({ "cause": cause, "breaks": n.breaks, "uncached_tokens": n.uncached_tokens }))
+            .collect();
+        cause_rows.sort_by_key(|c| std::cmp::Reverse(c["breaks"].as_u64().unwrap_or(0)));
+        let copy_row = |(sessions, input, cached): (u64, i64, i64)| json!({ "sessions": sessions, "input_tokens": input, "cached_input_tokens": cached });
         let tools = lock(&self.tools).clone();
         let mut groups: BTreeMap<String, (bool, usize, usize, u64)> = BTreeMap::new();
         for t in tools.values() {
@@ -3654,7 +3852,8 @@ impl Daemon {
             .map(|r| {
                 let m = monitor_of(r);
                 json!({ "id": r.session_id, "task": r.task, "lge_breaks": m.prefix.lge_breaks, "client_breaks": m.prefix.client_breaks,
-                        "first_lge_break_item": m.prefix.first_lge_break_item, "cold_restarts": m.cold_restarts })
+                        "first_lge_break_item": m.prefix.first_lge_break_item, "cold_restarts": m.cold_restarts,
+                        "causes": m.prefix.causes })
             })
             .collect();
         let counted: Vec<&UsageRecord> = records
@@ -3756,7 +3955,8 @@ impl Daemon {
                 "fixed": { "instructions_tokens": instructions_tokens, "tool_tokens": tool_tokens, "groups": group_rows },
             },
             "ghost_tools": ghost_tools,
-            "monitor": { "raw_retries": raw_retries, "cold_restarts": cold_restarts, "cold_tokens": cold_tokens, "lge_breaks": lge_breaks, "client_breaks": client_breaks },
+            "monitor": { "raw_retries": raw_retries, "cold_restarts": cold_restarts, "cold_tokens": cold_tokens, "lge_breaks": lge_breaks, "client_breaks": client_breaks,
+                         "causes": cause_rows, "copies": { "from_parent": copy_row(copies[0]), "no_parent": copy_row(copies[1]) } },
             "annuity": { "removed_tokens_sent": removed, "added_tokens_sent": added, "net_tokens": removed - added },
             "packs": {
                 "no_graph": no_graph,
@@ -4499,7 +4699,7 @@ mod tests {
             requests: 0,
             routed: false,
             holdout: false,
-            met_midway: false,
+            copy: None,
             background: None,
             background_requests: BTreeMap::new(),
             background_input: BTreeMap::new(),
@@ -4547,7 +4747,7 @@ mod tests {
             requests: 0,
             routed: false,
             holdout: false,
-            met_midway: false,
+            copy: None,
             background: None,
             background_requests: BTreeMap::new(),
             background_input: BTreeMap::new(),

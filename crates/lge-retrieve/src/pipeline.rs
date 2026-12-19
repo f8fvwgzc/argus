@@ -83,6 +83,9 @@ pub fn index_repo_with(
     };
     // The run record must not hide the real error.
     let finished = store.finish_run(&run, unix_now(), status, changed);
+    // A process stopped from here on leaves no log behind, whose rows would
+    // be missing from the search index. A run is as good without it.
+    let _ = store.checkpoint();
     let mut report = result?;
     finished?;
     report.seconds = started.elapsed().as_secs_f64();
@@ -129,22 +132,21 @@ fn index_inner(
     if writes {
         writing(true);
     }
-    for path in &removed {
-        store.delete_file(path)?;
-        report.removed += 1;
-    }
+    report.removed = removed.len();
+    let mut outdated = removed;
     let mut parsed: Vec<ParsedFile> = Vec::new();
     for (path, result) in results {
         match result {
             Ok(p) => {
                 if known.contains_key(&path) {
-                    store.delete_file(&path)?;
+                    outdated.push(path);
                 }
                 parsed.push(p);
             }
             Err(e) => report.failed.push((path, e.to_string())),
         }
     }
+    store.delete_files(&outdated)?;
     store.insert_parsed_bulk(&parsed, &commit, now)?;
     report.indexed = parsed.len();
 

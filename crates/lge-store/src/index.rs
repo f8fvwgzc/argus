@@ -63,23 +63,35 @@ pub(crate) fn file_info(conn: &Connection, path: &str) -> Result<Option<FileInfo
     }))
 }
 
-/// Remove a file and everything extracted from it. Must run inside a transaction.
+/// Remove files and everything extracted from them. Must run inside a transaction.
+///
+/// The paths are joined against each table, which is read once however many
+/// there are: no column but the id has an index, so one statement per file
+/// reads every table once per file.
 ///
 /// A Service that has no file left is removed too, unless it is `keep_service`
-/// (the service the caller is about to write the file back into).
-pub(crate) fn delete_file(conn: &Connection, path: &str, keep_service: Option<&str>) -> Result<()> {
-    let p = || vec![("p", st(path))];
-    let services: HashSet<String> = rows(conn, "MATCH (f:File) WHERE f.path = $p RETURN f.service;", p())?
-        .iter()
-        .map(|r| col_s(r, 0))
-        .collect();
+/// (the service the caller is about to write a file back into).
+pub(crate) fn delete_files(conn: &Connection, paths: &[String], keep_service: Option<&str>) -> Result<()> {
+    let paths = distinct(paths);
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let p = || vec![("paths", strings(&paths))];
+    let services: HashSet<String> = rows(
+        conn,
+        "UNWIND $paths AS p MATCH (f:File) WHERE f.path = p RETURN DISTINCT f.service;",
+        p(),
+    )?
+    .iter()
+    .map(|r| col_s(r, 0))
+    .collect();
     for q in [
         // DETACH also removes every edge that touches the file's symbols.
-        "MATCH (s:Symbol) WHERE s.file_path = $p DETACH DELETE s;",
-        "MATCH (c:CallSite) WHERE c.file_path = $p DELETE c;",
-        "MATCH (i:ImportSite) WHERE i.file_path = $p DELETE i;",
-        "MATCH (x:FactSite) WHERE x.file_path = $p DELETE x;",
-        "MATCH (f:File) WHERE f.path = $p DETACH DELETE f;",
+        "UNWIND $paths AS p MATCH (s:Symbol) WHERE s.file_path = p DETACH DELETE s;",
+        "UNWIND $paths AS p MATCH (c:CallSite) WHERE c.file_path = p DELETE c;",
+        "UNWIND $paths AS p MATCH (i:ImportSite) WHERE i.file_path = p DELETE i;",
+        "UNWIND $paths AS p MATCH (x:FactSite) WHERE x.file_path = p DELETE x;",
+        "UNWIND $paths AS p MATCH (f:File) WHERE f.path = p DETACH DELETE f;",
     ] {
         rows(conn, q, p())?;
     }
@@ -168,7 +180,7 @@ impl<'c, 'db> FileWriter<'c, 'db> {
             .as_ref()
             .ok_or_else(|| anyhow!("parsed file without FileRec"))?;
         for old in self.file_exists.rows(vec![("id", st(&file.id))])? {
-            delete_file(self.conn, &col_s(&old, 0), Some(&file.service))?;
+            delete_files(self.conn, &[col_s(&old, 0)], Some(&file.service))?;
         }
         self.ensure_service(file)?;
         self.file.run(vec![

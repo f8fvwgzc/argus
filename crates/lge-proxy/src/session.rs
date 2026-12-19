@@ -20,9 +20,9 @@ use lge_retrieve::budget::count;
 use lge_retrieve::{dependents_of, evidence_pack, find_seeds, PackOptions, SeedOptions, WalkOptions};
 use lge_store::GraphStore;
 use regex::Regex;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// The graph of the repository a conversation works in.
 pub struct Graph<'a> {
@@ -241,10 +241,19 @@ pub struct Ledger {
     /// one the enhancer left alone). Decided once, so the bytes never change.
     #[serde(default)]
     pub prompts: BTreeMap<String, Option<String>>,
-    /// The kinds whose full prompt template the conversation was sent; a
-    /// later request of such a kind gets the short form.
+    /// The same key -> the kind of the request, when it was sent with the
+    /// full template of that kind. A later request of the kind gets the short
+    /// form, which points back at it, while that message is still in the
+    /// history before it. Missing in a ledger of an older version: the next
+    /// request of each kind then gets the full template once more.
     #[serde(default)]
-    pub prompt_kinds: BTreeSet<String>,
+    pub prompt_full: BTreeMap<String, String>,
+    /// The enhanced requests in `prompts` went out as recorded. False in a
+    /// ledger of an older version, which sent a request's own bytes unless
+    /// the same request carried a shortened output or a pack (see
+    /// [`Session::restore`]).
+    #[serde(default)]
+    pub prompts_on_wire: bool,
 }
 
 /// A typed request the prompt enhancer rewrote in this request, for the page.
@@ -278,7 +287,8 @@ impl Default for Ledger {
             pack_texts: BTreeMap::new(),
             pack_format: 1,
             prompts: BTreeMap::new(),
-            prompt_kinds: BTreeSet::new(),
+            prompt_full: BTreeMap::new(),
+            prompts_on_wire: true,
         }
     }
 }
@@ -292,6 +302,8 @@ pub struct Decision {
     pub rule: Option<RuleId>,
     /// A lossy rule's result is in `text`.
     pub lossy: bool,
+    /// The file whose skeleton is in `text`.
+    pub file: Option<String>,
 }
 
 /// Cache breaks seen in a conversation: requests whose forwarded prefix
@@ -304,6 +316,109 @@ pub struct PrefixStats {
     pub client_breaks: u64,
     /// The input item at which lge first broke the prefix.
     pub first_lge_break_item: Option<usize>,
+    /// The breaks by what changed (see [`break_cause`]). Breaks counted by
+    /// an older version have no entry.
+    pub causes: BTreeMap<String, CauseCount>,
+}
+
+/// The cache breaks of one cause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CauseCount {
+    pub breaks: u64,
+    /// Input tokens the provider did not read from its cache in the requests
+    /// that broke, of those whose usage was read.
+    pub uncached_tokens: i64,
+}
+
+impl PrefixStats {
+    /// These counts and `other`'s together.
+    pub fn plus(&self, other: &PrefixStats) -> PrefixStats {
+        let mut causes = self.causes.clone();
+        for (cause, n) in &other.causes {
+            let sum = causes.entry(cause.clone()).or_default();
+            sum.breaks += n.breaks;
+            sum.uncached_tokens += n.uncached_tokens;
+        }
+        PrefixStats {
+            lge_breaks: self.lge_breaks + other.lge_breaks,
+            client_breaks: self.client_breaks + other.client_breaks,
+            first_lge_break_item: self.first_lge_break_item.or(other.first_lge_break_item),
+            causes,
+        }
+    }
+}
+
+/// What an input item is, to name what a cache break changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum What {
+    /// A message the person typed.
+    Typed,
+    /// A message Codex wrote: instructions, the environment, a notice.
+    Context,
+    /// The summary a compaction leaves in place of the history.
+    Summary,
+    Output,
+    Call,
+    Reasoning,
+    Assistant,
+    Other,
+}
+
+/// (client hash, forwarded hash) of each input item of a request.
+pub type SentItems = Arc<Vec<(u64, u64)>>;
+
+/// One input item of a request, as the cause of a break names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ItemKind {
+    pub what: What,
+    /// A hash of its images; 0 = it has none.
+    pub image: u64,
+    /// A hash of the text of a typed message; 0 for any other item.
+    pub text: u64,
+}
+
+impl ItemKind {
+    /// The same item with another image, or without the image it had: not a
+    /// request the person edited, whose text differs too.
+    fn other_image(&self, new: &ItemKind) -> bool {
+        self.what == new.what && self.image != new.image && self.text == new.text
+    }
+}
+
+/// How many leading items of a conversation's request (`sent`: client hash,
+/// forwarded hash) another request starts with (`client`: the client hashes
+/// of its items), and whether lge sent other bytes than the client's for one
+/// of them.
+pub fn shared_start(sent: &[(u64, u64)], client: &[u64]) -> (usize, bool) {
+    let shared = sent
+        .iter()
+        .zip(client)
+        .take_while(|((old, _), new)| old == *new)
+        .count();
+    let changed = sent[..shared].iter().any(|(asked, forwarded)| asked != forwarded);
+    (shared, changed)
+}
+
+/// The name of a break at an item that was `old` and is `new` now. A break
+/// by the client is a `compaction` when a summary that the previous request
+/// did not have follows it.
+fn break_cause(by_lge: bool, old: ItemKind, new: ItemKind, compaction: bool) -> String {
+    let what = match old.what {
+        _ if by_lge && old.what == What::Typed => "typed message (its pack or enhanced request)",
+        _ if by_lge => "tool output",
+        _ if compaction => "compaction",
+        _ if old.other_image(&new) => "image",
+        What::Typed => "typed message",
+        What::Context => "Codex context (instructions, environment)",
+        What::Summary => "compaction summary",
+        What::Output => "tool output",
+        What::Call => "tool call",
+        What::Reasoning => "reasoning",
+        What::Assistant => "assistant message",
+        What::Other => "other item",
+    };
+    format!("{}: {what}", if by_lge { "lge" } else { "client" })
 }
 
 /// Opening lines of every injected context. Fixed text: it is part of the
@@ -359,10 +474,16 @@ pub(crate) struct CallView {
 /// What was done in the current request, so a retry can undo it.
 #[derive(Debug, Default)]
 struct RequestLog {
-    /// Typed requests the enhancer rewrote for the first time.
+    /// Typed requests the enhancer rewrote for the first time, and their
+    /// ledger keys.
     prompts: Vec<PromptRewrite>,
+    prompt_keys: Vec<String>,
+    /// The kinds whose full template is in the request so far.
+    kinds_present: BTreeSet<String>,
+    /// The cause of the request's first cache break.
+    cause: Option<String>,
     saved_before: Saved,
-    prefix_before: (Vec<(u64, u64)>, PrefixStats),
+    prefix_before: (SentItems, Vec<ItemKind>, PrefixStats),
     /// Items judged in this request, with their entry as it was pending.
     judged_added: Vec<(String, Pending)>,
     pending_added: Vec<String>,
@@ -480,9 +601,15 @@ pub struct Session {
     pending: BTreeMap<String, Pending>,
     /// `{rule}:{item key}` of the items judged.
     judged: BTreeSet<String>,
-    /// (client hash, forwarded hash) of each input item of the previous request.
-    prefix_pairs: Vec<(u64, u64)>,
+    /// (client hash, forwarded hash) of each input item of the previous
+    /// request, and what each item was.
+    prefix_pairs: SentItems,
+    prefix_kinds: Vec<ItemKind>,
     pub prefix: PrefixStats,
+    /// Set in a conversation that started from another one's decisions
+    /// ([`Session::for_copy`]) until its first request is done: the decisions
+    /// that request used (item keys, and ledger keys of typed requests).
+    used: Option<(HashSet<String>, HashSet<String>)>,
     /// Keys first decided in the current request (outputs, pointers, contexts).
     new_this_request: Vec<String>,
     request: RequestLog,
@@ -913,6 +1040,7 @@ impl Session {
     ) -> Option<String> {
         let lk = ledger_key(id);
         let lk = lk.as_str();
+        self.mark_used(id);
         if let Some(known) = self.contexts.get(id).cloned() {
             return self.keep_or_retire(lk, known?, before, opts);
         }
@@ -1338,39 +1466,60 @@ impl Session {
         self.new_this_request.clear();
         self.request = RequestLog {
             saved_before: self.saved.clone(),
-            prefix_before: (self.prefix_pairs.clone(), self.prefix.clone()),
+            prefix_before: (
+                self.prefix_pairs.clone(),
+                self.prefix_kinds.clone(),
+                self.prefix.clone(),
+            ),
             ..RequestLog::default()
         };
     }
 
-    /// The request of a typed message as it is sent: enhanced with the
-    /// templates when it is the newest message and first seen now, as it was
-    /// decided on any later request (after a restart too), `None` when it is
-    /// sent as typed. `text` is the whole message (its key), `request` the
-    /// part the user typed.
+    /// The request of a typed message as it is sent, or `None` when it is
+    /// sent as typed. Decided once and replayed on every later request of the
+    /// conversation, whatever that request is (a compaction's summary, a
+    /// request after a restart): the bytes of an item never change.
+    ///
+    /// A message is enhanced only in the request that brings it: `fresh`,
+    /// the newest typed message with nothing of the model after it, and only
+    /// with `templates` (none for a request Codex makes by itself). Any other
+    /// message first seen now went out as typed before, and stays so. `text`
+    /// is the whole message (its key), `request` the part the user typed.
+    ///
+    /// `retyped`: the provider does not have this message at this place from
+    /// an earlier request, and nothing before it in this one says the same, so
+    /// a text decided before was typed again (after a compaction or a rollback
+    /// dropped it, or in a copy). One sent in the short form then is decided
+    /// again: the message its form points back at may be gone.
     pub fn enhanced_request(
         &mut self,
         text: &str,
         request: &str,
-        newest: bool,
-        templates: &crate::enhance::Templates,
+        fresh: bool,
+        retyped: bool,
+        templates: Option<&crate::enhance::Templates>,
     ) -> Option<String> {
         let lk = ledger_key(&key(&["prompt", text]));
+        if let Some((_, prompts)) = &mut self.used {
+            prompts.insert(lk.clone());
+        }
         if let Some(known) = self.ledger.prompts.get(&lk) {
-            return known.clone();
+            let full = self.ledger.prompt_full.get(&lk);
+            let again = retyped && fresh && templates.is_some() && known.is_some() && full.is_none();
+            if !again {
+                self.request.kinds_present.extend(full.cloned());
+                return known.clone();
+            }
         }
-        let decided = if newest {
-            crate::enhance::enhance_in(request, templates, &self.ledger.prompt_kinds)
-        } else {
-            None
-        };
-        if let Some(e) = decided
-            .as_ref()
-            .filter(|e| !e.short && e.kind != crate::enhance::Kind::General)
-        {
-            self.ledger.prompt_kinds.insert(e.label.clone());
-        }
+        let decided = templates
+            .filter(|_| fresh)
+            .and_then(|t| crate::enhance::enhance_in(request, t, &self.request.kinds_present));
         if let Some(e) = &decided {
+            if !e.short && e.kind != crate::enhance::Kind::General {
+                self.ledger.prompt_full.insert(lk.clone(), e.label.clone());
+                self.request.kinds_present.insert(e.label.clone());
+            }
+            self.request.prompt_keys.push(lk.clone());
             self.request.prompts.push(PromptRewrite {
                 kind: e.label.clone(),
                 original: request.to_string(),
@@ -1393,8 +1542,9 @@ impl Session {
     }
 
     /// Items first decided in the current request whose decision sends other
-    /// bytes than the client's: a replaced output, a pointer, an added context.
-    /// A retry without them would send a different body.
+    /// bytes than the client's: a replaced output, a pointer, an added
+    /// context, an enhanced request. A retry without them would send a
+    /// different body.
     pub fn new_changes(&self) -> usize {
         self.new_this_request
             .iter()
@@ -1404,11 +1554,30 @@ impl Session {
                     || self.contexts.get(*id).is_some_and(Option::is_some)
             })
             .count()
+            + self.request.prompt_keys.len()
+    }
+
+    /// The cause of the current request's first cache break, if it had one.
+    pub fn break_cause(&self) -> Option<&str> {
+        self.request.cause.as_deref()
+    }
+
+    /// Count the input tokens the provider did not read from its cache in a
+    /// request that broke the cache for `cause`.
+    pub fn charge_break(&mut self, cause: &str, uncached_tokens: i64) {
+        if let Some(n) = self.prefix.causes.get_mut(cause) {
+            n.uncached_tokens += uncached_tokens.max(0);
+        }
+    }
+
+    /// How many input items the previous request had.
+    pub(crate) fn previous_len(&self) -> usize {
+        self.prefix_pairs.len()
     }
 
     /// The client hashes of the previous request's input items: an item whose
     /// hash is not among them is new in the current request.
-    pub(crate) fn previous_client_hashes(&self) -> std::collections::HashSet<u64> {
+    pub(crate) fn previous_client_hashes(&self) -> HashSet<u64> {
         self.prefix_pairs.iter().map(|(client, _)| *client).collect()
     }
 
@@ -1435,6 +1604,11 @@ impl Session {
             self.outputs.insert(id, Decision::default());
         }
         let log = std::mem::take(&mut self.request);
+        // An enhanced request the provider did not take is sent as typed.
+        for lk in &log.prompt_keys {
+            self.ledger.prompts.insert(lk.clone(), None);
+            self.ledger.prompt_full.remove(lk);
+        }
         for symbol in &log.symbols_added {
             self.relevant_symbols.remove(symbol);
         }
@@ -1468,7 +1642,7 @@ impl Session {
             };
         }
         self.saved = log.saved_before.clone();
-        (self.prefix_pairs, self.prefix) = log.prefix_before.clone();
+        (self.prefix_pairs, self.prefix_kinds, self.prefix) = log.prefix_before.clone();
         self.request = RequestLog {
             saved_before: log.saved_before,
             prefix_before: log.prefix_before,
@@ -1480,6 +1654,7 @@ impl Session {
     /// pointer is replayed only while `present` says its earlier copy is in
     /// the request; otherwise the item is decided again.
     pub(crate) fn replay(&mut self, id: &str, present: &dyn Fn(&str) -> bool) -> Option<Option<String>> {
+        self.mark_used(id);
         if let Some(d) = self.outputs.get(id) {
             if d.text.is_some() {
                 self.request.removed_present += self.removed.get(id).copied().unwrap_or(0);
@@ -1754,8 +1929,10 @@ impl Session {
         call: &str,
         producer: Option<String>,
     ) -> Option<String> {
+        self.mark_used(&id);
         let redo = self.pointers.remove(&id).is_some();
         let text = draft.text.take();
+        let file = draft.shortened_file.clone();
         if draft.pinned {
             // Counted before the restart; a skeleton still makes the next read whole.
             if let Some(file) = draft.shortened_file.take() {
@@ -1786,6 +1963,7 @@ impl Session {
                 text: text.clone(),
                 rule: draft.rule,
                 lossy: draft.lossy,
+                file,
             },
         );
         if !draft.pinned {
@@ -1804,6 +1982,7 @@ impl Session {
         original: &str,
         call: &str,
     ) -> String {
+        self.mark_used(&id);
         let redo = self.pointers.contains_key(&id) || draft.pinned;
         let before = draft.original_tokens(original);
         let after = count(&pointer);
@@ -2007,9 +2186,14 @@ impl Session {
     /// it, an item whose client hash is the same but whose forwarded hash is
     /// not is a break lge caused (a pack is retired only at or after the
     /// client's break, so a retirement before it is lge's too). At most one
-    /// of each is counted per request, at the first such item.
+    /// of each is counted per request, at the first such item, under its
+    /// cause (`kinds`: what each item of this request is).
     /// Returns the item index of each break.
-    pub(crate) fn compare_prefix(&mut self, pairs: Vec<(u64, u64)>) -> (Option<usize>, Option<usize>) {
+    pub(crate) fn compare_prefix(
+        &mut self,
+        pairs: Vec<(u64, u64)>,
+        kinds: Vec<ItemKind>,
+    ) -> (Option<usize>, Option<usize>) {
         let mut lge = None;
         let mut client = None;
         for (i, (old, new)) in self.prefix_pairs.iter().zip(&pairs).enumerate() {
@@ -2021,15 +2205,115 @@ impl Session {
                 lge = Some(i);
             }
         }
+        let other = ItemKind {
+            what: What::Other,
+            image: 0,
+            text: 0,
+        };
+        let kind = |of: &[ItemKind], i: usize| of.get(i).copied().unwrap_or(other);
+        let mut causes = Vec::new();
         if let Some(i) = lge {
             self.prefix.lge_breaks += 1;
             self.prefix.first_lge_break_item.get_or_insert(i);
+            causes.push(break_cause(true, kind(&self.prefix_kinds, i), kind(&kinds, i), false));
         }
-        if client.is_some() {
+        if let Some(i) = client {
             self.prefix.client_breaks += 1;
+            let had: HashSet<u64> = self.prefix_pairs.iter().map(|(c, _)| *c).collect();
+            let compaction =
+                (i..pairs.len()).any(|j| kind(&kinds, j).what == What::Summary && !had.contains(&pairs[j].0));
+            causes.push(break_cause(
+                false,
+                kind(&self.prefix_kinds, i),
+                kind(&kinds, i),
+                compaction,
+            ));
         }
-        self.prefix_pairs = pairs;
+        for cause in &causes {
+            self.prefix.causes.entry(cause.clone()).or_default().breaks += 1;
+        }
+        // lge's break, when there is one, is the earlier item.
+        self.request.cause = causes.into_iter().next();
+        self.prefix_pairs = Arc::new(pairs);
+        self.prefix_kinds = kinds;
         (lge, client)
+    }
+
+    /// True for a conversation that has decided nothing yet.
+    pub fn decided_nothing(&self) -> bool {
+        self.outputs.is_empty()
+            && self.pointers.is_empty()
+            && self.contexts.is_empty()
+            && self.ledger == Ledger::default()
+    }
+
+    /// The input items of the latest request.
+    pub fn last_items(&self) -> SentItems {
+        self.prefix_pairs.clone()
+    }
+
+    /// What this conversation decided, for a copy of it (a fork, a side chat,
+    /// a thread under a new id) to start from, so the history they share goes
+    /// out with the bytes sent here, which the provider has cached. Nothing
+    /// of it is counted again. [`Session::keep_used`] must follow the copy's
+    /// first request.
+    ///
+    /// Packs come from the ledger, as after a restart: what the copy knows of
+    /// the task (its words, the files and symbols of its packs) then comes
+    /// from its own history and not from what was typed here later, and is
+    /// the same after a restart of the copy.
+    ///
+    /// The first `shared` items of the latest request here, which the copy
+    /// starts with, count as its previous request: what comes after them is
+    /// new to it, and one of them sent with other bytes is a break lge caused.
+    pub fn for_copy(&self, shared: usize) -> Session {
+        let shared = shared.min(self.prefix_pairs.len());
+        Session {
+            prefix_pairs: Arc::new(self.prefix_pairs[..shared].to_vec()),
+            prefix_kinds: self.prefix_kinds.iter().take(shared).copied().collect(),
+            outputs: self.outputs.clone(),
+            pointers: self.pointers.clone(),
+            removed: self.removed.clone(),
+            raw_calls: self.raw_calls.clone(),
+            pinned_contexts: self.ledger.contexts.values().filter(|added| **added).count(),
+            ledger: self.ledger.clone(),
+            used: Some((HashSet::new(), HashSet::new())),
+            ..Session::default()
+        }
+    }
+
+    /// After the first request of a conversation that started as a copy:
+    /// forget the decisions the request did not use (what the parent did
+    /// after the copy was made), so they neither count towards the copy's
+    /// limits nor grow its record. Returns the packs it took over, or `None`
+    /// when there is nothing to do.
+    pub fn keep_used(&mut self) -> Option<usize> {
+        let (ids, prompts) = self.used.take()?;
+        self.outputs.retain(|id, _| ids.contains(id));
+        self.pointers.retain(|id, _| ids.contains(id));
+        self.removed.retain(|id, _| ids.contains(id));
+        self.raw_calls.retain(|id| ids.contains(id));
+        self.shortened_files = self.outputs.values().filter_map(|d| d.file.clone()).collect();
+        let keys: HashSet<String> = ids.iter().map(|id| ledger_key(id)).collect();
+        let ledger = &mut self.ledger;
+        ledger.outputs.retain(|k, _| keys.contains(k));
+        ledger.contexts.retain(|k, _| keys.contains(k));
+        ledger.pack_caps.retain(|k, _| keys.contains(k));
+        ledger.retired.retain(|k| keys.contains(k));
+        ledger.anchors.retain(|k, _| keys.contains(k));
+        ledger.pack_seeds.retain(|k, _| keys.contains(k));
+        ledger.pack_texts.retain(|k, _| keys.contains(k));
+        ledger.prompts.retain(|k, _| prompts.contains(k));
+        ledger.prompt_full.retain(|k, _| prompts.contains(k));
+        let added = ledger.contexts.values().filter(|added| **added).count();
+        self.pinned_contexts = added.saturating_sub(self.saved.contexts_added);
+        Some(self.pinned_contexts)
+    }
+
+    fn mark_used(&mut self, id: &str) {
+        if let Some((ids, _)) = &mut self.used {
+            ids.insert(id.to_string());
+        }
     }
 
     /// Tokens removed by the replaced items and added by the context items
@@ -2044,7 +2328,25 @@ impl Session {
     /// counted again. Every pack the conversation added, retired ones and
     /// ones whose message left the history included, counts towards
     /// [`Options::max_contexts`] as it did before the restart.
-    pub fn restore(&mut self, ledger: Ledger) {
+    ///
+    /// A ledger of an older version recorded an enhanced request that went
+    /// out only when the same request carried a shortened output or a pack
+    /// (or a lowered effort: the caller then sets `prompts_on_wire`). A
+    /// conversation with neither never sent one: its requests stay as they
+    /// went out, as typed. One whose shortened outputs left the history in a
+    /// compaction since then is not told apart, and pays for one request that
+    /// the cache does not serve.
+    pub fn restore(&mut self, mut ledger: Ledger) {
+        if !ledger.prompts_on_wire {
+            let pack = ledger
+                .contexts
+                .iter()
+                .any(|(k, added)| *added && !ledger.retired.contains(k));
+            if !pack && ledger.outputs.values().all(|mask| *mask == 0) {
+                ledger.prompts.values_mut().for_each(|sent| *sent = None);
+            }
+            ledger.prompts_on_wire = true;
+        }
         self.pinned_contexts = ledger.contexts.values().filter(|added| **added).count();
         self.ledger = ledger;
     }

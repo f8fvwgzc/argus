@@ -234,10 +234,9 @@ pub fn arm_order(pair: usize) -> [Arm; 2] {
 /// the arm named (`ab_arm`), so the daemon keeps the run's sessions out of its
 /// cards and comparisons; the original settings, put back afterwards, end it.
 ///
-/// For [`Variant::Features`], graph context and output shortening are
-/// switched on or off: the arm with them off has both master switches off,
-/// which covers every rule, and the arm with them on keeps the user's rule
-/// modes, the skeleton mode among them. For the other variants both arms keep
+/// For [`Variant::Features`], graph context, output shortening (the master
+/// switch of every rule) and the prompt enhancer are switched on or off; the
+/// arm with them on keeps the user's rule modes, the skeleton mode among them. For the other variants both arms keep
 /// the user's settings; what differs is AGENTS.md in the copy. Every other
 /// setting, the rule modes included, is kept as it is.
 pub fn arm_settings(original: &Value, arm: Arm, variant: Variant) -> Value {
@@ -247,6 +246,8 @@ pub fn arm_settings(original: &Value, arm: Arm, variant: Variant) -> Value {
             let on = arm == Arm::On;
             map.insert("inject_context".to_string(), Value::Bool(on));
             map.insert("shorten_outputs".to_string(), Value::Bool(on));
+            // The prompt enhancer, which is always on outside a run.
+            map.insert("enhance_prompts".to_string(), Value::Bool(on));
         }
         map.insert("holdout_share".to_string(), Value::from(0.0));
         map.insert("auto_index".to_string(), Value::Bool(false));
@@ -1240,7 +1241,7 @@ mod tests {
             json!({
                 "inject_context": true, "shorten_outputs": true, "shorten_reads": true, "context_budget": 900,
                 "auto_index": false, "holdout_share": 0.0, "rules": { "skeleton": "on", "check": "shadow" }, "future": "kept",
-                "ab_arm": "on"
+                "enhance_prompts": true, "ab_arm": "on"
             })
         );
         let off = arm_settings(&original, Arm::Off, Variant::Features);
@@ -1249,7 +1250,7 @@ mod tests {
             json!({
                 "inject_context": false, "shorten_outputs": false, "shorten_reads": true, "context_budget": 900,
                 "auto_index": false, "holdout_share": 0.0, "rules": { "skeleton": "on", "check": "shadow" }, "future": "kept",
-                "ab_arm": "off"
+                "enhance_prompts": false, "ab_arm": "off"
             }),
             "the master switches cover every rule; the rule modes stay as the user set them"
         );

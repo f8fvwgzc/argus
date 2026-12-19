@@ -30,7 +30,8 @@ use resolved::EdgeLoad;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 /// Database files that are open in this process.
 ///
@@ -107,9 +108,31 @@ pub struct LadybugStore {
     /// that say what to do. Columns outside the index (metrics, embeddings)
     /// are still written.
     frozen: Mutex<BTreeSet<String>>,
+    /// Held for reading by every connection, so that [`GraphStore::checkpoint`]
+    /// runs only when nothing else uses the database. The checkpoints that
+    /// LadybugDB makes by itself (after a bulk load, or when the log is large)
+    /// do not ask for it.
+    in_use: RwLock<()>,
     /// Declared after `db`, so the file is released only once the database is closed.
     _claim: FileClaim,
 }
+
+/// A connection, and the mark that the database is in use while it exists.
+pub(crate) struct Connected<'a> {
+    conn: Connection<'a>,
+    _in_use: RwLockReadGuard<'a, ()>,
+}
+
+impl<'a> std::ops::Deref for Connected<'a> {
+    type Target = Connection<'a>;
+
+    fn deref(&self) -> &Connection<'a> {
+        &self.conn
+    }
+}
+
+/// How long a checkpoint waits for the database to be out of use.
+const CHECKPOINT_WAIT: Duration = Duration::from_secs(2);
 
 /// The name the other crates use.
 pub type Store = LadybugStore;
@@ -152,10 +175,13 @@ impl LadybugStore {
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
         let claim = FileClaim::new(path)?;
+        // Asked before the open, which takes the rows of the log back in.
+        let recovered = schema::log_left(path);
         let db = Database::new(path, SystemConfig::default().max_db_size(MAX_DB_SIZE))
             .with_context(|| format!("cannot open the database at {}", path.display()))?;
         let store = LadybugStore {
             db,
+            in_use: RwLock::new(()),
             fts: AtomicBool::new(false),
             write: Mutex::new(()),
             skipped_edges: AtomicUsize::new(0),
@@ -170,13 +196,20 @@ impl LadybugStore {
             // full-text index cannot be written or dropped without it.
             let fts = load_fts && conn.query("LOAD fts;").is_ok();
             schema::prepare(&conn, fts)?;
-            if fts {
-                schema::ensure_fts_indexes(&conn)?;
-            } else {
+            schema::settle_fts_indexes(&conn, fts, recovered)
+                .context("cannot bring the full-text indexes up to date")?;
+            if !fts {
                 let indexed = schema::fts_indexes(&conn)?;
                 store.frozen().extend(indexed.into_iter().map(|(table, _, _)| table));
             }
             store.fts.store(fts, Ordering::Relaxed);
+            // What the open itself logged (loading the extension alone does)
+            // is written back, so a log found later holds rows that were
+            // written after it. Nobody else has the database yet: nothing to
+            // wait for, and a failure only leaves the log where it is.
+            if schema::log_left(path) {
+                let _ = values::run(&conn, "CHECKPOINT;");
+            }
         }
         Ok(store)
     }
@@ -226,8 +259,12 @@ impl LadybugStore {
             .clone()
     }
 
-    pub(crate) fn conn(&self) -> Result<Connection<'_>> {
-        Connection::new(&self.db).context("cannot connect to the database")
+    pub(crate) fn conn(&self) -> Result<Connected<'_>> {
+        let in_use = self.in_use.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(Connected {
+            conn: Connection::new(&self.db).context("cannot connect to the database")?,
+            _in_use: in_use,
+        })
     }
 
     pub(crate) fn write_lock(&self) -> MutexGuard<'_, ()> {
@@ -238,39 +275,81 @@ impl LadybugStore {
     /// Run `f` as the only writer, on its own connection, without a transaction.
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let _writer = self.write_lock();
-        f(&self.conn()?)
+        f(&*self.conn()?)
     }
 
     /// Run `f` as the only writer inside one transaction: all of it is stored, or none.
-    pub(crate) fn write_txn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    ///
+    /// A full-text index that lost rows of its table refuses every change of
+    /// those rows, for good. It is built again from the table, and `f` runs
+    /// once more.
+    pub(crate) fn write_txn<T>(&self, f: impl Fn(&Connection) -> Result<T>) -> Result<T> {
         self.write(|conn| {
-            values::run(conn, "BEGIN TRANSACTION;")?;
-            match f(conn) {
-                Ok(v) => {
-                    values::run(conn, "COMMIT;")?;
-                    Ok(v)
-                }
-                Err(e) => {
-                    let _ = conn.query("ROLLBACK;");
-                    Err(e)
-                }
-            }
+            let error = match in_transaction(conn, &f) {
+                Ok(done) => return Ok(done),
+                Err(e) => e,
+            };
+            let Some(index) = schema::inconsistent_index(&error).filter(|_| self.fts_enabled()) else {
+                return Err(error);
+            };
+            schema::rebuild_fts_index(conn, index)
+                .with_context(|| format!("cannot build the full-text index {} again after: {error:#}", index.name))?;
+            in_transaction(conn, &f)
         })
+    }
+}
+
+fn in_transaction<T>(conn: &Connection, f: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+    values::run(conn, "BEGIN TRANSACTION;")?;
+    match f(conn) {
+        Ok(v) => {
+            values::run(conn, "COMMIT;")?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = conn.query("ROLLBACK;");
+            Err(e)
+        }
     }
 }
 
 impl GraphStore for LadybugStore {
     fn file_hashes(&self) -> Result<HashMap<String, (String, String)>> {
-        index::file_hashes(&self.conn()?)
+        index::file_hashes(&*self.conn()?)
     }
 
     fn file_info(&self, path: &str) -> Result<Option<FileInfo>> {
-        index::file_info(&self.conn()?, path)
+        index::file_info(&*self.conn()?, path)
+    }
+
+    fn checkpoint(&self) -> Result<bool> {
+        let _writer = self.write_lock();
+        let deadline = Instant::now() + CHECKPOINT_WAIT;
+        // Tried, never queued for: a reader that asks for a second connection
+        // must not wait behind it.
+        let _alone = loop {
+            match self.in_use.try_write() {
+                Ok(alone) => break alone,
+                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return Ok(false),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let conn = Connection::new(&self.db).context("cannot connect to the database")?;
+        values::run(&conn, "CHECKPOINT;")?;
+        Ok(true)
     }
 
     fn delete_file(&self, path: &str) -> Result<()> {
+        self.delete_files(&[path.to_string()])
+    }
+
+    fn delete_files(&self, paths: &[String]) -> Result<()> {
         self.check_writable(&schema::SYMBOL_FTS)?;
-        self.write_txn(|conn| index::delete_file(conn, path, None))
+        for batch in paths.chunks(index::BULK_BATCH) {
+            self.write_txn(|conn| index::delete_files(conn, batch, None))?;
+        }
+        Ok(())
     }
 
     fn insert_parsed(&self, parsed: &ParsedFile, commit: &str, now: i64) -> Result<()> {
@@ -294,7 +373,7 @@ impl GraphStore for LadybugStore {
     }
 
     fn load_resolve_input(&self) -> Result<ResolveInput> {
-        index::load_resolve_input(&self.conn()?)
+        index::load_resolve_input(&*self.conn()?)
     }
 
     fn replace_edges(&self, resolved: &Resolved, commit: &str, now: i64) -> Result<()> {
@@ -336,7 +415,7 @@ impl GraphStore for LadybugStore {
     }
 
     fn repository(&self) -> Result<Option<(String, String)>> {
-        meta::repository(&self.conn()?)
+        meta::repository(&*self.conn()?)
     }
 
     fn begin_run(&self, now: i64) -> Result<String> {
@@ -348,7 +427,7 @@ impl GraphStore for LadybugStore {
     }
 
     fn last_run(&self) -> Result<Option<IndexRun>> {
-        meta::last_run(&self.conn()?)
+        meta::last_run(&*self.conn()?)
     }
 
     fn fts_enabled(&self) -> bool {
@@ -371,43 +450,43 @@ impl GraphStore for LadybugStore {
     }
 
     fn find(&self, needle: &str) -> Result<Vec<Hit>> {
-        search::find(&self.conn()?, needle)
+        search::find(&*self.conn()?, needle)
     }
 
     fn find_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<Hit>> {
-        search::find_prefix(&self.conn()?, prefix, limit)
+        search::find_prefix(&*self.conn()?, prefix, limit)
     }
 
     fn nodes(&self, ids: &[String]) -> Result<Vec<NodeRec>> {
-        nodes::by_ids(&self.conn()?, ids)
+        nodes::by_ids(&*self.conn()?, ids)
     }
 
     fn nodes_by_label(&self, label: NodeLabel, limit: usize) -> Result<Vec<NodeRec>> {
-        nodes::by_label(&self.conn()?, label, limit)
+        nodes::by_label(&*self.conn()?, label, limit)
     }
 
     fn symbols_in_file(&self, path: &str) -> Result<Vec<NodeRec>> {
-        nodes::symbols_in_file(&self.conn()?, path)
+        nodes::symbols_in_file(&*self.conn()?, path)
     }
 
     fn symbol_body(&self, id: &str) -> Result<Option<String>> {
-        nodes::symbol_body(&self.conn()?, id)
+        nodes::symbol_body(&*self.conn()?, id)
     }
 
     fn edges(&self, ids: &[String], types: &[EdgeType], dir: Direction) -> Result<Vec<EdgeRec>> {
-        traverse::edges(&self.conn()?, ids, types, dir)
+        traverse::edges(&*self.conn()?, ids, types, dir)
     }
 
     fn callers(&self, id: &str, depth: u8) -> Result<Vec<Hit>> {
-        traverse::callers(&self.conn()?, id, depth)
+        traverse::callers(&*self.conn()?, id, depth)
     }
 
     fn unresolved_out(&self, id: &str) -> Result<i64> {
-        traverse::unresolved_out(&self.conn()?, id)
+        traverse::unresolved_out(&*self.conn()?, id)
     }
 
     fn stats(&self) -> Result<Vec<(String, i64)>> {
-        meta::stats(&self.conn()?)
+        meta::stats(&*self.conn()?)
     }
 
     fn raw(&self, cypher: &str) -> Result<String> {
@@ -420,11 +499,11 @@ impl GraphStore for LadybugStore {
     }
 
     fn list_usage(&self, since: i64) -> Result<Vec<UsageRecord>> {
-        usage::list_usage(&self.conn()?, since)
+        usage::list_usage(&*self.conn()?, since)
     }
 
     fn get_usage(&self, id: &str) -> Result<Option<UsageRecord>> {
-        usage::get_usage(&self.conn()?, id)
+        usage::get_usage(&*self.conn()?, id)
     }
 
     fn put_handoff(&self, note: &HandoffNote) -> Result<()> {
@@ -432,11 +511,11 @@ impl GraphStore for LadybugStore {
     }
 
     fn latest_handoffs(&self, limit: usize) -> Result<Vec<HandoffNote>> {
-        usage::latest_handoffs(&self.conn()?, limit)
+        usage::latest_handoffs(&*self.conn()?, limit)
     }
 
     fn search_in(&self, text: &str, service: Option<&str>, limit: usize) -> Result<Vec<Hit>> {
-        search::search_in(&self.conn()?, self.fts_enabled(), text, service, limit)
+        search::search_in(&*self.conn()?, self.fts_enabled(), text, service, limit)
     }
 
     fn reach(
@@ -447,15 +526,15 @@ impl GraphStore for LadybugStore {
         depth: u8,
         limit: usize,
     ) -> Result<Vec<(NodeRec, u8)>> {
-        traverse::reach(&self.conn()?, ids, types, dir, depth, limit)
+        traverse::reach(&*self.conn()?, ids, types, dir, depth, limit)
     }
 
     fn shortest_path(&self, from: &str, to: &str, types: &[EdgeType], max_depth: u8) -> Result<Option<Vec<EdgeRec>>> {
-        traverse::shortest_path(&self.conn()?, from, to, types, max_depth)
+        traverse::shortest_path(&*self.conn()?, from, to, types, max_depth)
     }
 
     fn symbol_graph(&self) -> Result<Vec<(String, String, EdgeType, f64)>> {
-        traverse::symbol_graph(&self.conn()?)
+        traverse::symbol_graph(&*self.conn()?)
     }
 
     fn set_metrics(&self, metrics: &[SymbolMetrics]) -> Result<()> {
@@ -463,15 +542,15 @@ impl GraphStore for LadybugStore {
     }
 
     fn metrics(&self, ids: &[String]) -> Result<Vec<SymbolMetrics>> {
-        metrics::metrics(&self.conn()?, ids)
+        metrics::metrics(&*self.conn()?, ids)
     }
 
     fn top_ranked(&self, service: Option<&str>, community: Option<i64>, limit: usize) -> Result<Vec<Hit>> {
-        metrics::top_ranked(&self.conn()?, service, community, limit)
+        metrics::top_ranked(&*self.conn()?, service, community, limit)
     }
 
     fn facts_of(&self, symbol_ids: &[String], kind: &str) -> Result<Vec<FactSite>> {
-        index::facts_of(&self.conn()?, symbol_ids, kind)
+        index::facts_of(&*self.conn()?, symbol_ids, kind)
     }
 
     fn put_memory(&self, m: &MemoryRec) -> Result<()> {
@@ -481,50 +560,50 @@ impl GraphStore for LadybugStore {
     }
 
     fn get_memories(&self, ids: &[String]) -> Result<Vec<MemoryRec>> {
-        memory::get(&self.conn()?, ids)
+        memory::get(&*self.conn()?, ids)
     }
 
     fn search_memories(&self, text: &str, limit: usize, include_expired: bool) -> Result<Vec<(MemoryRec, f64)>> {
-        memory::search(&self.conn()?, self.fts_enabled(), text, limit, include_expired)
+        memory::search(&*self.conn()?, self.fts_enabled(), text, limit, include_expired)
     }
 
     fn memories_mentioning(&self, node_ids: &[String], limit: usize) -> Result<Vec<(MemoryRec, i64)>> {
-        memory::mentioning(&self.conn()?, node_ids, limit)
+        memory::mentioning(&*self.conn()?, node_ids, limit)
     }
 
     fn recent_memories(&self, kind: Option<&str>, tags: &[String], limit: usize) -> Result<Vec<MemoryRec>> {
-        memory::recent(&self.conn()?, kind, tags, limit)
+        memory::recent(&*self.conn()?, kind, tags, limit)
     }
 
     fn memories_by_key(&self, key: &str) -> Result<Vec<MemoryRec>> {
-        memory::by_key(&self.conn()?, key)
+        memory::by_key(&*self.conn()?, key)
     }
 
     fn memory_counts(&self) -> Result<(i64, i64)> {
-        memory::counts(&self.conn()?)
+        memory::counts(&*self.conn()?)
     }
 
     fn put_page(&self, page: &PageRec) -> Result<()> {
         self.check_writable(&schema::PAGE_FTS)?;
-        self.write(|conn| pages::put(conn, page))?;
+        self.write_txn(|conn| pages::put(conn, page))?;
         self.index_table(&schema::PAGE_FTS)
     }
 
     fn get_page(&self, slug: &str) -> Result<Option<PageRec>> {
-        pages::get(&self.conn()?, slug)
+        pages::get(&*self.conn()?, slug)
     }
 
     fn list_pages(&self) -> Result<Vec<PageRec>> {
-        pages::list(&self.conn()?)
+        pages::list(&*self.conn()?)
     }
 
     fn search_pages(&self, text: &str, limit: usize) -> Result<Vec<(PageRec, f64)>> {
-        pages::search(&self.conn()?, self.fts_enabled(), text, limit)
+        pages::search(&*self.conn()?, self.fts_enabled(), text, limit)
     }
 
     fn delete_page(&self, slug: &str) -> Result<()> {
         self.check_writable(&schema::PAGE_FTS)?;
-        self.write(|conn| pages::delete(conn, slug))
+        self.write_txn(|conn| pages::delete(conn, slug))
     }
 
     fn set_embeddings(&self, table: VectorTable, items: &[(String, Vec<f32>)]) -> Result<()> {
@@ -532,7 +611,7 @@ impl GraphStore for LadybugStore {
     }
 
     fn missing_embeddings(&self, table: VectorTable, limit: usize) -> Result<Vec<(String, String)>> {
-        vectors::missing(&self.conn()?, table, limit)
+        vectors::missing(&*self.conn()?, table, limit)
     }
 
     fn vector_search(
@@ -542,6 +621,27 @@ impl GraphStore for LadybugStore {
         limit: usize,
         min_similarity: f64,
     ) -> Result<Vec<(String, f64)>> {
-        vectors::search(&self.conn()?, table, query, limit, min_similarity)
+        vectors::search(&*self.conn()?, table, query, limit, min_similarity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_checkpoint_does_not_run_beside_a_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.lbug");
+        let store = Store::open_without_fts(&path).unwrap();
+        store
+            .write(|conn| values::run(conn, "CREATE (:Meta {key: 'a', value: 'b'});"))
+            .unwrap();
+        let reading = store.conn().unwrap();
+        assert!(!store.checkpoint().unwrap());
+        assert!(schema::log_left(&path), "the log stays");
+        drop(reading);
+        assert!(store.checkpoint().unwrap());
+        assert!(!schema::log_left(&path));
     }
 }

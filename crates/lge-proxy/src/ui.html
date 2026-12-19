@@ -149,7 +149,7 @@
     <section class="panel" id="p_savings">
       <div class="pane">
         <h2>Holdout <span class="row"><span class="dim">share held out</span><input type="number" id="holdout_share" min="0" max="1" step="0.05"><button id="holdout_save">Save</button></span></h2>
-        <div class="note dim">Share of new conversations held out: every rule in shadow, nothing added. The two arms measure what lge saves.</div>
+        <div class="note dim">Share of new conversations held out: every rule in shadow, no pack added. The two arms measure what lge saves without the prompt enhancer, which both have.</div>
         <div class="fill"><table id="holdout"></table></div>
         <div class="foot dim" id="holdout_note"></div>
       </div>
@@ -157,7 +157,7 @@
         <h2>Prompt cache</h2>
         <div class="note"><div class="grid" id="monitor"></div></div>
         <div class="note dim">A break caused by lge is a bug: the bytes lge sent for an earlier item changed. A client break is Codex changing its own history (a compaction, an edit). A cold restart is a response after more than 5 idle minutes that read less than half of the previous request from the cache.</div>
-        <div class="fill"><table id="breaks"></table></div>
+        <div class="fill"><table id="causes"></table><table id="copies"></table><table id="breaks"></table></div>
       </div>
     </section>
 
@@ -415,7 +415,7 @@ function render(s, seq) {
     Object.keys(metric).map(k => { const d = diffs[k];
       return `<tr><td>${metric[k]}</td><td class="n">${med((h.proxy || {}).medians, k)}</td><td class="n">${med((h.holdout || {}).medians, k)}</td>
         <td class="n">${d ? `${n(Math.round(d.difference))} (${n(Math.round(d.low))} to ${n(Math.round(d.high))})` : '–'}</td></tr>`; }), '');
-  $('holdout_note').textContent = [h.note ? `${h.note}: each arm needs 30 sessions of the last 30 days.` : '', h.left_out_note ? h.left_out_note + '. The arms measure all of lge\'s changes together (rules, packs and, with router_apply on, the effort).' : ''].filter(Boolean).join(' ');
+  $('holdout_note').textContent = [h.note ? `${h.note}: each arm needs 30 sessions of the last 30 days.` : '', h.left_out_note ? h.left_out_note + '. The arms measure the rules, the packs and, with router_apply on, the effort together, not the prompt enhancer, which both have.' : ''].filter(Boolean).join(' ');
 
   const m = s.monitor || {};
   $('monitor').innerHTML = [
@@ -425,9 +425,24 @@ function render(s, seq) {
     ['Tokens not cached after them', n(m.cold_tokens), ''],
     ['Requests sent again', n(m.raw_retries), ''],
   ].map(([k, v, c]) => `<div class="card"><div class="dim">${k}</div><div class="big ${c}">${v}</div></div>`).join('');
+  // What changed at each break, most first; breaks counted before causes were recorded have none.
+  const causes = m.causes || [];
+  const named = causes.reduce((a, c) => a + (c.breaks || 0), 0);
+  const unnamed = (m.lge_breaks || 0) + (m.client_breaks || 0) - named;
+  table('causes', ['What changed', '#Breaks', '#Input not cached in those requests'],
+    causes.map(c => `<tr><td>${esc(c.cause)}</td><td class="n">${n(c.breaks)}</td><td class="n">${n(c.uncached_tokens)}</td></tr>`)
+      .concat(unnamed > 0 ? [`<tr><td class="dim">cause not recorded (counted before v0.0.21)</td><td class="n">${n(unnamed)}</td><td class="n"></td></tr>`] : []),
+    'No cache break.');
+  // Copies miss the cache without a break: their first request has no request before it to compare with.
+  const cp = m.copies || {};
+  const copyRow = (label, c) => c && c.sessions ? [`<tr><td>${label}</td><td class="n">${n(c.sessions)}</td><td class="n">${n(c.input_tokens)}</td><td class="n">${pct(c.cached_input_tokens, c.input_tokens)}</td></tr>`] : [];
+  table('copies', ['Sessions that started with a history, first request', '#Sessions', '#Input', '#Cached'],
+    copyRow('a copy, sent as its parent was', cp.from_parent).concat(copyRow('no parent in memory that lge had changed', cp.no_parent)),
+    'No session started with a history since v0.0.21.');
+  const top = c => Object.entries(c.causes || {}).sort((a, b) => b[1].breaks - a[1].breaks).slice(0, 3).map(([k, v]) => `${esc(k)} ${n(v.breaks)}`).join(' · ');
   const conv = ((s.prefix || {}).conversations || []).filter(c => c.lge_breaks || c.client_breaks || c.cold_restarts);
   table('breaks', ['Session', '#lge breaks', '#Client breaks', '#Cold restarts'],
-    conv.map(c => `<tr><td>${esc(clean_task(c.task) || c.id)}${c.lge_breaks ? `<div class="bad">lge changed item ${c.first_lge_break_item}: a bug, please report it</div>` : ''}</td>
+    conv.map(c => `<tr><td>${esc(clean_task(c.task) || c.id)}${top(c) ? `<div class="dim">${top(c)}</div>` : ''}${c.lge_breaks ? `<div class="bad">lge changed item ${c.first_lge_break_item}: a bug, please report it</div>` : ''}</td>
       <td class="n ${c.lge_breaks ? 'bad' : ''}">${n(c.lge_breaks)}</td><td class="n">${n(c.client_breaks)}</td><td class="n">${n(c.cold_restarts)}</td></tr>`), 'No cache break and no cold restart.');
 
   const fixed = (s.prefix || {}).fixed || {};

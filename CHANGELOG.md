@@ -1,5 +1,49 @@
 # Changelog
 
+## v0.0.21 (2026-12-19)
+
+Fewer tokens paid twice: requests that missed the provider's prompt cache because of lge,
+and a folder whose index failed for good.
+
+- Fix: an enhanced request often did not go out. Since v0.0.14 lge sent Codex's own bytes
+  unless it had also shortened an output or added a pack in the same request, so a
+  conversation's first request went out as typed while the Prompts tab showed it as
+  enhanced, and a held-out conversation never sent one. Once an output was shortened, the
+  enhanced text went out after all, the start of the conversation changed and the provider
+  read it again without its cache. Every typed request now goes out enhanced, from the
+  first time on and with the same bytes after, in held-out conversations too.
+  Conversations of older versions keep what was really sent (one that was compacted
+  right before the update may read its history once without the cache).
+- Fix: the request for a compaction's summary sent the typed requests as typed again. In a
+  conversation whose enhanced requests had gone out, that largest request of all read the
+  history without the cache.
+- Fix: a request typed in a conversation lge first met midway was sent as typed and
+  enhanced one request later, which broke the cache there.
+- New: a copy of a conversation (a fork, a side chat, a thread under a new id) starts with
+  the bytes lge sent for its parent, so the provider's cache serves their common history.
+  Until now a copy went out as Codex has it and missed the cache from the first item lge
+  had changed in the parent. With a holdout, a copy is in the arm of its parent.
+- Fix: the short form of a template ("the method given before") is used only while the
+  full one is still in the conversation's history.
+- Fix: the lge off arm of `lge ab` sends the requests as typed. Since v0.0.14 both arms
+  had the prompt enhancer, so a run did not measure it.
+- Fix: a request the provider refused is sent again without the requests enhanced in it.
+- New: every cache break is counted under what changed (a compaction, an image, a typed
+  message, Codex's context, a tool output, reasoning, ...) with the input that was not
+  read from the cache in that request: on the page, in the status and in `lge report`.
+  They also show how much of the first request of a copy came from the cache, which is
+  not a break and was not visible before.
+- Fix: a folder could fail for good with "FTS index 'sym_fts' is inconsistent ... Drop and
+  recreate the FTS index". It happened when lge was stopped (a crash, `kill`, a restart)
+  before LadybugDB had written its log back: the symbols of the log came back without
+  their entries in the search index, were not found by a search, and could not be deleted
+  any more. lge now writes the log back after every index run, builds the search index
+  again when it opens a graph that was not closed, and repairs a graph that is already
+  broken, once, when it opens it. No folder has to be removed and added again.
+- Faster: an index run after many changed files deletes them in batches: 300 changed files
+  of 2,083 took 3.1 seconds instead of 7.8. Names that stay unresolved keep their row
+  instead of being written again on every run, which made a graph grow with every edit.
+
 ## v0.0.20 (2026-12-17)
 
 A graph tool call now always comes back with an answer, and quickly. Calls to

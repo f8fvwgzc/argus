@@ -10,6 +10,7 @@ use crate::values::{col_s, count, rows, run, st, vlist};
 use anyhow::{bail, Context, Result};
 use lbug::Connection;
 use lge_core::{EdgeType, NodeLabel};
+use std::path::Path;
 
 pub const SCHEMA_VERSION: i64 = 3;
 
@@ -233,10 +234,26 @@ pub(crate) fn prepare(conn: &Connection, fts_loaded: bool) -> Result<()> {
         run(conn, &rel_ddl(t))?;
     }
     run(conn, &mentions_ddl())?;
+    if stored_version(conn)? != Some(SCHEMA_VERSION) {
+        set_meta(conn, "schema_version", &SCHEMA_VERSION.to_string())?;
+    }
+    Ok(())
+}
+
+fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+    let found = rows(
+        conn,
+        "MATCH (m:Meta) WHERE m.key = $k RETURN m.value;",
+        vec![("k", st(key))],
+    )?;
+    Ok(found.first().map(|row| col_s(row, 0)))
+}
+
+fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
     rows(
         conn,
-        "MERGE (m:Meta {key:'schema_version'}) SET m.value = $v;",
-        vec![("v", st(&SCHEMA_VERSION.to_string()))],
+        "MERGE (m:Meta {key:$k}) SET m.value = $v;",
+        vec![("k", st(key)), ("v", st(value))],
     )?;
     Ok(())
 }
@@ -261,22 +278,13 @@ fn add_columns(conn: &Connection) -> Result<()> {
 }
 
 fn stored_version(conn: &Connection) -> Result<Option<i64>> {
-    let found = rows(
-        conn,
-        "MATCH (m:Meta) WHERE m.key = 'schema_version' RETURN m.value;",
-        vec![],
-    )?;
-    match found.first() {
-        None => Ok(None),
-        Some(row) => {
-            let text = col_s(row, 0);
-            let v = text
-                .trim()
+    meta(conn, "schema_version")?
+        .map(|text| {
+            text.trim()
                 .parse::<i64>()
-                .with_context(|| format!("unreadable schema_version '{text}'"))?;
-            Ok(Some(v))
-        }
-    }
+                .with_context(|| format!("unreadable schema_version '{text}'"))
+        })
+        .transpose()
 }
 
 fn is_graph_table(name: &str) -> bool {
@@ -347,7 +355,9 @@ pub(crate) fn drop_fts_index(conn: &Connection, table: &str, index: &str) -> Res
 /// the extension loaded and must run outside a transaction.
 ///
 /// LadybugDB keeps an index up to date on every insert, update and delete,
-/// so "refreshing" it means creating it when it is missing, not rebuilding it.
+/// so "refreshing" it means creating it when it is missing, not rebuilding
+/// it. Only a process that was stopped with a log left behind loses entries
+/// (see [`log_left`]).
 pub(crate) fn ensure_fts_index(conn: &Connection, wanted: &FtsIndex) -> Result<()> {
     create_or_replace(conn, wanted, &fts_indexes(conn)?)
 }
@@ -371,6 +381,79 @@ pub(crate) fn ensure_fts_indexes(conn: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The Meta row that says whether the full-text indexes hold every row of
+/// their tables, and its value when they do. Missing in a database of an
+/// older version, which could not tell.
+const FTS_STATE: &str = "fts_indexes";
+const FTS_WHOLE: &str = "whole";
+const FTS_STALE: &str = "stale";
+
+/// True when a process that had the database at `path` open was stopped
+/// before it wrote its log back: the log is still there. Asked before the
+/// database is opened.
+///
+/// LadybugDB brings the rows of the log back on the next open, but not their
+/// entries in a full-text index: index writes are not logged. Such a row is
+/// not found by a search, and once a newer row is indexed, deleting it fails
+/// (`FTS index 'sym_fts' is inconsistent: document for node offset ... is
+/// missing during delete`).
+pub(crate) fn log_left(path: &Path) -> bool {
+    ["wal", "wal.checkpoint"].iter().any(|suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".");
+        name.push(suffix);
+        std::fs::metadata(name).is_ok_and(|m| m.len() > 0)
+    })
+}
+
+/// Make the full-text indexes hold every row: build them again when rows may
+/// be missing from them (`recovered`, see [`log_left`], or a database whose
+/// state row does not say otherwise), and create the ones that are missing.
+/// Without the extension nothing can be built: the state is kept for an open
+/// that has it. Must run outside a transaction.
+///
+/// Safe to stop at any point: the state row is written before the first index
+/// is dropped, and says "whole" only once all of them are built.
+pub(crate) fn settle_fts_indexes(conn: &Connection, fts_loaded: bool, recovered: bool) -> Result<()> {
+    let whole = !recovered && meta(conn, FTS_STATE)?.as_deref() == Some(FTS_WHOLE);
+    if whole {
+        return if fts_loaded { ensure_fts_indexes(conn) } else { Ok(()) };
+    }
+    set_meta(conn, FTS_STATE, FTS_STALE)?;
+    if !fts_loaded {
+        return Ok(());
+    }
+    for (table, index, _) in fts_indexes(conn)? {
+        if FTS_INDEXES.iter().any(|w| w.table == table && w.name == index) {
+            drop_fts_index(conn, &table, &index)?;
+        }
+    }
+    ensure_fts_indexes(conn)?;
+    set_meta(conn, FTS_STATE, FTS_WHOLE)
+}
+
+/// The full-text index an error says has lost rows of its table, if it is
+/// about one.
+pub(crate) fn inconsistent_index(error: &anyhow::Error) -> Option<&'static FtsIndex> {
+    let text = format!("{error:#}");
+    FTS_INDEXES
+        .into_iter()
+        .find(|w| text.contains(&format!("FTS index '{}' is inconsistent", w.name)))
+}
+
+/// Build one full-text index again from the rows of its table. Must run
+/// outside a transaction. Stopped half-way, the index is missing, and the
+/// next open builds it.
+pub(crate) fn rebuild_fts_index(conn: &Connection, wanted: &FtsIndex) -> Result<()> {
+    if fts_indexes(conn)?
+        .iter()
+        .any(|(table, index, _)| table == wanted.table && index == wanted.name)
+    {
+        drop_fts_index(conn, wanted.table, wanted.name)?;
+    }
+    ensure_fts_index(conn, wanted)
 }
 
 /// Create `wanted` unless `existing` has it; an index of its name over other

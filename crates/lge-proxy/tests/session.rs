@@ -1,4 +1,5 @@
 //! The proxy's decisions for one conversation, against a real indexed repository.
+use lge_proxy::enhance::Templates;
 use lge_proxy::responses::{transform, Seen};
 use lge_proxy::rules::{Mode, RuleId, RuleModes};
 use lge_proxy::session::{
@@ -893,13 +894,19 @@ fn after_a_compaction_older_packs_are_retired_and_every_other_byte_replays() {
     assert_eq!(fourth[4], items[3], "the summary gets no pack");
     assert_eq!((seen.lge_break_item, seen.client_break_item), (None, Some(0)));
     assert_eq!(
-        session.prefix,
-        PrefixStats {
-            lge_breaks: 0,
-            client_breaks: 1,
-            first_lge_break_item: None,
-        },
+        (session.prefix.lge_breaks, session.prefix.client_breaks),
+        (0, 1),
         "the client's break, not lge's"
+    );
+    assert_eq!(
+        session
+            .prefix
+            .causes
+            .iter()
+            .map(|(c, n)| (c.as_str(), n.breaks))
+            .collect::<Vec<_>>(),
+        [("client: compaction", 1)],
+        "and it is named"
     );
     assert_eq!(session.saved.contexts_retired, 1);
 
@@ -962,14 +969,7 @@ fn an_edit_a_rollback_or_a_rewrite_late_in_the_history_keeps_every_byte_before_i
     };
     let opts = Options::default();
     let no_break = |session: &Session| {
-        assert_eq!(
-            session.prefix,
-            PrefixStats {
-                lge_breaks: 0,
-                client_breaks: 1,
-                first_lge_break_item: None,
-            }
-        );
+        assert_eq!((session.prefix.lge_breaks, session.prefix.client_breaks), (0, 1));
         assert_eq!(session.saved.contexts_retired, 0, "no pack is retired");
     };
 
@@ -1539,4 +1539,200 @@ fn a_message_declined_because_the_conversation_is_at_its_limit_of_packs_is_count
         restarted.saved.contexts_at_limit, 1,
         "the first decision of this daemon"
     );
+}
+
+/// The options of a request someone typed: every rule as it is by default,
+/// and the enhancer's own templates.
+fn typed_options() -> Options {
+    Options {
+        enhance: Some(std::sync::Arc::new(Templates::default())),
+        ..Options::default()
+    }
+}
+
+/// The items of a request without a graph, as they are sent.
+fn sent(session: &mut Session, items: &[Value], opts: &Options) -> Vec<Value> {
+    let mut body = json!({ "input": items });
+    transform(&mut body, session, None, opts);
+    body["input"].as_array().unwrap().clone()
+}
+
+fn answered(text: &str) -> Value {
+    json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": text }] })
+}
+
+const FIX_REFUNDS: &str = "fix the failing refund test in the orders service";
+const FIX_TOTALS: &str = "fix the failing checkout total test in the orders service";
+
+fn full_template(item: &Value) -> bool {
+    item["content"][0]["text"].as_str().unwrap().contains("## Method")
+}
+
+#[test]
+fn the_short_form_is_used_only_while_the_full_template_is_in_the_history() {
+    let opts = typed_options();
+    let mut session = Session::default();
+    let first = sent(&mut session, &[message(FIX_REFUNDS)], &opts);
+    assert!(full_template(&first[0]), "{}", first[0]);
+    let second = sent(
+        &mut session,
+        &[message(FIX_REFUNDS), answered("done"), message(FIX_TOTALS)],
+        &opts,
+    );
+    assert_eq!(second[0], first[0]);
+    assert_ne!(second[2], message(FIX_TOTALS), "enhanced");
+    assert!(!full_template(&second[2]), "the method is above: {}", second[2]);
+    // A compaction drops both: the next request of the kind brings the
+    // method again, and it is not pointed at where it no longer is.
+    let again = "fix the failing invoice rounding test in the billing service";
+    let third = sent(&mut session, &[message(SUMMARY), message(again)], &opts);
+    assert!(full_template(&third[1]), "{}", third[1]);
+}
+
+#[test]
+fn a_copy_takes_over_what_its_history_shares_and_nothing_the_parent_did_later() {
+    let opts = typed_options();
+    let mut parent = Session::default();
+    let history = [
+        message("explain how the orders service prices a refund"),
+        answered("It rounds."),
+    ];
+    sent(&mut parent, &history[..1], &opts);
+    let later = [
+        history.as_slice(),
+        &[message(FIX_REFUNDS), answered("Done."), message(FIX_TOTALS)],
+    ]
+    .concat();
+    sent(&mut parent, &later[..3], &opts);
+    let of_parent = sent(&mut parent, &later, &opts);
+    assert!(full_template(&of_parent[2]));
+    assert!(!full_template(&of_parent[4]), "the short form, after the full one");
+
+    // The copy was made before the parent's second request.
+    assert!(Session::default().decided_nothing());
+    let mut copy = parent.for_copy(2);
+    let items = [history.as_slice(), &[message(FIX_TOTALS)]].concat();
+    let of_copy = sent(&mut copy, &items, &opts);
+    assert_eq!(copy.keep_used(), Some(0), "no pack to take over");
+    assert_eq!(copy.keep_used(), None, "once");
+    assert_eq!(of_copy[..2], of_parent[..2], "the bytes the parent sent");
+    assert!(
+        full_template(&of_copy[2]),
+        "the parent's template is not in the copy's history: {}",
+        of_copy[2]
+    );
+    assert_eq!(
+        copy.ledger().prompts.len(),
+        2,
+        "the parent's later request is not the copy's"
+    );
+    assert_eq!(copy.prefix.lge_breaks, 0);
+    // The same request again gives the same bytes.
+    assert_eq!(sent(&mut copy, &items, &opts), of_copy);
+}
+
+#[test]
+fn a_ledger_of_an_older_version_replays_what_that_version_really_sent() {
+    let opts = typed_options();
+    let mut session = Session::default();
+    let first = sent(&mut session, &[message(FIX_REFUNDS)], &opts);
+    assert_ne!(first[0], message(FIX_REFUNDS));
+    // As v0.0.20 stored it: the field did not exist.
+    let mut old = serde_json::to_value(session.ledger()).unwrap();
+    old.as_object_mut().unwrap().remove("prompts_on_wire");
+    let restored = |ledger: Value| {
+        let mut session = Session::default();
+        session.restore(serde_json::from_value(ledger).unwrap());
+        sent(&mut session, &[message(FIX_REFUNDS), answered("done")], &opts)[0].clone()
+    };
+    // Nothing else was changed in the conversation, so that version sent the
+    // request as it was typed, and the provider has cached that.
+    assert_eq!(restored(old.clone()), message(FIX_REFUNDS));
+    // With a shortened output in it the enhanced request did go out.
+    old["outputs"] = json!({ "0123456789ab": 1 });
+    assert_eq!(restored(old.clone()), first[0]);
+    old["outputs"] = json!({});
+    old["contexts"] = json!({ "0123456789ab": true });
+    assert_eq!(restored(old), first[0]);
+    // And this version stores what it sent.
+    assert_eq!(restored(serde_json::to_value(session.ledger()).unwrap()), first[0]);
+}
+
+#[test]
+fn a_request_typed_again_gets_the_full_template_when_it_is_nowhere_above() {
+    let opts = typed_options();
+    let mut session = Session::default();
+    let history = [message(FIX_REFUNDS), answered("done"), message(FIX_TOTALS)];
+    sent(&mut session, &history[..1], &opts);
+    let short = sent(&mut session, &history, &opts);
+    assert!(!full_template(&short[2]));
+    // Replayed as it was while it is in the history, typed twice or not.
+    let twice = [history.as_slice(), &[answered("done"), message(FIX_TOTALS)]].concat();
+    let replayed = sent(&mut session, &twice, &opts);
+    assert_eq!((&replayed[2], &replayed[4]), (&short[2], &short[2]));
+    // The person goes back to the start and sends the second request there.
+    let again = sent(&mut session, &[message(FIX_TOTALS)], &opts);
+    assert!(full_template(&again[0]), "{}", again[0]);
+    let later = sent(&mut session, &[message(FIX_TOTALS), answered("done")], &opts);
+    assert_eq!(later[0], again[0]);
+    assert_eq!(session.prefix.lge_breaks, 0);
+
+    // The same after a compaction, whose own request has the whole history.
+    let mut session = Session::default();
+    sent(&mut session, &history[..1], &opts);
+    sent(&mut session, &history, &opts);
+    let summary = [history.as_slice(), &[answered("done"), answered("Summarize the work.")]].concat();
+    sent(&mut session, &summary, &Options::default());
+    let after = sent(&mut session, &[answered("A summary."), message(FIX_TOTALS)], &opts);
+    assert!(full_template(&after[1]), "{}", after[1]);
+}
+
+#[test]
+fn a_copy_ranks_search_matches_by_its_own_history_before_and_after_a_restart() {
+    let (_dir, root, store) = repo();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let opts = Options::default();
+    let mut parent = Session::default();
+    let shared = [environment(&root), message(ABOUT_ROUTES), answered("It does now.")];
+    let (first, _) = turn(&mut parent, &graph, &shared[..2], &opts);
+    let pack = pack_text(&first[2]).expect("a pack").to_string();
+    let later = [shared.as_slice(), &[message(ABOUT_MAILER)]].concat();
+    let (sent_later, _) = turn(&mut parent, &graph, &later, &opts);
+    let mailer = "notifier/src/mailer.ts";
+    assert!(pack_text(&sent_later[5]).expect("a second pack").contains(mailer));
+
+    // A copy made before the parent's second request.
+    let mut copy = parent.for_copy(3);
+    let mut items = [shared.as_slice(), &[message("now list the places to change")]].concat();
+    let (of_copy, _) = turn(&mut copy, &graph, &items, &opts);
+    assert_eq!(pack_text(&of_copy[2]), Some(pack.as_str()), "the parent's pack");
+    assert_eq!(copy.keep_used(), Some(1));
+    assert_eq!(copy.saved.contexts_added, 0, "the parent added it");
+
+    let matches: String = ["a/one.py", "b/two.py", "c/three.py", "d/four.py", mailer]
+        .iter()
+        .flat_map(|path| (1..=40).map(move |n| format!("{path}:{n}:    order total {n}\n")))
+        .collect();
+    let search = [
+        json!({ "type": "function_call", "name": "shell", "call_id": "s1",
+                "arguments": json!({ "command": ["bash", "-lc", "rg -n 'order total'"] }).to_string() }),
+        json!({ "type": "function_call_output", "call_id": "s1",
+                "output": format!("Exit code: 0\nWall time: 0.1 seconds\nOutput:\n{matches}") }),
+    ];
+    items.extend(search.clone());
+    let (searched, _) = turn(&mut copy, &graph, &items, &opts);
+    let capped = searched.last().unwrap().clone();
+    assert_ne!(&capped, items.last().unwrap(), "the search is capped");
+    let of_parent = turn(&mut parent, &graph, &[later.as_slice(), &search].concat(), &opts).0;
+    assert_ne!(
+        of_parent.last().unwrap(),
+        &capped,
+        "what the parent was asked later ranks its matches, not the copy's"
+    );
+    let mut restarted = Session::default();
+    restarted.restore(copy.ledger().clone());
+    assert_eq!(turn(&mut restarted, &graph, &items, &opts).0, searched);
 }
