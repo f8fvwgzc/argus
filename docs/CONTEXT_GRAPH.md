@@ -28,7 +28,7 @@ it would choose, and the session runs at the user's fixed level unless
 `level_mode = "routed"` is set. The shadow log shows what routing would have saved
 without risking quality.
 
-## Using LadybugDB fully (argus-store, schema version 3)
+## Using LadybugDB fully (argus-store, since schema version 3)
 
 - **Identifier-aware BM25.** `Symbol.search_text` holds the words of the name, the
   qualified name and the file path split on case, `_`, `-`, `.`, `/` and digits

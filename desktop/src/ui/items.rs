@@ -7,6 +7,7 @@ use gpui::SharedString;
 
 use super::chat::{Block, Step, StepKind};
 use super::projects::style;
+use super::reviewer::not_found;
 use super::transcript::sentence;
 use super::widgets::{Tone, readable_error};
 use crate::api::reviewer::ReviewItem;
@@ -29,9 +30,9 @@ pub fn end(items: &mut [ReviewItem]) {
     }
 }
 
-/// The rows of the chat. `finding` gives the version of a finding's row, or `None` when the
-/// review does not have it (yet).
-pub fn blocks(items: &[ReviewItem], finding: impl Fn(&str) -> Option<u64>) -> Vec<Block> {
+/// The rows of the chat. `version` gives the version of the row of a finding, or `None` when the
+/// review does not have it (yet), and of a verdict.
+pub fn blocks(items: &[ReviewItem], version: impl Fn(&ReviewItem) -> Option<u64>) -> Vec<Block> {
     let mut out = Vec::new();
     let mut burst: Vec<&ReviewItem> = Vec::new();
     for item in items {
@@ -44,17 +45,25 @@ pub fn blocks(items: &[ReviewItem], finding: impl Fn(&str) -> Option<u64>) -> Ve
             }
             "user" => vec![Block::User { id, text: text() }],
             "run" => vec![run(item)],
-            "finding" => match finding(&item.text) {
+            "finding" => match version(item) {
                 Some(version) => vec![Block::Custom { id, version }],
                 None => continue,
             },
-            "verdict" => vec![Block::Custom { id, version: 0 }, Block::Text { id, text: text() }],
+            "verdict" => {
+                let version = version(item).unwrap_or_default();
+                vec![Block::Custom { id, version }, Block::Text { id, text: text() }]
+            }
             "error" => vec![Block::Note {
                 id,
                 text: readable_error(&item.text).into(),
                 tone: Tone::Bad,
             }],
-            _ => vec![Block::Text { id, text: text() }],
+            _ => {
+                let missing = not_found(item.claims.as_ref()).map(|text| Block::Run { id, text: text.into() });
+                std::iter::once(Block::Text { id, text: text() })
+                    .chain(missing)
+                    .collect()
+            }
         };
         flush(&mut burst, &mut out);
         out.extend(rows);
@@ -216,7 +225,7 @@ fn summary(burst: &[&ReviewItem]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::reviewer::ReviewTokens;
+    use crate::api::reviewer::{Claims, NotFound, ReviewTokens};
 
     fn item(seq: i64, kind: &str, text: &str) -> ReviewItem {
         ReviewItem {
@@ -249,7 +258,11 @@ mod tests {
                 ..item(6, "verdict", "It loses data.")
             },
         ];
-        let blocks = blocks(&items, |id| (id == "f1").then_some(7));
+        let blocks = blocks(&items, |item| match item.text.as_str() {
+            "f1" => Some(7),
+            "It loses data." => Some(9),
+            _ => None,
+        });
         assert!(matches!(&blocks[0], Block::User { id: 1, .. }));
         let Block::Steps { summary, steps, .. } = &blocks[1] else {
             panic!("{:?}", blocks[1]);
@@ -257,9 +270,37 @@ mod tests {
         assert_eq!(summary.as_ref(), "Read the change, traced the code graph");
         assert_eq!(steps[0].title.as_ref(), "Read diff src/a.rs");
         assert_eq!(blocks[2], Block::Custom { id: 4, version: 7 });
-        assert_eq!(blocks[3], Block::Custom { id: 6, version: 0 });
+        assert_eq!(blocks[3], Block::Custom { id: 6, version: 9 });
         assert!(matches!(&blocks[4], Block::Text { id: 6, .. }));
         assert_eq!(blocks.len(), 5);
+    }
+
+    #[test]
+    fn a_name_that_is_missing_stands_under_the_answer() {
+        let claims = |missing: &[&str]| {
+            let not_found = missing.iter().map(|name| NotFound {
+                text: name.to_string(),
+                ..Default::default()
+            });
+            Some(Claims {
+                checked: 2,
+                not_found: not_found.collect(),
+                ..Default::default()
+            })
+        };
+        let answer = |seq, claims| ReviewItem {
+            claims,
+            ..item(seq, "assistant", "See `save`.")
+        };
+        let items = [
+            answer(1, None),
+            answer(2, claims(&[])),
+            answer(3, claims(&["Cart::save"])),
+        ];
+        let rows = blocks(&items, |_| None);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        let text = "Not found in this version: Cart::save".into();
+        assert_eq!(rows[3], Block::Run { id: 3, text });
     }
 
     #[test]

@@ -52,6 +52,16 @@ impl Prov {
         }
     }
 
+    /// The less sure of two: what rests on both is not better than either.
+    pub fn weaker(self, other: Prov) -> Prov {
+        let order = |p: &Prov| (p.confidence, std::cmp::Reverse(method_rank(p.method)));
+        if order(&other) < order(&self) {
+            other
+        } else {
+            self
+        }
+    }
+
     /// The same edge found through a name that was not written as a literal:
     /// it can be at most inferred.
     pub fn unless_literal(self, literal: bool) -> Prov {
@@ -145,9 +155,10 @@ pub(crate) struct Output {
 
 impl Output {
     /// Keep the edge unless it is a self edge or a better one for the same
-    /// (from, to, type) is already there.
+    /// (from, to, type) is already there. Only a table can refer to itself: a
+    /// category to the one above it.
     pub fn add_edge(&mut self, e: EdgeRec) {
-        if e.from == e.to {
+        if e.from == e.to && e.edge_type != EdgeType::RefersTo {
             return;
         }
         let key = (e.edge_type, e.from.clone(), e.to.clone());
@@ -191,6 +202,7 @@ impl Output {
             nodes: self.nodes.into_values().collect(),
             edges: self.edges.into_values().collect(),
             stats: self.stats,
+            schema: Default::default(),
         }
     }
 }
@@ -289,6 +301,13 @@ mod tests {
             .edges
             .iter()
             .all(|e| e.confidence == 0.0 && e.method == "unresolved"));
+    }
+
+    #[test]
+    fn what_rests_on_two_things_is_as_sure_as_the_weaker() {
+        assert_eq!(Prov::SAME_FILE.weaker(Prov::LITERAL), Prov::LITERAL);
+        assert_eq!(Prov::LITERAL.weaker(Prov::INFERRED_BARE), Prov::INFERRED_BARE);
+        assert_eq!(Prov::INFERRED_RECEIVER.weaker(Prov::SAME_FILE), Prov::INFERRED_RECEIVER);
     }
 
     #[test]

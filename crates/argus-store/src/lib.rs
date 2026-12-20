@@ -1,6 +1,7 @@
 //! Storage for the code graph: the [`GraphStore`] contract and its LadybugDB
 //! adapter. No other crate talks to `lbug` directly.
 
+mod databases;
 mod graph_store;
 mod index;
 mod memory;
@@ -12,6 +13,7 @@ mod records;
 mod resolved;
 mod schema;
 mod search;
+mod sites;
 mod traverse;
 mod usage;
 mod values;
@@ -22,9 +24,11 @@ pub use schema::SCHEMA_VERSION;
 pub use search::tokens;
 
 use anyhow::{bail, Context, Result};
+use argus_core::schema::{Schema, SchemaSite};
 use argus_core::{
-    AppRecord, Direction, EdgeRec, EdgeType, FactSite, FileInfo, HandoffNote, Hit, IndexRun, MemoryRec, NodeLabel,
-    NodeRec, PageRec, ParsedFile, ResolveInput, Resolved, SymbolMetrics, UsageRecord, VectorTable,
+    AppRecord, CallSite, Direction, EdgeRec, EdgeType, FactSite, FileInfo, HandoffNote, Hit, ImportSite, IndexRun,
+    MemoryRec, NodeLabel, NodeRec, PageRec, ParsedFile, ResolveInput, Resolved, SymbolMetrics, UsageRecord,
+    VectorTable,
 };
 use lbug::{Connection, Database, SystemConfig};
 use resolved::EdgeLoad;
@@ -90,9 +94,33 @@ fn canonical(path: &Path) -> PathBuf {
     }
 }
 
+fn cannot_open(path: &Path) -> String {
+    format!("cannot open the database at {}", path.display())
+}
+
+/// Puts a copy of the log beside it: LadybugDB cuts off what it cannot read.
+fn keep_log(path: &Path) -> Result<PathBuf> {
+    let beside = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let copy = beside(".wal.damaged");
+    std::fs::copy(beside(".wal"), &copy)?;
+    Ok(copy)
+}
+
+/// Whether a store did not open because another process has it open.
+pub fn is_in_use(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|e| e.to_string().contains("Could not set lock on file"))
+}
+
 /// The LadybugDB adapter. One process owns the database file.
 pub struct LadybugStore {
     db: Database,
+    damaged_log: Option<PathBuf>,
     /// True when the LadybugDB `fts` extension is loaded (BM25 search).
     /// Interior, because `install_fts` takes `&self`.
     fts: AtomicBool,
@@ -178,10 +206,24 @@ impl LadybugStore {
         let claim = FileClaim::new(path)?;
         // Asked before the open, which takes the rows of the log back in.
         let recovered = schema::log_left(path);
-        let db = Database::new(path, SystemConfig::default().max_db_size(MAX_DB_SIZE))
-            .with_context(|| format!("cannot open the database at {}", path.display()))?;
+        let config = SystemConfig::default().max_db_size(MAX_DB_SIZE);
+        let (db, damaged_log) = match Database::new(path, config.clone()) {
+            Ok(db) => (db, None),
+            Err(e) => {
+                let error = anyhow::Error::new(e).context(cannot_open(path));
+                // What LadybugDB says of a log that is not whole depends on the byte
+                // it ends at, so any error can be about the log when there is one.
+                if !recovered || is_in_use(&error) {
+                    return Err(error);
+                }
+                let log = keep_log(path).context("cannot keep a copy of the damaged log")?;
+                let without_the_end = config.throw_on_wal_replay_failure(false);
+                (Database::new(path, without_the_end).map_err(|_| error)?, Some(log))
+            }
+        };
         let store = LadybugStore {
             db,
+            damaged_log,
             in_use: RwLock::new(()),
             fts: AtomicBool::new(false),
             write: Mutex::new(()),
@@ -213,6 +255,13 @@ impl LadybugStore {
             }
         }
         Ok(store)
+    }
+
+    /// The copy of the log this open found damaged, as a process leaves it that
+    /// is killed in the middle of a write. The rows in front of the damage are
+    /// there again; what came after it, the write that was not finished, is not.
+    pub fn damaged_log(&self) -> Option<&Path> {
+        self.damaged_log.as_deref()
     }
 
     fn frozen(&self) -> MutexGuard<'_, BTreeSet<String>> {
@@ -431,6 +480,10 @@ impl GraphStore for LadybugStore {
         meta::last_run(&*self.conn()?)
     }
 
+    fn is_emptied(&self) -> Result<bool> {
+        schema::is_emptied(&*self.conn()?)
+    }
+
     fn fts_enabled(&self) -> bool {
         self.fts.load(Ordering::Relaxed)
     }
@@ -560,6 +613,34 @@ impl GraphStore for LadybugStore {
 
     fn facts_of(&self, symbol_ids: &[String], kind: &str) -> Result<Vec<FactSite>> {
         index::facts_of(&*self.conn()?, symbol_ids, kind)
+    }
+
+    fn calls_named(&self, names: &[String], most: usize) -> Result<Vec<CallSite>> {
+        sites::calls_named(&*self.conn()?, names, most)
+    }
+
+    fn calls_made_by(&self, symbol_ids: &[String], most: usize) -> Result<Vec<CallSite>> {
+        sites::calls_made_by(&*self.conn()?, symbol_ids, most)
+    }
+
+    fn imports_of(&self, paths: &[String]) -> Result<Vec<ImportSite>> {
+        sites::imports_of(&*self.conn()?, paths)
+    }
+
+    fn symbols_named(&self, names: &[String], most: usize) -> Result<Vec<NodeRec>> {
+        nodes::symbols_named(&*self.conn()?, names, most)
+    }
+
+    fn schema(&self) -> Result<Schema> {
+        databases::schema(&*self.conn()?)
+    }
+
+    fn schema_sites(&self) -> Result<Vec<SchemaSite>> {
+        index::schema_sites(&*self.conn()?)
+    }
+
+    fn symbol_counts(&self) -> Result<Vec<(String, bool, i64)>> {
+        sites::symbol_counts(&*self.conn()?)
     }
 
     fn put_memory(&self, m: &MemoryRec) -> Result<()> {

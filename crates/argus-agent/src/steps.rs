@@ -1,9 +1,10 @@
 //! One turn of the agent, as the chat shows it: the rows of an answer while it
 //! is written, and the calls it makes.
 
+use crate::claims::{self, Text};
 use crate::input::{Output, ToolCall};
 use crate::llm::{Event, Reply};
-use crate::review::{name_of, Item, ItemKind, Ledger, Mark, Side};
+use crate::review::{name_of, Finding, Item, ItemKind, Ledger, Mark, Side};
 use crate::session::{lock, Session};
 use crate::text::cut;
 use crate::tools::{call, label, lane, unfenced, Answer, Args, Bench, Lane};
@@ -217,12 +218,14 @@ pub(crate) fn answer(bench: &Bench, session: &Session, calls: &[ToolCall], mut t
         before,
         refused: false,
         finished: false,
+        written: Vec::new(),
     };
     for (at, call) in calls.iter().enumerate() {
         if lane(&call.name) == Lane::Own {
             outputs.push((at, turn.own(call, tokens.take())));
         }
     }
+    turn.check_claims();
     outputs.sort_by_key(|(at, _)| *at);
     marks.sort_by_key(|(at, _)| *at);
     session.change(host, |s| {
@@ -245,6 +248,8 @@ struct Turn<'a> {
     /// A finding of this turn was refused.
     refused: bool,
     finished: bool,
+    /// Ids of the findings whose texts are new.
+    written: Vec<String>,
 }
 
 impl Turn<'_> {
@@ -259,13 +264,7 @@ impl Turn<'_> {
             match call.name.as_str() {
                 "report_finding" => self.report(&Args(args), &mut item),
                 "finish_review" => self.finish(&Args(args), &mut item),
-                "update_finding" => {
-                    let host = self.bench.host.get();
-                    let done = self
-                        .session
-                        .change(host, |s| findings::update(&Args(args), &mut s.review.findings));
-                    done.map(Answer::plain)
-                }
+                "update_finding" => self.update(&Args(args)),
                 name => self::call(self.bench, name, args),
             }
         });
@@ -287,7 +286,7 @@ impl Turn<'_> {
         }
     }
 
-    fn report(&self, args: &Args, item: &mut Item) -> Result<Answer> {
+    fn report(&mut self, args: &Args, item: &mut Item) -> Result<Answer> {
         let (file, side) = findings::place(args)?;
         let text = version_text(self.bench, &file, side)?;
         let known = self.session.review().findings;
@@ -303,9 +302,78 @@ impl Turn<'_> {
         let mut row = Item::new(ItemKind::Finding, finding.id.clone());
         row.tokens = item.tokens.take();
         *item = row;
-        self.session
-            .change(self.bench.host.get(), |s| s.review.findings.push(finding));
+        self.written.push(finding.id.clone());
+        self.session.change(self.bench.host.get(), |s| {
+            let challenge = findings::challenge(args);
+            s.private.challenges.insert(finding.id.clone(), challenge);
+            s.review.findings.push(finding);
+        });
         Ok(Answer::plain(answer))
+    }
+
+    fn update(&mut self, args: &Args) -> Result<Answer> {
+        let host = self.bench.host.get();
+        let done = self
+            .session
+            .change(host, |s| findings::update(args, &mut s.review.findings))?;
+        if ["title", "body", "fix"].iter().any(|t| args.maybe_text(t).is_some()) {
+            self.written
+                .extend(args.maybe_text("id").map(|id| id.trim().to_string()));
+        }
+        Ok(Answer::plain(done))
+    }
+
+    /// Look up which files, lines and names the new texts of this turn claim,
+    /// all in one pass. It comes last: a finding or a verdict is there before
+    /// it, and none is changed or refused for it. The person sees the result;
+    /// the model is not told.
+    fn check_claims(&self) {
+        let (review, challenges) = self
+            .session
+            .with_state(|s| (s.review.clone(), s.private.challenges.clone()));
+        let written: Vec<&Finding> = review
+            .findings
+            .iter()
+            .filter(|f| self.written.contains(&f.id))
+            .collect();
+        let challenge = |f: &Finding| challenges.get(&f.id).map_or("", String::as_str);
+        let mut groups: Vec<Vec<Text>> = written
+            .iter()
+            .map(|f| {
+                let texts = [
+                    ("title", f.title.as_str()),
+                    ("body", &f.body),
+                    ("fix", &f.fix),
+                    ("challenge", challenge(f)),
+                ];
+                texts.map(|(part, text)| Text { part, text }).to_vec()
+            })
+            .collect();
+        if self.finished {
+            groups.push(vec![Text {
+                part: "summary",
+                text: &review.summary,
+            }]);
+        }
+        if groups.is_empty() {
+            return;
+        }
+        // The summary may name what a fix proposes.
+        let proposed: Vec<&str> = review.findings.iter().map(|f| f.fix.as_str()).collect();
+        let mut found = claims::check_safely(self.bench, &groups, &proposed);
+        if found.is_empty() {
+            return;
+        }
+        let summary = if self.finished { found.pop() } else { None };
+        self.session.change(self.bench.host.get(), |s| {
+            s.review.claims = summary.or(s.review.claims.take());
+            for (written, claims) in written.iter().zip(found) {
+                // The user may have judged it meanwhile: only its claims are set.
+                if let Some(finding) = s.review.findings.iter_mut().find(|f| f.id == written.id) {
+                    finding.claims = Some(claims);
+                }
+            }
+        });
     }
 
     fn finish(&mut self, args: &Args, item: &mut Item) -> Result<Answer> {

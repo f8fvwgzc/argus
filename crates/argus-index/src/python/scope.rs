@@ -7,13 +7,26 @@ use crate::facts::Piece;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-/// The variables visible in a function (its own and those of the functions
-/// around it) or at module level.
-#[derive(Default, Clone)]
-pub(super) struct Bindings {
-    pub(super) names: HashSet<String>,
+/// The variables of a function or of the module, and those of the functions around it.
+pub(super) struct Bindings<'p> {
+    names: HashSet<String>,
     /// Names assigned exactly once, to a string: the pieces of that string.
-    pub(super) strings: HashMap<String, Vec<Piece>>,
+    strings: HashMap<String, Vec<Piece>>,
+    around: Option<&'p Bindings<'p>>,
+}
+
+impl Bindings<'_> {
+    pub(super) fn holds(&self, name: &str) -> bool {
+        self.names.contains(name) || self.around.is_some_and(|b| b.holds(name))
+    }
+
+    /// The string that `name` was assigned in the nearest scope that binds it.
+    pub(super) fn string(&self, name: &str) -> Option<&Vec<Piece>> {
+        match self.around {
+            Some(around) if !self.names.contains(name) => around.string(name),
+            _ => self.strings.get(name),
+        }
+    }
 }
 
 /// Gathers what one scope binds.
@@ -120,21 +133,18 @@ impl Collector {
 }
 
 /// Names visible inside `scope_node` (a function definition or the module):
-/// its parameters and everything it assigns, on top of `parent`.
-pub(super) fn bindings_of(scope_node: Node, src: &[u8], parent: Option<&Bindings>) -> Bindings {
+/// its parameters and everything it assigns, and the names `around` it.
+pub(super) fn bindings_of<'p>(scope_node: Node, src: &[u8], around: Option<&'p Bindings<'p>>) -> Bindings<'p> {
     let mut own = Collector::default();
     if let Some(params) = scope_node.child_by_field_name("parameters") {
         own.params(params, src);
     }
     own.walk(scope_node.child_by_field_name("body").unwrap_or(scope_node), src);
-    let mut out = parent.cloned().unwrap_or_default();
-    for name in own.counts.into_keys() {
-        // A local name hides an outer constant of the same name.
-        out.strings.remove(&name);
-        out.names.insert(name);
+    Bindings {
+        names: own.counts.into_keys().collect(),
+        strings: own.strings,
+        around,
     }
-    out.strings.extend(own.strings);
-    out
 }
 
 pub(super) fn method_names(class_def: Node, src: &[u8]) -> HashSet<String> {

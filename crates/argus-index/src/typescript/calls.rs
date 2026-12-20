@@ -18,6 +18,7 @@ pub(super) fn record_call(call: Node, ctx: &mut Ctx, caller_id: &str) {
         return;
     }
     push(call, &name, receiver, ctx, caller_id);
+    ask(call, "function", ctx, caller_id);
 }
 
 /// `new Foo()` is a bare call to `Foo`; `new ns.Foo()` a call to `Foo` on `ns`.
@@ -26,6 +27,13 @@ pub(super) fn record_new(new: Node, ctx: &mut Ctx, caller_id: &str) {
         return;
     };
     push(new, &name, receiver, ctx, caller_id);
+    ask(new, "constructor", ctx, caller_id);
+}
+
+fn ask(call: Node, callee: &str, ctx: &mut Ctx, caller_id: &str) {
+    if let Some(callee) = call.child_by_field_name(callee) {
+        ctx.ask(callee, caller_id, call.start_position().row as i64 + 1);
+    }
 }
 
 fn push(at: Node, name: &str, receiver: String, ctx: &mut Ctx, caller_id: &str) {

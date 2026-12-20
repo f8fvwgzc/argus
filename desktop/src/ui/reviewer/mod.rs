@@ -5,10 +5,12 @@
 //! - `list.rs`: [`ReviewListView`], the reviews in the list column.
 //! - `start.rs`: choosing what is reviewed.
 //! - `chat.rs`: one review: its header, its steps, findings and messages.
+//! - `claims.rs`: which names of a review are not in the version it is about.
 //! - `github.rs`: the dialog that shows exactly what would be posted.
 //! - `settings.rs`: [`ReviewSettings`], the Code review page of Settings.
 
 mod chat;
+mod claims;
 pub mod data;
 mod github;
 mod list;
@@ -17,6 +19,7 @@ mod start;
 
 use gpui::{AppContext as _, Context, Entity, IntoElement, Render, Subscription, Window};
 
+pub use claims::not_found;
 pub use data::ReviewData;
 pub use list::ReviewListView;
 pub use settings::ReviewSettings;

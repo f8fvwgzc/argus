@@ -15,9 +15,11 @@ use anyhow::{bail, Context, Result};
 use argus_core::{content_hash, NodeLabel, NodeRec};
 use argus_memory::{recall, refresh_pages, retain, search_pages, Outcome, RecallOptions, RetainInput, BRANCH_TAG};
 use argus_retrieve::budget::{count, truncate_lines, DEFAULT_TOOL_BUDGET};
+use argus_retrieve::names::clean_target;
 use argus_retrieve::{
     architecture, commit_line, dependencies, evidence_pack, impact, refresh_if_stale_with, render_deps, render_impact,
-    render_trace, repo_map, resolve_targets, trace, unix_now, Freshness, IndexOptions, PackOptions, WalkOptions,
+    render_impact_chain, render_trace, render_trace_chain, repo_map, resolve_targets, trace, unix_now, Freshness,
+    IndexOptions, PackOptions, WalkOptions,
 };
 use argus_store::GraphStore;
 use serde_json::{json, Value};
@@ -114,8 +116,12 @@ const QUERY: &[&str] = &[
 const FILE: &[&str] = &["file", "path", "file_path", "filename", "target", "files"];
 const FACT: &[&str] = &["text", "fact", "content", "memory", "statement", "note"];
 const BUDGET: &[&str] = &["budget", "max_tokens", "token_budget", "tokens"];
+/// A name in the answer of an impact or a flow whose chain is wanted too. Not
+/// in the schema: every request would carry its description.
+const WHY: &str = "why";
 /// Arguments that never hold the thing a tool is asked about.
 const OPTIONS: &[&str] = &[
+    WHY,
     "budget",
     "max_tokens",
     "token_budget",
@@ -588,106 +594,6 @@ fn direction(args: &Value) -> Option<bool> {
     }
 }
 
-/// A target as a model writes it, cleaned of what is not part of the name:
-/// back-ticks and quotes, `def `/`fn `/`class ` in front, a call's
-/// parentheses, `file:` in front, a `:line`, `:from-to` or `#L10` at the end,
-/// backslashes, `./` and doubled slashes. `path::name` and `path#name` are
-/// split into the file and the symbol in it.
-#[derive(Debug, PartialEq)]
-struct Target {
-    text: String,
-    symbol: Option<String>,
-    /// The line or line range that was written after the path.
-    lines: Option<(usize, usize)>,
-}
-
-fn clean_target(raw: &str) -> Target {
-    let mut t = raw
-        .trim()
-        .trim_matches(|c| matches!(c, '`' | '"' | '\''))
-        .trim()
-        .to_string();
-    for lead in [
-        "file:",
-        "def ",
-        "fn ",
-        "func ",
-        "function ",
-        "class ",
-        "async def ",
-        "pub fn ",
-    ] {
-        if let Some(rest) = t.strip_prefix(lead) {
-            t = rest.trim().to_string();
-        }
-    }
-    // An endpoint (`GET /orders/{id}`) keeps its spaces and braces.
-    let endpoint = t
-        .split_once(' ')
-        .is_some_and(|(verb, _)| verb.chars().all(|c| c.is_ascii_uppercase()) && !verb.is_empty());
-    let mut symbol = None;
-    let mut lines = None;
-    if !endpoint {
-        if let Some(at) = t.find('(').filter(|at| *at > 0) {
-            t.truncate(at);
-        }
-        if t.contains('\\') {
-            t = t.replace('\\', "/");
-        }
-        let range = |text: &str| -> Option<(usize, usize)> {
-            let text = text.trim_start_matches(['L', 'l']);
-            let (a, b) = text.split_once('-').unwrap_or((text, text));
-            let a = a.parse::<usize>().ok()?;
-            let b = b.trim_start_matches(['L', 'l']).parse::<usize>().ok()?;
-            Some((a, b.max(a)))
-        };
-        if let Some((left, right)) = t.rsplit_once('#') {
-            if !left.is_empty() && !right.is_empty() {
-                match range(right) {
-                    Some(r) => lines = Some(r),
-                    None => symbol = Some(right.to_string()),
-                }
-                t = left.to_string();
-            }
-        }
-        let pathlike = |p: &str| {
-            p.contains('/')
-                || p.rsplit_once('.').is_some_and(|(stem, ext)| {
-                    !stem.is_empty() && (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
-                })
-        };
-        if let Some((left, right)) = t.split_once("::") {
-            if pathlike(left) && !right.is_empty() && !right.contains('/') {
-                symbol = Some(right.to_string());
-                t = left.to_string();
-            }
-        }
-        // `path:12`, `path:10-20`, `path:12:5` (line and column).
-        for _ in 0..2 {
-            let Some((left, right)) = t.rsplit_once(':') else { break };
-            if left.is_empty() || left.ends_with(':') || !right.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                break;
-            }
-            let Some(r) = range(right) else { break };
-            lines = Some(r);
-            t = left.to_string();
-        }
-        if t.contains('/') {
-            let absolute = t.starts_with('/') || t.starts_with("~/");
-            let parts: Vec<&str> = t
-                .split('/')
-                .filter(|p| !p.is_empty() && *p != "." && *p != "~")
-                .collect();
-            t = format!("{}{}", if absolute { "/" } else { "" }, parts.join("/"));
-        }
-    }
-    Target {
-        text: t.trim().to_string(),
-        symbol,
-        lines,
-    }
-}
-
 /// The lines of a lookup's note that say the answer is for less, or for
 /// something else, than what was named (they start with `note:` and go in
 /// front of the answer), and the other lines (names that were not found,
@@ -709,6 +615,79 @@ fn label_of(n: &NodeRec) -> &str {
         &n.name
     } else {
         &n.qualified_name
+    }
+}
+
+/// Answers questions about the code ([`argus_retrieve::ask`]) from the graph of
+/// a [`Server`].
+pub struct Reader {
+    store: Arc<dyn GraphStore>,
+    root: PathBuf,
+    refresh: Arc<Refresh>,
+    fresh: bool,
+    until: Instant,
+}
+
+/// Why there is no answer while the graph is written.
+pub const BEING_WRITTEN: &str =
+    "The graph is being brought up to date with files that have changed. Ask again in a few seconds.";
+
+impl Reader {
+    /// The answer to a question; `None` when the graph was not whole in time.
+    pub fn ask(&self, question: &str, target: Option<String>) -> Result<Option<argus_retrieve::ask::Answer>> {
+        let mut opts = argus_retrieve::ask::AskOptions {
+            target,
+            root: Some(self.root.clone()),
+            ..Default::default()
+        };
+        self.read(|fresh| {
+            opts.fresh = fresh;
+            argus_retrieve::ask::ask(self.store.as_ref(), question, &opts)
+        })
+    }
+
+    /// What is known about the databases; `None` when the graph was not whole in
+    /// time.
+    pub fn schema(&self) -> Result<Option<argus_retrieve::schema::Known>> {
+        self.read(|fresh| argus_retrieve::schema::known(self.store.as_ref(), fresh))
+    }
+
+    /// What `read` gives, read from a whole graph; it is told whether the graph
+    /// holds the files as they are. While changed files are written into the
+    /// graph this waits, and what was read meanwhile is read again. `None` when
+    /// that lasts beyond the time there is.
+    fn read<T>(&self, mut read: impl FnMut(bool) -> Result<T>) -> Result<Option<T>> {
+        loop {
+            let Some((writes, fresh)) = self.whole() else {
+                return Ok(None);
+            };
+            let got = read(fresh);
+            let state = locked(&self.refresh.state);
+            if !state.writing && state.writes == writes {
+                return got.map(Some);
+            }
+            drop(state);
+            if Instant::now() >= self.until {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Wait until nothing is written into the graph: how many times that had
+    /// started by then, and whether the graph holds the files as they are.
+    fn whole(&self) -> Option<(u64, bool)> {
+        let mut state = locked(&self.refresh.state);
+        while state.writing {
+            let left = self.until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let woken = self.refresh.done.wait_timeout(state, left);
+            state = woken.unwrap_or_else(|e| e.into_inner()).0;
+        }
+        // The refresh that was still running when this was made may be through.
+        let through = state.running.is_none() && state.error.is_none();
+        Some((state.writes, self.fresh || through))
     }
 }
 
@@ -783,6 +762,7 @@ impl Server {
         if on {
             state.writes += 1;
         }
+        self.refresh.done.notify_all();
     }
 
     /// Whether the graph is being rebuilt, and how many rebuilds have started.
@@ -898,6 +878,25 @@ impl Server {
             .error
             .as_ref()
             .map(|e| format!("warning: index not refreshed, answer may be stale: {e}\n"))
+    }
+
+    /// What a question about the code is answered from: the graph, brought up
+    /// to date first as for a tool call. The answer is worked out on the
+    /// [`Reader`], which needs neither this server nor the lock it is kept
+    /// behind. Neither waits for the graph beyond `until`.
+    pub fn reader(&mut self, until: Instant) -> Reader {
+        let usual = self.refresh_wait;
+        let left = until.saturating_duration_since(Instant::now());
+        self.refresh_wait = Some(usual.map_or(left, |wait| wait.min(left)));
+        let behind = self.freshen().is_some();
+        self.refresh_wait = usual;
+        Reader {
+            store: self.store.clone(),
+            root: self.root.clone(),
+            refresh: self.refresh.clone(),
+            fresh: !behind,
+            until,
+        }
     }
 
     /// The state of the session being answered, created on first use.
@@ -1426,7 +1425,12 @@ impl Server {
         };
         let starts: Vec<&NodeRec> = nodes
             .iter()
-            .filter(|n| matches!(n.label, NodeLabel::Symbol | NodeLabel::ApiEndpoint | NodeLabel::Queue))
+            .filter(|n| {
+                matches!(
+                    n.label,
+                    NodeLabel::Symbol | NodeLabel::ApiEndpoint | NodeLabel::Queue | NodeLabel::DbTable
+                )
+            })
             .collect();
         if starts.len() > 1 {
             let names: Vec<String> = starts
@@ -1441,16 +1445,15 @@ impl Server {
             ));
         }
         let Some(start) = starts.first() else {
-            // A service, a table: no call path starts there.
+            // A service: no call path starts there.
             let what = match nodes.first().map(|n| n.label) {
                 Some(NodeLabel::Service) => "service",
-                Some(NodeLabel::DbTable) => "table",
                 Some(NodeLabel::File) => "file",
                 Some(NodeLabel::Repository) => "repository",
                 _ => "node",
             };
             return Ok(format!(
-                "`{symbol}` is a {what} of the graph, not a symbol, endpoint or queue, so no call path starts or ends at it. find_dependencies shows what it uses and what uses it; get_architecture_context shows its endpoints and key symbols, which can be traced.\n"
+                "`{symbol}` is a {what} of the graph, not a symbol, endpoint, table or queue, so no call path starts or ends at it. find_dependencies shows what it uses and what uses it; get_architecture_context shows its endpoints and key symbols, which can be traced.\n"
             ));
         };
         let opts = WalkOptions {
@@ -1464,9 +1467,25 @@ impl Server {
         };
         let commit = self.commit();
         let mut out = note;
+        // Nothing runs after a table: what leads to it is the only flow there is.
+        let ways = if start.label == NodeLabel::DbTable {
+            if ways.contains(&true) {
+                out.push_str(&format!(
+                    "note: `{}` is a table, where a flow ends; this is what leads to it.\n",
+                    start.name
+                ));
+            }
+            &[false]
+        } else {
+            ways
+        };
         for downstream in ways {
             match trace(self.store.as_ref(), &start.id, *downstream, &opts)? {
-                Some(found) => out.push_str(&render_trace(&found, &commit, budget / ways.len())),
+                Some(found) => {
+                    out.push_str(&render_trace(&found, &commit, budget / ways.len()));
+                    let chain = opt_text(args, WHY).and_then(|w| render_trace_chain(&found, w, budget / 4));
+                    out.push_str(&chain.unwrap_or_default());
+                }
                 None => {
                     return Ok(format!(
                         "`{symbol}` was in the graph a moment ago and is not any more (its file was just changed or removed); search_symbols finds its name now.\n"
@@ -1493,7 +1512,10 @@ impl Server {
             Err(answer) => return Ok(answer),
         };
         let found = impact(self.store.as_ref(), &ids, &WalkOptions::default())?;
-        let mut text = render_impact(&found, &self.commit(), budget_arg(args, DEFAULT_TOOL_BUDGET));
+        let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
+        let mut text = render_impact(&found, &self.commit(), budget);
+        let chain = opt_text(args, WHY).and_then(|w| render_impact_chain(&found, w, budget / 4));
+        text.push_str(&chain.unwrap_or_default());
         // Nothing in the code depends on it (a configuration file, a Dockerfile,
         // a document): where its name appears is what a change can break.
         if found.affected.is_empty() {

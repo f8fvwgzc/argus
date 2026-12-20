@@ -3,6 +3,8 @@
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use super::{command, is_executable_file, locate_in};
 
@@ -31,13 +33,11 @@ impl Engine {
             return None;
         }
         let installed = locate_in(None, home).ok();
-        let builds = installed
-            .as_deref()
-            .and_then(|cli| build_id(cli).zip(build_id(&helper)));
+        let other_build = installed.as_deref().is_some_and(|cli| is_other_build(cli, &helper));
         Some(Self {
             helper,
             installed: installed.map(|cli| version_of(&cli)),
-            other_build: builds.is_some_and(|(installed, helper)| installed != helper),
+            other_build,
             from_image: exe.starts_with("/Volumes") || exe.iter().any(|part| part == "AppTranslocation"),
         })
     }
@@ -58,12 +58,31 @@ impl Engine {
     }
 }
 
+/// How long `<cli> --version` may take.
+const VERSION_WAIT: Duration = Duration::from_secs(20);
+
 /// The last word of `<cli> --version` (`argus 0.1.0`), empty when it does not run.
 fn version_of(cli: &Path) -> String {
-    let output = command(cli).arg("--version").output();
-    let text = output.map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
-    let text = text.unwrap_or_default();
+    let text = first_words(cli, VERSION_WAIT).unwrap_or_default();
     text.split_whitespace().last().unwrap_or_default().to_string()
+}
+
+/// What `<cli> --version` prints, or `None` when it does not start or does not end in time.
+///
+/// In a thread of its own, because starting a program returns only when macOS has let it start,
+/// and it can hold one whose signature it does not like for good. Such a thread is left behind.
+fn first_words(cli: &Path, wait: Duration) -> Option<String> {
+    let (answer, answered) = mpsc::channel();
+    let mut asked = command(cli);
+    std::thread::spawn(move || answer.send(asked.arg("--version").output()));
+    let output = answered.recv_timeout(wait).ok()?.ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Whether two programs were built from other code. Those without an id count as the same.
+fn is_other_build(one: &Path, other: &Path) -> bool {
+    let ids = build_id(one).zip(build_id(other));
+    ids.is_some_and(|(one, other)| one != other)
 }
 
 /// `0.1.0` as numbers to compare; what is not a number counts as 0.
@@ -135,32 +154,40 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_does_not_answer_is_not_waited_for() {
+        let home = temp_dir("silent");
+        let cli = home.join("argus");
+        make_script(&cli, "sleep 5; echo argus 1.2.3");
+        assert_eq!(first_words(&cli, Duration::from_millis(50)), None);
+        make_script(&cli, "echo argus 1.2.3");
+        assert_eq!(version_of(&cli), "1.2.3");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn another_build_is_noticed_and_another_signature_is_not() {
         let home = temp_dir("build");
-        let (helper, installed) = (
-            home.join("Argus.app/Contents/Helpers/argus"),
-            home.join(".local/bin/argus"),
-        );
+        let (helper, installed) = (home.join("helper"), home.join("installed"));
         make_executable(&helper);
         make_executable(&installed);
-        let other_build = || {
-            let exe = home.join("Argus.app/Contents/MacOS/Argus");
-            Engine::find(&exe, Some(&home)).unwrap().other_build
-        };
-        assert!(!other_build(), "no id to compare");
+        assert!(!is_other_build(&installed, &helper), "no id to compare");
 
-        // Two builds: this test, and the same with another id.
+        // Two builds: this test, and the same with another id. They are only read: macOS can hold a
+        // program that was changed after it was signed for good when it is started.
         let build = std::env::current_exe().unwrap();
         let id = build_id(&build).expect("the linker gives an id");
         let mut bytes = std::fs::read(&build).unwrap();
         std::fs::write(&helper, &bytes).unwrap();
         bytes.push(0);
         std::fs::write(&installed, &bytes).unwrap();
-        assert!(!other_build(), "only bytes after the code differ, as with a signature");
+        assert!(
+            !is_other_build(&installed, &helper),
+            "only bytes after the code differ, as with a signature"
+        );
         let at = bytes.windows(16).position(|part| part == id).unwrap();
         bytes[at] ^= 1;
         std::fs::write(&installed, &bytes).unwrap();
-        assert!(other_build());
+        assert!(is_other_build(&installed, &helper));
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -78,10 +78,12 @@
 //! | `projects/review.rs` | `ReviewView` |
 //! | `projects/lanes.rs` | `compute_graph(&[Commit]) -> Vec<GraphRow>` (algorithm, no view) |
 //!
-//! Around them: `shell.rs` (the window), `sidebar.rs`, `search.rs` (⌘K), `parts.rs` and
-//! `widgets.rs` (what pages are built of), `reader.rs` (the header over a conversation), `chat.rs`,
-//! `items.rs` and `composer.rs` (every conversation), `charts.rs`, `icons.rs`.
+//! Around them: `shell.rs` (the window), `sidebar.rs`, `search.rs` (⌘K) and `ask.rs` (its tab "Ask the
+//! code"), `parts.rs` and `widgets.rs` (what pages are built of), `reader.rs` (the header over a
+//! conversation), `chat.rs`, `items.rs` and `composer.rs` (every conversation), `charts.rs`,
+//! `icons.rs`.
 
+pub mod ask;
 pub mod board;
 pub mod cache;
 pub mod charts;

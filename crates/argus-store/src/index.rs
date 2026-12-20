@@ -1,9 +1,10 @@
 //! What the indexer writes and the resolver reads: files, symbols and the
-//! staged call, import and fact sites.
+//! staged call, import, fact and schema sites.
 
 use crate::nodes::{distinct, ID_CHUNK};
-use crate::values::{col_b, col_i, col_s, count, int, rows, st, strings, Prepared, Row};
-use anyhow::{anyhow, Result};
+use crate::values::{col_b, col_i, col_s, count, int, json_list, parse_json_list, rows, st, strings, Prepared, Row};
+use anyhow::{anyhow, Context, Result};
+use argus_core::schema::SchemaSite;
 use argus_core::{
     fact, service_id, CallSite, FactSite, FileInfo, FileRec, ImportSite, ParsedFile, ResolveInput, SymbolRec,
 };
@@ -11,7 +12,8 @@ use lbug::{Connection, Value};
 use std::collections::{HashMap, HashSet};
 
 /// Columns of a fact site, in the order [`fact_site`] expects them.
-const FACT_COLS: &str = "x.id, x.symbol_id, x.file_path, x.kind, x.key, x.detail, x.line, x.end_line, x.literal";
+const FACT_COLS: &str = "x.id, x.symbol_id, x.file_path, x.kind, x.key, x.detail, x.line, x.end_line, x.literal, \
+     x.target";
 
 fn fact_site(r: &Row) -> FactSite {
     FactSite {
@@ -24,7 +26,37 @@ fn fact_site(r: &Row) -> FactSite {
         line: col_i(r, 6),
         end_line: col_i(r, 7),
         literal: col_b(r, 8),
+        target: col_s(r, 9),
     }
+}
+
+/// Columns of a schema site, in the order [`schema_site`] expects them.
+const SCHEMA_COLS: &str = "x.id, x.symbol_id, x.file_path, x.line, x.end_line, x.seq, x.source, x.certain, x.step, \
+     x.after, x.op";
+
+/// A statement that does not read is an error: left out, the tables would come
+/// out as if nobody had written it.
+fn schema_site(r: &Row) -> Result<SchemaSite> {
+    let file_path = col_s(r, 2);
+    let damaged = || {
+        format!(
+            "what the graph holds about the database in {file_path} cannot be read; `argus index --force` reads the \
+             file again"
+        )
+    };
+    Ok(SchemaSite {
+        id: col_s(r, 0),
+        symbol_id: col_s(r, 1),
+        line: col_i(r, 3),
+        end_line: col_i(r, 4),
+        seq: col_i(r, 5),
+        source: serde_json::from_str(&col_s(r, 6)).with_context(damaged)?,
+        certain: col_b(r, 7),
+        step: col_s(r, 8),
+        after: parse_json_list(&col_s(r, 9)),
+        op: serde_json::from_str(&col_s(r, 10)).with_context(damaged)?,
+        file_path,
+    })
 }
 
 /// Source order: by file, then line, with the id as the last word so the order is total.
@@ -91,6 +123,7 @@ pub(crate) fn delete_files(conn: &Connection, paths: &[String], keep_service: Op
         "UNWIND $paths AS p MATCH (c:CallSite) WHERE c.file_path = p DELETE c;",
         "UNWIND $paths AS p MATCH (i:ImportSite) WHERE i.file_path = p DELETE i;",
         "UNWIND $paths AS p MATCH (x:FactSite) WHERE x.file_path = p DELETE x;",
+        "UNWIND $paths AS p MATCH (x:SchemaSite) WHERE x.file_path = p DELETE x;",
         "UNWIND $paths AS p MATCH (f:File) WHERE f.path = p DETACH DELETE f;",
     ] {
         rows(conn, q, p())?;
@@ -137,6 +170,7 @@ pub(crate) struct FileWriter<'c, 'db> {
     call: Prepared<'c, 'db>,
     import: Prepared<'c, 'db>,
     fact: Prepared<'c, 'db>,
+    schema: Prepared<'c, 'db>,
 }
 
 impl<'c, 'db> FileWriter<'c, 'db> {
@@ -166,7 +200,11 @@ impl<'c, 'db> FileWriter<'c, 'db> {
             import: prepare("CREATE (:ImportSite {id:$id, file_path:$fp, module:$m, name:$n, alias:$a});")?,
             fact: prepare(
                 "CREATE (:FactSite {id:$id, symbol_id:$sym, file_path:$fp, kind:$kind, key:$key, detail:$detail, \
-                 line:$line, end_line:$el, literal:$lit});",
+                 line:$line, end_line:$el, literal:$lit, target:$target});",
+            )?,
+            schema: prepare(
+                "CREATE (:SchemaSite {id:$id, symbol_id:$sym, file_path:$fp, line:$line, end_line:$el, seq:$seq, \
+                 source:$source, certain:$certain, step:$step, after:$after, op:$op});",
             )?,
         })
     }
@@ -237,6 +275,23 @@ impl<'c, 'db> FileWriter<'c, 'db> {
                 ("line", int(f.line)),
                 ("el", int(f.end_line)),
                 ("lit", Value::Bool(f.literal)),
+                ("target", st(&f.target)),
+            ])?;
+        }
+        seen.clear();
+        for s in parsed.schema.iter().filter(|s| seen.insert(s.id.as_str())) {
+            self.schema.run(vec![
+                ("id", st(&s.id)),
+                ("sym", st(&s.symbol_id)),
+                ("fp", st(&s.file_path)),
+                ("line", int(s.line)),
+                ("el", int(s.end_line)),
+                ("seq", int(s.seq)),
+                ("source", st(&serde_json::to_string(&s.source)?)),
+                ("certain", Value::Bool(s.certain)),
+                ("step", st(&s.step)),
+                ("after", st(&json_list(&s.after))),
+                ("op", st(&serde_json::to_string(&s.op)?)),
             ])?;
         }
         Ok(())
@@ -392,6 +447,7 @@ pub(crate) fn load_resolve_input(conn: &Connection) -> Result<ResolveInput> {
     }
     let facts = rows(conn, &format!("MATCH (x:FactSite) RETURN {FACT_COLS};"), vec![])?;
     input.facts = facts.iter().map(fact_site).collect();
+    input.schema = schema_sites(conn)?;
     input.files.sort_by(|a, b| a.path.cmp(&b.path));
     input
         .symbols
@@ -404,6 +460,14 @@ pub(crate) fn load_resolve_input(conn: &Connection) -> Result<ResolveInput> {
     });
     sort_facts(&mut input.facts);
     Ok(input)
+}
+
+/// Every statement about a database, in the order of the files.
+pub(crate) fn schema_sites(conn: &Connection) -> Result<Vec<SchemaSite>> {
+    let found = rows(conn, &format!("MATCH (x:SchemaSite) RETURN {SCHEMA_COLS};"), vec![])?;
+    let mut sites = found.iter().map(schema_site).collect::<Result<Vec<_>>>()?;
+    sites.sort_by(|a, b| (&a.file_path, a.seq, &a.id).cmp(&(&b.file_path, b.seq, &b.id)));
+    Ok(sites)
 }
 
 /// Fact sites of one kind attached to the given symbols, in source order.

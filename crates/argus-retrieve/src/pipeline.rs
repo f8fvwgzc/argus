@@ -2,10 +2,11 @@
 //! that calls both the indexer and the resolver.
 
 use anyhow::{Context, Result};
-use argus_core::{EdgeStats, ParsedFile};
+use argus_core::{AppRecord, EdgeStats, ParsedFile};
 use argus_index::ScannedFile;
 use argus_store::GraphStore;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::Metadata;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub struct IndexOptions {
     /// 0 = the root is one service, 1 = each top-level directory is a service.
     pub service_depth: usize,
-    /// Resolve edges even when no file changed (after a resolver upgrade).
+    /// Read every file again and make all edges again, even when nothing changed.
     pub force_resolve: bool,
 }
 
@@ -75,10 +76,11 @@ pub fn index_repo_with(
 ) -> Result<IndexReport> {
     let started = Instant::now();
     let now = unix_now();
+    let whole = store.last_run()?.is_none_or(|r| r.status == FINISHED);
     let run = store.begin_run(now)?;
-    let result = index_inner(store, root, opts, now, writing);
+    let result = index_inner(store, root, opts, whole, now, writing);
     let (status, changed) = match &result {
-        Ok(r) => ("ok", (r.indexed + r.removed) as i64),
+        Ok(r) => (FINISHED, (r.indexed + r.removed) as i64),
         Err(_) => ("failed", 0),
     };
     // The run record must not hide the real error.
@@ -92,10 +94,16 @@ pub fn index_repo_with(
     Ok(report)
 }
 
+/// The status of a run that stored everything it found.
+const FINISHED: &str = "ok";
+
+/// `whole` is false when the run before this one was stopped or failed: all files
+/// can be stored then, and the edges of some of them not.
 fn index_inner(
     store: &dyn GraphStore,
     root: &Path,
     opts: &IndexOptions,
+    whole: bool,
     now: i64,
     writing: &dyn Fn(bool),
 ) -> Result<IndexReport> {
@@ -107,6 +115,9 @@ fn index_inner(
 
     let scanned = argus_index::scan(&root, opts.service_depth)?;
     let known = store.file_hashes()?;
+    // A file is read again when it changed, and also once when this Argus takes
+    // something else out of files or makes other edges than the one that stored it.
+    let current = !opts.force_resolve && made_with_these_rules(store);
     let mut report = IndexReport {
         commit: commit.clone(),
         ..IndexReport::default()
@@ -119,39 +130,53 @@ fn index_inner(
     drop(seen);
 
     let mut changed: Vec<ScannedFile> = Vec::new();
+    // The files that end up with nothing in the graph, and what they held.
+    let mut unread: BTreeMap<String, String> = BTreeMap::new();
     for f in scanned {
         match argus_index::hash_file(&f.abs_path) {
-            Ok((_, hash)) if known.get(&f.rel_path).is_some_and(|(_, h)| *h == hash) => report.unchanged += 1,
-            Ok(_) => changed.push(f),
-            Err(e) => report.failed.push((f.rel_path.clone(), e.to_string())),
+            Ok((_, hash)) if current && known.get(&f.rel_path).is_some_and(|(_, h)| *h == hash) => {
+                report.unchanged += 1
+            }
+            Ok((_, hash)) => {
+                unread.insert(f.rel_path.clone(), hash);
+                changed.push(f);
+            }
+            Err(e) => {
+                unread.insert(f.rel_path.clone(), String::new());
+                report.failed.push((f.rel_path.clone(), e.to_string()));
+            }
         }
     }
 
-    let results = argus_index::parse_many(&changed);
-    let writes = !removed.is_empty() || results.iter().any(|(_, r)| r.is_ok());
-    if writes {
-        writing(true);
-    }
-    report.removed = removed.len();
-    let mut outdated = removed;
     let mut parsed: Vec<ParsedFile> = Vec::new();
-    for (path, result) in results {
+    for (path, result) in argus_index::parse_many(&changed) {
         match result {
             Ok(p) => {
-                if known.contains_key(&path) {
-                    outdated.push(path);
-                }
+                unread.remove(&path);
                 parsed.push(p);
             }
             Err(e) => report.failed.push((path, e.to_string())),
         }
     }
+    // What is stored of a changed file is no longer in it, also when the file as
+    // it is now cannot be parsed.
+    report.removed = removed.len();
+    let mut outdated = removed;
+    let changed = changed.into_iter().map(|f| f.rel_path);
+    outdated.extend(changed.filter(|path| known.contains_key(path)));
+    let writes = !outdated.is_empty() || !parsed.is_empty();
+    if writes {
+        writing(true);
+    }
     store.delete_files(&outdated)?;
     store.insert_parsed_bulk(&parsed, &commit, now)?;
     report.indexed = parsed.len();
 
-    if report.indexed + report.removed > 0 || opts.force_resolve {
+    if writes || !current || !whole {
         report.stats = Some(resolve_edges(store, &commit, now)?);
+        if !current {
+            note(store, RULES_RECORD, rules(), now);
+        }
         if writes {
             writing(false);
         }
@@ -160,7 +185,55 @@ fn index_inner(
             report.warnings.push(format!("graph views not refreshed: {e}"));
         }
     }
+    if unread != files_not_read(store) {
+        note(store, UNREAD_RECORD, serde_json::to_string(&unread)?, now);
+    }
     Ok(report)
+}
+
+/// The record that says which rules the stored graph was made with.
+const RULES_RECORD: (&str, &str) = ("graph", "rules");
+
+fn rules() -> String {
+    format!(
+        "{{\"index\":{},\"resolve\":{}}}",
+        argus_index::RULES,
+        argus_resolve::RULES
+    )
+}
+
+fn made_with_these_rules(store: &dyn GraphStore) -> bool {
+    let (kind, id) = RULES_RECORD;
+    // A store without records cannot say it, and must not index everything each time.
+    store
+        .get_record(kind, id)
+        .map_or(true, |r| r.is_some_and(|r| r.data == rules()))
+}
+
+/// The record of the files the last run found and took nothing out of (no
+/// permission, a language that is not read): path -> hash, "" for one that could
+/// not be opened.
+const UNREAD_RECORD: (&str, &str) = ("graph", "unread");
+
+fn files_not_read(store: &dyn GraphStore) -> BTreeMap<String, String> {
+    let (kind, id) = UNREAD_RECORD;
+    let record = store.get_record(kind, id).ok().flatten();
+    record
+        .and_then(|r| serde_json::from_str(&r.data).ok())
+        .unwrap_or_default()
+}
+
+/// Written after the edges, so a run that was stopped is done again. A failure
+/// costs one more full run, or a graph that is not called current, and nothing else.
+fn note(store: &dyn GraphStore, (kind, id): (&str, &str), data: String, now: i64) {
+    let _ = store.put_records(&[AppRecord {
+        kind: kind.to_string(),
+        id: id.to_string(),
+        owner: String::new(),
+        seq: 0,
+        updated_at: now,
+        data,
+    }]);
 }
 
 /// Rebuild every derived node and edge from the staged sites.
@@ -295,13 +368,56 @@ pub fn index_repo_fresh(store: &dyn GraphStore, root: &Path, opts: &IndexOptions
     Ok((report, fresh))
 }
 
+/// Whether the graph holds the files under `root` as they are now, for a reader
+/// that does not index: made by these rules in a run that came to its end, of the
+/// same files, and none that was changed since that run started and has other
+/// bytes than then. A file that was not touched since is not opened.
+pub fn is_current(store: &dyn GraphStore, root: &Path) -> Result<bool> {
+    let run = store.last_run()?.filter(|r| r.status == FINISHED);
+    let Some(run) = run.filter(|_| made_with_these_rules(store)) else {
+        return Ok(false);
+    };
+    let started = run.started_at.max(0) as u64;
+    let known = store.file_hashes()?;
+    let unread = files_not_read(store);
+    let mut held = 0;
+    // The depth only names the service of a file.
+    for f in argus_index::scan(root, 1)? {
+        let stored = known.get(&f.rel_path).map(|(_, hash)| hash);
+        held += usize::from(stored.is_some());
+        // Neither stored nor known to give nothing: new, however old it looks.
+        let Some(then) = unread.get(&f.rel_path).or(stored) else {
+            return Ok(false);
+        };
+        let touched = std::fs::metadata(&f.abs_path).map_or(true, |m| placed(&m) / 1000 >= started);
+        if touched && argus_index::hash_file(&f.abs_path).map_or(String::new(), |(_, now)| now) != *then {
+            return Ok(false);
+        }
+    }
+    Ok(held == known.len())
+}
+
 fn modified(path: &Path) -> u64 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    std::fs::metadata(path).map_or(0, |m| written(&m))
+}
+
+/// When a file was written, in milliseconds.
+fn written(m: &Metadata) -> u64 {
+    let at = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    at.map_or(0, |d| d.as_millis() as u64)
+}
+
+/// When a file was written, or put in its place: `mv`, `cp -p` and an unpacked
+/// archive keep the time of an older write.
+#[cfg(unix)]
+fn placed(m: &Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    written(m).max(m.ctime().max(0) as u64 * 1000)
+}
+
+#[cfg(not(unix))]
+fn placed(m: &Metadata) -> u64 {
+    written(m)
 }
 
 /// Re-index when the working tree changed since the last check. Inside git

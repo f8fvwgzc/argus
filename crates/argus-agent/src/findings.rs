@@ -169,7 +169,13 @@ pub(crate) fn check(
         fix: cut(args.maybe_text("fix").unwrap_or_default().trim(), MAX_BODY_CHARS),
         state: FindingState::Open,
         reason: String::new(),
+        claims: None,
     })
+}
+
+/// The `challenge` of a call, as it is kept.
+pub(crate) fn challenge(args: &Args) -> String {
+    cut(args.maybe_text("challenge").unwrap_or_default().trim(), MAX_BODY_CHARS)
 }
 
 /// Apply `update_finding`. What the user decided stays decided.

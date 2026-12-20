@@ -325,6 +325,88 @@ before v0.0.2), how much in Codex's background sessions (`tokens_sent_background
 the start of the earliest of them (`since`). A session recorded by v0.0.2 has its packs
 counted as added, from its ledger, and never as already known, no room or too large.
 
+## Recorded profiles: where the time goes
+
+A profiler writes down what a program was doing, some hundred times a second. The usual picture
+of it is a flame graph. Argus can keep such a recording, tie its functions to the code graph and,
+when you ask Codex to make something faster, tell it which functions held the time. This is there
+for right answers (change the function that costs the time, not the one that looks slow). No
+saving of tokens is claimed for it, and none is measured.
+
+### Record and import
+
+Argus never starts a program to record it. You record, with the profiler of your language, and
+give Argus the file:
+
+| Language | Record | File |
+|---|---|---|
+| Node, Deno, Chrome | `node --cpu-prof app.js` | `*.cpuprofile` |
+| Go | `go test -cpuprofile cpu.out -bench .` | pprof |
+| Rust, C, C++ | `samply record --save-only --unstable-presymbolicate -o run.json.gz target/release/app` (built with `debug = true`) | `run.json.gz`; samply writes the names beside it, in `run.json.syms.json`, and Argus reads them from there |
+| Python | `py-spy record --format speedscope -o run.speedscope.json -- python app.py`, or `--format raw` | speedscope, or folded stacks |
+| Others | anything that writes folded stacks (`a;b;c 12` per line), speedscope, pprof or the format of the Firefox Profiler, plain or gzip | |
+
+```bash
+argus profile import run.cpuprofile --title "import of 10,000 orders"
+argus profile list                # the profiles of this folder
+argus profile show [ID] [--json]  # the text Codex would get, or why it would get none
+argus profile delete ID
+```
+
+The folder is the git repository of the current directory; `--path DIR` names another one. The
+commands need the running daemon: it reads the file and keeps the profile. `import` prints how much
+of the time is in the code of the folder and how much of that could be tied to a function. A name
+that fits several functions is tied to none. An `ID` can be shortened to its start.
+
+A file has at most 64 MB, also when it is unpacked. Many formats do not say when they were recorded
+(folded stacks, speedscope, a `.cpuprofile`); then the time the file was last written is taken, and
+the list and the text say so.
+
+### What Codex gets, and when
+
+The setting is `profile_notes`: `off`, `shadow` (the default), `trial` or `on`. In `shadow` the text
+is worked out and counted, and the request goes out byte for byte as without it. `trial` sends it to
+half of the messages, by a coin. The text has at most 400 tokens: up to five functions with file,
+lines, their share of the time, the hottest line and the function that calls them, and the source of
+the first one when it is short. The time of library code a function calls itself is counted with that
+function.
+
+It is sent only when all of this holds (in brackets, what is counted when it does not):
+
+- the newest typed message is about speed, memory or the cost of running (English words only, no
+  model: "too slow", "reduce memory usage", but not "a quick fix" or "the profile of a user"). Other
+  messages are not looked at;
+- "Add graph context" is on, the folder has a graph, and it is no background request of Codex, as for
+  every pack;
+- the folder has a profile (`no_profile`) that is at most 30 days old (`too_old`) and has at least 200
+  samples (`few_samples`);
+- some of the time is in the folder's own code (`no_own_code`), at most 30% of all has no function name
+  (`no_names`), at least half of the own time is tied to functions of the graph (`not_tied`), and one of
+  them holds at least 3% of all (`all_small`);
+- the text of the functions that hold at least half of that time is the one that was measured. When
+  more than half of it is known to have changed, that is said (`changed`); when the files were only
+  written after the recording, as a checkout does, it is not known (`written_since`). A function that
+  changed since is named as changed or left out, never given as if it were the measured one;
+- it was not told before in this conversation, unless a compaction took that away (`said_before`);
+- it fits into 400 tokens (`too_long`), and there is room for it, by the rules for packs: at most 6 in a
+  conversation, within `pack_conversation_budget` (`limit`, `no_room`). It comes out of the pack's own
+  budget and stands before the code the pack shows; when the message names no code it goes alone;
+- it was ready within 50 ms (`slow`), and nothing failed (`failed`).
+
+With several profiles the newest recording that holds is used. Like a pack, the text is decided once
+and then repeated byte for byte: after a restart, after the profile is deleted and after the code
+changed. A held-out conversation never gets it, and it is counted there.
+
+The counts are in the Tests pane of the page, in `argus report` and in `profile_notes` of the status:
+messages about speed, how many got the text or would have got it, its tokens, the reasons for
+silence, and the time the reads took. A text that would have been sent is counted once in a
+conversation, also after a restart. Runs of `argus ab` are not in them.
+
+What it cannot know: it is one recording of one run, on the computer and with the input of that run.
+The text says so, and asks to measure again with the same command after a change. Sampling misses
+short calls, and waiting (a database, the network) is in the recording only when the profiler
+records waiting.
+
 ## Codex's background requests
 
 Codex makes requests that no one works in: the approval reviewer, `/review`, task titles
@@ -927,7 +1009,20 @@ In the usage log (`usage.lbug` in the data directory), one record per conversati
 - in the same ledger, the whole text of each enhanced request as it was sent, with what
   was typed in it, so that a restart sends the same bytes; a copy of a conversation keeps
   those of the history it shares;
-- two token totals: tokens not sent and tokens added, summed over every request.
+- two token totals: tokens not sent and tokens added, summed over every request;
+- the counts of `profile_notes` (messages, tokens, reasons, microseconds).
+
+In the same file, for each profile you import, two records of together at most 2 MB: the title, the
+name of the file (without its folder), its format, when it was recorded and imported, the
+functions with their shares, paths inside the repository and lines, the text of the hottest lines
+(at most 300 characters each), the source of the first function when it is short, a hash of each
+function, and the tree of calls for the flame graph. When that is more than 2 MB, the smallest calls
+are joined under their caller, and the profile says how many. The newest 20 of a folder are kept,
+under the path of that folder, as the projects and the graphs are. Not stored: the file itself, any
+other absolute path (a path is cut to its last part), the arguments and environment of the program,
+the name of the computer, and the title inside the file, which is often the command line. A name is
+taken as the program gives it, so a program that puts a secret into the name of a function puts it
+into the profile.
 
 In `daemon.json`: the folders and the settings below, including demotions and their
 dates; `daemon.json.unreadable` only when the file could not be read. In `serve.log`: one
@@ -956,6 +1051,11 @@ never stored or logged. `argus ab` writes its own files in its work dir; see `do
 | `GET /argus/api/sessions/<thread-id>/requests` | The traces of one conversation, oldest first: per request its status, whether it was retried, the usage, the tokens Argus added and removed, and its three largest new tool outputs (command cut to 120 characters, tokens, whether Argus shortened it; no output text). Keyed by Codex's `thread-id` header, else the `prompt_cache_key`; the last 500 requests of the last 200 conversations, in memory |
 | `POST /argus/api/import-history` | Reads the token counts of past Codex sessions, leaving out Codex's background threads |
 | `GET /argus/api/browse` | Folders under a path, for the folder picker |
+| `GET /argus/api/profiles?repo=<folder>` | The profiles of a folder, the newest recording first; without `repo` those of every folder. Each with its `id`, `repo`, title, format, times, samples, the share of the time in the folder's own code (`own_share`), how much of that is tied to functions (`tied_share`), and notes |
+| `GET /argus/api/profiles/<id>?width=1200` | The flame graph: `boxes` (at most 4,000, the widest; each with the index of its function, `depth`, `x`, `width` in the units of `width`, own and total weight and the box it stands on), `functions` (name, where the code is from, path and line), and `symbols`, the measured functions compared with the code of now (`change`: `same`, `maybe`, `changed`, `gone` or `unknown`). `repo` names another checkout of the same project to compare with |
+| `GET /argus/api/profiles/<id>/hot`, `GET /argus/api/profiles/hot?repo=<folder>` | `text`, the very text Codex gets, and its `tokens`; or `reason`, one sentence, and `reason_key`. Without an id: what a message about speed would get in this folder now |
+| `POST /argus/api/profiles/import` | `{"path", "repo", "title"}`: reads the file at the absolute `path` on this computer. `repo` must be a git repository or a folder Argus has a graph of. Only from this computer |
+| `DELETE /argus/api/profiles/<id>` | Deletes a profile. Only from this computer |
 | `POST`/`DELETE /argus/api/repos` | Adds or removes a folder |
 
 A request whose `Host` is not a loopback name or the configured host is refused, and so
@@ -1035,6 +1135,7 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
 | `auto_index` | Index a git repository the first time | `true` | A git repository inside the workspace is indexed the first time the agent works in it in a conversation someone works in: never for one of Codex's background requests, and never a folder Codex keeps for itself (a `.git` with Codex's `codex-baseline-version` marker, or any folder inside `<CODEX_HOME>` such as `memories`, `memories_v2`, `.tmp/plugins` and `vendor_imports/skills`, except `<CODEX_HOME>/worktrees`, where the desktop app checks out your own repositories), which is not indexed even when added on the page and is dropped from the saved list when the daemon starts |
 | `holdout_share` | Does Argus save?, Share held out | `0` | The share of new conversations that go out without Argus's shortened outputs, packs and notes, from 0 to 1; any other value is 0. See "Holdout" |
 | `working_map` | Tests, Map after a compaction | `"shadow"` | `"off"`, `"shadow"` (Measure: counted, not sent), `"trial"` (Test: sent after half of the compactions) or `"on"`; any other value is refused. See "The two tests" |
+| `profile_notes` | Tests, Where the time goes | `"shadow"` | `"off"`, `"shadow"` (Measure: counted, not sent), `"trial"` (Test: sent to half of the messages about speed) or `"on"`; any other value is refused. See "Recorded profiles" |
 | `batch_reads` | Tests, Read several things in one step | `"off"` | `"off"`, `"trial"` (Test: sent in half of the new conversations) or `"on"`; any other value is refused, except `"shadow"`, which is `"off"`: there is nothing to count without sending the line. See "The two tests" |
 | `router_apply` | Lower the reasoning effort when the router recommends it | `"off"` | `"off"`, `"low-only"` or `"low-and-medium"`; any other value is refused. See "Lowering the reasoning effort" |
 | `ab_arm` | - | `""` | The arm of a running `argus ab` (`"on"` or `"off"`); set by `argus ab` and never read from the file. See "Holdout" |

@@ -15,6 +15,7 @@
 //!   own text; a working map in it may name the last two test commands).
 
 use crate::notes::{self, Asked, Trial, Window};
+use crate::profiles::{self, Import, Profiles, Shelf, Why};
 use crate::responses::{
     background_label, client_hashes, compaction_request, inspect, opening, spawned_agent, transform, OutputFact, Seen,
     Usage, UsageScanner, SUBAGENT_HEADER, TURN_METADATA_HEADER,
@@ -22,7 +23,9 @@ use crate::responses::{
 use crate::rules::{
     CohortStats, Mode, RuleId, RuleKind, RuleModes, RuleStats, DEMOTE_ABOVE, HEALTHY_BELOW, MIN_JUDGED,
 };
-use crate::session::{shared_start, CauseCount, Graph, Ledger, Options, PrefixStats, Saved, SentItems, Session};
+use crate::session::{
+    shared_start, CauseCount, Graph, Ledger, Options, PrefixStats, ProfileNotes, Saved, SentItems, Session,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use argus_core::{content_hash, outcome, stable_id, Level, UsageRecord};
 use argus_retrieve::{unix_now, IndexOptions};
@@ -48,6 +51,12 @@ const MCP_INDEX_WAIT: Duration = Duration::from_secs(20);
 /// How long a graph tool call waits for the folder's graph while other calls
 /// and requests use it, before it answers that the graph is busy.
 const MCP_LOCK_WAIT: Duration = Duration::from_secs(20);
+/// How long a question of the app or the command line waits for a folder that
+/// is being indexed or is busy. Shorter than a tool call: a person is told, and
+/// asks again.
+const ASK_WAIT: Duration = Duration::from_secs(5);
+/// The longest body of a call to the API that is read.
+const API_BODY: usize = 1024 * 1024;
 /// The longest a request someone typed waits for a folder's graph to be
 /// whole again after a change (see `argus_mcp::Server::rebuilding`), before
 /// it is sent without new graph context.
@@ -124,6 +133,9 @@ pub struct Config {
     /// How long the graph may be read for one working map: what was not read
     /// by then is left out of it (see [`crate::notes`]).
     pub map_time: Duration,
+    /// How long a request waits for what a recorded profile says (see
+    /// [`crate::profiles`]): after that it goes without.
+    pub profile_time: Duration,
 }
 
 impl Config {
@@ -140,6 +152,7 @@ impl Config {
             untouched_copies: true,
             refresh_wait: Duration::from_secs(3),
             map_time: notes::MAP_TIME,
+            profile_time: profiles::PROFILE_TIME,
         }
     }
 }
@@ -196,6 +209,9 @@ pub struct Settings {
     /// The line that asks to read several things in one step. It says nothing
     /// until it is sent, so `shadow` is read as `off`.
     pub batch_reads: Trial,
+    /// Where the time goes, from a recorded profile, for a message about speed
+    /// (see [`crate::profiles`]). Worked out and counted by default, not sent.
+    pub profile_notes: Trial,
 }
 
 /// Which router recommendations are applied to the reasoning effort.
@@ -283,6 +299,7 @@ impl Default for Settings {
             enhance_prompts: true,
             working_map: o.working_map,
             batch_reads: Trial::Off,
+            profile_notes: o.profile_notes,
         }
     }
 }
@@ -309,9 +326,10 @@ struct SettingsPatch {
     enhance_prompts: Option<bool>,
     /// Request only: lift the demotion of this rule.
     clear_demotion: Option<String>,
-    /// Read by [`map_word`] and [`batch_word`].
+    /// Read by [`counted_word`] and [`batch_word`].
     working_map: Option<Value>,
     batch_reads: Option<Value>,
+    profile_notes: Option<Value>,
 }
 
 /// The value of a test setting: one of `words`, or the name of another
@@ -338,10 +356,10 @@ fn trial_name(t: Trial) -> &'static str {
     }
 }
 
-/// The value of `working_map`.
-fn map_word(value: Option<&Value>) -> Result<Option<Trial>> {
-    let words = [Trial::Off, Trial::Shadow, Trial::Trial, Trial::On];
-    trial_word("working_map", &words, value)
+/// The value of a setting that can be counted without being sent:
+/// `working_map` and `profile_notes`.
+fn counted_word(key: &str, value: Option<&Value>) -> Result<Option<Trial>> {
+    trial_word(key, &[Trial::Off, Trial::Shadow, Trial::Trial, Trial::On], value)
 }
 
 /// The value of `batch_reads`, which has nothing to count without sending it:
@@ -392,8 +410,10 @@ impl TryFrom<SettingsPatch> for Settings {
         s.rule_since = p.rule_since.unwrap_or_default();
         s.router_apply = p.router_apply.unwrap_or_default();
         // A word a newer version wrote must not cost the other settings.
-        let map = map_word(p.working_map.as_ref()).ok().flatten();
+        let map = counted_word("working_map", p.working_map.as_ref()).ok().flatten();
         s.working_map = map.unwrap_or(s.working_map);
+        let profile = counted_word("profile_notes", p.profile_notes.as_ref()).ok().flatten();
+        s.profile_notes = profile.unwrap_or(s.profile_notes);
         let batch = batch_word(p.batch_reads.as_ref()).ok().flatten();
         s.batch_reads = batch.unwrap_or(s.batch_reads);
         Ok(s.synced())
@@ -476,8 +496,11 @@ impl Settings {
             self.ab_arm = v;
         }
         self.enhance_prompts = self.ab_arm.is_empty() || p.enhance_prompts.unwrap_or(self.enhance_prompts);
-        if let Some(v) = map_word(p.working_map.as_ref())? {
+        if let Some(v) = counted_word("working_map", p.working_map.as_ref())? {
             self.working_map = v;
+        }
+        if let Some(v) = counted_word("profile_notes", p.profile_notes.as_ref())? {
+            self.profile_notes = v;
         }
         if let Some(v) = batch_word(p.batch_reads.as_ref())? {
             self.batch_reads = v;
@@ -512,6 +535,7 @@ impl Settings {
             context_budget: self.context_budget,
             pack_conversation_budget: self.pack_conversation_budget,
             working_map: self.working_map,
+            profile_notes: self.profile_notes,
             ..Options::default()
         }
     }
@@ -732,6 +756,8 @@ struct MonitorJson {
     maps_added: u64,
     maps_would_add: u64,
     note_tokens: u64,
+    /// What recorded profiles had to say to its messages about speed.
+    profile_notes: ProfileNotes,
     /// One entry per compaction, the newest [`notes::WINDOWS_KEPT`].
     windows: Vec<Window>,
     /// The Argus version the conversation started with.
@@ -955,6 +981,8 @@ impl Conv {
         }
         windows.extend_from_slice(self.session.windows());
         windows.drain(..windows.len().saturating_sub(notes::WINDOWS_KEPT));
+        let mut profile_notes = base.profile_notes.clone();
+        profile_notes.add(&saved.profile_notes);
         MonitorJson {
             prefix: base.prefix.plus(prefix),
             raw_retries: self.raw_retries,
@@ -997,6 +1025,7 @@ impl Conv {
             maps_added: base.maps_added + saved.maps_added as u64,
             maps_would_add: base.maps_would_add + saved.maps_would_add as u64,
             note_tokens: base.note_tokens + saved.note_tokens as u64,
+            profile_notes,
             windows,
             version: base.version.clone(),
         }
@@ -1126,6 +1155,8 @@ pub struct Daemon {
     /// The proof of the status: (what it was made for, when by this daemon's
     /// clock, the answer).
     proof_cache: Mutex<Option<(String, i64, Value)>>,
+    /// The recorded profiles, also in the usage store.
+    profiles: Profiles,
     /// The desktop app's Projects API and its caches (no database).
     projects: argus_projects::Projects,
     board: argus_board::Board,
@@ -1138,6 +1169,23 @@ pub struct Daemon {
 /// A poisoned lock means another request panicked; its data is still the best there is.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The JSON of a request's body; null when there is none. A body that is too
+/// long or broken is said to be that: read in part, it would look like one
+/// that leaves something out.
+fn read_json(body: impl Read) -> Result<Value> {
+    let mut bytes = Vec::new();
+    body.take(API_BODY as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("the body could not be read to its end")?;
+    if bytes.len() > API_BODY {
+        bail!("the body is longer than {API_BODY} bytes, the most that is read");
+    }
+    if bytes.trim_ascii().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes).context("the body is not valid JSON")
 }
 
 /// The lock when nobody holds it (a poisoned one too), else `None`.
@@ -1915,8 +1963,22 @@ impl Daemon {
     pub fn open(cfg: Config) -> Result<Arc<Daemon>> {
         std::fs::create_dir_all(&cfg.data_dir).with_context(|| format!("cannot create {}", cfg.data_dir.display()))?;
         let providers = argus_providers::Providers::new(cfg.data_dir.clone());
-        let usage = Store::open(&cfg.data_dir.join("usage.lbug"))
-            .context("cannot open the usage log (is another Argus daemon running?)")?;
+        let usage = Store::open(&cfg.data_dir.join("usage.lbug")).map_err(|e| {
+            let hint = if argus_store::is_in_use(&e) {
+                " (is another Argus daemon running?)"
+            } else {
+                ""
+            };
+            e.context(format!("cannot open the usage log{hint}"))
+        })?;
+        if let Some(copy) = usage.damaged_log() {
+            eprintln!(
+                "argus: warning: Argus was stopped in the middle of a write to the usage log. What was written before is \
+                 there, that last write is not. A copy of the log as it was found is in {}.",
+                copy.display()
+            );
+        }
+        let profiles = Profiles::open(&usage);
         let (saved, settings_error) = load_saved(&cfg.data_dir);
         if let Err(e) = crate::enhance::Templates::write_defaults(&cfg.data_dir.join("prompts")) {
             eprintln!("argus: the prompt templates could not be written: {e}");
@@ -1954,6 +2016,7 @@ impl Daemon {
             compact_cache: Mutex::new(None),
             trim_cache: Mutex::new(None),
             proof_cache: Mutex::new(None),
+            profiles,
             projects: argus_projects::Projects::new(),
             board: argus_board::Board::new(),
             reviewer: argus_agent::Reviewer::new(),
@@ -2596,6 +2659,9 @@ impl Daemon {
         if !enhance && options.working_map != Trial::Off {
             options.working_map = Trial::Shadow;
         }
+        if !enhance && options.profile_notes != Trial::Off {
+            options.profile_notes = Trial::Shadow;
+        }
         // One of Codex's background requests, or a request of a background
         // session (a compaction's summary is not: it belongs to the
         // conversation). It never adds a folder to the graph, refreshes an
@@ -2711,6 +2777,9 @@ impl Daemon {
             options.family = c.carried.monitor.family.clone().unwrap_or_default();
             options.typed_by_person = !spawned;
             options.map_time = self.cfg.map_time;
+            if let Some(repo) = repo.as_ref().filter(|_| options.profile_notes != Trial::Off) {
+                options.profiles = self.shelf(&repo.root, self.cfg.profile_time);
+            }
             if c.record.task.is_empty() {
                 c.record.task = first.clone();
             }
@@ -4461,12 +4530,14 @@ impl Daemon {
         let mut would_add = 0u64;
         let (mut at_limit, mut at_limit_live, mut no_graph) = (0u64, 0u64, 0u64);
         let (mut unread_outputs, mut unread_tokens, mut tokens_seen) = (0u64, 0u64, 0u64);
+        let mut profile_notes = ProfileNotes::default();
         for r in records.iter().filter(|r| is_proxy_mode(&r.mode)) {
             let m = monitor_of(r);
             if r.mode != BACKGROUND_MODE && m.ab_arm.is_none() {
                 unread_outputs += m.unread_script_outputs;
                 unread_tokens += m.unread_script_tokens;
                 tokens_seen += m.output_tokens_seen;
+                profile_notes.add(&m.profile_notes);
             }
             if r.mode == "proxy-holdout" {
                 would_add += m.contexts_would_add;
@@ -4486,6 +4557,10 @@ impl Daemon {
             }
         }
         let background = background_totals(&records);
+        let (headline, detail) = profiles::in_words(&profile_notes, settings.profile_notes, settings.inject_context);
+        let mut profile_notes = json!(profile_notes);
+        profile_notes["headline"] = json!(headline);
+        profile_notes["detail"] = json!(detail);
 
         // Counted from the conversations live in this daemon, each change
         // once; not from the stored sessions.
@@ -4540,6 +4615,8 @@ impl Daemon {
                 "outputs": unread_outputs, "tokens": unread_tokens, "tool_output_tokens": tokens_seen,
                 "share": (tokens_seen > 0).then(|| unread_tokens as f64 / tokens_seen as f64),
             },
+            // What recorded profiles said to messages about speed, over the same sessions.
+            "profile_notes": profile_notes,
             "background": background,
             "guardian": guardian_totals(&records),
             "long_sessions": long_sessions,
@@ -4638,9 +4715,10 @@ impl Daemon {
         if let Some(why) = self.foreign(&request, false) {
             return respond_json(request, 403, &json!({ "error": why }));
         }
-        let mut text = String::new();
-        let _ = request.as_reader().take(1024 * 1024).read_to_string(&mut text);
-        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let body = match read_json(request.as_reader()) {
+            Ok(body) => body,
+            Err(e) => return respond_json(request, 400, &json!({ "error": format!("{e:#}") })),
+        };
         let path_arg = || body.get("path").and_then(Value::as_str).map(PathBuf::from);
         let result: Result<Value> = match (method, path) {
             (Method::Get, "status") => {
@@ -4710,6 +4788,9 @@ impl Daemon {
             (Method::Get, p) if trace_id(p).is_some() => {
                 Ok(self.requests_of(&percent_decode(trace_id(p).unwrap_or(""))))
             }
+            (Method::Post, "ask") => self.ask(&body),
+            (Method::Post, "schema") => self.schema(&body),
+            (Method::Get, "ask/forms") => Ok(json!({ "ok": true, "forms": argus_retrieve::ask::EXAMPLES })),
             (Method::Get, "usage/series") => self.usage_series(query),
             (Method::Get, p) if argus_projects::Projects::handles(p) => self.projects_api(p, query),
             (method, path) if argus_board::Board::handles(path) => {
@@ -4737,6 +4818,15 @@ impl Daemon {
                         local,
                     },
                 )
+            }
+            (method, path) if path == "profiles" || path.starts_with("profiles/") => {
+                self.profiles_api(&argus_projects::Call {
+                    method: method.as_str(),
+                    path,
+                    query,
+                    body: &body,
+                    local,
+                })
             }
             (method, path) if argus_providers::Providers::handles(path) => {
                 self.providers.handle(&argus_projects::Call {
@@ -4837,6 +4927,189 @@ impl Daemon {
         f(&self.projects, &ctx)
     }
 
+    /// The profiles a message in `root` may hear of.
+    fn shelf(&self, root: &Path, time: Duration) -> Shelf {
+        Shelf {
+            kept: self.profiles.of(&owner_of(root)),
+            now: self.now() * 1000,
+            time,
+        }
+    }
+
+    /// The recorded profiles: `GET profiles?repo=` (a list, without `repo` of
+    /// every folder), `POST profiles/import`, `GET profiles/hot?repo=` (what a
+    /// message about speed would hear now), `GET profiles/<id>[?width=]` (the
+    /// flame graph), `GET profiles/<id>/hot` and `DELETE profiles/<id>`. None
+    /// of them runs a command.
+    fn profiles_api(&self, call: &argus_projects::Call) -> Result<Value> {
+        let text = |key: &str| {
+            let given = call.body.get(key).and_then(Value::as_str).map(str::to_string);
+            let given = given.or_else(|| call.param(key)).map(|t| t.trim().to_string());
+            given.filter(|t| !t.is_empty())
+        };
+        let folder = || text("repo").map(|f| self.code_folder(&f)).transpose();
+        let parts: Vec<&str> = call.path.split('/').skip(1).collect();
+        match (call.method, &parts[..]) {
+            ("GET", []) => {
+                let owner = folder()?.map(|root| owner_of(&root));
+                let all = match &owner {
+                    Some(owner) => BTreeMap::from([(owner.clone(), self.profiles.of(owner))]),
+                    None => self.profiles.all(),
+                };
+                let heads = all.iter().flat_map(|(owner, list)| {
+                    list.iter().map(move |kept| {
+                        let mut head = kept.head();
+                        head["repo"] = json!(owner);
+                        head
+                    })
+                });
+                Ok(json!({ "repo": owner, "kept": profiles::KEPT, "profiles": heads.collect::<Vec<_>>() }))
+            }
+            ("POST", ["import"]) => {
+                call.only_local()?;
+                let file = text("path").ok_or_else(|| anyhow!("`path` is required: the file of the profile"))?;
+                if !Path::new(&file).is_absolute() {
+                    bail!("`path` must be absolute, got {file}");
+                }
+                let root = folder()?.ok_or_else(|| anyhow!("`repo` is required: the folder of the code"))?;
+                if self.holding(&root).is_none() && !root.join(".git").exists() {
+                    bail!(
+                        "{} is not a git repository and not a folder Argus has a graph of. Add it first.",
+                        root.display()
+                    );
+                }
+                let title = text("title");
+                let from = Import {
+                    file: Path::new(&file),
+                    title: title.as_deref(),
+                    root: &root,
+                    service_depth: guess_service_depth(&root),
+                    now: self.now() * 1000,
+                };
+                let (kept, dropped) = self.profiles.import(&self.usage, &owner_of(&root), &from)?;
+                Ok(json!({
+                    "profile": kept.head(),
+                    "dropped": dropped,
+                    "hot": self.profile_text(Some(&kept.id), Some(root))?,
+                }))
+            }
+            ("GET", ["hot"]) => {
+                let root = folder()?.ok_or_else(|| anyhow!("`repo` is required: the folder of the code"))?;
+                self.profile_text(None, Some(root))
+            }
+            ("GET", [id]) => {
+                let (owner, kept) = self.profiles.find(id)?;
+                let width = match text("width") {
+                    Some(w) => w.parse().ok().filter(|w| (100.0..=100_000.0).contains(w)),
+                    None => Some(1200.0),
+                };
+                let width = width.ok_or_else(|| anyhow!("`width` must be a number from 100 to 100000"))?;
+                let root = self.checkout(&owner, folder()?);
+                let draw = |code: Option<&Graph>| self.profiles.picture(&self.usage, &kept, width, code);
+                // Without a graph the functions stand as they were recorded.
+                self.with_graph(&root, |graph| draw(Some(graph)))
+                    .unwrap_or_else(|_| draw(None))
+            }
+            ("GET", [id, "hot"]) => self.profile_text(Some(id), folder()?),
+            ("DELETE", [id]) => {
+                call.only_local()?;
+                Ok(json!({ "deleted": self.profiles.delete(&self.usage, id)? }))
+            }
+            _ => bail!("no such endpoint"),
+        }
+    }
+
+    /// What Codex would hear in `root`, its main checkout without one: of the
+    /// profile `id`, else of the one a message about speed would hear of.
+    fn profile_text(&self, id: Option<&str>, root: Option<PathBuf>) -> Result<Value> {
+        let (kept, said) = match id {
+            Some(id) => {
+                let (owner, kept) = self.profiles.find(id)?;
+                let root = self.checkout(&owner, root);
+                let now = self.now() * 1000;
+                let said = self.with_graph(&root, |graph| kept.measured(graph.store, graph.root, now));
+                (Some(kept), said.and_then(|said| said))
+            }
+            None => {
+                let root = root.ok_or_else(|| anyhow!("`repo` is required: the folder of the code"))?;
+                let shelf = self.shelf(&root, ASK_WAIT);
+                let said = match shelf.kept.is_empty() {
+                    true => Err(Why::NoProfile),
+                    false => self
+                        .with_graph(&root, |graph| shelf.measured(graph))
+                        .and_then(|said| said),
+                };
+                let told = shelf.kept.iter().find(|k| said.as_ref().is_ok_and(|m| m.id == k.id));
+                (told.or(shelf.kept.first()).cloned(), said)
+            }
+        };
+        let mut answer = profiles::hot(kept.as_ref(), &said);
+        let settings = lock(&self.settings);
+        answer["profile_notes"] = json!(settings.profile_notes);
+        answer["packs"] = json!(settings.inject_context);
+        Ok(answer)
+    }
+
+    /// The folder of code that `folder` is in: the listed one, else its git
+    /// repository, else itself.
+    fn code_folder(&self, folder: &str) -> Result<PathBuf> {
+        let path = Path::new(folder);
+        if !path.is_absolute() {
+            bail!("`repo` must be an absolute path, got {folder}");
+        }
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("{folder} does not exist"))?;
+        if !self.allowed(&path) {
+            bail!("{} is outside the folders this daemon may index", path.display());
+        }
+        if let Some(repo) = self.holding(&path) {
+            return Ok(repo.root.clone());
+        }
+        // A repository that starts above the folders of this daemon is not taken.
+        let mut inside = path.ancestors().take_while(|d| self.allowed(d));
+        let repository = inside.find(|d| d.join(".git").exists());
+        Ok(repository.unwrap_or(&path).to_path_buf())
+    }
+
+    /// The checkout a profile of the project `owner` is compared with: the one
+    /// asked for when it is one of that project, else the main one.
+    fn checkout(&self, owner: &str, asked: Option<PathBuf>) -> PathBuf {
+        asked
+            .filter(|root| owner_of(root) == owner)
+            .unwrap_or_else(|| PathBuf::from(owner))
+    }
+
+    /// Run `f` with the graph of `root`, brought up to date as for a message.
+    fn with_graph<T>(&self, root: &Path, f: impl FnOnce(&Graph) -> T) -> Result<T, Why> {
+        let no = |why: &str| Err(Why::NoGraph(why.to_string()));
+        let Some(repo) = self.holding(root) else {
+            return no("Argus has no code graph of this folder. Add the folder to have it indexed.");
+        };
+        let started = Instant::now();
+        loop {
+            let Some(mut state) = lock_within(&repo.state, ASK_WAIT.saturating_sub(started.elapsed())) else {
+                return no("The code graph of this folder is busy. Ask again in a moment.");
+            };
+            match &mut *state {
+                RepoState::Ready(server) => {
+                    let _ = server.freshen();
+                    if !server.rebuilding() {
+                        let (store, root) = (server.store(), server.root());
+                        return Ok(f(&Graph { store, root }));
+                    }
+                }
+                RepoState::Indexing => {}
+                RepoState::Failed(_) => return no("This folder could not be indexed."),
+            }
+            drop(state);
+            if started.elapsed() >= ASK_WAIT {
+                return no("This folder is being indexed. Ask again in a moment.");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// End the Codex runs of the issue board and let no other start, for a
     /// process about to exit. At once without any, else within 5 s.
     pub fn end_runs(&self) {
@@ -4848,6 +5121,116 @@ impl Daemon {
         let range = query_value(query, "range").unwrap_or_else(|| "7d".to_string());
         let records = self.usage.list_usage(0)?;
         argus_projects::usage_series(&records, &range, self.now())
+    }
+}
+
+/// What the profiles of the project `root` is a checkout of are kept under.
+fn owner_of(root: &Path) -> String {
+    profiles::project_folder(root).to_string_lossy().into_owned()
+}
+
+const FOLDER_REQUIRED: &str = "`repo` is required: the folder the question is about";
+
+/// `why` of a refused question when no listed folder holds the one asked about.
+pub const ASK_UNKNOWN_FOLDER: &str = "unknown_folder";
+
+/// True for a submodule, which is a part of the checkout around it: its `.git`
+/// is a file that names `<.git of that>/modules/<name>`. The one of a worktree
+/// ends in `worktrees/<name>`, also when it is a worktree of a submodule.
+fn is_submodule(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(".git")).is_ok_and(|link| link.rfind("/modules/") > link.rfind("/worktrees/"))
+}
+
+impl Daemon {
+    /// `POST ask`: a question about the code of a listed folder, answered from
+    /// its graph by fixed forms ([`argus_retrieve::ask`]). The answer itself is
+    /// worked out after the folder is let go, so that the requests of a
+    /// conversation do not wait for it.
+    fn ask(&self, body: &Value) -> Result<Value> {
+        let text = |key: &str| {
+            body.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        text("repo").ok_or_else(|| anyhow!(FOLDER_REQUIRED))?;
+        let question = text("question").ok_or_else(|| anyhow!("`question` is required"))?;
+        let target = text("target").map(str::to_string);
+        let refused = |why: &str, reason: String| {
+            let mut no = json!(argus_retrieve::ask::refused(reason));
+            no["why"] = json!(why);
+            no
+        };
+        let mut answer = match self.reader_of(body)? {
+            Ok(reader) => match reader.ask(question, target)? {
+                Some(answer) => json!(answer),
+                None => refused("busy", argus_mcp::BEING_WRITTEN.to_string()),
+            },
+            Err((why, reason)) => refused(why, reason),
+        };
+        answer["ok"] = json!(true);
+        Ok(answer)
+    }
+
+    /// `POST schema`: what is known about the databases of a listed folder
+    /// ([`argus_retrieve::schema::Known`]), or why there is none, as `why` and
+    /// `reason`.
+    fn schema(&self, body: &Value) -> Result<Value> {
+        let mut answer = match self.reader_of(body)? {
+            Ok(reader) => match reader.schema()? {
+                Some(known) => json!(known),
+                None => json!({ "why": "busy", "reason": argus_mcp::BEING_WRITTEN }),
+            },
+            Err((why, reason)) => json!({ "why": why, "reason": reason }),
+        };
+        answer["ok"] = json!(true);
+        Ok(answer)
+    }
+
+    /// The graph of the folder a question is about (`repo` of the body). The
+    /// folder is waited for and its graph brought up to date as for a graph tool
+    /// call. Without one: why, as a word and as a sentence.
+    fn reader_of(&self, body: &Value) -> Result<std::result::Result<argus_mcp::Reader, (&'static str, String)>> {
+        let folder = body.get("repo").and_then(Value::as_str).map(str::trim);
+        let folder = folder
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!(FOLDER_REQUIRED))?;
+        let started = Instant::now();
+        let until = started + ASK_WAIT;
+        let path = Path::new(folder);
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        // The listed folder, or one inside it. Never a second checkout inside a
+        // checkout (a worktree, a clone): that has files of its own, and what is
+        // true of one branch is not said of another. A listed folder that only
+        // holds repositories is the one graph they have.
+        let other_checkout = |root: &Path| {
+            let mut inside = path.ancestors().take_while(|dir| *dir != root);
+            root.join(".git").exists() && inside.any(|dir| dir.join(".git").exists() && !is_submodule(dir))
+        };
+        let Some(repo) = self.holding(&path).filter(|repo| !other_checkout(&repo.root)) else {
+            return Ok(Err((
+                ASK_UNKNOWN_FOLDER,
+                format!("Argus has no code graph of {folder}. Add the folder to have it indexed."),
+            )));
+        };
+        while lock_now(&repo.state).is_some_and(|s| matches!(*s, RepoState::Indexing)) && started.elapsed() < ASK_WAIT {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let Some(mut state) = lock_within(&repo.state, ASK_WAIT.saturating_sub(started.elapsed())) else {
+            return Ok(Err((
+                "busy",
+                "The graph is busy with other calls. Ask again in a moment.".to_string(),
+            )));
+        };
+        Ok(match &mut *state {
+            RepoState::Ready(server) => Ok(server.reader(until)),
+            RepoState::Indexing => Err((
+                "indexing",
+                "This folder is being indexed. The first time takes up to a few minutes for a large one; ask again then."
+                    .to_string(),
+            )),
+            RepoState::Failed(e) => Err(("failed", format!("This folder could not be indexed: {e}"))),
+        })
     }
 }
 
@@ -5729,6 +6112,46 @@ mod tests {
             server.set_rebuilding(true);
         }
         only_the_past("a graph that is being rebuilt");
+    }
+
+    #[test]
+    fn a_question_waits_for_a_graph_that_is_being_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [project, _, _] = checkouts(&root);
+        let daemon = daemon_in(&root);
+        daemon.add_repo(&project).unwrap();
+        assert!(daemon.wait_ready(&project, Duration::from_secs(60)).is_some());
+        let rebuilding = |on: bool| match &mut *lock(&daemon.holding(&project).unwrap().state) {
+            RepoState::Ready(server) => {
+                // No refresh of its own, which would end the one that is played here.
+                server.keep_fresh = false;
+                server.set_rebuilding(on);
+            }
+            _ => panic!("it was ready"),
+        };
+        let body = json!({ "repo": project, "question": "where is warm_cache defined" });
+        let began = Instant::now();
+        rebuilding(true);
+        let told = daemon.ask(&body).unwrap();
+        assert_eq!(
+            (&told["answered"], &told["why"]),
+            (&json!(false), &json!("busy")),
+            "{told}"
+        );
+        assert!(began.elapsed() >= ASK_WAIT, "it waits for as long as it may");
+        assert!(
+            told["reason"].as_str().unwrap().contains("brought up to date"),
+            "{told}"
+        );
+        // One that is done in time is waited for.
+        let told = std::thread::scope(|s| {
+            let asked = s.spawn(|| daemon.ask(&body).unwrap());
+            std::thread::sleep(Duration::from_millis(200));
+            rebuilding(false);
+            asked.join().unwrap()
+        });
+        assert_eq!(told["answered"], true, "{told}");
     }
 
     #[test]

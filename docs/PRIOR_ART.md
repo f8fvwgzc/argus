@@ -283,6 +283,43 @@ JSON).
   tokens, cached); GCX1 for tool outputs in the proxy (JSON tool outputs are rare in
   real Codex sessions: 2 in 30 days on one heavy user's machine).
 
+## 2026-12-20: onto-intelli, ideas for correct answers
+
+onto-intelli (MIT, by the author of Argus) is an ontology engine for companies: a vocabulary, rules
+that derive facts, and answers that can be checked. It was read together with published work
+on code graphs for agents, to find out what helps a coding agent. The published figures were
+read on the papers' own pages and not repeated. What was built is described in
+[ONTOLOGY.md](ONTOLOGY.md). No code was copied, and it is not a dependency.
+
+What the study found:
+
+- **The graph had to be repaired first.** 74 of 180 calls that were matched by name alone were
+  wrong (41%); after the repair it is 13 of 180 (7.2%). Of 75 that were read from the source none
+  was wrong, but that sample was too small: a review found bare names that were linked past a
+  parameter or an import, and that is repaired too. Rules over wrong links only spread them.
+- **It is about correct answers, not tokens.** By estimate all of it together is below 1% of
+  cost, and Argus shows no saving for it.
+- **Checks without a model are the best-supported idea.** In two small published studies every
+  name such a checker called wrong was wrong, and it found 73% to 90% of the wrong ones
+  ([1](https://arxiv.org/html/2601.19106), [2](https://arxiv.org/html/2604.20202)).
+- **More context in every prompt is the clearest negative result.** In one study with Codex,
+  files that describe the repository raised the cost by 34% to 50% with no reliable gain
+  ([3](https://arxiv.org/html/2602.11988)).
+
+| Idea | In Argus |
+|---|---|
+| Answer simple questions from the graph, without a model | `argus-retrieve::ask`, `argus ask`, "Ask the code" in the app; 14 fixed forms, and any other question is refused |
+| A vocabulary as data, and rules that derive facts | `argus-retrieve::ontology`: 14 relations, 5 rules |
+| Every derived fact carries its premises and can be checked | `Derived` and `check`; every chain is looked up again before it is shown |
+| Check the claims of a model | `argus-agent::claims`: files, lines and names in a review, against the version under review |
+| Say what is not known (Argus's own) | *certain*, *maybe* and *unknown* in groups of their own, and "at least" |
+
+**Not built:** the whole engine or a language for rules (its vocabulary has no rules for code);
+stored derived facts; the proxy answering in the model's place; new MCP tools; an ontology or
+a map of the repository in every prompt; "nothing calls this" and lists of unused code (3% to 40%
+of the calls have no known target); sending claims back to the model by itself; a "tokens saved"
+number from an assumed constant.
+
 ## Deliberately not adopted
 
 - LLM extraction, contradiction and consolidation calls (graphiti, hindsight): they spend

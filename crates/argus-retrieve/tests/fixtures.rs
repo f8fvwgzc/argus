@@ -144,6 +144,60 @@ fn a_small_budget_keeps_the_seed_and_says_what_was_left_out() {
 }
 
 #[test]
+fn a_measured_section_stands_before_the_code_and_costs_the_rest_its_room() {
+    let (_dir, store) = indexed();
+    let task = "create_order must validate the payload";
+    let pack = |budget: usize, measured: Option<String>| {
+        let opts = PackOptions {
+            budget,
+            measured,
+            ..PackOptions::default()
+        };
+        evidence_pack(&store, task, &opts).unwrap()
+    };
+    let plain = pack(1500, None);
+    let section = "## Measured: where the time goes\n1. orders_api/repo.py:13-17 insert_order: 60%";
+    let with = pack(1500, Some(section.to_string()));
+    let (before, after) = with
+        .text
+        .split_once(&format!("\n{section}\n\n## Start here\n"))
+        .unwrap();
+    // With room for everything the rest is the pack as it was.
+    assert_eq!(format!("{before}\n## Start here\n{after}"), plain.text);
+    assert!(with.tokens <= 1500 && with.tokens > plain.tokens);
+
+    // Its tokens are taken from the rest, never added to the budget.
+    let long = format!(
+        "{section}\n{}",
+        "2. orders_api/repo.py:20-27 find_order: 9%\n".repeat(20)
+    );
+    let (plain, with) = (pack(700, None), pack(700, Some(long.clone())));
+    assert!(with.text.contains(long.trim_end()), "{}", with.text);
+    assert!(
+        with.tokens <= 700 && plain.tokens <= 700,
+        "{} {}",
+        with.tokens,
+        plain.tokens
+    );
+    assert!(with.text.len() - long.len() < plain.text.len());
+
+    // The source of a starting point stands there once.
+    let source = "def create_order(payload: dict):\n    \"\"\"Create an order and announce it.\"\"\"";
+    assert_eq!(plain.text.matches(source).count(), 1);
+    let lines = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/polyglot/orders_api/routes.py"),
+    )
+    .unwrap();
+    let lines: Vec<&str> = lines.lines().skip(9).take(6).collect();
+    let section = format!("{section}\nSource of 1:\n```\n{}\n```", lines.join("\n"));
+    let with = pack(1500, Some(section));
+    assert_eq!(with.text.matches(source).count(), 1, "{}", with.text);
+    assert!(with
+        .text
+        .contains("\n## Start here\norders_api/routes.py:10-15  function"));
+}
+
+#[test]
 fn unverified_edges_are_listed_for_the_reader_to_check() {
     let (_dir, store) = indexed();
     let pack = evidence_pack(
@@ -297,7 +351,8 @@ fn dependencies_list_both_directions_with_provenance() {
         (EdgeType::Calls, "sendEmail", "static"),
         (EdgeType::Calls, "recordDelivery", "inferred"),
         (EdgeType::Calls, "render", "unresolved"),
-        (EdgeType::ReadsFrom, "customers", "static"),
+        // The table is in the database of another service.
+        (EdgeType::ReadsFrom, "customers", "inferred"),
         (EdgeType::Consumes, "order.created", "static"),
     ] {
         assert!(uses.contains(&want), "{want:?} missing in {uses:?}");
@@ -360,5 +415,241 @@ fn the_architecture_summary_names_what_connects_the_services() {
     assert!(
         only.contains("order.created") && !only.contains("POST /api/orders"),
         "{only}"
+    );
+}
+
+#[test]
+fn changing_a_table_affects_the_code_that_writes_it_too() {
+    let (_dir, store) = indexed();
+    let orders = resolve_targets(&store, "orders").unwrap();
+    assert_eq!(orders[0].label, NodeLabel::DbTable);
+    let found = impact(&store, &[orders[0].id.clone()], &WalkOptions::default()).unwrap();
+    let direct: Vec<&str> = found
+        .affected
+        .iter()
+        .filter(|r| r.hops == 1)
+        .map(|r| r.node.name.as_str())
+        .collect();
+    assert_eq!(direct, ["find_order", "insert_order"], "the reader and the writer");
+    assert!(names(&found.affected).contains(&"orders_api.routes.create_order"));
+    assert_eq!(names(&found.tests), ["orders_api.tests.test_routes.test_create_order"]);
+    // Of a queue: who takes from it and who sends to it.
+    let queue = resolve_targets(&store, "order.created").unwrap();
+    let found = impact(&store, &[queue[0].id.clone()], &WalkOptions::default()).unwrap();
+    assert!(names(&found.affected).contains(&"orders_api.events.publish_order_created"));
+    assert!(names(&found.affected).contains(&"notifier.src.consumer.handleOrderCreated"));
+    // A writer is affected by its table, not by what else writes the table's
+    // neighbours: from a symbol the walk is as it was.
+    let leaf = impact(
+        &store,
+        &[id(&store, "orders_api.repo.find_order")],
+        &WalkOptions::default(),
+    )
+    .unwrap();
+    assert!(!names(&leaf.affected).contains(&"orders_api.repo.insert_order"));
+}
+
+#[test]
+fn impact_counts_the_calls_that_only_share_the_name() {
+    let (_dir, store) = indexed();
+    // `tpl.render(...)` in the consumer may be this `render` or the one of the
+    // web gateway: the graph does not know, and the impact says so.
+    let found = impact(
+        &store,
+        &[id(&store, "notifier.src.templates.render")],
+        &WalkOptions::default(),
+    )
+    .unwrap();
+    assert!(found.affected.is_empty());
+    assert_eq!(found.same_name, 1);
+    let place = &found.same_name_places[0];
+    assert_eq!(
+        (place.name.as_str(), place.path.as_str(), place.line),
+        ("render", "notifier/src/consumer.ts", 20)
+    );
+    let text = render_impact(&found, "c0ffee1", 2000);
+    assert!(
+        text.contains("1 more call(s) name `render` and their target is not known: notifier/src/consumer.ts:20"),
+        "{text}"
+    );
+    // A call the source resolves is not counted again.
+    let sent = impact(
+        &store,
+        &[id(&store, "notifier.src.mailer.sendEmail")],
+        &WalkOptions::default(),
+    )
+    .unwrap();
+    assert_eq!((sent.same_name, sent.same_name_places.len()), (0, 0));
+    assert!(!render_impact(&sent, "", 2000).contains("more call(s) name"));
+}
+
+#[test]
+fn a_name_of_a_module_and_of_a_service_gives_both() {
+    let (_dir, store) = indexed();
+    let found: Vec<(NodeLabel, String)> = resolve_targets(&store, "orders_api")
+        .unwrap()
+        .into_iter()
+        .map(|n| (n.label, n.name))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (NodeLabel::Service, "orders_api".to_string()),
+            (NodeLabel::Symbol, "orders_api".to_string())
+        ],
+        "the service comes first: it has edges, the empty package has none"
+    );
+    // Everything that depends on the service is affected by it.
+    let ids: Vec<String> = resolve_targets(&store, "orders_api")
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    let found = impact(&store, &ids, &WalkOptions::default()).unwrap();
+    assert_eq!(
+        found
+            .dependent_services
+            .iter()
+            .map(|r| r.node.name.as_str())
+            .collect::<Vec<_>>(),
+        ["notifier", "web_gateway"]
+    );
+    // The way the answers print a resource can be asked again.
+    for (asked, label) in [
+        ("table orders", NodeLabel::DbTable),
+        ("queue order.created", NodeLabel::Queue),
+        ("endpoint POST /orders", NodeLabel::ApiEndpoint),
+        ("service notifier", NodeLabel::Service),
+    ] {
+        let found = resolve_targets(&store, asked).unwrap();
+        assert_eq!(found.iter().map(|n| n.label).collect::<Vec<_>>(), [label], "{asked}");
+    }
+}
+
+#[test]
+fn a_flow_ends_at_a_table_and_a_table_can_be_asked_for() {
+    let (_dir, store) = indexed();
+    let opts = WalkOptions {
+        depth: 6,
+        ..WalkOptions::default()
+    };
+    let down = trace(&store, &id(&store, "orders_api.routes.create_order"), true, &opts)
+        .unwrap()
+        .unwrap();
+    let steps: Vec<(u8, &str)> = down.steps.iter().map(|r| (r.hops, r.node.name.as_str())).collect();
+    assert!(steps.contains(&(2, "orders")), "{steps:?}");
+    assert!(
+        !steps.iter().any(|s| s.1 == "find_order"),
+        "a table runs nothing: {steps:?}"
+    );
+    let table = resolve_targets(&store, "orders").unwrap();
+    let up = trace(&store, &table[0].id, false, &opts).unwrap().unwrap();
+    assert!(names(&up.steps).contains(&"orders_api.repo.insert_order"));
+    assert!(names(&up.steps).contains(&"web_gateway.src.routes.createOrderHandler"));
+}
+
+#[test]
+fn every_far_result_has_the_chain_that_reached_it() {
+    let (_dir, store) = indexed();
+    let start = id(&store, "orders_api.repo.insert_order");
+    let found = dependents_of(&store, std::slice::from_ref(&start), &WalkOptions::default()).unwrap();
+    let far = found.reached.iter().find(|r| r.node.name == "createOrder").unwrap();
+    assert_eq!(far.hops, 3);
+    let chain = found.chain(&far.node.id);
+    let types: Vec<EdgeType> = chain.iter().map(|e| e.edge_type).collect();
+    assert_eq!(types, [EdgeType::Calls, EdgeType::ExposesApi, EdgeType::CallsApi]);
+    assert_eq!(chain[0].to, start, "from the start to the far result");
+    for r in &found.reached {
+        assert_eq!(found.chain(&r.node.id).len(), usize::from(r.hops), "{}", r.node.name);
+        assert_eq!(found.chain(&r.node.id).last(), Some(&r.via));
+    }
+    assert!(found.chain(&start).is_empty() && found.chain("no-such-id").is_empty());
+}
+
+#[test]
+fn an_answer_writes_a_path_once_and_marks_every_line() {
+    let (_dir, store) = indexed();
+    let found = impact(
+        &store,
+        &[id(&store, "orders_api.repo.insert_order")],
+        &WalkOptions::default(),
+    )
+    .unwrap();
+    let text = render_impact(&found, "c0ffee1", 2000);
+    assert_eq!(
+        text,
+        "# Impact of changing orders_api/repo.py: insert_order\n\
+         4 symbol(s) affected in 3 file(s), 2 service(s); 1 test(s).\n\
+         Not verified: 0 unresolved edge(s) near the targets, 1 affected symbol(s) reached only by a name match.\n\
+         ## Affected code (4)\n\
+         hop 1 orders_api/routes.py: create_order 10-15 at 13\n\
+         hop 2 orders_api/repo.py: find_order 23-27\n\
+         hop 3 orders_api/routes.py: get_order 18-24\n\
+         hop 3 web_gateway/src/ordersClient.ts [inferred 0.60]: createOrder 12-15\n\
+         ## Tests to run (1)\n\
+         hop 2 orders_api/tests/test_routes.py: test_create_order 5-7\n\
+         ## APIs, tables and queues (2)\n\
+         hop 2: endpoint POST /orders\n\
+         hop 1: table orders\n\
+         services: orders_api, web_gateway\n\
+         commit c0ffee1\n"
+    );
+    // The chain of a far result, when it is asked for.
+    assert_eq!(
+        render_impact_chain(&found, "createOrder", 2000).unwrap(),
+        "## How createOrder is reached (3 steps)\n\
+         create_order calls insert_order at orders_api/routes.py:13\n\
+         create_order handles endpoint POST /orders at orders_api/routes.py:10\n\
+         createOrder sends a request to endpoint POST /orders at web_gateway/src/ordersClient.ts:13 [inferred 0.60]\n"
+    );
+    assert!(render_impact_chain(&found, "no_such_name", 2000).is_none());
+    let deps = dependencies(&store, &id(&store, "notifier.src.consumer.handleOrderCreated"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        render_deps(&deps, "c0ffee1", 2000),
+        "# Dependencies of notifier/src/consumer.ts:16-23  function handleOrderCreated  async function handleOrderCreated(message, audit = auditLog, tpl = templates)  -- Email the customer of a new order.\n\
+         ## Uses (5), at lines of notifier/src/consumer.ts\n\
+         CALLS notifier/src/mailer.ts: sendEmail 26-28 at 21\n\
+         CONSUMES: queue order.created at 28\n\
+         CALLS notifier/src/audit.ts [inferred 0.40]: AuditLog.recordDelivery 14-16 at 22\n\
+         READS_FROM [inferred 0.50]: table customers at 18\n\
+         CALLS [unresolved 0.00]: render at 20\n\
+         ## Used by (2)\n\
+         REFERENCES notifier/src/consumer.ts: start 26-29 at 28\n\
+         TESTED_BY notifier/src/consumer.test.ts: handleOrderCreated.records_the_delivery_of_the_email 6-14 at 11\n\
+         commit c0ffee1\n"
+    );
+    let flow = trace(
+        &store,
+        &id(&store, "orders_api.routes.create_order"),
+        true,
+        &WalkOptions::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        render_trace(&flow, "c0ffee1", 2000),
+        "# Flow: what runs after orders_api/routes.py:10-15  function create_order\n\
+         hop 1 orders_api/events.py from orders_api/routes.py: publish_order_created 7-17 at 14\n\
+         hop 1 orders_api/repo.py from orders_api/routes.py: insert_order 13-20 at 13\n\
+         hop 2 from orders_api/events.py: queue order.created at 12\n\
+         hop 2 from orders_api/repo.py: table orders at 17\n\
+         hop 2 orders_api/repo.py: connect 9-10 at 15\n\
+         hop 3 notifier/src/consumer.ts: handleOrderCreated 16-23 at 28\n\
+         commit c0ffee1\n"
+    );
+    assert_eq!(
+        render_trace_chain(&flow, "order.created", 2000).unwrap(),
+        "## How queue order.created is reached (2 steps)\n\
+         create_order calls publish_order_created at orders_api/routes.py:14\n\
+         publish_order_created publishes to queue order.created at orders_api/events.py:12\n"
+    );
+    // A small budget drops lines, says how many entries went with them, and
+    // never cuts one.
+    let small = render_impact(&found, "c0ffee1", 120);
+    assert!(
+        small.contains("line(s) not shown") && small.ends_with("commit c0ffee1\n"),
+        "{small}"
     );
 }

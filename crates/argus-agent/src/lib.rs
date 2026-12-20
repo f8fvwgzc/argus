@@ -9,6 +9,7 @@
 //! | `runtime`, `steps`, `prepare` | the loop, one turn of it, its start |
 //! | `prompt`, `tools` | what the model is told, and what it can do: read |
 //! | `findings`, `verdict` | what the runtime checks of what the model says |
+//! | `claims` | which files, lines and names the model wrote are not in the version; for the person only |
 //! | `llm`, `input` | one request with its retries, and the conversation, whichever API answers |
 //! | `openai`, `claude` | the two APIs: how each writes a conversation and streams an answer |
 //! | `git`, `snapshot`, `github`, `process` | the repository, its files as they are now, the `gh` CLI |
@@ -18,6 +19,7 @@
 
 mod api;
 mod ask;
+mod claims;
 mod claude;
 mod findings;
 mod git;

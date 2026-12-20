@@ -3,6 +3,7 @@
 //! honest and affordable are here, not in the prompt: the limits, the order,
 //! and that a review without a verdict says so.
 
+use crate::claims::{self, Text};
 use crate::claude::input::clearable;
 use crate::input::{Form, Head};
 use crate::llm::{Client, Failure, Reply, Unanswered};
@@ -159,6 +160,9 @@ impl<'a> Run<'a> {
                 ),
             };
             if done || more {
+                if self.chat && !self.question && !said.trim().is_empty() {
+                    self.check_answer(&bench);
+                }
                 if self.close() {
                     return Ok(said);
                 }
@@ -295,6 +299,28 @@ impl<'a> Run<'a> {
                 Failure::NoSummary(why) | Failure::Other(why) => return Err(Halt::Failed(why)),
             }
         }
+    }
+
+    /// Look up which files, lines and names of the last answer are not there.
+    /// It is noted with the answer for the person; the model is not told. Done
+    /// before the run ends, because the app stops asking then.
+    fn check_answer(&self, bench: &Bench) {
+        let Some((seq, text, asked)) = self.session.last_said() else {
+            return;
+        };
+        let review = self.session.review();
+        let fixes = review.findings.iter().map(|f| f.fix.as_str());
+        let proposed: Vec<&str> = fixes.chain(asked.iter().map(String::as_str)).collect();
+        let answer = vec![Text {
+            part: "answer",
+            text: &text,
+        }];
+        let Some(claims) = claims::check_safely(bench, &[answer], &proposed).pop() else {
+            return;
+        };
+        let host = self.host.get();
+        self.session.change(host, |s| s.private.chat.add(&claims));
+        self.session.update(host, seq, |item| item.claims = Some(claims));
     }
 
     /// Say in the chat that another model took over: the one that was asked

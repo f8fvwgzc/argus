@@ -5,7 +5,8 @@
 
 mod common;
 
-use argus_core::{kind, lang, method, Direction, EdgeType, Resolved};
+use argus_core::schema::SchemaSource;
+use argus_core::{kind, lang, method, table_id_in, Direction, EdgeType, Resolved};
 use argus_store::GraphStore;
 use common::*;
 
@@ -31,10 +32,27 @@ fn edges_are_stored_by_statements_when_the_bulk_load_cannot_run() {
             )
         })
         .collect();
+    // Tables refer to each other in the same load.
+    let tables: Vec<_> = (0..60).map(|i| described(&format!("table_{i}"), 3)).collect();
     let mut resolved = Resolved {
         edges,
-        ..Resolved::default()
+        ..schema_of(vec![database("db", SchemaSource::Migration, tables)])
     };
+    let table_ids: Vec<String> = (0..60)
+        .map(|i| table_id_in("migrations:db", &format!("table_{i}")))
+        .collect();
+    for pair in table_ids.windows(2) {
+        resolved.edges.push(edge(
+            &pair[0],
+            &pair[1],
+            EdgeType::RefersTo,
+            0.95,
+            method::STATIC,
+            "db/table.sql",
+            4,
+            4,
+        ));
+    }
     resolved.edges.push(edge(
         &symbols[0].id,
         "missing",
@@ -46,12 +64,14 @@ fn edges_are_stored_by_statements_when_the_bulk_load_cannot_run() {
         1,
     ));
     store.insert_parsed(&parsed(f, symbols.clone()), COMMIT, NOW).unwrap();
-    let from: Vec<String> = symbols.iter().map(|s| s.id.clone()).collect();
+    let from: Vec<String> = symbols.iter().map(|s| s.id.clone()).chain(table_ids).collect();
     let stored = |expected: &Resolved| {
         let mut want = expected.edges.clone();
         want.retain(|e| e.to != "missing");
         assert_eq!(sorted(store.edges(&from, &[], Direction::Out).unwrap()), sorted(want));
         assert_eq!(store.last_skipped_edges(), 1);
+        assert_eq!(stat(&store, "refers_to_static"), 59);
+        assert_eq!(store.schema().unwrap(), expected.schema);
     };
 
     // With a temporary directory the bulk load runs.

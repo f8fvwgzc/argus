@@ -134,7 +134,8 @@ CREATE NODE TABLE Symbol(id STRING, name STRING, qualified_name STRING, kind STR
   signature STRING, doc STRING, body STRING, start_line INT64, end_line INT64,
   is_test BOOLEAN, PRIMARY KEY(id));
 CREATE NODE TABLE ApiEndpoint(id STRING, method STRING, route STRING, PRIMARY KEY(id));
-CREATE NODE TABLE DbTable(id STRING, name STRING, PRIMARY KEY(id));
+CREATE NODE TABLE DbTable(id STRING, name STRING, database STRING, def STRING,
+  comment STRING, PRIMARY KEY(id));
 CREATE NODE TABLE Queue(id STRING, name STRING, kind STRING, PRIMARY KEY(id));
 CREATE NODE TABLE IndexRun(id STRING, started_at TIMESTAMP, finished_at TIMESTAMP,
   status STRING, files_changed INT64, schema_version INT64, PRIMARY KEY(id));
@@ -158,6 +159,7 @@ CREATE REL TABLE CALLS(FROM Symbol TO Symbol,
 | EXPOSES_API | Symbol | ApiEndpoint |
 | CALLS_API | Symbol | ApiEndpoint |
 | READS_FROM, WRITES_TO | Symbol | DbTable |
+| REFERS_TO | DbTable | DbTable |
 | PUBLISHES, CONSUMES | Symbol | Queue |
 | TESTED_BY | Symbol | Symbol |
 | DEPENDS_ON | Service | Service |

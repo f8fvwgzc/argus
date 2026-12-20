@@ -113,7 +113,8 @@ nothing whatever the file says. The report says which note was used.
    stays as it is, `router_apply` included, so with it on both arms of `features` differ
    in the effort too. So do the two tests of the page: with "Add graph context" off the off
    arm gets neither the map after a compaction (`working_map`) nor the line that asks for
-   several reads in one step (`batch_reads`), and the on arm gets them as you set them. For a
+   several reads in one step (`batch_reads`), and the on arm gets them as you set them. The same
+   holds for what a recorded profile says about speed (`profile_notes`). For a
    run that measures Argus without them, set them to Measure and Off first. The sessions of a
    run are not counted in "Does Argus save?" or in the two tests. `ab_arm` tags the sessions of the run: the daemon lists them, and
    keeps them out of its cards, its long-session note and the proxy's row of "Before and

@@ -3,11 +3,12 @@
 
 mod common;
 
+use argus_core::schema::SchemaOp;
 use argus_core::{
     file_id, kind, lang, method, service_id, unresolved_id, Direction, EdgeRec, EdgeType, HandoffNote, NodeLabel,
     NodeRec, ParsedFile, Resolved, UsageRecord,
 };
-use argus_store::{GraphStore, Store};
+use argus_store::{GraphStore, Store, SCHEMA_VERSION};
 use common::*;
 
 /// The single number a `RETURN count(...)` query prints.
@@ -57,7 +58,21 @@ fn hostile_file(i: usize, text: &str) -> ParsedFile {
     im.id = format!("import-{i}");
     let mut fa = fact_site(&s, text, text, text, 4, true);
     fa.id = format!("fact-{i}");
+    fa.target = text.to_string();
+    let hostile = |place: &str| format!("{place} {text}");
+    let mut sc = schema_site(
+        &s,
+        i as i64,
+        SchemaOp::Comment {
+            table: hostile("table"),
+            column: hostile("column"),
+            text: hostile("text"),
+        },
+    );
+    sc.step = text.to_string();
+    sc.after = vec![text.to_string(), hostile("after")];
     ParsedFile {
+        schema: vec![sc],
         file: Some(f),
         symbols: vec![s],
         calls: vec![c],
@@ -106,6 +121,7 @@ fn hostile_text_is_stored_and_read_back_exactly() {
         expected.body = String::new();
         assert!(input.symbols.contains(&expected), "{:?}", s.name);
         assert!(input.calls.contains(&p.calls[0]), "{:?}", s.name);
+        assert!(input.schema.contains(&p.schema[0]), "{:?}", s.name);
         assert!(input.imports.contains(&p.imports[0]), "{:?}", s.name);
         assert!(input.facts.contains(&p.facts[0]), "{:?}", s.name);
     }
@@ -193,6 +209,7 @@ fn hostile_text_is_stored_and_read_back_exactly() {
     assert_eq!(stat(&store, "symbols"), 0);
     assert_eq!(stat(&store, "call_sites"), 0);
     assert_eq!(stat(&store, "fact_sites"), 0);
+    assert_eq!(stat(&store, "schema_sites"), 0);
     assert_eq!(count(&store, "MATCH (i:ImportSite) RETURN count(i);"), 0);
     assert_eq!(stat(&store, "services"), 0);
 }
@@ -330,6 +347,7 @@ fn a_failed_insert_changes_nothing_and_leaves_the_store_usable() {
     let mut clash = sym(&f, "billing.invoice.other", kind::FUNCTION, 6, 9);
     clash.id = fx.id("orders_api.repo.save_order");
     let bad = ParsedFile {
+        schema: Vec::new(),
         calls: vec![call(&fresh, "x", "", 2)],
         imports: vec![import(&f, "m", "n", "n")],
         facts: vec![fact_site(&fresh, "db_read", "t", "", 3, true)],
@@ -958,7 +976,7 @@ fn another_process_cannot_open_the_database() {
 
 #[test]
 fn schema_versions_below_the_current_one_are_migrated() {
-    for old in ["0", "1", "2", "-5", " 1 "] {
+    for old in ["0", "1", "2", "3", "-5", " 1 "] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("graph.lbug");
         let note = HandoffNote {
@@ -992,7 +1010,9 @@ fn schema_versions_below_the_current_one_are_migrated() {
         assert_eq!(
             count(
                 &store,
-                "MATCH (m:Meta) WHERE m.key = 'schema_version' AND m.value = '3' RETURN count(m);"
+                &format!(
+                    "MATCH (m:Meta) WHERE m.key = 'schema_version' AND m.value = '{SCHEMA_VERSION}' RETURN count(m);"
+                )
             ),
             1
         );
@@ -1026,7 +1046,7 @@ fn provenance_is_stored_as_given_for_every_edge_type() {
         });
     }
     let types: std::collections::BTreeSet<EdgeType> = odd.edges.iter().map(|e| e.edge_type).collect();
-    assert_eq!(types.len(), 13, "every type except CONTAINS");
+    assert_eq!(types.len(), EdgeType::ALL.len() - 1, "every type except CONTAINS");
     store.replace_edges(&odd, COMMIT, NOW).unwrap();
     assert_eq!(store.last_skipped_edges(), 0);
     let from: Vec<String> = odd.edges.iter().map(|e| e.from.clone()).collect();

@@ -388,3 +388,15 @@ fn untyped_receivers_are_inferred_or_unresolved() {
     expect(&res, EdgeType::Calls, &handle, &record, "inferred", 0.40);
     expect(&res, EdgeType::Calls, &handle, "unresolved:render", "unresolved", 0.0);
 }
+
+#[test]
+fn a_default_export_is_not_what_a_method_called_default_means() {
+    let mut r = Repo::new();
+    r.file("seq/ship.js", "seq");
+    r.file("drz/schema.ts", "drz");
+    r.def("seq/ship.js", "default", kind::FUNCTION);
+    let toys = r.function("drz/schema.ts", "toys");
+    r.call(&toys, "text()", "default", 8);
+    let res = run(&r);
+    assert_eq!(edges_from(&res, EdgeType::Calls, &toys).len(), 0);
+}

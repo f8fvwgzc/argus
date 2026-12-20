@@ -10,19 +10,42 @@
 //! * `unresolved`: several do. The edge then points at a placeholder node and has
 //!   confidence 0. A candidate is never picked.
 //!
-//! The function reads nothing but its argument and its output is sorted, so the
-//! same input gives the same output whatever order its vectors are in.
+//! [`schema()`] takes what the files say about databases and returns the tables
+//! they leave, from all migrations, snapshots and model classes together.
+//!
+//! Both functions read nothing but their arguments and their output is sorted,
+//! so the same input gives the same output whatever order its vectors are in.
 
 mod calls;
 mod derive;
+mod dropped;
 mod edges;
 mod facts;
 mod imports;
 mod lookup;
+mod model_classes;
+mod mounts;
+mod near;
+mod python_modules;
+mod reach;
 mod routes;
+mod schema;
+mod shared;
 mod symbols;
+mod tables;
+mod targets;
+mod written;
+
+pub use dropped::{dropped_name, Dropped};
+pub use python_modules::is_of_python;
+pub use schema::{no_tables, schema};
 
 use argus_core::{ResolveInput, Resolved};
+
+/// Counts the changes of the rules that make edges. Raise it with every one:
+/// edges are only made again when a file changed, so a graph stored by an older
+/// Argus keeps its old edges until somebody sees that this number is another.
+pub const RULES: u32 = 7;
 
 /// Resolve a whole repository. Nodes are sorted by label and id, edges by type,
 /// `from` and `to`, with at most one edge per (from, to, type).
@@ -32,17 +55,31 @@ pub fn resolve(input: &ResolveInput) -> Resolved {
     let imports = imports::Imports::resolve(&ix, input, &mut out);
     // Class id -> the base names it extends, as written. Lets `self.method()`
     // reach a method defined on a base class.
-    let mut bases: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    let mut bases: std::collections::HashMap<&str, Vec<(&str, i64)>> = std::collections::HashMap::new();
     for f in input.facts.iter().filter(|f| f.kind == argus_core::fact::INHERITS) {
-        bases.entry(f.symbol_id.as_str()).or_default().push(f.key.as_str());
+        bases
+            .entry(f.symbol_id.as_str())
+            .or_default()
+            .push((f.key.as_str(), f.line));
     }
+    let meanings = lookup::Meanings::new(&input.facts);
     let resolver = lookup::Resolver {
         ix: &ix,
         imports: &imports,
         bases: &bases,
+        meanings: &meanings,
     };
     calls::resolve(&resolver, &input.calls, &mut out);
-    facts::resolve(&resolver, &input.facts, &mut out);
-    derive::derive(&ix, &input.facts, &mut out);
-    out.finish()
+    // Before the edges to tables: they end at the tables that are described.
+    let shared = shared::database_folders(input);
+    let schema = schema::schema_of(&input.files, &input.schema, &shared);
+    let tables = tables::Tables::new(&ix, &schema, &shared);
+    tables.add_nodes(&schema, &mut out);
+    tables.add_keys(&schema, &mut out);
+    tables.add_views(&ix, &input.schema, &mut out);
+    let models = facts::resolve(&resolver, &tables, input, &mut out);
+    derive::derive(&ix, &tables, &models, &mut out);
+    let mut resolved = out.finish();
+    resolved.schema = schema;
+    resolved
 }

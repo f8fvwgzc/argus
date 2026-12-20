@@ -4,8 +4,9 @@
 //! The app polls a review every second, so it is answered from memory; no
 //! lock on that state is held while the database or the network works.
 
+use crate::claims::Tally;
 use crate::process::Cancel;
-use crate::review::{Item, Private, Review, RunState};
+use crate::review::{Item, ItemKind, Private, Review, RunState};
 use crate::{Call, Host};
 use anyhow::{Context, Result};
 use argus_core::AppRecord;
@@ -300,6 +301,22 @@ impl Session {
         })
     }
 
+    /// The last thing the agent said, as its row and its text, with every
+    /// message of the user.
+    pub(crate) fn last_said(&self) -> Option<(i64, String, Vec<String>)> {
+        self.with_state(|s| {
+            let of = |kind| s.rows.iter().map(|r| &r.item).filter(move |i| i.kind == kind);
+            let last = of(ItemKind::Assistant).next_back()?;
+            let asked = of(ItemKind::User).map(|i| i.text.clone()).collect();
+            Some((last.seq, last.text.clone(), asked))
+        })
+    }
+
+    /// The claims of this review, all texts together.
+    pub(crate) fn tally(&self) -> Tally {
+        self.with_state(|s| tally(&s.review, &s.private))
+    }
+
     pub(crate) fn is_running(&self) -> bool {
         self.with_state(|s| s.review.state == RunState::Running)
     }
@@ -367,15 +384,35 @@ fn level(host: &dyn Host, model: &str) -> String {
     known.unwrap_or("high").to_string()
 }
 
-/// Every stored review (of one project, or of all with ""), newest first.
-pub(crate) fn stored_reviews(host: &dyn Host, project: &str) -> Result<Vec<Review>> {
+/// The claims of the findings, the summary and the answers of a review.
+fn tally(review: &Review, private: &Private) -> Tally {
+    let mut all = private.chat;
+    let findings = review.findings.iter().filter_map(|f| f.claims.as_ref());
+    findings.chain(&review.claims).for_each(|claims| all.add(claims));
+    all
+}
+
+/// Every stored review (of one project, or of all with ""), newest first, and
+/// the claims of all of them.
+pub(crate) fn stored_with_claims(host: &dyn Host, project: &str) -> Result<(Vec<Review>, Tally)> {
     let mut records = host.store().list_records(REVIEW, project, i64::MIN)?;
     records.sort_by_key(|r| std::cmp::Reverse(r.seq));
-    Ok(records
+    let mut all = Tally::default();
+    let stored = records
         .iter()
-        .filter_map(|r| serde_json::from_str::<Stored>(&r.data).ok())
-        .map(|s| s.review)
-        .collect())
+        .filter_map(|r| serde_json::from_str::<Stored>(&r.data).ok());
+    let reviews = stored
+        .map(|s| {
+            all.join(tally(&s.review, &s.private));
+            s.review
+        })
+        .collect();
+    Ok((reviews, all))
+}
+
+/// The reviews alone.
+pub(crate) fn stored_reviews(host: &dyn Host, project: &str) -> Result<Vec<Review>> {
+    Ok(stored_with_claims(host, project)?.0)
 }
 
 /// Mark what was running when the last daemon ended. Called once, before

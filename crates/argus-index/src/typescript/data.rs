@@ -1,11 +1,12 @@
-//! Storage and messaging facts: tables read and written (SQL text, Prisma),
-//! ORM models (TypeORM, Sequelize), and queues published to and consumed from
+//! Storage and messaging facts: tables read and written (SQL text, Prisma,
+//! Drizzle), ORM models (TypeORM, Sequelize), and queues published to and consumed from
 //! (amqplib, NestJS microservices, BullMQ).
 
+use super::schema::drizzle::aliased;
 use super::strings::{dotted, text_of};
-use super::{is_function_value, lines, object_prop, text, Ctx, Scope, Want};
+use super::{first_name, is_function_value, lines, object_prop, text, Ctx, Scope};
 use crate::facts as shared;
-use argus_core::fact;
+use argus_core::{fact, kind, FactSite};
 use tree_sitter::Node;
 
 /// Prisma model operations that only read.
@@ -36,7 +37,7 @@ const PRISMA_WRITES: &[&str] = &[
 const QUEUE_PACKAGES: &[&str] = &["bullmq", "bull"];
 
 /// The package NestJS message clients come from.
-const MESSAGE_PACKAGE: &str = "@nestjs/microservices";
+pub(super) const MESSAGE_PACKAGE: &str = "@nestjs/microservices";
 
 /// NestJS client types whose `emit` and `send` publish a message.
 const MESSAGE_CLIENT_TYPES: &[&str] = &[
@@ -123,17 +124,22 @@ impl Ctx<'_> {
         }
         let last = last_segment(&name);
         let named_like_one = last.ends_with("client") || last.ends_with("proxy");
-        named_like_one
-            && self
-                .import_sources
-                .values()
-                .any(|(module, _)| module == MESSAGE_PACKAGE)
+        named_like_one && self.uses_messages
+    }
+
+    pub(super) fn imports_from(&self, package: &str) -> bool {
+        self.import_sources.values().any(|(module, _)| module == package)
     }
 
     /// Notes what a variable is bound to when that gives it a role: a router,
     /// an HTTP client, an AMQP channel, a message client or a job queue.
     pub(super) fn note_binding(&mut self, name: &str, value: Node) {
         let value = super::unwrap(value);
+        self.note_rows(name, value);
+        if let Some(table) = aliased(value, self).and_then(|t| dotted(t, self.src)) {
+            self.table_aliases.insert(name.to_string(), table);
+            return;
+        }
         if let Some(queue) = self.queue_of(value) {
             self.queues.insert(name.to_string(), queue);
             return;
@@ -177,11 +183,13 @@ impl Ctx<'_> {
         }
     }
 
-    /// Table facts for SQL text. `direct` is false when the text came through a variable.
+    /// Table facts for SQL text. `direct` is false when the text came through a
+    /// variable or nothing here runs it; a table the text itself leaves open is
+    /// not literal either.
     pub(super) fn sql_pieces(&mut self, pieces: &[shared::Piece], at: (i64, i64), scope: &Scope, direct: bool) {
         for r in shared::sql_refs(pieces) {
             let (table, literal) = match r.hole {
-                None => (r.table, direct),
+                None => (r.table, direct && r.known),
                 // The table name is interpolated: known only when it is a constant of this file.
                 Some(i) => {
                     let Some(shared::Piece::Hole(expr)) = pieces.get(i) else {
@@ -206,7 +214,8 @@ pub(super) fn sql_facts(node: Node, ctx: &mut Ctx, scope: &Scope) {
     }
     let Some(t) = text_of(node, ctx.src) else { return };
     ctx.sql_seen.extend(t.nodes.iter().copied());
-    ctx.sql_pieces(&t.pieces, lines(node), scope, true);
+    let runs = ctx.running.contains(&node.id());
+    ctx.sql_pieces(&t.pieces, lines(node), scope, runs);
 }
 
 /// Storage and messaging facts from one call.
@@ -263,7 +272,10 @@ pub(super) fn call_facts(call: Node, args: &[Node], ctx: &mut Ctx, scope: &Scope
             }
         }
         "init" | "define" => sequelize_model(call, object, args, ctx, scope),
-        operation => prisma(call, object, operation, ctx, scope),
+        operation => {
+            prisma(call, object, operation, ctx, scope);
+            drizzle(object, operation, args, ctx, scope);
+        }
     }
 }
 
@@ -319,7 +331,7 @@ fn amqp_consume(call: Node, object: Node, args: &[Node], ctx: &mut Ctx, scope: &
         literal,
     );
     if let Some(handler) = handler {
-        ctx.handled_by(handler, recorded, scope);
+        ctx.about(handler, recorded, kind::FUNCTION);
     }
 }
 
@@ -342,11 +354,11 @@ fn sequelize_model(call: Node, object: Node, args: &[Node], ctx: &mut Ctx, scope
         Some(class) if inside_class => class.id.as_str(),
         _ => scope.owner_id,
     };
-    let index = ctx.out.facts.len();
+    let recorded = ctx.out.facts.len();
     ctx.fact(owner, fact::TABLE_MODEL, &table, "", lines(call), literal);
     // `Order.init(...)` after `class Order extends Model {}`: the model is that class.
-    if object.kind() == "identifier" && ctx.out.facts.len() > index {
-        ctx.reown(index, text(object, ctx.src), scope, Want::Class);
+    if object.kind() == "identifier" {
+        ctx.about(object, recorded, kind::CLASS);
     }
 }
 
@@ -371,8 +383,144 @@ fn prisma(call: Node, object: Node, operation: &str, ctx: &mut Ctx, scope: &Scop
         return;
     }
     let kind = if write { fact::DB_WRITE } else { fact::DB_READ };
-    // The table name is derived from the property, not written out.
-    ctx.fact(scope.owner_id, kind, model, "", lines(call), false);
+    // The table is called like the model, unless the schema of Prisma, where the
+    // model is looked up, says more.
+    let site = shared::fact_site(ctx.path, scope.owner_id, kind, model, "", lines(call), false);
+    ctx.out.facts.push(shared::fact_about(&format!("prisma.{model}"), site));
+}
+
+/// Most calls that are looked back at in a chain of Drizzle.
+const MAX_CHAIN: usize = 40;
+
+/// The calls in front of `object` in a chain, the nearest first: `from` and
+/// `select` for `db.select().from(users)`; and what the first is made on.
+fn calls_before<'a>(object: Node, src: &'a [u8]) -> (Vec<&'a str>, Option<String>) {
+    let mut names = Vec::new();
+    let mut cur = super::unwrap(object);
+    while cur.kind() == "call_expression" && names.len() < MAX_CHAIN {
+        let function = cur.child_by_field_name("function");
+        let Some(function) = function.filter(|f| f.kind() == "member_expression") else {
+            return (names, None);
+        };
+        names.extend(function.child_by_field_name("property").map(|p| text(p, src)));
+        match function.child_by_field_name("object") {
+            Some(object) => cur = super::unwrap(object),
+            None => break,
+        }
+    }
+    (names, dotted(cur, src))
+}
+
+/// True for a variable named like a connection or a transaction.
+fn is_database(name: &str) -> bool {
+    let last = last_segment(name);
+    ["db", "tx", "trx", "conn", "connection", "client", "transaction"].contains(&last.as_str())
+        || last.contains("database")
+        || last.contains("drizzle")
+        || last.ends_with("db")
+}
+
+/// Drizzle: `db.select().from(users)`, joins, `db.insert(users).values(...)`,
+/// `db.update(users).set(...)`, `db.delete(users)`, `db.$count(users)` and
+/// `db.query.users.findMany()`. They name the table by the object that stands
+/// for it: one of this file gives its table, any other is the fact's target.
+fn drizzle(object: Node, operation: &str, args: &[Node], ctx: &mut Ctx, scope: &Scope) {
+    // The table of `insert(users)` in front of `.values(...)`.
+    let given_to = |method: &str| {
+        let call = super::unwrap(object);
+        let function = call.child_by_field_name("function")?;
+        let name = function.child_by_field_name("property")?;
+        let table = super::arguments(call).first().copied();
+        table.filter(|_| call.kind() == "call_expression" && text(name, ctx.src) == method)
+    };
+    let found = match operation {
+        "from" if args.len() == 1 => {
+            let (before, _) = calls_before(object, ctx.src);
+            let reads = ["select", "selectDistinct", "selectDistinctOn", "set"];
+            let table = args.first().copied();
+            (
+                fact::DB_READ,
+                table.filter(|_| before.iter().any(|m| reads.contains(m))),
+            )
+        }
+        "innerJoin" | "leftJoin" | "rightJoin" | "fullJoin" | "crossJoin" if !args.is_empty() => {
+            let (before, _) = calls_before(object, ctx.src);
+            let table = args.first().copied();
+            let follows = before.contains(&"from") || before.contains(&"set");
+            (fact::DB_READ, table.filter(|_| follows))
+        }
+        "$count" => (fact::DB_READ, args.first().copied()),
+        "values" | "select" => (fact::DB_WRITE, given_to("insert")),
+        "set" => (fact::DB_WRITE, given_to("update")),
+        "delete" if args.len() == 1 => {
+            let (_, root) = calls_before(object, ctx.src);
+            (
+                fact::DB_WRITE,
+                args.first().copied().filter(|_| root.is_some_and(|r| is_database(&r))),
+            )
+        }
+        "findMany" | "findFirst" => return drizzle_query(object, ctx, scope),
+        _ => return,
+    };
+    let (kind, Some(table)) = found else { return };
+    let Some(mut written) = dotted(table, ctx.src) else {
+        return;
+    };
+    let alias = ctx.table_aliases.get(&written);
+    let is_alias = alias.is_some();
+    if let Some(of) = alias {
+        written.clone_from(of);
+    }
+    let root = written.split('.').next().unwrap_or("");
+    let (is_here, is_imported) = (ctx.tables.contains_key(&written), ctx.import_sources.contains_key(root));
+    if is_imported && !is_here && !is_alias {
+        // A parameter can hide the import.
+        if let Some(name) = first_name(table) {
+            let said = ctx.table_elsewhere(kind, &written, lines(table), scope);
+            ctx.ask_about(name, said);
+        }
+    } else if (is_here || is_imported) && !scope.locals.is_some_and(|l| l.holds(root)) {
+        ctx.table_fact(kind, &written, lines(table), scope);
+    }
+}
+
+/// `db.query.users.findMany(...)`
+fn drizzle_query(object: Node, ctx: &mut Ctx, scope: &Scope) {
+    if object.kind() != "member_expression" {
+        return;
+    }
+    let Some(table) = object.child_by_field_name("property") else {
+        return;
+    };
+    let query = object
+        .child_by_field_name("object")
+        .and_then(|query| query.child_by_field_name("property"));
+    let is_query = query.is_some_and(|name| text(name, ctx.src) == "query");
+    if is_query && table.kind() == "property_identifier" {
+        let name = text(table, ctx.src).to_string();
+        ctx.table_fact(fact::DB_READ, &name, lines(table), scope);
+    }
+}
+
+impl Ctx<'_> {
+    /// A read or a write through a table object.
+    fn table_fact(&mut self, kind: &str, object: &str, at: (i64, i64), scope: &Scope) {
+        if let Some((table, certain)) = self.tables.get(object).cloned() {
+            if let Some(table) = shared::table_name(&table) {
+                self.fact(scope.owner_id, kind, &table, "", at, certain);
+                return;
+            }
+        }
+        let elsewhere = self.table_elsewhere(kind, object, at, scope);
+        self.out.facts.push(elsewhere);
+    }
+
+    /// A read or a write through a table object of another file.
+    fn table_elsewhere(&self, kind: &str, object: &str, at: (i64, i64), scope: &Scope) -> FactSite {
+        // Without the import only the shape of the call speaks for Drizzle.
+        let site = shared::fact_site(self.path, scope.owner_id, kind, "", "", at, self.uses_drizzle);
+        shared::fact_about(object, site)
+    }
 }
 
 /// BullMQ `new Worker("queue", processor)`: the processor consumes the queue.
@@ -396,7 +544,7 @@ pub(super) fn new_facts(new: Node, args: &[Node], ctx: &mut Ctx, scope: &Scope) 
         literal,
     );
     if let Some(handler) = args.get(1) {
-        ctx.handled_by(*handler, recorded, scope);
+        ctx.about(*handler, recorded, kind::FUNCTION);
     }
 }
 

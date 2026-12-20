@@ -144,6 +144,10 @@ pub(crate) fn stats(conn: &Connection) -> Result<Vec<(String, i64)>> {
         ("tables".to_string(), nodes("MATCH (t:DbTable) RETURN count(t);")?),
         ("queues".to_string(), nodes("MATCH (q:Queue) RETURN count(q);")?),
         ("fact_sites".to_string(), nodes("MATCH (x:FactSite) RETURN count(x);")?),
+        (
+            "schema_sites".to_string(),
+            nodes("MATCH (x:SchemaSite) RETURN count(x);")?,
+        ),
     ];
     // CONTAINS is structure, CALLS and IMPORTS are listed above.
     let listed = [EdgeType::Contains, EdgeType::Calls, EdgeType::Imports];

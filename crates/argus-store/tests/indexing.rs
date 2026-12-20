@@ -2,6 +2,7 @@
 
 mod common;
 
+use argus_core::schema::SchemaOp;
 use argus_core::{
     file_id, kind, lang, repository_id, service_id, Direction, EdgeType, FileInfo, NodeLabel, ParsedFile, SymbolRec,
 };
@@ -75,6 +76,7 @@ fn inserted_files_read_back_intact() {
         stat(&store, "fact_sites"),
         fx.files.iter().map(|p| p.facts.len() as i64).sum::<i64>()
     );
+    assert_eq!(stat(&store, "schema_sites"), 3);
     assert_eq!(stat(&store, "services"), 3);
 }
 
@@ -119,11 +121,53 @@ fn resolve_input_is_everything_that_was_staged() {
     facts.sort_by(|a, b| (&a.file_path, a.line, &a.id).cmp(&(&b.file_path, b.line, &b.id)));
     assert_eq!(input.facts, facts);
     assert!(input.facts.iter().any(|f| !f.literal) && input.facts.iter().any(|f| f.literal));
+    assert!(input.facts.iter().any(|f| f.target == "total") && input.facts.iter().any(|f| f.target.is_empty()));
+
+    // In the order the statements of a file run.
+    let mut schema: Vec<_> = fx.files.iter().flat_map(|p| p.schema.iter().cloned()).collect();
+    schema.sort_by(|a, b| (&a.file_path, a.seq).cmp(&(&b.file_path, b.seq)));
+    assert_eq!(input.schema, schema);
+    assert_eq!(input.schema.len(), 3);
 
     // The same database always gives the same input.
     let again = store.load_resolve_input().unwrap();
     assert_eq!(again.symbols, input.symbols);
     assert_eq!(again.calls, input.calls);
+    assert_eq!(again.schema, input.schema);
+}
+
+/// The statements of a file build on each other, so they come back in the order
+/// they stand in, whatever their ids are and whatever was written first.
+#[test]
+fn schema_sites_come_back_in_the_order_of_the_file() {
+    let fx = fixture();
+    let mut files: Vec<ParsedFile> = fx.files[..2].to_vec();
+    for p in &mut files {
+        let owner = p.symbols[0].clone();
+        p.schema = (0..12)
+            .map(|seq| {
+                let table = format!("t{seq}");
+                schema_site(&owner, seq, SchemaOp::DropTable { table })
+            })
+            .collect();
+    }
+    let mut wanted: Vec<_> = files.iter().flat_map(|p| p.schema.iter().cloned()).collect();
+    wanted.sort_by(|a, b| (&a.file_path, a.seq).cmp(&(&b.file_path, b.seq)));
+    let backwards: Vec<ParsedFile> = files
+        .iter()
+        .rev()
+        .map(|p| ParsedFile {
+            schema: p.schema.iter().rev().cloned().collect(),
+            ..p.clone()
+        })
+        .collect();
+    for order in [files, backwards] {
+        let (_dir, store) = open();
+        for p in &order {
+            store.insert_parsed(p, COMMIT, NOW).unwrap();
+        }
+        assert_eq!(store.load_resolve_input().unwrap().schema, wanted);
+    }
 }
 
 #[test]
@@ -322,11 +366,13 @@ fn delete_file_removes_the_file_and_all_that_came_from_it() {
     assert!(after.calls.iter().all(|c| c.file_path != CONSUMER_TS));
     assert!(after.imports.iter().all(|i| i.file_path != CONSUMER_TS));
     assert!(after.facts.iter().all(|f| f.file_path != CONSUMER_TS));
+    assert!(after.schema.iter().all(|s| s.file_path != CONSUMER_TS));
     assert_eq!(after.files.len(), before.files.len() - 1);
     assert_eq!(after.symbols.len(), before.symbols.len() - gone.symbols.len());
     assert_eq!(after.calls.len(), before.calls.len() - gone.calls.len());
     assert_eq!(after.imports.len(), before.imports.len() - gone.imports.len());
     assert_eq!(after.facts.len(), before.facts.len() - gone.facts.len());
+    assert_eq!((before.schema.len(), after.schema.len()), (3, 2));
 
     // Every edge that touched its symbols or the file itself is gone, in both directions.
     for dir in [Direction::Out, Direction::In] {
@@ -376,6 +422,15 @@ fn inserting_an_indexed_file_again_replaces_it() {
     let (_dir, store) = open();
     let fx = fixture();
     insert_all(&store, &fx);
+
+    // What the file said about the database is replaced too, and not added to.
+    let mut other = fx.get(REPO_PY).clone();
+    other.schema.remove(0);
+    other.schema[0].id = "another id".to_string();
+    store.insert_parsed(&other, COMMIT, NOW).unwrap();
+    let staged = store.load_resolve_input().unwrap().schema;
+    assert_eq!(staged.iter().filter(|s| s.file_path == REPO_PY).count(), 1);
+    assert!(staged.contains(&other.schema[0]));
 
     let mut changed = fx.get(ROUTES_PY).clone();
     changed.file.as_mut().unwrap().content_hash = "changed".to_string();
@@ -427,7 +482,9 @@ fn a_repeated_id_inside_one_file_is_written_once() {
     let c = call(&first, "helper", "", 5);
     let i = import(&f, "./helper", "helper", "helper");
     let x = fact_site(&first, argus_core::fact::REFERENCE, "helper", "", 6, true);
+    let d = schema_site(&module, 0, SchemaOp::DropTable { table: "a".into() });
     let p = ParsedFile {
+        schema: vec![d.clone(), d],
         file: Some(f),
         symbols: vec![module, first.clone(), second],
         calls: vec![c.clone(), c],
@@ -441,6 +498,7 @@ fn a_repeated_id_inside_one_file_is_written_once() {
     assert_eq!(symbols[1], node_of(&first), "the first definition is the one kept");
     let input = store.load_resolve_input().unwrap();
     assert_eq!((input.calls.len(), input.imports.len(), input.facts.len()), (1, 1, 1));
+    assert_eq!(input.schema.len(), 1);
 }
 
 #[test]
@@ -476,6 +534,13 @@ fn synthetic(n: usize) -> Vec<ParsedFile> {
             let a = sym(&f, &format!("{service}.pkg.mod_{i}.handler_{i}"), kind::FUNCTION, 3, 10);
             let b = sym(&f, &format!("{service}.pkg.mod_{i}.helper_{i}"), kind::FUNCTION, 12, 30);
             ParsedFile {
+                schema: vec![schema_site(
+                    &module,
+                    0,
+                    SchemaOp::DropTable {
+                        table: format!("table_{i}"),
+                    },
+                )],
                 calls: vec![call(&a, &format!("helper_{i}"), "", 5), call(&b, "log", "self", 14)],
                 imports: vec![import(&f, "os", "", "os")],
                 facts: vec![fact_site(&a, argus_core::fact::DB_READ, "orders", "", 6, i % 2 == 0)],
@@ -514,6 +579,8 @@ fn bulk_insert_stores_the_same_rows_as_one_file_at_a_time() {
     assert_eq!(a.calls, b.calls);
     assert_eq!(a.imports, b.imports);
     assert_eq!(a.facts, b.facts);
+    assert_eq!(a.schema, b.schema);
+    assert_eq!(b.schema.len(), 453);
 
     for label in [
         NodeLabel::Repository,

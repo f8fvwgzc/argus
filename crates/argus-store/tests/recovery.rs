@@ -7,7 +7,7 @@
 
 mod common;
 
-use argus_core::{kind, lang, method, EdgeType, NodeLabel, NodeRec, ParsedFile, Resolved};
+use argus_core::{kind, lang, method, AppRecord, EdgeType, NodeLabel, NodeRec, ParsedFile, Resolved};
 use argus_store::{GraphStore, Store};
 use common::{edge, file, open, placeholder, sym, COMMIT, NOW};
 use std::path::PathBuf;
@@ -47,6 +47,17 @@ fn killed(dir: &TempDir) -> TempDir {
     }
     assert!(log(&copy).is_file(), "the kill left a log");
     copy
+}
+
+fn note(id: &str) -> AppRecord {
+    AppRecord {
+        kind: "note".into(),
+        id: id.into(),
+        owner: "shop".into(),
+        seq: 1,
+        updated_at: NOW,
+        data: format!("{{\"text\":\"{}\"}}", "word ".repeat(400)),
+    }
 }
 
 fn log(dir: &TempDir) -> PathBuf {
@@ -99,6 +110,70 @@ fn rows_written_right_before_a_kill_are_found_and_can_be_deleted() {
     assert!(!found(&store, "cancel order").contains(&"cancel_order".to_string()));
     write(&store, B, &["cancel_whole_order"]);
     assert!(found(&store, "cancel order").contains(&"cancel_whole_order".to_string()));
+}
+
+/// A kill in the middle of a write leaves a log whose end is not whole.
+#[test]
+fn a_log_that_ends_in_the_middle_of_a_write_loses_only_that_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_without_fts(&db(&dir)).unwrap();
+    assert_eq!(store.damaged_log(), None);
+    store.put_records(&[note("first")]).unwrap();
+    let first = std::fs::metadata(log(&dir)).unwrap().len();
+    store.put_records(&[note("second")]).unwrap();
+    let both = std::fs::metadata(log(&dir)).unwrap().len();
+    assert!(first < both, "a write makes the log longer");
+    let ids = |store: &Store| -> Vec<String> {
+        let found = store.list_records("note", "", i64::MIN).unwrap();
+        found.into_iter().map(|r| r.id).collect()
+    };
+    // The last eight bytes of a record are its checksum.
+    let places = [first + 1, first + 60, (first + both) / 2, both - 8, both - 1];
+    let is_whole = std::fs::read(log(&dir)).unwrap();
+    let cut = places.map(|at| is_whole[..at as usize].to_vec());
+    // A file system can give a file its length before it writes the bytes.
+    let empty = places.map(|at| {
+        let mut bytes = is_whole.clone();
+        bytes[at as usize..].fill(0);
+        bytes
+    });
+    for (case, found) in cut.into_iter().chain(empty).enumerate() {
+        let copy = killed(&dir);
+        std::fs::write(log(&copy), &found).unwrap();
+        let store = Store::open_without_fts(&db(&copy)).unwrap();
+        assert_eq!(ids(&store), ["first"], "case {case}, {first} to {both}");
+        if let Some(kept) = store.damaged_log() {
+            assert_eq!(std::fs::read(kept).unwrap(), found, "the log as it was found");
+        }
+        store.put_records(&[note("third")]).unwrap();
+        drop(store);
+        let store = Store::open_without_fts(&db(&copy)).unwrap();
+        assert_eq!(ids(&store), ["first", "third"]);
+        assert_eq!(store.damaged_log(), None, "it is repaired");
+    }
+    // Something else than a kill: bytes in the middle are wrong.
+    let copy = killed(&dir);
+    let mut bytes = std::fs::read(log(&copy)).unwrap();
+    let middle = (first + both) as usize / 2;
+    bytes[middle] ^= 0xFF;
+    std::fs::write(log(&copy), &bytes).unwrap();
+    let store = Store::open_without_fts(&db(&copy)).unwrap();
+    assert_eq!(ids(&store), ["first"]);
+    assert_eq!(std::fs::read(store.damaged_log().unwrap()).unwrap(), bytes);
+}
+
+/// What is wrong is said, and nobody is sent to look for another process.
+#[test]
+fn only_a_database_that_another_has_open_is_called_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(db(&dir), "this is no database").unwrap();
+    let Err(error) = Store::open_without_fts(&db(&dir)) else {
+        panic!("it is no database")
+    };
+    assert!(!argus_store::is_in_use(&error), "{error:#}");
+    assert!(argus_store::is_in_use(
+        &anyhow::anyhow!("Could not set lock on file : graph.lbug").context("cannot open it")
+    ));
 }
 
 #[test]

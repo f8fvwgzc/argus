@@ -74,8 +74,20 @@ sidebar lists**, and **the app name is never drawn in the window**.
 A click on the chosen project shows everything again. The app remembers the section, the project, the board
 and the window's frame.
 
-- **Search** (⌘K): a panel over the window with the tabs All, Sessions, Issues, Reviews and Projects. Arrow keys
-  choose, Return opens, Tab changes the tab, Esc closes.
+- **Search** (⌘K): a panel over the window with the tabs Sessions, Issues, Reviews, Projects and Ask the code. Arrow
+  keys choose, Return opens, Tab changes the tab, Esc closes.
+- **Ask the code** (the last tab): the field takes a question, the folder is chosen at the right end of the tabs
+  (first the project that is open, then the folder asked about before), Return asks (`POST ask`, section 4) and the
+  panel stays open.
+  - Field empty: the forms as choices in two columns. A click puts one in the field with its name selected.
+  - Answer: the question as understood (dim), the headline, then the groups. A group is its title, its plain count
+    and, at the right, Certain, Maybe or Unknown as a small dim word, never a badge. A row is its sentence, the place
+    in mono and an arrow when it has a chain; the chain opens under it, numbered, and only a step that is not certain
+    has its word. The notes and what the answer was read from close it, in dim. Everything is one list with one scroll.
+  - A place shows the file in the Finder: nothing is opened, because opening a script could run it.
+  - Candidates are choices ("Did you mean", or the list of things a name fits). A question that is refused shows the
+    reason and the forms. With a daemon that has no `ask` the tab says "Argus needs an update"; without a folder it
+    leads to Folders.
 - **Settings** (⌘,): a window of its own, 820×600 (at least 720×520), with the groups on the left and "Updates"
   pinned to the bottom. A page is a title, one sentence, and cards with hairlines between their rows.
 - **Messages** ("Saved", an error with what failed) are a small card in a row of its own under the page, so it never covers a message
@@ -222,13 +234,13 @@ poll of the menu-bar panel runs.
 | `theme.rs` | foundation | the tokens of section 2, the gpui-component theme set to them, light/dark/system |
 | `api/mod.rs`, `api/client.rs` | foundation | HTTP client: `/health` negotiation (`api` field, else `/lge/api`), GET/POST/DELETE, JSON with `preserve_order`, no `Origin`, `content-type: application/json` on every POST |
 | `api/models.rs` | foundation | serde types for every endpoint (all fields `#[serde(default)]`, tolerant of missing keys) |
-| `api/projects.rs`, `api/board.rs`, `api/reviewer.rs`, `api/providers.rs` | foundation | serde types for the endpoints in sections 4, 8, 9 and 10 |
+| `api/projects.rs`, `api/board.rs`, `api/reviewer.rs`, `api/providers.rs`, `api/ask.rs` | foundation | serde types for the endpoints in sections 4, 8, 9 and 10 |
 | `cli.rs` | foundation | finds the CLI (`~/.local/bin/argus`, then `~/.local/bin/lge`, then a path from settings) and runs subcommands with `--json` on the background executor |
 | `state.rs` | foundation | `AppState` entity: polling (status 3 s, projects 5 s while visible), last-good snapshot, errors, selection, seen-marks, prefs (`~/.argus/desktop.json`) |
 | `ui/shell.rs` | foundation | the window: sidebar, list column and page, section routing, the message card |
 | `ui/sidebar.rs` | foundation | what the sidebar lists for each section, its status line and its toolbar |
 | `ui/parts.rs` | foundation | the parts every page is built of: sidebar rows, page and reader headers, list rows, badges, cards, dialogs, empty states |
-| `ui/search.rs` | foundation | the ⌘K panel |
+| `ui/search.rs`, `ui/ask.rs` | foundation | the ⌘K panel, and its tab "Ask the code" |
 | `ui/reader.rs` | conversations | the header over a conversation and its facts |
 | `ui/widgets.rs`, `ui/icons.rs` | foundation | shared pieces: rows, state dot, section header, empty state, number/byte/percent/time formatters (ported verbatim from the web page's JS); the Lucide icons the default bundle lacks |
 | `ui/overview.rs`, `ui/charts.rs` | foundation | the dashboard of section 2; the map of a year, weekly bars, the bars of a range, the token mix |
@@ -237,7 +249,7 @@ poll of the menu-bar panel runs.
 | `ui/items.rs` | conversations | the items of a review or an issue (sections 9 and 11) as that transcript: steps folded, a run as one quiet line |
 | `ui/live.rs` | conversations | the Live list and the selected session |
 | `ui/board/mod.rs`, `data.rs`, `columns.rs`, `context.rs`, `issue.rs`, `conversation.rs`, `talk.rs`, `pending.rs`, `place.rs` | board | section 8; an issue's page is `issue.rs` (the left side) and `conversation.rs` (header, conversation, composer), `pending.rs` knows which answers count while something is on its way, `place.rs` is the branch and worktree of an issue, `talk.rs` follows what is said in it |
-| `ui/reviewer/mod.rs`, `data.rs`, `list.rs`, `start.rs`, `chat.rs`, `github.rs`, `settings.rs` | reviewer | section 9 |
+| `ui/reviewer/mod.rs`, `data.rs`, `list.rs`, `start.rs`, `chat.rs`, `claims.rs`, `github.rs`, `settings.rs` | reviewer | section 9; `claims.rs` says which names were not found |
 | `ui/providers/mod.rs`, `data.rs`, `words.rs`, `picker.rs` | providers | section 10: the providers and every change to them (one entity, kept by `ReviewData`, for both windows), their states and rules in words, and the button a model is chosen with |
 | `ui/providers/page.rs`, `connections.rs`, `models.rs`, `rules.rs` | providers | Settings > AI providers |
 | `ui/sessions.rs`, `ui/drawer.rs` | tabs A | Sessions tab, background requests, before/after table, import, session sheet |
@@ -384,6 +396,66 @@ alone. `fixtures/status/` has a whole status for each case the Savings page has 
 `worktree` must be one of the project's worktrees and `path` one of the review's files, otherwise 400.
 The snapshot tree uses a temporary index (`GIT_INDEX_FILE`), never the agent's index.
 
+### `POST ask`
+```json
+{"repo": "/abs/folder", "question": "who calls create_order", "target": null}
+```
+A question about the code, answered from the graph of the folder: no model, no cost, the same bytes for the same
+graph and question (unless the time ran out). Only the fixed forms are understood (`GET ask/forms`); any other
+question is refused, never guessed at.
+```json
+{"ok": true, "answered": true, "form": "callers",
+ "understood": "Who calls or uses `create_order` (function, api/orders.py:10)",
+ "headline": "`create_order` has at least 3 users: … 1 more call with this name has no known target.",
+ "groups": [{"title": "Callers", "certainty": "certain", "more": 0, "rows": [{
+   "text": "post_order calls create_order", "name": "post_order", "path": "api/routes.py", "line": 21,
+   "end_line": 21, "via": "calls", "id": "5c0e…", "chain": []}]}],
+ "notes": ["Each user is listed once for each thing it uses, with its first line."],
+ "candidates": [{"id": "9f12…", "name": "Cart.create_order", "kind": "method", "path": "shop/cart.py", "line": 4}],
+ "index": {"commit": "c0ffee…", "files": 812, "at": 1734400000, "fresh": true}}
+```
+Every field is always there when `answered` is true.
+
+* `form`: `defined`, `callers`, `calls`, `impact`, `tests`, `endpoints_of_table`, `tables`, `dependents`,
+  `dependencies`, `path`, `table_users`, `count`, `list`, `card` (a name alone).
+* `headline`, `understood` and `notes` are plain sentences with names in back-ticks. `text` of a row has none.
+* `certainty`: `certain` (read from the source), `maybe` (matched by a name alone) or `unknown` (a call without a
+  known target, or a line that names the thing without a link: never a fact about it). A chain is as sure as its
+  weakest step. The groups come in the order in which they are to be shown, and none is empty.
+* `more`: rows of the group that were left out. A group has at most 40 rows.
+* `path`, `line`, `end_line`: the place to open: the call itself for a direct link, else where the thing is defined.
+  `""` and `0` when there is none. Paths are relative to the folder.
+* `chain`: the steps that were followed when there is more than one link between the row and the subject, else empty:
+  `{"text": "post_order calls create_order", "path": "api/routes.py", "line": 21, "certainty": "certain"}`, in order.
+  In a `path` answer the rows are the steps and the last row has the whole chain.
+* `id`: send it as `target`, with a question that has the row's `name` in back-ticks, to ask about the row itself;
+  empty for a line of text.
+* `candidates`: the other things that have the name. When the name alone does not say which one is meant, `groups` is
+  empty and the headline asks to choose: send the same question again with the `id` of one as `target`. Only things
+  the question can be asked about are offered. For the form with two names `target` is always two ids with a comma
+  between them, in the order of the names; a note has the id of a name that is clear already. A `target` that does not
+  fit the name, or the wrong number of ids, is refused with the reason.
+* `index`: what the answer was read from. `at` is in seconds. `fresh` is false when files have changed since and the
+  graph could not be brought up to date in time; a note says so too, and names the listed files that have changed.
+  Files that are gone are left out of the answer.
+
+A question that is not answered, a name that is not in the graph, an unknown folder, and a graph that is still being
+built or could not be opened all come back as 200 with `answered` false and the reason in plain words:
+```json
+{"ok": true, "answered": false, "reason": "Nothing in the graph is called `creat_order`. …",
+ "forms": ["who calls create_order", "…"], "candidates": [{"id": "5c0e…", "name": "create_order", "…": "as above"}]}
+```
+`candidates` is there only when names that are close were found. `why` is there only when the graph could not be asked
+at all: `unknown_folder` (offer to add it; also for a git worktree or clone inside a listed folder, which has files of
+its own), `indexing` or `busy` (ask again in a moment), `failed` (the reason has the error). A folder that is being
+indexed, is busy or takes in changed files is waited for, for up to five seconds in all. 400 only for a body that is not
+as above; `error` then says whether something is missing, the body is no valid JSON, or it is over 1 MB. After that wait
+the search for links stops after two seconds, and an answer that was cut short says so in `headline` and in `notes`. What
+was begun then is finished, so an answer can take longer than that.
+
+### `GET ask/forms`
+`{"ok": true, "forms": ["where is create_order defined", "who calls create_order", "…"]}`: one question of every form.
+
 ### `/health`
 `{"ok": true, "name": "argus", "version": "0.1.0", "api": "/argus/api"}` (`ok` stays the first key).
 
@@ -398,6 +470,7 @@ success, 1 on failure (the JSON then has `"ok": false, "error": "…"`).
 | `argus daemon start` / `stop` / `restart` | same shape as status, after the action, plus `"message"` |
 | `argus daemon install [--port N] [--workspace DIR]…` / `uninstall` | LaunchAgent with `RunAtLoad`/`KeepAlive`, absolute paths, log `~/.argus/serve.log`; boots out the old `dev.lge.daemon` first |
 | `argus daemon logs [--lines N]` | `{"ok":true,"log":"/abs","lines":["…"]}` |
+| `argus ask "<question>" [--target ID] [--repo DIR]` | the answer of `POST ask` (section 4). `"answered": false` is an answer, not a failure: exit code 0 |
 | `argus codex status` | `{"ok":true,"config":"/abs/config.toml","connected":bool,"base_url":"…"|null,"other_url":"…"|null,"mcp":bool,"backup":"/abs"|null,"lines":["# Model requests go through the local Argus proxy. Remove this line to stop.","openai_base_url = \"http://127.0.0.1:8787/v1\""]}` |
 | `argus codex connect [--port N] [--force]` / `disconnect` | status shape after the action. Uses `toml_edit`, atomic write, mode 600, one-time backup `config.toml.before-argus` (an existing `.before-lge` is kept) and one more (`config.toml.before-argus-2`, …) when `--force` replaces an address that is in no backup, recognises the old lge marker, `codex mcp add local_graph --url …/mcp` (the MCP key `local_graph` and tool names never change) |
 | `argus update check` | `{"ok":true,"current":"0.1.0","latest":"0.1.1"|null,"available":bool,"url":"release page","method":"download"|"source"|"none","source_dir":"/abs"|null}` |
@@ -552,9 +625,9 @@ first shows the exact text. A GitHub App can come later behind the same trait.
 | `POST reviewer` | any of `api_key model effort base_url max_tokens` (`"api_key":""` removes it) → as above |
 | `GET reviewer/models` | `{"models":["…"]}`, asked from the provider |
 | `GET reviewer/targets?project=<id>` | `{"prs":[{"number","title","author","base","head","url","draft","updated_at","checks":"pass\|fail\|pending\|none"}],"branches":["…"],"default_branch":"main","commits":[{"sha","subject","at"}],"error":null}` |
-| `GET reviews?project=<id>` (or all) | `{"reviews":[Review]}`, newest first |
+| `GET reviews?project=<id>` (or all) | `{"reviews":[Review],"claim_totals":Totals}`, newest first |
 | `POST reviews` | `{"project_id","target":Target,"note"?}` → Review, running |
-| `GET reviews/<id>?after=<seq>` | `{"review":Review,"items":[Item]}`, items with a larger `seq` |
+| `GET reviews/<id>?after=<seq>` | `{"review":Review,"items":[Item],"claim_totals":Totals}`, items with a larger `seq` |
 | `POST reviews/<id>/message` | `{"text"}` → Review |
 | `POST reviews/<id>/stop`, `DELETE reviews/<id>` | → Review, `{"deleted":true}` |
 | `POST reviews/<id>/findings/<fid>` | `{"state":"open"\|"accepted"\|"dismissed","reason"?}` → Review |
@@ -569,14 +642,24 @@ Review:  {"id":"…","project_id":"…","project":"repo-a","target":Target,"titl
           "files":12,"additions":0,"deletions":0,"skipped":[{"path","reason"}],"findings":[Finding],
           "stage":{"checks":"pass|fail|pending|none","merged":false,"deployed":"production"|null},
           "model":"…","tokens":{"input":0,"cached":0,"output":0,"reasoning":0},"error":null,"posted_url":null,
-          "created_at":0,"updated_at":0}
+          "claims":Claims|null,"created_at":0,"updated_at":0}
 Finding: {"id":"f1","kind":"bug|regression|security|contract|test|performance|design|question",
           "severity":"critical|high|medium|low","title":"…","body":"markdown","file":"src/a.rs","line":10,
           "end_line":12,"side":"new|old","quote":"…","confidence":"verified|likely|guess","fix":"markdown",
-          "state":"open|accepted|dismissed","reason":""}
+          "state":"open|accepted|dismissed","reason":"","claims":Claims|null}
 Item:    {"seq":7,"at":1734400000123,"kind":"user|assistant|reasoning|tool|finding|verdict|error",
-          "text":"…","tool":"read_diff"|null,"args":"src/a.rs"|null,"output":"…"|null,"ms":12,"ok":true,"running":false}
+          "text":"…","tool":"read_diff"|null,"args":"src/a.rs"|null,"output":"…"|null,"ms":12,"ok":true,"running":false,
+          "claims":Claims|null}
+Claims:  {"checked":6,"confirmed":5,"not_found":[{"text":"Basket::total","why":"…",
+          "where":"title|body|fix|challenge|summary|answer"}],"unknown":2}
+Totals:  {"checked":212,"confirmed":209,"not_found":3,"unknown":40}
 ```
+**Claims** are the files, lines and names a text of the model mentions, looked up in the version under review and its
+diff (`argus-agent::claims`): `checked` is `confirmed` plus those not found, `unknown` could not be told. `null` is a
+text that was not looked up (a review from before this check, or one still running). `claims` of a Review are those of its
+summary, of an Item those of a chat answer. `claim_totals` adds up all of them, chat answers included, for one review or for
+the reviews listed. They are for the person: the model does not get them and no finding is dropped for them.
+
 An item that is still `running` is sent again, with the same `seq`, once it is done. A refused finding or
 verdict is a `tool` item with `"ok": false`; the note a review was started with is a `user` item; the `verdict`
 item ends a review. At the token limit the state is `stopped` with the reason in `error`. Four reviews run at
@@ -585,8 +668,11 @@ once; a fifth is a 400. `base` may be `<sha>^`.
 **Screen.** A conversation of section 2. Its header has the verdict as a dot and a word, the checks, merged and
 deployed, the model, the files with +/− and the dates. The agent's steps are folded to one line ("Read 6 files,
 traced 3 callers ›"). Findings are rows in the chat (severity, title, `file:line`), open to the quoted lines, the
-explanation and the fix, with **Accept** and **Dismiss…** (asks for the reason it remembers). The composer asks the
-agent anything about the change; the gear in it opens Settings > Code review (token limit, GitHub state). **Post…** shows the exact text first.
+explanation and the fix, with **Accept** and **Dismiss…** (asks for the reason it remembers). A name that was not found
+is one dim line under the finding's title ("Not found in this version: `name`", the reason in the tooltip); under the
+verdict stands how many names were checked; under the list of all reviews, "3 of 212 names in all reviews were not
+found". The composer asks the agent anything about the change; the gear in it opens Settings > Code review (token
+limit, GitHub state). **Post…** shows the exact text first.
 
 ## 10. AI providers and model routing
 

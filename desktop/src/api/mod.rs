@@ -3,12 +3,14 @@
 //! - [`client`]: the blocking loopback client (prefix negotiation, GET/POST/DELETE).
 //! - [`models`]: tolerant serde types for every existing endpoint (`.notes/map_api.md`).
 //! - [`projects`]: tolerant serde types and paths for the phase-2 endpoints (DESIGN.md section 4).
+//! - [`ask`]: questions about the code (section 4, `POST ask`).
 //! - [`board`], [`reviewer`], [`providers`]: the same for the issue board, the Reviewer agent and the
 //!   AI providers (sections 8, 9 and 10).
 //!
 //! The client blocks: run it with `cx.background_spawn`, never on the main thread. Paths below
 //! are relative to the negotiated prefix (`/argus/api/` or `/lge/api/`).
 
+pub mod ask;
 pub mod board;
 pub mod client;
 pub mod models;

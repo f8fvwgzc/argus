@@ -232,6 +232,11 @@ impl<'a> Index<'a> {
         self.families.get(path).copied().unwrap_or("")
     }
 
+    /// Every symbol, in no particular order.
+    pub fn symbols(&self) -> impl Iterator<Item = &'a SymbolRec> + '_ {
+        self.by_id.values().copied()
+    }
+
     /// Any symbol, module symbols included (they own top-level calls and facts).
     pub fn sym(&self, id: &str) -> Option<&'a SymbolRec> {
         self.by_id.get(id).copied()
@@ -250,6 +255,20 @@ impl<'a> Index<'a> {
     /// The symbol called `name` in `file`, when there is exactly one.
     pub fn one_in_file(&self, file: &str, name: &str, want: Want) -> Option<&'a SymbolRec> {
         one(self.in_file(file, name, want))
+    }
+
+    /// Symbols called `name` at the top of `file`, which is what another file can
+    /// import. A function inside another one and a member of an object are not.
+    pub fn at_top(&self, file: &str, name: &str, want: Want) -> Vec<&'a SymbolRec> {
+        let mut found = self.in_file(file, name, want);
+        if let Some(module) = self.module_of(file) {
+            found.retain(|s| {
+                s.qualified_name
+                    .rsplit_once('.')
+                    .is_none_or(|(scope, _)| scope == module.qualified_name)
+            });
+        }
+        found
     }
 
     /// The symbol with this qualified name in `file`, when there is exactly one.
@@ -300,15 +319,24 @@ impl<'a> Index<'a> {
     }
 }
 
-/// The languages that call each other by name: Python, TypeScript and
-/// JavaScript (as before any other language was indexed), C with C++,
-/// Objective-C, CUDA and Swift, the JVM languages, the BEAM languages, Lua with Luau;
-/// every other language on its own. "" when the language is not known, which
-/// matches every family.
+/// The [`family_of`] the language of a file, from its extension when the record
+/// has no language.
 pub(crate) fn family(file: &FileRec) -> &str {
-    match file.lang.as_str() {
-        lang::PYTHON | lang::TYPESCRIPT | lang::JAVASCRIPT => "script",
-        "" if Lang::of(file) != Lang::Other => "script",
+    match (file.lang.as_str(), Lang::of(file)) {
+        ("", Lang::Python) => family_of(lang::PYTHON),
+        ("", Lang::Script) => family_of(lang::TYPESCRIPT),
+        (lang, _) => family_of(lang),
+    }
+}
+
+/// The languages that call each other by name: TypeScript with JavaScript, C
+/// with C++, Objective-C, CUDA and Swift, the JVM languages, the BEAM languages,
+/// Lua with Luau; every other language on its own. Python and JavaScript meet
+/// through HTTP, a queue or a process, never through a call. "" when the
+/// language is not known, which matches every family.
+pub(crate) fn family_of(lang: &str) -> &str {
+    match lang {
+        lang::TYPESCRIPT | lang::JAVASCRIPT => "script",
         // Swift calls Objective-C (and C) of its target by the same names.
         lang::C | lang::CPP | lang::OBJC | lang::CUDA | lang::SWIFT => "c",
         lang::JAVA | lang::KOTLIN | lang::SCALA | lang::GROOVY => "jvm",
@@ -492,13 +520,11 @@ mod tests {
             lang: lang.into(),
             ..FileRec::default()
         };
-        for (path, lang) in [
-            ("a.py", "python"),
-            ("a.ts", "typescript"),
-            ("a.js", "javascript"),
-            ("a.tsx", ""),
-        ] {
+        for (path, lang) in [("a.ts", "typescript"), ("a.js", "javascript"), ("a.tsx", "")] {
             assert_eq!(family(&file(path, lang)), "script", "{path}");
+        }
+        for (path, lang) in [("a.py", "python"), ("a.py", "")] {
+            assert_eq!(family(&file(path, lang)), "python", "{path}");
         }
         for (path, lang) in [("a.c", "c"), ("a.cpp", "cpp"), ("a.m", "objc"), ("a.cu", "cuda")] {
             assert_eq!(family(&file(path, lang)), "c", "{path}");

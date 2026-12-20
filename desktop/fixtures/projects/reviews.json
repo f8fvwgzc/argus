@@ -65,7 +65,13 @@
      "confidence": "high",
      "fix": "Return early when `take()` is `false`:\n\n```rust\nif !self.budget.take() {\n    return Ok(Delivery::Later);\n}\n```",
      "state": "open",
-     "reason": ""
+     "reason": "",
+     "claims": {
+      "checked": 6,
+      "confirmed": 6,
+      "not_found": [],
+      "unknown": 1
+     }
     },
     {
      "id": "f2",
@@ -79,9 +85,21 @@
      "side": "new",
      "quote": "assert_eq!(attempts, 3);",
      "confidence": "high",
-     "fix": "Start the counter at 0 in `Delivery::new`.",
+     "fix": "Start the counter at 0 in `Attempts::begin`.",
      "state": "open",
-     "reason": ""
+     "reason": "",
+     "claims": {
+      "checked": 4,
+      "confirmed": 3,
+      "not_found": [
+       {
+        "text": "Attempts::begin",
+        "why": "`begin` is in no file of this version and not in the diff",
+        "where": "fix"
+       }
+      ],
+      "unknown": 0
+     }
     },
     {
      "id": "f3",
@@ -97,7 +115,13 @@
      "confidence": "medium",
      "fix": "Cap it at one hour.",
      "state": "dismissed",
-     "reason": "Three attempts at most, so this cannot happen."
+     "reason": "Three attempts at most, so this cannot happen.",
+     "claims": {
+      "checked": 2,
+      "confirmed": 2,
+      "not_found": [],
+      "unknown": 0
+     }
     }
    ],
    "error": null,
@@ -134,7 +158,13 @@
     "reasoning": 6100
    },
    "created_at": 1797478500,
-   "updated_at": 1797479100
+   "updated_at": 1797479100,
+   "claims": {
+    "checked": 0,
+    "confirmed": 0,
+    "not_found": [],
+    "unknown": 0
+   }
   },
   {
    "project_id": "a1b2c3d4e5f60718",
@@ -177,5 +207,11 @@
    "created_at": 1797390000,
    "updated_at": 1797391000
   }
- ]
+ ],
+ "claim_totals": {
+  "checked": 13,
+  "confirmed": 12,
+  "not_found": 1,
+  "unknown": 1
+ }
 }

@@ -318,6 +318,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "argus-profile"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argus-core",
+ "argus-index",
+ "flate2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "argus-projects"
 version = "0.1.0"
 dependencies = [
@@ -360,6 +374,7 @@ dependencies = [
  "argus-index",
  "argus-mcp",
  "argus-memory",
+ "argus-profile",
  "argus-projects",
  "argus-providers",
  "argus-retrieve",

@@ -1,9 +1,12 @@
 //! Python extraction: symbols, call sites, import sites and fact sites.
 
+mod objects;
+mod schema;
 mod scope;
 mod strings;
 
 use crate::facts::{self, fact_site, Piece, UrlShape};
+use crate::names::{self, Ask, Use};
 use crate::{cap_body, unique_ids};
 use anyhow::{Context, Result};
 use argus_core::{
@@ -24,7 +27,7 @@ struct Ctx<'a> {
     service: &'a str,
     file_is_test: bool,
     /// Names bound at module level, and the string constants among them.
-    module: Bindings,
+    module: Bindings<'static>,
     /// Router and blueprint variables: name -> (URL prefix, the prefix is a literal).
     prefixes: HashMap<String, (String, bool)>,
     /// Variables bound to an HTTP session or client.
@@ -34,6 +37,14 @@ struct Ctx<'a> {
     /// Strings already searched for SQL (as part of a larger expression, or a
     /// docstring), by node id.
     sql_seen: HashSet<usize>,
+    /// Strings that something in this file runs as SQL, by node id.
+    running: HashSet<usize>,
+    /// Nodes that may still be read to find the classes of objects.
+    nodes_left: usize,
+    /// Names whose meaning depends on where they are written.
+    asks: Vec<Ask>,
+    /// Definitions by node id -> the symbol recorded for each.
+    defined: HashMap<usize, String>,
     depth: usize,
     out: ParsedFile,
 }
@@ -59,7 +70,7 @@ struct Scope<'s> {
     /// Methods of the nearest enclosing class, for `self.method` references.
     methods: Option<&'s HashSet<String>>,
     /// Names bound by the enclosing functions; `None` outside any function.
-    locals: Option<&'s Bindings>,
+    locals: Option<&'s Bindings<'s>>,
 }
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
@@ -97,6 +108,10 @@ pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Re
         http_clients: HashSet::new(),
         decorator_calls: HashSet::new(),
         sql_seen: HashSet::new(),
+        running: crate::run::texts_that_run(root, src),
+        nodes_left: objects::MOST_NODES,
+        asks: Vec::new(),
+        defined: HashMap::new(),
         depth: 0,
         out: ParsedFile::default(),
     };
@@ -135,6 +150,9 @@ pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Re
         locals: None,
     };
     visit(root, &mut ctx, &scope);
+    ctx.out.schema = schema::read(root, &ctx);
+    let meanings = names::python::meanings(root, src, ctx.asks.iter().map(|a| a.at));
+    names::tell(path, ctx.asks, &meanings, &ctx.defined, &mut ctx.out);
     unique_ids(&mut ctx.out);
     Ok(ctx.out)
 }
@@ -246,6 +264,7 @@ fn symbol_key(def: Node, ctx: &Ctx, scope: &Scope) -> Option<SymbolKey> {
 fn define(def: Node, outer: Node, ctx: &mut Ctx, scope: &Scope) -> Option<String> {
     let SymbolKey { name, kind, qn, id } = symbol_key(def, ctx, scope)?;
     let is_class = kind == kind::CLASS;
+    ctx.defined.insert(def.id(), id.clone());
     let body = def.child_by_field_name("body");
     let sig_end = body.map(|b| b.start_byte()).unwrap_or(def.end_byte());
     let signature: String = String::from_utf8_lossy(&ctx.src[def.start_byte()..sig_end])
@@ -273,7 +292,7 @@ fn define(def: Node, outer: Node, ctx: &mut Ctx, scope: &Scope) -> Option<String
     // Base classes and default arguments are evaluated in the outer scope,
     // but for the call graph we attribute everything inside to this symbol.
     if is_class {
-        inherits(def, ctx, scope, &id);
+        inherits(def, ctx, &id);
         let methods = method_names(def, ctx.src);
         let inner = Scope {
             qn: &qn,
@@ -329,6 +348,7 @@ fn record_call(call: Node, ctx: &mut Ctx, owner_id: &str) {
     }
     let line = call.start_position().row as i64 + 1;
     let col = call.start_position().column.to_string();
+    ctx.ask(f, owner_id, line);
     ctx.out.calls.push(CallSite {
         id: stable_id(&["call", ctx.path, owner_id, &name, &line.to_string(), &col]),
         caller_id: owner_id.to_string(),
@@ -475,7 +495,42 @@ fn decorator_expr(decorator: Node) -> Option<Node> {
     expr
 }
 
+/// The name that an expression starts with: `load` in `load()`, `util` in
+/// `util.slug()` and in `util.Repo().save()`.
+fn first_name(expr: Node) -> Option<Node> {
+    let mut root = expr;
+    while let Some(inner) = match root.kind() {
+        "attribute" => root.child_by_field_name("object"),
+        "call" => root.child_by_field_name("function"),
+        _ => None,
+    } {
+        root = inner;
+    }
+    (root.kind() == "identifier").then_some(root)
+}
+
 impl Ctx<'_> {
+    /// Asks what the name in front of the call of `callee` means there. `owner`
+    /// and `line` are those of the call.
+    fn ask(&mut self, callee: Node, owner: &str, line: i64) {
+        if let Some(name) = first_name(callee) {
+            let used = if name == callee { Use::Called } else { Use::Receiver };
+            self.asks.push(Ask::new(name, self.src, owner, line, used));
+        }
+    }
+
+    /// Says that `owner` names what is `written` at `node` without calling it,
+    /// when that can be a symbol: what the scopes around it bind the name to is
+    /// known when the whole file has been read.
+    fn mention(&mut self, node: Node, written: &str, kind: &str, owner: &str, at: (i64, i64)) {
+        if let Some(name) = first_name(node) {
+            let said = fact_site(self.path, owner, kind, written, "", at, true);
+            let place = self.out.facts.len();
+            let used = Use::Mentioned { said, place };
+            self.asks.push(Ask::new(name, self.src, owner, at.0, used));
+        }
+    }
+
     fn fact(&mut self, symbol_id: &str, kind: &str, key: &str, detail: &str, at: (i64, i64), literal: bool) {
         if key.is_empty() {
             return;
@@ -485,16 +540,12 @@ impl Ctx<'_> {
             .push(fact_site(self.path, symbol_id, kind, key, detail, at, literal));
     }
 
-    fn is_variable(&self, name: &str, locals: Option<&Bindings>) -> bool {
-        locals.is_some_and(|l| l.names.contains(name)) || self.module.names.contains(name)
-    }
-
     /// The string a variable was assigned, when it was assigned once in the
     /// nearest scope that binds it.
-    fn const_pieces<'b>(&'b self, name: &str, locals: Option<&'b Bindings>) -> Option<&'b Vec<Piece>> {
+    fn const_pieces<'b>(&'b self, name: &str, locals: Option<&'b Bindings<'b>>) -> Option<&'b Vec<Piece>> {
         match locals {
-            Some(l) if l.names.contains(name) => l.strings.get(name),
-            _ => self.module.strings.get(name),
+            Some(l) if l.holds(name) => l.string(name),
+            _ => self.module.string(name),
         }
     }
 
@@ -720,45 +771,41 @@ impl Ctx<'_> {
         }
     }
 
-    /// The key of a `reference` fact for a name passed around without being
-    /// called, or `None` when the name cannot be a symbol: a local variable, a
-    /// module-level variable, a builtin, or an attribute of `self` that is not a method.
-    fn reference_key(&self, name: &str, scope: &Scope) -> Option<String> {
-        let mut parts = name.split('.');
-        let root = parts.next()?;
+    /// A `reference` fact for a name passed around without being called. A
+    /// builtin, or an attribute of `self` that is not a method, is no symbol.
+    fn reference(&mut self, node: Node, name: &str, owner: &str, scope: &Scope) {
+        let (root, member) = name.split_once('.').unwrap_or((name, ""));
         if root == "self" || root == "cls" {
-            let method = parts.next()?;
-            let is_method = parts.next().is_none() && scope.methods.is_some_and(|m| m.contains(method));
-            return is_method.then(|| format!("self.{method}"));
+            if scope.methods.is_some_and(|m| m.contains(member)) {
+                let key = format!("self.{member}");
+                self.fact(owner, fact::REFERENCE, &key, "", lines(node), true);
+            }
+        } else if !is_builtin(root) {
+            self.mention(node, name, fact::REFERENCE, owner, lines(node));
         }
-        if self.is_variable(root, scope.locals) || is_builtin(root) {
-            return None;
-        }
-        Some(name.to_string())
     }
 
     /// Names passed as arguments: `register(handler)`, `Depends(get_db)`, `session.query(Order)`.
     fn references(&mut self, args: &Args, scope: &Scope) {
         for arg in args.values() {
             let Some(name) = dotted(arg, self.src) else { continue };
-            if let Some(key) = self.reference_key(&name, scope) {
-                self.fact(scope.owner_id, fact::REFERENCE, &key, "", lines(arg), true);
-                continue;
-            }
             // `cur.execute(GET_ORDER)`: SQL kept in a module constant is run by
             // the function that passes it on. Reached through a variable, so not literal.
-            let module_constant = scope.locals.is_some_and(|l| !l.names.contains(&name));
-            if let Some(pieces) = self.module.strings.get(&name).filter(|_| module_constant).cloned() {
-                self.sql_pieces(&pieces, lines(arg), scope, false);
+            let module_constant = scope.locals.is_some_and(|l| !l.holds(&name));
+            match self.module.string(&name).filter(|_| module_constant).cloned() {
+                Some(pieces) => self.sql_pieces(&pieces, lines(arg), scope, false),
+                None => self.reference(arg, &name, scope.owner_id, scope),
             }
         }
     }
 
-    /// Table facts for SQL text. `direct` is false when the text came through a variable.
+    /// Table facts for SQL text. `direct` is false when the text came through a
+    /// variable or nothing here runs it; a table the text itself leaves open is
+    /// not literal either.
     fn sql_pieces(&mut self, pieces: &[Piece], at: (i64, i64), scope: &Scope, direct: bool) {
         for r in facts::sql_refs(pieces) {
             let (table, literal) = match r.hole {
-                None => (r.table, direct),
+                None => (r.table, direct && r.known),
                 // The table name is interpolated: known only when it is a constant of this file.
                 Some(i) => {
                     let Some(Piece::Hole(expr)) = pieces.get(i) else {
@@ -799,7 +846,8 @@ fn sql_facts(node: Node, ctx: &mut Ctx, scope: &Scope) {
     }
     let Some(t) = text_of(node, ctx.src) else { return };
     ctx.sql_seen.extend(t.nodes.iter().copied());
-    ctx.sql_pieces(&t.pieces, lines(node), scope, true);
+    let runs = ctx.running.contains(&node.id());
+    ctx.sql_pieces(&t.pieces, lines(node), scope, runs);
 }
 
 /// Facts from one call: HTTP client calls, queue calls, and names passed as arguments.
@@ -825,6 +873,11 @@ fn call_facts(call: Node, ctx: &mut Ctx, scope: &Scope) {
             "send_task" => ctx.celery_send(call, &args, scope),
             _ => {}
         }
+        if let Some(object) = f.child_by_field_name("object") {
+            objects::call_facts(call, object, method, &args, ctx, scope);
+        }
+    } else if f.kind() == "identifier" {
+        objects::statement_facts(call, text(f, ctx.src), &args, ctx, scope);
     }
     ctx.references(&args, scope);
 }
@@ -836,8 +889,8 @@ fn decorator_facts(decorator: Node, ctx: &mut Ctx, scope: &Scope, def_id: &str) 
         // `@login_required`: the decorated symbol references the decorator.
         let Some(name) = dotted(expr, ctx.src) else { return };
         let is_accessor = [".setter", ".getter", ".deleter"].iter().any(|s| name.ends_with(s));
-        if let Some(key) = ctx.reference_key(&name, scope).filter(|_| !is_accessor) {
-            ctx.fact(def_id, fact::REFERENCE, &key, "", lines(expr), true);
+        if !is_accessor {
+            ctx.reference(expr, &name, def_id, scope);
         }
         return;
     }
@@ -939,8 +992,8 @@ fn model_table(stmt: Node, ctx: &mut Ctx, scope: &Scope) {
 }
 
 /// Base classes of a class. `object` is skipped, and so is a base that is a
-/// variable of this file (`Base = declarative_base()`): no class symbol stands for it.
-fn inherits(def: Node, ctx: &mut Ctx, scope: &Scope, class_id: &str) {
+/// variable (`Base = declarative_base()`), unless it holds a class of this file.
+fn inherits(def: Node, ctx: &mut Ctx, class_id: &str) {
     let Some(bases) = def.child_by_field_name("superclasses") else {
         return;
     };
@@ -952,14 +1005,12 @@ fn inherits(def: Node, ctx: &mut Ctx, scope: &Scope, class_id: &str) {
         } else {
             Some(base)
         };
-        let Some(name) = named.and_then(|n| dotted(n, ctx.src)) else {
+        let Some((named, name)) = named.and_then(|n| Some((n, dotted(n, ctx.src)?))) else {
             continue;
         };
-        let root = name.split('.').next().unwrap_or("");
-        if name == "object" || ctx.is_variable(root, scope.locals) {
-            continue;
+        if name != "object" {
+            ctx.mention(named, &name, fact::INHERITS, class_id, lines(base));
         }
-        ctx.fact(class_id, fact::INHERITS, &name, "", lines(base), true);
     }
 }
 

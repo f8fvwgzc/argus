@@ -4,9 +4,11 @@
 //! the same output for shuffled input) and through the checks below, which are
 //! worked out from the output and the input without the resolver's own rules.
 
-use crate::support::{run, Repo};
+use crate::support::{exposes, run, tables_named, Repo};
+use argus_core::schema::{Key, KeyKind, Reference, SchemaOp, SchemaSource, TableDef};
 use argus_core::{
-    fact, kind, normalize_route, service_id, CallSite, EdgeRec, EdgeType, NodeLabel, ResolveInput, Resolved, SymbolRec,
+    fact, file_id, kind, normalize_route, service_id, CallSite, EdgeRec, EdgeType, NodeLabel, ResolveInput, Resolved,
+    SymbolRec,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -101,8 +103,57 @@ const ROUTES: &[&str] = &[
     "${u}",
     "${B}/${p}",
 ];
+const PREFIXES: &[&str] = &["/v1", "/orders/", "", "/{t}", "/${v}", "api"];
+/// Classes, handlers and routers as another place names them.
+const TARGETS: &[&str] = &[
+    "Repo",
+    "Thing",
+    "Base",
+    "helper",
+    "run_it()",
+    "util.helper",
+    "util.router",
+    "ns.Repo",
+    "dflt",
+    "lib.render",
+    "Repo.save_all",
+    "this.helper",
+    "self.render",
+    "a.util",
+    "b.a.util",
+    "obj.fetch_one",
+    "&Repo",
+    "",
+    "no name",
+    "Nowhere",
+];
 const METHODS: &[&str] = &["GET", "POST", "", "ANY", "get"];
-const TABLES: &[&str] = &["orders", "Orders", "users", " "];
+const TABLES: &[&str] = &[
+    "orders",
+    "Orders",
+    "users",
+    " ",
+    "\"Items\"",
+    "auth.users",
+    "dbo.orders",
+    "sales.orders",
+];
+/// Files that describe a database: two folders of migrations with one for each
+/// dialect in one of them, and snapshots.
+const SCHEMA_PATHS: &[(&str, SchemaSource)] = &[
+    ("a/db/migrations/0001_a.sql", SchemaSource::Migration),
+    ("a/db/migrations/0002_b.sql", SchemaSource::Migration),
+    ("b/migrations/sqlite/1.sql", SchemaSource::Migration),
+    ("b/migrations/postgres/1.sql", SchemaSource::Migration),
+    ("w/src/schema.sql", SchemaSource::Snapshot),
+    ("w/db/schema.sql", SchemaSource::Snapshot),
+    ("w/db/old.sql", SchemaSource::Snapshot),
+    ("schema.sql", SchemaSource::Snapshot),
+    ("shared/1.sql", SchemaSource::Migration),
+];
+const CREATED: &[&str] = &["orders", "public.Orders", "users", "auth.users", "shop.users", "items"];
+/// The properties of a context class, also of a name that a table has.
+const PROPERTIES: &[&str] = &["orders", "Orders", "users", "", ""];
 const QUEUES: &[&str] = &["q1", "q2", ""];
 const WRITTEN: &[&str] = &[
     "Base",
@@ -119,6 +170,9 @@ const WRITTEN: &[&str] = &[
 ];
 const FACT_KINDS: &[&str] = &[
     fact::API_EXPOSE,
+    fact::API_EXPOSE,
+    fact::API_MOUNT,
+    fact::API_MOUNT,
     fact::API_CALL,
     fact::API_CALL,
     fact::DB_READ,
@@ -139,6 +193,35 @@ fn service_of(path: &str) -> &str {
         Some((first, _)) => first,
         None => "",
     }
+}
+
+fn random_table(rng: &mut Rng) -> SchemaOp {
+    let mut keys = Vec::new();
+    for _ in 0..rng.below(3) {
+        keys.push(Key {
+            kind: if rng.chance(90) {
+                KeyKind::Foreign
+            } else {
+                KeyKind::Unique
+            },
+            columns: vec![rng.pick(&["id", "order_id", "user_id"]).to_string()],
+            to: Some(Reference {
+                table: rng
+                    .pick(&["orders", "users", "auth.users", "[dbo].[items]", "nowhere"])
+                    .to_string(),
+                by_type: rng.chance(5),
+                ..Reference::default()
+            }),
+            guessed: rng.chance(20),
+            line: rng.below(3) as i64,
+            ..Key::default()
+        });
+    }
+    SchemaOp::CreateTable(TableDef {
+        name: rng.pick(CREATED).to_string(),
+        keys,
+        ..TableDef::default()
+    })
 }
 
 fn random_repo(seed: u64) -> Repo {
@@ -187,6 +270,21 @@ fn random_repo(seed: u64) -> Repo {
     if files.is_empty() {
         return r;
     }
+    // What owns facts: a file of SQL calls nothing.
+    let mut holders = owners.clone();
+    // Numbers of its own, so that the code stays as it is when this changes.
+    let mut of_schema = Rng(rng.0 ^ 0x5851_F42D_4C95_7F2D);
+    for (path, source) in SCHEMA_PATHS {
+        if !of_schema.chance(30) {
+            continue;
+        }
+        holders.push(r.file(path, service_of(path)));
+        for _ in 0..1 + of_schema.below(4) {
+            let certain = of_schema.chance(80);
+            let op = random_table(&mut of_schema);
+            r.says(path, *source, certain, op);
+        }
+    }
     for line in 1..=rng.below(24) as i64 {
         let caller = if rng.chance(5) {
             "no-such-caller".to_string()
@@ -219,7 +317,10 @@ fn random_repo(seed: u64) -> Repo {
         let fact_kind = rng.pick(FACT_KINDS);
         let (key, detail) = match fact_kind {
             fact::API_EXPOSE | fact::API_CALL => (rng.pick(ROUTES), rng.pick(METHODS)),
-            fact::DB_READ | fact::DB_WRITE | fact::TABLE_MODEL => (rng.pick(TABLES), ""),
+            fact::API_MOUNT => (rng.pick(PREFIXES), ""),
+            fact::DB_READ | fact::DB_WRITE if rng.chance(50) => ("", ""),
+            fact::DB_READ | fact::DB_WRITE => (rng.pick(TABLES), ""),
+            fact::TABLE_MODEL => (rng.pick(TABLES), of_schema.pick(PROPERTIES)),
             fact::QUEUE_PUBLISH | fact::QUEUE_CONSUME => (rng.pick(QUEUES), rng.pick(&["queue", "topic", ""])),
             _ => (rng.pick(WRITTEN), ""),
         };
@@ -228,9 +329,31 @@ fn random_repo(seed: u64) -> Repo {
             let path = files[rng.below(files.len())];
             r.fact_in(path, "no-such-symbol", fact_kind, key, detail, line, literal);
         } else {
-            let owner = owners[rng.below(owners.len())].clone();
+            let owner = if [fact::DB_READ, fact::DB_WRITE].contains(&fact_kind) {
+                holders[rng.below(holders.len())].clone()
+            } else {
+                owners[rng.below(owners.len())].clone()
+            };
+            // Now and then on the first line of its symbol, as a decorator is.
+            let first = r.symbol(&owner).start_line;
+            let line = if rng.chance(30) { first } else { line };
             r.fact(&owner, fact_kind, key, detail, line, literal);
         }
+        let names_another = match fact_kind {
+            fact::API_MOUNT => true,
+            fact::DB_READ | fact::DB_WRITE => key.is_empty(),
+            fact::API_EXPOSE | fact::TABLE_MODEL => rng.chance(40),
+            _ => false,
+        };
+        if names_another {
+            r.target(rng.pick(TARGETS));
+        }
+    }
+    for _ in 0..rng.below(4) {
+        let path = files[rng.below(files.len())];
+        let class = rng.pick(&["Repo", "Thing", "ns.Base", "router", ""]);
+        let certain = rng.chance(70);
+        r.table_class(path, class, rng.pick(TABLES), certain);
     }
     // Now and then the store hands the same sites over twice.
     if rng.chance(15) {
@@ -346,6 +469,8 @@ fn check_depends_on(input: &ResolveInput, res: &Resolved) {
             propose(service_of(e, &e.from), service_of(e, &e.to), e.method == "static");
         }
     }
+    let by_name = |n: &&argus_core::NodeRec| n.label == NodeLabel::DbTable && n.kind.is_empty();
+    let named_only: HashSet<&str> = res.nodes.iter().filter(by_name).map(|n| n.id.as_str()).collect();
     for (uses, provides) in [
         (EdgeType::CallsApi, EdgeType::ExposesApi),
         (EdgeType::Consumes, EdgeType::Publishes),
@@ -356,7 +481,8 @@ fn check_depends_on(input: &ResolveInput, res: &Resolved) {
                 propose(
                     service_of(u, &u.from),
                     service_of(p, &p.from),
-                    u.method == "static" && p.method == "static",
+                    // Of a table that no database has only the name is known.
+                    !named_only.contains(u.to.as_str()) && u.method == "static" && p.method == "static",
                 );
             }
         }
@@ -412,10 +538,64 @@ fn check_api_calls(input: &ResolveInput, res: &Resolved) {
     }
 }
 
-/// What a call by name alone may reach: functions and classes for a bare call,
-/// methods and functions through a receiver. A method declared only by an
-/// interface or a type has no body to call.
-fn name_candidates<'i>(input: &'i ResolveInput, name: &str, bare: bool) -> Vec<&'i SymbolRec> {
+/// Every route of an edge is one that a fact registers, behind the prefixes of
+/// mounts and nothing else. A read or write is of a table that is named.
+fn check_targets(input: &ResolveInput, res: &Resolved) {
+    for e in of_type(res, EdgeType::ExposesApi) {
+        let mut registered = input.facts.iter().filter(|f| f.line == e.start_line);
+        assert!(
+            registered.any(|f| f.file_path == e.evidence_file && exposes(input, res, f, &e.to, false)),
+            "a route that nothing registers: {e:?}"
+        );
+    }
+    let facts = input.facts.iter();
+    let of_tables = facts.filter(|f| [fact::DB_READ, fact::DB_WRITE, fact::TABLE_MODEL].contains(&f.kind.as_str()));
+    let named: BTreeSet<String> = of_tables
+        .map(|f| (f.key.as_str(), f.file_path.as_str()))
+        .chain(input.schema.iter().filter_map(|s| match &s.op {
+            SchemaOp::CreateTable(def) => Some((def.name.as_str(), s.file_path.as_str())),
+            _ => None,
+        }))
+        .filter(|(name, _)| !name.trim().is_empty())
+        .flat_map(|(name, path)| tables_named(input, res, name, path).ids)
+        .collect();
+    for e in of_type(res, EdgeType::ReadsFrom).chain(of_type(res, EdgeType::WritesTo)) {
+        assert!(named.contains(&e.to), "a table that nothing names: {e:?}");
+    }
+}
+
+/// A literal read or write has an edge to each table its name means and to no
+/// other, static exactly when nothing about it is a guess. Notes the reasons.
+fn check_named_tables(input: &ResolveInput, res: &Resolved, reasons: &mut BTreeSet<&'static str>) {
+    let module = |path: &str| {
+        let mut all = input.symbols.iter();
+        all.find(|s| s.file_path == path && s.kind == kind::MODULE)
+    };
+    for f in input.facts.iter().filter(|f| f.literal && !f.key.trim().is_empty()) {
+        let edge_type = match f.kind.as_str() {
+            fact::DB_READ => EdgeType::ReadsFrom,
+            fact::DB_WRITE => EdgeType::WritesTo,
+            _ => continue,
+        };
+        let known = input.symbols.iter().find(|s| s.id == f.symbol_id);
+        let owner = known.or_else(|| module(&f.file_path)).expect("an owner");
+        let meaning = tables_named(input, res, &f.key, &f.file_path);
+        reasons.insert(meaning.why);
+        for id in &meaning.ids {
+            let found = of_type(res, edge_type).find(|e| e.from == owner.id && e.to == *id);
+            let e = found.unwrap_or_else(|| panic!("no {edge_type} for {f:?}: {meaning:?}"));
+            // Another fact may say the same with more certainty.
+            assert!(!meaning.is_sure || e.method == "static", "{f:?}: {meaning:?}: {e:?}");
+        }
+    }
+}
+
+/// What a call of `caller` by name alone may reach: functions and classes for a
+/// bare call, methods and functions through a receiver. A method declared only
+/// by an interface or a type has no body to call. Python and JavaScript do not
+/// call each other, and only a test calls into the tests.
+fn name_candidates<'i>(input: &'i ResolveInput, caller: &SymbolRec, name: &str, bare: bool) -> Vec<&'i SymbolRec> {
+    let python = |s: &SymbolRec| s.file_path.ends_with(".py");
     let declared_only = |s: &SymbolRec| {
         let Some((scope, _)) = s.qualified_name.rsplit_once('.') else {
             return false;
@@ -430,7 +610,7 @@ fn name_candidates<'i>(input: &'i ResolveInput, name: &str, bare: bool) -> Vec<&
     input
         .symbols
         .iter()
-        .filter(|s| s.name == name)
+        .filter(|s| s.name == name && python(s) == python(caller) && (caller.is_test || !s.is_test))
         .filter(|s| {
             if bare {
                 s.kind == kind::FUNCTION || s.kind == kind::CLASS
@@ -444,7 +624,8 @@ fn name_candidates<'i>(input: &'i ResolveInput, name: &str, bare: bool) -> Vec<&
 /// Every `CALLS` edge is traced back to a call site that justifies it:
 /// * 0.95: `self.x()` inside the one class that has `x`, or a bare name with
 ///   exactly one callable of that name in the file;
-/// * inferred: the name has exactly one candidate in the whole repository;
+/// * inferred: the name has exactly one candidate in the whole repository, or an
+///   import binds it that most likely means the file of the callee;
 /// * unresolved: the name has at least two.
 fn check_calls(input: &ResolveInput, res: &Resolved) {
     let by_id: HashMap<&str, &SymbolRec> = input.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
@@ -463,7 +644,7 @@ fn check_calls(input: &ResolveInput, res: &Resolved) {
             let name = e.to.trim_start_matches("unresolved:");
             let several = sites
                 .iter()
-                .any(|c| c.name == name && name_candidates(input, name, c.receiver.is_empty()).len() >= 2);
+                .any(|c| c.name == name && name_candidates(input, caller, name, c.receiver.is_empty()).len() >= 2);
             assert!(several, "unresolved without two candidates: {e:?}");
             continue;
         }
@@ -471,8 +652,29 @@ fn check_calls(input: &ResolveInput, res: &Resolved) {
         if e.method == "inferred" {
             let confidence = |c: &CallSite| if c.receiver.is_empty() { 0.50 } else { 0.40 };
             let only = sites.iter().any(|c| {
-                let found = name_candidates(input, &c.name, c.receiver.is_empty());
-                confidence(c) == e.confidence && found.len() == 1 && found[0].id == callee.id
+                let found = name_candidates(input, caller, &c.name, c.receiver.is_empty());
+                let only = confidence(c) == e.confidence && found.len() == 1 && found[0].id == callee.id;
+                // Or it is in the file that an import most likely means.
+                let name = match c.receiver.trim_end_matches("()") {
+                    "" => c.name.as_str(),
+                    receiver => receiver,
+                };
+                let is_bare = c.receiver.is_empty();
+                let likely = e.confidence == 0.50
+                    && input.imports.iter().any(|i| {
+                        i.file_path == caller.file_path
+                            && i.alias == name
+                            && callee.name == if is_bare { i.name.as_str() } else { c.name.as_str() }
+                            && !i.module.starts_with('.')
+                            // A file that imports itself has no edge for it.
+                            && (callee.file_path == caller.file_path
+                                || of_type(res, EdgeType::Imports).any(|m| {
+                                    m.method == "inferred"
+                                        && m.evidence_file == caller.file_path
+                                        && m.to == file_id(&callee.file_path)
+                                }))
+                    });
+                only || likely
             });
             assert!(only, "inferred without a single candidate: {e:?}");
             continue;
@@ -558,6 +760,7 @@ fn check_static_bindings(input: &ResolveInput, res: &Resolved) {
 #[test]
 fn random_repositories_keep_every_invariant() {
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut reasons: BTreeSet<&str> = BTreeSet::new();
     for seed in 0..1200 {
         let repo = random_repo(seed);
         let res = run(&repo);
@@ -568,6 +771,8 @@ fn random_repositories_keep_every_invariant() {
         check_target_kinds(&repo.input, &res);
         check_depends_on(&repo.input, &res);
         check_api_calls(&repo.input, &res);
+        check_targets(&repo.input, &res);
+        check_named_tables(&repo.input, &res, &mut reasons);
         seen.extend(res.stats.counts.keys().cloned());
     }
     // The generator must reach every kind of outcome, or the checks above prove little.
@@ -581,6 +786,12 @@ fn random_repositories_keep_every_invariant() {
         "IMPLEMENTS/inferred",
         "REFERENCES/static",
         "EXPOSES_API/static",
+        "EXPOSES_API/inferred",
+        "EXPOSES_API/external",
+        "EXPOSES_API/ambiguous",
+        "READS_FROM/external",
+        "READS_FROM/ambiguous",
+        "WRITES_TO/static",
         "CALLS_API/inferred",
         "CALLS_API/unresolved",
         "CALLS_API/external",
@@ -591,7 +802,22 @@ fn random_repositories_keep_every_invariant() {
         "TESTED_BY/static",
         "DEPENDS_ON/static",
         "DEPENDS_ON/inferred",
+        "REFERS_TO/static",
+        "REFERS_TO/inferred",
+        "REFERS_TO/external",
     ] {
         assert!(seen.contains(key), "no random repository produced {key}: {seen:?}");
     }
+    let all = [
+        "equally near",
+        "in several schemas",
+        "in the schema that is not written",
+        "the nearest",
+        "the only one",
+        "the only one, not certain",
+        "the only one, of another service",
+        "the only one, shared",
+        "unknown",
+    ];
+    assert_eq!(reasons, BTreeSet::from(all));
 }

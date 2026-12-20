@@ -3,6 +3,7 @@
 
 mod ask;
 mod chat;
+mod claims;
 mod claude;
 mod memory;
 pub(crate) mod messages;

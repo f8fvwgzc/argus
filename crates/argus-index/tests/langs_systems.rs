@@ -609,6 +609,43 @@ fn rust_calls_inside_macro_arguments_are_extracted() {
     has_call(&p, "shop.describe.test_total_of_nothing", "total", "");
 }
 
+const RUST_MACRO_IN_MACRO: &str = r##"use serde_json::json;
+
+macro_rules! twice {
+    ($x:expr) => {
+        $x * 2
+    };
+}
+
+pub fn json(text: &str) -> String {
+    text.to_string()
+}
+
+pub fn status(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+pub struct Cart(u8);
+
+pub fn describe(a: u8, b: u8) {
+    assert_eq!(status(a, b), twice!(a), "{}", json!({ "a": a }));
+    assert!(a != (b), "{:?}", (a, (b, a)));
+    assert!(parse_as::<Cart>(a).is_ok());
+    json::<u8>("x");
+}
+"##;
+
+/// Inside a macro's arguments `json!(...)` is a macro, not the function `json`,
+/// and a name before `!=`, before `, (` or before the `>` of a type argument is
+/// no call.
+#[test]
+fn rust_macros_and_operators_inside_macro_arguments_are_no_calls() {
+    let p = parse("shop/nested.rs", RUST_MACRO_IN_MACRO);
+    let names: Vec<(String, String)> = calls_of(&p, "shop.nested.describe");
+    let called: Vec<&str> = names.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(called, ["status", "twice", "is_ok", "json"], "{names:?}");
+}
+
 const RUST_TRAIT: &str = r##"pub trait Shape {
     fn area(&self) -> f64;
 

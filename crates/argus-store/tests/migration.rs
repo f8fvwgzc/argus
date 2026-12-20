@@ -3,6 +3,7 @@
 
 mod common;
 
+use argus_core::schema::SchemaSource;
 use argus_core::{
     Direction, EdgeType, HandoffNote, MemoryRec, NodeLabel, PageRec, SymbolMetrics, UsageRecord, VectorTable,
 };
@@ -255,7 +256,8 @@ fn assert_empty_graph(store: &Store) {
     assert_eq!(store.last_run().unwrap(), None);
     let input = store.load_resolve_input().unwrap();
     assert!(input.files.is_empty() && input.symbols.is_empty() && input.calls.is_empty());
-    assert!(input.imports.is_empty() && input.facts.is_empty());
+    assert!(input.imports.is_empty() && input.facts.is_empty() && input.schema.is_empty());
+    assert_eq!(store.schema().unwrap(), argus_core::schema::Schema::default());
     for label in NodeLabel::ALL {
         assert!(store.nodes_by_label(label, 10).unwrap().is_empty(), "{label:?}");
     }
@@ -267,8 +269,8 @@ fn a_new_database_gets_the_current_schema() {
     // Parent directories are created.
     let path = dir.path().join("nested").join(".argus").join("graph.lbug");
     let store = Store::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 3);
-    assert_eq!(stored_version(&store), vec!["3"]);
+    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(stored_version(&store), vec!["4"]);
     assert_empty_graph(&store);
 
     let tables = rows(&store, "CALL SHOW_TABLES() RETURN name;");
@@ -284,6 +286,8 @@ fn a_new_database_gets_the_current_schema() {
         "CallSite",
         "ImportSite",
         "FactSite",
+        "SchemaSite",
+        "DbSchema",
         "UsageRecord",
         "HandoffNote",
         "Memory",
@@ -304,7 +308,7 @@ fn a_version_1_database_is_migrated() {
     println!("version 1 database with a full-text index: {had_fts_index}");
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(stored_version(&store), vec!["3"]);
+    assert_eq!(stored_version(&store), vec!["4"]);
     // The old graph is gone: it is rebuilt by the next index run.
     assert_empty_graph(&store);
 
@@ -332,7 +336,7 @@ fn a_version_1_database_is_migrated() {
     drop(store);
     let store = Store::open(&path).unwrap();
     assert_eq!(store.stats().unwrap(), stats);
-    assert_eq!(stored_version(&store), vec!["3"]);
+    assert_eq!(stored_version(&store), vec!["4"]);
 }
 
 #[test]
@@ -373,12 +377,20 @@ fn migration_keeps_the_usage_log_and_the_handoff_notes() {
             .unwrap();
     }
 
+    // Why the graph is empty is still known the next time.
+    for _ in 0..2 {
+        assert!(Store::open(&path).unwrap().is_emptied().unwrap());
+    }
     let store = Store::open(&path).unwrap();
-    assert_eq!(stored_version(&store), vec!["3"]);
+    assert_eq!(stored_version(&store), vec!["4"]);
     assert_empty_graph(&store);
     assert_eq!(store.list_usage(0).unwrap(), vec![usage]);
     assert_eq!(store.latest_handoffs(10).unwrap(), vec![note]);
     assert_usable(&store);
+    store.begin_run(NOW).unwrap();
+    assert!(!store.is_emptied().unwrap(), "it is filled again");
+    let new = Store::open(&dir.path().join("new.lbug")).unwrap();
+    assert!(!new.is_emptied().unwrap(), "a new graph was never full");
 }
 
 #[test]
@@ -389,7 +401,7 @@ fn tables_without_a_version_are_treated_as_old() {
     create_database(&path, &[&V1_SCHEMA[1..], V1_DATA], None, false);
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(stored_version(&store), vec!["3"]);
+    assert_eq!(stored_version(&store), vec!["4"]);
     assert_empty_graph(&store);
     assert_usable(&store);
 }
@@ -428,7 +440,7 @@ fn reopening_a_database_keeps_everything() {
     };
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(stored_version(&store), vec!["3"]);
+    assert_eq!(stored_version(&store), vec!["4"]);
     assert_eq!(store.stats().unwrap(), stats);
     assert_eq!(store.edges(&all_ids, &EdgeType::ALL, Direction::Out).unwrap(), edges);
     assert_eq!(NodeLabel::ALL.map(|l| store.nodes_by_label(l, 1000).unwrap()), nodes);
@@ -458,7 +470,7 @@ fn reopening_a_database_keeps_everything() {
 
 #[test]
 fn a_newer_or_unreadable_schema_version_is_refused_untouched() {
-    for bad in ["4", "not a number"] {
+    for bad in ["5", "not a number"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("graph.lbug");
         let stats = {
@@ -483,7 +495,7 @@ fn a_newer_or_unreadable_schema_version_is_refused_untouched() {
         {
             let db = Database::new(&path, SystemConfig::default()).unwrap();
             let conn = Connection::new(&db).unwrap();
-            conn.query("MATCH (m:Meta) WHERE m.key = 'schema_version' SET m.value = '3';")
+            conn.query("MATCH (m:Meta) WHERE m.key = 'schema_version' SET m.value = '4';")
                 .unwrap();
         }
         let store = Store::open(&path).unwrap();
@@ -500,7 +512,7 @@ fn a_version_2_database_is_migrated() {
     let (usage, note) = v2_usage_and_note();
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(stored_version(&store), vec!["3"]);
+    assert_eq!(stored_version(&store), vec!["4"]);
     // The old graph, its staged sites and its runs are gone: the next index run rebuilds them.
     assert_empty_graph(&store);
     assert!(fts_indexes(&store).is_empty(), "the index went with its table");
@@ -508,7 +520,7 @@ fn a_version_2_database_is_migrated() {
     assert_eq!(store.list_usage(0).unwrap(), vec![usage.clone()]);
     assert_eq!(store.latest_handoffs(10).unwrap(), vec![note.clone()]);
 
-    // The tables have the columns of version 3, and the new tables are there.
+    // The tables have the columns of this version, and the new tables are there.
     for query in [
         "MATCH (s:Symbol) RETURN s.body, s.search_text, s.rank, s.community, s.degree, s.embedding;",
         "MATCH (u:UsageRecord) RETURN u.recommended_level, u.mode, u.rule_stats, u.monitor, \
@@ -524,7 +536,7 @@ fn a_version_2_database_is_migrated() {
         store.raw(query).unwrap_or_else(|e| panic!("{query}: {e:#}"));
     }
 
-    // It is a current store in every respect: the graph, and what version 3 added.
+    // It is a current store in every respect: the graph, and what came after version 2.
     assert_usable(&store);
     if store.fts_enabled() {
         assert_eq!(
@@ -577,7 +589,7 @@ fn a_version_2_database_is_migrated() {
     let stats = store.stats().unwrap();
     drop(store);
     let store = Store::open(&path).unwrap();
-    assert_eq!(stored_version(&store), vec!["3"]);
+    assert_eq!(stored_version(&store), vec!["4"]);
     assert_eq!(store.stats().unwrap(), stats);
     assert_eq!(store.list_usage(0).unwrap(), vec![completed]);
     assert_eq!(store.latest_handoffs(10).unwrap(), vec![note]);
@@ -591,7 +603,7 @@ fn a_version_2_database_with_an_index_is_not_migrated_without_the_extension() {
     if !create_v2_database(&path) {
         // Without the extension on this machine the old database has no index to be in the way.
         let store = Store::open_without_fts(&path).unwrap();
-        assert_eq!(stored_version(&store), vec!["3"]);
+        assert_eq!(stored_version(&store), vec!["4"]);
         return;
     }
 
@@ -613,7 +625,7 @@ fn a_version_2_database_with_an_index_is_not_migrated_without_the_extension() {
     }
     // With the extension the same file migrates.
     let store = Store::open(&path).unwrap();
-    assert_eq!(stored_version(&store), vec!["3"]);
+    assert_eq!(stored_version(&store), vec!["4"]);
     assert_empty_graph(&store);
     let (usage, note) = v2_usage_and_note();
     assert_eq!(store.list_usage(0).unwrap(), vec![usage]);
@@ -664,7 +676,7 @@ fn a_migration_keeps_the_facts_and_the_pages() {
     }
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(stored_version(&store), vec!["3"]);
+    assert_eq!(stored_version(&store), vec!["4"]);
     // The graph is gone ...
     assert_eq!((stat(&store, "files"), stat(&store, "symbols")), (0, 0));
     assert!(store.file_hashes().unwrap().is_empty());
@@ -725,6 +737,141 @@ fn version_2_usage_and_notes_survive_with_empty_new_fields() {
     assert_eq!(store.list_usage(0).unwrap(), vec![routed]);
 }
 
+/// The node tables of version 3 as Argus 0.1.0 created them. Its relationship
+/// tables are those of version 2 and MENTIONS.
+const V3_NODE_TABLES: &[&str] = &[
+    "CREATE NODE TABLE IF NOT EXISTS Meta(key STRING, value STRING, PRIMARY KEY(key));",
+    "CREATE NODE TABLE IF NOT EXISTS UsageRecord(id STRING, task_id STRING, task STRING, attempt INT64, level STRING, reason STRING, runner STRING, model STRING, session_id STRING, started_at INT64, finished_at INT64, input_tokens INT64, cached_input_tokens INT64, reasoning_tokens INT64, output_tokens INT64, pack_tokens INT64, outcome STRING, escalated BOOLEAN, files STRING[], services STRING[], recommended_level STRING DEFAULT '', mode STRING DEFAULT '', rule_stats STRING DEFAULT '', monitor STRING DEFAULT '', removed_tokens_sent INT64 DEFAULT 0, added_tokens_sent INT64 DEFAULT 0, PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS HandoffNote(id STRING, task_id STRING, task STRING, created_at INT64, text STRING, PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS Memory(id STRING, kind STRING, text STRING, key STRING, tags STRING, tags_text STRING, source STRING, created_at INT64, valid_at INT64, invalid_at INT64, expired_at INT64, proof_count INT64, links STRING, signals STRING, embedding FLOAT[], PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS Page(slug STRING, id STRING, title STRING, body STRING, tags STRING, kind STRING, updated_at INT64, last_memory_seen_at INT64, PRIMARY KEY(slug));",
+    "CREATE NODE TABLE IF NOT EXISTS AppRecord(key STRING, kind STRING, id STRING, owner STRING, seq INT64, updated_at INT64, data STRING, PRIMARY KEY(key));",
+    "CREATE NODE TABLE IF NOT EXISTS Repository(id STRING, path STRING, head_commit STRING, PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS Service(id STRING, name STRING, root STRING, PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS File(id STRING, path STRING, service STRING, lang STRING, content_hash STRING, indexed_commit STRING, indexed_at INT64, PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS Symbol(id STRING, name STRING, qualified_name STRING, kind STRING, signature STRING, doc STRING, body STRING, file_path STRING, service STRING, start_line INT64, end_line INT64, is_test BOOLEAN, search_text STRING DEFAULT '', rank DOUBLE DEFAULT 0.0, community INT64 DEFAULT -1, degree INT64 DEFAULT 0, embedding FLOAT[], PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS ApiEndpoint(id STRING, name STRING, method STRING, route STRING, service STRING, file_path STRING, start_line INT64, end_line INT64, PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS DbTable(id STRING, name STRING, service STRING, file_path STRING, start_line INT64, end_line INT64, PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS Queue(id STRING, name STRING, kind STRING, service STRING, file_path STRING, start_line INT64, end_line INT64, PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS IndexRun(id STRING, seq INT64, started_at INT64, finished_at INT64, status STRING, files_changed INT64, schema_version INT64, PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS CallSite(id STRING, caller_id STRING, file_path STRING, name STRING, receiver STRING, line INT64, PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS ImportSite(id STRING, file_path STRING, module STRING, name STRING, alias STRING, PRIMARY KEY(id));",
+    "CREATE NODE TABLE IF NOT EXISTS FactSite(id STRING, symbol_id STRING, file_path STRING, kind STRING, key STRING, detail STRING, line INT64, end_line INT64, literal BOOLEAN, PRIMARY KEY(id));",
+    "CREATE REL TABLE IF NOT EXISTS MENTIONS(FROM Memory TO Symbol, FROM Memory TO File, FROM Memory TO Service);",
+];
+
+/// One row or more in every table a migration keeps, with text that is easy to
+/// lose, and a graph with a table and a fact that version 4 has more columns for.
+const V3_DATA: &[&str] = &[
+    "CREATE (:Meta {key:'vector_length_memory', value:'2'}), (:Meta {key:'fts_indexes', value:'whole'}), (:Meta {key:'of a later day', value:' \"kept\" '});",
+    "CREATE (:UsageRecord {id:'u1', task_id:'conv-1', task:'it\\'s \"one\"\\nline 🦀', attempt:1, level:'top', reason:'', runner:'codex', model:'gpt-5-codex', session_id:'conv-1', started_at:2000, finished_at:2090, input_tokens:5000, cached_input_tokens:4000, reasoning_tokens:100, output_tokens:300, pack_tokens:7, outcome:'unknown', escalated:false, files:['a, b.py', ''], services:['work'], recommended_level:'top', mode:'proxy', rule_stats:'{\"by_rule\":{}}', monitor:'{\"raw_retries\":1}', removed_tokens_sent:1234, added_tokens_sent:56});",
+    "CREATE (:HandoffNote {id:'n1', task_id:'t1', task:'fix the tasks endpoint', created_at:1100, text:'left off at the repo layer\\n'});",
+    "CREATE (:Memory {id:'m1', kind:'world', text:'Tasks are retried twice.', key:'tasks.retry', tags:'[\"decision\"]', tags_text:'decision', source:'chat', created_at:100, valid_at:100, invalid_at:0, expired_at:0, proof_count:3, links:'[\"s1\"]', signals:'create_task', embedding:[1.0, 0.25]});",
+    "CREATE (:Memory {id:'m0', kind:'world', text:'Tasks are retried once.', key:'tasks.retry', tags:'[]', tags_text:'', source:'chat', created_at:50, valid_at:50, invalid_at:90, expired_at:95, proof_count:1, links:'[]', signals:''});",
+    "CREATE (:Page {slug:'decisions', id:'p1', title:'Decisions', body:'- Tasks are retried twice.\\n\\n中', tags:'[\"decision\"]', kind:'manual', updated_at:120, last_memory_seen_at:100});",
+    "CREATE (:AppRecord {key:'issue:i1', kind:'issue', id:'i1', owner:'board', seq:3, updated_at:130, data:'{\"title\":\"it\\'s late\"}'});",
+    "CREATE (:AppRecord {key:'board:b1', kind:'board', id:'b1', owner:'', seq:0, updated_at:131, data:'{}'});",
+    "CREATE (:Repository {id:'r1', path:'/repo/work', head_commit:'abc123'});",
+    "CREATE (:Service {id:'sv1', name:'work', root:'work'});",
+    "CREATE (:File {id:'f1', path:'work/service.py', service:'work', lang:'python', content_hash:'h1', indexed_commit:'abc123', indexed_at:1});",
+    "CREATE (:Symbol {id:'s1', name:'create_task', qualified_name:'work.service.create_task', kind:'function', signature:'def create_task()', doc:'Creates a task', body:'def create_task(): ...', file_path:'work/service.py', service:'work', start_line:3, end_line:9, is_test:false, search_text:'create task'});",
+    "CREATE (:DbTable {id:'t1', name:'tasks', service:'work', file_path:'work/service.py', start_line:3, end_line:4});",
+    "CREATE (:FactSite {id:'x1', symbol_id:'s1', file_path:'work/service.py', kind:'db_write', key:'tasks', detail:'', line:4, end_line:4, literal:true});",
+    "CREATE (:IndexRun {id:'run1', seq:1, started_at:10, finished_at:12, status:'ok', files_changed:1, schema_version:3});",
+    "MATCH (a:Symbol {id:'s1'}), (b:DbTable {id:'t1'}) CREATE (a)-[:WRITES_TO {confidence:0.9, method:'static', evidence_file:'work/service.py', start_line:4, end_line:4, commit:'abc123', created_at:11}]->(b);",
+    "MATCH (a:Memory {id:'m1'}), (b:Symbol {id:'s1'}) CREATE (a)-[:MENTIONS]->(b);",
+];
+
+const V3_FTS_INDEXES: &[&str] = &[
+    "CALL CREATE_FTS_INDEX('Symbol', 'sym_fts', ['name', 'qualified_name', 'signature', 'doc', 'search_text']);",
+    "CALL CREATE_FTS_INDEX('Memory', 'mem_fts', ['text', 'key', 'tags_text', 'signals']);",
+    "CALL CREATE_FTS_INDEX('Page', 'page_fts', ['title', 'body']);",
+];
+
+/// Every row of the tables a migration keeps, with the inner id of the row, and
+/// of `Meta` without what is said about the version.
+fn kept_rows(path: &Path) -> Vec<String> {
+    let db = Database::new(path, SystemConfig::default()).unwrap();
+    let conn = Connection::new(&db).unwrap();
+    let mut rows: Vec<String> = ["UsageRecord", "HandoffNote", "Memory", "Page", "AppRecord", "Meta"]
+        .iter()
+        .flat_map(|table| {
+            let only = if *table == "Meta" {
+                "WHERE NOT n.key IN ['schema_version', 'emptied_version']"
+            } else {
+                ""
+            };
+            let q = format!("MATCH (n:{table}) {only} RETURN n;");
+            let found: Vec<String> = conn.query(&q).unwrap().map(|row| format!("{table} {row:?}")).collect();
+            assert!(!found.is_empty(), "{table} is empty");
+            found
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn a_version_3_database_keeps_every_kept_row_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph.lbug");
+    let relations: Vec<String> = v2_schema()
+        .into_iter()
+        .filter(|q| q.starts_with("CREATE REL TABLE"))
+        .collect();
+    let relations: Vec<&str> = relations.iter().map(String::as_str).collect();
+    // MENTIONS is the last of the node tables; its ends are there by then.
+    create_database(&path, &[V3_NODE_TABLES, &relations, V3_DATA], Some("3"), false);
+    {
+        let db = Database::new(&path, SystemConfig::default()).unwrap();
+        let conn = Connection::new(&db).unwrap();
+        if conn.query("LOAD fts;").is_ok() {
+            for q in V3_FTS_INDEXES {
+                conn.query(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+            }
+        }
+    }
+    let before = kept_rows(&path);
+    assert_eq!(before.len(), 10);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(stored_version(&store), vec!["4"]);
+    for label in ["files", "symbols", "fact_sites", "schema_sites", "tables"] {
+        assert_eq!(stat(&store, label), 0, "{label}");
+    }
+    assert!(store.file_hashes().unwrap().is_empty());
+    assert_eq!(store.last_run().unwrap(), None);
+    drop(store);
+    assert_eq!(kept_rows(&path), before);
+
+    // They read as records of this version, also by the search.
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.list_usage(0).unwrap()[0].task, "it's \"one\"\nline 🦀");
+    assert_eq!(store.memory_counts().unwrap(), (1, 1));
+    assert_eq!(store.search_memories("retried twice", 5, false).unwrap()[0].0.id, "m1");
+    assert_eq!(store.search_pages("retried", 5).unwrap()[0].0.slug, "decisions");
+    let issue = store.get_record("issue", "i1").unwrap().unwrap();
+    assert_eq!(issue.data, r#"{"title":"it's late"}"#);
+    assert_eq!(
+        store.vector_search(VectorTable::Memory, &[1.0, 0.25], 5, 0.5).unwrap(),
+        vec![("m1".to_string(), 1.0)]
+    );
+
+    // The next index run writes the new columns and leaves the kept rows alone.
+    assert_usable(&store);
+    let facts = store.load_resolve_input().unwrap().facts;
+    assert!(facts.iter().any(|f| f.target == "total"));
+    let described = schema_of(vec![database(
+        "db",
+        SchemaSource::Migration,
+        vec![described("tasks", 5)],
+    )]);
+    store.replace_edges(&described, COMMIT, NOW).unwrap();
+    assert_eq!(store.schema().unwrap(), described.schema);
+    drop(store);
+    assert_eq!(kept_rows(&path), before);
+}
+
 /// The usage table of version 3 as lge 0.0.1 created it: without the proxy's
 /// rule counts, monitor and annuity columns.
 const V3_001_USAGE: &[&str] = &[
@@ -739,7 +886,7 @@ fn a_version_3_usage_table_gains_the_proxy_columns() {
     let path = dir.path().join("usage.lbug");
     create_database(&path, &[V3_001_USAGE], Some("3"), false);
     let store = Store::open(&path).unwrap();
-    assert_eq!(stored_version(&store), vec!["3"]);
+    assert_eq!(stored_version(&store), vec!["4"]);
     // The row written before reads the defaults of the new columns.
     let old = store.get_usage("p1").unwrap().expect("the record is kept");
     assert_eq!(

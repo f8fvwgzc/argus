@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_component::{h_flex, v_flex};
 
-use super::{ReviewData, verdict};
+use super::{ReviewData, claims, verdict};
 use crate::api::reviewer::AgentReview;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
@@ -128,11 +128,25 @@ impl Render for ReviewListView {
             let rows = reviews
                 .iter()
                 .map(|r| self.row(r, project.is_none(), open.as_deref() == Some(r.id.as_str()), &p));
+            // Counted over every review, so only where all of them are listed.
+            let totals = data.reviews.as_ref().filter(|_| project.is_none());
+            let totals = totals.and_then(|r| claims::totals(&r.claim_totals)).map(|text| {
+                div()
+                    .id("review-claims")
+                    .px(theme::LG)
+                    .pt(theme::MD)
+                    .text_size(theme::LABEL)
+                    .text_color(p.dim)
+                    .child(text)
+                    .tooltip(widgets::wide_tip(
+                        "The files, lines and names the Reviewer wrote, looked up in the version each review is about.",
+                    ))
+            });
             div()
                 .id("review-list")
                 .size_full()
                 .overflow_y_scroll()
-                .child(v_flex().px(theme::SM).pb(theme::LG).children(rows))
+                .child(v_flex().px(theme::SM).pb(theme::LG).children(rows).children(totals))
                 .into_any_element()
         } else if data.reviews.is_none() && data.error.is_none() {
             loading_rows(&p)

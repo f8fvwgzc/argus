@@ -56,6 +56,8 @@ wire! {
     /// `GET reviews`.
     pub struct ReviewsResponse {
         pub reviews: Vec<AgentReview>,
+        /// Of all of them together, with the answers in their chats.
+        pub claim_totals: ClaimTotals,
     }
 
     /// `GET reviews/<id>`.
@@ -91,8 +93,38 @@ wire! {
         pub tokens: ReviewTokens,
         pub error: Option<String>,
         pub posted_url: Option<String>,
+        /// The claims of the summary.
+        pub claims: Option<Claims>,
         pub created_at: i64,
         pub updated_at: i64,
+    }
+
+    /// What the files of the reviewed version say about the files, lines and names in a text of the
+    /// agent. There is none when they were not looked up, as in older reviews.
+    pub struct Claims {
+        /// Those with a result: confirmed or not found.
+        pub checked: i64,
+        pub confirmed: i64,
+        pub not_found: Vec<NotFound>,
+        /// Those the files say nothing about, like a name of a library.
+        pub unknown: i64,
+    }
+
+    /// A name, a file or a line that is not in the version.
+    pub struct NotFound {
+        pub text: String,
+        pub why: String,
+        /// `"title" | "body" | "fix" | "challenge" | "summary" | "answer"`.
+        #[serde(rename = "where")]
+        pub part: String,
+    }
+
+    /// Claims of many texts, as numbers.
+    pub struct ClaimTotals {
+        pub checked: i64,
+        pub confirmed: i64,
+        pub not_found: i64,
+        pub unknown: i64,
     }
 
     /// What is reviewed; which fields are set depends on `kind`
@@ -143,6 +175,7 @@ wire! {
         /// `"open" | "accepted" | "dismissed"`.
         pub state: String,
         pub reason: String,
+        pub claims: Option<Claims>,
     }
 
     /// One step of a conversation, of a review or of an issue. `at` is in milliseconds.
@@ -166,6 +199,8 @@ wire! {
         pub ms: Option<i64>,
         pub ok: Option<bool>,
         pub running: bool,
+        /// The claims of an answer.
+        pub claims: Option<Claims>,
     }
 
     /// `GET reviews/<id>/github`: exactly what would be posted.
@@ -293,5 +328,21 @@ mod tests {
         assert_eq!(target(Target::branches("main", "feat/x")), "main ← feat/x");
         assert_eq!(target(Target::commits("0123456789", "abcdef0123")), "0123456 ← abcdef0");
         assert_eq!(target(Target::worktree("/tmp/repo-a-fix/")), "worktree repo-a-fix");
+    }
+
+    #[test]
+    fn claims_are_there_only_when_they_were_looked_up() {
+        let answer: ReviewsResponse = crate::api::models::from_value(&json!({
+            "reviews": [
+                {"id": "new", "claims": null, "findings": [{"id": "f1", "claims": {"checked": 6, "confirmed": 5,
+                    "unknown": 2, "not_found": [{"text": "total()", "why": "no file has it", "where": "fix"}]}}]},
+                {"id": "old", "findings": [{"id": "f1"}]}],
+            "claim_totals": {"checked": 6, "confirmed": 5, "not_found": 1, "unknown": 2}}));
+        let claims = answer.reviews[0].findings[0].claims.as_ref().unwrap();
+        assert_eq!((claims.checked, claims.unknown), (6, 2));
+        assert_eq!(claims.not_found[0].part, "fix");
+        assert_eq!(answer.reviews[0].claims, None);
+        assert_eq!(answer.reviews[1].findings[0].claims, None);
+        assert_eq!(answer.claim_totals.not_found, 1);
     }
 }

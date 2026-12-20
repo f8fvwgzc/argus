@@ -27,6 +27,8 @@ argus-mcp = { path = "../argus-mcp" }
 argus-memory = { path = "../argus-memory" }
 argus-usage = { path = "../argus-usage" }
 argus-router = { path = "../argus-router" }
+# Reads recorded profiles and ties them to the graph.
+argus-profile = { path = "../argus-profile" }
 # The desktop app's Projects API: Codex sessions, worktrees, branches, traces (read-only).
 argus-projects = { path = "../argus-projects" }
 # Its issue board and its Reviewer agent.

@@ -30,7 +30,7 @@ fn columns(label: NodeLabel) -> &'static str {
         NodeLabel::Service => "n.id, n.name, n.root",
         NodeLabel::Repository => "n.id, n.path, n.head_commit",
         NodeLabel::ApiEndpoint => "n.id, n.name, n.route, n.method, n.service, n.file_path, n.start_line, n.end_line",
-        NodeLabel::DbTable => "n.id, n.name, n.service, n.file_path, n.start_line, n.end_line",
+        NodeLabel::DbTable => "n.id, n.name, n.database, n.service, n.file_path, n.start_line, n.end_line",
         NodeLabel::Queue => "n.id, n.name, n.kind, n.service, n.file_path, n.start_line, n.end_line",
     }
 }
@@ -79,7 +79,8 @@ fn node(label: NodeLabel, r: &Row) -> NodeRec {
         NodeLabel::Repository => NodeRec::bare(&id, label, &name, &name, &col_s(r, 2)),
         // qualified name is the normalized route, kind is the HTTP method
         NodeLabel::ApiEndpoint => located(NodeRec::bare(&id, label, &name, &col_s(r, 2), &col_s(r, 3)), r, 4),
-        NodeLabel::DbTable => located(NodeRec::bare(&id, label, &name, &name, ""), r, 2),
+        // kind is the id of the database
+        NodeLabel::DbTable => located(NodeRec::bare(&id, label, &name, &name, &col_s(r, 2)), r, 3),
         // kind is queue, exchange or topic
         NodeLabel::Queue => located(NodeRec::bare(&id, label, &name, &name, &col_s(r, 2)), r, 3),
     }
@@ -170,6 +171,29 @@ pub(crate) fn symbols_of_file(conn: &Connection, path: &str) -> Result<Vec<NodeR
         .iter()
         .map(|r| node(NodeLabel::Symbol, r))
         .collect())
+}
+
+/// Symbols called one of `names`, by file and line, at most `most`: one scan
+/// per chunk of names, however many there are.
+pub(crate) fn symbols_named(conn: &Connection, names: &[String], most: usize) -> Result<Vec<NodeRec>> {
+    let names = distinct(names);
+    let mut out: Vec<NodeRec> = Vec::new();
+    if names.is_empty() || most == 0 {
+        return Ok(out);
+    }
+    let q = format!(
+        "MATCH (n:Symbol) WHERE n.name IN $names AND n.kind <> 'unresolved' \
+         RETURN {} ORDER BY n.file_path, n.start_line, n.id LIMIT {most};",
+        columns(NodeLabel::Symbol)
+    );
+    let mut stmt = Prepared::new(conn, &q)?;
+    for chunk in names.chunks(ID_CHUNK) {
+        let found = stmt.rows(vec![("names", strings(chunk))])?;
+        out.extend(found.iter().map(|r| node(NodeLabel::Symbol, r)));
+    }
+    out.sort_by(|a, b| (&a.file_path, a.start_line, &a.id).cmp(&(&b.file_path, b.start_line, &b.id)));
+    out.truncate(most);
+    Ok(out)
 }
 
 /// Stored source text of a symbol; `None` for an unknown id or a placeholder.

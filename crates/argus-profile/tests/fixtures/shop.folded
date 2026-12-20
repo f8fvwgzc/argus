@@ -1,0 +1,8 @@
+report (/srv/shop/shop.py:30);load (/srv/shop/shop.py:24);<listcomp> (/srv/shop/shop.py:24) 10
+report (/srv/shop/shop.py:31) 2
+report (/srv/shop/shop.py:31);total (/srv/shop/shop.py:10);<genexpr> (/srv/shop/shop.py:10) 5
+report (/srv/shop/shop.py:31);total (/srv/shop/shop.py:10);<genexpr> (/srv/shop/shop.py:10);price (/srv/shop/shop.py:18) 15
+report (/srv/shop/shop.py:31);total (/srv/shop/shop.py:10);<genexpr> (/srv/shop/shop.py:10);price (/srv/shop/shop.py:19) 155
+report (/srv/shop/shop.py:32);to_text (/srv/shop/shop.py:13);dumps (/usr/lib/python3.9/json/__init__.py:231);encode (/usr/lib/python3.9/json/encoder.py:199);iterencode (/usr/lib/python3.9/json/encoder.py:250) 1
+report (/srv/shop/shop.py:32);to_text (/srv/shop/shop.py:13);dumps (/usr/lib/python3.9/json/__init__.py:231);encode (/usr/lib/python3.9/json/encoder.py:199);iterencode (/usr/lib/python3.9/json/encoder.py:257) 19
+report (/srv/shop/shop.py:33);<lambda> (/srv/shop/shop.py:33) 3

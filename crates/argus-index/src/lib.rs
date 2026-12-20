@@ -8,14 +8,21 @@
 //! returns is what is written in one file, and `argus-resolve` turns that into edges.
 
 mod bulky;
+mod ddl;
 mod document;
 pub mod facts;
 mod generic;
 pub mod git;
+mod names;
+mod prisma;
 mod python;
+mod run;
+mod sites;
+mod stacks;
 mod typescript;
 
 pub use bulky::{bulky_dirs, bulky_dirs_with, ignore_file, BulkyDir, BulkyLimits, BULKY_NAMES};
+pub use document::is_document;
 pub use generic::parse_generic;
 pub use python::parse_python;
 pub use typescript::parse_typescript;
@@ -23,8 +30,13 @@ pub use typescript::parse_typescript;
 use anyhow::{Context, Result};
 use argus_core::{content_hash, lang, ParsedFile};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+
+/// Counts the changes of what this crate takes out of a file. Raise it with every
+/// one: an unchanged file is not read again, so a graph stored by an older Argus
+/// keeps its old calls and facts until somebody sees that this number is another.
+pub const RULES: u32 = 6;
 
 /// A source file found by [`scan`].
 #[derive(Debug, Clone, PartialEq)]
@@ -273,28 +285,29 @@ const RATIONALE_MARKERS: [&str; 7] = ["NOTE:", "WHY:", "HACK:", "IMPORTANT:", "R
 /// every language: a comment token (one of `comments`), optional spaces, then a marker.
 fn add_rationale(parsed: &mut ParsedFile, rel_path: &str, src: &[u8], comments: &[&str]) {
     let text = String::from_utf8_lossy(src);
+    let mut coming: Vec<usize> = (0..parsed.symbols.len()).collect();
+    coming.sort_by_key(|&i| parsed.symbols[i].start_line);
+    let mut coming = coming.into_iter().peekable();
+    // The symbols that start above the line, the innermost first: the one with the
+    // smallest range; a definition before the module when both span the whole file.
+    let mut open = BTreeSet::new();
     for (i, line) in text.lines().enumerate() {
         let Some(note) = comments.iter().find_map(|c| rationale_in(line, c)) else {
             continue;
         };
         let line_no = i as i64 + 1;
-        // The innermost symbol is the one with the smallest range that holds the
-        // line; a definition before the module when both span the whole file.
-        let owner = parsed
-            .symbols
-            .iter()
-            .filter(|s| s.start_line <= line_no && line_no <= s.end_line)
-            .min_by_key(|s| {
-                (
-                    s.end_line - s.start_line,
-                    s.kind == argus_core::kind::MODULE,
-                    s.start_line,
-                )
-            });
-        let Some(owner) = owner else { continue };
+        while let Some(next) = coming.next_if(|&s| parsed.symbols[s].start_line <= line_no) {
+            let s = &parsed.symbols[next];
+            let is_module = s.kind == argus_core::kind::MODULE;
+            open.insert((s.end_line - s.start_line, is_module, s.start_line, next));
+        }
+        while open.first().is_some_and(|o| parsed.symbols[o.3].end_line < line_no) {
+            open.pop_first();
+        }
+        let Some(&(.., owner)) = open.first() else { continue };
         parsed.facts.push(facts::fact_site(
             rel_path,
-            &owner.id,
+            &parsed.symbols[owner].id,
             argus_core::fact::RATIONALE,
             &note,
             "",
@@ -377,6 +390,7 @@ pub(crate) fn unique_ids(parsed: &mut ParsedFile) {
     keep_first(&mut parsed.calls, |c| &c.id);
     keep_first(&mut parsed.imports, |i| &i.id);
     keep_first(&mut parsed.facts, |f| &f.id);
+    keep_first(&mut parsed.schema, |s| &s.id);
 }
 
 #[cfg(test)]

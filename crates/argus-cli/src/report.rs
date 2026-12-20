@@ -246,7 +246,7 @@ fn now() -> i64 {
 }
 
 /// `YYYY-MM-DD HH:MM` in local time, with the UTC offset when `offset`.
-fn local_time(unix: i64, offset: bool) -> String {
+pub(crate) fn local_time(unix: i64, offset: bool) -> String {
     let (y, mo, d, h, mi, off) = local_parts(unix);
     let mut s = format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}");
     if offset {
@@ -539,6 +539,11 @@ fn write_proof(o: &mut String, s: &Value) -> bool {
         "/batch_reads",
     );
     shown.push(write_comparison(o, p, "/batch_reads", "With the line", "Without it"));
+    // Not in the proof: it is there for right answers, and no saving is claimed for it.
+    if at(s, "/profile_notes").is_some() {
+        let name = named("Where the time goes", mode("/settings/profile_notes"));
+        write_verdict(o, &name, s, "/profile_notes");
+    }
     let remarks = join(
         [
             (shown.contains(&Shown::Values) || shown.contains(&Shown::Differences)).then(|| {
@@ -1832,6 +1837,7 @@ fn write_settings(o: &mut String, s: &Value) {
         ("Lower the reasoning effort when the router recommends it", router),
         ("Map after a compaction", mode("/working_map")),
         ("Read several things in one step", mode("/batch_reads")),
+        ("Where the time goes", mode("/profile_notes")),
     ] {
         if let Some(v) = value {
             t.row(vec![format!("{label}:"), v]);
@@ -2588,6 +2594,22 @@ mod tests {
         )
         .expect("fixture");
         status
+    }
+
+    #[test]
+    fn what_profiles_said_stands_with_the_tests_and_older_daemons_have_none() {
+        let mut status = proven();
+        let without = render(&status, None, &opts(25, false), &header());
+        assert!(!without.contains("\nWhere the time goes"), "{without}");
+        status["settings"]["profile_notes"] = json!("shadow");
+        status["profile_notes"] = json!({
+            "headline": "1 of 3 messages about speed would have got a text of 310 tokens on average. Nothing was sent.",
+            "detail": "Nothing to say to the others: no profile of the folder 2. Reading took 4.0 ms on average, 9.1 ms at most.",
+        });
+        let out = render(&status, None, &opts(25, false), &header());
+        let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("`{s}` missing:\n{out}"));
+        let line = at("\nWhere the time goes (measured, not sent): 1 of 3 messages about speed would have got a text of 310 tokens on average. Nothing was sent.\nNothing to say to the others: no profile of the folder 2.");
+        assert!(at("Map after a compaction") < line && line < at("## Cards"), "{out}");
     }
 
     #[test]

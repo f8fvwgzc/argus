@@ -595,7 +595,14 @@ fn dependencies_through_shared_nodes_follow_the_dependency_direction() {
         .iter()
         .filter(|e| e.edge_type == EdgeType::DependsOn)
         .map(|e| {
-            assert_eq!((e.method.as_str(), e.confidence), ("static", 0.90));
+            // The name of a table says that two services may share it, no more.
+            let through_table = e.from == service_id("reader");
+            let wanted = if through_table {
+                ("inferred", 0.60)
+            } else {
+                ("static", 0.90)
+            };
+            assert_eq!((e.method.as_str(), e.confidence), wanted);
             (e.from.clone(), e.to.clone())
         })
         .collect();
@@ -699,38 +706,46 @@ fn two_definitions_of_an_imported_name_are_not_chosen_between() {
     r.file("svc/app.py", "svc");
     r.file("svc/b.py", "svc");
     let main = r.function("svc/app.py", "main");
-    // `b` has a function and a class called `make`, and two classes called `Repo`
-    // (one nested): the import names one of them, the resolver cannot tell which.
+    // `b` has a function and a class called `make`: the import names one of them,
+    // the resolver cannot tell which.
     let make_function = r.function("svc/b.py", "make");
     r.class("svc/b.py", "make");
-    r.class("svc/b.py", "Repo");
-    r.method("svc/b.py", "Repo", "save_all");
-    r.class("svc/b.py", "Outer");
-    r.def("svc/b.py", "Outer.Repo", kind::CLASS);
-    r.def("svc/b.py", "Outer.Repo.save_all", kind::METHOD);
     r.import("svc/app.py", ".b", "make", "make");
-    r.import("svc/app.py", ".b", "Repo", "Repo");
     r.import("svc/app.py", ".", "b", "b");
     r.call(&main, "", "make", 3);
     r.call(&main, "b", "make", 4);
-    r.call(&main, "Repo()", "save_all", 5);
-    r.call(&main, "", "Repo", 5);
     let res = run(&r);
     assert_eq!(res.stats.get(EdgeType::Calls, "static"), 0, "{:#?}", res.edges);
     // Through a receiver only a function or a method is a candidate by name, so
     // `b.make()` has one; it is still a guess.
     expect(&res, EdgeType::Calls, &main, &make_function, "inferred", 0.40);
     assert_eq!(res.stats.get(EdgeType::Calls, "inferred"), 1, "{:#?}", res.edges);
-    for name in ["make", "Repo", "save_all"] {
-        expect(
-            &res,
-            EdgeType::Calls,
-            &main,
-            &format!("unresolved:{name}"),
-            "unresolved",
-            0.0,
-        );
+    expect(&res, EdgeType::Calls, &main, "unresolved:make", "unresolved", 0.0);
+}
+
+#[test]
+fn an_import_names_what_stands_at_the_top_of_the_module() {
+    let mut r = Repo::new();
+    r.file("svc/app.py", "svc");
+    r.file("svc/b.py", "svc");
+    let main = r.function("svc/app.py", "main");
+    let top = r.class("svc/b.py", "Repo");
+    let save = r.method("svc/b.py", "Repo", "save_all");
+    r.class("svc/b.py", "Outer");
+    r.def("svc/b.py", "Outer.Repo", kind::CLASS);
+    r.def("svc/b.py", "Outer.Repo.save_all", kind::METHOD);
+    // Nested only: no import reaches it, so the name is a guess.
+    let nested = r.def("svc/b.py", "Outer.build", kind::FUNCTION);
+    for name in ["Repo", "build"] {
+        r.import("svc/app.py", ".b", name, name);
     }
+    r.call(&main, "", "Repo", 5);
+    r.call(&main, "Repo()", "save_all", 5);
+    r.call(&main, "", "build", 6);
+    let res = run(&r);
+    expect(&res, EdgeType::Calls, &main, &top, "static", 0.90);
+    expect(&res, EdgeType::Calls, &main, &save, "static", 0.90);
+    expect(&res, EdgeType::Calls, &main, &nested, "inferred", 0.50);
 }
 
 #[test]

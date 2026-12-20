@@ -2,9 +2,10 @@
 //! trait; only `argus-store` imports `lbug`.
 
 use anyhow::{bail, Result};
+use argus_core::schema::{Schema, SchemaSite};
 use argus_core::{
-    AppRecord, Direction, EdgeRec, EdgeType, FileInfo, HandoffNote, Hit, IndexRun, MemoryRec, NodeLabel, NodeRec,
-    PageRec, ParsedFile, ResolveInput, Resolved, SymbolMetrics, UsageRecord, VectorTable,
+    AppRecord, CallSite, Direction, EdgeRec, EdgeType, FileInfo, HandoffNote, Hit, ImportSite, IndexRun, MemoryRec,
+    NodeLabel, NodeRec, PageRec, ParsedFile, ResolveInput, Resolved, SymbolMetrics, UsageRecord, VectorTable,
 };
 use std::collections::HashMap;
 
@@ -25,7 +26,7 @@ pub trait GraphStore: Send + Sync {
     fn checkpoint(&self) -> Result<bool>;
 
     /// Remove a file and everything extracted from it (symbols, call sites,
-    /// import sites, fact sites and the edges that touch its symbols).
+    /// import sites, fact sites, schema sites and the edges that touch its symbols).
     fn delete_file(&self, path: &str) -> Result<()>;
 
     /// [`GraphStore::delete_file`] for many files: each table is read once
@@ -34,7 +35,7 @@ pub trait GraphStore: Send + Sync {
     fn delete_files(&self, paths: &[String]) -> Result<()>;
 
     /// Insert one parsed file in a single transaction: the File node, its
-    /// Symbols, the staged call, import and fact sites, the Service node for
+    /// Symbols, the staged call, import, fact and schema sites, the Service node for
     /// `file.service` if missing, and the CONTAINS edges
     /// (Repository -> Service -> File -> Symbol). `commit` is the repository
     /// HEAD ("" outside git); `now` is unix seconds.
@@ -56,7 +57,8 @@ pub trait GraphStore: Send + Sync {
     /// and every ApiEndpoint, DbTable, Queue and placeholder (`kind = 'unresolved'`)
     /// Symbol node, write the new nodes and edges with their provenance, and
     /// refresh the full-text index. Calling it twice with the same input leaves
-    /// the same graph.
+    /// the same graph. `resolved.schema` is stored with it: a table it describes
+    /// is a DbTable node, also one that is missing in `resolved.nodes`.
     fn replace_edges(&self, resolved: &Resolved, commit: &str, now: i64) -> Result<()>;
 
     /// Record the indexed repository root and its HEAD commit.
@@ -71,6 +73,12 @@ pub trait GraphStore: Send + Sync {
     fn finish_run(&self, run_id: &str, now: i64, status: &str, files_changed: i64) -> Result<()>;
 
     fn last_run(&self) -> Result<Option<IndexRun>>;
+
+    /// True when an older version of Argus made the graph, the update emptied
+    /// it, and nothing was indexed since.
+    fn is_emptied(&self) -> Result<bool> {
+        Ok(false)
+    }
 
     // ---- search and lookup ----------------------------------------------
 
@@ -219,6 +227,53 @@ pub trait GraphStore: Send + Sync {
     fn facts_of(&self, symbol_ids: &[String], kind: &str) -> Result<Vec<argus_core::FactSite>> {
         let _ = (symbol_ids, kind);
         bail!("facts_of is not implemented by this store")
+    }
+
+    // ---- what the source says, before resolution -------------------------
+
+    /// Call sites that call one of `names`, in source order, at most `most`.
+    /// Also those that gave no edge, because the name says too little.
+    fn calls_named(&self, names: &[String], most: usize) -> Result<Vec<CallSite>> {
+        let _ = (names, most);
+        bail!("calls_named is not implemented by this store")
+    }
+
+    /// Call sites inside the given symbols, in source order, at most `most`.
+    fn calls_made_by(&self, symbol_ids: &[String], most: usize) -> Result<Vec<CallSite>> {
+        let _ = (symbol_ids, most);
+        bail!("calls_made_by is not implemented by this store")
+    }
+
+    /// The import statements of the given files, by file and module.
+    fn imports_of(&self, paths: &[String]) -> Result<Vec<ImportSite>> {
+        let _ = paths;
+        bail!("imports_of is not implemented by this store")
+    }
+
+    /// Symbols called one of `names`, by file and line, at most `most`.
+    /// [`find`](Self::find) for many names with one read.
+    fn symbols_named(&self, names: &[String], most: usize) -> Result<Vec<NodeRec>> {
+        let _ = (names, most);
+        bail!("symbols_named is not implemented by this store")
+    }
+
+    /// The databases the files describe, as the last
+    /// [`replace_edges`](Self::replace_edges) was given them. Empty when there
+    /// are none, and for a store that keeps none.
+    fn schema(&self) -> Result<Schema> {
+        Ok(Schema::default())
+    }
+
+    /// What the files say about their databases, statement by statement: what
+    /// [`schema`](Self::schema) is worked out from. Empty for a store that keeps none.
+    fn schema_sites(&self) -> Result<Vec<SchemaSite>> {
+        Ok(Vec::new())
+    }
+
+    /// Number of symbols per kind, production and test code apart, as
+    /// (kind, in test code, count). Placeholders are not counted.
+    fn symbol_counts(&self) -> Result<Vec<(String, bool, i64)>> {
+        bail!("symbol_counts is not implemented by this store")
     }
 
     // ---- long-term memory -----------------------------------------------

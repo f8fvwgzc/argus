@@ -3,10 +3,11 @@
 //! language of the importing file decides which apply.
 
 use crate::edges::{edge, Evidence, Output, Prov};
+use crate::python_modules::{Module, PythonModules};
 use crate::symbols::{one, Index, Lang, Want, SCRIPT_EXTENSIONS};
 use argus_core::{fact, EdgeType, FileRec, ImportSite, ResolveInput, SymbolRec};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 
 /// What a local name is bound to.
@@ -41,10 +42,30 @@ pub(crate) struct Imports<'a> {
     modules: HashMap<(&'a str, &'a str), Slot<&'a str>>,
     /// file -> the files it re-exports wholesale (`export * from "./x"`).
     stars: HashMap<&'a str, BTreeSet<&'a str>>,
+    /// Go file -> the packages it imports without a name (`import . "shop/tax"`).
+    dots: HashMap<&'a str, Vec<&'a str>>,
     /// file -> the symbol ids the indexer marked as its default export. An id
     /// that is no symbol of the input (an anonymous function, an object) stays
     /// in the set: the file has a default export, and it is not some other symbol.
     defaults: HashMap<&'a str, BTreeSet<&'a str>>,
+    /// (file, local name) of every import, whether or not it was resolved.
+    bound: HashMap<(&'a str, &'a str), Origin>,
+    /// (file, local name) of every import whose file is only the likely one.
+    guessed: HashSet<(&'a str, &'a str)>,
+    /// The names modules of the repository can have.
+    here: PathNames,
+    python: PythonModules<'a>,
+}
+
+/// Where the module of an import lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// Not in the repository, and the local name stands for the module itself.
+    OutsideModule,
+    /// Not in the repository, and the local name is a name of the module.
+    OutsideName,
+    /// In the repository, or nothing says that it is not.
+    Other,
 }
 
 impl<'a> Imports<'a> {
@@ -55,7 +76,12 @@ impl<'a> Imports<'a> {
             names: HashMap::new(),
             modules: HashMap::new(),
             stars: HashMap::new(),
+            dots: HashMap::new(),
             defaults: HashMap::new(),
+            bound: HashMap::new(),
+            guessed: HashSet::new(),
+            here: PathNames::new(ix),
+            python: PythonModules::default(),
         };
         for f in input.facts.iter().filter(|f| f.kind == fact::DEFAULT_EXPORT) {
             let file = match ix.sym(&f.symbol_id) {
@@ -67,24 +93,32 @@ impl<'a> Imports<'a> {
         let python = PythonModules::new(ix);
         for site in &input.imports {
             let Some(file) = ix.file(&site.file_path) else { continue };
+            imports.note_origin(ix, file, site, &python);
             let target = match Lang::of(file) {
                 Lang::Python => imports.bind_python(ix, &python, file, site),
-                Lang::Script => imports.bind_script(ix, file, site),
-                Lang::Other => continue,
+                Lang::Script => {
+                    let file = imports.bind_script(ix, file, site);
+                    file.map(|file| Module { file, is_sure: true })
+                }
+                Lang::Other => {
+                    imports.dots.entry(&file.path).or_default().push(&site.module);
+                    continue;
+                }
             };
             match target {
                 // The import site carries no line, so the evidence is the file alone.
-                Some(t) if t.path != file.path => out.add_edge(edge(
+                Some(t) if t.file.path != file.path => out.add_edge(edge(
                     &file.id,
-                    &t.id,
+                    &t.file.id,
                     EdgeType::Imports,
-                    Prov::IMPORTED,
+                    t.prov(),
                     Evidence::line(&file.path, 0),
                 )),
                 Some(_) => {}
                 None => out.stats.imports_external += 1,
             }
         }
+        imports.python = python;
         imports
     }
 
@@ -96,11 +130,18 @@ impl<'a> Imports<'a> {
         python: &PythonModules<'a>,
         file: &'a FileRec,
         site: &'a ImportSite,
-    ) -> Option<&'a FileRec> {
+    ) -> Option<Module<'a>> {
         let key = (file.path.as_str(), site.alias.as_str());
+        let mut found = |module: &str| {
+            let target = python.find(ix, &file.path, module)?;
+            if !target.is_sure {
+                self.guessed.insert(key);
+            }
+            Some(target)
+        };
         if site.name.is_empty() {
-            let target = python.find(ix, &file.path, &site.module)?;
-            bind(&mut self.modules, key, target.path.as_str());
+            let target = found(&site.module)?;
+            bind(&mut self.modules, key, target.file.path.as_str());
             return Some(target);
         }
         let sub = if site.module.ends_with('.') {
@@ -108,12 +149,12 @@ impl<'a> Imports<'a> {
         } else {
             format!("{}.{}", site.module, site.name)
         };
-        if let Some(target) = python.find(ix, &file.path, &sub) {
-            bind(&mut self.modules, key, target.path.as_str());
+        if let Some(target) = found(&sub) {
+            bind(&mut self.modules, key, target.file.path.as_str());
             return Some(target);
         }
-        let target = python.find(ix, &file.path, &site.module)?;
-        bind(&mut self.names, key, (target.path.as_str(), site.name.as_str()));
+        let target = found(&site.module)?;
+        bind(&mut self.names, key, (target.file.path.as_str(), site.name.as_str()));
         Some(target)
     }
 
@@ -134,9 +175,91 @@ impl<'a> Imports<'a> {
         Some(target)
     }
 
+    /// Remember that the file imports a name, and whether the module it comes
+    /// from is outside the repository. Two imports of one name in one file (a
+    /// `try`/`except ImportError` pair) are outside only when both are.
+    fn note_origin(&mut self, ix: &Index<'a>, file: &'a FileRec, site: &'a ImportSite, python: &PythonModules<'a>) {
+        let outside = match Lang::of(file) {
+            Lang::Python => python.lacks(ix, &file.path, &site.module),
+            Lang::Script => self.here.lacks_script(&site.module),
+            Lang::Other => return,
+        };
+        let origin = match outside {
+            true if site.name.is_empty() || site.name == "*" || site.name == "default" => Origin::OutsideModule,
+            true => Origin::OutsideName,
+            false => Origin::Other,
+        };
+        self.bound
+            .entry((&file.path, &site.alias))
+            .and_modify(|o| {
+                if *o != origin {
+                    *o = Origin::Other;
+                }
+            })
+            .or_insert(origin);
+    }
+
+    /// True when an import of `file` binds `name`.
+    pub fn binds(&self, file: &str, name: &str) -> bool {
+        self.bound.contains_key(&(file, name))
+    }
+
+    /// True when a file or a directory of the repository is called `name`, so a
+    /// module of it can be.
+    pub fn may_be_module(&self, name: &str) -> bool {
+        self.here.names.contains(name)
+    }
+
+    /// True when `written` is what an import of `file` takes from outside the
+    /// repository (`which` after `from shutil import which`), such a module, or
+    /// something directly in one (`os` and `os.path` after `import os`). Not for
+    /// longer paths and for the result of a call: an object of a library can
+    /// hold one of the repository (`flask.g.store`).
+    pub fn is_outside(&self, file: &str, written: &str) -> bool {
+        let origin = |name: &str| self.bound.get(&(file, name)).copied();
+        match origin(written) {
+            Some(o) => o != Origin::Other,
+            None => written.rsplit_once('.').is_some_and(|(module, part)| {
+                origin(module) == Some(Origin::OutsideModule) && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+            }),
+        }
+    }
+
+    /// How sure it is which file an import of `file` means that binds `alias`.
+    pub fn prov(&self, file: &str, alias: &str) -> Prov {
+        match self.guessed.contains(&(file, alias)) {
+            true => Prov::INFERRED_BARE,
+            false => Prov::IMPORTED,
+        }
+    }
+
     /// What the local `alias` in `file` stands for when an import bound it to a name.
     pub fn name(&self, file: &str, alias: &str) -> Option<Slot<(&'a str, &'a str)>> {
         self.names.get(&(file, alias)).copied()
+    }
+
+    /// True when a bare name in the Go file `from` can be one that the Go file `to`
+    /// defines: both are in one package, which is a folder, or `from` imports the
+    /// package of `to` with a dot. Where a module starts is not read, so an import
+    /// path is told by its last part.
+    pub fn go_reaches(&self, from: &str, to: &str) -> bool {
+        let folder = |path: &str| path.rsplit_once('/').map_or("", |(folder, _)| folder).to_string();
+        let (from_folder, to_folder) = (folder(from), folder(to));
+        let last = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+        let dotted = || {
+            let packages = self.dots.get(from).into_iter().flatten();
+            packages.into_iter().any(|p| last(p) == last(&to_folder))
+        };
+        from_folder == to_folder || dotted()
+    }
+
+    /// Every name an import binds to one name of one file: the file it is bound
+    /// in, the file it is from, and its name there. In no particular order.
+    pub fn bound_names(&self) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> + '_ {
+        self.names.iter().filter_map(|((file, _), slot)| match slot {
+            Slot::One((from, name)) => Some((*file, *from, *name)),
+            Slot::Ambiguous => None,
+        })
     }
 
     /// The file the local `alias` in `file` stands for when an import bound it to a module.
@@ -144,11 +267,74 @@ impl<'a> Imports<'a> {
         self.modules.get(&(file, alias)).copied()
     }
 
+    /// The file of a Python module that a string names (`include("orders.urls")`).
+    pub fn python_module(&self, ix: &Index<'a>, importer: &str, module: &str) -> Option<Module<'a>> {
+        self.python.find(ix, importer, module)
+    }
+
+    /// The file a module of `file` is in when `written` is a path of names the
+    /// imports bind: `orders` of `from api import orders`, and `api.orders` when
+    /// `api` hands `orders` on.
+    pub fn module_path(&self, ix: &Index<'a>, file: &str, written: &str) -> Option<Slot<&'a str>> {
+        if let Some(found) = self.module(file, written) {
+            return Some(found);
+        }
+        let mut parts = written.split('.');
+        let Slot::One(mut found) = self.module(file, parts.next()?)? else {
+            return Some(Slot::Ambiguous);
+        };
+        for part in parts {
+            found = match self.module(found, part) {
+                Some(Slot::One(next)) => next,
+                Some(Slot::Ambiguous) => return Some(Slot::Ambiguous),
+                // `import api` and then `api.orders`, a module of the package.
+                None => {
+                    let package = found.strip_suffix("/__init__.py")?;
+                    let next = [format!("{package}/{part}/__init__.py"), format!("{package}/{part}.py")];
+                    ix.file(&next[0]).or_else(|| ix.file(&next[1]))?.path.as_str()
+                }
+            };
+        }
+        Some(Slot::One(found))
+    }
+
+    /// Where `name`, taken from `file`, is defined when it is no symbol (a
+    /// router, a table of Drizzle): the file that it is followed to through the
+    /// files that hand it on, and its name there. `is_here` tells whether a file
+    /// has it; without an answer it is in the last file that hands nothing on.
+    pub fn origin_of(
+        &self,
+        file: &'a str,
+        name: &'a str,
+        is_here: &impl Fn(&str, &str) -> bool,
+    ) -> Option<(&'a str, &'a str)> {
+        let (mut file, mut name) = (file, name);
+        // Enough for real code, and an end for files that import each other.
+        for _ in 0..HANDED_ON {
+            if is_here(file, name) {
+                break;
+            }
+            match self.name(file, name) {
+                Some(Slot::One(next)) => (file, name) = next,
+                Some(Slot::Ambiguous) => return None,
+                None => {
+                    let Some(stars) = self.stars.get(file) else { break };
+                    let mut with: Vec<&str> = stars.iter().copied().filter(|s| is_here(s, name)).collect();
+                    if with.is_empty() {
+                        with.extend(stars);
+                    }
+                    file = one(with)?;
+                }
+            }
+        }
+        Some((file, name))
+    }
+
     /// The symbol that `name`, taken from `file` and bound locally as `alias`, stands for.
     pub fn exported(&self, ix: &Index<'a>, file: &str, name: &str, alias: &str, want: Want) -> Option<&'a SymbolRec> {
         match ix.lang(file) {
             Lang::Script => self.script_export(ix, file, name, alias, want, true),
-            _ => ix.one_in_file(file, name, want),
+            _ => one(ix.at_top(file, name, want)),
         }
     }
 
@@ -173,7 +359,7 @@ impl<'a> Imports<'a> {
         } else {
             // A name the file defines is that definition, whatever its kind: a
             // re-export of the same name from elsewhere would be shadowed by it.
-            let here = ix.in_file(file, name, Want::Nameable);
+            let here = ix.at_top(file, name, Want::Nameable);
             if !here.is_empty() {
                 return one(here.into_iter().filter(|s| want.admits(&s.kind)).collect());
             }
@@ -188,7 +374,7 @@ impl<'a> Imports<'a> {
             }
         }
         if name == "default" {
-            return ix.one_in_file(file, alias, want);
+            return one(ix.at_top(file, alias, want));
         }
         if !follow {
             return None;
@@ -203,67 +389,66 @@ impl<'a> Imports<'a> {
     }
 }
 
-/// Dotted module suffix -> Python files. `svc/app/tasks.py` answers to
-/// `svc.app.tasks`, `app.tasks` and `tasks`.
-struct PythonModules<'a> {
-    by_suffix: HashMap<String, Vec<&'a FileRec>>,
+/// Every directory and file name of the repository, without an extension.
+struct PathNames {
+    names: HashSet<String>,
 }
 
-impl<'a> PythonModules<'a> {
-    fn new(ix: &Index<'a>) -> Self {
-        let mut by_suffix: HashMap<String, Vec<&'a FileRec>> = HashMap::new();
-        for file in ix.files().filter(|f| Lang::of(f) == Lang::Python) {
-            let trimmed = file.path.trim_end_matches(".py").trim_end_matches("/__init__");
-            let parts: Vec<&str> = trimmed.split('/').collect();
-            for i in 0..parts.len() {
-                by_suffix.entry(parts[i..].join(".")).or_default().push(file);
-            }
-        }
-        PythonModules { by_suffix }
-    }
-
-    /// The file a module name stands for, seen from `importer`. A relative
-    /// import is a path from the importer's package; one with more dots than
-    /// the importer has directories leaves the indexed root and names no file.
-    /// An absolute import is looked up by suffix; when several files answer,
-    /// only one in the importer's own top-level directory is taken, and
-    /// otherwise none.
-    fn find(&self, ix: &Index<'a>, importer: &str, module: &str) -> Option<&'a FileRec> {
-        if module.is_empty() {
-            return None;
-        }
-        if module.starts_with('.') {
-            let dots = module.chars().take_while(|c| *c == '.').count();
-            let rest = &module[dots..];
-            let mut dir: Vec<&str> = importer.split('/').collect();
-            dir.pop();
-            for _ in 1..dots {
-                dir.pop()?;
-            }
-            let mut base = dir.join("/");
-            if !rest.is_empty() {
-                if !base.is_empty() {
-                    base.push('/');
+impl PathNames {
+    fn new(ix: &Index) -> Self {
+        let mut names = HashSet::new();
+        for file in ix.files() {
+            for part in file.path.split('/') {
+                let stem = part.split('.').next().unwrap_or(part);
+                if !names.contains(stem) {
+                    names.insert(stem.to_string());
+                    names.insert(stem.replace('-', "_"));
                 }
-                base.push_str(&rest.replace('.', "/"));
             }
-            // Python looks for the package before the module of the same name.
-            return [format!("{base}/__init__.py"), format!("{base}.py")]
-                .iter()
-                .find_map(|cand| ix.file(cand));
         }
-        let cands = self.by_suffix.get(module)?;
-        if cands.len() == 1 {
-            return Some(cands[0]);
-        }
-        let service = importer.split('/').next().unwrap_or("");
-        one(cands
-            .iter()
-            .copied()
-            .filter(|c| c.path.split('/').next() == Some(service))
-            .collect())
+        PathNames { names }
+    }
+
+    /// True for a module of Node. Any other bare specifier can be a package of
+    /// the same workspace or a path alias of `tsconfig.json`, which are not read.
+    fn lacks_script(&self, specifier: &str) -> bool {
+        let root = specifier.split('/').next().unwrap_or(specifier);
+        specifier.starts_with("node:") || (NODE_MODULES.contains(&root) && !self.names.contains(root))
     }
 }
+
+/// The modules of Node that code imports, without the `node:` in front.
+const NODE_MODULES: [&str; 26] = [
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "crypto",
+    "dns",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "querystring",
+    "readline",
+    "stream",
+    "tls",
+    "url",
+    "util",
+    "worker_threads",
+    "zlib",
+];
+
+/// How many files that only hand a name on are followed.
+const HANDED_ON: usize = 4;
 
 /// The file a TypeScript or JavaScript specifier names. Only relative
 /// specifiers can name a file of the repository; a bare one is a package.

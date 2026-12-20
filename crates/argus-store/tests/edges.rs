@@ -4,8 +4,8 @@
 mod common;
 
 use argus_core::{
-    file_id, kind, lang, method, repository_id, service_id, unresolved_id, Direction, EdgeRec, EdgeType, NodeLabel,
-    NodeRec, ParsedFile, Resolved,
+    file_id, kind, lang, method, repository_id, service_id, table_id, unresolved_id, Direction, EdgeRec, EdgeType,
+    NodeLabel, NodeRec, ParsedFile, Resolved,
 };
 use argus_store::{GraphStore, Store};
 use common::*;
@@ -192,7 +192,12 @@ fn edges_follow_both_directions_and_type_filters() {
         writers.iter().map(|e| e.from.clone()).collect::<Vec<_>>(),
         vec![fx.id("orders_api.repo.save_order")]
     );
-    assert!(store.edges(&[orders], &[], Direction::Out).unwrap().is_empty());
+    let refers = store.edges(&[orders], &[], Direction::Out).unwrap();
+    assert_eq!(refers.len(), 1);
+    assert_eq!(
+        (refers[0].edge_type, refers[0].to.as_str()),
+        (EdgeType::RefersTo, table_id("customers").as_str())
+    );
     let post_orders = endpoint("POST", "/orders", "orders_api").id;
     let users = store.edges(&[post_orders], &[], Direction::In).unwrap();
     assert_eq!(types(&users), vec![EdgeType::ExposesApi, EdgeType::CallsApi]);
@@ -937,7 +942,7 @@ fn stats_keep_the_old_labels_first() {
     let stats = store.stats().unwrap();
     let labels: Vec<&str> = stats.iter().map(|(l, _)| l.as_str()).collect();
     assert_eq!(
-        labels[..12],
+        labels[..13],
         [
             "files",
             "symbols",
@@ -950,13 +955,14 @@ fn stats_keep_the_old_labels_first() {
             "endpoints",
             "tables",
             "queues",
-            "fact_sites"
+            "fact_sites",
+            "schema_sites"
         ]
     );
     // After them, one line per other edge type and method that occurs, in edge type order.
     let remembered = labels.len() - 3;
     assert_eq!(
-        labels[12..remembered],
+        labels[13..remembered],
         [
             "inherits_static",
             "implements_static",
@@ -971,7 +977,8 @@ fn stats_keep_the_old_labels_first() {
             "consumes_static",
             "tested_by_static",
             "depends_on_static",
-            "depends_on_inferred"
+            "depends_on_inferred",
+            "refers_to_static"
         ]
     );
     assert!(stats[12..remembered].iter().all(|(_, n)| *n > 0));
@@ -1106,7 +1113,7 @@ fn the_bulk_load_stores_what_single_statements_store() {
     );
     for ((label, x), (_, y)) in a.iter().zip(&b) {
         match label.as_str() {
-            "files" | "symbols" | "call_sites" | "fact_sites" | "services" => {}
+            "files" | "symbols" | "call_sites" | "fact_sites" | "schema_sites" | "services" => {}
             "calls_static" => assert_eq!(*y, x + 2999),
             _ => assert_eq!(x, y, "{label}"),
         }

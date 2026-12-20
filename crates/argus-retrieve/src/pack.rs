@@ -35,6 +35,11 @@ pub struct PackOptions {
     /// whose source is unchanged gets a one-line pointer instead, and the
     /// budget goes to what the session has not seen.
     pub shown: HashMap<String, String>,
+    /// A section about the code that was measured (where the time goes), with
+    /// its own heading. It is written whole before the starting points, and its
+    /// tokens come out of the budget of the rest. A starting point whose source
+    /// it shows does not get that source again.
+    pub measured: Option<String>,
 }
 
 /// Said instead of a source the session already received, unchanged.
@@ -51,6 +56,7 @@ impl Default for PackOptions {
             max_nodes: 80,
             header: None,
             shown: HashMap::new(),
+            measured: None,
         }
     }
 }
@@ -383,8 +389,15 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
         "Edges without a mark were resolved from the source and need no re-checking; only those marked inferred or unresolved do.",
     );
 
+    let measured = opts.measured.as_deref().map_or("", str::trim);
+    if !measured.is_empty() {
+        emit_forced(&mut text, &mut budget, &format!("\n{measured}"));
+    }
+
     emit_forced(&mut text, &mut budget, "\n## Start here");
-    let body_allowance = ((opts.budget as f64 * SEED_BODY_SHARE) as usize / seeds.len()).max(40);
+    let measured_source = measured.split("```").nth(1).map_or("", |code| code.trim_matches('\n'));
+    let for_code = opts.budget.saturating_sub(count(measured));
+    let body_allowance = ((for_code as f64 * SEED_BODY_SHARE) as usize / seeds.len()).max(40);
     let rationale = rationale_by_symbol(store, &seed_ids);
     for seed in &seeds {
         let Some(node) = seed_nodes.get(&seed.hit.id) else {
@@ -411,6 +424,11 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
         let body = match stored.trim().is_empty() {
             true => stored,
             false => exact_source(store, root.as_deref(), node).unwrap_or(stored),
+        };
+        // The measured section has the lines of the symbol without its doc.
+        let body = match !measured_source.is_empty() && body.trim_end().ends_with(measured_source) {
+            true => String::new(),
+            false => body,
         };
         let mut block = String::new();
         let seen = !body.trim().is_empty()

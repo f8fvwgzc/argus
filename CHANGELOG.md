@@ -54,6 +54,55 @@ of either idea is measured yet.
 - Going back to 0.1.0 is possible, and costs one cache miss for each open conversation that has a
   note (a map or the line): 0.1.0 does not know the note and sends the conversation without it.
 
+Answers from the graph are more often right, and they say how sure they are. This is for correct
+answers; it is no promise of fewer tokens. Guide: `docs/ONTOLOGY.md`.
+
+- **Ask the code**: `argus ask "who calls create_order"`, and a tab in the app's ⌘K panel. Questions
+  of 14 fixed forms are answered from the graph with file and line, without a model. What is certain,
+  what is a guess and what is not known stand apart, a fact that follows from several links shows
+  them, and a question that fits no form is not answered. A git worktree or a clone inside an
+  indexed checkout is never answered for from that checkout's graph. New endpoints:
+  `POST /argus/api/ask` and `GET /argus/api/ask/forms`.
+- A call to Argus's own API with a body that is too long (over 1 MB) or no valid JSON is refused with
+  that reason. Before, it was read as an empty one.
+- **Fewer wrong links in the graph.** Of the calls matched by name alone, 7.2% are wrong in a sample
+  of 180 read by hand (before: 41%). Python and JavaScript no longer call each other by name,
+  production code no longer "calls" a test, names of a language's standard library are not matched on
+  an object of unknown type, and a help text is no longer read as SQL. A parameter, a local
+  variable or an import is no longer taken for a function of the same name elsewhere in the file.
+  Two services that name the same table are linked by a guess, not a certain link, unless one
+  imports the other. A Python module is not taken from a copy in another folder, and
+  `import platform` is not a `platform.py` somewhere in the repository.
+- **Every table of the database is in the graph**, with its columns, keys, checks, indexes and the
+  code that reads and writes it: `argus schema`, `argus schema orders`, and `POST /argus/api/schema`.
+  It is worked out from migrations, schema files and model classes, in the order they run: SQL,
+  Prisma, Alembic, Django, SQLAlchemy, Knex, Sequelize, TypeORM, Drizzle, JPA, Exposed, Entity
+  Framework Core, GORM, diesel, sea-orm and more. No database is opened. What may be different in the
+  real one is marked, and what could not be read is named. A view, and a table that was renamed or
+  dropped, is named as that, and a class with columns its table does not have is reported.
+- **Calls on repositories and models count as reads and writes**: `owners.save(owner)`,
+  `Plant.objects.filter()`, `session.add(order)`, `this.leaves.find()`, `knex("boats").insert()`.
+  SQL that is only data, such as a text in a test, is no certain use of a table any more, and a
+  Python module of the standard library is no longer taken for a file of the same name.
+- Argus starts again after it was stopped in the middle of a write. When the end of its usage log
+  cannot be read, it keeps a copy of that log as `usage.lbug.wal.damaged`, goes on with what was
+  written before, and says so.
+- **Rust, Go, Java, Kotlin and C# have routes, tables and queues too**, for the usual frameworks, so
+  questions about endpoints and data are answered there as well.
+- A table keeps its schema: `auth.users` and `public.users` are two tables. A table that only another
+  service describes is linked by a guess, also when it is the only one of that name.
+- The first `argus index` after the update reads every file again, once. With many files it takes as
+  long as the first one did. `argus index --force` does that at any time.
+- **Where the time goes** (`argus profile import`, `profile_notes`, "shadow" by default): a recorded
+  profile is tied to your functions, and Codex can get the list when you ask it to make something
+  faster. By default this is only counted and nothing is sent.
+- **Reviews are checked.** Argus looks up the files, lines and names that a finding, a summary or an
+  answer mentions. What is not in the version under review is marked, with a total over all reviews.
+  Only you see it: the model is not told, and no finding is dropped.
+- `argus impact` and `argus trace` take `--why NAME` and show the links that lead to that result. The
+  impact of a table now names the code that writes it too, and calls that carry a name but have no
+  known target are counted. The lists are grouped by file and shorter.
+
 ## v0.1.0 (2026-12-19)
 
 lge (token-reasoner, the Local Graph Intelligence Engine) is now **Argus**. The command

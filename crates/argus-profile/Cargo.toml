@@ -1,0 +1,21 @@
+[package]
+name = "argus-profile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+argus-core = { path = "../argus-core" }
+# pprof files are gzipped, and Firefox and samply write `.json.gz`.
+flate2 = "1"
+serde.workspace = true
+serde_json.workspace = true
+# Reads the crate names of `Cargo.toml`. Parsing only.
+toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
+
+[dev-dependencies]
+argus-index = { path = "../argus-index" }
+tempfile = "3.27.0"

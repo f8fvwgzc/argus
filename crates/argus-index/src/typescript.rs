@@ -6,16 +6,20 @@ mod comments;
 mod data;
 mod http;
 mod imports;
+mod objects;
+mod schema;
 mod scope;
 mod strings;
 mod symbols;
 
 use crate::facts::{self as shared, fact_site, Piece};
+use crate::names::{self, Ask, Use};
 use crate::{lang_of, unique_ids};
 use anyhow::{Context, Result};
-use argus_core::{fact, file_id, kind, lang, symbol_id, FileRec, ParsedFile, SymbolRec};
+use argus_core::{fact, file_id, kind, lang, symbol_id, FactSite, FileRec, ParsedFile, SymbolRec};
 use blocks::{sanitise, test_block, test_callee, TestKind};
 use comments::module_doc;
+pub(crate) use imports::loads_module;
 use scope::{is_builtin, Bindings};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use strings::{dotted, text_of};
@@ -37,7 +41,7 @@ struct Ctx<'a> {
     /// Qualified name of the module symbol: the root of every qualified name in the file.
     module_qn: String,
     /// Names bound at module level, and the string constants among them.
-    module: Bindings,
+    module: Bindings<'static>,
     /// Local name bound by an import -> (module specifier, imported name).
     import_sources: HashMap<String, (String, String)>,
     /// Variables bound to an Express app or router.
@@ -51,15 +55,28 @@ struct Ctx<'a> {
     message_clients: HashSet<String>,
     /// Variables bound to a job queue: name -> (queue name, the name is a literal).
     queues: HashMap<String, (String, bool)>,
+    /// Variables that hold a repository of TypeORM: name -> the class of its rows,
+    /// empty when the file says several.
+    repositories: HashMap<String, String>,
+    /// Variables bound to a connection of Knex.
+    knex: HashSet<String>,
+    /// Drizzle tables of this file: name -> (table, the name is certain).
+    tables: HashMap<String, (String, bool)>,
+    /// `const u = alias(users, "u")`: another name for a table.
+    table_aliases: HashMap<String, String>,
+    uses_drizzle: bool,
+    /// Imports the NestJS microservices package.
+    uses_messages: bool,
     /// Strings already searched for SQL as part of a larger expression, by node id.
     sql_seen: HashSet<usize>,
-    /// Ids of the functions a bare name can reach: declarations and functions
-    /// bound to a variable. Methods and object members are not.
-    bare_callable: HashSet<String>,
-    /// Facts whose owner is a name that may be declared further down the file.
-    reowns: Vec<Reown>,
+    /// Strings that something in this file runs as SQL, by node id.
+    running: HashSet<usize>,
     /// `export default name;` statements, settled when every symbol is known.
     default_exports: Vec<DefaultExport>,
+    /// Names whose meaning depends on where they are written.
+    asks: Vec<Ask>,
+    /// Definitions by node id -> the symbol recorded for each.
+    defined: HashMap<usize, String>,
     depth: usize,
     out: ParsedFile,
 }
@@ -89,7 +106,7 @@ struct Scope<'s> {
     class: Option<&'s ClassInfo>,
     /// Names bound by the enclosing functions and classes; `None` at module
     /// level, where the module's own bindings apply.
-    locals: Option<&'s Bindings>,
+    locals: Option<&'s Bindings<'s>>,
     /// Inside a `describe`, `it` or `test` block.
     in_test: bool,
 }
@@ -109,25 +126,6 @@ impl<'t> Extent<'t> {
             last: node,
         }
     }
-}
-
-/// Which symbol a name written in the source can stand for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Want {
-    /// A function that a bare name reaches.
-    Function,
-    Class,
-    /// Whatever the file can export under that name.
-    Exportable,
-}
-
-/// A fact, already recorded for the enclosing symbol, that belongs to the symbol
-/// called `name` if the file declares one in a scope around `scope_qn`.
-struct Reown {
-    fact: usize,
-    name: String,
-    scope_qn: String,
-    want: Want,
 }
 
 struct DefaultExport {
@@ -207,14 +205,24 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
         channels: HashSet::new(),
         message_clients: HashSet::new(),
         queues: HashMap::new(),
+        repositories: HashMap::new(),
+        knex: HashSet::new(),
+        tables: HashMap::new(),
+        table_aliases: HashMap::new(),
+        uses_drizzle: false,
+        uses_messages: false,
         sql_seen: HashSet::new(),
-        bare_callable: HashSet::new(),
-        reowns: Vec::new(),
+        running: crate::run::texts_that_run(root, src),
         default_exports: Vec::new(),
+        asks: Vec::new(),
+        defined: HashMap::new(),
         depth: 0,
         out: ParsedFile::default(),
     };
     imports::prescan(root, &mut ctx);
+    ctx.uses_drizzle = schema::drizzle::is_imported(&ctx);
+    ctx.uses_messages = ctx.imports_from(data::MESSAGE_PACKAGE);
+    ctx.tables = schema::drizzle::table_objects(root, &ctx);
     ctx.out.file = Some(FileRec {
         id: file_id(path),
         path: path.to_string(),
@@ -245,7 +253,10 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
         in_test: false,
     };
     visit_children(root, &mut ctx, &scope);
-    ctx.settle();
+    ctx.settle_exports();
+    ctx.out.schema = schema::read(root, &ctx);
+    let meanings = names::script::meanings(root, src, ctx.asks.iter().map(|a| a.at));
+    names::tell(path, ctx.asks, &meanings, &ctx.defined, &mut ctx.out);
     unique_ids(&mut ctx.out);
     Ok(ctx.out)
 }
@@ -256,7 +267,7 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
 
 /// Looks through parentheses, `await`, `as T`, `satisfies T` and `!` to the
 /// expression they wrap.
-fn unwrap(node: Node) -> Node {
+pub(crate) fn unwrap(node: Node) -> Node {
     let mut cur = node;
     for _ in 0..8 {
         let wraps = matches!(
@@ -277,7 +288,7 @@ fn unwrap(node: Node) -> Node {
     cur
 }
 
-fn is_function_value(node: Node) -> bool {
+pub(crate) fn is_function_value(node: Node) -> bool {
     matches!(
         node.kind(),
         "arrow_function" | "function_expression" | "generator_function"
@@ -285,7 +296,7 @@ fn is_function_value(node: Node) -> bool {
 }
 
 /// A class expression: `const C = class extends Base {}`.
-fn is_class_value(node: Node) -> bool {
+pub(crate) fn is_class_value(node: Node) -> bool {
     node.kind() == "class"
 }
 
@@ -478,6 +489,7 @@ fn call(node: Node, ctx: &mut Ctx, scope: &Scope) {
         }
         http::call_facts(node, &args, ctx, scope);
         data::call_facts(node, &args, ctx, scope);
+        objects::call_facts(node, &args, ctx, scope);
         ctx.references(&args, scope);
         visit_children(node, ctx, scope);
         return;
@@ -521,7 +533,6 @@ fn call(node: Node, ctx: &mut Ctx, scope: &Scope) {
                 extent: Extent::of(node),
                 sig_start: node.start_byte(),
                 is_test: true,
-                bare: false,
             };
             define_function(def, ctx, scope);
         }
@@ -532,7 +543,77 @@ fn call(node: Node, ctx: &mut Ctx, scope: &Scope) {
 // Facts
 // ---------------------------------------------------------------------------
 
+/// The name that an expression starts with: `load` in `load()`, `util` in
+/// `util.slug()` and in `new util.Repo().save()`. A type starts with none, because
+/// types have names of their own.
+fn first_name(expr: Node) -> Option<Node> {
+    let mut root = expr;
+    while let Some(inner) = match root.kind() {
+        "member_expression" | "nested_identifier" => root.child_by_field_name("object"),
+        "call_expression" => root.child_by_field_name("function"),
+        "new_expression" => root.child_by_field_name("constructor"),
+        "non_null_expression" => root.named_child(0),
+        _ => None,
+    } {
+        root = inner;
+    }
+    (root.kind() == "identifier").then_some(root)
+}
+
 impl Ctx<'_> {
+    /// Asks what the name in front of the call of `callee` means there. `owner`
+    /// and `line` are those of the call.
+    fn ask(&mut self, callee: Node, owner: &str, line: i64) {
+        if let Some(name) = first_name(callee) {
+            let used = match callee.kind() {
+                "identifier" | "non_null_expression" => Use::Called,
+                _ => Use::Receiver,
+            };
+            self.asks.push(Ask::new(name, self.src, owner, line, used));
+        }
+    }
+
+    /// Says that `owner` names what is `written` at `node` without calling it,
+    /// when that can be a symbol: what the scopes around it bind the name to is
+    /// known when the whole file has been read.
+    fn mention(&mut self, node: Node, written: &str, kind: &str, owner: &str, scope: &Scope) {
+        let at = lines(node);
+        let said = fact_site(self.path, owner, kind, written, "", at, true);
+        let root = written.split('.').next().unwrap_or("");
+        match first_name(node) {
+            Some(name) => self.ask_about(name, said),
+            None if self.is_variable(root, scope.locals) => {}
+            None => self.out.facts.push(said),
+        }
+    }
+
+    /// Writes `said` down when `name`, which it is about, can stand for a symbol.
+    fn ask_about(&mut self, name: Node, said: FactSite) {
+        let (owner, line, place) = (said.symbol_id.clone(), said.line, self.out.facts.len());
+        let used = Use::Mentioned { said, place };
+        self.asks.push(Ask::new(name, self.src, &owner, line, used));
+    }
+
+    /// Says that the facts recorded since `from` are about what is named at
+    /// `node`: the handler of a route or a queue, the class of a table. They move
+    /// to it when this file defines it as a symbol of that `kind`, and name it
+    /// when it is imported. With an inline callback, or a variable, they stay with
+    /// the enclosing symbol.
+    fn about(&mut self, node: Node, from: usize, kind: &'static str) {
+        let (Some(name), Some(written), Some(first)) =
+            (first_name(node), dotted(node, self.src), self.out.facts.get(from))
+        else {
+            return;
+        };
+        let used = Use::About {
+            facts: from..self.out.facts.len(),
+            written,
+            kind,
+        };
+        self.asks
+            .push(Ask::new(name, self.src, &first.symbol_id, first.line, used));
+    }
+
     fn fact(&mut self, symbol_id: &str, kind: &str, key: &str, detail: &str, at: (i64, i64), literal: bool) {
         if key.is_empty() {
             return;
@@ -543,15 +624,15 @@ impl Ctx<'_> {
     }
 
     fn is_variable(&self, name: &str, locals: Option<&Bindings>) -> bool {
-        locals.is_some_and(|l| l.names.contains(name)) || self.module.names.contains(name)
+        locals.is_some_and(|l| l.holds(name)) || self.module.holds(name)
     }
 
     /// The string a constant holds, when the nearest scope that binds the name
     /// declares it once, as a `const` string.
-    fn const_pieces<'b>(&'b self, name: &str, locals: Option<&'b Bindings>) -> Option<&'b Vec<Piece>> {
+    fn const_pieces<'b>(&'b self, name: &str, locals: Option<&'b Bindings<'b>>) -> Option<&'b Vec<Piece>> {
         match locals {
-            Some(l) if l.names.contains(name) => l.strings.get(name),
-            _ => self.module.strings.get(name),
+            Some(l) if l.holds(name) => l.string(name),
+            _ => self.module.string(name),
         }
     }
 
@@ -589,25 +670,19 @@ impl Ctx<'_> {
         None
     }
 
-    /// The key of a `reference` fact for a name passed around without being
-    /// called, or `None` when the name cannot be a symbol: a variable, a global,
-    /// a member of `this` that is not a method, or a path deeper than `Name.member`.
-    fn reference_key(&self, name: &str, scope: &Scope) -> Option<String> {
-        let mut parts = name.split('.');
-        let root = parts.next()?;
-        let member = parts.next();
-        if parts.next().is_some() {
-            return None;
+    /// A `reference` fact for a name passed around without being called. A
+    /// global, a member of `this` that is not a method, or a path deeper than
+    /// `Name.member` is no symbol.
+    fn reference(&mut self, node: Node, name: &str, owner: &str, scope: &Scope) {
+        let (root, member) = name.split_once('.').unwrap_or((name, ""));
+        let can_be = match root {
+            "this" => scope.class.is_some_and(|c| c.methods.contains(member)),
+            "super" => false,
+            _ => !member.contains('.') && !is_builtin(root),
+        };
+        if can_be {
+            self.mention(node, name, fact::REFERENCE, owner, scope);
         }
-        if root == "this" {
-            let member = member?;
-            let is_method = scope.class.is_some_and(|c| c.methods.contains(member));
-            return is_method.then(|| name.to_string());
-        }
-        if root == "super" || self.is_variable(root, scope.locals) || is_builtin(root) {
-            return None;
-        }
-        Some(name.to_string())
     }
 
     /// Names passed as arguments: `router.use(auth)`, `consume("q", onMessage)`,
@@ -615,15 +690,12 @@ impl Ctx<'_> {
     fn references(&mut self, args: &[Node], scope: &Scope) {
         for arg in args {
             let Some(name) = dotted(*arg, self.src) else { continue };
-            if let Some(key) = self.reference_key(&name, scope) {
-                self.fact(scope.owner_id, fact::REFERENCE, &key, "", lines(*arg), true);
-                continue;
-            }
             // `db.query(GET_ORDER)`: SQL kept in a module constant is run by the
             // function that passes it on. Reached through a variable, so not literal.
-            let module_constant = scope.locals.is_some_and(|l| !l.names.contains(&name));
-            if let Some(pieces) = self.module.strings.get(&name).filter(|_| module_constant).cloned() {
-                self.sql_pieces(&pieces, lines(*arg), scope, false);
+            let module_constant = scope.locals.is_some_and(|l| !l.holds(&name));
+            match self.module.string(&name).filter(|_| module_constant).cloned() {
+                Some(pieces) => self.sql_pieces(&pieces, lines(*arg), scope, false),
+                None => self.reference(*arg, &name, scope.owner_id, scope),
             }
         }
     }
@@ -632,12 +704,8 @@ impl Ctx<'_> {
     /// A lower-case tag is an HTML element.
     fn component(&mut self, name: Node, scope: &Scope) {
         let Some(written) = dotted(name, self.src) else { return };
-        let is_component = written.contains('.') || written.starts_with(char::is_uppercase);
-        if !is_component {
-            return;
-        }
-        if let Some(key) = self.reference_key(&written, scope) {
-            self.fact(scope.owner_id, fact::REFERENCE, &key, "", lines(name), true);
+        if written.contains('.') || written.starts_with(char::is_uppercase) {
+            self.reference(name, &written, scope.owner_id, scope);
         }
     }
 
@@ -645,51 +713,19 @@ impl Ctx<'_> {
     /// that is a variable of this file (`const Base = mixin(Model)`) has no
     /// symbol to stand for it and is left out.
     fn base(&mut self, owner: &str, kind: &str, node: Node, scope: &Scope) {
-        let Some(name) = type_name(node, self.src) else { return };
-        let root = name.split('.').next().unwrap_or("");
-        if self.is_variable(root, scope.locals) {
-            return;
-        }
-        self.fact(owner, kind, &name, "", lines(node), true);
-    }
-
-    /// Says that the facts recorded since `from` are about what `handler` does:
-    /// the route it serves, the queue it consumes. They move to the handler when
-    /// that is a function declared in this file. With an inline callback or an
-    /// imported name they stay with the enclosing symbol.
-    fn handled_by(&mut self, handler: Node, from: usize, scope: &Scope) {
-        if handler.kind() != "identifier" {
-            return;
-        }
-        let name = text(handler, self.src);
-        for index in from..self.out.facts.len() {
-            self.reown(index, name, scope, Want::Function);
+        if let Some(name) = type_name(node, self.src) {
+            self.mention(node, &name, kind, owner, scope);
         }
     }
 
-    /// Asks for the fact at `index` to be moved to the symbol called `name`,
-    /// once the whole file has been read: a function can be used above its declaration.
-    fn reown(&mut self, index: usize, name: &str, scope: &Scope, want: Want) {
-        if self.is_variable(name, scope.locals) {
-            return;
-        }
-        self.reowns.push(Reown {
-            fact: index,
-            name: name.to_string(),
-            scope_qn: scope.qn.to_string(),
-            want,
-        });
-    }
-
-    /// The symbol that `name` stands for when written in the scope `scope_qn`:
+    /// The symbol of the file that is exported as `name` from the scope `scope_qn`:
     /// the nearest enclosing scope that declares it wins. Two candidates in one
     /// scope are never narrowed down to one.
-    fn declared(
+    fn exported(
         &self,
         by_qn: &HashMap<String, BTreeSet<(String, String)>>,
         name: &str,
         scope_qn: &str,
-        want: Want,
     ) -> Option<String> {
         let mut scope = scope_qn;
         loop {
@@ -701,24 +737,12 @@ impl Ctx<'_> {
                         .map(|(_, id)| id)
                         .collect()
                 };
-                let fits = match want {
-                    Want::Function => found
-                        .iter()
-                        .map(|(_, id)| id)
-                        .filter(|id| self.bare_callable.contains(*id))
-                        .collect(),
-                    Want::Class => of_kind(&[kind::CLASS]),
-                    // A value before a type of the same name: `export default Foo`
-                    // exports the class, not the interface merged with it.
-                    Want::Exportable => {
-                        let values = of_kind(&[kind::FUNCTION, kind::CLASS, kind::ENUM]);
-                        if values.is_empty() {
-                            of_kind(&[kind::INTERFACE, kind::TYPE])
-                        } else {
-                            values
-                        }
-                    }
-                };
+                // A value before a type of the same name: `export default Foo`
+                // exports the class, not the interface merged with it.
+                let mut fits = of_kind(&[kind::FUNCTION, kind::CLASS, kind::ENUM]);
+                if fits.is_empty() {
+                    fits = of_kind(&[kind::INTERFACE, kind::TYPE]);
+                }
                 if let [only] = fits.as_slice() {
                     return Some((*only).clone());
                 }
@@ -730,9 +754,9 @@ impl Ctx<'_> {
         }
     }
 
-    /// Settles what had to wait for the whole file: handler facts move to their
-    /// handler, and `export default name` marks the symbol it names.
-    fn settle(&mut self) {
+    /// Marks the symbols that an `export default name` names, which can stand
+    /// above them in the file.
+    fn settle_exports(&mut self) {
         let mut by_qn: HashMap<String, BTreeSet<(String, String)>> = HashMap::new();
         for s in &self.out.symbols {
             by_qn
@@ -740,24 +764,8 @@ impl Ctx<'_> {
                 .or_default()
                 .insert((s.kind.clone(), s.id.clone()));
         }
-        for r in std::mem::take(&mut self.reowns) {
-            let Some(owner) = self.declared(&by_qn, &r.name, &r.scope_qn, r.want) else {
-                continue;
-            };
-            if let Some(f) = self.out.facts.get_mut(r.fact) {
-                *f = fact_site(
-                    self.path,
-                    &owner,
-                    &f.kind,
-                    &f.key,
-                    &f.detail,
-                    (f.line, f.end_line),
-                    f.literal,
-                );
-            }
-        }
         for export in std::mem::take(&mut self.default_exports) {
-            if let Some(id) = self.declared(&by_qn, &export.name, &export.scope_qn, Want::Exportable) {
+            if let Some(id) = self.exported(&by_qn, &export.name, &export.scope_qn) {
                 self.fact(
                     &id,
                     fact::DEFAULT_EXPORT,

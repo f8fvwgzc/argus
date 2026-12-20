@@ -8,12 +8,12 @@
 //! are literal and always follow `--`. So no text can be read as an option,
 //! and no path leaves the repository.
 
-use crate::process::{run, Cancel, Output};
+use crate::process::{run, stream, Cancel, Output};
 use anyhow::{anyhow, bail, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const READ: Duration = Duration::from_secs(30);
 const FETCH: Duration = Duration::from_secs(120);
@@ -570,6 +570,109 @@ impl Repo {
             })
             .collect())
     }
+
+    /// What is left until `until`, for a look that must not take long.
+    fn left(until: Instant) -> Result<Duration> {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("there is no time left");
+        }
+        Ok(left)
+    }
+
+    /// The output of a call that must succeed before `until`, and all of it:
+    /// who asks whether something is *not* there cannot use a part.
+    fn whole(&self, args: &[&str], until: Instant) -> Result<String> {
+        let out = self.output(args, Repo::left(until)?)?;
+        if out.cut {
+            bail!("git {} gave more than can be read", args.first().unwrap_or(&""));
+        }
+        self.checked(args, out)
+    }
+
+    /// Every path of a version; an error when there are too many to read.
+    pub(crate) fn every_path(&self, tree: &str, until: Instant) -> Result<Vec<String>> {
+        let out = self.whole(&["ls-tree", "-r", "--name-only", "-z", "--full-tree", tree], until)?;
+        Ok(out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
+    }
+
+    /// The diff of two versions as one text.
+    pub(crate) fn whole_diff(&self, base: &str, head: &str, until: Instant) -> Result<String> {
+        let args = [
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            "-M",
+            "--end-of-options",
+            base,
+            head,
+            "--",
+        ];
+        self.whole(&args, until)
+    }
+
+    /// Hand over every line of every file of a version, in pieces that end
+    /// anywhere, until `each` returns false. One pass of `git grep`, which
+    /// reads on several threads. The words are looked for by the caller: with
+    /// many patterns git reads the rest of a file again for each of them after
+    /// each match, and 40 names took 6 to 16 s in a tree that is handed over
+    /// in less than 1 s. Binary files are read too (`-a`), because git calls a
+    /// text file binary when its attributes say `-diff`.
+    pub(crate) fn every_line(&self, tree: &str, until: Instant, each: &mut dyn FnMut(&[u8]) -> bool) -> Result<()> {
+        let limit = Repo::left(until)?;
+        let mut cmd = self.command();
+        cmd.args([
+            "grep",
+            "--no-color",
+            "--no-textconv",
+            "--no-recurse-submodules",
+            "-a",
+            "-h",
+            "-e",
+            "",
+            tree,
+            "--",
+        ]);
+        stream(cmd, "git grep", limit, &self.cancel, each)
+    }
+
+    /// How many lines these files have in a version. A path that is no file
+    /// there, or an empty file, is left out.
+    pub(crate) fn line_counts(&self, tree: &str, paths: &[&str], until: Instant) -> Result<HashMap<String, usize>> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut args = vec![
+            "grep",
+            "--no-color",
+            "--no-textconv",
+            "--no-recurse-submodules",
+            "-a",
+            "-z",
+            "-c",
+            "-e",
+            "",
+            tree,
+            "--",
+        ];
+        args.extend(paths);
+        let out = self.output(&args, Repo::left(until)?)?;
+        // Exit code 1 says that none of them has a line.
+        if !out.ok && out.code != Some(1) {
+            bail!("{}", crate::text::one_line(&out.stderr, 300));
+        }
+        Ok(out
+            .text()
+            .lines()
+            .filter_map(|l| {
+                let (path, count) = l.split_once('\0')?;
+                let path = path.strip_prefix(tree)?.strip_prefix(':')?;
+                Some((path.to_string(), count.parse().ok()?))
+            })
+            .collect())
+    }
 }
 
 /// Lockfiles and other files tools write (the list of the Review screen).
@@ -608,7 +711,8 @@ const GENERATED_FOLDERS: [&str; 9] = [
     ".next",
 ];
 
-fn generated_name(path: &str) -> bool {
+/// True for a file that tools write, by its name or its folder.
+pub(crate) fn generated_name(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     GENERATED_NAMES.contains(&name)
         || GENERATED_SUFFIXES.iter().any(|s| name.ends_with(s))
@@ -637,7 +741,7 @@ fn parse_changes(name_status: &str, numstat: &str) -> Vec<Change> {
             generated: false,
         });
     }
-    let mut counts: std::collections::HashMap<&str, (&str, &str)> = std::collections::HashMap::new();
+    let mut counts: HashMap<&str, (&str, &str)> = HashMap::new();
     let mut fields = numstat.split('\0');
     while let Some(field) = fields.next() {
         let mut parts = field.splitn(3, '\t');

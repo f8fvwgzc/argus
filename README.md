@@ -474,6 +474,7 @@ argus usage report                # tokens per task
 argus usage discover              # past Codex sessions through every rule (reads only)
 argus usage compact-whatif        # what a lower compaction limit would cost: an estimate (reads only)
 argus usage trim-whatif           # what stubbing old tool outputs would save: an estimate (reads only)
+argus profile import run.cpuprofile   # a recorded profile: where the time goes (docs/PROXY.md)
 argus report --redact             # the daemon's page as plain text, safe to share
 argus check                       # lint, types, tests: failures only
 argus ab tasks.toml               # A/B: each task with argus off and on (spends tokens)
@@ -516,6 +517,49 @@ What else `argus ab` does:
   default `1,0.1,8`), a bootstrap interval of the median change clustered by task, the
   geometric mean of the per-task ratios, and tasks whose runs varied too much.
 
+### Ask the code
+
+```bash
+argus ask "who calls create_order"
+argus ask                          # the questions that can be asked
+```
+
+Simple questions about your code are answered from the graph, with file and line: where something
+is defined, who calls it, what a change of it affects, which tests reach it, which endpoints use a
+table, how one thing reaches another. No model is asked and nothing is billed. Each answer says what is
+certain, what is a guess and what the graph does not know; a question that fits none of the forms
+is not answered. In Argus.app: ⌘K, then "Ask the code". Guide:
+[docs/ONTOLOGY.md](docs/ONTOLOGY.md).
+
+### The tables of your database
+
+```bash
+argus schema                                # every table, one line each
+argus schema orders                         # its columns, keys, and the code that reads and writes it
+```
+
+Worked out from migrations, schema files and model classes, in the order they run. No database is
+opened. What may be different in the real one is marked as not certain. Guide:
+[docs/ONTOLOGY.md](docs/ONTOLOGY.md), "The tables of the database".
+
+### Where the time goes
+
+```bash
+node --cpu-prof app.js                                # record with the profiler of your language
+argus profile import CPU.20261220.cpuprofile --title "import of 10,000 orders"
+argus profile show                                    # the text Codex would get, or why none
+argus profile list
+argus profile delete ID
+```
+
+Argus reads a recorded profile (a flame graph) and ties it to your functions: which ones held the
+time, on which line, and who calls them. It reads V8's `.cpuprofile`, pprof (Go: `go test
+-cpuprofile`), samply (Rust), speedscope and folded stacks (Python: `py-spy`). Argus records nothing
+itself. When you then ask Codex to make something faster, it can get that list: at most 400 tokens, and
+only while the measured code is unchanged. As installed this is only counted; set `profile_notes` to
+`trial` or `on` to send it. What is stored and what is not:
+[docs/PROXY.md](docs/PROXY.md), "Recorded profiles".
+
 ### The desktop app (Argus.app)
 
 On macOS, Argus.app shows the same numbers without a browser: an eye icon in the menu bar
@@ -539,7 +583,8 @@ Two more work with your projects:
 - **Code review**: one agent, part of Argus, that reviews a pull request, two branches, two
   commits or a worktree through the code graph, across repositories, and answers questions
   about it. It needs your own OpenAI or Anthropic API key, and posts to GitHub only when you
-  press Post.
+  press Post. Files, lines and names it mentions that are not in the version under review are
+  marked.
 
 Settings > AI providers connects Codex, Claude, the OpenAI API and the Anthropic API, and decides
 which model does what: the one you choose for an issue or a review, else your rules by project,
@@ -740,15 +785,18 @@ files ─► scan ─► parse (tree-sitter) ─► resolve ─► LadybugDB ─
 2. **Parse.** With tree-sitter, every function, method, class, interface and type with its
    signature, doc line, body and line range, and every call with its receiver. Python,
    TypeScript and JavaScript go deeper: imports, HTTP routes and calls, SQL tables, ORM
-   models, queue publish and consume, base classes. `NOTE:` / `WHY:` / `HACK:` comments are
+   models, queue publish and consume, base classes. Rust, Go, Java, Kotlin and C# have the
+   same except imports, for the usual frameworks. Migrations, schema files (SQL, Prisma) and
+   model classes give every table with its columns and keys. `NOTE:` / `WHY:` / `HACK:` comments are
    kept with their symbol in every language. Documents are outlined: page titles, element
    ids, headings, selectors, tables and top-level keys, each with its lines.
 
    | Depth | Languages |
    |---|---|
    | Full (imports, routes, tables, queues) | Python, TypeScript, JavaScript |
-   | Definitions and calls | Rust, Go, Java, Kotlin, Scala, Groovy, C, C++, CUDA, C#, Swift, Objective-C, Dart, Ruby, PHP, Perl, Lua, Luau, Bash, PowerShell, R, Julia, Elixir, Erlang, Gleam, Haskell, OCaml, F#, Elm, Clojure, Zig, Nix, Solidity |
-   | Outline | HTML (also Vue, Svelte), CSS, SCSS, Less, Markdown, SQL, YAML, TOML, JSON |
+   | Routes, tables, queues, calls | Rust, Go, Java, Kotlin, C# |
+   | Definitions and calls | Scala, Groovy, C, C++, CUDA, Swift, Objective-C, Dart, Ruby, PHP, Perl, Lua, Luau, Bash, PowerShell, R, Julia, Elixir, Erlang, Gleam, Haskell, OCaml, F#, Elm, Clojure, Zig, Nix, Solidity |
+   | Outline | HTML (also Vue, Svelte), CSS, SCSS, Less, Markdown, SQL, Prisma, YAML, TOML, JSON |
 
    In the languages without import resolution, a call to the same file or to the own class
    is verified; a call matched by name across files is marked inferred (one candidate) or
@@ -837,6 +885,7 @@ each, and what was left out on purpose, is in `docs/PRIOR_ART.md`.
 | Share held out | `holdout_share` | 0 | The share of new conversations (0 to 1) that go out without Argus's shortened outputs, packs and notes, for comparison. The templates for your requests are used in both groups |
 | Map after a compaction | `working_map` | shadow | `off`; `shadow` counts what Codex looks up again after a compaction and sends nothing; `trial` sends a small map of the files it worked on after half of the compactions, by a coin; `on` after every one. Needs "Add graph context" on |
 | Read several things in one step | `batch_reads` | off | `off`; `trial` sends one line that asks for it in half of the new conversations, by a coin; `on` in every new one. Not in a conversation whose `AGENTS.md` asks for it already (`argus init --batch`). Needs "Add graph context" and the prompt enhancer on |
+| Where the time goes | `profile_notes` | shadow | What a recorded profile of the folder says to a message about speed. `off`; `shadow` works it out, counts it and sends nothing; `trial` sends it to half of these messages, by a coin; `on` to every one. Needs "Add graph context" on and a profile (`argus profile import`) |
 | Lower the reasoning effort when the router recommends it | `router_apply` | off | `off` logs the recommendation; `low-only` sends a one-file task at `low` effort; `low-and-medium` also sends a one-service task at `medium`. Only ever lowers, decided on a conversation's first request (when Argus sees it from its start) and kept for all of it |
 | Index on first use | `auto_index` | on | A git repository is indexed the first time Codex works in it in a conversation someone works in (never for one of Codex's background requests, and never a folder Codex keeps for itself, such as its memory folder) |
 | - | `context_budget` | 1,500 | Tokens of one pack (at most 600 for a question about one file) |
@@ -951,6 +1000,7 @@ Docker: `docker compose down` (add `-v` to delete the data volume).
 | argus-session | `argus run`: one Codex session per task from its evidence pack |
 | argus-filter | Lint, type, test and build output reduced to failures and warnings |
 | argus-usage | Codex token usage parsing and reports |
+| argus-profile | Recorded profiles (flame graphs): reads the common formats, ties frames to symbols, writes the short text for an agent (no database) |
 | argus-mcp | MCP server |
 | argus-proxy | The daemon: proxy, rules, page, folder API, MCP over HTTP, replay of past sessions |
 | argus-projects | The Projects API: Codex sessions, worktrees, branches, traces and reviews per project (read-only; no database) |
@@ -981,7 +1031,8 @@ Release: `scripts/release-macos.sh v<version>` builds the `.dmg`, the `argus` ar
 checksums, so use these two when a checksum is already written somewhere.
 
 More: `docs/PROXY.md` (the proxy in detail), `docs/ARCHITECTURE.md` (what each crate
-promises), `docs/CONTEXT_GRAPH.md` (ideas for using fewer tokens at a fixed model and
+promises), `docs/ONTOLOGY.md` (questions, derived facts and checked claims),
+`docs/CONTEXT_GRAPH.md` (ideas for using fewer tokens at a fixed model and
 reasoning level, not measured), `docs/PRIOR_ART.md` (what came from which project), `docs/PLAN.md` (the plan),
 `docs/DESKTOP.md` (Argus.app), `docs/ROADMAP.md` (phases 3 and 4: boards, AI-DLC, Codex
 skills, graph upgrades and the graph view), `desktop/DESIGN.md` (the app's design and API

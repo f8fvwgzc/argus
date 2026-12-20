@@ -1921,14 +1921,15 @@ app.get("/x", twice); app.get("/x", twice);
     for c in &p.calls {
         assert!(p.symbols.iter().any(|s| s.id == c.caller_id), "{c:?}");
     }
-    // Both accessors share the symbol, and both statements are its facts.
+    // Both accessors share the symbol, and both statements are its facts. What
+    // `read` and `write` do with them is not written here.
     assert_eq!(
         facts_of(&p, fact::DB_READ),
-        vec![row("svc.dup.Box.value", "boxes", "", true)]
+        vec![row("svc.dup.Box.value", "boxes", "", false)]
     );
     assert_eq!(
         facts_of(&p, fact::DB_WRITE),
-        vec![row("svc.dup.Box.value", "boxes", "", true)]
+        vec![row("svc.dup.Box.value", "boxes", "", false)]
     );
 }
 
@@ -1965,7 +1966,116 @@ fn broken_and_hostile_input_does_not_panic() {
     let concat = format!("const q = \"SELECT * FROM t WHERE a = \"{};\n", " + x".repeat(5000));
     assert_eq!(
         facts_of(&parse("svc/concat.js", &concat), fact::DB_READ),
-        vec![row("svc.concat", "t", "", true)]
+        vec![row("svc.concat", "t", "", false)]
     );
     assert_eq!(parse("svc/empty.ts", "").symbols.len(), 1);
+}
+
+#[test]
+fn an_imported_handler_is_the_target_of_its_route() {
+    let src = "import { handle } from './handle'\nexport function run(channel) {\n  app.get('/x', handle)\n  channel.consume('jobs', handle)\n}\n";
+    let p = parse("svc/run.ts", src);
+    let targets = |kind: &str| -> Vec<(String, String)> {
+        let facts = p.facts.iter().filter(|f| f.kind == kind);
+        facts.map(|f| (owner(&p, &f.symbol_id), f.target.clone())).collect()
+    };
+    let run = "svc.run.run".to_string();
+    assert_eq!(targets(fact::API_EXPOSE), [(run.clone(), "handle".to_string())]);
+    // Only routes and tables name another symbol.
+    assert_eq!(targets(fact::QUEUE_CONSUME), [(run, String::new())]);
+}
+
+// ---------------------------------------------------------------------------
+// Objects that hold rows
+// ---------------------------------------------------------------------------
+
+/// Each read and write of a table as `line owner kind table`, with the class in
+/// angle brackets when only that is known, and a `?` behind a guess.
+fn rows_used(p: &ParsedFile) -> Vec<String> {
+    let of_tables = [fact::DB_READ, fact::DB_WRITE];
+    let facts = p.facts.iter().filter(|f| of_tables.contains(&f.kind.as_str()));
+    let mut found: Vec<(i64, String)> = facts
+        .map(|f| {
+            let owner = p.symbols.iter().find(|s| s.id == f.symbol_id).unwrap();
+            let table = match f.target.as_str() {
+                "" => f.key.clone(),
+                class => format!("<{class}>"),
+            };
+            let guess = if f.literal { "" } else { " ?" };
+            (f.line, format!("{} {} {} {table}{guess}", f.line, owner.name, f.kind))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, text)| text).collect()
+}
+
+#[test]
+fn repositories_of_typeorm_use_the_table_of_their_class() {
+    let src = r#"import { DataSource, EntityManager, Repository } from "typeorm";
+import { InjectRepository } from "@nestjs/typeorm";
+import { Leaf, Tree } from "./leaf.entity";
+export class LeafService {
+  private trees = this.source.getRepository(Tree);
+  constructor(@InjectRepository(Leaf) private readonly leaves: Repository<Leaf>, private source: DataSource) {}
+  list() { return this.leaves.find(); }
+  add(l: Leaf) { return this.leaves.save(l); }
+  remove(id: number) { return this.leaves.delete(id); }
+  tall() { return this.trees.createQueryBuilder("t").where("t.high > 1").getMany(); }
+  cut() { return this.trees.createQueryBuilder().delete().from(Tree).execute(); }
+  one() { return this.source.getRepository(Leaf).findOneBy({ id: 1 }); }
+  move(manager: EntityManager, l: Leaf) { return manager.save(Leaf, l); }
+  make() { return this.leaves.create(); }
+}
+export function some(leaves: Map<string, Leaf>) { return leaves.delete("a"); }
+export async function live() { await Leaf.find(); }
+"#;
+    assert_eq!(
+        rows_used(&parse("src/leaf.service.ts", src)),
+        [
+            "7 list db_read <Leaf>",
+            "8 add db_write <Leaf>",
+            "9 remove db_write <Leaf>",
+            "10 tall db_read <Tree>",
+            "11 cut db_write <Tree>",
+            "12 one db_read <Leaf>",
+            "13 move db_write <Leaf> ?",
+            "17 live db_read <Leaf> ?",
+        ]
+    );
+}
+
+#[test]
+fn a_name_with_two_kinds_of_rows_is_not_chosen() {
+    let src = r#"import { Repository } from "typeorm";
+export class A { constructor(private rows: Repository<Leaf>) {} all() { return this.rows.find(); } }
+export class B { constructor(private rows: Repository<Tree>) {} all() { return this.rows.find(); } }
+"#;
+    assert_eq!(rows_used(&parse("src/rows.ts", src)), Vec::<String>::new());
+}
+
+#[test]
+fn knex_names_its_tables_in_calls() {
+    let src = r#"const knex = require("knex")({ client: "pg" });
+exports.list = () => knex("boats").where({ id: 1 });
+exports.add = (b) => knex("boats").insert(b);
+exports.from = () => knex.select("*").from("boats");
+exports.into = (b) => knex.insert(b).into("shop.boats");
+exports.crew = () => knex("boats as b").join("crew", "crew.boat_id", "b.id").select("b.id");
+exports.move = () => knex.transaction(async (trx) => { await trx("boats").where({ id: 1 }).del(); });
+exports.open = () => knex("boats");
+exports.other = (list) => list.from("boats");
+"#;
+    assert_eq!(
+        rows_used(&parse("src/boats.js", src)),
+        [
+            "2 list db_read boats",
+            "3 add db_write boats",
+            "4 from db_read boats",
+            "5 into db_write shop.boats",
+            "6 crew db_read boats",
+            "6 crew db_read crew",
+            "7 move db_write boats ?",
+            "8 open db_read boats ?",
+        ]
+    );
 }

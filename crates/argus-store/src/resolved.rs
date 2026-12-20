@@ -1,5 +1,6 @@
 //! Writing the resolver's output: derived nodes and every edge with its provenance.
 
+use crate::databases;
 use crate::nodes::{placeholders, ID_CHUNK};
 use crate::schema::{quoted, rel_pairs};
 use crate::values::{col_s, int, rows, run, st, strings, Prepared};
@@ -34,6 +35,7 @@ pub(crate) enum EdgeLoad {
 pub(crate) fn replace(conn: &Connection, resolved: &Resolved, commit: &str, now: i64, load: EdgeLoad) -> Result<usize> {
     check(resolved)?;
     let kept = clear(conn, &resolved.nodes)?;
+    databases::replace(conn, resolved)?;
     write_nodes(conn, &resolved.nodes, &kept)?;
     let edges = storable(conn, &resolved.edges)?;
     if load == EdgeLoad::Bulk && edges.len() >= BULK_EDGES {
@@ -77,9 +79,9 @@ fn check(resolved: &Resolved) -> Result<()> {
     Ok(())
 }
 
-/// Delete every non-CONTAINS edge and every derived node, except the
-/// placeholder Symbols that `wanted` writes again just as they are. Returns
-/// the ids of those.
+/// Delete every non-CONTAINS edge and every derived node, except the tables
+/// ([`databases::replace`] sees to them) and the placeholder Symbols that
+/// `wanted` writes again just as they are. Returns the ids of those.
 ///
 /// Most placeholders stand for the same names after every run, and a run
 /// follows every edited file. The place of a deleted row is not used again
@@ -89,7 +91,7 @@ fn clear(conn: &Connection, wanted: &[NodeRec]) -> Result<HashSet<String>> {
     for t in EdgeType::ALL.into_iter().filter(|t| *t != EdgeType::Contains) {
         run(conn, &format!("MATCH ()-[r:{}]->() DELETE r;", t.as_str()))?;
     }
-    for label in [NodeLabel::ApiEndpoint, NodeLabel::DbTable, NodeLabel::Queue] {
+    for label in [NodeLabel::ApiEndpoint, NodeLabel::Queue] {
         run(conn, &format!("MATCH (n:{}) DELETE n;", label.as_str()))?;
     }
     let mut again: HashMap<&str, &NodeRec> = HashMap::new();
@@ -118,14 +120,11 @@ fn node_insert(label: NodeLabel) -> &'static str {
             "CREATE (:ApiEndpoint {id:$id, name:$name, method:$kind, route:$qn, service:$svc, file_path:$fp, \
              start_line:$sl, end_line:$el});"
         }
-        NodeLabel::DbTable => {
-            "CREATE (:DbTable {id:$id, name:$name, service:$svc, file_path:$fp, start_line:$sl, end_line:$el});"
-        }
         NodeLabel::Queue => {
             "CREATE (:Queue {id:$id, name:$name, kind:$kind, service:$svc, file_path:$fp, start_line:$sl, \
              end_line:$el});"
         }
-        // Only placeholders reach this point, see `check`.
+        // Only placeholders reach this point, see `check` and `write_nodes`.
         _ => {
             "CREATE (:Symbol {id:$id, name:$name, qualified_name:$qn, kind:$kind, signature:$sig, doc:$doc, \
              body:'', file_path:$fp, service:$svc, start_line:$sl, end_line:$el, is_test:$t, search_text:''});"
@@ -143,7 +142,6 @@ fn node_params(n: &NodeRec) -> Vec<(&'static str, Value)> {
         ("el", int(n.end_line)),
     ];
     match n.label {
-        NodeLabel::DbTable => {}
         NodeLabel::Queue => params.push(("kind", st(&n.kind))),
         NodeLabel::ApiEndpoint => params.extend([("kind", st(&n.kind)), ("qn", st(&n.qualified_name))]),
         _ => params.extend([
@@ -157,12 +155,14 @@ fn node_params(n: &NodeRec) -> Vec<(&'static str, Value)> {
     params
 }
 
-/// Write the derived nodes, without the placeholders that are still there (`kept`).
+/// Write the derived nodes, without the tables and the placeholders that are
+/// still there (`kept`).
 fn write_nodes(conn: &Connection, nodes: &[NodeRec], kept: &HashSet<String>) -> Result<()> {
     let mut stmts: HashMap<NodeLabel, Prepared> = HashMap::new();
     let mut seen: HashSet<(NodeLabel, &str)> = HashSet::new();
     // The same node may be derived from several facts; it is written once.
-    for n in nodes.iter().filter(|n| seen.insert((n.label, n.id.as_str()))) {
+    let nodes = nodes.iter().filter(|n| n.label != NodeLabel::DbTable);
+    for n in nodes.filter(|n| seen.insert((n.label, n.id.as_str()))) {
         if n.label == NodeLabel::Symbol && kept.contains(&n.id) {
             continue;
         }

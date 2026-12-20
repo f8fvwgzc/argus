@@ -1,28 +1,32 @@
 //! Every language besides Python, TypeScript and JavaScript: a Tree-sitter
 //! grammar and a tags query per language (the format GitHub code navigation
-//! uses), run through `tree_sitter_tags`.
+//! uses).
 //!
 //! A tags query names definitions (`@definition.function`, `@definition.class`,
 //! ...) and call sites (`@reference.call`), each with its `@name`. That is
 //! enough for symbols with line ranges, qualified names from how definitions
-//! nest, and call sites with their receiver. No import sites are extracted: Argus
-//! does not resolve these languages' module systems, so a call into another
-//! file is matched by name and is at most `inferred`.
+//! nest, and call sites with their receiver. No import sites are extracted but
+//! the dot imports of Go: Argus does not resolve these languages' module systems,
+//! so a call into another file is matched by name and is at most `inferred`.
 
 mod grammars;
+mod tags;
 mod text;
 
 use crate::facts::fact_site;
+use crate::names::blocks;
 use crate::{cap_body, unique_ids};
 use anyhow::{anyhow, Context, Result};
-use argus_core::{fact, file_id, kind, lang, stable_id, symbol_id, CallSite, FactSite, FileRec, ParsedFile, SymbolRec};
+use argus_core::{
+    fact, file_id, kind, lang, stable_id, symbol_id, CallSite, FactSite, FileRec, ImportSite, ParsedFile, SymbolRec,
+};
 use grammars::{by_extension, position, Grammar, Qualifier, Query, GRAMMARS};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::OnceLock;
-use text::Lines;
-use tree_sitter_tags::{Tag, TagsConfiguration, TagsContext};
+use tags::{Tag, TagsQuery};
+use text::{Lines, SourceLines};
 
 /// The language of a file extension (without the dot), when a grammar reads it.
 pub(crate) fn lang_of_extension(ext: &str) -> Option<&'static str> {
@@ -39,20 +43,19 @@ pub(crate) fn alt_comment_token(lang: &str) -> Option<&'static str> {
     position(lang).and_then(|i| GRAMMARS[i].alt_comment)
 }
 
-/// Compiled tags configurations, built the first time a language is parsed.
+/// Compiled tags queries, built the first time a language is parsed.
 /// A query that does not compile is an error for every file of its language.
-static CONFIGS: [OnceLock<Result<TagsConfiguration, String>>; GRAMMARS.len()] =
-    [const { OnceLock::new() }; GRAMMARS.len()];
+static QUERIES: [OnceLock<Result<TagsQuery, String>>; GRAMMARS.len()] = [const { OnceLock::new() }; GRAMMARS.len()];
 
-fn config(i: usize) -> Result<&'static TagsConfiguration> {
+fn tags_query(i: usize) -> Result<&'static TagsQuery> {
     let g = &GRAMMARS[i];
-    CONFIGS[i]
+    QUERIES[i]
         .get_or_init(|| {
             let query = match g.query {
                 Query::Crate { ours, theirs } => format!("{ours}\n{theirs}"),
                 Query::Own(q) => q.to_string(),
             };
-            TagsConfiguration::new(g.language.into(), &query, g.locals).map_err(|e| e.to_string())
+            TagsQuery::new(g.language.into(), &query, g.locals).map_err(|e| e.to_string())
         })
         .as_ref()
         .map_err(|e| anyhow!("{} tags query: {e}", g.lang))
@@ -134,7 +137,6 @@ struct Definition {
     range: Range<usize>,
     name_start: usize,
     docs: Option<String>,
-    name_end: usize,
     /// A variable that stands for the instance inside this method (a Go
     /// receiver, F#'s self identifier).
     self_var: Option<String>,
@@ -158,7 +160,7 @@ struct File<'a> {
     src: &'a [u8],
     lines: Lines,
     /// The text of each line, for doc comments.
-    text: Vec<&'a str>,
+    text: SourceLines<'a>,
     grammar: &'a Grammar,
     is_test: bool,
 }
@@ -168,28 +170,25 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
     let lang = grammar_lang(rel_path, src, lang);
     let large = src.len() > CALLS_UP_TO_BYTES;
     let i = position(lang).with_context(|| format!("no grammar for language {lang:?}"))?;
-    let config = config(i)?;
-    let tags = tags_for(config, &GRAMMARS[i], src).with_context(|| format!("tags of {rel_path}"))?;
+    let tags = tags_for(tags_query(i)?, &GRAMMARS[i], src).with_context(|| format!("tags of {rel_path}"))?;
     let text = String::from_utf8_lossy(src);
     let file = File {
         path: rel_path,
         service,
         src,
         lines: Lines::new(src),
-        text: text.lines().collect(),
+        text: SourceLines::new(text.lines().collect()),
         grammar: &GRAMMARS[i],
         is_test: text::is_test_path(rel_path),
     };
     let module = module_name(rel_path);
     let module_id = symbol_id(rel_path, &module, kind::MODULE);
-    let syntax = |t: &Tag| config.syntax_type_name(t.syntax_type_id);
 
     let mut defs: Vec<Definition> = tags
         .iter()
         .filter(|t| t.is_definition)
-        .filter_map(|t| definition(t, syntax(t), &file))
+        .filter_map(|t| definition(t, &file))
         .collect();
-    one_per_name(&mut defs);
     defs.sort_by_key(|d| (d.range.start, Reverse(d.range.end)));
     if file.grammar.clauses {
         merge_clauses(&mut defs);
@@ -211,21 +210,23 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
     out.symbols.extend(definition_symbols(&file, &defs, &ids));
     // A very large file is almost always generated (a parser table, a bundle):
     // its definitions are kept, its calls would flood the graph.
+    let calls = call_tags(&tags, src, file.grammar.lang);
     if !large {
-        out.calls = call_sites(
-            &file,
-            &call_tags(&tags, config, src, file.grammar.lang),
-            config,
-            &defs,
-            &ids,
-            &module_id,
-        );
+        out.calls = call_sites(&file, &calls, &defs, &ids, &module_id);
+        let bare = calls.iter().filter(|t| t.syntax == "call");
+        out.facts = local_calls(&file, bare, &defs, &ids, &module_id);
     }
     if file.grammar.case_insensitive {
         same_case_as_definitions(&mut out);
     }
-    let bases = tags.iter().filter(|t| !t.is_definition && syntax(t) == "base");
-    out.facts = base_facts(&file, bases, &defs, &ids);
+    if file.grammar.lang == lang::GO {
+        out.imports = go_dot_imports(&file);
+    }
+    let bases = tags.iter().filter(|t| !t.is_definition && t.syntax == "base");
+    out.facts.extend(base_facts(&file, bases, &defs, &ids));
+    if !large {
+        crate::stacks::add(&mut out, rel_path, file.grammar.lang, file.grammar.language.into(), src);
+    }
     unique_ids(&mut out);
     Ok(out)
 }
@@ -233,12 +234,12 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
 /// Every tag of a file. A grammar that needs `;` where a newline ends a
 /// statement reads the file with them written out; the tags are then moved
 /// back to the offsets of `src`.
-fn tags_for(config: &TagsConfiguration, grammar: &Grammar, src: &[u8]) -> Result<Vec<Tag>> {
+fn tags_for<'q>(query: &'q TagsQuery, grammar: &Grammar, src: &[u8]) -> Result<Vec<Tag<'q>>> {
     if !grammar.semicolons {
-        return tags_of(config, src);
+        return query.tags(src);
     }
     let (parsed, inserted) = text::with_semicolons(src);
-    let mut tags = tags_of(config, &parsed)?;
+    let mut tags = query.tags(&parsed)?;
     let back = |r: &Range<usize>| text::unshift(&inserted, r.start)..text::unshift(&inserted, r.end);
     for t in &mut tags {
         t.range = back(&t.range);
@@ -262,39 +263,62 @@ fn definition_symbols(file: &File, defs: &[Definition], ids: &[String]) -> Vec<S
 
 /// The reference tags that are calls. A macro lives in another namespace than
 /// a function: `name!(...)` is a call only of a macro the file defines.
-fn call_tags<'t>(tags: &'t [Tag], config: &TagsConfiguration, src: &[u8], lang: &str) -> Vec<&'t Tag> {
+fn call_tags<'t, 'q>(tags: &'t [Tag<'q>], src: &[u8], lang: &str) -> Vec<&'t Tag<'q>> {
     let rust = lang == lang::RUST;
-    let syntax = |t: &Tag| config.syntax_type_name(t.syntax_type_id);
     let macros: HashSet<String> = tags
         .iter()
-        .filter(|t| t.is_definition && syntax(t) == "macro")
+        .filter(|t| t.is_definition && t.syntax == "macro")
         .map(|t| text::name_text(src, &t.name_range))
         .collect();
+    let of_own_macro = |t: &Tag| macros.contains(&text::name_text(src, &t.name_range));
     tags.iter()
         .filter(|t| {
             !t.is_definition
-                && match syntax(t) {
-                    "call" | "new" | "cascade" => !(rust && declared_in_macro(src, t)),
-                    "macro" => macros.contains(&text::name_text(src, &t.name_range)),
+                && match t.syntax {
+                    "call" | "new" | "cascade" if rust => match rust_use(src, t) {
+                        RustUse::Call => true,
+                        RustUse::Macro => of_own_macro(t),
+                        RustUse::Neither => false,
+                    },
+                    "call" | "new" | "cascade" => true,
+                    "macro" => of_own_macro(t),
                     _ => false,
                 }
         })
         .collect()
 }
 
-/// True when a Rust call tag's name follows `fn`, `$` or `#`: inside a macro's
-/// token tree that is a function being defined (`quote! { fn f() {} }`), a
-/// macro variable or an attribute, not a call. Rust only: in Haskell (`f $ x`),
-/// OCaml (`obj#m`) and R (`obj$m()`) those characters come before real calls.
-fn declared_in_macro(src: &[u8], t: &Tag) -> bool {
+/// What a name tagged as a Rust call is.
+enum RustUse {
+    Call,
+    Macro,
+    Neither,
+}
+
+/// The arguments of a Rust macro are a token tree, where the query sees a name
+/// and a `(` but not the signs between and before them. A name after `fn`, `$` or
+/// `#` is a function being defined (`quote! { fn f() {} }`), a macro variable or
+/// an attribute; one before a `!` is a macro (`json!(1)`), and one before
+/// anything else is an operand (`a != (b)`, `a, (b)`). Rust only: in Haskell
+/// (`f $ x`), OCaml (`obj#m`) and R (`obj$m()`) those signs come before real calls.
+fn rust_use(src: &[u8], t: &Tag) -> RustUse {
     let before = String::from_utf8_lossy(&src[t.name_range.start.saturating_sub(16)..t.name_range.start]);
     let before = before.trim_end();
-    before.ends_with('$')
+    let declared = before.ends_with('$')
         || before.ends_with('#')
         || before.ends_with(" fn")
         || before.ends_with("\tfn")
         || before == "fn"
-        || before.ends_with("{fn")
+        || before.ends_with("{fn");
+    let after = src[t.name_range.end.min(src.len())..].trim_ascii_start();
+    match after {
+        _ if declared => RustUse::Neither,
+        [b'!', b'=', ..] => RustUse::Neither,
+        [b'!', ..] => RustUse::Macro,
+        // `f(x)`, `f::<T>(x)`, and a comment in between.
+        [b'(' | b':' | b'/', ..] => RustUse::Call,
+        _ => RustUse::Neither,
+    }
 }
 
 /// True when a `.m` file is Objective-C, not MATLAB.
@@ -328,7 +352,7 @@ fn module_symbol(file: &File, module: &str, id: &str, defs: &[Definition]) -> Sy
         qualified_name: module.to_string(),
         kind: kind::MODULE.into(),
         signature: String::new(),
-        doc: text::module_doc(&file.text, file.grammar.comment, &starts),
+        doc: text::module_doc(&file.text.text, file.grammar.comment, &starts),
         body: String::new(),
         file_path: file.path.to_string(),
         service: file.service.to_string(),
@@ -344,7 +368,9 @@ fn symbol(file: &File, d: &Definition, next: Option<&Definition>) -> SymbolRec {
     let start_line = file.lines.line(d.range.start);
     let doc = match d.docs.as_deref() {
         Some(docs) => text::first_doc_line(docs.lines()),
-        None => text::leading_doc(&file.text, (start_line - 1) as usize, file.grammar.comment, &d.name),
+        None => file
+            .text
+            .leading_doc((start_line - 1) as usize, file.grammar.comment, &d.name),
     };
     let header_end = next
         .filter(|n| !n.def.is_marker() && n.range.start < d.range.end)
@@ -368,14 +394,7 @@ fn symbol(file: &File, d: &Definition, next: Option<&Definition>) -> SymbolRec {
 
 /// One call site per call tag, made by the innermost definition around it
 /// (the module for top-level code). A call in a typespec is none.
-fn call_sites(
-    file: &File,
-    calls: &[&Tag],
-    config: &TagsConfiguration,
-    defs: &[Definition],
-    ids: &[String],
-    module_id: &str,
-) -> Vec<CallSite> {
+fn call_sites(file: &File, calls: &[&Tag], defs: &[Definition], ids: &[String], module_id: &str) -> Vec<CallSite> {
     let owners = innermost(defs, calls.iter().map(|t| t.name_range.start));
     calls
         .iter()
@@ -383,25 +402,19 @@ fn call_sites(
         .filter(|(_, owner)| !owner.is_some_and(|o| defs[o].def == Def::Skip))
         .filter_map(|(t, owner)| {
             let caller_id = owner.map_or(module_id, |o| ids[o].as_str());
-            call_site(
-                file,
-                t,
-                config.syntax_type_name(t.syntax_type_id),
-                owner.map(|o| &defs[o]),
-                caller_id,
-            )
+            call_site(file, t, owner.map(|o| &defs[o]), caller_id)
         })
         .collect()
 }
 
 /// The call site of one call tag made by `owner`, when it is a call.
-fn call_site(file: &File, t: &Tag, syntax: &str, owner: Option<&Definition>, caller_id: &str) -> Option<CallSite> {
+fn call_site(file: &File, t: &Tag, owner: Option<&Definition>, caller_id: &str) -> Option<CallSite> {
     let mut name = text::name_text(file.src, &t.name_range);
     if !text::is_name(&name) || file.grammar.not_calls.contains(&name.as_str()) {
         return None;
     }
     let self_var = owner.and_then(|o| o.self_var.as_deref());
-    let mut receiver = match syntax {
+    let mut receiver = match t.syntax {
         // `new ns::Cart(3)` constructs a `Cart`, as `new Cart(3)` does.
         "new" => String::new(),
         // A cascade (`sb..write(a)`) calls on what it starts with.
@@ -426,7 +439,7 @@ fn call_site(file: &File, t: &Tag, syntax: &str, owner: Option<&Definition>, cal
         receiver = format!("this@{}", text::lambda_label(file.src, lambda.range.start));
     }
     let line = file.lines.line(t.name_range.start);
-    let col = t.span.start.column.to_string();
+    let col = t.column.to_string();
     Some(CallSite {
         id: stable_id(&["call", file.path, caller_id, &name, &line.to_string(), &col]),
         caller_id: caller_id.to_string(),
@@ -435,6 +448,76 @@ fn call_site(file: &File, t: &Tag, syntax: &str, owner: Option<&Definition>, cal
         receiver,
         line,
     })
+}
+
+/// A `bound` fact for each bare call of a local value (a closure, a parameter),
+/// or of a name a Rust `use` inside a function or a module brings in. The tags
+/// do not say it, so the file is read a second time, but only when a called name
+/// is also written somewhere as no call.
+fn local_calls<'t, 'q: 't>(
+    file: &File,
+    calls: impl Iterator<Item = &'t &'t Tag<'q>>,
+    defs: &[Definition],
+    ids: &[String],
+    module_id: &str,
+) -> Vec<FactSite> {
+    let lang = file.grammar.lang;
+    let Some(src) = std::str::from_utf8(file.src).ok().filter(|_| blocks::reads(lang)) else {
+        return Vec::new();
+    };
+    // `->` is a member of something in C, and the start of a lambda's body in Kotlin.
+    let arrow = matches!(lang, lang::C | lang::CPP | lang::CUDA | lang::OBJC);
+    let is_bare = |r: &Range<usize>| {
+        let before = src[..r.start].trim_end();
+        !before.ends_with(['.', ':']) && !(arrow && before.ends_with("->"))
+    };
+    let calls = blocks::Calls {
+        at: calls
+            .map(|t| &t.name_range)
+            .filter(|r| is_bare(r))
+            .filter_map(|r| Some((r.start, src.get(r.clone())?)))
+            .collect(),
+        defined: defs.iter().map(|d| d.name_start).collect(),
+    };
+    if !calls.may_be_local(src) {
+        return Vec::new();
+    }
+    let mut local: Vec<(usize, &str)> = blocks::local_calls(lang, file.grammar.language, file.src, &calls)
+        .into_iter()
+        .collect();
+    local.sort_by_key(|(at, _)| *at);
+    let owners = innermost(defs, local.iter().map(|(at, _)| *at));
+    local
+        .iter()
+        .zip(owners)
+        .map(|((at, detail), owner)| {
+            let owner = owner.map_or(module_id, |o| ids[o].as_str());
+            let line = file.lines.line(*at);
+            fact_site(file.path, owner, fact::BOUND, calls.at[at], detail, (line, line), true)
+        })
+        .collect()
+}
+
+/// `import . "shop/tax"` makes the names of another package bare names of the
+/// file. It is the one import that changes what a bare name can mean in Go.
+fn go_dot_imports(file: &File) -> Vec<ImportSite> {
+    fn package(line: &str) -> Option<&str> {
+        let line = line.trim_start();
+        let spec = line.strip_prefix("import").unwrap_or(line).trim_start();
+        let path = spec.strip_prefix('.')?.trim_start();
+        let quote = path.chars().next().filter(|q| matches!(q, '"' | '`'))?;
+        path[1..].split(quote).next()
+    }
+    let packages = file.text.text.iter().filter_map(|line| package(line));
+    packages
+        .map(|module| ImportSite {
+            id: stable_id(&["import", file.path, module, "*", "."]),
+            file_path: file.path.to_string(),
+            module: module.to_string(),
+            name: "*".to_string(),
+            alias: ".".to_string(),
+        })
+        .collect()
 }
 
 /// PowerShell command names are case-insensitive: a call written `get-tax`
@@ -454,9 +537,9 @@ fn same_case_as_definitions(out: &mut ParsedFile) {
 
 /// An `inherits` fact per base a type names (`class Child : public Base`),
 /// owned by the innermost definition around the base.
-fn base_facts<'t>(
+fn base_facts<'t, 'q: 't>(
     file: &File,
-    bases: impl Iterator<Item = &'t Tag>,
+    bases: impl Iterator<Item = &'t Tag<'q>>,
     defs: &[Definition],
     ids: &[String],
 ) -> Vec<FactSite> {
@@ -482,15 +565,6 @@ fn base_facts<'t>(
         .collect()
 }
 
-/// Every tag of a file, in the order of their names.
-fn tags_of(config: &TagsConfiguration, src: &[u8]) -> Result<Vec<Tag>> {
-    let mut ctx = TagsContext::new();
-    let (tags, _has_error) = ctx.generate_tags(config, src, None)?;
-    let mut tags = tags.collect::<Result<Vec<Tag>, _>>()?;
-    tags.sort_by_key(|t| (t.name_range.start, t.name_range.end));
-    Ok(tags)
-}
-
 /// The path without its extension, `/` replaced by `.`.
 fn module_name(path: &str) -> String {
     let stem = match path.rsplit_once('.') {
@@ -500,9 +574,9 @@ fn module_name(path: &str) -> String {
     stem.replace('/', ".")
 }
 
-fn definition(t: &Tag, syntax: &str, file: &File) -> Option<Definition> {
+fn definition(t: &Tag, file: &File) -> Option<Definition> {
     let (src, lines, g) = (file.src, &file.lines, file.grammar);
-    let def = Def::of(syntax)?;
+    let def = Def::of(t.syntax)?;
     let mut name_start = t.name_range.start;
     // A name written as a string (a Spock feature, `def "adds the items"()`).
     let mut name = text::name_text(src, &t.name_range).trim_matches('"').to_string();
@@ -532,13 +606,13 @@ fn definition(t: &Tag, syntax: &str, file: &File) -> Option<Definition> {
             self_var = var;
         }
     }
-    let end = if syntax == "file_namespace" {
+    let end = if t.syntax == "file_namespace" {
         src.len()
     } else {
         text::trim_trailing_comments(src, lines, name_start, t.range.end, g.comment)
     };
     let start_line = (lines.line(t.range.start) - 1) as usize;
-    let test = syntax == "test" || (g.lang == lang::RUST && text::has_test_attribute(&file.text, start_line));
+    let test = t.syntax == "test" || (g.lang == lang::RUST && text::has_test_attribute(&file.text.text, start_line));
     Some(Definition {
         def,
         name,
@@ -546,31 +620,15 @@ fn definition(t: &Tag, syntax: &str, file: &File) -> Option<Definition> {
         range: t.range.start..end.max(t.name_range.end),
         name_start,
         docs: t.docs.clone(),
-        name_end: t.name_range.end,
         self_var,
         test,
-        declaration: syntax == "declaration",
+        declaration: t.syntax == "declaration",
         qualified_name: String::new(),
         kind: "",
         id: String::new(),
         is_test: false,
         parent: None,
     })
-}
-
-/// One definition per name. Two patterns that tag the same name are one tag
-/// while both are queued, but a tag flushed in between (a type argument's
-/// reference in `type Stack[T any] struct`, the functions in the body of a Zig
-/// `fn Stack(T) type`) lets the second through. The more specific one is kept:
-/// a type over a function, and a `type` alias only when it is all there is.
-fn one_per_name(defs: &mut Vec<Definition>) {
-    let weight = |d: &Definition| match d.def {
-        Def::Type => 0,
-        Def::Callable => 1,
-        _ => 2,
-    };
-    defs.sort_by_key(|d| (d.name_start, d.name_end, Reverse(weight(d))));
-    defs.dedup_by(|later, kept| later.name_start == kept.name_start && later.name_end == kept.name_end);
 }
 
 /// A function written as several clauses or equations (Elixir `def f(0)` and

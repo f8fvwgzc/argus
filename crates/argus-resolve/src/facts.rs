@@ -2,17 +2,25 @@
 //! endpoints, database tables, queues, base classes and referenced symbols.
 
 use crate::edges::{edge, Evidence, Output, Prov};
-use crate::lookup::{Found, Resolver};
-use crate::routes::{http_method, methods_agree, routes_match};
+use crate::lookup::{At, Found, Resolver};
+use crate::model_classes::{ModelClasses, TableOf};
+use crate::mounts::Mounts;
+use crate::routes::{has_hole, http_method, join_route, methods_agree, routes_match};
 use crate::symbols::{Index, Want};
+use crate::tables::Tables;
+use crate::targets::{Named, Targets};
 use argus_core::{
-    endpoint_id, fact, kind, normalize_route, queue_id, table_id, EdgeType, FactSite, NodeLabel, NodeRec, SymbolRec,
+    endpoint_id, fact, kind, method, normalize_route, queue_id, EdgeType, FactSite, NodeLabel, NodeRec, ResolveInput,
+    SymbolRec,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Counted next to the stored `CALLS_API` edges: a call to a URL no service of
-/// the repository exposes.
-const EXTERNAL: &str = "external";
+/// Counted next to the stored edges of a type, for what has none: a call to a
+/// URL no service of the repository exposes, a query for a class that stands for
+/// no known table, a prefix for a router that is not found.
+pub(crate) const EXTERNAL: &str = "external";
+/// The same for a name that several classes or routers have.
+pub(crate) const AMBIGUOUS: &str = "ambiguous";
 
 /// A route some symbol of the repository handles.
 struct Endpoint {
@@ -25,32 +33,46 @@ struct Endpoint {
     services: BTreeSet<String>,
 }
 
-pub(crate) fn resolve(resolver: &Resolver, facts: &[FactSite], out: &mut Output) {
-    let facts = in_fixed_order(facts);
+/// Adds the edges of all facts. Returns the classes that stand for tables.
+pub(crate) fn resolve<'a>(
+    resolver: &Resolver<'_, 'a>,
+    tables: &'a Tables<'a>,
+    input: &'a ResolveInput,
+    out: &mut Output,
+) -> ModelClasses<'a> {
+    let facts = in_fixed_order(&input.facts);
+    let targets = Targets::new(resolver, &input.facts, &input.schema);
+    let models = ModelClasses::new(&targets, tables, &facts, &input.schema);
     // Every exposed route must be known before the first client call is matched.
-    let endpoints = expose(resolver.ix, &facts, out);
+    let endpoints = expose(&targets, &facts, out);
     for f in facts {
         let Some(owner) = owner(resolver.ix, f) else {
             continue;
         };
-        if f.key.trim().is_empty() {
-            continue;
-        }
         match f.kind.as_str() {
+            fact::DB_READ => table(&targets, tables, &models, owner, f, EdgeType::ReadsFrom, out),
+            fact::DB_WRITE => table(&targets, tables, &models, owner, f, EdgeType::WritesTo, out),
+            _ if f.key.trim().is_empty() => {}
             fact::API_CALL => api_call(owner, f, &endpoints, out),
-            fact::DB_READ => table(owner, f, &[EdgeType::ReadsFrom], out),
-            fact::DB_WRITE => table(owner, f, &[EdgeType::WritesTo], out),
-            // A model class stands for its table in both directions.
-            fact::TABLE_MODEL => table(owner, f, &[EdgeType::ReadsFrom, EdgeType::WritesTo], out),
             fact::QUEUE_PUBLISH => queue(owner, f, EdgeType::Publishes, out),
             fact::QUEUE_CONSUME => queue(owner, f, EdgeType::Consumes, out),
             fact::INHERITS => named(resolver, owner, f, EdgeType::Inherits, out),
             fact::IMPLEMENTS => named(resolver, owner, f, EdgeType::Implements, out),
             fact::REFERENCE => named(resolver, owner, f, EdgeType::References, out),
-            // `api_expose` is handled above; `default_export` is read by import resolution.
+            // `api_expose` and `api_mount` are handled above, `table_model` below;
+            // `default_export` is read by import resolution.
             _ => {}
         }
     }
+    // A model class stands for its table in both directions.
+    for (class, said) in &models.by_symbol {
+        for said in said {
+            for edge_type in [EdgeType::ReadsFrom, EdgeType::WritesTo] {
+                tables.touch(class, &said.of.table, edge_type, said.prov, said.evidence, out);
+            }
+        }
+    }
+    models
 }
 
 /// The symbol a fact belongs to. When the indexer could not name it (a route
@@ -59,7 +81,9 @@ pub(crate) fn resolve(resolver: &Resolver, facts: &[FactSite], out: &mut Output)
 /// about one particular class or symbol have no such fallback.
 fn owner<'a>(ix: &Index<'a>, f: &FactSite) -> Option<&'a SymbolRec> {
     ix.sym(&f.symbol_id).or_else(|| match f.kind.as_str() {
-        fact::INHERITS | fact::IMPLEMENTS | fact::TABLE_MODEL | fact::DEFAULT_EXPORT => None,
+        fact::INHERITS | fact::IMPLEMENTS | fact::DEFAULT_EXPORT => None,
+        // Unless it names the class itself.
+        fact::TABLE_MODEL if f.target.is_empty() => None,
         _ => ix.module_of(&f.file_path),
     })
 }
@@ -77,6 +101,7 @@ fn in_fixed_order(facts: &[FactSite]) -> Vec<&FactSite> {
             &a.kind,
             &a.key,
             &a.detail,
+            &a.target,
             &a.symbol_id,
             a.literal,
             &a.id,
@@ -88,6 +113,7 @@ fn in_fixed_order(facts: &[FactSite]) -> Vec<&FactSite> {
                 &b.kind,
                 &b.key,
                 &b.detail,
+                &b.target,
                 &b.symbol_id,
                 b.literal,
                 &b.id,
@@ -106,43 +132,64 @@ fn evidence<'e>(owner: &'e SymbolRec, f: &'e FactSite) -> Evidence<'e> {
 }
 
 /// `api_expose`: one ApiEndpoint node per (method, normalized route) and an
-/// `EXPOSES_API` edge from each handler. An empty route is the root.
-fn expose(ix: &Index, facts: &[&FactSite], out: &mut Output) -> Vec<Endpoint> {
+/// `EXPOSES_API` edge from each handler. An empty route is the root. A route in a
+/// router that is mounted under several prefixes is one endpoint for each. The
+/// handler that a fact names has the edge when it is found, and otherwise the
+/// symbol that registers the route.
+fn expose<'a>(targets: &Targets<'_, 'a>, facts: &[&'a FactSite], out: &mut Output) -> Vec<Endpoint> {
+    let ix = targets.resolver.ix;
+    let mut mounts = Mounts::new(targets, facts);
+    for (count, what) in [(mounts.external, EXTERNAL), (mounts.ambiguous, AMBIGUOUS)] {
+        for _ in 0..count {
+            out.stats.add(EdgeType::ExposesApi, what);
+        }
+    }
     let mut endpoints: BTreeMap<String, Endpoint> = BTreeMap::new();
     for f in facts.iter().filter(|f| f.kind == fact::API_EXPOSE) {
-        let Some(handler) = owner(ix, f) else { continue };
+        let Some(registers) = owner(ix, f) else { continue };
+        let (handler, found) = match targets.handler(registers, At::fact(registers, f), &f.target) {
+            Named::One(handler, prov) => (handler, prov),
+            Named::Several | Named::Nothing => (registers, Prov::SAME_FILE),
+        };
         let method = http_method(&f.detail);
-        let route = normalize_route(&f.key);
-        let id = endpoint_id(&method, &route);
-        let mut node = NodeRec::bare(
-            &id,
-            NodeLabel::ApiEndpoint,
-            &format!("{method} {route}"),
-            &route,
-            &method,
-        );
-        node.file_path = handler.file_path.clone();
-        node.service = handler.service.clone();
-        node.start_line = f.line;
-        node.end_line = f.end_line.max(f.line);
-        out.add_node(node);
-        out.add_edge(edge(
-            &handler.id,
-            &id,
-            EdgeType::ExposesApi,
-            Prov::written(f.literal),
-            evidence(handler, f),
-        ));
-        endpoints
-            .entry(id.clone())
-            .or_insert_with(|| Endpoint {
-                id,
-                method,
-                route,
-                services: BTreeSet::new(),
-            })
-            .services
-            .insert(handler.service.clone());
+        for prefix in mounts.prefixes(ix, f) {
+            let route = normalize_route(&join_route(&prefix.text, &f.key));
+            // A hole in a route that has no prefix is the reader's to judge.
+            let is_written = f.literal && (prefix.text.is_empty() || !has_hole(&f.key));
+            let prov = Prov::written(is_written).weaker(found).weaker(prefix.prov);
+            let id = endpoint_id(&method, &route);
+            let mut node = NodeRec::bare(
+                &id,
+                NodeLabel::ApiEndpoint,
+                &format!("{method} {route}"),
+                &route,
+                &method,
+            );
+            // The lines are those of the registration, also when the handler
+            // is in another file.
+            node.file_path = evidence(registers, f).file.to_string();
+            node.service = handler.service.clone();
+            node.start_line = f.line;
+            node.end_line = f.end_line.max(f.line);
+            out.add_node(node);
+            out.add_edge(edge(
+                &handler.id,
+                &id,
+                EdgeType::ExposesApi,
+                prov,
+                evidence(registers, f),
+            ));
+            endpoints
+                .entry(id.clone())
+                .or_insert_with(|| Endpoint {
+                    id,
+                    method: method.clone(),
+                    route,
+                    services: BTreeSet::new(),
+                })
+                .services
+                .insert(handler.service.clone());
+        }
     }
     endpoints.into_values().collect()
 }
@@ -193,18 +240,104 @@ fn api_call(owner: &SymbolRec, f: &FactSite, endpoints: &[Endpoint], out: &mut O
     }
 }
 
-/// `db_read`, `db_write`, `table_model`: a DbTable node and an edge per direction.
-fn table(owner: &SymbolRec, f: &FactSite, edge_types: &[EdgeType], out: &mut Output) {
-    let id = table_id(&f.key);
-    out.add_node(NodeRec::bare(&id, NodeLabel::DbTable, &f.key, &f.key, ""));
-    for edge_type in edge_types {
-        out.add_edge(edge(
-            &owner.id,
-            &id,
-            *edge_type,
-            Prov::written(f.literal),
-            evidence(owner, f),
-        ));
+/// `db_read`, `db_write`: an edge to the table the fact names, to the one of the
+/// property it names (`context.Orders`), or to the one of the model class it
+/// names. Without a class of that name, or with several, there is no edge, and it
+/// is counted, unless the fact has a name for the table too.
+fn table<'a>(
+    targets: &Targets<'_, 'a>,
+    tables: &'a Tables<'a>,
+    models: &ModelClasses<'a>,
+    owner: &'a SymbolRec,
+    f: &'a FactSite,
+    edge_type: EdgeType,
+    out: &mut Output,
+) {
+    let resolver = targets.resolver;
+    let ev = evidence(owner, f);
+    let written = Prov::written(f.literal);
+    let found = if f.key.trim().is_empty() {
+        if f.target.trim().is_empty() {
+            return;
+        }
+        if f.detail == fact::BY_OBJECT {
+            return through_object(targets, tables, models, owner, f, edge_type, out);
+        }
+        match models.table(resolver, owner, ev.file, &f.target) {
+            Named::One(found, prov) => Named::One(vec![found], prov),
+            Named::Several => Named::Several,
+            Named::Nothing => Named::Nothing,
+        }
+    } else {
+        // Only a name that is not written as that of a table can be a property, or
+        // the one a generated client has for a class (`prisma.orderItem`).
+        let property = match f.literal {
+            true => Named::Nothing,
+            false if !f.target.trim().is_empty() => match models.table(resolver, owner, ev.file, &f.target) {
+                Named::One(found, prov) => Named::One(vec![found], prov),
+                _ => Named::Nothing,
+            },
+            false => models.of_property(resolver.ix, ev.file, &f.key),
+        };
+        if let Named::Nothing = property {
+            let service = resolver.ix.file(ev.file).map_or(owner.service.as_str(), |f| &f.service);
+            let meant = tables.meant(&f.key, service, ev.file);
+            return tables.touch(&owner.id, &meant, edge_type, written, ev, out);
+        }
+        property
+    };
+    match found {
+        Named::One(found, prov) => {
+            for of in found {
+                let prov = prov.weaker(written).weaker(Prov::written(of.is_sure()));
+                tables.touch(&owner.id, &of.table, edge_type, prov, ev, out);
+            }
+        }
+        Named::Several => out.stats.add(edge_type, AMBIGUOUS),
+        Named::Nothing => out.stats.add(edge_type, EXTERNAL),
+    }
+}
+
+/// `db_read`, `db_write` of a call on an object: the table of its class, or the
+/// tables that the class reads or writes for others
+/// (`interface Owners extends JpaRepository<Owner, Long>`). What the reader
+/// guessed is dropped when the class is only guessed too.
+fn through_object<'a>(
+    targets: &Targets<'_, 'a>,
+    tables: &'a Tables<'a>,
+    models: &ModelClasses<'a>,
+    owner: &'a SymbolRec,
+    f: &'a FactSite,
+    edge_type: EdgeType,
+    out: &mut Output,
+) {
+    let resolver = targets.resolver;
+    let ev = evidence(owner, f);
+    let written = Prov::written(f.literal);
+    let is_known = |prov: &Prov| f.literal || prov.method == method::STATIC;
+    let mut touch = |of: &TableOf<'a>, prov: Prov| {
+        let prov = prov.weaker(written).weaker(Prov::written(of.is_sure()));
+        tables.touch(&owner.id, &of.table, edge_type, prov, ev, out);
+    };
+    if let Named::One(of, prov) = models.table(resolver, owner, ev.file, &f.target) {
+        if is_known(&prov) {
+            touch(&of, prov);
+        }
+        return;
+    }
+    let Named::One(class, found) = targets.class(owner, At::fact(owner, f), &f.target) else {
+        return;
+    };
+    if !is_known(&found) {
+        return;
+    }
+    for said in models.said_by(class) {
+        if said.kind != f.kind {
+            continue;
+        }
+        if let Named::One(of, prov) = models.table(resolver, class, &class.file_path, &said.target) {
+            touch(&of, prov.weaker(found).weaker(Prov::written(said.literal)));
+        }
     }
 }
 
@@ -242,14 +375,19 @@ fn named(resolver: &Resolver, owner: &SymbolRec, f: &FactSite, edge_type: EdgeTy
     } else {
         f.file_path.as_str()
     };
+    let at = At {
+        user: &owner.id,
+        file,
+        line: f.line,
+    };
     let hit = match prefix {
-        None => resolver.bare(file, name, near),
+        None => resolver.bare(at, name, near),
         Some("self" | "this" | "cls") => resolver.own_member(owner, name, wide).map(|s| (s, Prov::SAME_FILE)),
-        Some(receiver) => resolver.on_receiver(file, receiver, name, near, wide),
+        Some(receiver) => resolver.on_receiver(at, receiver, name, near, wide),
     };
     let found = match hit {
         Some((target, prov)) => Found::Symbol(target, prov),
-        None => resolver.anywhere(file, name, wide, Prov::INFERRED_BARE),
+        None => resolver.anywhere(owner, at, (prefix.unwrap_or(""), name), wide, Prov::INFERRED_BARE),
     };
     match found {
         Found::Symbol(target, prov) => {
@@ -261,7 +399,7 @@ fn named(resolver: &Resolver, owner: &SymbolRec, f: &FactSite, edge_type: EdgeTy
         Found::Ambiguous if edge_type != EdgeType::References => {
             out.add_unresolved_symbol(&owner.id, name, edge_type, evidence(owner, f));
         }
-        Found::Ambiguous | Found::External => {}
+        Found::Ambiguous | Found::External | Found::Dropped => {}
     }
 }
 

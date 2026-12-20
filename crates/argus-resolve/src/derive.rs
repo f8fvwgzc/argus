@@ -4,18 +4,20 @@
 //! Unresolved edges derive nothing: a dependency on an unknown target is not a
 //! dependency on any particular symbol or service.
 
-use crate::edges::{edge, method_rank, Evidence, Output, Prov};
+use crate::edges::{method_rank, Evidence, Output, Prov};
+use crate::model_classes::ModelClasses;
 use crate::symbols::Index;
-use argus_core::{fact, method, service_id, table_id, EdgeRec, EdgeType, FactSite};
+use crate::tables::Tables;
+use argus_core::{method, service_id, EdgeRec, EdgeType};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
-pub(crate) fn derive(ix: &Index, facts: &[FactSite], out: &mut Output) {
+pub(crate) fn derive(ix: &Index, tables: &Tables, models: &ModelClasses, out: &mut Output) {
     // Reads through a model come first: they are table reads like any other and
     // count towards service dependencies.
-    add_all(out, model_reads(ix, facts, out));
+    model_reads(tables, models, out);
     add_all(out, tested_by(ix, out));
-    add_all(out, depends_on(ix, out));
+    add_all(out, depends_on(ix, tables, out));
 }
 
 fn add_all(out: &mut Output, edges: Vec<EdgeRec>) {
@@ -30,32 +32,20 @@ fn resolved(e: &&EdgeRec) -> bool {
 
 /// A symbol that calls or mentions an ORM model class touches the model's table.
 /// Whether it reads or writes is not known, so it is stored as an inferred read.
-fn model_reads(ix: &Index, facts: &[FactSite], out: &Output) -> Vec<EdgeRec> {
-    let mut tables: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-    for f in facts
-        .iter()
-        .filter(|f| f.kind == fact::TABLE_MODEL && !f.key.trim().is_empty())
-    {
-        if let Some(class) = ix.sym(&f.symbol_id) {
-            tables.entry(&class.id).or_default().insert(table_id(&f.key));
+fn model_reads(tables: &Tables, models: &ModelClasses, out: &mut Output) {
+    let uses: Vec<EdgeRec> = out
+        .edges()
+        .filter(resolved)
+        .filter(|e| matches!(e.edge_type, EdgeType::Calls | EdgeType::References))
+        .filter(|e| models.by_symbol.contains_key(e.to.as_str()))
+        .cloned()
+        .collect();
+    for e in &uses {
+        for said in &models.by_symbol[e.to.as_str()] {
+            let (guess, ev) = (Prov::INFERRED_BARE, Evidence::of(e));
+            tables.touch(&e.from, &said.of.table, EdgeType::ReadsFrom, guess, ev, out);
         }
     }
-    let mut reads = Vec::new();
-    for e in out.edges().filter(resolved) {
-        if !matches!(e.edge_type, EdgeType::Calls | EdgeType::References) {
-            continue;
-        }
-        for table in tables.get(e.to.as_str()).into_iter().flatten() {
-            reads.push(edge(
-                &e.from,
-                table,
-                EdgeType::ReadsFrom,
-                Prov::INFERRED_BARE,
-                Evidence::of(e),
-            ));
-        }
-    }
-    reads
 }
 
 /// Symbol -> test, for every call from a test symbol to a symbol that is not a
@@ -81,7 +71,7 @@ fn tested_by(ix: &Index, out: &Output) -> Vec<EdgeRec> {
 ///
 /// Every underlying edge proposes a dependency; the strongest proposal for a pair
 /// of services is the one kept.
-fn depends_on(ix: &Index, out: &Output) -> Vec<EdgeRec> {
+fn depends_on(ix: &Index, tables: &Tables, out: &Output) -> Vec<EdgeRec> {
     let symbol_service = |id: &str| ix.sym(id).map(|s| s.service.as_str()).unwrap_or("");
     let file_service = |id: &str| ix.file_by_id(id).map(|f| f.service.as_str()).unwrap_or("");
     let mut deps = Vec::new();
@@ -116,7 +106,16 @@ fn depends_on(ix: &Index, out: &Output) -> Vec<EdgeRec> {
         }
         for u in out.edges_of(uses).filter(resolved) {
             for (service, p) in providers.get(u.to.as_str()).into_iter().flatten() {
-                deps.extend(dependency(symbol_service(&u.from), service, u, weaker(u, p)));
+                let found = dependency(symbol_service(&u.from), service, u, weaker(u, p));
+                // Of a table that no database of the repository has only the name is
+                // known. Two services that both write out `users` can each have one of
+                // that name in a database of their own, so the name says that they may
+                // share it, not that they do. The name of a queue is there for others
+                // to meet at.
+                deps.extend(match uses {
+                    EdgeType::ReadsFrom if !tables.is_described(&u.to) => found.map(at_most_inferred),
+                    _ => found,
+                });
             }
         }
     }
@@ -141,6 +140,15 @@ fn dependency(from: &str, to: &str, shown: &EdgeRec, strength: &EdgeRec) -> Opti
     })
 }
 
+/// The same edge, when it rests on a name that two sides have in common.
+fn at_most_inferred(mut e: EdgeRec) -> EdgeRec {
+    if e.method == method::STATIC {
+        e.method = Prov::INFERRED_HIGH.method.to_string();
+        e.confidence = Prov::INFERRED_HIGH.confidence;
+    }
+    e
+}
+
 /// `Greater` when `a` is the surer edge: higher confidence, then the stronger method.
 fn by_strength(a: &EdgeRec, b: &EdgeRec) -> Ordering {
     a.confidence
@@ -161,6 +169,7 @@ fn weaker<'e>(a: &'e EdgeRec, b: &'e EdgeRec) -> &'e EdgeRec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edges::edge;
 
     fn with(prov: Prov) -> EdgeRec {
         edge("a", "b", EdgeType::CallsApi, prov, Evidence::line("f.ts", 1))

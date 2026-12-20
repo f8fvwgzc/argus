@@ -1,7 +1,7 @@
 use super::grammars::{CallSyntax, GRAMMARS};
 use super::text::{
-    comment_text, go_receiver, is_test_path, leading_doc, module_doc, qualifier_before, receiver_before, signature,
-    Lines,
+    comment_text, go_receiver, is_test_path, module_doc, qualifier_before, receiver_before, signature, Lines,
+    SourceLines,
 };
 use super::*;
 use argus_core::lang;
@@ -28,7 +28,7 @@ fn every_grammar_loads_and_its_query_compiles() {
             .set_language(&g.language.into())
             .unwrap_or_else(|e| panic!("{}: {e}", g.lang));
         assert!(parser.parse("x", None).is_some(), "{}", g.lang);
-        config(i).unwrap_or_else(|e| panic!("{e:#}"));
+        tags_query(i).unwrap_or_else(|e| panic!("{e:#}"));
     }
     let mut langs: Vec<&str> = GRAMMARS.iter().map(|g| g.lang).collect();
     langs.sort_unstable();
@@ -263,11 +263,12 @@ fn doc_lines_come_from_comments_above() {
         "\"The subtotal with tax.\"",
         "total(cart) = 1",
     ];
-    assert_eq!(leading_doc(&lines, 4, "//", "subtotal"), "Adds up the item prices.");
-    assert_eq!(leading_doc(&lines, 8, "--", "applyTax"), "Adds the tax.");
-    assert_eq!(leading_doc(&lines, 11, "#", "checkout"), "Prices the cart.");
-    assert_eq!(leading_doc(&lines, 14, "#", "total"), "The subtotal with tax.");
-    assert_eq!(leading_doc(&lines, 6, "--", "x"), "", "a blank line ends the block");
+    let leading_doc = |index, comment, name| SourceLines::new(lines.to_vec()).leading_doc(index, comment, name);
+    assert_eq!(leading_doc(4, "//", "subtotal"), "Adds up the item prices.");
+    assert_eq!(leading_doc(8, "--", "applyTax"), "Adds the tax.");
+    assert_eq!(leading_doc(11, "#", "checkout"), "Prices the cart.");
+    assert_eq!(leading_doc(14, "#", "total"), "The subtotal with tax.");
+    assert_eq!(leading_doc(6, "--", "x"), "", "a blank line ends the block");
     assert_eq!(comment_text("/// <summary>Adds up.</summary>"), "Adds up.");
     assert_eq!(comment_text("{-| The prices."), "The prices.");
     assert_eq!(comment_text("(* Adds the tax. *)"), "Adds the tax.");

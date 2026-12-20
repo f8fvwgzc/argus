@@ -1,9 +1,10 @@
 use anyhow::{bail, Context, Result};
 use argus_core::{method, EdgeType};
+use argus_retrieve::names::meanings;
 use argus_retrieve::{
     architecture, compute_metrics, dependencies, evidence_pack, impact, index_repo, overview, refresh_if_stale,
-    render_deps, render_impact, render_trace, repo_map, resolve_targets, trace, unix_now, Freshness, IndexOptions,
-    PackOptions, WalkOptions, OVERVIEW_SLUG,
+    render_deps, render_impact, render_impact_chain, render_trace, render_trace_chain, repo_map, resolve_targets,
+    trace, unix_now, Freshness, IndexOptions, PackOptions, WalkOptions, OVERVIEW_SLUG,
 };
 use argus_router::{route, RouterConfig};
 use argus_session::{codex_args, plan_task, run_task, CodexRunner, LevelMode, SessionRequest};
@@ -12,11 +13,14 @@ use clap::{Args, Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod ask;
 mod control;
 mod discover;
 mod init;
 mod migrate;
+mod profile;
 mod report;
+mod schema;
 mod shutdown;
 
 #[derive(Parser)]
@@ -45,7 +49,7 @@ enum Cmd {
         /// 0 = the root is one service, 1 = each top-level directory is a service.
         #[arg(long, default_value_t = 1)]
         service_depth: usize,
-        /// Resolve edges again even when no file changed.
+        /// Read every file and make all edges again, even when no file changed.
         #[arg(long)]
         force: bool,
     },
@@ -72,6 +76,9 @@ enum Cmd {
         target: String,
         #[arg(long, default_value_t = 3)]
         depth: u8,
+        /// Show how the change reaches this one result, step by step.
+        #[arg(long, value_name = "NAME")]
+        why: Option<String>,
         #[arg(long, default_value_t = 4000)]
         budget: usize,
     },
@@ -82,6 +89,9 @@ enum Cmd {
         upstream: bool,
         #[arg(long, default_value_t = 4)]
         depth: u8,
+        /// Show the way to this one step.
+        #[arg(long, value_name = "NAME")]
+        why: Option<String>,
         #[arg(long, default_value_t = 4000)]
         budget: usize,
     },
@@ -91,6 +101,15 @@ enum Cmd {
         #[arg(long, default_value_t = 4000)]
         budget: usize,
     },
+    /// A question about the code, answered from the graph by fixed forms, without a model.
+    ///
+    /// `argus ask "who calls create_order"`. Without a question, the questions
+    /// that can be asked are printed.
+    Ask(ask::AskArgs),
+    /// The database tables the files describe, or one of them with its columns, keys and users.
+    Schema(schema::SchemaArgs),
+    /// Recorded profiles (flame graphs): where a program really spends its time, tied to the code.
+    Profile(profile::ProfileArgs),
     /// The reasoning level the router recommends for a task. Prints JSON.
     Route { task: String },
     /// Services and what connects them.
@@ -317,6 +336,7 @@ enum UsageCmd {
         /// Only sessions started in the last N days.
         #[arg(long)]
         days: Option<i64>,
+        /// Print the answer as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -326,6 +346,7 @@ enum UsageCmd {
         /// Sessions of the last N days.
         #[arg(long, default_value_t = 30)]
         days: i64,
+        /// Print the answer as JSON.
         #[arg(long)]
         json: bool,
         /// Store each correction seen at least twice as a convention fact in this repository's graph.
@@ -349,6 +370,7 @@ enum UsageCmd {
         /// Measured in each session when not given.
         #[arg(long)]
         rework_tokens: Option<i64>,
+        /// Print the answer as JSON.
         #[arg(long)]
         json: bool,
         /// Say what each rollout held (compacted lines, events, usage records).
@@ -365,6 +387,7 @@ enum UsageCmd {
         /// Only the session whose id starts with this.
         #[arg(long)]
         session: Option<String>,
+        /// Print the answer as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -403,6 +426,7 @@ fn uses_repo_graph(cmd: &Cmd) -> bool {
         cmd,
         Cmd::Init { .. }
             | Cmd::Report(_)
+            | Cmd::Profile(_)
             | Cmd::Graphs { .. }
             | Cmd::Migrate { .. }
             | Cmd::Serve { .. }
@@ -513,12 +537,23 @@ fn open(db: &Path) -> Result<Store> {
             let _ = std::fs::write(&ignore, "graph.lbug*\n");
         }
     }
-    Store::open(db).with_context(|| {
-        format!(
-            "cannot open {} (is another Argus process, such as the MCP server, using it?)",
-            db.display()
-        )
-    })
+    let store = Store::open(db).map_err(|e| {
+        let hint = if argus_store::is_in_use(&e) {
+            " (is another Argus process, such as the MCP server, using it?)"
+        } else {
+            ""
+        };
+        e.context(format!("cannot open {}{hint}", db.display()))
+    })?;
+    if let Some(copy) = store.damaged_log() {
+        eprintln!(
+            "argus: warning: a program was stopped in the middle of a write to {}. What was written before is there, \
+             that last write is not. A copy of the log as it was found is in {}.",
+            db.display(),
+            copy.display()
+        );
+    }
+    Ok(store)
 }
 
 fn print_index(r: &argus_retrieve::IndexReport, store: &Store) {
@@ -571,7 +606,11 @@ fn commit_of(store: &Store) -> String {
 }
 
 fn ids_of(store: &Store, text: &str) -> Result<Vec<String>> {
-    let nodes = resolve_targets(store, text)?;
+    let mut nodes = resolve_targets(store, text)?;
+    if nodes.is_empty() {
+        // `path::name`, `path:line`, the end of a path or of a qualified name.
+        nodes = meanings(store, text)?;
+    }
     if nodes.is_empty() {
         bail!("nothing in the graph is called `{text}`");
     }
@@ -667,7 +706,13 @@ fn main() -> Result<()> {
         Some(r) => r
             .canonicalize()
             .with_context(|| format!("cannot open {}", r.display()))?,
-        None => discover_repo(&cwd),
+        None => match &cli.cmd {
+            Cmd::Schema(schema::SchemaArgs { path: Some(dir), .. }) => discover_repo(
+                &dir.canonicalize()
+                    .with_context(|| format!("cannot open {}", dir.display()))?,
+            ),
+            _ => discover_repo(&cwd),
+        },
     };
     let db = match cli.db.clone() {
         Some(db) => db,
@@ -717,6 +762,10 @@ fn main() -> Result<()> {
     // The report only reads the daemon's status over HTTP.
     if let Cmd::Report(args) = &cli.cmd {
         return report::run(args);
+    }
+    // The daemon keeps the profiles and has the graph they are tied to.
+    if let Cmd::Profile(args) = &cli.cmd {
+        return profile::run(args, &repo);
     }
     if let Cmd::Graphs { data_dir, delete, yes } = &cli.cmd {
         let data = data_dir
@@ -788,6 +837,13 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    // Through the daemon when it serves the folder; else it opens the graph itself.
+    if let Cmd::Ask(args) = &cli.cmd {
+        return ask::run(args, &repo, &db, cli.db.is_some());
+    }
+    if let Cmd::Schema(args) = &cli.cmd {
+        return schema::run(args, &repo, &db, cli.db.is_some());
+    }
     // The A/B runner works in copies through the daemon; it never opens the repository's graph.
     if let Cmd::Ab(args) = &cli.cmd {
         return ab(&repo, args);
@@ -856,6 +912,8 @@ fn main() -> Result<()> {
     let store = open(&db)?;
     match cli.cmd {
         Cmd::Init { .. }
+        | Cmd::Ask(_)
+        | Cmd::Schema(_)
         | Cmd::Serve { .. }
         | Cmd::Migrate { .. }
         | Cmd::Ab(_)
@@ -864,6 +922,7 @@ fn main() -> Result<()> {
         | Cmd::Codex(_)
         | Cmd::Install(_)
         | Cmd::Update(_)
+        | Cmd::Profile(_)
         | Cmd::Report(_) => {
             unreachable!("handled above")
         }
@@ -935,7 +994,12 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Cmd::Impact { target, depth, budget } => {
+        Cmd::Impact {
+            target,
+            depth,
+            why,
+            budget,
+        } => {
             let found = impact(
                 &store,
                 &ids_of(&store, &target)?,
@@ -944,14 +1008,22 @@ fn main() -> Result<()> {
                     ..WalkOptions::default()
                 },
             )?;
-            print!("{}", render_impact(&found, &commit_of(&store), budget));
+            match why {
+                Some(name) => match render_impact_chain(&found, &name, budget) {
+                    Some(text) => print!("{text}"),
+                    None => bail!("`{name}` is not among what a change of `{target}` affects within {depth} steps"),
+                },
+                None => print!("{}", render_impact(&found, &commit_of(&store), budget)),
+            }
         }
         Cmd::Trace {
             symbol,
             upstream,
             depth,
+            why,
             budget,
         } => {
+            let mut shown = false;
             for id in ids_of(&store, &symbol)?.into_iter().take(3) {
                 if let Some(t) = trace(
                     &store,
@@ -962,8 +1034,19 @@ fn main() -> Result<()> {
                         ..WalkOptions::default()
                     },
                 )? {
-                    print!("{}", render_trace(&t, &commit_of(&store), budget));
+                    match &why {
+                        Some(name) => {
+                            if let Some(text) = render_trace_chain(&t, name, budget) {
+                                print!("{text}");
+                                shown = true;
+                            }
+                        }
+                        None => print!("{}", render_trace(&t, &commit_of(&store), budget)),
+                    }
                 }
+            }
+            if let (Some(name), false) = (&why, shown) {
+                bail!("`{name}` is not on the way within {depth} steps of `{symbol}`");
             }
         }
         Cmd::Deps { target, budget } => {

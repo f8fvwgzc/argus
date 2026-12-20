@@ -196,8 +196,10 @@ fn reading_a_table_another_service_writes_is_a_dependency() {
         EdgeType::DependsOn,
         &service_id("notifier"),
         &service_id("orders_api"),
-        "static",
-        0.90,
+        // Both name the table outright, but each can have one of that name in a
+        // database of its own.
+        "inferred",
+        0.60,
     );
     expect(
         &res,

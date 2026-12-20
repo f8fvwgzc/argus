@@ -747,7 +747,7 @@ fn traversals_read_the_same_after_reopening() {
         index_fixture(&store);
         answers(&store)
     };
-    assert_eq!(before.0.len(), 6, "{:?}", before.0);
+    assert_eq!(before.0.len(), 7, "{:?}", before.0);
     assert_eq!(before.2.as_ref().map(Vec::len), Some(3));
     assert_eq!(before.4.len(), 1);
 

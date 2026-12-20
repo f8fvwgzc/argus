@@ -164,7 +164,7 @@
         </div>
         <div class="pane">
           <h2>Tests</h2>
-          <div class="note dim">Two ideas that may save more, both unproven. Nothing of them is sent to the model until you choose Test or On. Test gives the idea to half of the cases, by a coin. Held-out conversations never get it. Both need "Add graph context" in Settings.</div>
+          <div class="note dim">Ideas that may help, all unproven. Nothing of them is sent to the model until you choose Test or On. Test gives the idea to half of the cases, by a coin. Held-out conversations never get it. All need "Add graph context" in Settings.</div>
           <div class="wide">
             <div class="idea">
               <div class="row"><b>Map after a compaction</b>
@@ -188,6 +188,17 @@
               <div class="dim">A line of at most 80 tokens after your first message asks Codex to read several things in one step, not one after the other.</div>
               <div><b id="batch_head"></b> <span id="batch_detail"></span></div>
               <table id="batch_numbers"></table>
+            </div>
+            <div class="idea">
+              <div class="row"><b>Where the time goes</b>
+                <select id="profile_notes">
+                  <option value="off">Off</option>
+                  <option value="shadow">Measure (nothing is sent)</option>
+                  <option value="trial">Test (half of the messages about speed)</option>
+                  <option value="on">On (every message about speed)</option>
+                </select></div>
+              <div class="dim">When your message is about speed and you have imported a profile of the folder (<span class="mono">argus profile import FILE</span>), Argus adds the functions that held the time: at most 400 tokens, taken from the room of the graph context.</div>
+              <div><b id="profile_head"></b> <span id="profile_detail"></span></div>
             </div>
           </div>
         </div>
@@ -499,8 +510,8 @@ function render(s, seq) {
     'No first read of an indexed file of 16 KB or more yet.');
 
   const pf = s.proof || {}, pa = pf.argus || {}, pb = pf.batch_reads || {}, pm = pf.working_map || {}, w = pf.weights || {};
-  for (const id of ['holdout_share', 'working_map', 'batch_reads']) if (document.activeElement !== $(id)) $(id).value = s.settings[id];
-  for (const [id, p] of [['proof', pa], ['map', pm], ['batch', pb]]) { $(id + '_head').textContent = p.headline || ''; $(id + '_detail').textContent = p.detail || ''; }
+  for (const id of ['holdout_share', 'working_map', 'batch_reads', 'profile_notes']) if (document.activeElement !== $(id)) $(id).value = s.settings[id];
+  for (const [id, p] of [['proof', pa], ['map', pm], ['batch', pb], ['profile', s.profile_notes || {}]]) { $(id + '_head').textContent = p.headline || ''; $(id + '_detail').textContent = p.detail || ''; }
   const rowsA = proof_rows(pa);
   // With nobody held out, the daemon's detail says what the share is.
   $('proof_about').hidden = pa.verdict === 'off';
@@ -676,7 +687,7 @@ $('router_apply').onchange = async e => {
   }
   refresh();
 };
-for (const id of ['working_map', 'batch_reads']) $(id).onchange = async e => {
+for (const id of ['working_map', 'batch_reads', 'profile_notes']) $(id).onchange = async e => {
   try { await api('settings', 'POST', { [id]: e.target.value }); }
   catch (err) { pending = null; say(err.message, 'bad'); e.target.value = (state && state.settings && state.settings[id]) || 'off'; }
   refresh();

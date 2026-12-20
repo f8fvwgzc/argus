@@ -4,7 +4,7 @@ use argus_retrieve::IndexOptions;
 use argus_store::Store;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -234,7 +234,8 @@ fn code_tools_answer_compactly_and_end_with_the_commit() {
         json!({ "target": "orders_api/routes.py" }),
     );
     assert!(
-        impact.contains("web_gateway.src.ordersClient.createOrder") && impact.contains("## Tests to run"),
+        impact.contains("web_gateway/src/ordersClient.ts [inferred 0.60]: createOrder")
+            && impact.contains("## Tests to run"),
         "{impact}"
     );
     let (flow, _) = call(
@@ -1327,4 +1328,109 @@ fn a_graph_that_is_being_rebuilt_gives_no_answer_made_of_edges() {
     );
     let (text, _) = call(&mut server, 6, "search_symbols", json!({ "query": "insert_order" }));
     assert!(!text.contains("note:"), "{text}");
+}
+
+#[test]
+fn a_table_can_be_traced_and_its_impact_names_who_writes_it() {
+    let (_dir, mut server) = server();
+    let (flow, err) = call(
+        &mut server,
+        1,
+        "trace_execution_flow",
+        json!({ "symbol": "orders", "direction": "downstream" }),
+    );
+    assert!(!err, "{flow}");
+    assert!(
+        flow.starts_with("note: `orders` is a table, where a flow ends; this is what leads to it.\n# Flow: what leads to table orders\n"),
+        "{flow}"
+    );
+    assert!(flow.contains("insert_order") && flow.contains("create_order"), "{flow}");
+    let (down, _) = call(
+        &mut server,
+        2,
+        "trace_execution_flow",
+        json!({ "symbol": "insert_order" }),
+    );
+    assert!(down.contains("table orders at 17"), "{down}");
+
+    let (impact, _) = call(&mut server, 3, "analyze_change_impact", json!({ "target": "orders" }));
+    assert!(
+        impact.contains("orders_api/repo.py: find_order 23-27 at 26, insert_order 13-20 at 17"),
+        "the reader and the writer: {impact}"
+    );
+    // A module and a service of one name: both, the service first.
+    let (deps, _) = call(&mut server, 4, "find_dependencies", json!({ "target": "orders_api" }));
+    assert!(deps.contains("DEPENDS_ON"), "{deps}");
+    // A call that only shares the name is counted with its place.
+    let (render, _) = call(
+        &mut server,
+        5,
+        "analyze_change_impact",
+        json!({ "target": "notifier/src/templates.ts::render", "why": "render" }),
+    );
+    assert!(
+        render.contains("1 more call(s) name `render` and their target is not known: notifier/src/consumer.ts:20"),
+        "{render}"
+    );
+    // The chain of a far result, for who asks for it.
+    let (why, _) = call(
+        &mut server,
+        6,
+        "analyze_change_impact",
+        json!({ "target": "insert_order", "why": "createOrder" }),
+    );
+    assert!(why.contains("## How createOrder is reached (3 steps)"), "{why}");
+}
+
+/// Questions of a person are answered beside the tools, from the same graph.
+#[test]
+fn a_reader_answers_without_the_server() {
+    let (dir, mut server) = server();
+    exchange(
+        &mut server,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "deps", "arguments": { "target": "create_order" } } }),
+        ],
+    );
+    let headline = |server: &mut Server| {
+        let until = Instant::now() + Duration::from_secs(30);
+        let answer = server.reader(until).ask("who calls insert_order", None).unwrap();
+        serde_json::to_value(&answer).unwrap()["headline"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(headline(&mut server), "`insert_order` has 1 caller: `create_order`.");
+    // A file that changed is read before the answer.
+    std::fs::write(
+        dir.path().join("repo/orders_api/extra.py"),
+        "from .repo import insert_order\n\n\ndef again():\n    return insert_order(1, 2)\n",
+    )
+    .unwrap();
+    assert_eq!(
+        headline(&mut server),
+        "`insert_order` has 2 callers: `again` and `create_order`."
+    );
+}
+
+/// A graph that changed files are written into is not whole. The question
+/// waits for it, and what was read meanwhile is never the answer.
+#[test]
+fn a_reader_waits_until_the_graph_is_whole() {
+    let (_dir, mut server) = server();
+    server.reader(Instant::now() + Duration::from_secs(60));
+    // No refresh of its own from here on, which would end the one that is played.
+    server.keep_fresh = false;
+    let reader = server.reader(Instant::now() + Duration::from_millis(100));
+    server.set_rebuilding(true);
+    let answer = reader.ask("who calls insert_order", None).unwrap();
+    assert!(answer.is_none(), "{answer:?}");
+
+    let reader = server.reader(Instant::now() + Duration::from_secs(60));
+    let asked = std::thread::spawn(move || reader.ask("who calls insert_order", None).unwrap());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!asked.is_finished(), "it waits");
+    server.set_rebuilding(false);
+    let answer = serde_json::to_value(asked.join().unwrap()).unwrap();
+    assert_eq!(answer["headline"], "`insert_order` has 1 caller: `create_order`.");
 }

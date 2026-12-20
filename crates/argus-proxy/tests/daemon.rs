@@ -236,6 +236,7 @@ fn config(dir: &Path, repo: &Path, provider_port: u16) -> Config {
     cfg.refresh_wait = Duration::from_secs(120);
     // They share the machine: a slow read must not change a working map.
     cfg.map_time = Duration::from_secs(60);
+    cfg.profile_time = Duration::from_secs(60);
     cfg
 }
 
@@ -1247,7 +1248,8 @@ fn a_folder_is_indexed_and_its_graph_reaches_the_request_and_the_tools() {
     );
     let text = found["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
-        text.contains("web_gateway.src.ordersClient.createOrder") && found["result"]["isError"] == false,
+        text.contains("web_gateway/src/ordersClient.ts [inferred 0.60]: createOrder")
+            && found["result"]["isError"] == false,
         "{text}"
     );
 }
@@ -5820,20 +5822,23 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
     let (r, cfg) = with_notes(provider(), &json!({}));
     let shown = |r: &Running| {
         let s = &r.json("/argus/api/status")["settings"];
-        json!([s["working_map"], s["batch_reads"]])
+        json!([s["working_map"], s["batch_reads"], s["profile_notes"]])
     };
-    assert_eq!(shown(&r), json!(["shadow", "off"]), "as installed");
+    assert_eq!(shown(&r), json!(["shadow", "off", "shadow"]), "as installed");
     for (patch, then) in [
         (
-            json!({ "working_map": "trial", "batch_reads": "trial" }),
-            json!(["trial", "trial"]),
+            json!({ "working_map": "trial", "batch_reads": "trial", "profile_notes": "trial" }),
+            json!(["trial", "trial", "trial"]),
         ),
         (
             json!({ "working_map": "on", "batch_reads": "shadow" }),
-            json!(["on", "off"]),
+            json!(["on", "off", "trial"]),
         ),
-        (json!({ "batch_reads": "on" }), json!(["on", "on"])),
-        (json!({ "holdout_share": 0.2 }), json!(["on", "on"])),
+        (
+            json!({ "batch_reads": "on", "profile_notes": "off" }),
+            json!(["on", "on", "off"]),
+        ),
+        (json!({ "holdout_share": 0.2 }), json!(["on", "on", "off"])),
     ] {
         r.api("/argus/api/settings", &patch);
         assert_eq!(shown(&r), then, "{patch}");
@@ -5842,6 +5847,7 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
         json!({ "working_map": "sometimes" }),
         json!({ "batch_reads": true }),
         json!({ "holdout_share": 0.5, "batch_reads": "" }),
+        json!({ "holdout_share": 0.5, "profile_notes": "yes" }),
     ] {
         let (status, _, answer) = r.post(
             "/argus/api/settings",
@@ -5850,8 +5856,10 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
         );
         assert_eq!(status, 400, "{patch}");
         let answer = String::from_utf8(answer).unwrap();
-        let takes = if patch["working_map"].is_null() {
+        let takes = if !patch["batch_reads"].is_null() {
             r#"batch_reads: expected \"off\", \"trial\" or \"on\", got"#
+        } else if !patch["profile_notes"].is_null() {
+            r#"profile_notes: expected \"off\", \"shadow\", \"trial\" or \"on\", got"#
         } else {
             r#"working_map: expected \"off\", \"shadow\", \"trial\" or \"on\", got"#
         };
@@ -5863,7 +5871,7 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
         "a refused change changes nothing"
     );
     let r = r.restarted(&cfg, |_| {});
-    assert_eq!(shown(&r), json!(["on", "on"]), "kept in the file");
+    assert_eq!(shown(&r), json!(["on", "on", "off"]), "kept in the file");
 
     // A word this version does not know costs no other setting.
     let file = cfg.data_dir.join("daemon.json");
@@ -5871,9 +5879,10 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
     let mut saved: Value = serde_json::from_str(&text).unwrap();
     saved["settings"]["working_map"] = json!("half");
     saved["settings"]["batch_reads"] = json!(7);
+    saved["settings"]["profile_notes"] = json!("always");
     let r = r.restarted(&cfg, |_| std::fs::write(&file, saved.to_string()).unwrap());
     let status = r.json("/argus/api/status");
-    assert_eq!(shown(&r), json!(["shadow", "off"]));
+    assert_eq!(shown(&r), json!(["shadow", "off", "shadow"]));
     assert_eq!(
         (&status["settings"]["holdout_share"], &status["settings_error"]),
         (&json!(0.2), &Value::Null)
@@ -5882,8 +5891,9 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
     let settings = saved["settings"].as_object_mut().unwrap();
     settings.remove("working_map");
     settings.remove("batch_reads");
+    settings.remove("profile_notes");
     let r = r.restarted(&cfg, |_| std::fs::write(&file, saved.to_string()).unwrap());
-    assert_eq!(shown(&r), json!(["shadow", "off"]));
+    assert_eq!(shown(&r), json!(["shadow", "off", "shadow"]));
     assert_eq!(r.json("/argus/api/status")["settings_error"], Value::Null);
 }
 
@@ -6360,4 +6370,410 @@ fn a_record_from_before_the_notes_goes_on_with_its_bytes() {
             "{m}"
         );
     });
+}
+
+// ---- profiles: where the time goes -------------------------------------------------
+
+const MEASURED: &str = "## Measured: where the time goes";
+const TOO_SLOW: &str = "this is far too slow, make it faster";
+
+impl Running {
+    /// The answer to a request without a body, whatever its status.
+    fn answer(&self, method: &str, path: &str) -> (u16, Value) {
+        let request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.base));
+        let response = self.agent.run(request.body(()).unwrap()).unwrap();
+        let status = response.status().as_u16();
+        (
+            status,
+            serde_json::from_slice(&response.into_body().read_to_vec().unwrap()).unwrap(),
+        )
+    }
+
+    /// Import a profile of the fixture: `insert` samples in `insert_order`,
+    /// 60 in `create_order`.
+    fn import_profile(&self, title: &str, insert: usize) -> Value {
+        let (file, root) = (
+            self.dir.path().join(format!("{title}.folded")),
+            self.repo.to_string_lossy(),
+        );
+        let stacks = format!(
+            "create_order ({root}/orders_api/routes.py:13);insert_order ({root}/orders_api/repo.py:16) {insert}\n\
+             create_order ({root}/orders_api/routes.py:14) 60\n"
+        );
+        std::fs::write(&file, stacks).unwrap();
+        let body = json!({ "path": file.to_string_lossy(), "repo": root, "title": title });
+        self.api("/argus/api/profiles/import", &body)
+    }
+
+    /// `path` of the profiles' API, for the fixture.
+    fn profiles(&self, path: &str) -> Value {
+        self.json(&format!(
+            "/argus/api/profiles{path}?repo={}",
+            self.repo.to_string_lossy()
+        ))
+    }
+}
+
+#[test]
+fn a_profile_is_imported_listed_drawn_shown_and_deleted() {
+    let r = start();
+    r.add_repo();
+    assert_eq!(r.profiles("")["profiles"], json!([]));
+    let none = r.profiles("/hot");
+    assert_eq!(
+        (&none["text"], &none["reason"], &none["reason_key"]),
+        (
+            &Value::Null,
+            &json!("There is no profile of this folder."),
+            &json!("no_profile")
+        )
+    );
+
+    let imported = r.import_profile("the import", 240);
+    let profile = &imported["profile"];
+    assert_eq!(
+        json!([
+            profile["title"],
+            profile["samples"],
+            profile["own_share"],
+            profile["tied_share"],
+            profile["time_of_file"]
+        ]),
+        json!(["the import", 300, 1.0, 1.0, true])
+    );
+    assert_eq!(imported["dropped"], 0);
+    let text = imported["hot"]["text"].as_str().unwrap();
+    assert!(text.starts_with(MEASURED), "{text}");
+    for line in [
+        "1. orders_api/repo.py:13-20 insert_order: 80%; hottest line 16: `cur.execute(`; reached from create_order",
+        "2. orders_api/routes.py:10-15 create_order: 20%; hottest line 14: `publish_order_created(order_id)`",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{text}");
+    }
+    assert_eq!(
+        json!([
+            imported["hot"]["profile_notes"],
+            imported["hot"]["packs"],
+            imported["hot"]["reason"]
+        ]),
+        json!(["shadow", true, null])
+    );
+
+    // The same text by its id, and for the folder, under both addresses.
+    let id = profile["id"].as_str().unwrap();
+    assert_eq!(r.profiles(&format!("/{id}/hot")), imported["hot"]);
+    assert_eq!(r.profiles("/hot"), imported["hot"]);
+    assert_eq!(r.json(&format!("/lge/api/profiles/{id}/hot")), imported["hot"]);
+    let mut head = profile.clone();
+    head["repo"] = json!(r.repo.to_string_lossy());
+    assert_eq!(r.profiles("")["profiles"], json!([head]));
+    assert_eq!(r.json("/lge/api/profiles")["profiles"], json!([head]));
+    let inside = format!("/argus/api/profiles?repo={}/orders_api", r.repo.to_string_lossy());
+    assert_eq!(r.json(&inside)["profiles"], json!([head]));
+    let (status, refused) = r.answer("GET", "/argus/api/profiles?repo=/etc");
+    assert!(
+        status == 400 && refused["error"].as_str().unwrap().contains("outside the folders"),
+        "{refused}"
+    );
+
+    // The tree, with the functions as they are now.
+    let file = r.repo.join("orders_api/repo.py");
+    let code = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, code.replace("RETURNING id", "RETURNING order_id")).unwrap();
+    let drawn = r.json(&format!("/argus/api/profiles/{id}?width=1000"));
+    let functions = drawn["functions"].as_array().unwrap();
+    let named: Vec<Value> = drawn["boxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            json!([
+                functions[b["function"].as_u64().unwrap() as usize]["name"],
+                b["depth"],
+                b["x"],
+                b["width"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            json!(["(all)", 0, 0.0, 1000.0]),
+            json!(["create_order", 1, 0.0, 1000.0]),
+            json!(["insert_order", 2, 0.0, 800.0])
+        ],
+        "{drawn}"
+    );
+    let state = |name: &str| {
+        let all = drawn["symbols"].as_array().unwrap();
+        all.iter().find(|s| s["name"] == name).unwrap()["change"].clone()
+    };
+    assert_eq!(
+        (state("insert_order"), state("create_order")),
+        (json!("changed"), json!("same"))
+    );
+    let hot = r.profiles(&format!("/{id}/hot"));
+    assert_eq!((&hot["text"], &hot["reason_key"]), (&Value::Null, &json!("changed")));
+    std::fs::write(&file, code).unwrap();
+
+    // Kept over a restart, deleted once.
+    let delete = format!("/argus/api/profiles/{id}");
+    assert_eq!(r.answer("DELETE", &delete), (200, json!({ "deleted": true })));
+    assert_eq!(r.answer("DELETE", &delete), (200, json!({ "deleted": false })));
+    assert_eq!(r.answer("GET", &delete).0, 400);
+    assert_eq!(r.profiles("")["profiles"], json!([]));
+}
+
+#[test]
+fn only_this_computer_gives_profiles_and_only_from_whole_paths() {
+    let r = start();
+    r.add_repo();
+    let id = r.import_profile("the import", 240)["profile"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let file = r.dir.path().join("the import.folded").to_string_lossy().into_owned();
+    let repo = r.repo.to_string_lossy().into_owned();
+    let import = |body: Value, headers: &[(&str, &str)]| {
+        let mut all = vec![("content-type", "application/json")];
+        all.extend_from_slice(headers);
+        let (status, _, answer) = r.post("/argus/api/profiles/import", body.to_string().as_bytes(), &all);
+        let answer: Value = serde_json::from_slice(&answer).unwrap_or_default();
+        (status, answer["error"].as_str().unwrap_or_default().to_string())
+    };
+    let whole = json!({ "path": file, "repo": repo });
+    assert_eq!(import(whole.clone(), &[("origin", "https://evil.example")]).0, 403);
+    for (body, error) in [
+        (json!({ "repo": repo }), "`path` is required"),
+        (json!({ "path": file }), "`repo` is required"),
+        (
+            json!({ "path": "the import.folded", "repo": repo }),
+            "`path` must be absolute",
+        ),
+        (
+            json!({ "path": file, "repo": "work/shop" }),
+            "`repo` must be an absolute path",
+        ),
+        (
+            json!({ "path": file, "repo": format!("{repo}/gone") }),
+            "does not exist",
+        ),
+        (json!({ "path": repo, "repo": repo }), "is not a file"),
+        (
+            json!({ "path": file, "repo": r.dir.path().join("data") }),
+            "outside the folders",
+        ),
+        // Argus has no graph of it and it is no repository: nothing to tie to.
+        (
+            json!({ "path": file, "repo": r.repo.parent().unwrap() }),
+            "is not a git repository",
+        ),
+    ] {
+        let (status, said) = import(body.clone(), &[]);
+        assert!(status == 400 && said.contains(error), "{body}: {status} {said}");
+    }
+    let delete = ureq::http::Request::builder()
+        .method("DELETE")
+        .uri(format!("{}/argus/api/profiles/{id}", r.base))
+        .header("origin", "https://evil.example");
+    assert_eq!(r.agent.run(delete.body(()).unwrap()).unwrap().status().as_u16(), 403);
+    assert_eq!(r.profiles("")["profiles"].as_array().unwrap().len(), 1);
+    // Nothing records: there is no such route.
+    assert_eq!(import(whole, &[]).0, 200);
+    for path in [
+        "/argus/api/profiles/record",
+        "/argus/api/profiles/run",
+        "/argus/api/profiles",
+    ] {
+        let (status, _, answer) = r.post(path, br#"{"command":"ls"}"#, &[("content-type", "application/json")]);
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(
+            status == 400 && answer.contains("no such endpoint"),
+            "{path}: {status} {answer}"
+        );
+    }
+}
+
+#[test]
+fn in_shadow_a_profile_is_counted_and_the_request_goes_out_byte_for_byte() {
+    for (settings, notes) in [
+        (json!({}), json!([1, 0, 1])),
+        (json!({ "profile_notes": "off" }), json!([0, 0, 0])),
+        (json!({ "profile_notes": "on", "holdout_share": 1.0 }), json!([1, 0, 1])),
+        (
+            json!({ "profile_notes": "on", "inject_context": false }),
+            json!([0, 0, 0]),
+        ),
+        // The arm of an `argus ab` run with the features off.
+        (
+            json!({ "profile_notes": "on", "inject_context": false, "shorten_outputs": false, "enhance_prompts": false, "ab_arm": "off" }),
+            json!([0, 0, 0]),
+        ),
+    ] {
+        let (r, cfg) = with_notes(provider(), &settings);
+        r.add_repo();
+        r.import_profile("the import", 240);
+        let items = [at(&r.repo), user(TOO_SLOW)];
+        let raw = serde_json::to_vec(&asking("conv-p", &items)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(r.post("/v1/responses", &raw, &CODEX).0, 200);
+            assert!(
+                r.last().3 == raw,
+                "{settings}: {}",
+                String::from_utf8_lossy(&r.last().3)
+            );
+        }
+        let counted = |n: &Value| json!([n["asked"], n["added"], n["would_add"]]);
+        let status = r.json("/argus/api/status");
+        let shown = &status["profile_notes"];
+        // A run of `argus ab` is no session of a person.
+        let live = settings["ab_arm"].is_null();
+        assert_eq!(
+            counted(shown),
+            if live { notes.clone() } else { json!([0, 0, 0]) },
+            "{settings}"
+        );
+        if settings == json!({}) {
+            let tokens = r.profiles("/hot")["tokens"].clone();
+            assert_eq!(shown["tokens_would_add"], tokens);
+            assert_eq!(
+                shown["headline"],
+                json!(format!(
+                    "1 of 1 message about speed would have got a text of {tokens} tokens on average. Nothing was sent."
+                ))
+            );
+            assert!(
+                shown["detail"].as_str().unwrap().starts_with("Reading took "),
+                "{shown}"
+            );
+        }
+        r.restarted(&cfg, |store| {
+            assert_eq!(
+                counted(&monitor_of(store, "conv-p")["profile_notes"]),
+                notes,
+                "{settings}"
+            );
+        });
+    }
+}
+
+#[test]
+fn a_text_of_a_profile_keeps_its_bytes_after_a_restart_a_deletion_and_a_change() {
+    let (r, cfg) = with_notes(provider(), &json!({ "profile_notes": "on" }));
+    r.add_repo();
+    let id = r.import_profile("the import", 240)["profile"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let text = r.profiles("/hot")["text"].as_str().unwrap().to_string();
+    let mut items = vec![at(&r.repo), user(TOO_SLOW)];
+    let first = r.forwarded(&asking("conv-p", &items), &[]);
+    assert_eq!(
+        (first.len(), says(&first, &text)),
+        (3, 1),
+        "the very text that is shown"
+    );
+
+    assert_eq!(
+        r.answer("DELETE", &format!("/argus/api/profiles/{id}")).1["deleted"],
+        true
+    );
+    let file = r.repo.join("orders_api/repo.py");
+    let code = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, code.replace("RETURNING id", "RETURNING order_id")).unwrap();
+    items.extend(shell("p1", "ls", "a"));
+    let second = r.forwarded(&asking("conv-p", &items), &[]);
+    assert_extends(&second, &first);
+    let r = r.restarted(&cfg, |_| {});
+    items.extend(shell("p2", "ls", "b"));
+    let third = r.forwarded(&asking("conv-p", &items), &[]);
+    assert_extends(&third, &second);
+    assert_eq!((third.len(), breaks(&r).0), (second.len() + 2, 0));
+    // The folder has none any more.
+    let other = [at(&r.repo), user(TOO_SLOW)];
+    r.wait_ready();
+    assert_eq!(r.forwarded(&asking("conv-q", &other), &[]), other);
+    let shown = r.json("/argus/api/status")["profile_notes"].clone();
+    assert_eq!(
+        json!([shown["asked"], shown["added"], shown["silent"]]),
+        json!([2, 1, { "no_profile": 1 }])
+    );
+}
+
+#[test]
+fn a_profile_is_kept_over_a_restart_and_too_old_after_a_month() {
+    let (r, cfg) = with_notes(provider(), &json!({ "profile_notes": "on" }));
+    r.add_repo();
+    r.import_profile("the import", 240);
+    let (list, hot) = (r.profiles(""), r.profiles("/hot"));
+    let r = r.restarted(&cfg, |_| {});
+    r.wait_ready();
+    assert_eq!((r.profiles(""), r.profiles("/hot")), (list, hot));
+    r.serving.daemon.advance_clock(32 * 86_400);
+    let hot = r.profiles("/hot");
+    assert_eq!(
+        hot["reason"],
+        "The profile was recorded more than 32 days ago; one older than 30 days is not used."
+    );
+    let items = [at(&r.repo), user(TOO_SLOW)];
+    assert_eq!(r.forwarded(&asking("conv-p", &items), &[]), items);
+}
+
+/// The folder of code is in a git repository that starts above the folders the
+/// daemon may read: nothing from up there is read or shown.
+#[test]
+fn a_profile_shows_nothing_from_above_the_allowed_folders() {
+    let mut inside = None;
+    let r = start_tuned(
+        provider(),
+        |_| {},
+        |cfg| {
+            let above = cfg.workspaces[0].clone();
+            let folder = above.join("allowed/shop");
+            std::fs::create_dir_all(above.join(".git")).unwrap();
+            std::fs::create_dir_all(folder.join(".git")).unwrap();
+            std::fs::create_dir_all(above.join("allowed/plain")).unwrap();
+            std::fs::write(above.join("above.py"), "def above():\n    return 'from above'\n").unwrap();
+            std::fs::write(folder.join("app.py"), "def app():\n    return 'from inside'\n").unwrap();
+            cfg.workspaces = vec![above.join("allowed").canonicalize().unwrap()];
+            inside = Some((above.canonicalize().unwrap(), cfg.workspaces[0].clone()));
+        },
+    );
+    let (above, allowed) = inside.unwrap();
+    let file = above.join("up.folded");
+    std::fs::write(&file, format!("above ({}/above.py:2) 300\n", above.display())).unwrap();
+    let import = |repo: &Path| {
+        let body = json!({ "path": file.to_string_lossy(), "repo": repo.to_string_lossy() });
+        let headers = [("content-type", "application/json")];
+        let (status, _, answer) = r.post("/argus/api/profiles/import", body.to_string().as_bytes(), &headers);
+        (status, String::from_utf8(answer).unwrap())
+    };
+    let (status, answer) = import(&allowed.join("plain"));
+    assert_eq!(status, 400, "{answer}");
+    assert!(answer.contains("plain is not a git repository"), "{answer}");
+    let (status, answer) = import(&allowed.join("shop"));
+    assert_eq!(status, 200, "{answer}");
+    assert!(!answer.contains("from above"), "{answer}");
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["profile"]["own_share"], 0.0, "{answer}");
+}
+
+/// The template of a request holds words the person did not type.
+#[test]
+fn only_the_words_a_person_typed_make_a_message_one_about_speed() {
+    let r = as_installed(provider());
+    r.add_repo();
+    r.import_profile("the import", 240);
+    r.api("/argus/api/settings", &json!({ "profile_notes": "on" }));
+    for (i, (typed, asked)) in [("add a test for the orders", 0), (TOO_SLOW, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let sent = r.forwarded(&asking(&format!("conv-{i}"), &[at(&r.repo), user(typed)]), &[]);
+        assert!(enhanced(&sent[1], typed), "{}", text_of(&sent[1]));
+        assert_eq!(says(&sent, MEASURED), asked, "{typed}");
+        assert_eq!(r.json("/argus/api/status")["profile_notes"]["asked"], asked, "{typed}");
+    }
 }

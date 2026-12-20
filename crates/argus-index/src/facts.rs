@@ -1,8 +1,9 @@
 //! Helpers shared by the language extractors: table names in SQL text, string
 //! templates, URL shapes, route joining and fact records.
 
+use argus_core::schema::last_part;
 use argus_core::{stable_id, FactSite};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // SQL
@@ -10,24 +11,50 @@ use std::collections::HashSet;
 
 /// Table names in `sql` and whether the statement writes them.
 ///
-/// Understands `SELECT ... FROM t`, `JOIN t`, `INSERT INTO t`, `UPDATE t SET` and
-/// `DELETE FROM t`, in any letter case. A schema-qualified name keeps only the
-/// table, a quoted name loses its quotes, and names of common table expressions
-/// are left out. Text counts as SQL only when a statement keyword starts it (or
-/// follows a semicolon), so a sentence that merely contains "from" gives nothing.
+/// Understands `SELECT ... FROM t`, `JOIN t`, `INSERT INTO t`, `UPDATE t SET`,
+/// `DELETE FROM t`, `MERGE INTO t USING u` and `TRUNCATE t`, in any letter case.
+/// An alias stands for its table (`UPDATE o SET ... FROM orders o`). A name keeps
+/// the schema that is written in front of it and loses its quotes, and names of
+/// common table expressions are left out. Text counts as SQL only when it starts
+/// with a statement (or with a command such as `BEGIN;` in front of one) and each
+/// statement has the shape of one, so a sentence that merely contains "from" gives
+/// nothing.
 ///
 /// The result is in order of first appearance, without duplicates.
 pub fn sql_tables(sql: &str) -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = Vec::new();
+    let whole = table_uses(sql).into_iter().filter(|u| !is_hole(&u.name));
+    whole.map(|u| (u.name, u.write)).collect()
+}
+
+/// A table that SQL text names.
+#[derive(Debug, Clone, PartialEq)]
+struct TableUse {
+    name: String,
+    write: bool,
+    /// False when a common table expression the text does not show may have this
+    /// name: `WITH {cte} SELECT * FROM recent`; and when the schema in front of
+    /// it is a variable: `FROM {schema}.orders`.
+    known: bool,
+}
+
+fn table_uses(sql: &str) -> Vec<TableUse> {
+    let mut out: Vec<TableUse> = Vec::new();
     if !may_be_sql(sql) {
         return out;
     }
     let toks = tokenize(sql);
-    for statement in toks.split(|t| *t == Tok::Semi) {
-        for found in scan_statement(statement) {
-            if !out.contains(&found) {
-                out.push(found);
-            }
+    let mut statements = toks.split(|t| *t == Tok::Semi).peekable();
+    // "To start again: DELETE FROM a; DELETE FROM b" is a text about SQL.
+    if !statements.peek().is_some_and(|first| starts_like_sql(first)) {
+        return out;
+    }
+    for found in statements.flat_map(scan_statement) {
+        match out
+            .iter_mut()
+            .find(|u| (&u.name, u.write) == (&found.name, found.write))
+        {
+            Some(u) => u.known |= found.known,
+            None => out.push(found),
         }
     }
     out
@@ -36,7 +63,8 @@ pub fn sql_tables(sql: &str) -> Vec<(String, bool)> {
 /// Cheap test that keeps ordinary strings away from the tokenizer.
 fn may_be_sql(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    ["from", "into", "update"].iter().any(|k| lower.contains(k))
+    let words = ["from", "into", "update", "delete", "insert", "truncate", "merge"];
+    words.iter().any(|k| lower.contains(k))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +77,10 @@ enum Tok {
     Open,
     Close,
     Semi,
+    /// The end of a sentence: a `.` with a space and a capital letter after it.
+    Stop,
+    /// `*`
+    Star,
     /// Operators, numbers, string literals and placeholders: never a name.
     Other,
 }
@@ -95,11 +127,9 @@ fn tokenize(sql: &str) -> Vec<Tok> {
                 i += 1;
             }
         } else if c.is_alphabetic() || c == '_' {
-            let start = i;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$') {
-                i += 1;
-            }
-            toks.push(Tok::Word(chars[start..i].iter().collect()));
+            let (word, end) = read_word(&chars, i);
+            toks.push(Tok::Word(word));
+            i = end;
         } else if c.is_ascii_digit() {
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '.' || chars[i] == '_') {
                 i += 1;
@@ -107,17 +137,67 @@ fn tokenize(sql: &str) -> Vec<Tok> {
             toks.push(Tok::Other);
         } else {
             toks.push(match c {
+                '.' if ends_sentence(&chars, i) => Tok::Stop,
                 '.' => Tok::Dot,
                 ',' => Tok::Comma,
                 '(' => Tok::Open,
                 ')' => Tok::Close,
                 ';' => Tok::Semi,
+                '*' => Tok::Star,
                 _ => Tok::Other,
             });
             i += 1;
         }
     }
     toks
+}
+
+/// The word that starts at `start`, and the index after it. One with a
+/// placeholder in it (`events_%s`, `events{}`) is only a part of a name: it gets
+/// the mark of an interpolation, as `events_{year}` in an f-string has it.
+fn read_word(chars: &[char], start: usize) -> (String, usize) {
+    let mut end = start;
+    let mut is_whole = true;
+    loop {
+        while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_' || chars[end] == '$') {
+            end += 1;
+        }
+        let word: String = chars[start..end].iter().collect();
+        match placeholder_end(chars, end) {
+            Some(after) if !(is_whole && is_keyword(&word)) => (end, is_whole) = (after, false),
+            _ if is_whole => return (word, end),
+            _ => return (format!("{HOLE_PREFIX}{word}"), end),
+        }
+    }
+}
+
+/// The most characters of a placeholder: `%(customer_name)s`, `{part:04d}`.
+const PLACEHOLDER_CHARS: usize = 80;
+
+/// The index after the placeholder at `at`: `%s`, `%05d`, `%(name)s`, `{}`,
+/// `{name}`. `a%2` and `a % b` have none.
+fn placeholder_end(chars: &[char], at: usize) -> Option<usize> {
+    let rest = &chars[at.min(chars.len())..];
+    let rest = &rest[..rest.len().min(PLACEHOLDER_CHARS)];
+    let length = match rest.first()? {
+        '{' => rest.iter().position(|c| *c == '}')? + 1,
+        '%' => {
+            let name = match rest.get(1)? {
+                '(' => rest.iter().position(|c| *c == ')')? + 1,
+                _ => 1,
+            };
+            let kind = rest[name..].iter().position(|c| !"0123456789.-+#$".contains(*c))?;
+            rest[name + kind].is_ascii_alphabetic().then_some(name + kind + 1)?
+        }
+        _ => return None,
+    };
+    Some(at + length)
+}
+
+fn ends_sentence(chars: &[char], dot: usize) -> bool {
+    let mut after = chars[dot + 1..].iter();
+    after.next().is_some_and(|c| c.is_whitespace())
+        && after.find(|c| !c.is_whitespace()).is_some_and(|c| c.is_uppercase())
 }
 
 fn starts_with_digit(s: &str) -> bool {
@@ -214,7 +294,52 @@ const PROSE: &[&str] = &[
     "each", "which",
 ];
 
-const STATEMENT_START: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "REPLACE"];
+const STATEMENT_START: &[&str] = &[
+    "SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "REPLACE", "MERGE", "TRUNCATE",
+];
+
+/// What a script can start with before the first statement that names a table.
+const COMMAND_START: &[&str] = &[
+    "ALTER",
+    "ANALYZE",
+    "ATTACH",
+    "BEGIN",
+    "CALL",
+    "COMMENT",
+    "COMMIT",
+    "COPY",
+    "CREATE",
+    "DECLARE",
+    "DETACH",
+    "DO",
+    "DROP",
+    "EXEC",
+    "EXECUTE",
+    "EXPLAIN",
+    "GRANT",
+    "LOAD",
+    "LOCK",
+    "PRAGMA",
+    "REFRESH",
+    "REINDEX",
+    "RELEASE",
+    "RESET",
+    "REVOKE",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "SET",
+    "SHOW",
+    "START",
+    "USE",
+    "VACUUM",
+    "VALUES",
+];
+
+/// Words that no table, column or alias is called in SQL written by hand, so a
+/// text in lower case that has one is a sentence.
+const SENTENCE_WORDS: &[&str] = &[
+    "the", "this", "that", "these", "those", "your", "our", "their", "its", "you", "which",
+];
 
 fn is_word(tok: Option<&Tok>, word: &str) -> bool {
     matches!(tok, Some(Tok::Word(w)) if w.eq_ignore_ascii_case(word))
@@ -228,67 +353,144 @@ fn is_keyword(word: &str) -> bool {
     KEYWORDS.iter().any(|k| word.eq_ignore_ascii_case(k))
 }
 
-/// True when the token at `i`, the first one inside a parenthesis, begins a
-/// statement: `(SELECT`, `(WITH`, the body of a data-modifying CTE, or a nested `((`.
-fn opens_query(toks: &[Tok], i: usize) -> bool {
-    matches!(toks.get(i), Some(Tok::Open))
-        || is_any_word(toks.get(i), &["SELECT", "WITH", "INSERT", "UPDATE", "DELETE"])
+/// The parentheses of a statement, looked at once: what is asked about one of
+/// them later costs nothing, however deep they stand in each other.
+struct Parentheses {
+    /// For each `(` the index of its `)`, or the last index when it is missing.
+    closes: Vec<usize>,
+    /// For each `(` the first `UNION` that stands in it and in none inside.
+    unions: Vec<Option<usize>>,
+    /// For each token the first one from there on that is no `(`.
+    behind: Vec<usize>,
 }
 
-/// Index of the `)` that closes the `(` at `open`, or the last index when it is missing.
-fn matching_close(toks: &[Tok], open: usize) -> usize {
-    let mut depth = 0usize;
-    for (i, t) in toks.iter().enumerate().skip(open) {
-        match t {
-            Tok::Open => depth += 1,
-            Tok::Close => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return i;
-                }
-            }
-            _ => {}
-        }
-    }
-    toks.len().saturating_sub(1)
-}
-
-/// Lower-cased names defined by `WITH name AS (...)`, with or without a column list.
-fn cte_names(toks: &[Tok]) -> HashSet<String> {
-    let mut names = HashSet::new();
-    if !toks.iter().any(|t| is_word(Some(t), "WITH")) {
-        return names;
-    }
-    for (i, tok) in toks.iter().enumerate() {
-        let name = match tok {
-            Tok::Word(w) if !is_keyword(w) => w,
-            Tok::Quoted(q) => q,
-            _ => continue,
+impl Parentheses {
+    fn of(toks: &[Tok]) -> Parentheses {
+        let last = toks.len().saturating_sub(1);
+        let mut found = Parentheses {
+            closes: vec![last; toks.len()],
+            unions: vec![None; toks.len()],
+            behind: (0..toks.len()).collect(),
         };
-        let mut j = i + 1;
-        if matches!(toks.get(j), Some(Tok::Open)) {
-            j = matching_close(toks, j) + 1;
+        let mut open: Vec<usize> = Vec::new();
+        for (i, t) in toks.iter().enumerate() {
+            match t {
+                Tok::Open => open.push(i),
+                Tok::Close => {
+                    if let Some(at) = open.pop() {
+                        found.closes[at] = i;
+                    }
+                }
+                Tok::Word(_) if is_word(Some(t), "UNION") => {
+                    if let Some(at) = open.last() {
+                        found.unions[*at].get_or_insert(i);
+                    }
+                }
+                _ => {}
+            }
         }
-        if !is_word(toks.get(j), "AS") {
-            continue;
+        for i in (0..last).rev() {
+            if toks[i] == Tok::Open {
+                found.behind[i] = found.behind[i + 1];
+            }
         }
-        j += 1;
-        if is_word(toks.get(j), "NOT") {
+        found
+    }
+}
+
+/// One `name AS (...)` of a `WITH`.
+struct Definition {
+    /// In small letters.
+    name: String,
+    /// The parentheses of its body.
+    open: usize,
+    close: usize,
+    /// Where the part that can read the name itself starts.
+    union: Option<usize>,
+    /// Written with `RECURSIVE`: every name of the `WITH` holds in every body.
+    recursive: bool,
+}
+
+/// What the `WITH` clauses of a statement define.
+#[derive(Default)]
+struct With {
+    definitions: Vec<Definition>,
+    /// For the index of each `WITH` the places of its definitions.
+    clauses: HashMap<usize, std::ops::Range<usize>>,
+    /// A variable or a placeholder stands for one or more definitions, so a name
+    /// that is read can be one of theirs.
+    open: bool,
+}
+
+impl With {
+    fn of(toks: &[Tok], parentheses: &Parentheses) -> With {
+        let mut with = With::default();
+        for (i, tok) in toks.iter().enumerate() {
+            if is_word(Some(tok), "WITH") {
+                let first = with.definitions.len();
+                with.read(toks, parentheses, i + 1);
+                with.clauses.insert(i, first..with.definitions.len());
+            }
+        }
+        with
+    }
+
+    /// Reads `name [(columns)] AS [[NOT] MATERIALIZED] (...)`, separated by commas,
+    /// from `j` on. Stops at what is none, which includes the other uses of the
+    /// word (`WITH ORDINALITY`, `timestamp with time zone`).
+    fn read(&mut self, toks: &[Tok], parentheses: &Parentheses, mut j: usize) {
+        let recursive = is_word(toks.get(j), "RECURSIVE");
+        if recursive {
             j += 1;
         }
-        if is_word(toks.get(j), "MATERIALIZED") {
-            j += 1;
-        }
-        let body = matches!(toks.get(j), Some(Tok::Open))
-            && is_any_word(
-                toks.get(j + 1),
-                &["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "VALUES"],
-            );
-        if body {
-            names.insert(name.to_lowercase());
+        loop {
+            let name = match toks.get(j) {
+                Some(Tok::Word(w)) if !is_keyword(w) => w,
+                Some(Tok::Quoted(q)) => q,
+                // `WITH {cte}` as text for `str.format`, `WITH %s`.
+                Some(Tok::Other) => return self.open = true,
+                _ => return,
+            };
+            let Some(open) = definition_body(toks, parentheses, j + 1) else {
+                self.open |= is_hole(name);
+                return;
+            };
+            let close = parentheses.closes[open];
+            self.definitions.push(Definition {
+                name: name.to_lowercase(),
+                open,
+                close,
+                union: parentheses.unions[open],
+                recursive,
+            });
+            match toks.get(close + 1) {
+                Some(Tok::Comma) => j = close + 2,
+                // `WITH a AS (...) {more} SELECT`
+                Some(Tok::Word(w)) if is_hole(w) => return self.open = true,
+                Some(Tok::Other) => return self.open = true,
+                _ => return,
+            }
         }
     }
-    names
+}
+
+/// The index of the parenthesis around the body in `[(columns)] AS [[NOT]
+/// MATERIALIZED] (...)` at `j`, or `None` when that is not what stands there.
+fn definition_body(toks: &[Tok], parentheses: &Parentheses, mut j: usize) -> Option<usize> {
+    if matches!(toks.get(j), Some(Tok::Open)) {
+        j = parentheses.closes[j] + 1;
+    }
+    if !is_word(toks.get(j), "AS") {
+        return None;
+    }
+    j += 1;
+    if is_word(toks.get(j), "NOT") {
+        j += 1;
+    }
+    if is_word(toks.get(j), "MATERIALIZED") {
+        j += 1;
+    }
+    matches!(toks.get(j), Some(Tok::Open)).then_some(j)
 }
 
 /// One open parenthesis.
@@ -299,25 +501,126 @@ struct Frame {
     /// The parenthesis stands where a table is expected, so a comma after it
     /// continues the table list. Holds whether that list is written.
     list: Option<bool>,
+    /// A statement of its own is inside.
+    statement: bool,
+    /// The scan is behind a `JOIN` or in its condition, so a comma is followed by
+    /// one more table: `FROM a JOIN b ON a.id = b.id, c`.
+    joined: bool,
+    /// The definitions of `WITH` that hold until it closes.
+    defined: Vec<usize>,
+}
+
+/// What an `UPDATE` or a `DELETE` changes, and the tables it names beside.
+#[derive(Default)]
+struct Statement {
+    /// Names without a schema and without an alias, as places in [`Scan::found`]:
+    /// each can be the alias of a table that is named later
+    /// (`UPDATE o SET ... FROM orders o`).
+    targets: Vec<Target>,
+    /// What the tables of the statement are called in it, in small letters, with
+    /// the place in [`Scan::found`]; `None` for a subquery.
+    names: Vec<(String, Option<usize>)>,
+    /// `UPDATE a JOIN b ... SET`: the assignments say which of them is changed.
+    several: bool,
+}
+
+struct Target {
+    found: usize,
+    /// `DELETE o FROM ...`: it must be one of the tables behind `FROM`.
+    listed: bool,
+}
+
+/// A table that was found, and whether it stays one.
+struct Found {
+    used: TableUse,
+    /// The token of its name.
+    at: usize,
+    is_left_out: bool,
 }
 
 struct Scan<'t> {
     toks: &'t [Tok],
-    ctes: HashSet<String>,
+    parentheses: Parentheses,
+    with: With,
+    /// Name -> the definitions of it that hold where the scan is, the innermost
+    /// last.
+    defined: HashMap<String, Vec<usize>>,
     stack: Vec<Frame>,
-    found: Vec<(String, bool)>,
+    statements: Vec<Statement>,
+    found: Vec<Found>,
     prose: bool,
 }
 
-fn scan_statement(toks: &[Tok]) -> Vec<(String, bool)> {
+/// What a name without a schema means where it stands.
+enum Meaning {
+    Table,
+    /// The part of the query that this definition makes.
+    Part(usize),
+    /// The databases do not agree: `WITH a AS (SELECT * FROM b), b AS (...)`.
+    Either,
+}
+
+/// True for a table in which a database product keeps what it knows about itself
+/// (`sqlite_master`, `information_schema.columns`): no table of the repository.
+/// `name` is in small letters.
+fn is_of_product(name: &str) -> bool {
+    const SCHEMAS: [&str; 5] = ["information_schema", "mysql", "performance_schema", "pg_catalog", "sys"];
+    // Those of PostgreSQL that are mostly written without `pg_catalog`.
+    const CATALOG: [&str; 18] = [
+        "pg_attribute",
+        "pg_class",
+        "pg_constraint",
+        "pg_database",
+        "pg_enum",
+        "pg_extension",
+        "pg_index",
+        "pg_indexes",
+        "pg_locks",
+        "pg_namespace",
+        "pg_policies",
+        "pg_proc",
+        "pg_roles",
+        "pg_settings",
+        "pg_tables",
+        "pg_trigger",
+        "pg_type",
+        "pg_views",
+    ];
+    match name.rsplit_once('.') {
+        Some((schema, _)) if SCHEMAS.contains(&schema) => true,
+        // `main.sqlite_schema`; SQLite lets nobody else use the start of the name.
+        Some((_, table)) => table.starts_with("sqlite_"),
+        None => name.starts_with("sqlite_") || name.starts_with("pg_stat_") || CATALOG.contains(&name),
+    }
+}
+
+/// A name as written where a table stands.
+struct TableName {
+    /// With its schema, when one is written.
+    name: String,
+    quoted: bool,
+    /// Written with its schema, which no common table expression has.
+    qualified: bool,
+    /// The schema is a variable, so `name` is without it.
+    in_unknown_schema: bool,
+}
+
+fn scan_statement(toks: &[Tok]) -> Vec<TableUse> {
     let first = toks.iter().position(|t| *t != Tok::Open).unwrap_or(toks.len());
-    if !is_any_word(toks.get(first), STATEMENT_START) || is_sentence(toks) {
+    let inside = &toks[first..];
+    // A `TRUNCATE` is read to its end, so nothing in it can be a sentence.
+    let is_truncate = is_word(inside.first(), "TRUNCATE");
+    if !has_statement_shape(inside) || !is_truncate && (is_sentence(toks) || is_text(inside)) {
         return Vec::new();
     }
+    let parentheses = Parentheses::of(toks);
     let mut scan = Scan {
         toks,
-        ctes: cte_names(toks),
+        with: With::of(toks, &parentheses),
+        parentheses,
+        defined: HashMap::new(),
         stack: Vec::new(),
+        statements: Vec::new(),
         found: Vec::new(),
         prose: false,
     };
@@ -325,7 +628,241 @@ fn scan_statement(toks: &[Tok]) -> Vec<(String, bool)> {
     if scan.prose {
         return Vec::new();
     }
-    scan.found
+    let found = scan.found.into_iter().filter(|f| !f.is_left_out);
+    found.map(|f| f.used).collect()
+}
+
+/// True when the first statement of a text starts with a word of SQL, or is
+/// nothing but a variable (`{setup}; SELECT ...`).
+fn starts_like_sql(toks: &[Tok]) -> bool {
+    let first = toks.iter().position(|t| *t != Tok::Open);
+    match first.map(|i| &toks[i]) {
+        None => true,
+        Some(Tok::Word(w)) if is_hole(w) => toks.len() == 1,
+        word => is_any_word(word, STATEMENT_START) || is_any_word(word, COMMAND_START),
+    }
+}
+
+/// Words between `INSERT` or `REPLACE` and the table.
+const INSERT_MODIFIERS: &[&str] = &[
+    "OR",
+    "REPLACE",
+    "IGNORE",
+    "ABORT",
+    "FAIL",
+    "ROLLBACK",
+    "LOW_PRIORITY",
+    "DELAYED",
+    "HIGH_PRIORITY",
+];
+
+/// Words between `UPDATE` and the table.
+const UPDATE_MODIFIERS: &[&str] = &[
+    "OR",
+    "REPLACE",
+    "IGNORE",
+    "ABORT",
+    "FAIL",
+    "ROLLBACK",
+    "LOW_PRIORITY",
+    "ONLY",
+];
+
+/// Words between `DELETE` and `FROM` or the table.
+const DELETE_MODIFIERS: &[&str] = &["LOW_PRIORITY", "QUICK", "IGNORE"];
+
+/// What can follow the tables of `UPDATE` when there are several.
+const JOIN_WORDS: &[&str] = &["JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "NATURAL", "STRAIGHT_JOIN"];
+
+/// The words that a list of joined tables ends with.
+const ENDS_JOIN: &[&str] = &[
+    "CONNECT",
+    "EXCEPT",
+    "FETCH",
+    "FOR",
+    "GROUP",
+    "HAVING",
+    "INTERSECT",
+    "LIMIT",
+    "OFFSET",
+    "OPTION",
+    "ORDER",
+    "OUTPUT",
+    "QUALIFY",
+    "RETURNING",
+    "SELECT",
+    "SET",
+    "SETTINGS",
+    "START",
+    "UNION",
+    "VALUES",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+];
+
+/// The index after the words of `modifiers` and a `TOP (10)` at `j`.
+fn skip_modifiers(toks: &[Tok], mut j: usize, modifiers: &[&str]) -> usize {
+    while is_any_word(toks.get(j), modifiers) {
+        j += 1;
+    }
+    if is_word(toks.get(j), "TOP") {
+        let close = || toks[j..].iter().position(|t| *t == Tok::Close);
+        j = match toks.get(j + 1) {
+            Some(Tok::Open) => j + close().map_or(0, |n| n + 1),
+            Some(Tok::Other) => j + 2,
+            _ => return j,
+        };
+        if is_word(toks.get(j), "PERCENT") {
+            j += 1;
+        }
+    }
+    j
+}
+
+/// The index after the name at `j`, with the schema in front of it.
+fn name_end(toks: &[Tok], mut j: usize) -> Option<usize> {
+    let is_name = |t: Option<&Tok>| match t {
+        Some(Tok::Word(w)) => !is_keyword(w),
+        Some(Tok::Quoted(q)) => !q.is_empty(),
+        _ => false,
+    };
+    if !is_name(toks.get(j)) {
+        return None;
+    }
+    while matches!(toks.get(j + 1), Some(Tok::Dot)) && matches!(toks.get(j + 2), Some(Tok::Word(_) | Tok::Quoted(_))) {
+        j += 2;
+    }
+    Some(j + 1)
+}
+
+/// True for `orders (id) VALUES`, `orders SELECT` and their like at `j`, the
+/// form of `INSERT` without `INTO`.
+fn is_insert_without_into(toks: &[Tok], j: usize) -> bool {
+    let Some(mut end) = name_end(toks, j) else {
+        return false;
+    };
+    if matches!(toks.get(end), Some(Tok::Open)) {
+        // Names of columns only, so there is no parenthesis in it.
+        let length = toks[end..].iter().position(|t| *t == Tok::Close);
+        end += length.map_or(0, |n| n + 1);
+    }
+    is_any_word(
+        toks.get(end),
+        &["VALUES", "SELECT", "DEFAULT", "OUTPUT", "EXEC", "EXECUTE"],
+    )
+}
+
+/// True for `orders WHERE`, `orders o WHERE` and `orders OUTPUT` at `j`, the
+/// form of `DELETE` without `FROM`.
+fn is_delete_without_from(toks: &[Tok], j: usize) -> bool {
+    let ends = |j: usize| is_any_word(toks.get(j), &["WHERE", "OUTPUT"]);
+    name_end(toks, j).is_some_and(|end| ends(end) || matches!(toks.get(end), Some(Tok::Word(_))) && ends(end + 1))
+}
+
+/// True when what follows the first keyword is what follows it in SQL:
+/// `INSERT INTO`, `UPDATE name SET`, `DELETE FROM`, `WITH name AS (`. A `SELECT`
+/// needs nothing more, because a table is only read from its `FROM`.
+fn has_statement_shape(toks: &[Tok]) -> bool {
+    let Some(Tok::Word(keyword)) = toks.first() else {
+        return false;
+    };
+    // "insert coins" and "delete orders" are read by people. A keyword in capitals,
+    // or a value, a placeholder or an operator somewhere, tells SQL apart.
+    let is_marked = || is_upper(keyword) || toks.contains(&Tok::Other);
+    match keyword.to_ascii_uppercase().as_str() {
+        "SELECT" => true,
+        "INSERT" | "REPLACE" => {
+            let j = skip_modifiers(toks, 1, INSERT_MODIFIERS);
+            is_word(toks.get(j), "INTO") || is_marked() && is_insert_without_into(toks, j)
+        }
+        // The table can be a placeholder, have an alias, or be one of a join.
+        "UPDATE" => toks[1..]
+            .iter()
+            .take(UPDATE_TARGET_TOKENS)
+            .any(|t| is_word(Some(t), "SET") || is_any_word(Some(t), JOIN_WORDS)),
+        // Some databases have `DELETE o FROM orders o`; "delete rows from orders" is
+        // a sentence. A keyword in capitals tells the two apart.
+        "DELETE" => {
+            let j = skip_modifiers(toks, 1, DELETE_MODIFIERS);
+            is_word(toks.get(j), "FROM") || is_upper(keyword) || is_marked() && is_delete_without_from(toks, j)
+        }
+        "MERGE" => ["USING", "ON", "WHEN", "MATCHED", "THEN"]
+            .iter()
+            .all(|word| toks.iter().any(|t| is_word(Some(t), word))),
+        "TRUNCATE" => {
+            let is_table = is_word(toks.get(1), "TABLE");
+            (is_table || is_upper(keyword)) && truncated(toks, if is_table { 2 } else { 1 }).is_some()
+        }
+        "WITH" => {
+            let name = if is_word(toks.get(1), "RECURSIVE") { 2 } else { 1 };
+            let variable = match toks.get(name) {
+                Some(Tok::Word(w)) => is_hole(w),
+                other => matches!(other, Some(Tok::Other)),
+            };
+            variable || definition_body(toks, &Parentheses::of(toks), name + 1).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Where the names of the tables of a `TRUNCATE` start, from `j` on. `None` when
+/// anything follows them that is not a part of one.
+fn truncated(toks: &[Tok], mut j: usize) -> Option<Vec<usize>> {
+    const ENDS: &[&str] = &[
+        "RESTART",
+        "CONTINUE",
+        "CASCADE",
+        "RESTRICT",
+        "WITH",
+        "DROP",
+        "REUSE",
+        "PARTITION",
+    ];
+    let mut starts = Vec::new();
+    loop {
+        if is_word(toks.get(j), "ONLY") {
+            j += 1;
+        }
+        starts.push(j);
+        j = match toks.get(j) {
+            Some(Tok::Other) => j + 1,
+            _ => name_end(toks, j)?,
+        };
+        if matches!(toks.get(j), Some(Tok::Star)) {
+            j += 1;
+        }
+        match toks.get(j) {
+            Some(Tok::Comma) => j += 1,
+            None => return Some(starts),
+            end => return is_any_word(end, ENDS).then_some(starts),
+        }
+    }
+}
+
+/// The most tokens between `UPDATE` and `SET`: `only db.schema.orders as o`.
+const UPDATE_TARGET_TOKENS: usize = 9;
+
+fn is_upper(word: &str) -> bool {
+    word.chars().all(char::is_uppercase)
+}
+
+/// A text of more than one sentence, or one in lower case with a word that SQL
+/// does not have, or with three words in a row that are no SQL ("rows you want"):
+/// a column and its alias are two.
+fn is_text(toks: &[Tok]) -> bool {
+    if toks.contains(&Tok::Stop) {
+        return true;
+    }
+    if matches!(toks.first(), Some(Tok::Word(w)) if is_upper(w)) {
+        return false;
+    }
+    let plain = |t: &Tok| match t {
+        Tok::Word(w) => !is_keyword(w) && !is_hole(w) && !is_any_word(Some(t), &["AT", "TIME", "ZONE", "NULLS"]),
+        _ => false,
+    };
+    toks.iter().any(|t| is_any_word(Some(t), SENTENCE_WORDS))
+        || toks[1..].windows(3).any(|three| three.iter().all(plain))
 }
 
 /// "Delete from cart" on a button reads like SQL. A sentence is told apart by
@@ -346,78 +883,399 @@ fn is_sentence(toks: &[Tok]) -> bool {
 impl Scan<'_> {
     fn run(&mut self) {
         let toks = self.toks;
+        self.open(true, None, true);
         let mut i = 0;
         while i < toks.len() {
             i = match &toks[i] {
                 Tok::Open => {
-                    self.stack.push(Frame {
-                        query: opens_query(toks, i + 1),
-                        list: None,
-                    });
+                    let query = self.opens_query(i + 1);
+                    self.open(query, None, query);
                     i + 1
                 }
                 Tok::Close => self.close(i + 1),
+                Tok::Comma if self.stack.last().is_some_and(|f| f.joined) => self.table_list(i + 1, false),
+                // `JOIN b ON a.id = b.id {order}, b.name`: the list of tables can end in it.
+                Tok::Word(w) if is_hole(w) => {
+                    if let Some(frame) = self.stack.last_mut() {
+                        frame.joined = false;
+                    }
+                    i + 1
+                }
                 Tok::Word(w) if self.in_query() => self.keyword(&w.to_ascii_uppercase(), i),
                 _ => i + 1,
             };
         }
+        while self.leave().is_some() {}
+    }
+
+    /// True when the token at `i`, the first one inside a parenthesis, begins a
+    /// statement: `(SELECT`, `(WITH`, the body of a data-modifying CTE, with any
+    /// number of parentheses around it.
+    fn opens_query(&self, i: usize) -> bool {
+        let first = self.parentheses.behind.get(i).and_then(|i| self.toks.get(*i));
+        is_any_word(first, &["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"])
     }
 
     fn in_query(&self) -> bool {
-        self.stack.last().is_none_or(|f| f.query)
+        self.stack.last().is_some_and(|f| f.query)
+    }
+
+    fn open(&mut self, query: bool, list: Option<bool>, statement: bool) {
+        if statement {
+            self.statements.push(Statement::default());
+        }
+        self.stack.push(Frame {
+            query,
+            list,
+            statement,
+            joined: false,
+            defined: Vec::new(),
+        });
+    }
+
+    /// Ends what holds only inside the innermost parenthesis.
+    fn leave(&mut self) -> Option<Frame> {
+        let frame = self.stack.pop()?;
+        for definition in &frame.defined {
+            if let Some(of_name) = self.defined.get_mut(&self.with.definitions[*definition].name) {
+                of_name.pop();
+            }
+        }
+        if frame.statement {
+            self.settle();
+            self.statements.pop();
+        }
+        Some(frame)
     }
 
     /// Handles the keyword at `i` and returns the index to continue from.
     fn keyword(&mut self, kw: &str, i: usize) -> usize {
         let prev = i.checked_sub(1).and_then(|p| self.toks.get(p));
+        if let Some(frame) = self.stack.last_mut() {
+            match kw {
+                "JOIN" => frame.joined = true,
+                _ if ENDS_JOIN.contains(&kw) => frame.joined = false,
+                _ => {}
+            }
+        }
         match kw {
-            "FROM" if is_word(prev, "DELETE") => self.table_ref(i + 1, true),
+            "WITH" => self.define(i),
             // `a IS DISTINCT FROM b` compares two values.
             "FROM" if !is_word(prev, "DISTINCT") => self.table_list(i + 1, false),
-            "JOIN" => self.table_ref(i + 1, false),
-            "INTO" if self.is_insert(i) => self.table_ref(i + 1, true),
+            "JOIN" | "STRAIGHT_JOIN" => self.table_ref(i + 1, false),
+            "INSERT" | "REPLACE" => self.insert(i + 1),
             "UPDATE" => self.update(i + 1),
+            "DELETE" => self.delete(i + 1),
+            "MERGE" => self.merge(i + 1),
+            "TRUNCATE" => self.truncate(i + 1),
+            "SET" => self.assign(i + 1),
             _ => i + 1,
         }
     }
 
-    /// `INSERT INTO`, `REPLACE INTO`, `INSERT IGNORE INTO`, `INSERT OR REPLACE INTO`;
-    /// not `SELECT ... INTO`.
-    fn is_insert(&self, into: usize) -> bool {
-        let at = |back: usize| into.checked_sub(back).and_then(|p| self.toks.get(p));
-        is_any_word(at(1), &["INSERT", "REPLACE", "IGNORE"]) || (is_word(at(2), "OR") && is_word(at(3), "INSERT"))
+    /// Lets the names of the `WITH` at `i` hold from here to the end of the
+    /// parenthesis around it.
+    fn define(&mut self, i: usize) -> usize {
+        for definition in self.with.clauses.get(&i).cloned().unwrap_or(0..0) {
+            let name = self.with.definitions[definition].name.clone();
+            self.defined.entry(name).or_default().push(definition);
+            if let Some(frame) = self.stack.last_mut() {
+                frame.defined.push(definition);
+            }
+        }
+        i + 1
+    }
+
+    /// `INSERT INTO t`, `REPLACE INTO t`, `INSERT IGNORE INTO t`, `INSERT OR REPLACE
+    /// INTO t`, and SQL Server's `INSERT t (columns) VALUES`; not `SELECT ... INTO`
+    /// and not `replace(a, b, c)`.
+    fn insert(&mut self, start: usize) -> usize {
+        let mut j = skip_modifiers(self.toks, start, INSERT_MODIFIERS);
+        if is_word(self.toks.get(j), "INTO") {
+            j += 1;
+        } else if !is_insert_without_into(self.toks, j) {
+            return start;
+        }
+        let Some((table, end)) = self.qualified_name(j) else {
+            return j;
+        };
+        let meaning = self.meaning(&table, j);
+        if let Some(found) = self.add(table, j, true) {
+            // SQL Server alone can insert through a part of a query.
+            self.found[found].used.known &= matches!(meaning, Meaning::Table);
+        }
+        self.skip_alias(end)
     }
 
     /// `UPDATE t SET ...`. The `SET` is required: `ON CONFLICT DO UPDATE SET`,
     /// `SELECT ... FOR UPDATE` and "Update the docs" name no table.
     fn update(&mut self, start: usize) -> usize {
-        let mut j = start;
-        if is_word(self.toks.get(j), "ONLY") {
-            j += 1;
-        }
-        let Some((name, quoted, end)) = self.qualified_name(j) else {
+        let j = skip_modifiers(self.toks, start, UPDATE_MODIFIERS);
+        let Some((table, end)) = self.qualified_name(j) else {
             return start;
         };
-        let after = self.skip_alias(end);
-        if !is_any_word(self.toks.get(after), &["SET", "JOIN", "INNER", "LEFT"]) {
+        let (alias, after) = self.alias(end);
+        let after = self.behind_hole(after);
+        let next = self.toks.get(after);
+        let several = match next {
+            Some(Tok::Comma) => self.sets_soon(after),
+            _ => is_any_word(next, JOIN_WORDS),
+        };
+        if !several && !is_word(next, "SET") {
             return start;
         }
-        self.add(name, quoted, true);
-        after
+        self.target(table, j, alias, false);
+        if let Some(statement) = self.statements.last_mut() {
+            statement.several = several;
+        }
+        match next {
+            Some(Tok::Comma) => self.table_list(after + 1, false),
+            _ => after,
+        }
+    }
+
+    /// `UPDATE orders o, customers c SET` and not "Update orders, then ...".
+    fn sets_soon(&self, from: usize) -> bool {
+        let rest = self.toks[from..].iter().take(4 * UPDATE_TARGET_TOKENS);
+        rest.into_iter().any(|t| is_word(Some(t), "SET"))
+    }
+
+    /// `DELETE FROM t`, `DELETE FROM t USING u`, `DELETE o FROM orders o JOIN u`,
+    /// `DELETE t WHERE`.
+    fn delete(&mut self, start: usize) -> usize {
+        let mut j = skip_modifiers(self.toks, start, DELETE_MODIFIERS);
+        let has_from = is_word(self.toks.get(j), "FROM");
+        if has_from {
+            j += 1;
+            if matches!(self.toks.get(j), Some(Tok::Open)) {
+                return self.table_ref(j, true);
+            }
+        }
+        let mut targets = Vec::new();
+        loop {
+            if is_word(self.toks.get(j), "ONLY") {
+                j += 1;
+            }
+            let Some((table, mut end)) = self.qualified_name(j) else {
+                break;
+            };
+            // MySQL: `DELETE o.* FROM orders o`.
+            if matches!(self.toks.get(end), Some(Tok::Dot)) && matches!(self.toks.get(end + 1), Some(Tok::Star)) {
+                end += 2;
+            }
+            let (alias, after) = self.alias(end);
+            targets.push((table, j, alias));
+            j = after;
+            if !matches!(self.toks.get(j), Some(Tok::Comma)) {
+                break;
+            }
+            j += 1;
+        }
+        let is_listed = !has_from && is_word(self.toks.get(j), "FROM");
+        if targets.is_empty() || !has_from && !is_listed && !is_delete_without_from(self.toks, targets[0].1) {
+            return if has_from { j } else { start };
+        }
+        for (table, at, alias) in targets {
+            self.target(table, at, alias, is_listed);
+        }
+        match is_word(self.toks.get(j), "USING") {
+            true => self.table_list(j + 1, false),
+            false => j,
+        }
+    }
+
+    /// `MERGE INTO t AS a USING u AS b ON ... WHEN MATCHED THEN UPDATE SET ...`.
+    /// What it does to the table is a write, whatever follows.
+    fn merge(&mut self, start: usize) -> usize {
+        let mut j = skip_modifiers(self.toks, start, &["INTO", "ONLY"]);
+        if is_word(self.toks.get(j), "INTO") {
+            j += 1;
+        }
+        let Some((table, end)) = self.qualified_name(j) else {
+            return start;
+        };
+        let (alias, after) = self.alias(end);
+        let after = self.behind_hole(after);
+        if !is_word(self.toks.get(after), "USING") {
+            return start;
+        }
+        // Only a name that is a part of the query can stand for another table here.
+        let alias = alias.or_else(|| Some(table.name.to_lowercase()));
+        self.target(table, j, alias, false);
+        self.table_ref(after + 1, false)
+    }
+
+    /// `TRUNCATE [TABLE] a, b`: it takes the rows away, which is a write.
+    fn truncate(&mut self, start: usize) -> usize {
+        let is_table = is_word(self.toks.get(start), "TABLE");
+        let starts = truncated(self.toks, start + usize::from(is_table)).unwrap_or_default();
+        for at in starts {
+            if let Some((table, _)) = self.qualified_name(at) {
+                self.add(table, at, true);
+            }
+        }
+        start
+    }
+
+    /// Adds the table that a statement changes. `listed`: it is named once more
+    /// behind `FROM`.
+    fn target(&mut self, table: TableName, at: usize, alias: Option<String>, listed: bool) {
+        if let Meaning::Part(definition) = self.meaning(&table, at) {
+            return self.write_through(definition);
+        }
+        let can_be_alias = alias.is_none() && !table.qualified;
+        let name = alias.unwrap_or_else(|| last_part(&table.name).to_lowercase());
+        let Some(found) = self.add(table, at, true) else { return };
+        let Some(statement) = self.statements.last_mut() else {
+            return;
+        };
+        if can_be_alias {
+            statement.targets.push(Target { found, listed });
+        }
+        // `DELETE o FROM orders o`: the list behind `FROM` says what `o` is.
+        if !listed {
+            statement.names.push((name, Some(found)));
+        }
+    }
+
+    /// SQL Server changes a table through a part of the query that reads it
+    /// (`WITH d AS (SELECT ... FROM orders) DELETE FROM d`). Others look for a table
+    /// of that name, so this is never sure.
+    fn write_through(&mut self, definition: usize) {
+        let Definition { open, close, .. } = self.with.definitions[definition];
+        let is_inside = |f: &&Found| open < f.at && f.at < close && !f.used.write;
+        let mut inside = self.found.iter().filter(is_inside);
+        let Some(only) = inside
+            .next()
+            .filter(|first| inside.all(|f| f.used.name == first.used.name))
+        else {
+            return;
+        };
+        let (used, at) = (
+            TableUse {
+                name: only.used.name.clone(),
+                write: true,
+                known: false,
+            },
+            only.at,
+        );
+        self.found.push(Found {
+            used,
+            at,
+            is_left_out: false,
+        });
+    }
+
+    /// Finds out which tables an `UPDATE` of several changes, from the `SET` in
+    /// front of `start`: those in front of the columns.
+    fn assign(&mut self, start: usize) -> usize {
+        let Some(statement) = self.statements.last_mut().filter(|s| s.several) else {
+            return start;
+        };
+        statement.several = false;
+        let Some(first) = statement.names.first().and_then(|(_, found)| *found) else {
+            return start;
+        };
+        let names = std::mem::take(&mut statement.names);
+        let mut written: Vec<usize> = Vec::new();
+        let mut is_open = false;
+        for table in self.assigned(start) {
+            let of = table.and_then(|t| names.iter().find(|(name, _)| *name == t)?.1);
+            match of {
+                Some(found) => written.push(found),
+                None => is_open = true,
+            }
+        }
+        for (_, found) in &names {
+            if let Some(found) = found {
+                self.found[*found].used.write = written.contains(found);
+            }
+        }
+        // `UPDATE a JOIN b ... SET state = 1`: one of them has the column.
+        if is_open && !written.contains(&first) {
+            self.found[first].used.write = true;
+            self.found[first].used.known = false;
+        }
+        if let Some(statement) = self.statements.last_mut() {
+            statement.names = names;
+        }
+        start
+    }
+
+    /// The table in front of each column that is set from `j` on, in small
+    /// letters; `None` where none is written.
+    fn assigned(&self, mut j: usize) -> Vec<Option<String>> {
+        let mut tables = Vec::new();
+        let mut is_column = true;
+        while let Some(tok) = self.toks.get(j) {
+            match tok {
+                Tok::Close => break,
+                Tok::Open => j = self.parentheses.closes[j],
+                Tok::Comma => is_column = true,
+                Tok::Word(_) if is_any_word(Some(tok), &["WHERE", "ORDER", "LIMIT", "FROM", "RETURNING"]) => break,
+                Tok::Word(_) | Tok::Quoted(_) if is_column => {
+                    is_column = false;
+                    let Some((column, end)) = self.qualified_name(j) else {
+                        break;
+                    };
+                    let table = column.name.rsplit('.').nth(1);
+                    tables.push(table.map(str::to_lowercase));
+                    j = end;
+                    continue;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        tables
+    }
+
+    /// Gives each target of the statement that ends here the table it is the
+    /// alias of.
+    fn settle(&mut self) {
+        let Some(statement) = self.statements.last_mut() else {
+            return;
+        };
+        let targets = std::mem::take(&mut statement.targets);
+        let names = std::mem::take(&mut statement.names);
+        for Target { found: target, listed } in targets {
+            let name = self.found[target].used.name.to_lowercase();
+            let other = names.iter().find(|(n, found)| *n == name && *found != Some(target));
+            match other {
+                // The same table, named where its rows are chosen: no read of its own.
+                Some((_, Some(table))) => {
+                    let TableUse { name, known, .. } = self.found[*table].used.clone();
+                    self.found[target].used = TableUse {
+                        name,
+                        write: true,
+                        known,
+                    };
+                    self.found[*table].is_left_out = true;
+                }
+                // The alias of a subquery.
+                Some((_, None)) => self.found[target].is_left_out = true,
+                None => self.found[target].is_left_out |= listed,
+            }
+        }
     }
 
     /// After a `)`: a parenthesis in a table list may be followed by more tables.
     fn close(&mut self, after: usize) -> usize {
-        match self.stack.pop() {
-            Some(Frame { list: Some(write), .. }) => {
-                let j = self.skip_alias(after);
-                if matches!(self.toks.get(j), Some(Tok::Comma)) {
-                    self.table_list(j + 1, write)
-                } else {
-                    j
-                }
-            }
-            _ => after,
+        // A `)` without a `(`: what is behind it still belongs to the statement.
+        if self.stack.len() < 2 {
+            return after;
+        }
+        let Some(Frame { list: Some(write), .. }) = self.leave() else {
+            return after;
+        };
+        let (alias, j) = self.alias(after);
+        if let (Some(alias), Some(statement)) = (alias, self.statements.last_mut()) {
+            statement.names.push((alias, None));
+        }
+        if matches!(self.toks.get(j), Some(Tok::Comma)) {
+            self.table_list(j + 1, write)
+        } else {
+            j
         }
     }
 
@@ -435,78 +1293,190 @@ impl Scan<'_> {
     /// One table reference at `j`: a name with an optional alias, a subquery, a
     /// parenthesized join or a table function. Returns the index to continue from.
     fn table_ref(&mut self, mut j: usize, write: bool) -> usize {
-        while is_any_word(self.toks.get(j), &["ONLY", "LATERAL"]) {
-            j += 1;
-        }
-        if matches!(self.toks.get(j), Some(Tok::Open)) {
-            self.stack.push(Frame {
-                query: true,
-                list: Some(write),
-            });
-            if opens_query(self.toks, j + 1) {
-                return j + 1;
+        loop {
+            while is_any_word(self.toks.get(j), &["ONLY", "LATERAL"]) {
+                j += 1;
             }
-            return self.table_list(j + 1, write);
+            if !matches!(self.toks.get(j), Some(Tok::Open)) {
+                break;
+            }
+            let query = self.opens_query(j + 1);
+            self.open(true, Some(write), query);
+            j += 1;
+            if query {
+                return j;
+            }
         }
-        let Some((name, quoted, end)) = self.qualified_name(j) else {
+        let Some((table, end)) = self.qualified_name(j) else {
             return j;
         };
-        // Read from, a name with arguments is a table function such as
-        // `generate_series(1, 10)`. Written to, it is `INSERT INTO t (columns)`.
-        if !write && matches!(self.toks.get(end), Some(Tok::Open)) {
-            self.stack.push(Frame {
-                query: false,
-                list: Some(write),
-            });
+        // A name with arguments is a table function such as `generate_series(1, 10)`.
+        if matches!(self.toks.get(end), Some(Tok::Open)) {
+            self.open(false, Some(write), false);
             return end + 1;
         }
-        self.add(name, quoted, write);
-        self.skip_alias(end)
+        let name = last_part(&table.name).to_lowercase();
+        let found = match self.is_of_row(&table) {
+            true => None,
+            false => self.add(table, j, write),
+        };
+        let (alias, after) = self.alias(end);
+        if let Some(statement) = self.statements.last_mut() {
+            statement.names.push((alias.unwrap_or(name), found));
+        }
+        after
     }
 
-    /// `schema.table` at `j`: the last part, whether it was quoted, and the index after it.
-    fn qualified_name(&self, j: usize) -> Option<(String, bool, usize)> {
+    /// `FROM orders o, o.items`: a list kept in each row of `orders` (BigQuery,
+    /// Oracle), and no table `items` in a schema `o`.
+    fn is_of_row(&self, table: &TableName) -> bool {
+        let first = table.name.split_once('.').map(|(first, _)| first.to_lowercase());
+        let mut names = self.statements.iter().flat_map(|s| &s.names);
+        first.is_some_and(|first| names.any(|(name, _)| *name == first))
+    }
+
+    /// `schema.table` at `j`, and the index after it.
+    fn qualified_name(&self, j: usize) -> Option<(TableName, usize)> {
         let (mut name, mut quoted) = match self.toks.get(j)? {
             Tok::Word(w) if !is_keyword(w) => (w.clone(), false),
             Tok::Quoted(q) if !q.is_empty() => (q.clone(), true),
             _ => return None,
         };
         let mut end = j + 1;
+        let mut before: Vec<String> = Vec::new();
         while matches!(self.toks.get(end), Some(Tok::Dot)) {
+            let schema = name.clone();
             match self.toks.get(end + 1) {
                 Some(Tok::Word(w)) => (name, quoted) = (w.clone(), false),
                 Some(Tok::Quoted(q)) if !q.is_empty() => (name, quoted) = (q.clone(), true),
+                // `shop.%s`: the name itself is the placeholder.
+                Some(Tok::Other) => (name, quoted) = (HOLE_PREFIX.to_string(), false),
                 _ => break,
             }
+            before.push(schema);
             end += 2;
         }
-        Some((name, quoted, end))
+        let qualified = !before.is_empty();
+        let in_unknown_schema = before.iter().any(|part| is_hole(part));
+        // The whole name is a variable then, and its value says the schema.
+        if qualified && !in_unknown_schema && !is_hole(&name) {
+            before.push(name);
+            name = before.join(".");
+        }
+        Some((
+            TableName {
+                name,
+                quoted,
+                qualified,
+                in_unknown_schema,
+            },
+            end,
+        ))
     }
 
-    /// Skips `AS alias` or a bare alias.
-    fn skip_alias(&self, mut j: usize) -> usize {
-        if is_word(self.toks.get(j), "AS") {
+    fn skip_alias(&self, j: usize) -> usize {
+        self.alias(j).1
+    }
+
+    /// `AS alias` or a bare alias at `j` in small letters, when there is one, and
+    /// the index after it, after the names it gives to columns (`v (id, state)`)
+    /// and after the hint of SQL Server (`WITH (NOLOCK)`).
+    fn alias(&self, mut j: usize) -> (Option<String>, usize) {
+        let toks = self.toks;
+        let mut alias = None;
+        if is_word(toks.get(j), "AS") {
             j += 1;
         }
+        match toks.get(j) {
+            // `FROM orders {filter}`: as likely the rest of the statement as a name.
+            Some(Tok::Word(w)) if is_hole(w) && !is_word(toks.get(j - 1), "AS") => {}
+            Some(Tok::Word(w)) if !is_keyword(w) => alias = Some(w.to_lowercase()),
+            Some(Tok::Quoted(q)) => alias = Some(q.to_lowercase()),
+            _ => {}
+        }
+        if alias.is_some() {
+            j += 1;
+            if matches!(toks.get(j), Some(Tok::Open)) {
+                j = self.parentheses.closes[j] + 1;
+            }
+        }
+        if is_word(toks.get(j), "WITH") && matches!(toks.get(j + 1), Some(Tok::Open)) {
+            j = self.parentheses.closes[j + 1] + 1;
+        }
+        (alias, j)
+    }
+
+    /// The index after the placeholder at `j`, or `j` when there is none.
+    fn behind_hole(&self, j: usize) -> usize {
         match self.toks.get(j) {
-            Some(Tok::Word(w)) if !is_keyword(w) => j + 1,
-            Some(Tok::Quoted(_)) => j + 1,
+            Some(Tok::Word(w)) if is_hole(w) => j + 1,
             _ => j,
         }
     }
 
-    fn add(&mut self, name: String, quoted: bool, write: bool) {
+    /// What `table`, named at the token `at`, is there.
+    fn meaning(&self, table: &TableName, at: usize) -> Meaning {
+        if table.qualified {
+            return Meaning::Table;
+        }
+        let of_name = self.defined.get(&table.name.to_lowercase());
+        for &definition in of_name.into_iter().flatten().rev() {
+            let Definition {
+                open,
+                close,
+                union,
+                recursive,
+                ..
+            } = self.with.definitions[definition];
+            if recursive || at > close {
+                return Meaning::Part(definition);
+            }
+            // Behind it in the same `WITH`. SQLite lets the name hold here too.
+            if at < open {
+                return Meaning::Either;
+            }
+            // In its own body, where the part behind `UNION` reads what is there so
+            // far, also where nobody writes `RECURSIVE` (SQL Server). In front of
+            // it the name is that of the table, or of a part further out.
+            if union.is_some_and(|union| at > union) {
+                return Meaning::Part(definition);
+            }
+        }
+        Meaning::Table
+    }
+
+    /// Adds a table. Returns its place in [`Scan::found`], or `None` for what is
+    /// no table of the repository.
+    fn add(&mut self, table: TableName, at: usize, write: bool) -> Option<usize> {
+        let is_either = match self.meaning(&table, at) {
+            Meaning::Part(_) if !write => return None,
+            Meaning::Either => true,
+            Meaning::Part(_) | Meaning::Table => false,
+        };
+        let TableName {
+            name,
+            quoted,
+            qualified,
+            in_unknown_schema,
+        } = table;
         let lower = name.to_lowercase();
-        if self.ctes.contains(&lower) {
-            return;
-        }
-        if !quoted && PROSE.contains(&lower.as_str()) {
+        if !quoted && PROSE.contains(&last_part(&lower)) {
             self.prose = true;
-            return;
+            return None;
         }
-        if !self.found.iter().any(|(n, w)| *n == name && *w == write) {
-            self.found.push((name, write));
+        if is_of_product(&lower) {
+            return None;
         }
+        self.found.push(Found {
+            used: TableUse {
+                name,
+                write,
+                known: !in_unknown_schema && !is_either && (qualified || !self.with.open),
+            },
+            at,
+            is_left_out: false,
+        });
+        Some(self.found.len() - 1)
     }
 }
 
@@ -572,9 +1542,17 @@ pub(crate) struct SqlRef {
     pub write: bool,
     /// Index into the pieces of the interpolation that stands for the table name.
     pub hole: Option<usize>,
+    /// False when the text does not say which table this is: a variable holds its
+    /// schema, or a part of its `WITH`, which may define the name.
+    pub known: bool,
 }
 
 const HOLE_PREFIX: &str = "__argus_hole_";
+
+/// True for the word that stands for an interpolation, alone or with text around it.
+fn is_hole(word: &str) -> bool {
+    word.contains(HOLE_PREFIX)
+}
 
 /// Runs [`sql_tables`] over a string with interpolations. An interpolated value
 /// (`WHERE id = {order_id}`) does not matter; an interpolated table name is
@@ -589,7 +1567,12 @@ pub(crate) fn sql_refs(pieces: &[Piece]) -> Vec<SqlRef> {
         }
     }
     let mut out = Vec::new();
-    for (table, write) in sql_tables(&sql) {
+    for TableUse {
+        name: table,
+        write,
+        known,
+    } in table_uses(&sql)
+    {
         let hole = table
             .strip_prefix(HOLE_PREFIX)
             .and_then(|r| r.strip_suffix("__"))
@@ -599,26 +1582,31 @@ pub(crate) fn sql_refs(pieces: &[Piece]) -> Vec<SqlRef> {
                 table: String::new(),
                 write,
                 hole,
+                known,
             });
-        } else if !table.contains(HOLE_PREFIX) {
+        } else if !is_hole(&table) {
             out.push(SqlRef {
                 table,
                 write,
                 hole: None,
+                known,
             });
         }
     }
     out
 }
 
-/// The table in a name held by a constant (`"orders"`, `"public.orders"`), or
-/// `None` when the text is not a plain table name.
+/// The table in a name held by a constant (`"orders"`, `"auth.users"`), with its
+/// schema when one is written, or `None` when the text is not a plain table name.
 pub(crate) fn table_name(text: &str) -> Option<String> {
-    let last = text.trim().rsplit('.').next()?.trim_matches(|c| c == '"' || c == '`');
-    let ok = !last.is_empty()
-        && !starts_with_digit(last)
-        && last.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
-    ok.then(|| last.to_string())
+    let parts = text.trim().split('.').map(|part| {
+        let part = part.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'));
+        let is_name = !part.is_empty()
+            && !starts_with_digit(part)
+            && part.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+        is_name.then_some(part)
+    });
+    Some(parts.collect::<Option<Vec<&str>>>()?.join("."))
 }
 
 // ---------------------------------------------------------------------------
@@ -691,7 +1679,17 @@ pub(crate) fn fact_site(
         line: lines.0,
         end_line: lines.1,
         literal,
+        target: String::new(),
     }
+}
+
+/// [`fact_site`] about another symbol too (see `FactSite::target`).
+pub(crate) fn fact_about(target: &str, mut fact: FactSite) -> FactSite {
+    if !target.is_empty() {
+        fact.id = stable_id(&[&fact.id, target]);
+        fact.target = target.to_string();
+    }
+    fact
 }
 
 #[cfg(test)]
@@ -795,11 +1793,15 @@ mod tests {
     }
 
     #[test]
-    fn schema_qualified_names_keep_only_the_table() {
-        assert_eq!(tables("SELECT * FROM public.orders"), vec![t("orders", false)]);
+    fn a_name_keeps_the_schema_that_is_written() {
+        assert_eq!(tables("SELECT * FROM public.orders"), vec![t("public.orders", false)]);
         assert_eq!(
             tables("INSERT INTO shop.dbo.orders VALUES (1)"),
-            vec![t("orders", true)]
+            vec![t("shop.dbo.orders", true)]
+        );
+        assert_eq!(
+            tables("SELECT * FROM auth.users JOIN users ON true"),
+            vec![t("auth.users", false), t("users", false)]
         );
     }
 
@@ -808,10 +1810,15 @@ mod tests {
         assert_eq!(tables("SELECT * FROM \"Orders\""), vec![t("Orders", false)]);
         assert_eq!(
             tables("SELECT * FROM `shop`.`order items`"),
-            vec![t("order items", false)]
+            vec![t("shop.order items", false)]
         );
-        assert_eq!(tables("UPDATE [dbo].[Orders] SET total = 0"), vec![t("Orders", true)]);
-        assert_eq!(tables("DELETE FROM \"public\".\"the\""), vec![t("the", true)]);
+        assert_eq!(
+            tables("UPDATE [dbo].[Orders] SET total = 0"),
+            vec![t("dbo.Orders", true)]
+        );
+        assert_eq!(tables("DELETE FROM \"public\".\"the\""), vec![t("public.the", true)]);
+        // Also a schema does not make a sentence a statement.
+        assert_eq!(tables("SELECT one FROM app.the"), vec![]);
     }
 
     #[test]
@@ -879,6 +1886,317 @@ mod tests {
         assert_eq!(tables("SELECT * FROM \"{0}\" WHERE id = \"%s\""), vec![]);
     }
 
+    /// The tables of one statement as `w orders, r customers`; `?` behind one that
+    /// the text leaves open.
+    fn said(sql: &str) -> String {
+        let used = table_uses(sql).into_iter().filter(|u| !is_hole(&u.name));
+        let rows = used.map(|u| {
+            let (how, open) = (if u.write { "w" } else { "r" }, if u.known { "" } else { "?" });
+            format!("{how} {}{open}", u.name)
+        });
+        rows.collect::<Vec<_>>().join(", ")
+    }
+
+    #[test]
+    fn an_update_or_delete_of_an_alias_changes_the_table_behind_it() {
+        for (sql, wanted) in [
+            (
+                "UPDATE o SET o.state = 2 FROM orders o JOIN customers c ON c.id = o.id",
+                "w orders, r customers",
+            ),
+            (
+                "update o set state = 2 from customers as c, shop.orders as o where c.id = o.id",
+                "w shop.orders, r customers",
+            ),
+            ("UPDATE TOP (10) o SET state = 2 FROM orders o", "w orders"),
+            (
+                "UPDATE o WITH (ROWLOCK) SET state = 2 FROM [dbo].[orders] AS o WITH (NOLOCK), customers c",
+                "w dbo.orders, r customers",
+            ),
+            ("DELETE FROM o USING orders AS o WHERE o.id = 1", "w orders"),
+            (
+                "DELETE o FROM orders o JOIN customers c ON c.id = o.id",
+                "w orders, r customers",
+            ),
+            (
+                "DELETE FROM o FROM orders o JOIN customers c ON c.id = o.id",
+                "w orders, r customers",
+            ),
+            (
+                "DELETE o, c.* FROM orders o JOIN customers c ON c.id = o.id JOIN regions",
+                "w orders, w customers, r regions",
+            ),
+            // The table itself, with an alias of its own or without one.
+            ("UPDATE orders SET total = 1 FROM refunds r", "w orders, r refunds"),
+            (
+                "UPDATE orders AS o SET total = 1 FROM refunds o2",
+                "w orders, r refunds",
+            ),
+            (
+                "DELETE FROM orders o USING customers c WHERE c.id = o.id",
+                "w orders, r customers",
+            ),
+            (
+                "DELETE FROM orders WHERE id IN (SELECT o.id FROM archive orders)",
+                "w orders, r archive",
+            ),
+            // A second use of the table is a read, its own row is none.
+            (
+                "UPDATE o SET n = p.n FROM orders o JOIN orders p ON p.id = o.parent",
+                "w orders, r orders",
+            ),
+            ("UPDATE o SET n = 1 FROM (SELECT * FROM orders) o", "r orders"),
+        ] {
+            assert_eq!(said(sql), wanted, "{sql}");
+        }
+        // What the alias stands for can be a variable.
+        let pieces = [
+            Piece::Text("UPDATE o SET state = 2 FROM ".into()),
+            Piece::Hole("TABLE".into()),
+            Piece::Text(" o".into()),
+        ];
+        let refs = sql_refs(&pieces);
+        assert_eq!(refs.len(), 1);
+        assert_eq!((refs[0].hole, refs[0].write), (Some(1), true));
+    }
+
+    #[test]
+    fn the_columns_say_which_of_several_tables_an_update_changes() {
+        for (sql, wanted) in [
+            (
+                "UPDATE orders o JOIN customers c ON c.id = o.id SET o.state = 1",
+                "w orders, r customers",
+            ),
+            (
+                "UPDATE orders o JOIN customers c ON c.id = o.id SET c.state = 1",
+                "r orders, w customers",
+            ),
+            (
+                "UPDATE orders, customers c SET orders.state = (SELECT max(id) FROM x), c.n = 2 WHERE c.id = 1",
+                "w orders, w customers, r x",
+            ),
+            // One of the two has the column.
+            (
+                "UPDATE orders o INNER JOIN customers c ON c.id = o.id SET state = 1",
+                "w orders?, r customers",
+            ),
+        ] {
+            assert_eq!(said(sql), wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn every_statement_that_changes_rows_is_a_write() {
+        for (sql, wanted) in [
+            (
+                "MERGE INTO orders AS t USING customers AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET state = 1 \
+                 WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id) WHEN NOT MATCHED BY SOURCE THEN DELETE",
+                "w orders, r customers",
+            ),
+            (
+                "merge shop.orders with (holdlock) using (select id from customers) s on s.id = orders.id \
+                 when matched then delete",
+                "w shop.orders, r customers",
+            ),
+            ("TRUNCATE orders", "w orders"),
+            (
+                "truncate table only orders, shop.customers restart identity cascade",
+                "w orders, w shop.customers",
+            ),
+            ("DELETE orders WHERE id = 1", "w orders"),
+            ("delete shop.orders where id = @id", "w shop.orders"),
+            ("INSERT orders (id) VALUES (1)", "w orders"),
+            (
+                "insert orders select id from customers where id > 3",
+                "w orders, r customers",
+            ),
+            (
+                "INSERT TOP (5) INTO orders SELECT id FROM customers",
+                "w orders, r customers",
+            ),
+            ("UPDATE OR IGNORE orders SET id = 1", "w orders"),
+            (
+                "DELETE FROM orders USING customers, regions r WHERE customers.id = orders.id",
+                "w orders, r customers, r regions",
+            ),
+        ] {
+            assert_eq!(said(sql), wanted, "{sql}");
+        }
+        for text in [
+            "delete orders",
+            "DELETE orders",
+            "insert coins",
+            "Truncate table rows that are too long",
+            "truncate orders",
+            "TRUNCATE the text",
+            "merge orders using the new rule",
+            "Merge into main using squash, on green, when matched",
+            "SELECT replace(name, 'a', 'b'), truncate(total, 2) FROM orders",
+        ] {
+            let wanted = if text.contains("FROM orders") { "r orders" } else { "" };
+            assert_eq!(said(text), wanted, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_query_hides_a_table_only_where_its_name_holds() {
+        for (sql, wanted) in [
+            // SQLite says of this one that it reads both.
+            (
+                "SELECT * FROM orders WHERE id IN (WITH orders AS (SELECT id FROM raw_orders) SELECT id FROM orders)",
+                "r orders, r raw_orders",
+            ),
+            (
+                "SELECT * FROM (WITH orders AS (SELECT id FROM raw_orders) SELECT id FROM orders) x JOIN orders ON true",
+                "r raw_orders, r orders",
+            ),
+            ("WITH orders AS (SELECT * FROM orders WHERE open) SELECT * FROM orders", "r orders"),
+            (
+                "WITH a AS (SELECT * FROM b), b AS (SELECT 1) SELECT * FROM a JOIN b ON true",
+                "r b?",
+            ),
+            ("WITH RECURSIVE a AS (SELECT * FROM b), b AS (SELECT 1) SELECT * FROM a", ""),
+            // SQL Server has no word `RECURSIVE`: what reads the name stands behind `UNION`.
+            (
+                "WITH tree AS (SELECT id FROM nodes UNION ALL SELECT n.id FROM nodes n JOIN tree t ON t.id = n.up) \
+                 SELECT * FROM tree",
+                "r nodes",
+            ),
+            (
+                "WITH a AS (WITH a AS (SELECT 1 FROM t) SELECT * FROM a) SELECT * FROM a",
+                "r t",
+            ),
+            // An `INSERT` and a name with a schema are about the table.
+            ("WITH orders AS (SELECT 1) INSERT INTO orders SELECT * FROM orders", "w orders?"),
+            // SQL Server deletes the rows of `orders` here.
+            (
+                "WITH d AS (SELECT id, row_number() OVER (PARTITION BY n ORDER BY id) AS at FROM orders) DELETE FROM d WHERE at > 1",
+                "r orders, w orders?",
+            ),
+            (
+                "WITH d AS (SELECT a.id FROM orders a JOIN customers c ON true) UPDATE d SET id = 1",
+                "r orders, r customers",
+            ),
+        ] {
+            assert_eq!(said(sql), wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn joins_in_parentheses_are_read_however_deep_they_stand() {
+        assert_eq!(
+            said("SELECT * FROM ((orders o JOIN customers c ON c.id = o.id) JOIN regions r ON true), vips"),
+            "r orders, r customers, r regions, r vips"
+        );
+        assert_eq!(
+            said("SELECT * FROM ((SELECT id FROM orders) UNION (SELECT id FROM customers)) x, vips v (id), regions"),
+            "r orders, r customers, r vips, r regions"
+        );
+        let deep = format!("SELECT * FROM {}orders{}", "(".repeat(50_000), ")".repeat(50_000));
+        assert_eq!(said(&deep), "r orders");
+        let deep = format!(
+            "{}SELECT * FROM orders",
+            "SELECT * FROM (WITH orders AS (".repeat(20_000)
+        );
+        assert_eq!(said(&deep), "r orders");
+    }
+
+    #[test]
+    fn a_comma_behind_the_condition_of_a_join_is_followed_by_a_table() {
+        for (sql, wanted) in [
+            (
+                "SELECT a, b FROM orders o JOIN customers c ON c.id = o.id, regions r WHERE r.id IN (1, 2) ORDER BY a, b",
+                "r orders, r customers, r regions",
+            ),
+            (
+                "SELECT * FROM (orders o JOIN customers c ON f(c.id, 1) = o.id, regions) ORDER BY a, b",
+                "r orders, r customers, r regions",
+            ),
+            (
+                "SELECT a FROM orders JOIN customers ON true UNION SELECT b, c FROM regions GROUP BY b, c",
+                "r orders, r customers, r regions",
+            ),
+            ("INSERT INTO orders SELECT * FROM vips ON CONFLICT (id) DO UPDATE SET a = 1, b = 2", "w orders, r vips"),
+            ("SELECT 1 FROM orders JOIN customers, regions", "r orders, r customers, r regions"),
+            ("SELECT 1 FROM orders) JOIN customers ON true, regions", "r orders, r customers, r regions"),
+        ] {
+            assert_eq!(said(sql), wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_name_behind_an_alias_is_no_table() {
+        for (sql, wanted) in [
+            ("SELECT * FROM orders o, o.items i, i.parts", "r orders"),
+            ("SELECT * FROM shop.orders, orders.items", "r shop.orders"),
+            ("SELECT * FROM orders o CROSS JOIN o.items", "r orders"),
+            ("SELECT * FROM (SELECT * FROM orders) n, n.items", "r orders"),
+            (
+                "SELECT * FROM orders O WHERE EXISTS (SELECT 1 FROM o.items)",
+                "r orders",
+            ),
+            (
+                "SELECT * FROM orders o, shop.items i, s.o",
+                "r orders, r shop.items, r s.o",
+            ),
+        ] {
+            assert_eq!(said(sql), wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn behind_a_placeholder_a_comma_is_not_followed_by_a_table_for_certain() {
+        let names = |before: &str, behind: &str| {
+            let pieces = [
+                Piece::Text(before.to_string()),
+                Piece::Hole(String::new()),
+                Piece::Text(behind.to_string()),
+            ];
+            let found = sql_refs(&pieces).into_iter();
+            let said = found.map(|r| format!("{} {}", if r.write { "w" } else { "r" }, r.table));
+            said.collect::<Vec<String>>().join(", ")
+        };
+        assert_eq!(
+            names("SELECT a FROM orders JOIN vips ON x = y ", ", name"),
+            "r orders, r vips"
+        );
+        assert_eq!(names("SELECT a FROM orders JOIN vips ", ", name"), "r orders, r vips");
+        assert_eq!(names("SELECT a FROM orders ", ", name"), "r orders");
+        assert_eq!(names("SELECT a FROM orders AS ", ", vips"), "r orders, r vips");
+        assert_eq!(
+            names("SELECT a FROM orders ", " JOIN vips ON x = y"),
+            "r orders, r vips"
+        );
+        assert_eq!(names("UPDATE orders ", " SET a = 1"), "w orders");
+        assert_eq!(names("DELETE FROM orders ", ""), "w orders");
+        assert_eq!(
+            names("MERGE INTO orders ", " USING vips ON x = y WHEN MATCHED THEN DELETE"),
+            "w orders, r vips"
+        );
+        assert_eq!(names("INSERT INTO orders ", " SELECT * FROM vips"), "w orders, r vips");
+    }
+
+    #[test]
+    fn a_name_with_a_placeholder_in_it_is_no_table() {
+        for sql in [
+            "SELECT * FROM events%s",
+            "SELECT * FROM events_%(part)s WHERE id = 1",
+            "DELETE FROM events{}",
+            "INSERT INTO events_{0}_old VALUES (1)",
+            "UPDATE events_{part:04d} SET id = 1",
+            "SELECT * FROM shop.events%05d",
+            "SELECT * FROM shop.%s",
+            "SELECT * FROM shop.{}",
+            "TRUNCATE events%s",
+        ] {
+            assert_eq!(said(sql), "", "{sql}");
+            assert_eq!(tables(sql), vec![], "{sql}");
+        }
+        assert_eq!(said("SELECT a%b, a%2 FROM events WHERE id=%s LIMIT%s"), "r events");
+        assert_eq!(said("SELECT * FROM events {where} ORDER BY id"), "r events");
+        assert_eq!(said("SELECT * FROM events, {a}, %s"), "r events");
+    }
+
     #[test]
     fn prose_is_not_sql() {
         for text in [
@@ -909,6 +2227,130 @@ mod tests {
     }
 
     #[test]
+    fn a_help_text_is_not_sql() {
+        for text in [
+            // The description of an HTTP route: "tags ... from other".
+            "Update mutable fields on a document without re-processing its content.\n\n\
+             **Tags** (`tags`): replaces the set. Use it to keep memories apart from other sessions.",
+            "Update the status, then read it back from orders (or customers)",
+            "Select the rows you want from orders, one per line",
+            "select which plan to use from options (see below)",
+            "Delete everything, or only the rows from orders",
+            "Insert a row for each item (id, name) and read it from orders",
+            "With tags set, results come only from documents (see below)",
+            "Replace (or add) a value; it is read from settings",
+            // Commands quoted in an error message.
+            "Cannot change the extension: the tables hold data. You must either:\n\
+             1. Re-embed all data: DELETE FROM public.units; DELETE FROM public.learnings; then restart",
+            "SELECT reads rows. It takes them FROM orders",
+        ] {
+            assert_eq!(tables(text), vec![], "{text}");
+        }
+    }
+
+    #[test]
+    fn every_shape_of_a_statement_is_still_read() {
+        for (sql, wanted) in [
+            (
+                "UPDATE shop.orders o SET total = 1 FROM refunds r",
+                vec![t("shop.orders", true), t("refunds", false)],
+            ),
+            (
+                "update only orders set total = 1 where id in (select id from vips)",
+                vec![t("orders", true), t("vips", false)],
+            ),
+            (
+                "UPDATE %s SET total = r.total FROM refunds r",
+                vec![t("refunds", false)],
+            ),
+            (
+                "UPDATE orders o JOIN refunds r ON r.id = o.id SET o.total = 0",
+                vec![t("orders", true), t("refunds", false)],
+            ),
+            ("INSERT IGNORE INTO orders (id) VALUES (1)", vec![t("orders", true)]),
+            ("insert or ignore into orders select 1", vec![t("orders", true)]),
+            ("REPLACE INTO orders VALUES (1)", vec![t("orders", true)]),
+            (
+                "select created at time zone 'utc' as day from orders",
+                vec![t("orders", false)],
+            ),
+            (
+                "BEGIN; CREATE TEMP TABLE x (id int); INSERT INTO orders SELECT id FROM x; COMMIT",
+                vec![t("orders", true), t("x", false)],
+            ),
+            (
+                "WITH RECURSIVE tree (id) AS (SELECT id FROM nodes UNION ALL SELECT id FROM tree) SELECT * FROM tree",
+                vec![t("nodes", false)],
+            ),
+            ("SELECT * FROM orders.", vec![t("orders", false)]),
+            (
+                "SELECT name FROM sqlite_master JOIN orders ON name = kind",
+                vec![t("orders", false)],
+            ),
+            (
+                "SELECT 1 FROM information_schema.columns, pg_class, main.sqlite_schema, pg_stat_activity, pg_notes",
+                vec![t("pg_notes", false)],
+            ),
+        ] {
+            assert_eq!(tables(sql), wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_qualified_name_is_the_table_a_common_table_expression_is_called_after() {
+        assert_eq!(
+            tables("WITH orders AS (SELECT * FROM public.orders WHERE open) SELECT * FROM orders"),
+            vec![t("public.orders", false)]
+        );
+    }
+
+    /// The tables of a template written with `{x}` for a hole, and whether the
+    /// text says by itself that they are tables.
+    fn known(template: &str) -> Vec<(String, bool)> {
+        let mut pieces = Vec::new();
+        for (i, part) in template.split(['{', '}']).enumerate() {
+            if i % 2 == 0 {
+                push_text(&mut pieces, part);
+            } else {
+                pieces.push(Piece::Hole(part.to_string()));
+            }
+        }
+        sql_refs(&pieces).into_iter().map(|r| (r.table, r.known)).collect()
+    }
+
+    #[test]
+    fn a_table_is_not_known_when_a_variable_holds_common_table_expressions() {
+        // `semantic_expanded` is defined in the variable, for all the text says.
+        assert_eq!(
+            known("WITH {cte}, {more} SELECT * FROM semantic_expanded UNION ALL SELECT * FROM orders"),
+            [("semantic_expanded".to_string(), false), ("orders".to_string(), false)]
+        );
+        assert_eq!(
+            known("WITH recent AS (SELECT 1), {more} SELECT * FROM recent JOIN orders ON true"),
+            [("orders".to_string(), false)]
+        );
+        // A name with its schema is a table, whatever the variable holds.
+        assert_eq!(
+            known("WITH {cte} SELECT * FROM shop.orders"),
+            [("shop.orders".to_string(), true)]
+        );
+        // No part of these is missing.
+        assert_eq!(
+            known("WITH {name} AS (SELECT * FROM orders) SELECT * FROM customers WHERE id = {id}"),
+            [("orders".to_string(), true), ("customers".to_string(), true)]
+        );
+        assert_eq!(
+            known("SELECT * FROM orders WHERE {where}"),
+            [("orders".to_string(), true)]
+        );
+        // `ve` is defined here, though its body is a variable.
+        assert_eq!(
+            known("WITH ve AS ({mentions}), pairs AS (SELECT * FROM ve) SELECT * FROM pairs JOIN orders ON true"),
+            [("orders".to_string(), true)]
+        );
+    }
+
+    #[test]
     fn interpolated_sql_separates_values_from_table_names() {
         let value = [
             Piece::Text("SELECT * FROM orders WHERE id = ".into()),
@@ -919,7 +2361,8 @@ mod tests {
             vec![SqlRef {
                 table: "orders".into(),
                 write: false,
-                hole: None
+                hole: None,
+                known: true
             }]
         );
 
@@ -933,7 +2376,8 @@ mod tests {
             vec![SqlRef {
                 table: String::new(),
                 write: true,
-                hole: Some(1)
+                hole: Some(1),
+                known: true
             }]
         );
 
@@ -950,9 +2394,15 @@ mod tests {
             vec![SqlRef {
                 table: "orders".into(),
                 write: false,
-                hole: None
+                hole: None,
+                // Which of the tables called `orders` is not said.
+                known: false
             }]
         );
+
+        // The value can have a schema of its own, so the one here is left out.
+        let table = [Piece::Text("SELECT * FROM shop.".into()), Piece::Hole("table".into())];
+        assert_eq!(sql_refs(&table)[0].hole, Some(1));
     }
 
     #[test]
@@ -995,7 +2445,10 @@ mod tests {
     #[test]
     fn table_names_from_constants() {
         assert_eq!(table_name("orders"), Some("orders".to_string()));
-        assert_eq!(table_name("public.orders"), Some("orders".to_string()));
+        assert_eq!(table_name("public.orders"), Some("public.orders".to_string()));
+        assert_eq!(table_name("\"auth\".\"users\""), Some("auth.users".to_string()));
+        assert_eq!(table_name("[dbo].[Orders]"), Some("dbo.Orders".to_string()));
+        assert_eq!(table_name("auth."), None);
         assert_eq!(table_name("orders WHERE 1=1"), None);
         assert_eq!(table_name(""), None);
     }

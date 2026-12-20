@@ -1,4 +1,4 @@
-//! Schema version 3: the tables, the endpoints of every relationship, the
+//! Schema version 4: the tables, the endpoints of every relationship, the
 //! full-text indexes, and the migration from older versions.
 //!
 //! The graph and staging tables hold nothing that cannot be rebuilt from the
@@ -13,7 +13,7 @@ use argus_core::{EdgeType, NodeLabel};
 use lbug::Connection;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// A full-text index: the table, the name of the index and the columns it covers.
 pub(crate) struct FtsIndex {
@@ -118,7 +118,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
 /// raw columns; `rank`, `community` and `degree` are written by the ranking
 /// step and start at "not computed". The derived tables (`ApiEndpoint`,
 /// `DbTable`, `Queue`) carry the service and source location the resolver gave
-/// them. `IndexRun.seq` orders runs that start within the same second.
+/// them. `DbTable.def` is the JSON of `argus_core::schema::Table`, "" when no
+/// file describes the table; `DbSchema` has one row for each database (see
+/// `databases.rs`). `SchemaSite.op` and `after` are JSON. `IndexRun.seq` orders
+/// runs that start within the same second.
 const GRAPH_TABLES: &[(&str, &str)] = &[
     (
         "Repository",
@@ -144,7 +147,13 @@ const GRAPH_TABLES: &[(&str, &str)] = &[
     ),
     (
         "DbTable",
-        "id STRING, name STRING, service STRING, file_path STRING, start_line INT64, end_line INT64, PRIMARY KEY(id)",
+        "id STRING, name STRING, database STRING, def STRING, comment STRING, service STRING, file_path STRING, \
+         start_line INT64, end_line INT64, PRIMARY KEY(id)",
+    ),
+    (
+        "DbSchema",
+        "id STRING, seq INT64, name STRING, source STRING, tables STRING, enums STRING, unread STRING, \
+         PRIMARY KEY(id)",
     ),
     (
         "Queue",
@@ -167,7 +176,12 @@ const GRAPH_TABLES: &[(&str, &str)] = &[
     (
         "FactSite",
         "id STRING, symbol_id STRING, file_path STRING, kind STRING, key STRING, detail STRING, line INT64, \
-         end_line INT64, literal BOOLEAN, PRIMARY KEY(id)",
+         end_line INT64, literal BOOLEAN, target STRING, PRIMARY KEY(id)",
+    ),
+    (
+        "SchemaSite",
+        "id STRING, symbol_id STRING, file_path STRING, line INT64, end_line INT64, seq INT64, source STRING, \
+         certain BOOLEAN, step STRING, after STRING, op STRING, PRIMARY KEY(id)",
     ),
 ];
 
@@ -185,6 +199,7 @@ pub(crate) fn rel_pairs(t: EdgeType) -> &'static [(NodeLabel, NodeLabel)] {
         EdgeType::ReadsFrom | EdgeType::WritesTo => &[(Symbol, DbTable)],
         EdgeType::Publishes | EdgeType::Consumes => &[(Symbol, Queue)],
         EdgeType::DependsOn => &[(Service, Service)],
+        EdgeType::RefersTo => &[(DbTable, DbTable)],
     }
 }
 
@@ -224,7 +239,13 @@ pub(crate) fn prepare(conn: &Connection, fts_loaded: bool) -> Result<()> {
             "the database has schema version {v}, but this build of Argus only knows version {SCHEMA_VERSION}; \
              use a newer Argus or a new database path"
         ),
-        Some(v) if v < SCHEMA_VERSION => drop_graph(conn, fts_loaded)?,
+        Some(v) if v < SCHEMA_VERSION => {
+            // Read again by whoever finds the graph empty, also much later.
+            if has_files(conn) {
+                set_meta(conn, EMPTIED, &v.to_string())?;
+            }
+            drop_graph(conn, fts_loaded)?
+        }
         Some(_) => {}
         // No version row: a new database, or tables of unknown origin.
         None => {
@@ -291,6 +312,19 @@ fn stored_version(conn: &Connection) -> Result<Option<i64>> {
                 .with_context(|| format!("unreadable schema_version '{text}'"))
         })
         .transpose()
+}
+
+/// The version of the schema of a graph that was emptied because it is older.
+const EMPTIED: &str = "emptied_version";
+
+/// True when the graph was made by an older version and nothing was indexed since.
+pub(crate) fn is_emptied(conn: &Connection) -> Result<bool> {
+    Ok(meta(conn, EMPTIED)?.is_some() && super::meta::last_run(conn)?.is_none())
+}
+
+/// False as well when there is no such table yet.
+fn has_files(conn: &Connection) -> bool {
+    rows(conn, "MATCH (f:File) RETURN f.id LIMIT 1;", vec![]).is_ok_and(|found| !found.is_empty())
 }
 
 fn is_graph_table(name: &str) -> bool {

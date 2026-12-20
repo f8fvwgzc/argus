@@ -343,7 +343,114 @@ def helper():
             row("svc.models.Customer", "customers", "", true),
             // Django: the fact is on the model, not on its Meta class.
             row("svc.models.Order", "shop_orders", "", true),
-            row("svc.models.Invoice", "invoices", "", false),
+            row("svc.models.Invoice", "billing.invoices", "", false),
+        ]
+    );
+}
+
+/// Each read and write of the table of a class as `line owner kind class`, with a
+/// `?` behind a guess.
+fn by_object(p: &ParsedFile) -> Vec<String> {
+    let facts = p.facts.iter().filter(|f| f.detail == fact::BY_OBJECT);
+    let mut found: Vec<(i64, String)> = facts
+        .map(|f| {
+            let owner = p.symbols.iter().find(|s| s.id == f.symbol_id).unwrap();
+            let guess = if f.literal { "" } else { " ?" };
+            let text = format!("{} {} {} {}{guess}", f.line, owner.name, f.kind, f.target);
+            (f.line, text)
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, text)| text).collect()
+}
+
+#[test]
+fn calls_on_models_of_django_read_and_write_their_tables() {
+    let src = r#"from app import models
+from app.models import Plant, Bed
+
+def all_plants():
+    return list(Plant.objects.filter(name="x").order_by("id"))
+
+def grow():
+    Plant.objects.filter(name="x").update(high=1)
+    models.Plant.objects.create(name="y")
+    Bed.objects.get_or_create(name="z")
+
+async def drop():
+    await Plant.objects.filter(name="x").adelete()
+
+def save_one(request):
+    plant = Plant(name="z")
+    plant.save()
+    request.save()
+
+def save_found(key):
+    plant = Plant.objects.get(id=key)
+    plant.high = 2
+    plant.save()
+
+def save_all(bed: Bed):
+    for plant in Plant.objects.all():
+        plant.delete()
+    bed.save()
+
+def either(key):
+    thing = Plant(name="a")
+    if key:
+        thing = Bed(name="b")
+    thing.save()
+
+def hidden(Plant):
+    Plant.objects.all()
+"#;
+    assert_eq!(
+        by_object(&parse("app/views.py", src)),
+        [
+            "5 all_plants db_read Plant",
+            "8 grow db_write Plant",
+            "9 grow db_write models.Plant",
+            "10 grow db_read Bed",
+            "10 grow db_write Bed",
+            "13 drop db_write Plant",
+            "17 save_one db_write Plant ?",
+            "21 save_found db_read Plant",
+            "23 save_found db_write Plant ?",
+            "26 save_all db_read Plant",
+            "27 save_all db_write Plant ?",
+            "28 save_all db_write Bed ?",
+        ]
+    );
+}
+
+#[test]
+fn sessions_of_sqlalchemy_write_the_tables_of_their_objects() {
+    let src = r#"from sqlalchemy import delete, insert
+from app.models import Root, Leaf
+
+def add(session):
+    session.add(Root(id=1))
+    root = Root(id=2)
+    session.add_all([root, Leaf(id=3)])
+
+def remove(self, root):
+    self.session.query(Root).filter(Root.id == 1).delete()
+    self.session.execute(delete(Leaf).where(Leaf.id == 1))
+    self.session.delete(root)
+
+def read(session, seen):
+    root = Root(id=4)
+    seen.add(root)
+    return session.query(Root).all()
+"#;
+    assert_eq!(
+        by_object(&parse("app/store.py", src)),
+        [
+            "5 add db_write Root ?",
+            "7 add db_write Leaf ?",
+            "7 add db_write Root ?",
+            "10 remove db_write Root ?",
+            "11 remove db_write Leaf",
         ]
     );
 }
@@ -667,5 +774,5 @@ fn deep_nesting_does_not_overflow_the_stack() {
         ["'SELECT a '", "'FROM orders '", "x"].repeat(2000).join(" + ")
     );
     let p = parse("svc/chain.py", &chain);
-    assert_eq!(facts_of(&p, fact::DB_READ), vec![row("svc.chain", "orders", "", true)]);
+    assert_eq!(facts_of(&p, fact::DB_READ), vec![row("svc.chain", "orders", "", false)]);
 }

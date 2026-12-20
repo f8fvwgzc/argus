@@ -3,6 +3,7 @@
 //! is the same for every language; what differs is passed in.
 
 use super::grammars::CallSyntax;
+use std::cell::OnceCell;
 
 /// Receivers that stand for the object a method runs on: PHP's `static::`
 /// and Perl's `$self` among them, and the module being defined for Elixir's
@@ -440,38 +441,29 @@ pub(crate) fn is_test_name(lang: &str, name: &str, is_type: bool) -> bool {
 /// end it (Groovy: `def name = 'x'` above a method). A line ends a statement
 /// when it ends in a name, a literal or a closing bracket, is no annotation or
 /// control header, and the next line does not go on with the expression (`.`,
-/// an operator, `{`). Returns the new text and the offsets (in `src`) where a
-/// `;` was written, sorted.
+/// an operator, `{`). Returns the new text and the offsets in it where a `;`
+/// was written, sorted.
 pub(crate) fn with_semicolons(src: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let lines: Vec<&[u8]> = src.split(|&b| b == b'\n').collect();
+    // For each line, the first one with text after it.
+    let mut next: Vec<&[u8]> = vec![&[]; lines.len()];
+    for i in (1..lines.len()).rev() {
+        let text = lines[i].trim_ascii();
+        next[i - 1] = if text.is_empty() { next[i] } else { text };
+    }
     let mut out = Vec::with_capacity(src.len() + src.len() / 16);
     let mut inserted = Vec::new();
-    let mut start = 0;
-    while start < src.len() {
-        let end = src[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(src.len(), |i| start + i);
-        out.extend_from_slice(&src[start..end]);
-        if ends_statement(&src[start..end], next_line(src, end)) {
-            out.push(b';');
-            inserted.push(end);
-        }
-        if end < src.len() {
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
             out.push(b'\n');
         }
-        start = end + 1;
+        out.extend_from_slice(line);
+        if ends_statement(line, next[i]) {
+            inserted.push(out.len());
+            out.push(b';');
+        }
     }
     (out, inserted)
-}
-
-/// The first line with text after the line that ends at `end`.
-fn next_line(src: &[u8], end: usize) -> &[u8] {
-    src.get(end + 1..)
-        .unwrap_or_default()
-        .split(|&b| b == b'\n')
-        .map(|l| l.trim_ascii())
-        .find(|l| !l.is_empty())
-        .unwrap_or_default()
 }
 
 fn ends_statement(line: &[u8], next: &[u8]) -> bool {
@@ -503,9 +495,7 @@ fn ends_statement(line: &[u8], next: &[u8]) -> bool {
 /// The offset in the original source of `at`, an offset in the text that
 /// [`with_semicolons`] made, given the offsets where it wrote a `;`.
 pub(crate) fn unshift(inserted: &[usize], at: usize) -> usize {
-    // The k-th `;` sits at `inserted[k] + k` in the new text.
-    let before = inserted.iter().enumerate().take_while(|(k, p)| *p + k < at).count();
-    at - before
+    at - inserted.partition_point(|&p| p < at)
 }
 
 /// True for a qualifier that stands for the instance (`self.create` in Ruby).
@@ -664,64 +654,103 @@ const BLOCKS: [(&str, &str); 5] = [
     ("\"\"\"", "\"\"\""),
 ];
 
-/// The doc line of a block comment (or docstring) that ends on the last of
-/// `lines`: its first line with text, without markers and without help
-/// keywords (PowerShell's `.SYNOPSIS`). `None` when the last line ends no block.
-fn block_doc(lines: &[&str]) -> Option<String> {
-    let last = lines.last()?.trim();
-    let (opener, closer) = BLOCKS
-        .iter()
-        .find(|(o, c)| last.ends_with(c) && !last[..last.len() - c.len()].contains(o))?;
-    let before = &lines[..lines.len() - 1];
-    let open = before.iter().rposition(|l| l.contains(opener))?;
-    let doc = lines[open..]
-        .iter()
-        .map(|l| {
-            let t = l.trim();
-            let t = t.split_once(opener).map_or(t, |(_, rest)| rest);
-            let t = t.strip_suffix(closer).unwrap_or(t);
-            comment_text(t.trim_start_matches(['|', '*', '!']))
-        })
-        .find(|t| !t.is_empty() && !t.starts_with('.'))?;
-    Some(doc.trim_matches('"').trim().chars().take(200).collect())
+/// The lines of a file, to find what is written above its definitions.
+pub(crate) struct SourceLines<'a> {
+    pub text: Vec<&'a str>,
+    /// Lines that are no attribute. This and the next are made when a definition
+    /// first asks, so that the definitions of a file do not each go up through it.
+    no_attribute: OnceCell<Vec<usize>>,
+    /// Lines that hold the opener of each of [`BLOCKS`].
+    openers: [OnceCell<Vec<usize>>; BLOCKS.len()],
 }
 
-/// The doc line of a definition that starts on line `index` (0-based) of
-/// `lines`: the first line of the comment block right above it. Attributes and
-/// annotations (`#[test]`, `@Override`, `@spec`, Erlang's `-spec`) and a type
-/// signature of the same name (`total : Cart -> Int`) may sit between them.
-/// Elixir's `@doc "..."` counts, and so does a block comment or docstring
-/// over several lines (`<# .SYNOPSIS ... #>`, `{-| ... -}`, `""" ... """`).
-pub(crate) fn leading_doc(lines: &[&str], index: usize, comment: &str, name: &str) -> String {
-    let mut block: Vec<&str> = Vec::new();
-    let above = &lines[..index.min(lines.len())];
-    for (k, line) in above.iter().enumerate().rev() {
-        let t = line.trim();
-        if let Some(doc) = t.strip_prefix("@doc ") {
-            if block.is_empty() {
-                return first_doc_line([doc.trim()]);
-            }
-            break;
+impl<'a> SourceLines<'a> {
+    pub fn new(text: Vec<&'a str>) -> Self {
+        SourceLines {
+            text,
+            no_attribute: OnceCell::new(),
+            openers: [const { OnceCell::new() }; BLOCKS.len()],
         }
-        let signature_of_name = t
-            .strip_prefix(name)
-            .is_some_and(|rest| rest.trim_start().starts_with(':'));
-        let attribute = t.starts_with("#[") || t.starts_with('@') || t.starts_with("-spec");
-        if block.is_empty() && (attribute || signature_of_name) {
-            continue;
-        }
-        if block.is_empty() {
-            if let Some(doc) = block_doc(&above[..=k]) {
-                return doc;
-            }
-        }
-        if t.is_empty() || !(is_comment_line(t, comment) || is_docstring_line(t)) {
-            break;
-        }
-        block.push(t);
     }
-    block.reverse();
-    first_doc_line(block)
+
+    /// The last line before `end` that `wanted` holds for. `known` keeps all of them.
+    fn last_before(&self, end: usize, known: &OnceCell<Vec<usize>>, wanted: impl Fn(&str) -> bool) -> Option<usize> {
+        let found = known.get_or_init(|| (0..self.text.len()).filter(|&i| wanted(self.text[i])).collect());
+        found[..found.partition_point(|&i| i < end)].last().copied()
+    }
+
+    /// The doc line of a block comment (or docstring) that ends on line `last`:
+    /// its first line with text, without markers and without help keywords
+    /// (PowerShell's `.SYNOPSIS`). `None` when that line ends no block.
+    fn block_doc(&self, last: usize) -> Option<String> {
+        let line = self.text[last].trim();
+        let block = BLOCKS
+            .iter()
+            .position(|(o, c)| line.ends_with(c) && !line[..line.len() - c.len()].contains(o))?;
+        let (opener, closer) = BLOCKS[block];
+        let open = self.last_before(last, &self.openers[block], |l| l.contains(opener))?;
+        let doc = self.text[open..=last]
+            .iter()
+            .map(|l| {
+                let t = l.trim();
+                let t = t.split_once(opener).map_or(t, |(_, rest)| rest);
+                let t = t.strip_suffix(closer).unwrap_or(t);
+                comment_text(t.trim_start_matches(['|', '*', '!']))
+            })
+            .find(|t| !t.is_empty() && !t.starts_with('.'))?;
+        Some(doc.trim_matches('"').trim().chars().take(200).collect())
+    }
+
+    /// The doc line of a definition that starts on line `index` (0-based): the
+    /// first line of the comment block right above it. Attributes and annotations
+    /// (`#[test]`, `@Override`, `@spec`, Erlang's `-spec`) and a type signature of
+    /// the same name (`total : Cart -> Int`) may sit between them. Elixir's
+    /// `@doc "..."` counts, and so does a block comment or docstring over several
+    /// lines (`<# .SYNOPSIS ... #>`, `{-| ... -}`, `""" ... """`).
+    pub fn leading_doc(&self, index: usize, comment: &str, name: &str) -> String {
+        let mut block: Vec<&str> = Vec::new();
+        let mut k = index.min(self.text.len());
+        while k > 0 {
+            k -= 1;
+            let t = self.text[k].trim();
+            if block.is_empty() && is_attribute(t) {
+                match self.last_before(k, &self.no_attribute, |l| !is_attribute(l.trim())) {
+                    Some(above) => k = above + 1,
+                    None => break,
+                }
+                continue;
+            }
+            if let Some(doc) = t.strip_prefix("@doc ") {
+                if block.is_empty() {
+                    return first_doc_line([doc.trim()]);
+                }
+                break;
+            }
+            let signature_of_name = t
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.trim_start().starts_with(':'));
+            if block.is_empty() && signature_of_name {
+                continue;
+            }
+            if block.is_empty() {
+                if let Some(doc) = self.block_doc(k) {
+                    return doc;
+                }
+            }
+            if t.is_empty() || !(is_comment_line(t, comment) || is_docstring_line(t)) {
+                break;
+            }
+            block.push(t);
+        }
+        block.reverse();
+        first_doc_line(block)
+    }
+}
+
+/// An attribute or an annotation on a line of its own. `@doc "..."` is a doc.
+fn is_attribute(trimmed: &str) -> bool {
+    let marked = trimmed.starts_with("#[") || trimmed.starts_with('@') || trimmed.starts_with("-spec");
+    marked && !trimmed.starts_with("@doc ")
 }
 
 /// The doc line of a file: its first comment, skipping a shebang, licence lines

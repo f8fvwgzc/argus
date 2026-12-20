@@ -3,13 +3,16 @@
 
 use anyhow::{bail, Context, Result};
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// Bytes read of a child's output; a diff or a log beyond this is cut.
 const MAX_STDOUT: u64 = 16 * 1024 * 1024;
+/// Bytes [`stream`] hands over at once, and how many such pieces may wait.
+const PIECE: usize = 256 * 1024;
+const PIECES: usize = 4;
 const MAX_STDERR: u64 = 64 * 1024;
 /// How long to wait for the pipes after the child ended: a process it left
 /// behind may still hold them.
@@ -47,6 +50,8 @@ impl Cancel {
 pub(crate) struct Output {
     /// It ended with exit code 0, or its output was cut at the bound.
     pub ok: bool,
+    /// The output was cut at the bound: what is not in it may still be there.
+    pub cut: bool,
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: String,
@@ -80,14 +85,28 @@ pub(crate) fn run(
     }
     let stdout = read_all(child.stdout.take(), MAX_STDOUT);
     let stderr = read_all(child.stderr.take(), MAX_STDERR);
-    let deadline = Instant::now() + limit;
+    let status = wait(&mut child, what, limit, Instant::now() + limit, cancel)?;
+    let stdout = stdout.recv_timeout(PIPES).unwrap_or_default();
+    let stderr = stderr.recv_timeout(PIPES).unwrap_or_default();
+    let cut = stdout.len() as u64 == MAX_STDOUT;
+    Ok(Output {
+        ok: status.success() || cut,
+        cut,
+        code: status.code(),
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
+    })
+}
+
+/// Wait for the end of `child`; it is killed at `deadline`, or when `cancel`
+/// is set. `limit` is only for the error's words.
+fn wait(child: &mut Child, what: &str, limit: Duration, deadline: Instant, cancel: &Cancel) -> Result<ExitStatus> {
     let mut pause = Duration::from_millis(1);
-    let status = loop {
+    loop {
         if let Some(status) = child.try_wait()? {
-            break status;
+            return Ok(status);
         }
-        let late = Instant::now() >= deadline;
-        if late || cancel.is_set() {
+        if Instant::now() >= deadline || cancel.is_set() {
             let _ = child.kill();
             let _ = child.wait();
             cancel.check()?;
@@ -95,15 +114,55 @@ pub(crate) fn run(
         }
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(20));
-    };
-    let stdout = stdout.recv_timeout(PIPES).unwrap_or_default();
-    let stderr = stderr.recv_timeout(PIPES).unwrap_or_default();
-    Ok(Output {
-        ok: status.success() || stdout.len() as u64 == MAX_STDOUT,
-        code: status.code(),
-        stdout,
-        stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
-    })
+    }
+}
+
+/// Run `cmd` and hand its output to `each` piece by piece, for what is too
+/// much to keep. It ends early, and well, once `each` returns false. The
+/// limits are those of [`run`].
+pub(crate) fn stream(
+    mut cmd: Command,
+    what: &str,
+    limit: Duration,
+    cancel: &Cancel,
+    each: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<()> {
+    cancel.check()?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| format!("cannot run {what}"))?;
+    let deadline = Instant::now() + limit;
+    let stderr = read_all(child.stderr.take(), MAX_STDERR);
+    let (send, pieces) = mpsc::sync_channel::<Vec<u8>>(PIECES);
+    let mut pipe = child.stdout.take();
+    std::thread::spawn(move || {
+        while let Some(pipe) = &mut pipe {
+            let mut piece = Vec::with_capacity(PIECE);
+            let read = pipe.take(PIECE as u64).read_to_end(&mut piece);
+            // Nobody listens any more: the pipe closes, and the child ends by itself.
+            if read.is_err() || piece.is_empty() || send.send(piece).is_err() {
+                break;
+            }
+        }
+    });
+    let mut wanted = true;
+    while wanted && Instant::now() < deadline && !cancel.is_set() {
+        match pieces.recv_timeout(Duration::from_millis(20)) {
+            Ok(piece) => wanted = each(&piece),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if !wanted {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(());
+    }
+    let status = wait(&mut child, what, limit, deadline, cancel)?;
+    if !status.success() {
+        let why = stderr.recv_timeout(PIPES).unwrap_or_default();
+        bail!("{what} failed: {}", String::from_utf8_lossy(&why).trim());
+    }
+    Ok(())
 }
 
 /// Read a pipe on its own thread, up to `max` bytes; then it is closed.
@@ -141,6 +200,39 @@ mod tests {
         .unwrap();
         assert_eq!((out.ok, out.code, out.text().as_str()), (false, Some(3), "hi"));
         assert_eq!(out.stderr, "no");
+    }
+
+    #[test]
+    fn a_long_output_is_handed_over_piece_by_piece() {
+        let limit = Duration::from_secs(20);
+        let mut bytes = 0;
+        let all = stream(
+            sh("head -c 3000000 /dev/zero"),
+            "sh",
+            limit,
+            &Cancel::default(),
+            &mut |p| {
+                bytes += p.len();
+                true
+            },
+        );
+        assert!(all.is_ok() && bytes == 3_000_000, "{bytes}: {all:?}");
+        // Enough was read of what has no end.
+        let began = Instant::now();
+        let some = stream(sh("cat /dev/zero"), "sh", limit, &Cancel::default(), &mut |_| false);
+        assert!(some.is_ok() && began.elapsed() < Duration::from_secs(10), "{some:?}");
+        let failed = stream(sh("echo no >&2; exit 2"), "sh", limit, &Cancel::default(), &mut |_| {
+            true
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "sh failed: no");
+        let late = stream(
+            sh("cat /dev/zero"),
+            "sh",
+            Duration::from_millis(50),
+            &Cancel::default(),
+            &mut |_| true,
+        );
+        assert!(late.unwrap_err().to_string().contains("took longer"));
     }
 
     #[test]

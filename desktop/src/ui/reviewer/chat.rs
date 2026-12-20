@@ -21,7 +21,7 @@ use gpui_component::text::TextViewState;
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 
 use super::list::state_word;
-use super::{ReviewData, checks, github, severity, verdict};
+use super::{ReviewData, checks, claims, github, severity, verdict};
 use crate::api::ApiError;
 use crate::api::providers::{Use, provider_name};
 use crate::api::reviewer::{AgentReview, Finding, ReviewDetail, ReviewItem, review_after_path, review_path};
@@ -230,9 +230,12 @@ impl ReviewChatView {
 
     /// Hands the rows to the chat.
     fn show(&mut self, cx: &mut Context<Self>) {
-        let findings = self.review(cx).map(|r| r.findings.clone()).unwrap_or_default();
-        let blocks = items::blocks(&self.items, |finding| {
-            let finding = findings.iter().find(|f| f.id == finding)?;
+        let review = self.review(cx).cloned().unwrap_or_default();
+        let blocks = items::blocks(&self.items, |item| {
+            if item.kind == "verdict" {
+                return Some(verdict_version(&review));
+            }
+            let finding = review.findings.iter().find(|f| f.id == item.text)?;
             Some(version(
                 finding,
                 self.open.contains(&finding.id),
@@ -389,7 +392,16 @@ impl ReviewChatView {
             .rounded(theme::RADIUS_ROW)
             .border_1()
             .border_color(p.hairline)
-            .child(head);
+            .child(head)
+            .children(claims::line(&id, finding.claims.as_ref(), p, cx).map(|line| {
+                // Under the title, which starts after the dot.
+                div()
+                    .w_full()
+                    .pl(theme::MD + px(8.) + theme::SM)
+                    .pr(theme::MD)
+                    .pb(theme::SM)
+                    .child(line)
+            }));
         if let Some(texts) = self.texts.get(&id).filter(|_| open) {
             card = card.child(self.finding_body(finding, texts, mono, p, view));
         }
@@ -705,16 +717,35 @@ fn render_custom(view: &Entity<ReviewChatView>, seq: u64, _window: &mut Window, 
     let item = this.items.iter().find(|i| i.seq.max(0) as u64 == seq)?;
     if item.kind == "verdict" {
         let (word, color) = verdict(item.args.as_deref().unwrap_or_default(), &p);
+        // What was looked up belongs to the review as it is now: to its last verdict.
+        let last = this.items.iter().rfind(|i| i.kind == "verdict");
+        let review = this
+            .review(cx)
+            .filter(|_| last.is_some_and(|last| last.seq == item.seq));
         return Some(
-            h_flex()
-                .gap(theme::SM)
-                .child(div().size(px(8.)).rounded_full().bg(color))
+            v_flex()
+                .w_full()
+                .gap(theme::XS)
                 .child(
-                    div()
-                        .text_size(theme::HEADING)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(word),
+                    h_flex()
+                        .gap(theme::SM)
+                        .child(div().size(px(8.)).rounded_full().bg(color))
+                        .child(
+                            div()
+                                .text_size(theme::HEADING)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(word),
+                        ),
                 )
+                .children(review.and_then(claims::checked).map(|(text, meaning)| {
+                    div()
+                        .id("claims-checked")
+                        .text_size(theme::LABEL)
+                        .text_color(p.dim)
+                        .child(text)
+                        .tooltip(widgets::wide_tip(meaning))
+                }))
+                .children(review.and_then(|r| claims::line("summary", r.claims.as_ref(), &p, cx)))
                 .into_any_element(),
         );
     }
@@ -726,6 +757,16 @@ fn render_custom(view: &Entity<ReviewChatView>, seq: u64, _window: &mut Window, 
 fn version(finding: &Finding, open: bool, dismissing: bool) -> u64 {
     let mut hasher = DefaultHasher::new();
     (&finding.state, &finding.reason, &finding.title, open, dismissing).hash(&mut hasher);
+    // They are looked up after the finding was written down.
+    claims::look(finding.claims.as_ref()).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Changes when the row of the verdict looks different.
+fn verdict_version(review: &AgentReview) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    claims::checked(review).hash(&mut hasher);
+    claims::look(review.claims.as_ref()).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -770,6 +811,7 @@ impl Render for ReviewChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::reviewer::{Claims, NotFound};
 
     #[test]
     fn a_row_changes_when_the_finding_does() {
@@ -781,5 +823,24 @@ mod tests {
         assert_eq!(version(&finding, false, false), version(&finding, false, false));
         assert_ne!(version(&finding, false, false), version(&finding, true, false));
         assert_ne!(version(&finding, false, false), version(&accepted, false, false));
+    }
+
+    #[test]
+    fn a_row_changes_when_its_names_were_looked_up() {
+        let finding = Finding::default();
+        let missing = |name: &str| Finding {
+            claims: Some(Claims {
+                checked: 1,
+                not_found: vec![NotFound {
+                    text: name.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let a = version(&missing("a"), false, false);
+        assert_ne!(version(&finding, false, false), a);
+        assert_ne!(version(&missing("b"), false, false), a);
     }
 }

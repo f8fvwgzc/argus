@@ -9,7 +9,8 @@
 use crate::edges::Prov;
 use crate::imports::{Imports, Slot};
 use crate::symbols::{one, Index, Lang, Want};
-use argus_core::{kind, SymbolRec};
+use argus_core::{bound, fact, kind, lang, method, FactSite, SymbolRec};
+use std::collections::HashMap;
 
 pub(crate) enum Found<'a> {
     Symbol(&'a SymbolRec, Prov),
@@ -17,13 +18,68 @@ pub(crate) enum Found<'a> {
     Ambiguous,
     /// No candidate in the repository.
     External,
+    /// The repository has symbols of that name, but the name is one that says
+    /// nothing about which is meant ([`crate::dropped`]): counted by name.
+    Dropped,
+}
+
+/// Where a name is written.
+#[derive(Clone, Copy)]
+pub(crate) struct At<'u> {
+    /// Id of the symbol whose code uses it.
+    pub user: &'u str,
+    pub file: &'u str,
+    pub line: i64,
+}
+
+impl<'u> At<'u> {
+    /// Where the code of `user` states the fact `f`.
+    pub fn fact(user: &'u SymbolRec, f: &'u FactSite) -> At<'u> {
+        At {
+            user: &user.id,
+            file: &f.file_path,
+            line: f.line,
+        }
+    }
+}
+
+/// What names mean where they are used, as the indexer read it from the scopes
+/// of the file ([`fact::BOUND`]). It says nothing about a name that means the one
+/// symbol of the file called like it, or a name the file does not bind.
+pub(crate) struct Meanings<'a> {
+    by_use: HashMap<(&'a str, &'a str, i64), &'a str>,
+}
+
+impl<'a> Meanings<'a> {
+    pub fn new(facts: &'a [FactSite]) -> Self {
+        let mut by_use = HashMap::new();
+        for f in facts.iter().filter(|f| f.kind == fact::BOUND) {
+            by_use
+                .entry((f.symbol_id.as_str(), f.key.as_str(), f.line))
+                // One line can use a name in two ways: `load(); all.map(load => load())`.
+                .and_modify(|seen| {
+                    if *seen != f.detail {
+                        *seen = bound::SEVERAL;
+                    }
+                })
+                .or_insert(f.detail.as_str());
+        }
+        Meanings { by_use }
+    }
+
+    /// One of [`bound`], the id of a symbol, or "" when nothing was said.
+    pub fn of(&self, at: At, name: &str) -> &'a str {
+        self.by_use.get(&(at.user, name, at.line)).copied().unwrap_or("")
+    }
 }
 
 pub(crate) struct Resolver<'r, 'a> {
     pub ix: &'r Index<'a>,
     pub imports: &'r Imports<'a>,
-    /// Class id -> base names as written in its `extends` clause or base list.
-    pub bases: &'r std::collections::HashMap<&'a str, Vec<&'a str>>,
+    /// Class id -> base names as written in its `extends` clause or base list,
+    /// and the line of each.
+    pub bases: &'r HashMap<&'a str, Vec<(&'a str, i64)>>,
+    pub meanings: &'r Meanings<'a>,
 }
 
 impl<'a> Resolver<'_, 'a> {
@@ -118,7 +174,7 @@ impl<'a> Resolver<'_, 'a> {
         self.bases.get(class.id.as_str()).is_some_and(|bases| {
             bases
                 .iter()
-                .any(|b| self.bare(&class.file_path, b, Want::Base).is_none())
+                .any(|(b, line)| self.bare(at_class(class, *line), b, Want::Base).is_none())
         })
     }
 
@@ -167,8 +223,9 @@ impl<'a> Resolver<'_, 'a> {
         let Some(bases) = self.bases.get(class.id.as_str()) else {
             return;
         };
-        for base_name in bases {
-            let Some((base, _)) = self.bare(&class.file_path, base_name, Want::Class) else {
+        for (base_name, line) in bases {
+            let found_base = self.bare(at_class(class, *line), base_name, Want::Class);
+            let Some((base, _)) = found_base.filter(|(_, prov)| prov.method == method::STATIC) else {
                 continue;
             };
             let member = format!("{}.{}", base.qualified_name, name);
@@ -180,17 +237,35 @@ impl<'a> Resolver<'_, 'a> {
         }
     }
 
-    /// A bare `name` used in `file`: defined in that file, or bound by an import.
-    pub fn bare(&self, file: &str, name: &str, want: Want) -> Option<(&'a SymbolRec, Prov)> {
-        if let Some(s) = self.ix.one_in_file(file, name, want) {
-            return Some((s, Prov::SAME_FILE));
-        }
-        match self.imports.name(file, name)? {
-            Slot::One((target, original)) => self
-                .imports
-                .exported(self.ix, target, original, name, want)
-                .map(|s| (s, Prov::IMPORTED)),
+    /// A bare `name` used at `at`: what the scopes around it bind it to, when the
+    /// indexer said so; else the one symbol of the file called like it, or what
+    /// an import binds.
+    pub fn bare(&self, at: At, name: &str, want: Want) -> Option<(&'a SymbolRec, Prov)> {
+        let here = || self.ix.one_in_file(at.file, name, want);
+        let imported = || match self.imports.name(at.file, name)? {
+            Slot::One((target, original)) => self.imports.exported(self.ix, target, original, name, want),
             Slot::Ambiguous => None,
+        };
+        match self.meanings.of(at, name) {
+            "" => match here() {
+                Some(s) => Some((s, Prov::SAME_FILE)),
+                None => imported().map(|s| (s, self.imports.prov(at.file, name))),
+            },
+            bound::VALUE | bound::NONE => None,
+            bound::IMPORT => imported().map(|s| (s, self.imports.prov(at.file, name))),
+            // `try: from fast import load`, `except ImportError: def load()`. With
+            // only one of them in the repository that is the best guess; else there
+            // are several candidates.
+            bound::SEVERAL => {
+                let mut either = self.ix.in_file(at.file, name, want);
+                either.extend(imported());
+                one(either).map(|s| (s, Prov::INFERRED_BARE))
+            }
+            id => self
+                .ix
+                .sym(id)
+                .filter(|s| want.admits(&s.kind))
+                .map(|s| (s, Prov::SAME_FILE)),
         }
     }
 
@@ -200,18 +275,35 @@ impl<'a> Resolver<'_, 'a> {
     /// that import or not at all.
     pub fn on_receiver(
         &self,
-        file: &str,
+        at: At,
         receiver: &str,
         name: &str,
         in_module: Want,
         in_class: Want,
     ) -> Option<(&'a SymbolRec, Prov)> {
+        let file = at.file;
+        let root = receiver.split(['.', '(']).next().unwrap_or(receiver);
+        let meant = self.meanings.of(at, root);
+        match meant {
+            // A parameter called like an imported module is not that module.
+            bound::VALUE | bound::NONE | bound::SEVERAL => return None,
+            "" | bound::IMPORT => {}
+            id => {
+                let class = self.ix.sym(id).filter(|s| Want::Class.admits(&s.kind))?;
+                let member = format!("{}.{}", class.qualified_name, name);
+                return self
+                    .ix
+                    .member(file, &member, in_class)
+                    .filter(|_| receiver.trim_end_matches("()") == root)
+                    .map(|s| (s, Prov::IMPORTED));
+            }
+        }
         if let Some(bound) = self.imports.module(file, receiver) {
             let Slot::One(target) = bound else { return None };
             return self
                 .imports
                 .exported(self.ix, target, name, name, in_module)
-                .map(|s| (s, Prov::IMPORTED));
+                .map(|s| (s, self.imports.prov(file, receiver)));
         }
         let mut class_name = receiver.trim_end_matches("()");
         // PowerShell's `[Cart]::Round()` names the class `Cart`.
@@ -227,29 +319,65 @@ impl<'a> Resolver<'_, 'a> {
                     .exported(self.ix, target, original, class_name, Want::Class)?
             }
             Some(Slot::Ambiguous) => return None,
+            None if meant == bound::IMPORT => return None,
             None => self.ix.one_in_file(file, class_name, Want::Class)?,
         };
         let member = format!("{}.{}", class.qualified_name, name);
         self.ix
             .member(&class.file_path, &member, in_class)
-            .map(|s| (s, Prov::IMPORTED))
+            .map(|s| (s, self.imports.prov(file, class_name)))
     }
 
-    /// Repository-wide match by name alone, for a name used in `file`. `single`
-    /// is the confidence band of a lone candidate. A symbol of a language that
-    /// cannot call into `file`'s language by name (a Go function for a Ruby
-    /// call) is no candidate; Python, TypeScript and JavaScript still see each other.
-    pub fn anywhere(&self, file: &str, name: &str, want: Want, single: Prov) -> Found<'a> {
+    /// Repository-wide match by name alone, for `receiver.name` as `user` writes
+    /// it in `file` (a bare `name` has the receiver ""). `single` is the
+    /// confidence band of a lone candidate. No candidate is
+    ///
+    /// * a symbol the source says it does not mean ([`crate::reach`]);
+    /// * a symbol of a language that cannot call into `file`'s language by name
+    ///   (a Go function for a Ruby call, a JavaScript one for a Python call);
+    /// * a test, unless `user` is one too. Production code does not call into
+    ///   the tests; the double that a test defines under the name of the real
+    ///   thing is the usual lone candidate when the real thing is a library.
+    /// * a symbol of `file` itself, when the scopes around a bare name do not
+    ///   reach it or bind the name to what an import brings in;
+    /// * in Go, a symbol of another package, when the name is a bare one.
+    pub fn anywhere(
+        &self,
+        user: &SymbolRec,
+        at: At,
+        (receiver, name): (&str, &str),
+        want: Want,
+        single: Prov,
+    ) -> Found<'a> {
+        let file = at.file;
+        let elsewhere = receiver.is_empty() && matches!(self.meanings.of(at, name), bound::IMPORT | bound::NONE);
+        if self.leaves_repository(file, receiver, name) {
+            return Found::External;
+        }
         let from = self.ix.family(file);
+        let go = receiver.is_empty() && self.ix.lang_name(file) == lang::GO;
         let reachable = |s: &&'a SymbolRec| {
             let to = self.ix.family(&s.file_path);
-            from.is_empty() || to.is_empty() || from == to
+            (from.is_empty() || to.is_empty() || from == to)
+                && (user.is_test || !s.is_test)
+                && !(elsewhere && s.file_path == file)
+                && (!go || self.imports.go_reaches(file, &s.file_path))
         };
         let mut found = self.ix.named_iter(name, want).filter(reachable);
         match (found.next(), found.next()) {
             (None, _) => Found::External,
+            (Some(only), None) if self.cannot_be(file, receiver, only) => Found::External,
             (Some(only), None) => Found::Symbol(only, single),
             _ => Found::Ambiguous,
         }
+    }
+}
+
+/// The base list of a class, where its bases are named.
+fn at_class(class: &SymbolRec, line: i64) -> At<'_> {
+    At {
+        user: &class.id,
+        file: &class.file_path,
+        line,
     }
 }

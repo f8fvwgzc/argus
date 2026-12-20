@@ -5,7 +5,7 @@
 use super::strings::{dotted, expr_text};
 use super::{has_spread, object_prop, text, Ctx, Scope};
 use crate::facts::{self as shared, UrlShape};
-use argus_core::fact;
+use argus_core::{fact, kind};
 use tree_sitter::Node;
 
 /// What the object of a `.get("/x", ...)` call is.
@@ -213,7 +213,7 @@ fn expose(call: Node, route: Node, verb: &str, handlers: &[Node], ctx: &mut Ctx,
         super::lines(call),
         literal,
     );
-    ctx.handled_by(*handler, recorded, scope);
+    ctx.about(*handler, recorded, kind::FUNCTION);
 }
 
 /// `axios.get(url)`, `client.post(url, body)`, `http.get(url, callback)`.

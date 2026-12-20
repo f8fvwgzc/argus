@@ -6,6 +6,10 @@
 //! with one edge of every type and every provenance.
 #![allow(dead_code)]
 
+use argus_core::schema::{
+    ColumnDef, Database, EnumDef, Key, KeyKind, Place, Reference, Schema, SchemaOp, SchemaSite, SchemaSource, Table,
+    TableDef,
+};
 use argus_core::{
     confidence, endpoint_id, fact, file_id, kind, lang, method, queue_id, service_id, symbol_id, table_id,
     unresolved_id, CallSite, EdgeRec, EdgeType, FactSite, FileRec, ImportSite, NodeLabel, NodeRec, ParsedFile,
@@ -94,6 +98,35 @@ pub fn fact_site(owner: &SymbolRec, kind: &str, key: &str, detail: &str, line: i
         line,
         end_line: line + 1,
         literal,
+        target: String::new(),
+    }
+}
+
+/// The `seq`-th thing the file of `owner` says about the database.
+pub fn schema_site(owner: &SymbolRec, seq: i64, op: SchemaOp) -> SchemaSite {
+    SchemaSite {
+        id: argus_core::stable_id(&["schema", &owner.file_path, &seq.to_string()]),
+        symbol_id: owner.id.clone(),
+        file_path: owner.file_path.clone(),
+        line: owner.start_line + seq,
+        end_line: owner.start_line + seq + 1,
+        seq,
+        source: SchemaSource::Migration,
+        certain: true,
+        step: String::new(),
+        after: Vec::new(),
+        op,
+    }
+}
+
+pub fn column(name: &str, data_type: &str, line: i64) -> ColumnDef {
+    ColumnDef {
+        name: name.to_string(),
+        data_type: data_type.to_string(),
+        nullable: Some(false),
+        certain: true,
+        line,
+        ..ColumnDef::default()
     }
 }
 
@@ -163,6 +196,7 @@ pub fn fixture() -> Fixture {
     get_order.signature = "def get_order(order_id)".into();
     get_order.doc = "Return one order.".into();
     files.push(ParsedFile {
+        schema: Vec::new(),
         calls: vec![
             call(&create_order, "save_order", "", 8),
             call(&create_order, "publish_created", "", 9),
@@ -185,10 +219,37 @@ pub fn fixture() -> Fixture {
     let mut save_order = sym(&f, "orders_api.repo.save_order", kind::FUNCTION, 3, 7);
     save_order.doc = "Persist the order row.".into();
     let load_order = sym(&f, "orders_api.repo.load_order", kind::FUNCTION, 9, 14);
+    let orders = TableDef {
+        name: "orders".into(),
+        columns: vec![column("id", "bigint", 2), column("customer", "bigint", 3)],
+        ..TableDef::default()
+    };
     files.push(ParsedFile {
         facts: vec![
-            fact_site(&save_order, fact::DB_WRITE, "orders", "", 5, true),
+            FactSite {
+                target: "total".into(),
+                ..fact_site(&save_order, fact::DB_WRITE, "orders", "", 5, true)
+            },
             fact_site(&load_order, fact::DB_READ, "orders", "", 11, true),
+        ],
+        schema: vec![
+            SchemaSite {
+                step: "0002".into(),
+                after: vec!["0001".into(), "say \"hi\", 中".into()],
+                ..schema_site(&module, 0, SchemaOp::CreateTable(orders))
+            },
+            SchemaSite {
+                source: SchemaSource::Model,
+                certain: false,
+                ..schema_site(
+                    &save_order,
+                    1,
+                    SchemaOp::Unread {
+                        table: "orders".into(),
+                        why: "a loop over names".into(),
+                    },
+                )
+            },
         ],
         file: Some(f),
         symbols: vec![module, save_order, load_order],
@@ -237,6 +298,7 @@ pub fn fixture() -> Fixture {
     let get_handler = sym(&f, "web_gateway.src.routes.getOrderHandler", kind::FUNCTION, 5, 12);
     let create_handler = sym(&f, "web_gateway.src.routes.createOrderHandler", kind::FUNCTION, 14, 22);
     files.push(ParsedFile {
+        schema: Vec::new(),
         calls: vec![
             call(&get_handler, "fetchOrder", "", 7),
             call(&create_handler, "postOrder", "", 16),
@@ -293,6 +355,13 @@ pub fn fixture() -> Fixture {
     let mut handle = sym(&f, "notifier.src.consumer.handleOrderCreated", kind::FUNCTION, 6, 24);
     handle.doc = "Send the confirmation mail for a new order.".into();
     files.push(ParsedFile {
+        schema: vec![schema_site(
+            &module,
+            0,
+            SchemaOp::DropTable {
+                table: "letters".into(),
+            },
+        )],
         calls: vec![
             call(&handle, "sendEmail", "", 10),
             call(&handle, "recordDelivery", "audit", 14),
@@ -657,6 +726,8 @@ pub fn resolved(fx: &Fixture) -> Resolved {
             5,
             6,
         ),
+        // REFERS_TO: table -> table
+        edge(&orders.id, &customers.id, EdgeType::RefersTo, 0.95, st, REPO_PY, 3, 3),
         // PUBLISHES, CONSUMES
         edge(
             &s("orders_api.events.publish_created"),
@@ -915,4 +986,88 @@ pub fn call_chain(n: usize) -> (Vec<ParsedFile>, Resolved, Vec<String>) {
         },
         symbol_ids,
     )
+}
+
+/// A database as the resolver would give it, with every field in use and text
+/// that has to be quoted in each of them.
+pub fn database(name: &str, source: SchemaSource, tables: Vec<Table>) -> Database {
+    let place = |what: &str| Place {
+        file: "db/it's \"here\".sql".to_string(),
+        line: 7,
+        what: what.to_string(),
+    };
+    Database {
+        name: name.to_string(),
+        source,
+        tables,
+        enums: vec![EnumDef {
+            name: "state".to_string(),
+            values: ids(AWKWARD),
+            place: place(""),
+        }],
+        unread: vec![place("a loop\nover 'names' 中 \u{1f980}"), place("")],
+    }
+}
+
+/// A table with `width` columns, whose texts take turns in [`AWKWARD`].
+pub fn described(name: &str, width: usize) -> Table {
+    let text = |i: usize| AWKWARD[i % AWKWARD.len()].to_string();
+    let place = |line: i64, what: String| Place {
+        file: format!("db/{name}.sql"),
+        line,
+        what,
+    };
+    let columns = (0..width).map(|i| ColumnDef {
+        name: format!("column_{i}"),
+        field: text(i),
+        data_type: format!("numeric({i}, 2)"),
+        nullable: [None, Some(true), Some(false)][i % 3],
+        default: (i % 2 == 0).then(|| text(i + 1)),
+        generated: i == 0,
+        certain: i % 5 != 4,
+        line: i as i64 + 2,
+        file: if i % 7 == 6 {
+            "db/later.sql".to_string()
+        } else {
+            String::new()
+        },
+        comment: text(i + 2),
+    });
+    let foreign = Key {
+        kind: KeyKind::Foreign,
+        name: format!("{name}_fk"),
+        columns: ids(&["column_1", "lower(\"column 2\")"]),
+        to: Some(Reference {
+            table: "auth.Users".to_string(),
+            by_type: false,
+            columns: ids(&["id", "other"]),
+            on_delete: "set null".to_string(),
+        }),
+        ..Key::default()
+    };
+    let check = Key {
+        kind: KeyKind::Check,
+        condition: "state IN ('a', 'b')\n AND \"x\" > 0".to_string(),
+        guessed: true,
+        line: 9,
+        file: "db/later.sql".to_string(),
+        ..Key::default()
+    };
+    Table {
+        name: name.to_string(),
+        columns: columns.collect(),
+        keys: vec![foreign, check],
+        comment: "Who said \"it's\"?\nTwo lines \u{1f980}".to_string(),
+        place: place(1, String::new()),
+        changes: vec![place(30, text(3)), place(20, text(4))],
+        models: vec![place(5, "Person".to_string())],
+        certain: width.is_multiple_of(2),
+    }
+}
+
+pub fn schema_of(databases: Vec<Database>) -> Resolved {
+    Resolved {
+        schema: Schema { databases },
+        ..Resolved::default()
+    }
 }

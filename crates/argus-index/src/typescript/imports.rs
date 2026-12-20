@@ -9,8 +9,9 @@ use tree_sitter::Node;
 
 /// Reads imports and role-giving bindings anywhere in the file, in source order.
 pub(super) fn prescan(root: Node, ctx: &mut Ctx) {
-    // Bindings are judged after the walk, when every import is known.
+    // Bindings and types are judged after the walk, when every import is known.
     let mut bindings: Vec<(String, Node)> = Vec::new();
+    let mut types: Vec<(String, Option<Node>)> = Vec::new();
     let mut cursor = root.walk();
     'walk: loop {
         let node = cursor.node();
@@ -42,6 +43,7 @@ pub(super) fn prescan(root: Node, ctx: &mut Ctx) {
                 if let Some(name) = name {
                     let reached = format!("this.{}", text(name, ctx.src));
                     ctx.note_type(&reached, node.child_by_field_name("type"));
+                    types.push((reached.clone(), node.child_by_field_name("type")));
                     if let Some(value) = node.child_by_field_name("value") {
                         bindings.push((reached, value));
                     }
@@ -55,6 +57,15 @@ pub(super) fn prescan(root: Node, ctx: &mut Ctx) {
                     let declared = node.child_by_field_name("type");
                     ctx.note_type(&format!("this.{name}"), declared);
                     ctx.note_type(&name, declared);
+                    // `private` makes it a field of the class too.
+                    let mut c = node.walk();
+                    if node
+                        .children(&mut c)
+                        .any(|n| matches!(n.kind(), "accessibility_modifier" | "readonly"))
+                    {
+                        types.push((format!("this.{name}"), declared));
+                    }
+                    types.push((name, declared));
                 }
                 true
             }
@@ -72,6 +83,9 @@ pub(super) fn prescan(root: Node, ctx: &mut Ctx) {
                 break 'walk;
             }
         }
+    }
+    for (name, declared) in types {
+        ctx.note_repository(&name, declared);
     }
     for (name, value) in bindings {
         ctx.note_binding(&name, value);
@@ -224,7 +238,7 @@ fn loaded_module(value: Node, src: &[u8]) -> Option<(String, Option<String>)> {
 }
 
 /// True when the expression is a `require` or a dynamic `import`.
-pub(super) fn loads_module(value: Node, src: &[u8]) -> bool {
+pub(crate) fn loads_module(value: Node, src: &[u8]) -> bool {
     loaded_module(value, src).is_some()
 }
 

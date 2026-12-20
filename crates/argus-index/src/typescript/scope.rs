@@ -9,14 +9,16 @@ use crate::facts::Piece;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-/// The variables visible in a function (its own and those of the functions
-/// around it) or at module level. Functions, classes and imported names are not
-/// variables: they can name a symbol.
-#[derive(Default, Clone)]
-pub(super) struct Bindings {
-    pub(super) names: HashSet<String>,
+/// The variables of a function, a class or the module, and those of the functions
+/// around it. Functions, classes and imported names are not variables: they can
+/// name a symbol.
+pub(super) struct Bindings<'p> {
+    names: HashSet<String>,
     /// `const` names declared exactly once, with a string: the pieces of that string.
-    pub(super) strings: HashMap<String, Vec<Piece>>,
+    strings: HashMap<String, Vec<Piece>>,
+    /// Functions and classes declared here. They hide an outer variable of the same name.
+    definitions: HashSet<String>,
+    around: Option<&'p Bindings<'p>>,
 }
 
 /// Gathers what one scope binds.
@@ -24,7 +26,6 @@ pub(super) struct Bindings {
 struct Collector {
     counts: HashMap<String, usize>,
     strings: HashMap<String, Vec<Piece>>,
-    /// Functions and classes declared here. They hide an outer variable of the same name.
     definitions: HashSet<String>,
 }
 
@@ -245,10 +246,24 @@ fn is_const(declarator: Node, src: &[u8]) -> bool {
         .is_some_and(|k| text(k, src) == "const")
 }
 
-impl Bindings {
+impl<'p> Bindings<'p> {
+    pub(super) fn holds(&self, name: &str) -> bool {
+        let outside = || !self.definitions.contains(name) && self.around.is_some_and(|b| b.holds(name));
+        self.names.contains(name) || outside()
+    }
+
+    /// The string that `name` stands for, when the nearest scope that binds it
+    /// declares it as a constant.
+    pub(super) fn string(&self, name: &str) -> Option<&Vec<Piece>> {
+        match self.around {
+            Some(around) if !self.names.contains(name) && !self.definitions.contains(name) => around.string(name),
+            _ => self.strings.get(name),
+        }
+    }
+
     /// Names visible inside `scope_node` (a function-like node or the program):
-    /// its parameters and everything it declares, on top of `parent`.
-    pub(super) fn of(scope_node: Node, src: &[u8], parent: Option<&Bindings>) -> Bindings {
+    /// its parameters and everything it declares, and the names `around` it.
+    pub(super) fn of(scope_node: Node, src: &[u8], around: Option<&'p Bindings<'p>>) -> Self {
         let mut own = Collector::default();
         own.params(scope_node, src);
         // Default values and parameter decorators can hold callbacks.
@@ -256,12 +271,12 @@ impl Bindings {
             own.walk(parameters, src);
         }
         own.walk(scope_node.child_by_field_name("body").unwrap_or(scope_node), src);
-        own.on_top_of(parent)
+        own.inside(around)
     }
 
     /// Names visible in the code a class runs itself: field initializers,
     /// static blocks and members without a name. Methods have their own scope.
-    pub(super) fn of_class(class_body: Node, src: &[u8], parent: Option<&Bindings>) -> Bindings {
+    pub(super) fn of_class(class_body: Node, src: &[u8], around: Option<&'p Bindings<'p>>) -> Self {
         let mut own = Collector::default();
         let mut c = class_body.walk();
         for member in class_body.named_children(&mut c) {
@@ -289,25 +304,18 @@ impl Bindings {
                 _ => {}
             }
         }
-        own.on_top_of(parent)
+        own.inside(around)
     }
 }
 
 impl Collector {
-    /// What this scope binds, added to what the scopes around it bind.
-    fn on_top_of(self, parent: Option<&Bindings>) -> Bindings {
-        let mut out = parent.cloned().unwrap_or_default();
-        for name in &self.definitions {
-            out.names.remove(name);
-            out.strings.remove(name);
+    fn inside<'p>(self, around: Option<&'p Bindings<'p>>) -> Bindings<'p> {
+        Bindings {
+            names: self.counts.into_keys().collect(),
+            strings: self.strings,
+            definitions: self.definitions,
+            around,
         }
-        for name in self.counts.into_keys() {
-            // A local name hides an outer constant of the same name.
-            out.strings.remove(&name);
-            out.names.insert(name);
-        }
-        out.strings.extend(self.strings);
-        out
     }
 }
 

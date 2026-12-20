@@ -26,6 +26,7 @@ argus-index     scan, hash, git, tree-sitter extraction        -> core
 argus-resolve   pure resolver: ResolveInput -> Resolved        -> core
 argus-store     GraphStore trait + LadybugDB adapter           -> core
 argus-usage     Codex usage parsing and reports                -> core
+argus-profile   recorded profiles: read, tie to symbols, text  -> core
 argus-filter    local checks and output reduction              (standalone)
 argus-retrieve  index pipeline, traversal, evidence packs      -> core, index, resolve, store
 argus-router    reasoning router v0 and v1                     -> core, store, retrieve
@@ -37,7 +38,7 @@ argus-projects  Codex sessions, worktrees, branches, traces      -> core, usage
 argus-providers AI providers: settings, keys, models, routes     -> core, projects
 argus-board     issue board and its runs on every provider       -> core, store, projects, providers, memory
 argus-agent     Reviewer agent and the loop for an API provider  -> core, store, projects, providers, memory
-argus-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router, projects, providers, board, agent
+argus-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router, projects, providers, board, agent, profile
 argus-cli       the `argus` binary                               -> everything
 ```
 
@@ -48,8 +49,8 @@ scan(root) -> hash -> parse_file -> store.insert_parsed          (per changed fi
 store.load_resolve_input -> argus_resolve::resolve -> store.replace_edges   (once per run)
 ```
 
-Resolution is always repository-wide and always rebuilt from the staged call, import and
-fact sites, so an incremental run and a full run give the same graph.
+Resolution is always repository-wide and always rebuilt from the staged call, import, fact
+and schema sites, so an incremental run and a full run give the same graph.
 
 ## argus-index
 
@@ -105,7 +106,11 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
   - `db_read` / `db_write`: table names from SQL in string literals (`SELECT ... FROM t`,
     `JOIN t`, `INSERT INTO t`, `UPDATE t`, `DELETE FROM t`), via `facts::sql_tables`.
     Prisma `prisma.order.findMany()` reads `order`; `create/update/delete/upsert` write it
-    (`literal = false`, because the table name is derived from the property).
+    (`literal = false`, because the table name is derived from the property). A string counts
+    when it gets to a call that runs SQL (`run.rs`), not when it is only data. A call on an object
+    (`owners.save(owner)`, `Plant.objects.filter()`, `session.add(x)`, `Repository<Leaf>`) has
+    `detail = "by_object"`, no key, and the class of the object as its `target`; `literal` says
+    whether the source writes what the object is. The table is the one of that class.
   - `table_model`: SQLAlchemy `__tablename__ = "orders"`, Django `db_table = "orders"`,
     TypeORM `@Entity("orders")`, on the class symbol.
   - `queue_publish` / `queue_consume`: pika `basic_publish(exchange=..., routing_key=...)`
@@ -121,6 +126,12 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
     argument or used as a decorator without being called.
   - `default_export`: on the symbol a TS/JS file exports as default
     (`export default function f`, `export default class C`, `export default f;`).
+  - `bound`: what a name means on one line of a symbol, where it is not simply the one
+    function or class of the file called like it (`names.rs`): a parameter or another local
+    value, an import, one of several, nothing of the file, or the id of the symbol meant. In
+    Python, TypeScript and JavaScript the scopes of the language decide. In the languages of
+    `names/blocks.rs` only bare calls are looked at, and a file is read a second time for it
+    only when a called name is also written where it is no call.
   - For SQL, `literal` describes the table name: a table written out in a template
     string or f-string that interpolates only values is still `literal = true`.
 
@@ -131,18 +142,27 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
 ```
 
 - **Imports.** Python rules are the ones in the original `Store::rebuild_edges`
-  (dotted suffix lookup, relative imports, same-service tie-break). TS/JS: a relative
+  (dotted suffix lookup, relative imports), in `python_modules.rs`. A file is found by its last
+  name only from a folder that can be on Python's path, and of several files that fit only one
+  whose root folder the importer is in, a `src` beside it, or an installed project of the same
+  service. It is certain when nothing else can be meant, and a guess otherwise. A module of the
+  standard library is a file of the repository only beside the script, and one that can only be
+  installed is none. TS/JS: a relative
   specifier is tried as written, then with `.ts .tsx .js .jsx .mjs .cjs`, then as a
   directory with `index.*`; a bare specifier is external. A resolved import gives an
   `IMPORTS` edge File -> File, `static`, confidence 0.90.
-- **Calls.** Port the original rules unchanged: `self` receiver -> method of the same
-  class (static 0.95); bare name -> callable in the same file (static 0.95) or imported
-  name (static 0.90); receiver that is an imported module -> callable in that module
+- **Calls.** `self` receiver -> method of the same class (static 0.95); bare name -> the
+  callable of the same file that is in reach there (static 0.95) or imported name (static
+  0.90), as a `bound` fact says, and without one the only callable of the file with that
+  name. A parameter or another local value is no static call, unless the file says which
+  function a variable holds (`read = load`, `_, load = make()`); an import takes only what
+  stands at the top of its module; receiver that is an imported module -> callable in that module
   (static 0.90); receiver that names an imported or same-file class (`Repo()`, `Repo`) ->
   its method (static 0.90). Otherwise repository-wide by name: one candidate -> `inferred`
   (0.50 bare, 0.40 with a receiver); several -> `unresolved` to the placeholder
   `unresolved_id(name)`; none, or a too-common method name on a receiver -> external
-  (counted, not stored). A TS default import resolves to the target file's default
+  (counted, not stored). In Go a bare name is looked for in the same folder and in packages
+  imported with a dot only. A TS default import resolves to the target file's default
   export when the indexer marked one, otherwise to the callable with the alias name.
 - **Facts.**
   - `api_expose` -> ApiEndpoint node (`endpoint_id(method, route)`, name `"GET /orders/{}"`,
@@ -154,7 +174,13 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
     `unresolved` edge to a placeholder ApiEndpoint (`unresolved:GET /x`, kind
     `unresolved`). None -> external, counted under `"CALLS_API/external"`, not stored.
   - `db_read` / `db_write` -> DbTable node and `READS_FROM` / `WRITES_TO`; `static` 0.90
-    if literal, else `inferred` 0.50.
+    if literal, else `inferred` 0.50. The table is looked for among those the files describe
+    (`tables.rs`, `near.rs`): first those of the same service, then those of a service that
+    holds nothing but a database (`shared.rs`), then all others, which are at most `inferred`,
+    as is one of several. A schema in front of the name must fit (`auth.users` is not
+    `public.users`). What no file describes gets a node for its name, with an empty `kind`.
+    A fact `by_object` takes the table of its class, also through a repository class that names
+    it; without a class that has a table there is no edge.
   - `table_model` -> the class gets `READS_FROM` and `WRITES_TO` to its table (`static`
     0.90). Any symbol with a stored `CALLS` or `REFERENCES` edge to that class gets
     `READS_FROM` the table as `inferred` 0.50 (read or write is not known).
@@ -164,15 +190,32 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
     classes and interfaces (any symbol for `reference`): same file `static` 0.95,
     imported `static` 0.90, single repository-wide match `inferred` 0.50, several
     `unresolved` (not stored for `reference`), none external.
+- **Databases** (`schema.rs` and its folder). `schema(files, sites)` replays what the migrations,
+  schema files and model classes say into `Resolved.schema`: which files belong to one database and
+  in which order they run (`order.rs`), what each statement changes (`replay.rs`), which schema file
+  describes the database of the migrations next to it (`beside.rs`), and which class stands for
+  which table (`models.rs`). Each table is a DbTable node, `kind` is the id of its database. A
+  foreign key is `REFERS_TO`: to a table of its database, or else of the same service. The key of a
+  class may also lead to a database the services share, as a guess. `no_tables` says why a name the
+  code uses is none: a view, renamed, dropped, or made only by a file nobody runs.
 - **Derived edges.**
   - `TESTED_BY` symbol -> test, for every stored non-unresolved `CALLS` edge from a test
     symbol to a non-test symbol, with the call's provenance.
   - `DEPENDS_ON` service A -> service B (A != B) when A has a non-unresolved `CALLS`,
     `IMPORTS`, `INHERITS`, `IMPLEMENTS` or `REFERENCES` edge into B; when A calls an
     endpoint B exposes; when A consumes a queue B publishes; when A reads a table B
-    writes. Provenance is that of the strongest underlying edge.
+    writes. Provenance is that of the strongest underlying edge, but through a table at most
+    `inferred` 0.60: two services can each have a table of that name.
 - One edge per (from, to, type): the highest confidence wins. Self edges are dropped.
 - `stats` counts stored edges by `"TYPE/method"` plus `calls_external` and `imports_external`.
+  `calls_dropped` says by name which of the external calls were left out only because their
+  name says too little.
+- **What is never matched by a name alone** (`dropped.rs`, `reach.rs`): a name under four
+  letters, a name that classes of every kind have (`get`, `run`) and a member of the language's
+  standard library, on an object of unknown type (`dropped_name(lang, name)` is the rule, for
+  answers too); Python and JavaScript/TypeScript with each other; a test symbol from production
+  code; a name the source shows to be something else (a built-in object, a function of an
+  imported library).
 
 ## argus-store
 
@@ -180,7 +223,7 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
 `LadybugStore::open(path)` creates the schema, records `schema_version` and tries
 `LOAD fts`. Schema version 2 follows `docs/PLAN.md` section 4 with these additions:
 `File` and `Symbol` keep `service` and `file_path` columns for cheap lookups; staging
-tables `CallSite`, `ImportSite` and `FactSite` hold what the indexer extracted;
+tables `CallSite`, `ImportSite`, `FactSite` and `SchemaSite` hold what the indexer extracted;
 `UsageRecord` and `HandoffNote` hold the usage log; timestamps are INT64 unix seconds.
 Every relationship table except CONTAINS has the columns
 `confidence DOUBLE, method STRING, evidence_file STRING, start_line INT64, end_line INT64, commit STRING, created_at INT64`.
@@ -189,7 +232,16 @@ are rebuilt by the next `argus index`); usage and handoff tables are kept. A kep
 that gained columns after its first release gets them added (`ADDED_COLUMNS`), and rows
 written before read the default: v0.0.2 added `UsageRecord.rule_stats` and `monitor`
 (JSON strings of counts, written by the proxy), `removed_tokens_sent` and
-`added_tokens_sent`. `GraphStore::get_usage(id)` reads one record, which the proxy uses to
+`added_tokens_sent`. Schema version 4 holds the databases the files describe
+(`argus_core::schema::Schema`, `databases.rs`): `SchemaSite` has one row for each statement or
+model class, with its operation as JSON, and `FactSite.target` the column a fact is about.
+`DbTable` gained `database` (the id of its database, "" for a table only code names; a node
+lookup gives it as `kind`), `def` (the table as JSON, "" when no file describes it) and
+`comment`. `DbSchema` has one row for each database: its name, its source, the order of its
+tables, its enums and what could not be read. `replace_edges` writes them from
+`Resolved.schema` and `GraphStore::schema()` reads the same value back. A table or database
+that did not change keeps its row, because LadybugDB does not use the place of a deleted row
+again. `GraphStore::get_usage(id)` reads one record, which the proxy uses to
 continue a conversation's counters after a restart.
 
 ## argus-usage
@@ -258,6 +310,16 @@ filtered sizes so the saving can be measured. Never drops a failing test.
   (tiktoken-rs, default 6,000).
 - `architecture(store, service) -> Architecture`: services, their dependencies, APIs,
   queues and tables.
+- `ontology.rs`: the vocabulary (`RELATIONS`: what each edge type connects and how to say it)
+  and the rules that derive facts (`RULES`). A `Derived` carries its premises and is certain
+  only when every one is `static` and the code on both sides of a table surely means the same
+  one (`Tables::same_for`, the one place that decides it); `check(fact, store)` looks each of them
+  up again. Nothing derived is stored.
+- `ask(store, question, opts) -> Answer` (`ask.rs`, `ask/`): a question of a fixed form,
+  answered from the graph without a model: certain, maybe and unknown rows in groups of their own, each with its place
+  and its chain. A question that fits no form is refused with the list of forms. Same graph,
+  same question, same bytes. `names.rs` says what a name can stand for. Guide:
+  [ONTOLOGY.md](ONTOLOGY.md).
 
 ## argus-memory
 
@@ -337,6 +399,13 @@ The issues of a project, their contexts, and the runs of a model on them
 A conversation has one row per message, reasoning, tool call and run, written when it is
 done; `after=<seq>` gives the rows behind it and the earlier ones that changed since.
 
+## argus-agent
+
+The Reviewer (`desktop/DESIGN.md` section 9). `claims.rs` looks up the files, lines and names
+that a finding, a summary or a chat answer mentions, in the version under review and its diff,
+without the graph and without a model. The result is stored with the review and shown to the
+person. The model never hears of it, and no finding is dropped for it.
+
 ## argus-proxy
 
 The daemon (`server.rs`) and the decisions it makes on each Responses request.
@@ -347,6 +416,7 @@ The daemon (`server.rs`) and the decisions it makes on each Responses request.
 | `responses.rs` | One request body: the history of tool calls (shell, code-mode script, patch, other tool; whether each may change files), the frames around an output (`Exit code:`, `Wall time ... Output:`, a JSON object, exec results as JSON lines), and `transform`, which rewrites tool outputs and adds packs in conversation order |
 | `session.rs` | What one conversation remembers: each item's decision, replayed first; the rule chain for a new item; follow-up judging (`judge`); the cache-break comparison (`compare_prefix`); the ledger of hash prefixes and rule ids, and the text of each pack still inserted, kept with the record; `begin_request` and `revert_new` for the retry; `shadow_decide` for replays |
 | `notes.rs` | The two notes Argus can add besides packs, with their settings (`working_map`, `batch_reads`): the map of the files worked on, right behind the summary of a compaction, and the line that asks to read several things in one step, behind the first message. Each is decided once, at its anchor, and replayed from the ledger. Also the windows: what Codex reads and searches again in the 20 requests after a compaction, with and without a map |
+| `profiles.rs` | Recorded profiles a person imported: reading the file, what is taken out of it before it is stored (folders, arguments, the computer), the two records of a profile and their limits, the boxes of the flame graph, and what Codex is told about where the time goes, or why nothing (`Why`). The heads are in memory, so a request never waits for the usage store. `session.rs` decides whether a message hears of it (`profile_notes`) and puts it into the message's pack |
 | `brief.rs` | What a run on an issue is told first: evidence pack, remembered facts and earlier runs, in the frame of a pack, which nothing inside it can end; a message that holds that frame gets no pack, and the next one at most a follow-up |
 | `rules.rs` | The twelve rule ids, their kinds (lossy, lossless, measure-only), modes and defaults, per-rule and per-cohort counters, and the fixed thresholds (`FOLLOW_UP_CALLS` 3, `SKELETON_FOLLOW_UP_CALLS` 5, `MIN_JUDGED` 200, `DEMOTE_ABOVE` 0.15, `HEALTHY_BELOW` 0.05) |
 | `command.rs` | What a shell command was for (`purpose`): normalisation (leading statements that print nothing, wrappers, `ARGUS_RAW=1`, `rtk`), whether it is one producer and whether its exit status is masked, subcommand allowlists, read forms, read-only commands, patch paths; `script_plan` for code-mode scripts with one or several commands |

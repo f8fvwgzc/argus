@@ -152,11 +152,11 @@ fn self_outside_a_class_is_never_static() {
     let mut r = Repo::new();
     r.file("svc/patch.py", "svc");
     let patched = r.function("svc/patch.py", "patched_save");
-    let flush = r.function("svc/patch.py", "flush");
-    r.call(&patched, "self", "flush", 3);
+    let flush_rows = r.function("svc/patch.py", "flush_rows");
+    r.call(&patched, "self", "flush_rows", 3);
     let res = run(&r);
-    // `self` is a plain parameter here: the module-level `flush` is a name match only.
-    expect(&res, EdgeType::Calls, &patched, &flush, "inferred", 0.40);
+    // `self` is a plain parameter here: the module-level `flush_rows` is a name match only.
+    expect(&res, EdgeType::Calls, &patched, &flush_rows, "inferred", 0.40);
 }
 
 #[test]
@@ -447,6 +447,250 @@ fn a_module_name_shared_by_two_services_resolves_to_the_importers_own() {
     assert_eq!(edges_from(&res, EdgeType::Imports, &file_id("c/main.py")).len(), 0);
     assert_eq!(res.stats.imports_external, 1);
     expect(&res, EdgeType::Calls, &c_main, "unresolved:helper", "unresolved", 0.0);
+}
+
+/// Tests that put `skills/scripts` on the path by hand, with an old copy of it
+/// among their own files.
+#[test]
+fn a_module_in_several_places_is_one_the_importer_can_see_or_none() {
+    let mut r = Repo::new();
+    for path in [
+        "tests/test_tool.py",
+        "tests/old/scripts/tool.py",
+        "tests/old/scripts/run.py",
+    ] {
+        r.file(path, "tests");
+    }
+    r.file("skills/scripts/tool.py", "skills");
+    r.function("skills/scripts/tool.py", "reset");
+    let old = r.function("tests/old/scripts/tool.py", "reset");
+    let test = r.function("tests/test_tool.py", "test_reset");
+    let run_old = r.function("tests/old/scripts/run.py", "main");
+    for path in ["tests/test_tool.py", "tests/old/scripts/run.py"] {
+        r.import(path, "tool", "", "tool");
+    }
+    r.call(&test, "tool", "reset", 5);
+    r.call(&run_old, "tool", "reset", 5);
+    // The folder `src` beside the tests is likely on the path, also when it has an `__init__.py`.
+    r.file("a/src/__init__.py", "a");
+    for service in ["a", "b"] {
+        r.file(&format!("{service}/src/app/models.py"), service);
+    }
+    r.file("a/tests/test_models.py", "a");
+    r.import("a/tests/test_models.py", "app.models", "", "models");
+    let res = run(&r);
+    assert_eq!(
+        edges_from(&res, EdgeType::Imports, &file_id("tests/test_tool.py")).len(),
+        0
+    );
+    expect(&res, EdgeType::Calls, &test, "unresolved:reset", "unresolved", 0.0);
+    expect(&res, EdgeType::Calls, &run_old, &old, "static", 0.90);
+    let (from, to) = (file_id("a/tests/test_models.py"), file_id("a/src/app/models.py"));
+    expect(&res, EdgeType::Imports, &from, &to, "inferred", 0.50);
+}
+
+/// `import platform` beside a `scripts/fixes/platform.py`, and `import openai`
+/// in a repository that has its own `kit/embed/openai.py`.
+#[test]
+fn a_library_is_not_the_file_of_its_name_in_another_folder() {
+    let mut r = Repo::new();
+    for path in [
+        "app/run.py",
+        "app/near/queue.py",
+        "app/near/work.py",
+        "fixes/deep/platform.py",
+        "kit/embed/__init__.py",
+        "kit/embed/openai.py",
+        "kit/embed/types.py",
+        "kit/embed/client.py",
+        "bench/__init__.py",
+        "bench/cases.py",
+        "bench/report.py",
+    ] {
+        r.file(path, path.split('/').next().unwrap());
+    }
+    for (path, module) in [
+        ("app/run.py", "platform"),
+        ("app/run.py", "openai"),
+        ("app/run.py", "embed.openai"),
+        ("app/near/work.py", "queue"),
+        // A package's file does not mean itself or its neighbour.
+        ("kit/embed/openai.py", "openai"),
+        ("kit/embed/client.py", "types"),
+        ("bench/report.py", "cases"),
+    ] {
+        r.import(path, module, "", module);
+    }
+    let res = run(&r);
+    let found = |path: &str| -> Vec<String> {
+        let edges = edges_from(&res, EdgeType::Imports, &file_id(path));
+        edges.iter().map(|e| e.to.clone()).collect()
+    };
+    // `kit` can be on the path, `kit/embed` is a part of a package.
+    assert_eq!(found("app/run.py"), [file_id("kit/embed/openai.py")]);
+    // The folder of a script comes before the standard library.
+    assert_eq!(found("app/near/work.py"), [file_id("app/near/queue.py")]);
+    assert_eq!(found("kit/embed/openai.py"), [""; 0]);
+    assert_eq!(found("kit/embed/client.py"), [""; 0]);
+    assert_eq!(found("bench/report.py"), [file_id("bench/cases.py")]);
+}
+
+#[test]
+fn a_module_of_python_is_no_file_of_the_repository() {
+    let mut r = Repo::new();
+    for path in [
+        "tools/build.py",
+        "tools/wait.py",
+        "tools/select.py",
+        "worker/types.py",
+        "worker/queue.py",
+        "worker/platform/orders.py",
+        "platform/orders.py",
+        "email/message.py",
+    ] {
+        r.file(path, path.split('/').next().unwrap());
+    }
+    let build = r.function("tools/build.py", "build");
+    r.class("worker/types.py", "SimpleNamespace");
+    r.function("worker/queue.py", "drain");
+    let poll = r.function("tools/select.py", "poll");
+    r.import("tools/build.py", "types", "SimpleNamespace", "SimpleNamespace");
+    r.import("tools/build.py", "queue", "", "queue");
+    r.import("tools/build.py", "email.message", "", "email");
+    r.import("tools/build.py", "select", "", "select");
+    // Python's `platform` is one file, so this is the folder of the repository.
+    r.import("worker/queue.py", "platform.orders", "", "orders");
+    r.call(&build, "", "SimpleNamespace", 4);
+    r.call(&build, "queue", "drain", 5);
+    r.call(&build, "select", "poll", 6);
+    let res = run(&r);
+    let from = file_id("tools/build.py");
+    // A file beside the script hides the one of Python, when it is no package.
+    let found = edges_from(&res, EdgeType::Imports, &from);
+    assert_eq!(found.len(), 1);
+    expect(
+        &res,
+        EdgeType::Imports,
+        &from,
+        &file_id("tools/select.py"),
+        "inferred",
+        0.50,
+    );
+    expect(&res, EdgeType::Calls, &build, &poll, "inferred", 0.50);
+    assert_eq!(edges_from(&res, EdgeType::Calls, &build).len(), 1);
+    assert_eq!(res.stats.imports_external, 3);
+    let own = file_id("worker/platform/orders.py");
+    expect(
+        &res,
+        EdgeType::Imports,
+        &file_id("worker/queue.py"),
+        &own,
+        "static",
+        0.90,
+    );
+    assert_eq!(res.stats.total(EdgeType::DependsOn), 0);
+}
+
+#[test]
+fn a_file_of_a_package_is_not_imported_by_its_bare_name() {
+    let mut r = Repo::new();
+    for path in [
+        "middleware/pyproject.toml",
+        "middleware/shop_middleware/__init__.py",
+        "middleware/shop_middleware/stripe.py",
+        "middleware/shop_middleware/runtime.py",
+        "site/__init__.py",
+        "site/models.py",
+        "site/main.py",
+        "jobs/run.py",
+    ] {
+        r.file(path, path.split('/').next().unwrap());
+    }
+    r.class("middleware/shop_middleware/stripe.py", "Charge");
+    let run_job = r.function("jobs/run.py", "run_job");
+    r.import("jobs/run.py", "stripe", "", "stripe");
+    r.import("jobs/run.py", "models", "", "models");
+    r.import("middleware/shop_middleware/runtime.py", "stripe", "", "stripe");
+    r.import("site/main.py", "models", "", "models");
+    r.call(&run_job, "stripe", "Charge", 3);
+    let res = run(&r);
+    // `python site/main.py` finds it, `python -m site.main` does not.
+    let (main, models) = (file_id("site/main.py"), file_id("site/models.py"));
+    expect(&res, EdgeType::Imports, &main, &models, "inferred", 0.50);
+    assert_eq!(res.stats.total(EdgeType::Imports), 1);
+    assert_eq!(res.stats.imports_external, 3);
+    assert!(edges_from(&res, EdgeType::Calls, &run_job).is_empty());
+}
+
+#[test]
+fn a_script_beside_an_installed_package_finds_the_files_next_to_it() {
+    let mut r = Repo::new();
+    for path in [
+        "pyproject.toml",
+        "shop/__init__.py",
+        "shop/stripe.py",
+        "shop/pay.py",
+        "benchmarks/__init__.py",
+        "benchmarks/report.py",
+        "benchmarks/runs.py",
+        "benchmarks/redis/__init__.py",
+        "benchmarks/old/__init__.py",
+        "benchmarks/old/report.py",
+    ] {
+        r.file(path, path.split('/').next().unwrap());
+    }
+    r.import("benchmarks/report.py", "runs", "", "runs");
+    // The package of somebody else has the name of a folder further up.
+    r.import("benchmarks/old/report.py", "redis", "", "redis");
+    r.import("shop/pay.py", "stripe", "", "stripe");
+    let res = run(&r);
+    let (report, runs) = (file_id("benchmarks/report.py"), file_id("benchmarks/runs.py"));
+    expect(&res, EdgeType::Imports, &report, &runs, "inferred", 0.50);
+    assert_eq!(res.stats.total(EdgeType::Imports), 1);
+    assert_eq!(res.stats.imports_external, 2);
+}
+
+#[test]
+fn a_module_of_another_folder_is_sure_only_when_it_is_installed() {
+    let mut r = Repo::new();
+    for path in [
+        "sdk/pyproject.toml",
+        "sdk/src/shop_sdk/__init__.py",
+        "sdk/src/shop_sdk/client.py",
+        "sdk/examples/first.py",
+        "tests/parity/recorder.py",
+        "scripts/record.py",
+        "samples/build/wheel.py",
+        "shop/__init__.py",
+        "shop/wheel.py",
+    ] {
+        r.file(path, path.split('/').next().unwrap());
+    }
+    let first = r.function("sdk/examples/first.py", "first");
+    let connect = r.function("sdk/src/shop_sdk/client.py", "connect");
+    let record = r.function("scripts/record.py", "record");
+    let write = r.function("tests/parity/recorder.py", "write_case");
+    r.import("sdk/examples/first.py", "shop_sdk.client", "connect", "connect");
+    r.import("scripts/record.py", "recorder", "write_case", "write_case");
+    // The one of two that could be meant is no better than a guess between them.
+    r.import("scripts/record.py", "wheel", "", "wheel");
+    r.call(&first, "", "connect", 3);
+    r.call(&record, "", "write_case", 3);
+    let res = run(&r);
+    expect(&res, EdgeType::Calls, &first, &connect, "static", 0.90);
+    // Something has to put the folder on the path first.
+    expect(&res, EdgeType::Calls, &record, &write, "inferred", 0.50);
+    let service = |name: &str| service_id(name);
+    expect(
+        &res,
+        EdgeType::DependsOn,
+        &service("scripts"),
+        &service("tests"),
+        "inferred",
+        0.50,
+    );
+    assert_eq!(res.stats.get(EdgeType::Imports, "static"), 1);
+    assert_eq!(res.stats.get(EdgeType::Imports, "inferred"), 1);
 }
 
 #[test]

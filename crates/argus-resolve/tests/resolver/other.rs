@@ -143,21 +143,21 @@ fn a_name_match_stays_inside_the_languages_that_call_each_other() {
     let checkout = r.function("svc/cart.rb", "checkout");
     r.function("svc/money.go", "format_money");
     let handler = r.function("svc/app.py", "handler");
-    let slug = r.function("svc/util.ts", "slugify");
+    r.function("svc/util.ts", "slugify");
     r.function("svc/money.go", "slugify");
     let c_checkout = r.function("native/cart.c", "checkout_c");
     let round = r.function("native/money.cpp", "round_cents");
     // Ruby cannot call a Go function by name.
     r.call(&checkout, "", "format_money", 2);
-    // Python and TypeScript still see each other, and not Go.
+    // Python cannot call a TypeScript or a Go function by name.
     r.call(&handler, "", "slugify", 3);
     // C calls into C++.
     r.call(&c_checkout, "", "round_cents", 4);
     let res = run(&r);
     assert!(edges_from(&res, EdgeType::Calls, &checkout).is_empty());
-    expect(&res, EdgeType::Calls, &handler, &slug, "inferred", 0.50);
+    assert!(edges_from(&res, EdgeType::Calls, &handler).is_empty());
     expect(&res, EdgeType::Calls, &c_checkout, &round, "inferred", 0.50);
-    assert_eq!(res.stats.calls_external, 1);
+    assert_eq!(res.stats.calls_external, 2);
 }
 
 #[test]

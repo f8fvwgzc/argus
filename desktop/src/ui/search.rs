@@ -1,4 +1,5 @@
-//! ⌘K: one field that finds sessions, issues, reviews and projects by name.
+//! ⌘K: one field that finds sessions, issues, reviews and projects by name, and a tab that asks
+//! about the code ([`super::ask`]).
 //!
 //! The panel is a dialog of the main window. What is typed is never logged: titles are prompt
 //! text.
@@ -12,6 +13,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex};
 
+use super::ask::{AskView, OpenFolders};
 use super::board::BoardData;
 use super::projects::data::ProjectData;
 use super::projects::sessions::{client_icon, session_title};
@@ -42,10 +44,12 @@ pub enum Tab {
     Issues,
     Reviews,
     Projects,
+    /// Nothing is searched: the question is answered.
+    Ask,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Self::Sessions, Self::Issues, Self::Reviews, Self::Projects];
+    const ALL: [Tab; 5] = [Self::Sessions, Self::Issues, Self::Reviews, Self::Projects, Self::Ask];
 
     fn label(self) -> &'static str {
         match self {
@@ -53,6 +57,15 @@ impl Tab {
             Self::Issues => "Issues",
             Self::Reviews => "Reviews",
             Self::Projects => "Projects",
+            Self::Ask => "Ask the code",
+        }
+    }
+
+    /// What the empty field says.
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask a question about the code",
+            _ => "Search sessions, issues, reviews and projects",
         }
     }
 
@@ -62,6 +75,7 @@ impl Tab {
             Self::Issues => "Scope: issues of every project",
             Self::Reviews => "Scope: every code review",
             Self::Projects => "Scope: every project",
+            Self::Ask => "Scope: the code of one folder",
         }
     }
 
@@ -112,9 +126,10 @@ pub struct SearchPanel {
     board: Entity<BoardData>,
     reviews: Entity<ReviewData>,
     input: Entity<InputState>,
+    ask: Entity<AskView>,
     tab: Tab,
-    /// The results per tab, in the order of [`Tab::ALL`].
-    hits: [Vec<Hit>; 4],
+    /// The results per tab, in the order of [`Tab::ALL`]; none for questions.
+    hits: [Vec<Hit>; 5],
     selected: usize,
     scroll: UniformListScrollHandle,
     open: bool,
@@ -130,21 +145,34 @@ impl SearchPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions, issues, reviews and projects"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(Tab::Sessions.hint()));
+        let ask = cx.new(|cx| AskView::new(state.clone(), input.clone(), cx));
         let subscriptions = vec![
             cx.subscribe_in(
                 &input,
                 window,
-                |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                |this: &mut Self, input, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
+                        let typed = input.read(cx).value();
+                        this.ask.update(cx, |ask, cx| ask.typed(&typed, cx));
                         this.selected = 0;
                         this.find(cx);
+                    }
+                    InputEvent::PressEnter { .. } if this.tab == Tab::Ask => {
+                        this.ask.update(cx, |ask, cx| ask.enter(window, cx));
                     }
                     InputEvent::PressEnter { .. } => this.choose(this.selected, window, cx),
                     _ => {}
                 },
             ),
+            // The folder and the dots of the tab stand in the panel's own row.
+            cx.observe(&ask, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&ask, window, |this, _, _: &OpenFolders, window, cx| {
+                window.close_dialog(cx);
+                this.closed(cx);
+                this.state
+                    .update(cx, |s, cx| s.go(|place| place.section = Section::Folders, cx));
+            }),
             cx.observe(&projects, |this, _, cx| this.news(cx)),
             cx.observe(&board, |this, _, cx| this.news(cx)),
             cx.observe(&reviews, |this, _, cx| this.news(cx)),
@@ -155,6 +183,7 @@ impl SearchPanel {
             board,
             reviews,
             input,
+            ask,
             tab: Tab::Sessions,
             hits: Default::default(),
             selected: 0,
@@ -170,10 +199,10 @@ impl SearchPanel {
             window.close_dialog(cx);
             return;
         }
-        self.tab = Tab::of(self.state.read(cx).place.section.rail());
-        self.selected = 0;
         self.open = true;
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.ask.update(cx, |ask, cx| ask.start(cx));
+        self.set_tab(Tab::of(self.state.read(cx).place.section.rail()), window, cx);
         self.projects.update(cx, |d, cx| d.set_searching(true, cx));
         self.board.update(cx, |d, cx| d.reload(cx));
         self.reviews.update(cx, |d, cx| d.reload(cx));
@@ -181,13 +210,15 @@ impl SearchPanel {
         let panel = cx.entity();
         window.open_dialog(cx, move |dialog, window, _| {
             let height = px(HEIGHT).min(window.viewport_size().height - px(TOP + 48.));
-            let closed = panel.clone();
+            let (closed, asks) = (panel.clone(), panel.clone());
             dialog
                 .w(px(WIDTH))
                 .margin_top(px(TOP))
                 .px(theme::XL)
                 .py(theme::LG)
                 .close_button(false)
+                // Return closes a dialog. An answer is read in this one.
+                .on_ok(move |_, _, cx| asks.read(cx).tab != Tab::Ask)
                 .on_close(move |_, _, cx| closed.update(cx, |this, cx| this.closed(cx)))
                 .child(div().h(height).child(panel.clone()))
         });
@@ -214,6 +245,7 @@ impl SearchPanel {
             self.issues(&words, cx),
             self.reviews(&words, cx),
             self.projects(&words, cx),
+            Vec::new(),
         ];
         self.selected = self.selected.min(self.found().len().saturating_sub(1));
         cx.notify();
@@ -303,6 +335,9 @@ impl SearchPanel {
     }
 
     fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.tab == Tab::Ask {
+            return self.ask.update(cx, |ask, cx| ask.step(down, cx));
+        }
         let n = self.found().len();
         if n == 0 {
             return;
@@ -312,9 +347,14 @@ impl SearchPanel {
         cx.notify();
     }
 
-    fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
         self.selected = 0;
+        self.input
+            .update(cx, |input, cx| input.set_placeholder(tab.hint(), window, cx));
+        if tab == Tab::Ask {
+            self.ask.update(cx, |ask, cx| ask.shown(cx));
+        }
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
@@ -458,12 +498,18 @@ impl Render for SearchPanel {
         let tabs = Tab::ALL
             .iter()
             .zip(&self.hits)
-            .map(|(tab, hits)| (tab.label().into(), Some(hits.len() as i64)))
+            .map(|(tab, hits)| (tab.label().into(), (*tab != Tab::Ask).then_some(hits.len() as i64)))
             .collect();
         let at = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0);
         let view = cx.entity();
         let n = self.found().len();
-        let results = if n == 0 {
+        let asks = self.tab == Tab::Ask;
+        let folder = asks
+            .then(|| self.ask.update(cx, |ask, cx| ask.folder_button(&p, cx)))
+            .flatten();
+        let results = if asks {
+            self.ask.clone().into_any_element()
+        } else if n == 0 {
             self.nothing(&p, cx)
         } else {
             uniform_list(
@@ -498,10 +544,10 @@ impl Render for SearchPanel {
             .gap(theme::MD)
             .on_action(cx.listener(|this, _: &SearchUp, _, cx| this.step(false, cx)))
             .on_action(cx.listener(|this, _: &SearchDown, _, cx| this.step(true, cx)))
-            .on_action(cx.listener(|this, _: &SearchNextTab, _, cx| this.set_tab(this.tab.step(1), cx)))
-            .on_action(
-                cx.listener(|this, _: &SearchPreviousTab, _, cx| this.set_tab(this.tab.step(Tab::ALL.len() - 1), cx)),
-            )
+            .on_action(cx.listener(|this, _: &SearchNextTab, window, cx| this.set_tab(this.tab.step(1), window, cx)))
+            .on_action(cx.listener(|this, _: &SearchPreviousTab, window, cx| {
+                this.set_tab(this.tab.step(Tab::ALL.len() - 1), window, cx);
+            }))
             .child(
                 v_flex()
                     .flex_none()
@@ -527,13 +573,15 @@ impl Render for SearchPanel {
                                 )
                             }),
                     )
-                    .child(div().px(theme::MD).child(parts::text_tabs(
-                        "search-tabs",
-                        tabs,
-                        at,
-                        &p,
-                        move |ix, _, cx| view.update(cx, |this, cx| this.set_tab(Tab::ALL[ix], cx)),
-                    ))),
+                    .child(
+                        h_flex()
+                            .px(theme::MD)
+                            .justify_between()
+                            .child(parts::text_tabs("search-tabs", tabs, at, &p, move |ix, window, cx| {
+                                view.update(cx, |this, cx| this.set_tab(Tab::ALL[ix], window, cx));
+                            }))
+                            .children(folder),
+                    ),
             )
             .child(div().flex_1().min_h_0().child(results))
             .child(
@@ -545,7 +593,7 @@ impl Render for SearchPanel {
                     .text_color(p.dim)
                     .child(div().flex_1().min_w_0().truncate().child(self.tab.scope()))
                     .child(key("↑↓", "choose"))
-                    .child(key("↵", "open"))
+                    .child(key("↵", if asks { "ask" } else { "open" }))
                     .child(key("esc", "close")),
             )
     }
@@ -566,8 +614,9 @@ mod tests {
 
     #[test]
     fn tabs_go_round() {
-        assert_eq!(Tab::Projects.step(1), Tab::Sessions);
-        assert_eq!(Tab::Sessions.step(Tab::ALL.len() - 1), Tab::Projects);
+        assert_eq!(Tab::Projects.step(1), Tab::Ask);
+        assert_eq!(Tab::Ask.step(1), Tab::Sessions);
+        assert_eq!(Tab::Sessions.step(Tab::ALL.len() - 1), Tab::Ask);
         assert_eq!(Tab::of(Rail::Board), Tab::Issues);
     }
 

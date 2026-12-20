@@ -1,6 +1,7 @@
 //! What a review is: the types of the API (desktop/DESIGN.md section 9), and
 //! what the agent keeps beside them.
 
+use crate::claims::{Claims, Tally};
 use crate::ProjectInfo;
 use argus_providers::{ProviderId, Tokens, Use};
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,10 @@ pub(crate) struct Finding {
     pub fix: String,
     pub state: FindingState,
     pub reason: String,
+    /// Files, lines and names its texts claim, looked up in the version
+    /// (`crate::claims`). `None`: not looked up, as in older records.
+    #[serde(default)]
+    pub claims: Option<Claims>,
 }
 
 /// The name an enum has in the API: `request_changes`, `high`.
@@ -155,6 +160,9 @@ pub(crate) struct Review {
     pub state: RunState,
     pub verdict: Option<Verdict>,
     pub summary: String,
+    /// The claims of the summary, like [`Finding::claims`].
+    #[serde(default)]
+    pub claims: Option<Claims>,
     pub base: String,
     pub head: String,
     pub files: usize,
@@ -197,6 +205,7 @@ impl Review {
             state: RunState::Idle,
             verdict: None,
             summary: String::new(),
+            claims: None,
             base: String::new(),
             head: String::new(),
             files: 0,
@@ -260,6 +269,9 @@ pub(crate) struct Item {
     /// What the request that led to this step used; on its first step only.
     #[serde(default)]
     pub tokens: Option<Tokens>,
+    /// The claims of an answer in the chat, like [`Finding::claims`].
+    #[serde(default)]
+    pub claims: Option<Claims>,
 }
 
 impl Item {
@@ -276,6 +288,7 @@ impl Item {
             ok: true,
             running: false,
             tokens: None,
+            claims: None,
         }
     }
 }
@@ -426,6 +439,12 @@ pub(crate) struct Private {
     pub news: Vec<String>,
     /// Fingerprint of what was posted to GitHub.
     pub posted: String,
+    /// How the agent tried to disprove each finding, by its id: looked up with
+    /// the other texts of the finding, also after one of them changed.
+    pub challenges: BTreeMap<String, String>,
+    /// The claims of all answers in the chat. The answers are rows of their
+    /// own, which a list of reviews does not read.
+    pub chat: Tally,
 }
 
 #[cfg(test)]

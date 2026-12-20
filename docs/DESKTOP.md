@@ -171,12 +171,26 @@ Next to the traffic lights are three buttons: hide or show the sidebar, and `‹
 back to what you looked at before and forward again, down to the session, issue or review.
 They stay there while the sidebar is hidden.
 
-**Search** (⌘K) finds sessions, issues, reviews and projects by name.
+**Search** (⌘K) finds sessions, issues, reviews and projects by name. Its last tab, **Ask the
+code**, answers questions about the code of one folder from the graph, without a model:
+
+- Choose the folder at the right, type a question and press Return. While the field is empty, the
+  questions that can be asked are listed; a click puts one in the field with the name selected, so
+  you only type yours.
+- The answer is one or two sentences and, under them, the places with file and line. Each group says
+  **Certain** (read from the source), **Maybe** (matched by its name alone) or **Unknown** (the graph
+  has no link; a place to look at, not a fact).
+- A row with an arrow follows from several links: click it to see them in order. A click on a file
+  shows it in the Finder.
+- When a name fits several things, choose the one you mean. A question that fits none of the forms
+  is not answered.
+
+More: [ONTOLOGY.md](ONTOLOGY.md).
 
 | Key | Action |
 |---|---|
 | ⌘1 … ⌘5 | Overview, Projects, Live, Board, Code review |
-| ⌘K | search |
+| ⌘K | search, and ask the code |
 | ⌘[ and ⌘] | back and forward (also the side buttons of a mouse) |
 | ⌘B | hide or show the sidebar |
 | ⌘\ | hide or show the list |
@@ -337,6 +351,12 @@ the project it reads goes to the API address you set.
 **Findings** open to the quoted line, the reason and a fix. **Accept** one, or **Dismiss…** it
 with a reason: the agent remembers the reason for the next reviews of that project. Ask
 anything in the box below.
+
+**Names that are not there.** Argus looks up the files, lines and names a finding mentions, in the
+version under review. One that is nowhere is named in a quiet line under the finding: "Not found in
+this version". Under the verdict stands how many were checked, and under the list of all reviews how
+many were not found in total. It is a hint for you: the agent is not told, and a finding may name
+something because it is missing.
 
 **Post…** shows the exact text first and posts it under your GitHub name only when
 you press Post.

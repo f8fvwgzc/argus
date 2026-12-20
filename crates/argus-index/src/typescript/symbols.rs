@@ -70,8 +70,6 @@ pub(super) struct FunctionDef<'t, 'n> {
     /// Where the signature starts: at `const` for `const f = () => {}`.
     pub(super) sig_start: usize,
     pub(super) is_test: bool,
-    /// Reachable by its bare name: a declaration or a variable, not a member.
-    pub(super) bare: bool,
 }
 
 /// Records the symbol for a function, arrow function or method and visits its
@@ -81,9 +79,7 @@ pub(super) fn define_function(def: FunctionDef, ctx: &mut Ctx, scope: &Scope) ->
     let sig_end = body.map_or(def.func.end_byte(), |b| b.start_byte());
     let signature = ctx.signature(def.sig_start, sig_end);
     let (id, qn) = ctx.symbol(scope, def.name, def.kind, def.extent, signature, def.is_test);
-    if def.bare {
-        ctx.bare_callable.insert(id.clone());
-    }
+    ctx.defined.insert(def.func.id(), id.clone());
     let locals = Bindings::of(def.func, ctx.src, scope.locals);
     let inner = Scope {
         qn: &qn,
@@ -113,7 +109,6 @@ pub(super) fn function_declaration(decl: Node, outer: Node, ctx: &mut Ctx, scope
         extent: Extent::of(outer),
         sig_start: decl.start_byte(),
         is_test: false,
-        bare: true,
     };
     let id = define_function(def, ctx, scope);
     Some((id, name))
@@ -156,6 +151,7 @@ fn define_class(
     let sig_end = body.map_or(class.end_byte(), |b| b.start_byte());
     let signature = ctx.signature(sig_start, sig_end);
     let (id, qn) = ctx.symbol(scope, name, kind::CLASS, extent, signature, false);
+    ctx.defined.insert(class.id(), id.clone());
     heritage(class, &id, ctx, scope);
     let mut decorators = decorators.to_vec();
     decorators.extend(children_of_kind(class, "decorator"));
@@ -278,7 +274,6 @@ fn method(def: Node, before: &[Node], ctx: &mut Ctx, scope: &Scope) {
         },
         sig_start: after_decorators(def),
         is_test: false,
-        bare: false,
     };
     define_function(def, ctx, scope);
 }
@@ -316,7 +311,6 @@ fn field(def: Node, before: &[Node], ctx: &mut Ctx, scope: &Scope) {
         },
         sig_start: after_decorators(def),
         is_test: false,
-        bare: false,
     };
     define_function(def, ctx, scope);
 }
@@ -346,9 +340,8 @@ fn decorate(decorator: Node, def_id: &str, on_class: bool, ctx: &mut Ctx, scope:
     let Some(expr) = decorator_expr(decorator) else { return };
     if expr.kind() != "call_expression" {
         // `@Injectable`: the decorated symbol references the decorator.
-        let key = dotted(expr, ctx.src).and_then(|name| ctx.reference_key(&name, scope));
-        if let Some(key) = key {
-            ctx.fact(def_id, fact::REFERENCE, &key, "", lines(expr), true);
+        if let Some(name) = dotted(expr, ctx.src) {
+            ctx.reference(expr, &name, def_id, scope);
         }
         return;
     }
@@ -403,6 +396,7 @@ pub(super) fn enumeration(decl: Node, outer: Node, ctx: &mut Ctx, scope: &Scope)
     let body = decl.child_by_field_name("body");
     let signature = ctx.signature(decl.start_byte(), body.map_or(decl.end_byte(), |b| b.start_byte()));
     let (id, _) = ctx.symbol(scope, &name, kind::ENUM, Extent::of(outer), signature, false);
+    ctx.defined.insert(decl.id(), id.clone());
     // Member values are expressions and can call.
     if let Some(body) = body {
         visit_children(body, ctx, scope);
@@ -452,7 +446,6 @@ pub(super) fn variables(decl: Node, outer: Node, ctx: &mut Ctx, scope: &Scope) {
                     extent,
                     sig_start,
                     is_test: false,
-                    bare: true,
                 };
                 define_function(def, ctx, scope);
             }
@@ -494,7 +487,6 @@ fn object_members(object: Node, qn: &str, ctx: &mut Ctx, scope: &Scope) {
                     extent: Extent::of(member),
                     sig_start: member.start_byte(),
                     is_test: false,
-                    bare: false,
                 };
                 define_function(def, ctx, &inside);
             }
@@ -521,7 +513,6 @@ fn define_value(value: Node, fallback: &str, outer: Node, ctx: &mut Ctx, scope: 
             extent: Extent::of(outer),
             sig_start: value.start_byte(),
             is_test: false,
-            bare: false,
         };
         define_function(def, ctx, scope)
     } else if is_class_value(value) {
@@ -562,7 +553,6 @@ pub(super) fn assignment(node: Node, ctx: &mut Ctx, scope: &Scope) {
                     extent: Extent::of(node),
                     sig_start: node.start_byte(),
                     is_test: false,
-                    bare: false,
                 };
                 define_function(def, ctx, scope);
             } else {

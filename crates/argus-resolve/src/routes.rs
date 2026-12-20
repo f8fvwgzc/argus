@@ -19,6 +19,33 @@ pub(crate) fn http_method(detail: &str) -> String {
     }
 }
 
+/// The prefixes of nested routers, the outermost first, as one.
+pub(crate) fn join_prefixes<'p>(prefixes: impl Iterator<Item = &'p str>) -> String {
+    let mut whole = String::new();
+    for prefix in prefixes {
+        let part = prefix.trim().trim_matches('/');
+        if !part.is_empty() {
+            whole.push('/');
+            whole.push_str(part);
+        }
+    }
+    whole
+}
+
+/// The whole route of one that is registered under a prefix.
+pub(crate) fn join_route(prefix: &str, route: &str) -> String {
+    if prefix.is_empty() {
+        return route.to_string();
+    }
+    format!("{prefix}/{}", route.trim().trim_start_matches('/'))
+}
+
+/// True when a part of a route is put in at run time (`/${version}/orders`). A
+/// parameter (`/{id}`) is written out and is no hole.
+pub(crate) fn has_hole(route: &str) -> bool {
+    ["${", "{}", "%s", "%d"].iter().any(|hole| route.contains(hole))
+}
+
 pub(crate) fn methods_agree(a: &str, b: &str) -> bool {
     a == b || a == ANY || b == ANY
 }
@@ -85,6 +112,17 @@ mod tests {
         assert!(!matches("/{slug}", "https://api.example.com/users"));
         assert!(!matches("/{tenant}/{page}", "${BASE}/${a}/${b}"));
         assert!(!matches("/{id}", "/{id}"));
+    }
+
+    #[test]
+    fn prefixes_and_routes_are_joined_with_one_slash() {
+        let join = |prefixes: &[&str], route| join_route(&join_prefixes(prefixes.iter().copied()), route);
+        assert_eq!(join(&["/api/", "orders"], "/{id}"), "/api/orders/{id}");
+        assert_eq!(join(&["", "/"], "orders"), "orders");
+        assert_eq!(normalize_route(&join(&["/orders"], "")), "/orders");
+        assert_eq!(normalize_route(&join(&["/orders"], "/")), "/orders");
+        assert_eq!(normalize_route(&join(&["{tenant}"], "/orders")), "/{}/orders");
+        assert!(has_hole("/${a}/b") && has_hole("/%s") && !has_hole("/{id}/:id/<int:id>"));
     }
 
     #[test]

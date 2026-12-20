@@ -11,6 +11,7 @@
 
 use crate::command::{normalise, purpose, Normalised, Purpose};
 use crate::notes::{self, Asked, StoredNote, Trial, Window};
+use crate::profiles::{Measured, Shelf};
 use crate::rules::{cohort_key, CohortStats, Mode, RuleId, RuleModes, RuleStats};
 use crate::shorten::{
     cap_numbered_search, cap_search, check_run, clip_match_lines, condensed_upstream, inert, minify_json, skeleton,
@@ -76,6 +77,12 @@ pub struct Options {
     pub typed_by_person: bool,
     /// How long the reads for one working map may take together.
     pub map_time: std::time::Duration,
+    /// Where the time goes, from a recorded profile of the folder, for a
+    /// message about speed (see [`crate::profiles`]). Sent in a pack, under the
+    /// conditions of one.
+    pub profile_notes: Trial,
+    /// The profiles of the folder.
+    pub profiles: Shelf,
 }
 
 impl Default for Options {
@@ -96,6 +103,8 @@ impl Default for Options {
             family: String::new(),
             typed_by_person: true,
             map_time: notes::MAP_TIME,
+            profile_notes: Trial::Shadow,
+            profiles: Shelf::default(),
         }
     }
 }
@@ -206,6 +215,8 @@ pub struct Saved {
     pub batch_lines: usize,
     pub note_tokens: usize,
     pub maps_would_add: usize,
+    /// What the profiles of the folder had to say.
+    pub profile_notes: ProfileNotes,
     /// Messages the person typed in this conversation, a text typed twice
     /// counted twice; those a copy brings with its history are not its own.
     pub typed_messages: usize,
@@ -218,6 +229,42 @@ pub struct Saved {
 impl Saved {
     fn rule(&mut self, rule: RuleId) -> &mut RuleStats {
         self.by_rule.entry(rule.as_str().to_string()).or_default()
+    }
+}
+
+/// Counts of the messages about speed, each when it is first decided: what a
+/// recorded profile said to them, or would have said.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ProfileNotes {
+    /// Messages about speed in a folder with a graph.
+    pub asked: u64,
+    /// Texts sent, and their tokens (part of those of the packs).
+    pub added: u64,
+    pub tokens: u64,
+    /// Texts that were worked out and not sent, and their tokens.
+    pub would_add: u64,
+    pub tokens_would_add: u64,
+    /// How long the reads took together, and the slowest of them.
+    pub microseconds: u64,
+    pub slowest_microseconds: u64,
+    /// Why there was nothing to say, by reason.
+    pub silent: BTreeMap<String, u64>,
+}
+
+impl ProfileNotes {
+    /// Count `other`'s messages too.
+    pub fn add(&mut self, other: &ProfileNotes) {
+        self.asked += other.asked;
+        self.added += other.added;
+        self.tokens += other.tokens;
+        self.would_add += other.would_add;
+        self.tokens_would_add += other.tokens_would_add;
+        self.microseconds += other.microseconds;
+        self.slowest_microseconds = self.slowest_microseconds.max(other.slowest_microseconds);
+        for (reason, n) in &other.silent {
+            *self.silent.entry(reason.clone()).or_default() += n;
+        }
     }
 }
 
@@ -310,6 +357,11 @@ pub struct Ledger {
     /// older version, which added none.
     #[serde(default)]
     pub notes: Vec<StoredNote>,
+    /// Profiles whose text was counted and not sent, each once, as it would be
+    /// sent once. Missing in a ledger of an older version, which counted one once
+    /// more after every restart.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub shadow_profiles: BTreeSet<String>,
 }
 
 /// A typed request the prompt enhancer rewrote in this request, for the page.
@@ -347,6 +399,7 @@ impl Default for Ledger {
             prompts_on_wire: true,
             marker: Marker::Current.version(),
             notes: Vec::new(),
+            shadow_profiles: BTreeSet::new(),
         }
     }
 }
@@ -617,6 +670,7 @@ struct RequestLog {
     pending_added: Vec<String>,
     files_added: Vec<String>,
     shadow_files_added: Vec<String>,
+    shadow_profiles_added: Vec<String>,
     /// Tokens not sent because of replaced items present in this request.
     removed_present: i64,
     /// Tokens Argus added that are present in this request: its packs, its
@@ -692,6 +746,22 @@ struct Decided {
     max_seeds: usize,
     seeds: Vec<String>,
     files: Vec<String>,
+}
+
+/// The tokens a new pack may have.
+struct PackRoom {
+    /// Left in the budget of the conversation.
+    room: usize,
+    /// It is not the first one, so it is kept short.
+    follow_up: bool,
+    /// What both allow.
+    cap: usize,
+}
+
+/// What stands among the starting points of a pack that carries what a profile
+/// says, so that it is not said again while that pack is in the history.
+fn profile_mark(measured: &Measured) -> String {
+    format!("profile:{}", measured.id)
 }
 
 /// True when `path` appears in `text` as a whole path: not as the end of a
@@ -1320,6 +1390,149 @@ impl Session {
         Some(text)
     }
 
+    /// What goes behind a typed message seen for the first time: its pack, with
+    /// what a profile of the folder says when the message is about speed.
+    /// Without a pack of its own to go in, that goes alone.
+    fn decide_context(
+        &mut self,
+        graph: &Graph,
+        id: &str,
+        user_text: &str,
+        words: &BTreeSet<String>,
+        before: &Before,
+        opts: &Options,
+    ) -> Option<Decided> {
+        // A message of the issue board can bring its own (`brief`).
+        if !opts.inject_context || user_text.len() > 8000 || context_in(user_text).is_some() {
+            return None;
+        }
+        let Some(measured) = self.measured(graph, id, user_text, before, opts) else {
+            return self.decide_pack(graph, id, user_text, words, before, opts, None);
+        };
+        let pack = self.decide_pack(graph, id, user_text, words, before, opts, Some(&measured.text));
+        let mut decided = match pack {
+            Some(pack) => pack,
+            None => Decided {
+                text: self.alone(&measured),
+                cap: self.room_for_pack(before, opts).cap,
+                max_seeds: PACK_SEEDS,
+                seeds: Vec::new(),
+                files: Vec::new(),
+            },
+        };
+        let mark = profile_mark(&measured);
+        self.pack_seeds.entry(id.to_string()).or_default().push(mark.clone());
+        decided.seeds.push(mark);
+        for file in measured.files {
+            if self.relevant_files.insert(file.clone()) {
+                self.request.relevant_files_added.push(file.clone());
+            }
+            if !decided.files.contains(&file) {
+                decided.files.push(file);
+            }
+        }
+        Some(decided)
+    }
+
+    /// What a profile of the folder says to the message `id`, when it is to be
+    /// sent: it fits behind the message, with a pack or alone. `None` when the
+    /// message is not about speed, there is nothing to say, or it is only
+    /// counted; the counters say which.
+    fn measured(
+        &mut self,
+        graph: &Graph,
+        id: &str,
+        user_text: &str,
+        before: &Before,
+        opts: &Options,
+    ) -> Option<Measured> {
+        if opts.profile_notes == Trial::Off || !before.newest || !argus_profile::about_speed(user_text) {
+            return None;
+        }
+        let began = std::time::Instant::now();
+        let mut found = self.find_measured(graph, before, opts);
+        let took = began.elapsed();
+        if found.is_ok() && took > opts.profiles.time {
+            found = Err("slow");
+        }
+        let took = took.as_micros() as u64;
+        let notes = &mut self.saved.profile_notes;
+        notes.asked += 1;
+        notes.microseconds += took;
+        notes.slowest_microseconds = notes.slowest_microseconds.max(took);
+        let measured = match found {
+            Ok(measured) => measured,
+            Err(why) => {
+                *notes.silent.entry(why.to_string()).or_default() += 1;
+                return None;
+            }
+        };
+        let tokens = count(&measured.text) as u64;
+        let arm = match opts.profile_notes {
+            Trial::On => true,
+            Trial::Trial => notes::coin("profile notes", &format!("{}\0{id}", opts.family)),
+            Trial::Shadow | Trial::Off => false,
+        };
+        if arm && !opts.holdout {
+            notes.added += 1;
+            notes.tokens += tokens;
+        } else {
+            notes.would_add += 1;
+            notes.tokens_would_add += tokens;
+        }
+        if arm {
+            // A held-out conversation decides its pack as if it were sent.
+            return Some(measured);
+        }
+        let mark = profile_mark(&measured);
+        self.ledger.shadow_profiles.insert(mark.clone());
+        self.request.shadow_profiles_added.push(mark);
+        None
+    }
+
+    /// The text for [`Session::measured`], or the name of the reason for none.
+    fn find_measured(&self, graph: &Graph, before: &Before, opts: &Options) -> Result<Measured, &'static str> {
+        let measured = opts.profiles.measured(graph).map_err(|why| why.key())?;
+        let mark = profile_mark(&measured);
+        if self.request.present_seeds.contains(&mark) || self.ledger.shadow_profiles.contains(&mark) {
+            return Err("said_before");
+        }
+        if self.packs() >= opts.max_contexts {
+            return Err("limit");
+        }
+        let room = self.room_for_pack(before, opts);
+        if room.room < MIN_PACK_ROOM || count(&self.alone(&measured)) > room.cap {
+            return Err("no_room");
+        }
+        Ok(measured)
+    }
+
+    /// What a profile says, in a pack's frame and without the rest of a pack.
+    fn alone(&self, measured: &Measured) -> String {
+        let (open, close) = context_frame(self.marker());
+        let body = without_context_tags(&format!("{PACK_HEADER}\n\n{}", measured.text));
+        format!("{open}{body}\n{close}")
+    }
+
+    /// Packs of this conversation so far, the ones a held-out one would have got too.
+    fn packs(&self) -> usize {
+        self.saved.contexts_added + self.saved.contexts_would_add + self.pinned_contexts + self.pinned_would_add
+    }
+
+    fn room_for_pack(&self, before: &Before, opts: &Options) -> PackRoom {
+        let room = opts.pack_conversation_budget.saturating_sub(before.pack_tokens);
+        let follow_up = before.briefed
+            || self.ledger.contexts.values().any(|added| *added)
+            || self.saved.contexts_would_add > 0
+            || self.pinned_would_add > 0;
+        let cap = if follow_up {
+            room.min(FOLLOW_UP_PACK_TOKENS)
+        } else {
+            room
+        };
+        PackRoom { room, follow_up, cap }
+    }
+
     /// The pack for a typed message seen for the first time, and the tokens
     /// it was built to fit in.
     ///
@@ -1331,8 +1544,10 @@ impl Session {
     /// and is added only when one of its starting points is in a file that no
     /// tool call, tool output or pack before the message named. A pack that
     /// does not fit is built again with fewer starting points
-    /// ([`FEWER_SEEDS`]) before it is given up.
-    fn decide_context(
+    /// ([`FEWER_SEEDS`]) before it is given up. `measured` is a section it
+    /// carries about where the time goes, out of its own budget.
+    #[allow(clippy::too_many_arguments)]
+    fn decide_pack(
         &mut self,
         graph: &Graph,
         id: &str,
@@ -1340,13 +1555,9 @@ impl Session {
         words: &BTreeSet<String>,
         before: &Before,
         opts: &Options,
+        measured: Option<&str>,
     ) -> Option<Decided> {
-        let packs =
-            self.saved.contexts_added + self.saved.contexts_would_add + self.pinned_contexts + self.pinned_would_add;
-        // A message of the issue board can bring its own (`brief`).
-        if !opts.inject_context || user_text.len() > 8000 || context_in(user_text).is_some() {
-            return None;
-        }
+        let packs = self.packs();
         let at_limit = packs >= opts.max_contexts;
         let seeds = find_seeds(graph.store, user_text, &SeedOptions::default()).ok()?;
         let strong = seeds.iter().any(|s| {
@@ -1380,22 +1591,13 @@ impl Session {
             self.saved.contexts_known += 1;
             return None;
         }
-        let room = opts.pack_conversation_budget.saturating_sub(before.pack_tokens);
+        let PackRoom { room, follow_up, cap } = self.room_for_pack(before, opts);
         if room < MIN_PACK_ROOM {
             self.saved.contexts_over_budget += 1;
             return None;
         }
-        let follow_up = before.briefed
-            || self.ledger.contexts.values().any(|added| *added)
-            || self.saved.contexts_would_add > 0
-            || self.pinned_would_add > 0;
-        let cap = if follow_up {
-            room.min(FOLLOW_UP_PACK_TOKENS)
-        } else {
-            room
-        };
         let new_file = |built: &Built| built.seed_files.iter().any(|f| !f.is_empty() && !(before.mentions)(f));
-        let built = self.build_pack(graph, user_text, opts, Some(cap), PACK_SEEDS, true)?;
+        let built = self.build_pack(graph, user_text, opts, Some(cap), PACK_SEEDS, true, measured)?;
         if follow_up && !new_file(&built) {
             self.saved.contexts_known += 1;
             return None;
@@ -1413,7 +1615,7 @@ impl Session {
             if seeds >= found {
                 continue;
             }
-            let Some(fewer) = self.build_pack(graph, user_text, opts, Some(cap), seeds, true) else {
+            let Some(fewer) = self.build_pack(graph, user_text, opts, Some(cap), seeds, true, measured) else {
                 break;
             };
             if fewer.text.is_none() {
@@ -1465,7 +1667,7 @@ impl Session {
         if user_text.len() > 8000 {
             return None;
         }
-        let built = self.build_pack(graph, user_text, opts, cap, seeds, false)?;
+        let built = self.build_pack(graph, user_text, opts, cap, seeds, false, None)?;
         let text = built.text.clone()?;
         self.remember_pack(id, &built);
         self.ledger.pack_texts.insert(
@@ -1487,6 +1689,7 @@ impl Session {
     /// facts, cap and starting points give the same bytes. In a `new` pack no
     /// text of the project can end the frame; one that was sent before keeps
     /// the bytes it had.
+    #[allow(clippy::too_many_arguments)]
     fn build_pack(
         &self,
         graph: &Graph,
@@ -1495,6 +1698,7 @@ impl Session {
         cap: Option<usize>,
         max_seeds: usize,
         new: bool,
+        measured: Option<&str>,
     ) -> Option<Built> {
         let inside = |text: &str| match new {
             true => without_context_tags(text.trim_end()),
@@ -1513,6 +1717,7 @@ impl Session {
                 budget,
                 max_seeds,
                 header: (self.ledger.pack_format >= 1).then(|| PACK_HEADER.to_string()),
+                measured: measured.map(str::to_string),
                 ..PackOptions::default()
             },
         )
@@ -2010,6 +2215,9 @@ impl Session {
         }
         for f in &log.shadow_files_added {
             self.shadow_files.remove(f);
+        }
+        for mark in &log.shadow_profiles_added {
+            self.ledger.shadow_profiles.remove(mark);
         }
         // The retry decides them again, the same way.
         for k in &log.retired_added {
@@ -2907,7 +3115,7 @@ mod tests {
 
         // An earlier version sent the tag: its pack is repeated as it was, from
         // the ledger and, where that has no text, from the graph.
-        let sent = session.build_pack(&graph, request, &opts, None, PACK_SEEDS, false);
+        let sent = session.build_pack(&graph, request, &opts, None, PACK_SEEDS, false, None);
         let sent = sent.and_then(|built| built.text).unwrap();
         assert!(sent.matches(CONTEXT_CLOSE).count() > 1, "{sent}");
         let key = session.ledger.pack_texts.keys().next().unwrap().clone();

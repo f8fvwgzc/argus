@@ -1,0 +1,421 @@
+//! Routes of a router that another symbol puts under a prefix.
+
+use crate::support::*;
+use argus_core::{endpoint_id, fact, EdgeType, NodeLabel, Resolved};
+
+/// `symbol METHOD route`, and whether the edge is static, for every route.
+fn routes(res: &Resolved) -> Vec<(String, &str)> {
+    let mut found: Vec<(String, &str)> = res
+        .edges
+        .iter()
+        .filter(|e| e.edge_type == EdgeType::ExposesApi)
+        .map(|e| (node(res, NodeLabel::ApiEndpoint, &e.to).name.clone(), e.method.as_str()))
+        .collect();
+    found.sort();
+    found
+}
+
+fn expect_routes(r: &Repo, expected: &[(&str, &str)]) -> Resolved {
+    let res = run(r);
+    let expected: Vec<(String, &str)> = expected
+        .iter()
+        .map(|(route, method)| (format!("GET {route}"), *method))
+        .collect();
+    assert_eq!(routes(&res), expected);
+    res
+}
+
+/// `main` in Go, and a package with a function that registers two routes.
+fn go() -> (Repo, String, String) {
+    let mut r = Repo::new();
+    r.file("cmd/main.go", "shop");
+    r.file("orders/routes.go", "shop");
+    let main = r.function("cmd/main.go", "main");
+    let register = r.function("orders/routes.go", "Register");
+    let line = r.symbol(&register).start_line;
+    r.fact(&register, fact::API_EXPOSE, "/", "GET", line + 1, true);
+    r.fact(&register, fact::API_EXPOSE, "/{id}", "GET", line + 2, true);
+    (r, main, register)
+}
+
+#[test]
+fn a_route_of_a_router_that_is_mounted_nowhere_stays_as_it_is() {
+    let (r, ..) = go();
+    expect_routes(&r, &[("/", "static"), ("/{}", "static")]);
+}
+
+#[test]
+fn the_prefix_of_a_mount_is_put_in_front() {
+    let (mut r, main, register) = go();
+    r.mount(&main, "/orders/", "orders.Register", 12);
+    // The function is found by its package and name.
+    let res = expect_routes(&r, &[("/orders", "inferred"), ("/orders/{}", "inferred")]);
+    let id = endpoint_id("GET", "/orders/{}");
+    let e = expect(&res, EdgeType::ExposesApi, &register, &id, "inferred", 0.50);
+    assert_eq!((e.evidence_file.as_str(), e.start_line), ("orders/routes.go", 22));
+    assert_eq!(node(&res, NodeLabel::ApiEndpoint, &id).name, "GET /orders/{}");
+}
+
+#[test]
+fn a_router_that_is_imported_is_mounted_for_sure() {
+    let mut r = Repo::new();
+    for path in ["web/app.ts", "web/orders.ts", "web/users.ts"] {
+        r.file(path, "web");
+    }
+    let app = r.id_of_module("web/app.ts");
+    let orders = r.id_of_module("web/orders.ts");
+    let users = r.function("web/users.ts", "usersRouter");
+    let line = r.symbol(&users).start_line + 1;
+    r.fact(&orders, fact::API_EXPOSE, "/:id", "GET", 5, true);
+    r.fact(&users, fact::API_EXPOSE, "/me", "GET", line, true);
+    // `export default router`, a variable and no symbol.
+    r.import("web/app.ts", "./orders", "default", "ordersRouter");
+    r.import("web/app.ts", "./users", "usersRouter", "usersRouter");
+    r.mount(&app, "/orders", "ordersRouter", 8);
+    r.mount(&app, "/users", "usersRouter()", 9);
+    r.mount(&app, "/gone", "somethingElse", 10);
+    let res = expect_routes(&r, &[("/orders/{}", "static"), ("/users/me", "static")]);
+    assert_eq!(res.stats.counts.get("EXPOSES_API/external"), Some(&1));
+}
+
+#[test]
+fn a_router_is_followed_through_files_that_hand_it_on() {
+    let mut r = Repo::new();
+    for path in ["api/__init__.py", "api/orders.py", "main.py"] {
+        r.file(path, "api");
+    }
+    let main = r.id_of_module("main.py");
+    let handler = r.function("api/orders.py", "list_orders");
+    let line = r.symbol(&handler).start_line;
+    r.fact(&handler, fact::API_EXPOSE, "/list", "GET", line, true);
+    r.import("api/__init__.py", "api.orders", "router", "orders_router");
+    r.import("main.py", "api", "orders_router", "orders_router");
+    r.import("main.py", "api", "orders", "orders");
+    r.mount(&main, "/a", "orders_router", 8);
+    r.mount(&main, "/b", "orders.router", 9);
+    // One router under two prefixes: one endpoint each.
+    expect_routes(&r, &[("/a/list", "static"), ("/b/list", "static")]);
+}
+
+#[test]
+fn a_module_that_is_named_in_a_string_is_mounted() {
+    let mut r = Repo::new();
+    for path in ["site/urls.py", "orders/urls.py", "orders/views.py"] {
+        r.file(path, "site");
+    }
+    let site = r.id_of_module("site/urls.py");
+    let orders = r.id_of_module("orders/urls.py");
+    let view = r.function("orders/views.py", "detail");
+    r.import("orders/urls.py", "orders", "views", "views");
+    r.route_to(&orders, "<int:id>/", "views.detail", 6);
+    r.mount(&site, "orders/", "orders.urls", 4);
+    let res = expect_routes(&r, &[("/orders/{}", "static")]);
+    let id = endpoint_id("GET", "/orders/{}");
+    expect(&res, EdgeType::ExposesApi, &view, &id, "static", 0.90);
+}
+
+#[test]
+fn mounts_are_followed_to_the_outermost() {
+    let (mut r, main, _) = go();
+    r.file("api/api.go", "shop");
+    let api = r.function("api/api.go", "Routes");
+    let line = r.symbol(&api).start_line;
+    r.mount(&api, "/orders", "orders.Register", line + 1);
+    r.mount(&main, "/v1", "api.Routes", 11);
+    r.mount(&main, "/v2/{tenant}", "api.Routes", 12);
+    expect_routes(
+        &r,
+        &[
+            ("/v1/orders", "inferred"),
+            ("/v1/orders/{}", "inferred"),
+            ("/v2/{}/orders", "inferred"),
+            ("/v2/{}/orders/{}", "inferred"),
+        ],
+    );
+}
+
+#[test]
+fn a_handler_inside_the_function_that_makes_the_router_is_registered_in_it() {
+    let mut r = Repo::new();
+    r.file("app/orders.py", "app");
+    r.file("app/main.py", "app");
+    let factory = r.function("app/orders.py", "make_router");
+    let handler = r.function("app/orders.py", "make_router.list_orders");
+    let after = r.function("app/orders.py", "outside");
+    r.symbol(&factory).end_line = 29;
+    let inside = r.symbol(&handler);
+    (inside.start_line, inside.end_line) = (22, 26);
+    inside.body = "    @router.get(\"/a\")\n    @router.get(\"/b\")\n    def list_orders():\n        pass".into();
+    r.fact(&handler, fact::API_EXPOSE, "/a", "GET", 22, true);
+    r.fact(&handler, fact::API_EXPOSE, "/b", "GET", 23, true);
+    r.fact(&after, fact::API_EXPOSE, "/c", "GET", 30, true);
+    let main = r.id_of_module("app/main.py");
+    r.import("app/main.py", "app.orders", "make_router", "make_router");
+    r.mount(&main, "/orders", "make_router()", 5);
+    expect_routes(
+        &r,
+        &[("/c", "static"), ("/orders/a", "static"), ("/orders/b", "static")],
+    );
+}
+
+#[test]
+fn routes_of_a_class_get_the_prefix_of_the_class() {
+    let mut r = Repo::new();
+    r.file("web/orders.ts", "web");
+    r.file("web/app.ts", "web");
+    let class = r.class("web/orders.ts", "Orders");
+    r.symbol(&class).end_line = 60;
+    let list = r.method("web/orders.ts", "Orders", "list");
+    let line = r.symbol(&list).start_line;
+    r.fact(&list, fact::API_EXPOSE, "/list", "GET", line, true);
+    let app = r.id_of_module("web/app.ts");
+    r.import("web/app.ts", "./orders", "Orders", "Orders");
+    r.mount(&app, "/orders", "Orders", 5);
+    expect_routes(&r, &[("/orders/list", "static")]);
+}
+
+#[test]
+fn a_prefix_that_is_not_written_out_makes_the_route_a_guess() {
+    for (prefix, literal, whole) in [
+        ("/${version}", true, "/{}/list"),
+        ("/%s", true, "/{}/list"),
+        ("/orders", false, "/orders/list"),
+    ] {
+        let mut r = Repo::new();
+        r.file("web/app.ts", "web");
+        r.file("web/orders.ts", "web");
+        let app = r.id_of_module("web/app.ts");
+        let orders = r.id_of_module("web/orders.ts");
+        r.fact(&orders, fact::API_EXPOSE, "list", "GET", 5, true);
+        r.import("web/app.ts", "./orders", "router", "router");
+        r.fact(&app, fact::API_MOUNT, prefix, "", 8, literal);
+        r.target("router");
+        expect_routes(&r, &[(whole, "inferred")]);
+    }
+}
+
+#[test]
+fn a_mount_without_a_prefix_changes_nothing() {
+    let mut r = Repo::new();
+    r.file("web/app.ts", "web");
+    r.file("web/orders.ts", "web");
+    let app = r.id_of_module("web/app.ts");
+    let orders = r.id_of_module("web/orders.ts");
+    r.fact(&orders, fact::API_EXPOSE, "/list", "GET", 5, true);
+    r.import("web/app.ts", "./orders", "router", "router");
+    r.mount(&app, "", "router", 8);
+    expect_routes(&r, &[("/list", "static")]);
+}
+
+#[test]
+fn two_routers_of_one_file_cannot_be_told_apart() {
+    let mut r = Repo::new();
+    r.file("web/app.ts", "web");
+    r.file("web/orders.ts", "web");
+    let app = r.id_of_module("web/app.ts");
+    let orders = r.id_of_module("web/orders.ts");
+    r.fact(&orders, fact::API_EXPOSE, "/list", "GET", 5, true);
+    r.import("web/app.ts", "./orders", "publicRoutes", "publicRoutes");
+    r.import("web/app.ts", "./orders", "adminRoutes", "adminRoutes");
+    r.mount(&app, "/public", "publicRoutes", 8);
+    r.mount(&app, "/admin", "adminRoutes", 9);
+    expect_routes(&r, &[("/admin/list", "inferred"), ("/public/list", "inferred")]);
+}
+
+#[test]
+fn a_route_on_an_imported_router_may_have_its_prefix() {
+    let mut r = Repo::new();
+    for path in ["shop/__init__.py", "shop/routes.py", "shop/forms.py", "app.py"] {
+        r.file(path, "shop");
+    }
+    let app = r.id_of_module("app.py");
+    let index = r.function("shop/routes.py", "index");
+    let line = r.symbol(&index).start_line;
+    r.fact(&index, fact::API_EXPOSE, "/index", "GET", line, true);
+    let health = r.function("app.py", "health");
+    let line = r.symbol(&health).start_line;
+    r.fact(&health, fact::API_EXPOSE, "/health", "GET", line, true);
+    r.import("shop/routes.py", "shop", "blueprint", "blueprint");
+    r.import("shop/forms.py", "shop", "blueprint", "blueprint");
+    r.import("app.py", "shop", "blueprint", "blueprint");
+    r.mount(&app, "/shop", "blueprint", 5);
+    // Nothing says that `index` is on the blueprint and not on something else.
+    expect_routes(&r, &[("/health", "static"), ("/shop/index", "inferred")]);
+    // With two of them, nothing says which.
+    r.file("admin.py", "shop");
+    r.import("shop/routes.py", "admin", "admin", "admin");
+    r.import("app.py", "admin", "admin", "admin");
+    r.mount(&app, "/admin", "admin", 6);
+    expect_routes(&r, &[("/health", "static"), ("/index", "inferred")]);
+}
+
+#[test]
+fn a_file_of_routes_is_mounted_by_its_path() {
+    let mut r = Repo::new();
+    for path in ["routes/web.php", "routes/admin.php", "config/routes.rb"] {
+        r.file(path, "web");
+    }
+    let web = r.id_of_module("routes/web.php");
+    let admin = r.id_of_module("routes/admin.php");
+    r.fact(&admin, fact::API_EXPOSE, "/users", "GET", 5, true);
+    r.mount(&web, "/admin", "routes/admin.php", 7);
+    r.mount(&web, "/near", "./admin.php", 8);
+    r.mount(&web, "/gone", "routes/gone.php", 9);
+    let res = expect_routes(&r, &[("/admin/users", "static"), ("/near/users", "static")]);
+    assert_eq!(res.stats.counts.get("EXPOSES_API/external"), Some(&1));
+}
+
+#[test]
+fn routers_that_mount_each_other_end() {
+    let mut r = Repo::new();
+    for path in ["a/a.go", "b/b.go"] {
+        r.file(path, "x");
+    }
+    let a = r.function("a/a.go", "RoutesA");
+    let b = r.function("b/b.go", "RoutesB");
+    r.fact(&a, fact::API_EXPOSE, "/x", "GET", 11, true);
+    r.fact(&b, fact::API_EXPOSE, "/y", "GET", 21, true);
+    r.mount(&a, "/b", "b.RoutesB", 12);
+    r.mount(&b, "/a", "a.RoutesA", 22);
+    r.mount(&a, "/self", "a.RoutesA", 13);
+    expect_routes(&r, &[("/a/x", "inferred"), ("/b/y", "inferred")]);
+}
+
+#[test]
+fn eight_levels_are_followed_and_no_more() {
+    let chain = |levels: usize| {
+        let mut r = Repo::new();
+        let mut functions = Vec::new();
+        for n in 0..=levels {
+            let path = format!("p{n}/r.ts");
+            r.file(&path, "x");
+            functions.push(r.function(&path, &format!("routes{n}")));
+        }
+        let at = |r: &mut Repo, n: usize| r.symbol(&functions[n]).start_line + 1;
+        let line = at(&mut r, 0);
+        r.fact(&functions[0], fact::API_EXPOSE, "/x", "GET", line, true);
+        for n in 0..levels {
+            let line = at(&mut r, n + 1);
+            let name = format!("routes{n}");
+            r.import(&format!("p{}/r.ts", n + 1), &format!("../p{n}/r"), &name, &name);
+            r.mount(&functions[n + 1], &format!("/l{n}"), &name, line);
+        }
+        r
+    };
+    expect_routes(&chain(8), &[("/l7/l6/l5/l4/l3/l2/l1/l0/x", "static")]);
+    expect_routes(&chain(9), &[("/l7/l6/l5/l4/l3/l2/l1/l0/x", "inferred")]);
+}
+
+#[test]
+fn a_router_with_more_prefixes_than_make_sense_stays_as_it_is() {
+    // Three ways at each of eight levels are 6,561 prefixes.
+    let mut r = Repo::new();
+    r.file("x/r.go", "x");
+    let mut functions = Vec::new();
+    for n in 0..9 {
+        functions.push(r.function("x/r.go", &format!("Routes{n}")));
+    }
+    r.fact(&functions[0], fact::API_EXPOSE, "/x", "GET", 11, true);
+    for n in 0..8 {
+        let line = r.symbol(&functions[n + 1]).start_line;
+        for way in 0..3 {
+            r.mount(
+                &functions[n + 1],
+                &format!("/{n}{way}"),
+                &format!("Routes{n}"),
+                line + way,
+            );
+        }
+    }
+    expect_routes(&r, &[("/x", "inferred")]);
+}
+
+#[test]
+fn a_mount_in_a_test_says_nothing_about_the_program() {
+    let mut r = Repo::new();
+    r.file("web/orders.ts", "web");
+    r.test_file("web/orders.test.ts", "web");
+    let orders = r.id_of_module("web/orders.ts");
+    let test = r.id_of_module("web/orders.test.ts");
+    r.fact(&orders, fact::API_EXPOSE, "/list", "GET", 5, true);
+    r.import("web/orders.test.ts", "./orders", "router", "router");
+    r.mount(&test, "/under-test", "router", 8);
+    expect_routes(&r, &[("/list", "static")]);
+}
+
+#[test]
+fn two_functions_that_can_be_meant_are_not_mounted() {
+    let (mut r, main, _) = go();
+    r.file("legacy/routes.go", "shop");
+    r.function("legacy/routes.go", "Register");
+    r.mount(&main, "/orders", "r.Register", 12);
+    // The prefix can be theirs, so the route is no longer sure.
+    let res = expect_routes(&r, &[("/", "inferred"), ("/{}", "inferred")]);
+    assert_eq!(res.stats.counts.get("EXPOSES_API/ambiguous"), Some(&1));
+}
+
+#[test]
+fn a_client_call_finds_the_whole_route() {
+    let mut r = Repo::new();
+    for path in ["web/app.ts", "web/orders.ts"] {
+        r.file(path, "web");
+    }
+    r.file("shop/client.ts", "shop");
+    let app = r.id_of_module("web/app.ts");
+    let orders = r.id_of_module("web/orders.ts");
+    r.fact(&orders, fact::API_EXPOSE, "/:id", "GET", 5, true);
+    r.import("web/app.ts", "./orders", "router", "router");
+    r.mount(&app, "/orders", "router", 8);
+    let client = r.function("shop/client.ts", "load");
+    r.fact(&client, fact::API_CALL, "/orders/${id}", "GET", 12, true);
+    let res = run(&r);
+    let id = endpoint_id("GET", "/orders/{}");
+    expect(&res, EdgeType::CallsApi, &client, &id, "inferred", 0.60);
+}
+
+#[test]
+fn many_routes_and_mounts_are_quick() {
+    let mut r = Repo::new();
+    r.file("cmd/main.go", "x");
+    let main = r.function("cmd/main.go", "main");
+    r.symbol(&main).end_line = 1_000_000;
+    let mut input = std::mem::take(&mut r.input);
+    let (template, file) = (input.symbols[1].clone(), input.files[0].clone());
+    let mut one = Repo::new();
+    for n in 0..2500 {
+        let path = format!("p{n}/routes.go");
+        input.files.push(argus_core::FileRec {
+            id: argus_core::file_id(&path),
+            path: path.clone(),
+            ..file.clone()
+        });
+        let id = argus_core::symbol_id(&path, "Register", "function");
+        input.symbols.push(argus_core::SymbolRec {
+            id: id.clone(),
+            name: "Register".into(),
+            qualified_name: format!("p{n}.routes.Register"),
+            file_path: path.clone(),
+            start_line: 10,
+            end_line: 20,
+            ..template.clone()
+        });
+        one.fact_in(&path, &id, fact::API_EXPOSE, "/x", "GET", 11, true);
+        one.fact_in(
+            "cmd/main.go",
+            &main,
+            fact::API_MOUNT,
+            &format!("/{n}"),
+            "",
+            50 + n,
+            true,
+        );
+        one.target(&format!("p{n}.Register"));
+    }
+    input.facts = one.input.facts;
+    let start = std::time::Instant::now();
+    let res = argus_resolve::resolve(&input);
+    // Comparing every mount with every function would take minutes.
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    assert_eq!(routes(&res).len(), 2500);
+    assert!(routes(&res).iter().any(|(route, _)| route == "GET /77/x"));
+}

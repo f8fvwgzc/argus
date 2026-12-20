@@ -8,7 +8,7 @@ use crate::process::Cancel;
 use crate::prompt::INSTRUCTIONS;
 use crate::review::{Finding, FindingState, Item, ItemKind, Private, Review, RunState, Target};
 use crate::runtime::{start, Run};
-use crate::session::{lock, recover_all, stored_reviews, Session};
+use crate::session::{lock, recover_all, stored_with_claims, Session};
 use crate::text::{new_id, one_line};
 use crate::tools::{best_root, definitions};
 use crate::{memory, post, prepare, scope, settings, Call, Host, HostRef, ProjectInfo};
@@ -107,7 +107,8 @@ impl Api {
         match (call.method, path.as_slice()) {
             ("GET", ["reviews"]) => {
                 let of = call.param("project").unwrap_or_default();
-                Ok(json!({ "reviews": stored_reviews(host.as_ref(), &of)? }))
+                let (reviews, claims) = stored_with_claims(host.as_ref(), &of)?;
+                Ok(json!({ "reviews": reviews, "claim_totals": claims }))
             }
             ("POST", ["reviews"]) => {
                 call.only_local()?;
@@ -122,7 +123,7 @@ impl Api {
                 // The rows first: a run that ends between the two is seen as
                 // still running, and the caller asks again.
                 let items = session.rows(after);
-                Ok(json!({ "review": session.review(), "items": items }))
+                Ok(json!({ "review": session.review(), "items": items, "claim_totals": session.tally() }))
             }
             ("DELETE", ["reviews", id]) => {
                 call.only_local()?;

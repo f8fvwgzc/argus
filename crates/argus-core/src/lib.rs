@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 pub mod names;
 pub mod process;
 pub mod programs;
+pub mod schema;
 
 // ---------------------------------------------------------------------------
 // Ids
@@ -51,8 +52,16 @@ pub fn endpoint_id(http_method: &str, route: &str) -> String {
     stable_id(&["endpoint", &http_method.to_uppercase(), &normalize_route(route)])
 }
 
+/// A table that only code names: no migration, snapshot or model class says what
+/// it has, so nothing tells whose it is.
 pub fn table_id(name: &str) -> String {
     stable_id(&["table", &name.to_lowercase()])
+}
+
+/// A table of one database ([`schema::Database::id`]). Two databases of a
+/// repository can each have an `orders`, and those are two tables.
+pub fn table_id_in(database: &str, name: &str) -> String {
+    stable_id(&["table", database, &name.to_lowercase()])
 }
 
 pub fn queue_id(name: &str) -> String {
@@ -206,10 +215,22 @@ pub mod fact {
     pub const API_EXPOSE: &str = "api_expose";
     /// The symbol calls an HTTP endpoint. key = URL or path as written, detail = HTTP method.
     pub const API_CALL: &str = "api_call";
-    /// The symbol reads a database table. key = table name.
+    /// The symbol puts the routes another symbol registers or returns under a
+    /// prefix (`orders.Register(v1.Group("/orders"))`, `.nest("/orders", orders::router())`).
+    /// key = the whole prefix known here ("" for none), target = that symbol as written.
+    pub const API_MOUNT: &str = "api_mount";
+    /// The symbol reads a database table. key = table name. When the code names the
+    /// model class and not the table (`JpaRepository<Owner, Integer>`,
+    /// `db.Find(&users)`), key is empty and target = the class as written.
     pub const DB_READ: &str = "db_read";
-    /// The symbol writes a database table. key = table name.
+    /// The symbol writes a database table. key and target as for [`DB_READ`].
     pub const DB_WRITE: &str = "db_write";
+    /// detail of a [`DB_READ`] or [`DB_WRITE`] that rests on a call on an object
+    /// (`owners.save(owner)`, `Order.objects.filter(...)`): target = the class of
+    /// the object as written, key is empty. Whether that class has a table, or is a
+    /// repository of one, stands in its own file. When it has none the call is
+    /// about something else, and nothing is counted.
+    pub const BY_OBJECT: &str = "by_object";
     /// The class is an ORM model of a table. key = table name. Used to turn
     /// `session.query(Task)` into a table edge.
     pub const TABLE_MODEL: &str = "table_model";
@@ -231,6 +252,25 @@ pub mod fact {
     /// `FIXME:`) inside the symbol. key = the comment text, at most 200 chars.
     /// Produces no edge; it is indexed for search and shown in evidence packs.
     pub const RATIONALE: &str = "rationale";
+    /// What a bare name means on one line of the symbol, where that is not simply
+    /// the one function or class of the file called like it. key = the name,
+    /// detail = one of [`super::bound`], or the id of the symbol that is meant.
+    /// Produces no edge; the resolver asks it before it takes a name for a symbol.
+    pub const BOUND: &str = "bound";
+}
+
+/// What a name can mean besides one symbol of its file (see [`fact::BOUND`]).
+pub mod bound {
+    /// A parameter, a variable or a closure. What it holds is not written there.
+    pub const VALUE: &str = "value";
+    /// What an import binds, though the file has a symbol of that name too.
+    pub const IMPORT: &str = "import";
+    /// Bound in more than one way (an import with a fallback in `except
+    /// ImportError`): which one is in effect is not written.
+    pub const SEVERAL: &str = "several";
+    /// Nothing of the file: a symbol of that name is nested where this place
+    /// does not reach, or is a member of an object.
+    pub const NONE: &str = "none";
 }
 
 // ---------------------------------------------------------------------------
@@ -319,6 +359,11 @@ pub struct FactSite {
     /// for `inherits`/`implements`/`reference`). False when it was assembled from
     /// a template, concatenation or variable; such a fact can be at most `inferred`.
     pub literal: bool,
+    /// Another symbol the fact is about, as written (`orders.Create`), when it may
+    /// be in another file: the handler of a route registered here (`symbol_id` is
+    /// then the symbol that registers it), what [`fact::API_MOUNT`] mounts, the
+    /// model class of a table. "" when there is none.
+    pub target: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -328,6 +373,8 @@ pub struct ParsedFile {
     pub calls: Vec<CallSite>,
     pub imports: Vec<ImportSite>,
     pub facts: Vec<FactSite>,
+    /// What the file says about a database, in the order it is written.
+    pub schema: Vec<schema::SchemaSite>,
 }
 
 // ---------------------------------------------------------------------------
@@ -351,10 +398,11 @@ pub enum EdgeType {
     Consumes,
     TestedBy,
     DependsOn,
+    RefersTo,
 }
 
 impl EdgeType {
-    pub const ALL: [EdgeType; 14] = [
+    pub const ALL: [EdgeType; 15] = [
         EdgeType::Contains,
         EdgeType::Imports,
         EdgeType::Calls,
@@ -369,6 +417,7 @@ impl EdgeType {
         EdgeType::Consumes,
         EdgeType::TestedBy,
         EdgeType::DependsOn,
+        EdgeType::RefersTo,
     ];
 
     /// Name of the relationship table.
@@ -388,6 +437,7 @@ impl EdgeType {
             EdgeType::Consumes => "CONSUMES",
             EdgeType::TestedBy => "TESTED_BY",
             EdgeType::DependsOn => "DEPENDS_ON",
+            EdgeType::RefersTo => "REFERS_TO",
         }
     }
 
@@ -402,10 +452,12 @@ impl EdgeType {
     /// `Some(false)`: the `to` node depends on the `from` node (an endpoint on its
     /// handler, a table's content on its writer, a queue's content on its
     /// publisher, a test on the symbol it tests).
-    /// `None`: structural, not a dependency (CONTAINS).
+    /// `None`: structure, not a dependency (CONTAINS). A foreign key (REFERS_TO) is
+    /// one too: who changes what is in a table does not change the tables that refer
+    /// to it. Only taking the table away does, and that is asked for by itself.
     pub fn from_depends_on_to(self) -> Option<bool> {
         match self {
-            EdgeType::Contains => None,
+            EdgeType::Contains | EdgeType::RefersTo => None,
             EdgeType::Imports
             | EdgeType::Calls
             | EdgeType::Inherits
@@ -484,7 +536,7 @@ pub enum Direction {
 /// | Service | service name | root directory | "" |
 /// | Repository | path | path | head commit |
 /// | ApiEndpoint | `GET /orders/{}` | normalized route | HTTP method |
-/// | DbTable | table name | table name | "" |
+/// | DbTable | table name | table name | id of its database ([`schema::Database::id`]), "" when unknown |
 /// | Queue | queue name | queue name | `queue`, `exchange` or `topic` |
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeRec {
@@ -565,6 +617,7 @@ pub struct ResolveInput {
     pub calls: Vec<CallSite>,
     pub imports: Vec<ImportSite>,
     pub facts: Vec<FactSite>,
+    pub schema: Vec<schema::SchemaSite>,
 }
 
 /// Everything the resolver derives. The store deletes all previously derived
@@ -578,6 +631,9 @@ pub struct Resolved {
     pub nodes: Vec<NodeRec>,
     pub edges: Vec<EdgeRec>,
     pub stats: EdgeStats,
+    /// The databases the files describe. Each of their tables is a DbTable node
+    /// too, also when no code uses it ([`table_id_in`]).
+    pub schema: schema::Schema,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -586,6 +642,11 @@ pub struct EdgeStats {
     pub counts: BTreeMap<String, usize>,
     /// Calls to names that do not exist in the repository; counted, not stored.
     pub calls_external: usize,
+    /// Calls left out of the graph although the repository defines something of
+    /// that name, by name: `x.get()` on an `x` of unknown type could be anything
+    /// (`argus_resolve::dropped_name` is the rule). Part of `calls_external`.
+    #[serde(default)]
+    pub calls_dropped: BTreeMap<String, usize>,
     /// Imports of modules that are not in the repository; counted, not stored.
     pub imports_external: usize,
 }
@@ -596,6 +657,12 @@ impl EdgeStats {
             .counts
             .entry(format!("{}/{}", edge_type.as_str(), method))
             .or_insert(0) += 1;
+    }
+
+    /// Count a call that is left out because of its name.
+    pub fn drop_call(&mut self, name: &str) {
+        self.calls_external += 1;
+        *self.calls_dropped.entry(name.to_string()).or_insert(0) += 1;
     }
 
     pub fn get(&self, edge_type: EdgeType, method: &str) -> usize {

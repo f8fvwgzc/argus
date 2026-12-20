@@ -8,7 +8,9 @@
 
 mod derived;
 mod facts;
+mod guesses;
 mod invariants;
+mod mounts;
 mod other;
 mod python;
 mod random;
@@ -16,3 +18,5 @@ mod review;
 mod scenarios;
 mod script;
 mod support;
+mod tables;
+mod targets;

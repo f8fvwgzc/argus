@@ -1,0 +1,350 @@
+# The code ontology: questions, derived facts and checked claims
+
+Argus keeps a graph of your code. This document is about what that graph *means*, and about
+three things built on it:
+
+1. **Ask the code.** You ask "who calls create_order" and get the answer from the graph, with
+   file and line. No model is asked and nothing is billed.
+2. **Derived facts with their proof.** "This test covers that function" follows from several
+   links. The answer shows every link it follows from.
+3. **Checked claims.** The Reviewer's findings name files, lines and functions. Argus looks
+   them up in the version under review and tells you which are not there.
+
+All three are for **correct answers**. They are not a way to save tokens: the estimate from the
+study is below 1% of cost, and Argus shows no saving for them.
+
+## What you can ask
+
+In the app: ⌘K, then the tab **Ask the code**. In a terminal:
+
+```bash
+argus ask                                   # the questions that can be asked
+argus ask "who calls create_order"
+argus ask "which endpoints use table orders" --json
+argus ask "where is total defined" --target 9f12…   # when the name fits several things
+```
+
+For programs: `POST /argus/api/ask` and `GET /argus/api/ask/forms`
+([desktop/DESIGN.md](../desktop/DESIGN.md), section 4).
+
+| Question | Example |
+|---|---|
+| Where something is defined | `where is create_order defined` |
+| Who calls or uses it | `who calls create_order` |
+| What it calls or uses | `what does create_order call` |
+| What a change of it affects | `what breaks if create_order changes` |
+| Which tests reach it | `which tests cover create_order` |
+| Which endpoints use a table | `which endpoints use table orders` |
+| Which tables something uses | `which tables does POST /orders use` |
+| What depends on a service | `what depends on service orders_api` |
+| What a service depends on | `what does service orders_api depend on` |
+| How one thing reaches another | `how does create_order reach send_email` |
+| Who reads or writes a table | `who reads table orders`, `who writes table orders` |
+| How many there are | `how many endpoints are there` |
+| A list of them | `list services` |
+| Everything about one thing | `create_order`, `orders_api/routes.py` |
+
+Each question can be put in a few other words ("what uses …", "where is … used"). The name can
+be plain, in back-ticks, a path, `path:line`, or a full name such as `routes.create_order`. A
+word for the kind helps when a name is used twice: `table orders`, `service orders_api`.
+
+**A question that fits none of these is not answered.** Argus says so and shows the questions it
+knows. It does not guess what you meant, because a guess would look like an answer. A name that
+fits several things gives a list to choose from, with the things this question can be asked about.
+An id that does not fit the name is refused, not passed over.
+
+The same question on the same graph gives the same answer, byte for byte, unless the search was
+cut short. No new links and no new files are looked at once two seconds have passed; then the
+answer says so. This is no promise for the whole answer: what was begun is finished, and a graph
+that is being indexed or brought up to date is waited for first, for up to five seconds.
+
+A graph belongs to one checkout. A git worktree or a clone inside an indexed checkout is another
+one: Argus says that it has no graph of it, and does not answer from the folder around it. A
+submodule is a part of the checkout around it. An indexed folder that only holds repositories has
+one graph of all of them. Keep worktrees in a folder that git ignores or whose name starts with a
+dot: in any other folder their files are in the graph of the checkout around them too, and every
+name is then there twice.
+
+## The tables of the database
+
+`argus schema` tells which tables your migrations, schema files and model classes describe, so that
+nobody, person or model, has to guess or to create one that is there already:
+
+```bash
+argus schema                                # every table, one line each
+argus schema orders                         # everything about one table
+argus schema orders --database shop/db      # in one database, when several have such a table
+argus schema --path ../shop --json          # of another folder, as JSON
+```
+
+```
+db/migrations, read from migrations: 2 tables
+  customers: 3 columns  db/migrations/0001.sql:1
+  orders: 5 columns, refers to customers  db/migrations/0001.sql:8
+```
+
+With a name it prints the columns (type, `NOT NULL`, default), the keys, checks and indexes, what the
+table refers to and what refers to it, where it was created and changed, the classes that stand for
+it, and the code that reads and writes it.
+
+- The text is worked out from what the files say, in the order the migrations run. No database is
+  opened and no model is asked.
+- `not certain: ...` stands behind what may be different: a name made by a rule, a change behind a
+  condition, a use that was matched by its name.
+- When a statement could not be read, the database is given "as far as the migrations could be
+  read", with the first five places and the number of the others.
+- Tables read from classes only are how the code sees them. The database itself can be different.
+- A schema file beside migrations (a Prisma schema, a dumped `schema.sql`) is one database with them
+  when at least half of the tables are the same. The migrations then say what a table is; the file
+  adds only the tables no migration creates.
+- A folder with one schema for each product (`db/mysql`, `db/postgres`) gives one database for each.
+  `argus ask` answers about a table of that name in all of them together.
+- "Read from statements in code" is said when a program creates its tables itself.
+- Tables made by tests, and those in which the product keeps what it knows about itself
+  (`sqlite_master`, `information_schema`), are left out.
+- Tables that only the code names are listed apart. "No file describes it" is said of the files that
+  were read; a database that is set up elsewhere is not seen.
+- A name that is no table, but that a file says something about, says what it is: a view with the
+  tables it reads, a table that was renamed or dropped, or one that only a file nobody runs creates.
+- Files that are kept and not run (below a folder `docs`, `examples`, `backup`, `archive` and the
+  like) are left out when the repository has others. They count when they are all there is.
+- The table between two classes that a library makes by itself (Prisma, Django, JPA) is given too.
+  One of TypeORM or MikroORM is given when its name is written.
+- A key to a table in the database that several services share is not certain, because nothing says
+  that the class is in that database.
+- A name may be in any case, in quotes, and without its schema (`users` finds `auth.users`). For a name
+  that is no table the three closest are given, and the command ends with exit code 1.
+- `--database` takes the folder of a database, the end of it, or its id (`migrations:shop/db`).
+  With `--json` it lists only the uses of that database, as the text does.
+
+The command asks the running Argus first and else reads the repository's own graph, as `argus ask` does.
+For programs: `POST /argus/api/schema` with `{"repo": "/path/to/shop"}`.
+
+## How sure an answer is
+
+Every group of rows has one of three words:
+
+| Word | Meaning |
+|---|---|
+| **Certain** | Read from the source: the same file, an import, `self`, a name written out |
+| **Maybe** | At least one link was matched by a name alone, or two pieces of code meet at a table that may be two tables |
+| **Unknown** | A call without a known target, or a line that names the thing without a link. Shown so that you can look. Never a fact |
+
+- A chain is as sure as its weakest link. One guessed link makes the whole chain a *maybe*, and
+  the step that was guessed is marked.
+- **A table is known by its name only.** That one function writes `orders` and another reads
+  `orders` is certain for each of them. That both mean the same table is certain only for code in
+  the same language in one service, or in two services of which one imports the other. Anything
+  else is a *maybe*: two services can each have an `orders`, and a test fills tables that
+  production code never sees.
+- When something is unknown, the answer says "at least 3 callers", not "3 callers".
+- Numbers count things, not names. Two functions called `save` are two callers, and the sentence
+  gives the file of each. "All of them are in tests" is said only when nothing else uses it, not
+  even a *maybe*.
+- A file that is gone since the last index is left out, and the answer names it. When a listed
+  file has changed, the answer says which one to look at again.
+- Argus never says "nothing calls this". It says "The graph knows no caller", and how many
+  calls with that name have no known target.
+
+## The vocabulary
+
+The table is data in `crates/argus-retrieve/src/ontology.rs`. Every link in the graph is one of
+these 15 relations, and each can be said in both directions.
+
+| From | Relation | To | The other way round |
+|---|---|---|---|
+| repository, service, file | contains | service, file, symbol | is in |
+| file | imports | file | is imported by |
+| symbol | calls | symbol | is called by |
+| symbol | extends | symbol | is extended by |
+| symbol | implements | symbol | is implemented by |
+| symbol | names | symbol | is named by |
+| symbol | handles | endpoint | is handled by |
+| symbol | sends a request to | endpoint | is requested by |
+| symbol | reads | table | is read by |
+| symbol | writes | table | is written by |
+| symbol | publishes to | queue | is fed by |
+| symbol | consumes | queue | is consumed by |
+| symbol | is tested by | symbol | tests |
+| service | depends on | service | is needed by |
+| table | refers to | table | is referred to by |
+
+A *symbol* is a function, a method, a class, a type or a module. A *service* is a top folder of
+the repository with code in it.
+
+## The rules
+
+Five rules say what follows from several links:
+
+| Rule | What it says | Steps at most |
+|---|---|---|
+| covers | A test covers a symbol when it calls it, directly or through other calls | 6 |
+| depends on | A service depends on another when its code uses it, directly or through other services | 6 |
+| reaches | An endpoint reaches a table when its handler reads or writes it, calls something that does, or sends a request to an endpoint that does | 8 |
+| affects | A change affects what depends on the changed thing, step by step. A change of a table affects the code that reads it and the code that writes it | 6 |
+| flows to | One place of the code leads to another along calls, requests to an endpoint and messages on a queue | 12 |
+
+Some questions use a rule with fewer steps. "Which tests cover X" follows *covers* for 6 steps and,
+for tests that get there by a request or a message, *flows to* for 8. "Which endpoints use X"
+follows *flows to* for 8 when X is code. *Reaches* does not follow messages on a queue; the answer
+names the queues it stopped at, and counts the requests whose endpoint is not known.
+
+A fact from a rule carries its **premises**: the stored links, in order, from one end to the
+other. Before an answer shows such a fact, every premise is looked up again, and a chain that
+does not connect is refused (`ontology::check`). In the app a click on a row opens its chain;
+in a terminal the chain is printed under the row. `argus impact X --why NAME` and
+`argus trace X --why NAME` print the chain to one result.
+
+Facts from rules are worked out when you ask. **None is stored**, so none can be out of date
+while the links under it are right.
+
+## Checked claims in code reviews
+
+A model can name a function that does not exist. After a finding, a summary or an answer in the
+chat, Argus looks up what it names:
+
+- a file, or a line of a file (`src/pay.rs:40`);
+- a name in back-ticks that is clearly code (`Basket::total`, `create_order()`).
+
+It looks in the files of the version under review and in the diff. The graph is not needed. The
+result is one of three:
+
+| Result | When |
+|---|---|
+| found | it is there. For a name on a type of this version (`Basket::total`) the type or one of its bases declares it. For a name on a variable, a module or a type of a library, the two stand together in the files, or the file of that module declares it |
+| not found | the name is in no file of that version and not in the diff; or no file has that path; or the file has fewer lines, or the line is 0; or the type is defined in this version and surely has no such name |
+| cannot tell | a library name, a name the text proposes to add, a name on an object of unknown type, a name on a type that has a base, an attribute or a macro that is not in the files, a name of the operating system or of a database, a file of another project, a name that the text says was removed or replaced, a word of under four letters, or no time left |
+
+Types are read without a parser. In Rust, Python, TypeScript, JavaScript, Go and Java a missing
+method can be called wrong. In Kotlin, Swift, C, C++, C#, PHP, Scala, Dart and Ruby the answer is
+"cannot tell" when the name stands somewhere else in the repository.
+
+The app shows one quiet line under the finding, "Not found in this version: `check_amount()`",
+and how many names were checked under the verdict. The list of reviews has the total over all
+reviews, so you can see how often it happens.
+
+This is **for you, not for the model**. Nothing is sent back to it, and no finding is dropped
+or changed. "Not found" can have a good reason: a finding may say that something is missing. At
+most 40 names are checked per text, and six seconds per turn are spent on it.
+
+## Limits, with the numbers
+
+Measured on 2026-12-20 on Argus's own source and on open-source repositories
+([hindsight](https://github.com/vectorize-io/hindsight),
+[headroom](https://github.com/chopratejas/headroom) and others).
+
+**The graph**
+
+- *Certain* calls: a first sample had 0 wrong ones of 75, and it was too small. A review then found a
+  fault it had missed: a bare name was linked to the function of that name in the same file, also
+  when it was a parameter, a local value or an import. That is repaired. It took away or lowered 298
+  certain links in the repositories it was checked on; 60 of them were read by hand, 45 were wrong
+  and 15 had been right. In a new sample of 92 certain calls in four repositories (Python,
+  TypeScript, JavaScript, Go and Rust), read by a reader that had not written the rules, 1 was
+  wrong, 1.1% (95% interval 0.2% to 5.9%). It was one of 686 of its kind: a Python module was taken from an
+  old copy among the tests. That is repaired too. A module that is in several places counts only
+  when its folder is the one of the importing file, one above it, or a `src` beside those.
+- *Maybe* links: 13 of 180 guessed calls that were read by hand are wrong, 7.2% (95% interval
+  4.3% to 12.0%). Before this work it was 74 of 180, 41%. None of the 106 right ones in that
+  sample was lost. One reader judged them, in three repositories; Java, C# and PHP were not in it.
+- **3% to 40% of the calls to a name of the repository have no known target**: graphify 3%, rtk 14%,
+  headroom 15%, graphiti 21%, hindsight 22%, token-optimizer 36%, Argus itself 36%, omnigraph 40%.
+  This is why answers say "at least".
+- Python's search path is not known. A module that a script only finds because it changes
+  `sys.path` has no link, or a guessed one, when the repository has it in several places.
+- Calls to very common names (`get`, `run`) and to names of the standard library (`unwrap`,
+  `forEach`) on an object of unknown type are not in the graph. The answer about such a name
+  says so.
+- Python and JavaScript never call each other by name. What links them is an endpoint, a
+  queue or a table. Such a link is a *maybe*, because an address is matched by its path.
+- Tables, queues and endpoints are read in Python, TypeScript, JavaScript, Rust, Go, Java, Kotlin
+  and C#, for the frameworks the readers know. In the other languages there are calls and
+  definitions.
+- Which table a line of code means is certain only when its own service, or a folder that holds
+  nothing but the database, describes it. A table of another service is a *maybe*, also when it is
+  the only one of that name.
+- Routes are read where code declares them in the way of a framework the readers know. Python:
+  decorators as FastAPI and Flask have them (`@app.get`, `@app.route`, `@app.api_route`).
+  TypeScript and JavaScript: Express (`app.get(path, handler)`, `router.route(path)`) and NestJS
+  controllers. Rust: axum, actix-web, poem and rocket. Go: net/http, gin, echo, fiber, chi and
+  gorilla/mux. Java and Kotlin: Spring, JAX-RS, Micronaut and Ktor. C#: ASP.NET controllers,
+  minimal APIs and FastEndpoints. A route that is declared in another way (`@mcp.custom_route`, a
+  table of paths) is not in the graph. Answers that list endpoints say so.
+- A query whose table name is put in when the program runs (`SELECT * FROM {name}`) has no link.
+  Answers about tables count such queries and say "at least".
+
+**The answers**
+
+- 138 questions were written before the answers were looked at, about two open-source
+  repositories. At the first try 132 were right, 5 left something out without saying so, and 1
+  said something false. All six were fixed. Two reviews then found more: numbers that counted names in
+  place of things, "all of them are in tests" beside production callers, a certain link between
+  two services that only share a table name. So 138 right ones were no proof, and they were not
+  judged by hand again after these repairs.
+- What is checked by a script now: 437 questions of every form on four repositories (rtk, graphiti,
+  token-optimizer, headroom), each number of a headline held against the rows under it. 0 answers
+  differ; before the repairs it was 35. In 25 places the rows are too many to list and the answer
+  says so. This shows that an answer agrees with itself, not that the graph is right.
+- Not found: a table whose name a helper function puts together (it is listed as *unknown*); an
+  endpoint behind two missing links; a package that is only started as a command.
+
+**The claims**
+
+- A name alone counts as found when the word is in the files; it may stand only in a comment or a
+  test. The same is true of `basket.total` on a variable: nobody checks what type the variable has.
+- Commit messages of an open-source project ([rtk](https://github.com/rtk-ai/rtk)) name 1,093
+  things that were checked, and 10 were "not found" (0.9%). Before the last change 8 of 10 such
+  names stood in a text that was right all the same: files kept outside git, a file of another tool.
+- With the documents of nine projects it was 785 of 24,848 (3.2%). Most of these texts are right:
+  they name other people's libraries, or plans. Read "not found" as a hint.
+- In 120 sentences about two repositories, none of the 60 true ones was flagged at the first try.
+  Of 60 invented names 53 were "not found", 7 could not be told and none was confirmed. Before
+  that change 10 of the 60 were confirmed.
+- It has **not** been measured on real reviews yet. Wrong *reasoning* about names that do
+  exist is not caught at all.
+
+**Tokens**
+
+- The text of the graph tools' answers got shorter in the same change, with the same facts. That
+  says nothing about a whole session: these answers are a very small part of what is sent.
+
+## Where the ideas come from
+
+From [onto-intelli](PRIOR_ART.md#2026-12-20-onto-intelli-ideas-for-correct-answers), an
+ontology engine for companies by the author of Argus. Four ideas were taken, and written new
+for code on LadybugDB; no code was copied and it is not a dependency:
+
+- answer simple questions from the graph, without a model;
+- derive facts by a small number of fixed rules;
+- every derived fact carries its premises, and can be checked line by line;
+- claims of a model are checked against what is known.
+
+## What was left out, and why
+
+| Left out | Why |
+|---|---|
+| The whole engine, or a language for rules | Its vocabulary is about people, teams and data. It has no rules for code and leaves out functions and calls. Five fixed rules are enough |
+| Storing derived facts | They would go out of date, and one wrong guess would spread through all of them |
+| The proxy answering Codex in the model's place | A wrong answer would replace the model's work without you seeing it. In a trial, 3 of the 5 messages that were picked as simple questions were none |
+| New tools for Codex, or a map of the repository in every prompt | Each adds tokens to every request. A published study with Codex found 34% to 50% higher cost with such files and no reliable gain |
+| "Nothing calls this", lists of unused code | With 3% to 40% of the calls without a target that cannot be known |
+| Sending claims that were not found back to the model | It costs a turn, and the check can be wrong. First it is counted how often it happens |
+| A number for "tokens saved" | It would rest on an assumed constant, not on a measurement |
+
+The study behind these choices is in [PRIOR_ART.md](PRIOR_ART.md#2026-12-20-onto-intelli-ideas-for-correct-answers).
+
+## Where it is in the code
+
+| File | What it does |
+|---|---|
+| `argus-retrieve/src/ontology.rs` | The relations, the rules, derived facts and their check |
+| `argus-retrieve/src/ask.rs`, `ask/` | The question forms and one answer per form |
+| `argus-retrieve/src/names.rs` | What a name can stand for |
+| `argus-retrieve/src/schema.rs` | What is known about the tables, as text |
+| `argus-store/src/databases.rs` | The databases and their tables, stored so that they read back exactly |
+| `argus-store/src/sites.rs` | Calls as the source has them, also those without a target |
+| `argus-resolve/src/dropped.rs`, `reach.rs` | Which calls are not matched by their name alone |
+| `argus-agent/src/claims.rs`, `claims/` | The check of what a review names |
+| `argus-cli/src/ask.rs` | `argus ask` |
+| `argus-cli/src/schema.rs` | `argus schema` |
+| `desktop/src/ui/ask.rs`, `ui/reviewer/claims.rs` | Both in the app |
