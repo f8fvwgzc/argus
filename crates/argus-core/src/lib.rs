@@ -238,6 +238,13 @@ pub mod fact {
     /// repository of one, stands in its own file. When it has none the call is
     /// about something else, and nothing is counted.
     pub const BY_OBJECT: &str = "by_object";
+    /// detail of a [`DB_READ`] or [`DB_WRITE`] of a query that names fields of a
+    /// model (`Preload("Author.User")`) is this and the names, with dots between,
+    /// where `*` at the end is every field that leads to another table. target =
+    /// the class they start at as written, key is empty. A read is one of the table
+    /// behind each field and of the table between. A write is one of the table that
+    /// the last field is kept in: the one between, or the one that has the key.
+    pub const BY_FIELDS: &str = "by_fields:";
     /// The class is an ORM model of a table. key = table name. Used to turn
     /// `session.query(Task)` into a table edge.
     pub const TABLE_MODEL: &str = "table_model";

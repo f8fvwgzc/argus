@@ -305,6 +305,9 @@ fn table<'a>(
         if f.target.trim().is_empty() {
             return;
         }
+        if let Some(names) = f.detail.strip_prefix(fact::BY_FIELDS) {
+            return through_fields(targets, tables, models, owner, f, (names, edge_type), out);
+        }
         if f.detail == fact::BY_OBJECT {
             return through_object(targets, tables, models, owner, f, edge_type, out);
         }
@@ -383,6 +386,72 @@ fn through_object<'a>(
         if let Named::One(of, prov) = models.table(resolver, class, &class.file_path, &said.target) {
             touch(&of, prov.weaker(found).weaker(Prov::written(said.literal)));
         }
+    }
+}
+
+/// `db_read`, `db_write` of a query that names fields of a model, as in
+/// `Preload("Author.User")`: each field leads to a class, and the next one is a
+/// field of that. A field that is none of the class ends it, and is counted.
+fn through_fields<'a>(
+    targets: &Targets<'_, 'a>,
+    tables: &'a Tables<'a>,
+    models: &ModelClasses<'a>,
+    owner: &'a SymbolRec,
+    f: &'a FactSite,
+    (names, edge_type): (&'a str, EdgeType),
+    out: &mut Output,
+) {
+    let (resolver, ev) = (targets.resolver, evidence(owner, f));
+    let mut prov = Prov::written(f.literal);
+    let (mut user, mut at, mut target) = (owner, At::fact(owner, f), f.target.as_str());
+    let mut names = names.split('.').peekable();
+    while let Some(name) = names.next() {
+        let class = match targets.class(user, at, target) {
+            Named::One(class, found) => {
+                prov = prov.weaker(found);
+                class
+            }
+            Named::Several => return out.stats.add(edge_type, AMBIGUOUS),
+            Named::Nothing => return out.stats.add(edge_type, EXTERNAL),
+        };
+        let file = class.file_path.as_str();
+        let touch = |target: &'a str, out: &mut Output| {
+            if let Named::One(of, found) = models.table(resolver, class, file, target) {
+                let prov = prov.weaker(found).weaker(Prov::written(of.is_sure()));
+                tables.touch(&owner.id, &of.table, edge_type, prov, ev, out);
+            }
+        };
+        let mut next = None;
+        for relation in models.relations(class, name) {
+            next = Some(relation.class.as_str());
+            match edge_type {
+                EdgeType::ReadsFrom => touch(&relation.class, out),
+                // Only the last field is what is written.
+                _ if names.peek().is_some() || !relation.through.is_empty() => {}
+                _ if relation.holds_key => touch(&class.name, out),
+                _ => touch(&relation.class, out),
+            }
+            let is_touched = edge_type == EdgeType::ReadsFrom || names.peek().is_none();
+            if is_touched && !relation.through.is_empty() {
+                let service = resolver.ix.file(file).map_or(class.service.as_str(), |f| &f.service);
+                let meant = tables.meant(&relation.through, service, file);
+                let prov = prov.unless_literal(!relation.guessed);
+                tables.touch(&owner.id, &meant, edge_type, prov, ev, out);
+            }
+        }
+        let Some(next) = next else {
+            return out.stats.add(edge_type, EXTERNAL);
+        };
+        let line = class.start_line;
+        (user, at, target) = (
+            class,
+            At {
+                user: &class.id,
+                file,
+                line,
+            },
+            next,
+        );
     }
 }
 

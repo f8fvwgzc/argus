@@ -185,6 +185,27 @@ pub struct TableDef {
     /// `IF NOT EXISTS`: no second table, and no error, when it is there.
     pub if_missing: bool,
     pub comment: String,
+    /// The fields of the class that lead to rows of other classes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<Relation>,
+}
+
+/// A field of a model class that leads to rows of another one: `Author User`,
+/// `Items []Item`. A query follows it by its name (`Preload("Author")`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Relation {
+    pub field: String,
+    /// The other class, as written in the file of this one.
+    pub class: String,
+    /// The table between the two, "" without one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub through: String,
+    /// True when the name of the table between is made by a rule.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub guessed: bool,
+    /// Whether the table of this class has the key, and not the other one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub holds_key: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

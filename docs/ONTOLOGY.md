@@ -278,6 +278,12 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   through one of them keeps its routes as they are written, without the prefix, and they are a
   *maybe*. So is the route of a function that builds a router and that nobody calls, in a program
   where the other routers are followed from `main`.
+- In Go, the fields that a query of GORM names lead to their tables (`Preload("Author.Person")`,
+  `Joins("Author")`, `clause.Associations`, `Association("Tags")`), also when the models are in other
+  packages, and to the table between them (`many2many`). A field whose type the reader cannot tell
+  apart from a column (it says so in "could not be read") leads nowhere, and so does a name that is
+  put in when the program runs. Adding to an association is a change of the table that says which rows
+  belong together. That GORM also saves new rows of the other table then is not in the graph.
 - A query whose table name is put in when the program runs (`SELECT * FROM {name}`) has no link.
   Answers about tables count such queries and say "at least".
 - In Rust, a link is certain when the SQL goes to one of the database crates the reader knows (sqlx,

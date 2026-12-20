@@ -46,15 +46,20 @@ pub(crate) struct Targets<'r, 'a> {
 
 impl<'r, 'a> Targets<'r, 'a> {
     pub fn new(resolver: &'r Resolver<'r, 'a>, facts: &'a [FactSite], sites: &'a [SchemaSite]) -> Targets<'r, 'a> {
-        let modeled = sites.iter().filter_map(|site| match &site.op {
-            SchemaOp::CreateTable(def) => Some(def.type_name.as_str()),
-            _ => None,
+        let modeled = sites.iter().flat_map(|site| match &site.op {
+            SchemaOp::CreateTable(def) => {
+                let related = def.relations.iter().map(|r| r.class.as_str());
+                let names: Vec<&str> = related.chain([def.type_name.as_str()]).collect();
+                names
+            }
+            _ => Vec::new(),
         });
         let named = |kinds: &'static [&'static str]| {
             let asked = facts.iter().filter(move |f| kinds.contains(&f.kind.as_str()));
             asked.map(|f| f.target.as_str())
         };
-        let objects = facts.iter().filter(|f| f.detail == fact::BY_OBJECT);
+        let by_class = |f: &&FactSite| f.detail == fact::BY_OBJECT || f.detail.starts_with(fact::BY_FIELDS);
+        let objects = facts.iter().filter(by_class);
         let modeled = modeled.chain(objects.map(|f| f.target.as_str()));
         let ix = resolver.ix;
         Targets {

@@ -181,6 +181,7 @@ impl<'a> Reader<'_, 'a> {
                 includes,
                 if_missing: false,
                 comment,
+                relations: Vec::new(),
             };
             self.site(lines, SchemaSource::Model, certain, SchemaOp::CreateTable(table));
         } else if !shape.columns.is_empty() {

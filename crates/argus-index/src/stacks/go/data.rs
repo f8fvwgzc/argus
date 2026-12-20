@@ -20,7 +20,10 @@ pub(super) struct Query<'a> {
     /// Its statement is SQL text, which was read where it is written.
     raw: bool,
     /// `Association("Roles")`: what follows is about the rows of the other struct.
-    association: bool,
+    association: Option<Key>,
+    /// `Preload("Items.Product")` and `Joins("Company")`: the fields of the model
+    /// that are read with it, and whether they are part of the statement itself.
+    with: Vec<(Key, bool)>,
     /// The type of the database is known, or nothing speaks against it.
     certain: bool,
 }
@@ -32,7 +35,8 @@ impl<'a> Query<'a> {
             table: None,
             model: None,
             raw: false,
-            association: false,
+            association: None,
+            with: Vec::new(),
             certain,
         }
     }
@@ -51,7 +55,10 @@ impl<'a> Query<'a> {
     /// `if open { query = query.Where("open") }`: the same table, or none that is known.
     pub fn or(self, other: Query<'a>) -> Query<'a> {
         if (&self.table, &self.model) == (&other.table, &other.model) {
-            return self;
+            let mut both = self;
+            let more = other.with.into_iter().filter(|w| !both.with.contains(w));
+            both.with.extend(more.collect::<Vec<_>>());
+            return both;
         }
         let names_nothing = |q: &Query| q.table.is_none() && q.model.is_none();
         if names_nothing(&self) {
@@ -439,18 +446,22 @@ impl<'a> Reader<'a> {
                 return Value::Query(query);
             }
             "Association" if library == Library::Gorm => {
-                return Value::Query(Query {
-                    association: true,
-                    ..Query::new(library, query.certain)
-                });
+                let field = call.arg(0).map(|(value, node)| self.key(value, node));
+                query.association = Some(field.unwrap_or_default());
+                return Value::Query(query);
             }
             "Joins" | "InnerJoins" if library == Library::Gorm => {
                 let is_sql = call.values.first().and_then(|v| self.plain_start(v));
                 // `Joins("Company")` names a field.
                 if is_sql.is_some_and(|text| text.to_ascii_lowercase().contains("join ")) {
                     self.run_part(call, "SELECT * FROM argus_first ", "argus_first", false, query.certain);
+                } else {
+                    query.with.extend(self.fields_named(call).map(|fields| (fields, true)));
                 }
                 return Value::Query(query);
+            }
+            "Preload" if library == Library::Gorm => {
+                query.with.extend(self.fields_named(call).map(|fields| (fields, false)));
             }
             "Raw" | "SQL" | "Sql" | "Exec" | "Query" | "QueryString" | "QueryInterface" => {
                 self.run_first(call, query.certain);
@@ -471,9 +482,11 @@ impl<'a> Reader<'a> {
             }
             _ => {}
         }
+        if let Some(field) = query.association.take() {
+            return self.association_call(call, query, field);
+        }
         if let Some((reads, writes, names)) = ends(library, method) {
-            // Adding to an association and taking away change the table between.
-            if !query.raw && (!query.association || method == "Find") {
+            if !query.raw {
                 let given = call.values.first().filter(|_| names).and_then(|v| self.class_of(v));
                 // What is deleted or saved is what is given; what is read can be
                 // a part of the model. `Related` is GORM 1.
@@ -491,6 +504,16 @@ impl<'a> Reader<'a> {
                 if let (Some(of), None, true) = (&model, &query.table, query.certain) {
                     self.is_stored(of, library);
                 }
+                // `Count` and `Scan` leave out what is loaded by statements of its own.
+                let with = query
+                    .with
+                    .iter()
+                    .filter(|(_, is_joined)| reads && (names || *is_joined));
+                if let Some(of) = model {
+                    for (fields, _) in with {
+                        self.fields_fact(false, &of, fields, call.lines, query.certain);
+                    }
+                }
             }
             let into = call.values.first().and_then(|v| self.class_of(v));
             if let Some(of) = into.filter(|of| of.home == Home::Here) {
@@ -506,6 +529,70 @@ impl<'a> Reader<'a> {
             return Value::Query(query);
         }
         Value::Unknown
+    }
+
+    /// What ends `db.Model(&user).Association("Roles")`. Adding rows and taking
+    /// them away changes the table that says which belong together.
+    fn association_call(&mut self, call: &Call<'a>, mut query: Query<'a>, field: Key) -> Value<'a> {
+        let write = match call.method {
+            "Find" | "Count" => false,
+            "Append" | "Replace" | "Delete" | "Clear" => true,
+            _ => {
+                query.association = Some(field);
+                return Value::Query(query);
+            }
+        };
+        let model = query.model.filter(|_| !query.raw);
+        if let Some(of) = model {
+            self.fields_fact(write, &of, &field, call.lines, query.certain);
+            for (more, _) in query.with.iter().filter(|_| call.method == "Find") {
+                let fields = Key {
+                    text: format!("{}.{}", field.text, more.text),
+                    literal: field.literal && more.literal,
+                };
+                self.fields_fact(false, &of, &fields, call.lines, query.certain);
+            }
+        }
+        let into = call.values.first().and_then(|v| self.class_of(v));
+        if let Some(of) = into.filter(|_| call.method == "Find") {
+            self.query_fact(false, &None, Some(of), call.lines, query.certain);
+            if query.certain {
+                self.is_stored(&of, query.library);
+            }
+        }
+        Value::Unknown
+    }
+
+    /// The fields that `Preload("Items.Product")` names, `*` for all of them.
+    fn fields_named(&self, call: &Call<'a>) -> Option<Key> {
+        const ALL: &str = "clause.Associations";
+        let (value, node) = call.arg(0)?;
+        if self.text(node) == ALL {
+            return Some(Key {
+                text: "*".to_string(),
+                literal: true,
+            });
+        }
+        let key = self.key(value, node);
+        match key.text.strip_suffix(&format!("${{{ALL}}}")) {
+            Some(before) => Some(Key {
+                text: format!("{before}*"),
+                literal: true,
+            }),
+            None => Some(key),
+        }
+    }
+
+    /// A fact for the tables that fields of a model lead to.
+    fn fields_fact(&mut self, write: bool, of: &Type<'a>, fields: &Key, lines: (i64, i64), certain: bool) {
+        let is_name = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let path = fields.text.strip_suffix(".*").unwrap_or(&fields.text);
+        if fields.literal && (path == "*" || path.split('.').all(is_name)) {
+            let kind = if write { fact::DB_WRITE } else { fact::DB_READ };
+            let detail = format!("{}{}", fact::BY_FIELDS, fields.text);
+            let site = fact_site(self.path, &self.owner().id, kind, "", &detail, lines, certain);
+            self.facts.push(fact_about(of.written, site));
+        }
     }
 
     /// A struct of this file that a library reads or writes has a table.

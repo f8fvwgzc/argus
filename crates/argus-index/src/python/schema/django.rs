@@ -482,6 +482,7 @@ impl<'t, 'a> Reader<'t, 'a> {
                 keys,
                 includes,
                 if_missing: false,
+                relations: Vec::new(),
             })
         };
         self.add_model(class, is_abstract || whole, op);
@@ -916,6 +917,7 @@ impl<'t, 'a> Reader<'t, 'a> {
             keys,
             includes: Vec::new(),
             if_missing: replaces,
+            relations: Vec::new(),
         };
         models.insert(name.to_lowercase(), model);
         let mut found = vec![(SchemaOp::CreateTable(table), certain)];

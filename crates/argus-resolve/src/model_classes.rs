@@ -10,7 +10,7 @@ use crate::symbols::{Index, Lang, Want};
 use crate::tables::{Meant, Tables};
 use crate::targets::{Named, Targets};
 use crate::written::{folder_of, ByName, Fit, Fitting, Place, Written, ITSELF};
-use argus_core::schema::{last_part, SchemaOp, SchemaSite, SchemaSource, TableDef};
+use argus_core::schema::{last_part, Relation, SchemaOp, SchemaSite, SchemaSource, TableDef};
 use argus_core::{fact, method, FactSite, SymbolRec};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -68,6 +68,8 @@ pub(crate) struct ModelClasses<'a> {
     /// Symbol -> what it says by itself about the tables of the classes it names:
     /// `interface Owners extends JpaRepository<Owner, Long>`.
     said_by: HashMap<&'a str, Vec<&'a FactSite>>,
+    /// Class symbol -> its fields that lead to other classes.
+    relations: HashMap<&'a str, Vec<&'a Relation>>,
     /// Class symbol -> its tables, for the classes a `table_model` fact is about.
     pub by_symbol: BTreeMap<&'a str, Vec<SaidOf<'a>>>,
 }
@@ -148,6 +150,7 @@ impl<'a> ModelClasses<'a> {
         // (source, file, class, name of the table, place in its file)
         type Order<'o> = (bool, &'o str, &'o str, &'o str, i64, i64, bool);
         let mut classes: Vec<(Order, SchemaSource, &str, &str, TableOf)> = Vec::new();
+        let mut relations: HashMap<&str, Vec<&Relation>> = HashMap::new();
         for site in sites {
             let SchemaOp::CreateTable(def) = &site.op else { continue };
             let Some(written) = Written::of(&def.type_name) else {
@@ -167,6 +170,7 @@ impl<'a> ModelClasses<'a> {
                 is_found: is_found(&class),
             };
             if let Named::One(class, prov) = class {
+                relations.entry(&class.id).or_default().extend(&def.relations);
                 // Who says that the class is a model is the fact.
                 if let Some(said) = by_symbol.get_mut(class.id.as_str()) {
                     said.push(SaidOf {
@@ -207,7 +211,8 @@ impl<'a> ModelClasses<'a> {
             tables.entry((file, class)).or_default().push(table);
         }
         let asked = facts.iter().filter(|f| f.key.trim().is_empty());
-        let mut by_name = ByName::new(asked.map(|f| f.target.as_str()));
+        let related = relations.values().flatten().map(|r| r.class.as_str());
+        let mut by_name = ByName::new(asked.map(|f| f.target.as_str()).chain(related));
         let mut by_place = HashMap::new();
         for ((file, class), said) in tables {
             let counting = that_count(said, |of| of);
@@ -247,7 +252,8 @@ impl<'a> ModelClasses<'a> {
         let mut said_by: HashMap<&str, Vec<&FactSite>> = HashMap::new();
         for f in facts {
             let is_of_table = [fact::DB_READ, fact::DB_WRITE].contains(&f.kind.as_str());
-            if is_of_table && f.key.trim().is_empty() && f.detail != fact::BY_OBJECT {
+            let is_of_class = f.detail != fact::BY_OBJECT && !f.detail.starts_with(fact::BY_FIELDS);
+            if is_of_table && f.key.trim().is_empty() && is_of_class {
                 said_by.entry(&f.symbol_id).or_default().push(f);
             }
         }
@@ -260,8 +266,18 @@ impl<'a> ModelClasses<'a> {
             described,
             properties,
             said_by,
+            relations,
             by_symbol,
         }
+    }
+
+    /// The fields of `class` that lead to other classes: the one called `name`, or
+    /// all of them for `*`.
+    pub fn relations(&self, class: &SymbolRec, name: &str) -> impl Iterator<Item = &'a Relation> + '_ {
+        let of_class = self.relations.get(class.id.as_str()).map_or(&[][..], Vec::as_slice);
+        let name = name.to_string();
+        let is_meant = move |r: &&&'a Relation| name == "*" || r.field == name;
+        of_class.iter().filter(is_meant).copied()
     }
 
     /// What `class` itself, and not a method of it, says about the tables of

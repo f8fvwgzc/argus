@@ -8,7 +8,7 @@ use super::walk::Reader;
 use super::Site;
 use crate::facts::{fact_site, table_name};
 use argus_core::fact;
-use argus_core::schema::{ColumnDef, Key, KeyKind, Reference, SchemaOp, SchemaSource, TableDef};
+use argus_core::schema::{ColumnDef, Key, KeyKind, Reference, Relation, SchemaOp, SchemaSource, TableDef};
 use std::collections::{HashMap, HashSet};
 
 /// The library whose tags a struct has.
@@ -51,6 +51,7 @@ struct Body {
     elsewhere: Vec<(String, Key)>,
     /// Join tables, each with its line and whether its name is as written.
     joins: Vec<(TableDef, i64, bool)>,
+    relations: Vec<Relation>,
     /// Fields whose type is in another file, so that they may be a column or a relation.
     unsure: Vec<String>,
     /// Why something could not be read.
@@ -229,6 +230,7 @@ impl<'a> Reader<'a> {
                 includes: body.includes,
                 if_missing: false,
                 comment: String::new(),
+                relations: body.relations,
             };
             sites.push(site(certain, SchemaOp::CreateTable(def)));
             for why in unread {
@@ -623,6 +625,11 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let Some(to) = f.type_ else { continue };
+            let mut relation = Relation {
+                field: f.name.to_string(),
+                class: to.written.to_string(),
+                ..Relation::default()
+            };
             let named = |names: &[&str]| -> Vec<String> {
                 let value = setting(&settings, names).unwrap_or("");
                 let parts = value.split(',').map(|p| p.trim().to_string());
@@ -633,10 +640,14 @@ impl<'a> Reader<'a> {
                 let other = named(&["JOINREFERENCES"]);
                 let certain = name_of_join_table(table).1;
                 let table = self.join_table(name, f, &to, table, own, other);
+                relation.through = table.name.clone();
+                relation.guessed = !certain;
+                body.relations.push(relation);
                 body.joins.push((table, f.line, certain));
                 continue;
             }
             if setting(&settings, &["POLYMORPHIC"]).is_some() {
+                body.relations.push(relation);
                 continue;
             }
             let on_delete = setting(&settings, &["CONSTRAINT"]).map(on_delete).unwrap_or_default();
@@ -657,7 +668,9 @@ impl<'a> Reader<'a> {
                     .take(1)
                     .collect();
             }
-            if !keys.is_empty() && !to.list && is_own(&keys) {
+            relation.holds_key = !keys.is_empty() && !to.list && is_own(&keys);
+            body.relations.push(relation.clone());
+            if relation.holds_key {
                 // The key is in this table.
                 let columns = keys.iter().map(|k| self.column_of(name, k)).collect();
                 let of_other = references.iter().map(|r| self.column_of(to.name, r)).collect();

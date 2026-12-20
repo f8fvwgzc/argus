@@ -5,6 +5,7 @@
 
 mod common;
 
+use argus_board::Host;
 use common::{commit, git, until, Bench, ANSWER, HANG};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -602,7 +603,20 @@ fn a_run_that_cannot_start_leaves_no_trace() {
     assert!(error.contains("unlink a context"), "{error}");
     assert_eq!(b.read(heavy_id), heavy, "no worktree was made for it");
 
-    // It is there when it is looked at, and gone when it is to run.
+    // It is there when it is looked at, and gone when it is to run. The look is on
+    // a thread of its own, so wait for its end.
+    let list = argus_board::Call {
+        method: "GET",
+        path: "providers",
+        query: "",
+        body: &Value::Null,
+        local: true,
+    };
+    until("Codex was looked at", || {
+        let all = b.host.providers().handle(&list).unwrap();
+        let codex = all["providers"].as_array()?.iter().find(|p| p["id"] == "codex")?;
+        (codex["state"] == "ready").then_some(())
+    });
     let (codex, away) = (b.host.dir.join("bin/codex"), b.host.dir.join("away"));
     std::fs::rename(&codex, &away).unwrap();
     std::fs::create_dir(&codex).unwrap();

@@ -45,7 +45,7 @@ use argus_core::{ResolveInput, Resolved};
 /// Counts the changes of the rules that make edges. Raise it with every one:
 /// edges are only made again when a file changed, so a graph stored by an older
 /// Argus keeps its old edges until somebody sees that this number is another.
-pub const RULES: u32 = 8;
+pub const RULES: u32 = 9;
 
 /// Resolve a whole repository. Nodes are sorted by label and id, edges by type,
 /// `from` and `to`, with at most one edge per (from, to, type).

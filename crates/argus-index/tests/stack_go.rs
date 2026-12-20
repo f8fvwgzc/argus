@@ -2,7 +2,7 @@
 //! HTTP calls, queues. Every name here is invented.
 
 use argus_core::schema::{ColumnDef, Key, KeyKind, SchemaOp, SchemaSite, SchemaSource, TableDef};
-use argus_core::{fact, FactSite, ParsedFile};
+use argus_core::{fact, EdgeType, FactSite, ParsedFile, ResolveInput};
 
 fn parse_as(path: &str, src: &str) -> ParsedFile {
     argus_index::parse_file(path, "shop", src.as_bytes(), "h")
@@ -55,7 +55,9 @@ fn tables(p: &ParsedFile) -> Vec<String> {
             assert!(f.key.is_empty() != f.target.is_empty(), "{f:?}");
             let sure = if f.literal { "" } else { "?" };
             let access = if f.kind == fact::DB_READ { "r" } else { "w" };
-            let name = if f.key.is_empty() {
+            let name = if let Some(fields) = f.detail.strip_prefix(fact::BY_FIELDS) {
+                format!("<{}>.{fields}", f.target)
+            } else if f.key.is_empty() {
                 format!("<{}>", f.target)
             } else {
                 f.key.clone()
@@ -1243,10 +1245,12 @@ func raw(db *gorm.DB) {
             "r <Label> raw",
             "r <Order> raw",
             "r <Order> read",
+            "r <Order>.Company raw",
             "r <Part> raw",
             "r <Tag> write",
             "r <Visit> raw",
             "r <models.User> read",
+            "r <models.User>.Items read",
             "r emails raw",
             "r refunds raw",
             "r stock read",
@@ -2084,4 +2088,227 @@ func Reset(db *sql.DB) {
     // Of a migration it is known that all of it runs.
     assert_eq!(certain(parse(&src.replace("Reset", "MigrateTo2"))), [true, true, true]);
     assert_eq!(certain(parse_as("shop/migrations/m2.go", src)), [true, true, true]);
+}
+
+/// `r table symbol` for every table a function uses, `?` in front of a guess.
+fn used(files: &[(&str, &str)]) -> Vec<String> {
+    let mut input = ResolveInput::default();
+    for (path, src) in files {
+        let parsed = parse_as(path, src);
+        input.files.extend(parsed.file);
+        input.symbols.extend(parsed.symbols);
+        input.calls.extend(parsed.calls);
+        input.imports.extend(parsed.imports);
+        input.facts.extend(parsed.facts);
+        input.schema.extend(parsed.schema);
+    }
+    let found = argus_resolve::resolve(&input);
+    let mut out = Vec::new();
+    for e in &found.edges {
+        let how = match e.edge_type {
+            EdgeType::ReadsFrom => "r",
+            EdgeType::WritesTo => "w",
+            _ => continue,
+        };
+        let by = input.symbols.iter().find(|s| s.id == e.from).expect("a symbol");
+        let table = found.nodes.iter().find(|n| n.id == e.to).expect("a table");
+        if by.kind == "function" || by.kind == "method" {
+            let guess = if e.method == "static" { "" } else { "?" };
+            out.push(format!("{guess}{how} {} {}", table.name, by.name));
+        }
+    }
+    out.sort();
+    out
+}
+
+const MODELS: &str = r#"package models
+
+import (
+	"example.com/shop/people"
+	"gorm.io/gorm"
+)
+
+type Book struct {
+	gorm.Model
+	Title    string
+	Author   Author
+	AuthorID uint
+	Tags     []Tag  `gorm:"many2many:book_tags;"`
+	Copies   []Copy `gorm:"foreignKey:BookID"`
+	Labels   []Label `gorm:"many2many:BookLabel"`
+}
+
+func (Book) TableName() string { return "books" }
+
+type Author struct {
+	gorm.Model
+	Person   people.Person
+	PersonID uint
+}
+
+func (Author) TableName() string { return "authors" }
+
+type Tag struct {
+	gorm.Model
+	Name string
+}
+
+func (Tag) TableName() string { return "tags" }
+
+type Copy struct {
+	gorm.Model
+	BookID uint
+	Shelf  string
+}
+
+func (Copy) TableName() string { return "copies" }
+
+type Label struct {
+	gorm.Model
+	Text string
+}
+"#;
+
+const PEOPLE: &str = r#"package people
+
+import "gorm.io/gorm"
+
+type Person struct {
+	gorm.Model
+	Name string
+}
+
+func (Person) TableName() string { return "people" }
+"#;
+
+/// The fields that a query names lead to tables, also when the models are in
+/// other packages.
+#[test]
+fn the_fields_a_query_loads_lead_to_their_tables() {
+    let store = r#"package store
+
+import (
+	"example.com/shop/models"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+type Store struct{ db *gorm.DB }
+
+func (s *Store) one(id uint) models.Book {
+	var book models.Book
+	s.db.Preload("Author.Person").Preload("Tags").Where("id = ?", id).First(&book)
+	return book
+}
+
+func (s *Store) joined() []models.Book {
+	var books []models.Book
+	query := s.db.Model(&models.Book{})
+	if open {
+		query = query.Preload("Copies", "shelf = ?", "a")
+	}
+	query.Joins("Author").Find(&books)
+	return books
+}
+
+func (s *Store) count() (n int64) {
+	s.db.Model(&models.Book{}).Preload("Tags").Joins("Author").Count(&n)
+	return
+}
+
+func (s *Store) all() (books []models.Book) {
+	s.db.Preload(clause.Associations).Find(&books)
+	return
+}
+
+func (s *Store) nested(books []models.Book) {
+	s.db.Preload("Author." + clause.Associations).Find(&books)
+}
+
+func (s *Store) copies(book *models.Book) {
+	s.db.Model(book).Association("Copies").Find(&book.Copies)
+}
+
+func (s *Store) retag(book *models.Book, tags []models.Tag) {
+	s.db.Model(book).Association("Tags").Replace(tags)
+}
+
+func (s *Store) move(book *models.Book, author *models.Author) {
+	s.db.Model(book).Association("Author").Append(author)
+	s.db.Model(book).Association("Copies").Clear()
+}
+
+// No such field, a name that is not known, and a model nobody knows.
+func (s *Store) nothing(name string, any interface{}) {
+	var tags []models.Tag
+	s.db.Preload("Owner").Preload(name).Find(&tags)
+	s.db.Preload("Tags").Find(any)
+}
+"#;
+    let files = [
+        ("shop/models/book.go", MODELS),
+        ("shop/people/person.go", PEOPLE),
+        ("shop/store/store.go", store),
+    ];
+    let found = used(&files);
+    let of = |name: &str| -> Vec<String> {
+        let end = format!(" {name}");
+        let lines = found.iter().filter_map(|f| f.strip_suffix(&end));
+        lines.map(|f| f.trim_start_matches('?').to_string()).collect()
+    };
+    let sorted = |names: &[&str]| -> Vec<String> {
+        let mut names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        names.sort();
+        names
+    };
+    let check = |name: &str, expected: &[&str]| {
+        let mut found = of(name);
+        found.sort();
+        assert_eq!(found, sorted(expected), "{name}");
+    };
+    check("one", &["r books", "r authors", "r people", "r tags", "r book_tags"]);
+    check("joined", &["r books", "r authors", "r copies"]);
+    check("count", &["r books", "r authors"]);
+    check(
+        "all",
+        &[
+            "r books",
+            "r authors",
+            "r tags",
+            "r book_tags",
+            "r copies",
+            "r labels",
+            "r book_labels",
+        ],
+    );
+    check("nested", &["r books", "r authors", "r people"]);
+    check("copies", &["r copies"]);
+    check("retag", &["w book_tags"]);
+    check("move", &["w books", "w copies"]);
+    check("nothing", &["r tags"]);
+    // The name of the last one is made by a rule.
+    let guessed = |line: &str| found.contains(&format!("?{line}"));
+    assert!(guessed("r book_labels all") && guessed("r labels all"), "{found:?}");
+}
+
+/// In one file everything is written, so nothing is a guess.
+#[test]
+fn the_fields_of_a_model_of_the_same_file_are_certain() {
+    let src = format!(
+        "{}{}",
+        MODELS
+            .replace("people.Person\n", "Tag\n")
+            .replace("\"example.com/shop/people\"\n", "\n"),
+        r#"
+func load(db *gorm.DB) (book Book) {
+	db.Preload("Author.Person").Preload("Tags").First(&book)
+	return
+}
+"#
+    );
+    let found = used(&[("shop/models/book.go", &src)]);
+    assert_eq!(
+        found,
+        ["r authors load", "r book_tags load", "r books load", "r tags load"]
+    );
 }

@@ -227,6 +227,7 @@ impl<'a> Reader<'a> {
                 .find(&class.annotations, HIBERNATE, "Comment")
                 .and_then(|c| self.text_of(c, &["value"], at))
                 .map_or(String::new(), |c| c.key),
+            relations: Vec::new(),
         };
         self.site(at.id, lines, source, table.1, SchemaOp::CreateTable(def));
         self.table_model(at, &table, lines);

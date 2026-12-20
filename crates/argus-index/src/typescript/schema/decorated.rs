@@ -267,6 +267,7 @@ impl<'t, 'a> Reader<'t, 'a> {
             includes,
             if_missing: false,
             comment: comment.into_iter().chain(read.many).collect::<Vec<_>>().join("; "),
+            relations: Vec::new(),
         });
         self.sites
             .add(at, SchemaSource::Model, certain && whole && base_known, op);

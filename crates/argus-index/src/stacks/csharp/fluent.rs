@@ -810,6 +810,7 @@ impl<'a> Reader<'_, 'a> {
                 .collect(),
             if_missing: false,
             comment,
+            relations: Vec::new(),
         };
         self.site_of(owner, lines, model, certain, SchemaOp::CreateTable(table));
         // The table is found by its class, so a doubt about its name is none

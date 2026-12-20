@@ -102,6 +102,9 @@ answers; it is no promise of fewer tokens. Guide: `docs/ONTOLOGY.md`.
   a file describes. SQL that a macro of the file writes is read. A schema that the file spells out is put
   in front of the table (`auth.users`), and one that is put in when the program runs no longer hides
   the table behind it.
+- **Tables behind the fields of a model.** In Go, a query of GORM that loads related rows
+  (`Preload("Author.Person")`, `Joins("Author")`, `Association("Tags")`) uses their tables too, with
+  the table between them, also when the models are in another package.
 - **Routes of utoipa-axum** are found when the handlers are in other files than the router, with all
   prefixes. A documented handler that no router names is no longer listed as a route. Paths of Rust
   modules (`api::books::router`) are followed to their file, so more routes of axum, actix-web and
