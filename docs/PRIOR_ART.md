@@ -132,7 +132,7 @@ summarise a format Argus does not recognise).
 | A re-run with nothing changed in between returns the output whole | Token Optimizer (a repeat with no edit between is deliberate), RTK (no cut without a way back) | `responses::Known::recovery` |
 | A mode per rule: off, shadow, on | RTK (shadow rules), Caveman (record mode), Token Optimizer (opportunity tier) | `argus-proxy::rules`, `session::Chain` |
 | Recovery within the next calls, thresholds fixed before any data, automatic demotion | Token Optimizer | `session::judge`, `server::check_rules` |
-| A holdout arm compared with a bootstrap interval | Token Optimizer | `server::in_holdout`, `argus_usage::compare_arms` |
+| A holdout arm compared with a bootstrap interval | Token Optimizer | `server::in_holdout`, `argus_usage::proof` (and `compare_arms`, for older apps) |
 | Cache breaks caused by the proxy told apart from the client's | Caveman (prefix tripwire), Token Optimizer (cache-break attribution) | `session::compare_prefix` |
 | The fixed prefix per request and the tools never called; cold restarts | Token Optimizer (fixed-overhead audit, unused servers, cache drops) | `server::tool_defs`, `server::Conv::observe_response` |
 | Earlier items keep their bytes whatever the settings say now | Caveman (frozen substitutions) | `session::Session::replay`, looked up first |
@@ -172,7 +172,11 @@ summarise a format Argus does not recognise).
 - Parsers for JUnit XML or JSON test reports: agents write them to files; JSON printed to
   stdout still gets `json_minify`.
 - Attributing `write_stdin` polls to their command: a poll is a fragment of the run.
-- A re-orientation item after a compaction: it repeats Codex's own summary.
+- A re-orientation item after a compaction as a default: it may repeat Codex's own summary.
+  Since the release after 0.1.0 there is an answer to give by measuring: `working_map`
+  counts what Codex looks up again after a compaction (shadow, the default, sends nothing),
+  and a map of files and lines, which a summary rarely has, is sent only in a test the user
+  starts, after half of the compactions. See "Does Argus save?" in `docs/PROXY.md`.
 - Re-deciding old items once the cache is cold: a wrong guess bills the whole prefix
   uncached.
 - A terse or scope sentence added every turn, nudges based on context fill: they change
@@ -256,8 +260,11 @@ JSON).
   because a compacted agent re-reads what it lost. Argus now counts that cost from the
   rollouts: `argus usage trim-whatif` reports the outputs of file reads, in the first 20
   requests after a compaction, of files read before it, and their cost-weighted tokens.
-  A post-compaction note of the working set in the proxy is built only if those numbers
-  are large. No code was copied.
+  The proxy now counts the same in every conversation that passes through it
+  (`working_map`, in shadow by default), and can build the note of the working set: shadow
+  first, sent only in a test the user starts, where a coin gives it to half of the
+  compactions and the page compares the halves. Whether it pays for itself is not measured
+  yet. No code was copied.
 - **Adopted: what a session received, kept per session.** Gortex scopes every ledger to
   an MCP session. Argus's daemon now issues `Mcp-Session-Id` and keeps the source it sent
   per session (before, one record was shared by every client of a folder).

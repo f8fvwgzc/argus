@@ -831,6 +831,43 @@ fn the_packs_of_a_request_never_exceed_the_conversation_budget() {
     assert!(count(&squeezed) <= alone - 60, "{} of {alone}", count(&squeezed));
 }
 
+#[test]
+fn what_the_enhancer_adds_takes_no_room_from_the_packs() {
+    let (_dir, root, store) = repo();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let asks = [
+        "fix create_order, which must validate the payload",
+        "fix the audit log so that it records the delivery of the email",
+        "fix sendEmail so that it retries on a timeout",
+    ];
+    let run = |enhance: bool| -> (Vec<String>, i64, i64) {
+        let opts = Options {
+            pack_conversation_budget: 1500,
+            enhance: enhance.then(|| std::sync::Arc::new(Templates::default())),
+            ..Options::default()
+        };
+        let mut session = Session::default();
+        let mut items = vec![environment(&root)];
+        let mut last = (Vec::new(), Seen::default());
+        for ask in asks {
+            items.push(message(ask));
+            last = turn(&mut session, &graph, &items, &opts);
+        }
+        let packs = packs(&last.0).iter().map(|p| p.to_string()).collect();
+        (packs, last.1.added_present, session.saved.prompt_tokens)
+    };
+    let (alone, added, none) = run(false);
+    let (with, more, templates) = run(true);
+    assert!(alone.len() >= 2, "{} packs", alone.len());
+    assert_eq!(with, alone);
+    assert_eq!(none, 0);
+    assert!(templates > 100, "{templates}");
+    assert_eq!(more, added + templates, "each message is in the last request once");
+}
+
 /// Two turns: a pack after the first message, a follow-up pack after the
 /// second. The items sent, and the forwarded items of the second turn.
 fn two_turns(session: &mut Session, graph: &Graph, root: &Path, opts: &Options) -> (Vec<Value>, Vec<Value>) {

@@ -11,12 +11,13 @@
 //!   request is sent once more without the rewrites first made in it.
 //! * Nothing of a conversation is stored except token counts, rule counts, the
 //!   first typed message cut to 200 characters, and the decisions needed to
-//!   repeat a rewrite (the packs Argus added among them, which are its own
-//!   text).
+//!   repeat a rewrite (the packs and notes Argus added among them, which are its
+//!   own text; a working map in it may name the last two test commands).
 
+use crate::notes::{self, Asked, Trial, Window};
 use crate::responses::{
-    background_label, client_hashes, compaction_request, inspect, opening, transform, OutputFact, Seen, Usage,
-    UsageScanner, SUBAGENT_HEADER, TURN_METADATA_HEADER,
+    background_label, client_hashes, compaction_request, inspect, opening, spawned_agent, transform, OutputFact, Seen,
+    Usage, UsageScanner, SUBAGENT_HEADER, TURN_METADATA_HEADER,
 };
 use crate::rules::{
     CohortStats, Mode, RuleId, RuleKind, RuleModes, RuleStats, DEMOTE_ABOVE, HEALTHY_BELOW, MIN_JUDGED,
@@ -80,9 +81,14 @@ const RETRY_STATUSES: [u16; 3] = [400, 413, 422];
 const COLD_GAP_SECONDS: i64 = 300;
 /// A cold restart is counted only after a request of at least this many input tokens.
 const COLD_MIN_INPUT: i64 = 4096;
-/// The window of stored sessions the rule check, the cohorts and the holdout
-/// comparison read.
+/// The window of stored sessions the rule check, the cohorts, the holdout
+/// comparison and the proof read.
 const WINDOW_SECONDS: i64 = 30 * 24 * 3600;
+/// How long the proof of the status is shown before it is made again. It parses
+/// the JSON of every stored record several times and draws thousands of
+/// resamples, the page asks every 3 seconds, and one more response changes
+/// nothing in it that anyone could see.
+const PROOF_FRESH_SECONDS: i64 = 30;
 /// The rules' recovery rates are checked once per this many recorded responses.
 const CHECK_EVERY: u64 = 50;
 /// Request traces kept in memory: conversations, and requests per conversation.
@@ -115,6 +121,9 @@ pub struct Config {
     /// be indexed again before it is answered from the graph as it is, while
     /// the index goes on in the background.
     pub refresh_wait: Duration,
+    /// How long the graph may be read for one working map: what was not read
+    /// by then is left out of it (see [`crate::notes`]).
+    pub map_time: Duration,
 }
 
 impl Config {
@@ -130,6 +139,7 @@ impl Config {
             enhance_prompts: true,
             untouched_copies: true,
             refresh_wait: Duration::from_secs(3),
+            map_time: notes::MAP_TIME,
         }
     }
 }
@@ -180,6 +190,12 @@ pub struct Settings {
     /// with `ab_arm`, without effect outside a run, and never read from
     /// `daemon.json`: outside of it every typed request is enhanced.
     pub enhance_prompts: bool,
+    /// The working map behind the summary of a compaction (see
+    /// [`crate::notes`]). Built and counted by default, not sent.
+    pub working_map: Trial,
+    /// The line that asks to read several things in one step. It says nothing
+    /// until it is sent, so `shadow` is read as `off`.
+    pub batch_reads: Trial,
 }
 
 /// Which router recommendations are applied to the reasoning effort.
@@ -265,6 +281,8 @@ impl Default for Settings {
             router_apply: RouterApply::Off,
             ab_arm: String::new(),
             enhance_prompts: true,
+            working_map: o.working_map,
+            batch_reads: Trial::Off,
         }
     }
 }
@@ -291,6 +309,46 @@ struct SettingsPatch {
     enhance_prompts: Option<bool>,
     /// Request only: lift the demotion of this rule.
     clear_demotion: Option<String>,
+    /// Read by [`map_word`] and [`batch_word`].
+    working_map: Option<Value>,
+    batch_reads: Option<Value>,
+}
+
+/// The value of a test setting: one of `words`, or the name of another
+/// [`Trial`], which a client of another version may still send. `None` for a
+/// key that is missing.
+fn trial_word(key: &str, words: &[Trial], value: Option<&Value>) -> Result<Option<Trial>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    value.as_str().and_then(Trial::parse).map(Some).ok_or_else(|| {
+        let names: Vec<String> = words.iter().map(|t| format!("\"{}\"", trial_name(*t))).collect();
+        let (last, others) = names.split_last().expect("a setting has words");
+        anyhow!("{key}: expected {} or {last}, got {value}", others.join(", "))
+    })
+}
+
+/// A [`Trial`] as the settings spell it.
+fn trial_name(t: Trial) -> &'static str {
+    match t {
+        Trial::Off => "off",
+        Trial::Shadow => "shadow",
+        Trial::Trial => "trial",
+        Trial::On => "on",
+    }
+}
+
+/// The value of `working_map`.
+fn map_word(value: Option<&Value>) -> Result<Option<Trial>> {
+    let words = [Trial::Off, Trial::Shadow, Trial::Trial, Trial::On];
+    trial_word("working_map", &words, value)
+}
+
+/// The value of `batch_reads`, which has nothing to count without sending it:
+/// `shadow` is read as `off`.
+fn batch_word(value: Option<&Value>) -> Result<Option<Trial>> {
+    let word = trial_word("batch_reads", &[Trial::Off, Trial::Trial, Trial::On], value)?;
+    Ok(word.map(|t| if t == Trial::Shadow { Trial::Off } else { t }))
 }
 
 impl SettingsPatch {
@@ -333,6 +391,11 @@ impl TryFrom<SettingsPatch> for Settings {
         s.demoted = p.demoted.unwrap_or_default();
         s.rule_since = p.rule_since.unwrap_or_default();
         s.router_apply = p.router_apply.unwrap_or_default();
+        // A word a newer version wrote must not cost the other settings.
+        let map = map_word(p.working_map.as_ref()).ok().flatten();
+        s.working_map = map.unwrap_or(s.working_map);
+        let batch = batch_word(p.batch_reads.as_ref()).ok().flatten();
+        s.batch_reads = batch.unwrap_or(s.batch_reads);
         Ok(s.synced())
     }
 }
@@ -413,6 +476,12 @@ impl Settings {
             self.ab_arm = v;
         }
         self.enhance_prompts = self.ab_arm.is_empty() || p.enhance_prompts.unwrap_or(self.enhance_prompts);
+        if let Some(v) = map_word(p.working_map.as_ref())? {
+            self.working_map = v;
+        }
+        if let Some(v) = batch_word(p.batch_reads.as_ref())? {
+            self.batch_reads = v;
+        }
         if let Some(id) = p.clear_demotion {
             let rule = RuleId::parse(&id).ok_or_else(|| anyhow!("no rule `{id}`"))?;
             self.demoted.remove(rule.as_str());
@@ -442,7 +511,24 @@ impl Settings {
             rules,
             context_budget: self.context_budget,
             pack_conversation_budget: self.pack_conversation_budget,
+            working_map: self.working_map,
             ..Options::default()
+        }
+    }
+
+    /// Whether a new conversation gets the batch line, and its arm when the
+    /// setting is a test. `may`: one the line can be sent in at all, so every
+    /// conversation of the test is in it from its first request. `key`: what
+    /// its holdout arm was drawn with; its sub-agents share it and their arm.
+    fn batch_arm(&self, may: bool, key: &str) -> (bool, Option<bool>) {
+        match self.batch_reads {
+            _ if !may || !self.inject_context || !self.enhance_prompts => (false, None),
+            Trial::On => (true, None),
+            Trial::Trial => {
+                let arm = notes::coin("batch reads", key);
+                (arm, Some(arm))
+            }
+            Trial::Off | Trial::Shadow => (false, None),
         }
     }
 }
@@ -622,6 +708,34 @@ struct MonitorJson {
     background_removed: BTreeMap<String, i64>,
     /// Set when the conversation's first request already had a history.
     copy: Option<CopyStart>,
+    /// The share of new conversations held out when this one started (a copy
+    /// or a sub-agent has its parent's): the chance its arm was drawn with. Missing in a
+    /// record of an older version.
+    share: Option<f64>,
+    /// The same for a conversation, its copies and its sub-agents: 12
+    /// characters of a hash of the key its holdout arm was drawn with.
+    family: Option<String>,
+    /// Messages the person typed in this conversation: none in the thread of
+    /// an agent another one started. Missing in a record of an older version,
+    /// whose ledger has one key per distinct message.
+    typed_messages: Option<u64>,
+    /// Tokens the prompt enhancer added to those messages, each once (see
+    /// [`Saved::prompt_tokens`]). Missing in a record of an older version.
+    prompt_tokens: Option<i64>,
+    /// The conversation gets the line that asks to read several things in one
+    /// step, and its arm in the test of that line; `None` outside the test.
+    batch_reads: bool,
+    batch_arm: Option<bool>,
+    /// Batch lines and working maps added, their tokens (each counted once),
+    /// and the maps that were built and not sent.
+    batch_lines: u64,
+    maps_added: u64,
+    maps_would_add: u64,
+    note_tokens: u64,
+    /// One entry per compaction, the newest [`notes::WINDOWS_KEPT`].
+    windows: Vec<Window>,
+    /// The Argus version the conversation started with.
+    version: Option<String>,
 }
 
 /// The first request of a conversation that started with a history: a copy of
@@ -647,8 +761,36 @@ struct CopyStart {
 struct History {
     /// The input items of its last request.
     items: SentItems,
+    /// What a copy and a sub-agent of it have from it besides.
+    drawn: Drawn,
+}
+
+/// The arms of a conversation and what they were drawn with. One piece of work
+/// has one of these: its copies and sub-agents take it over, whatever the
+/// settings say when they start.
+#[derive(Debug, Clone, Default)]
+struct Drawn {
     holdout: bool,
     randomized: bool,
+    /// The share held out when it started.
+    share: Option<f64>,
+    /// `None` for one recorded by an older version.
+    family: Option<String>,
+    batch_reads: bool,
+    batch_arm: Option<bool>,
+}
+
+impl Drawn {
+    fn of(holdout: bool, monitor: &MonitorJson) -> Drawn {
+        Drawn {
+            holdout,
+            randomized: monitor.randomized,
+            share: monitor.share,
+            family: monitor.family.clone(),
+            batch_reads: monitor.batch_reads,
+            batch_arm: monitor.batch_arm,
+        }
+    }
 }
 
 /// What a conversation's stored record had counted before this daemon
@@ -710,7 +852,8 @@ struct Trace {
     cached_input_tokens: i64,
     output_tokens: i64,
     reasoning_tokens: i64,
-    /// Tokens the proxy added to (its packs) and removed from (replaced outputs) this request.
+    /// Tokens the proxy added to (packs, notes, the templates of typed
+    /// requests) and removed from (replaced outputs) this request.
     proxy_added_tokens: i64,
     proxy_removed_tokens: i64,
     /// The largest tool outputs new in this request.
@@ -805,6 +948,13 @@ impl Conv {
         let base = &self.carried.monitor;
         let prefix = &self.session.prefix;
         let saved = &self.session.saved;
+        let mut windows = base.windows.clone();
+        // A compaction since the restart ended the window before it.
+        if let Some(last) = windows.last_mut().filter(|_| !self.session.windows().is_empty()) {
+            last.closed = true;
+        }
+        windows.extend_from_slice(self.session.windows());
+        windows.drain(..windows.len().saturating_sub(notes::WINDOWS_KEPT));
         MonitorJson {
             prefix: base.prefix.plus(prefix),
             raw_retries: self.raw_retries,
@@ -837,6 +987,18 @@ impl Conv {
             guardian: self.guardian.clone(),
             background_removed: self.background_removed.clone(),
             copy: self.copy.clone(),
+            share: base.share,
+            family: base.family.clone(),
+            typed_messages: Some(base.typed_messages.unwrap_or(0) + saved.typed_messages as u64),
+            prompt_tokens: Some(base.prompt_tokens.unwrap_or(0) + saved.prompt_tokens),
+            batch_reads: base.batch_reads,
+            batch_arm: base.batch_arm,
+            batch_lines: base.batch_lines + saved.batch_lines as u64,
+            maps_added: base.maps_added + saved.maps_added as u64,
+            maps_would_add: base.maps_would_add + saved.maps_would_add as u64,
+            note_tokens: base.note_tokens + saved.note_tokens as u64,
+            windows,
+            version: base.version.clone(),
         }
     }
 
@@ -901,6 +1063,8 @@ struct Rewritten {
     /// table and its comparison with the previous sibling, completed with the
     /// response's usage.
     guardian: Option<GuardianPending>,
+    /// The window after a compaction this request is in: its usage counts there.
+    window: Option<u64>,
     /// The trace of this request, completed with the response's numbers. It
     /// travels with the request: Codex may send the next request of the same
     /// conversation before this response has been fully relayed.
@@ -959,6 +1123,9 @@ pub struct Daemon {
     compact_cache: Mutex<Option<(String, Instant, Value)>>,
     /// The checkpoint-trim what-if, cached the same way.
     trim_cache: Mutex<Option<(String, Instant, Value)>>,
+    /// The proof of the status: (what it was made for, when by this daemon's
+    /// clock, the answer).
+    proof_cache: Mutex<Option<(String, i64, Value)>>,
     /// The desktop app's Projects API and its caches (no database).
     projects: argus_projects::Projects,
     board: argus_board::Board,
@@ -1471,6 +1638,16 @@ fn due_demotions(settings: &Settings, records: &[UsageRecord]) -> Vec<(String, S
     out
 }
 
+/// The start of the local day `now` falls in: where the newest day of the usage
+/// series starts, so that "today" is the same day here and in the app's chart.
+fn day_start(now: i64) -> i64 {
+    let series = argus_projects::usage_series(&[], "7d", now).unwrap_or_default();
+    let newest = series["buckets"].as_array().and_then(|days| days.last());
+    newest
+        .and_then(|day| day["t"].as_i64())
+        .unwrap_or_else(|| now - now.rem_euclid(86_400))
+}
+
 /// Input tokens per model request of a session; 0 before its first request.
 fn mean_input(r: &UsageRecord, requests: u64) -> i64 {
     if requests == 0 {
@@ -1776,6 +1953,7 @@ impl Daemon {
             guardian_prev: Mutex::new(crate::guardian::Table::default()),
             compact_cache: Mutex::new(None),
             trim_cache: Mutex::new(None),
+            proof_cache: Mutex::new(None),
             projects: argus_projects::Projects::new(),
             board: argus_board::Board::new(),
             reviewer: argus_agent::Reviewer::new(),
@@ -2100,8 +2278,9 @@ impl Daemon {
     /// id (the daemon restarted), keeps its arm, and otherwise is placed in
     /// the holdout arm by its bucket. A conversation whose first request is
     /// one of Codex's background requests (`background`, its label) is a
-    /// background session, never held out.
-    fn conv_for(&self, key: &str, seen: &Seen, background: Option<&str>) -> Arc<Mutex<Conv>> {
+    /// background session, never held out. `spawned`: the request is one of an
+    /// agent that another one started; it is placed where its parent is.
+    fn conv_for(&self, key: &str, seen: &Seen, background: Option<&str>, spawned: bool) -> Arc<Mutex<Conv>> {
         if let Some(c) = lock(&self.convs).get(key) {
             return c.clone();
         }
@@ -2110,11 +2289,10 @@ impl Daemon {
             eprintln!("argus: the stored record of a conversation could not be read; it starts anew: {e:#}");
             None
         });
-        let (share, ab_arm) = {
-            let settings = lock(&self.settings);
-            (settings.holdout_share, settings.ab_arm.clone())
-        };
+        let settings = lock(&self.settings).clone();
+        let (share, ab_arm) = (settings.holdout_share, settings.ab_arm.clone());
         let bucket_key = seen.conversation.as_deref().unwrap_or(key);
+        let family = || Some(stable_id(&["family", bucket_key])[..12].to_string());
         let now = self.now();
         let mut session = Session::default();
         let (record, holdout, carried) = match stored {
@@ -2159,6 +2337,12 @@ impl Daemon {
                 // request, enhanced requests and all.
                 let lowered = Level::parse(&record.level).is_some_and(|level| level != Level::Top);
                 monitor.ledger.prompts_on_wire |= lowered && record.mode == "proxy";
+                // Recorded by an older version: its family is told as for a
+                // new one, its typed messages from what was decided for them
+                // (another agent typed those of one it started).
+                monitor.family = monitor.family.take().or_else(family);
+                let typed = if spawned { 0 } else { monitor.ledger.contexts.len() };
+                monitor.typed_messages.get_or_insert(typed as u64);
                 // The items decided before the restart keep their bytes and are not counted again.
                 session.restore(std::mem::take(&mut monitor.ledger));
                 session.restore_would_add(monitor.contexts_would_add as usize);
@@ -2174,8 +2358,28 @@ impl Daemon {
                 // A run of the issue board gets its brief in either arm, so
                 // it says nothing about what Argus's context does.
                 let compared = background.is_none() && !seen.board_run;
-                let holdout = compared && in_holdout(share, bucket_key);
-                let mode = match (background, holdout) {
+                // A sub-agent works for its parent, whose arm was drawn with
+                // the settings of then: drawn again with those of now, the
+                // two could be in different arms, and their family in none.
+                // That holds for a held-out parent also when nobody new is.
+                let parent = (spawned && background.is_none() && bucket_key != key)
+                    .then(|| self.drawn_by(bucket_key))
+                    .flatten();
+                let drawn = parent.unwrap_or_else(|| {
+                    let holdout = compared && in_holdout(share, bucket_key);
+                    let may_batch = compared && !holdout && !seen.has_history;
+                    let (batch_reads, batch_arm) = settings.batch_arm(may_batch, bucket_key);
+                    Drawn {
+                        holdout,
+                        // Placed in an arm at random only while a share is held out.
+                        randomized: compared && share > 0.0,
+                        share: Some(share),
+                        family: None,
+                        batch_reads,
+                        batch_arm,
+                    }
+                });
+                let mode = match (background, drawn.holdout) {
                     (Some(_), _) => BACKGROUND_MODE,
                     (None, true) => "proxy-holdout",
                     (None, false) => "proxy",
@@ -2197,14 +2401,18 @@ impl Daemon {
                 let carried = Carried {
                     monitor: MonitorJson {
                         background: background.map(str::to_string),
-                        // Placed in an arm at random only while a share is held out.
-                        randomized: compared && share > 0.0,
+                        randomized: drawn.randomized,
                         ab_arm: (background.is_none() && !ab_arm.is_empty()).then_some(ab_arm),
+                        share: drawn.share,
+                        family: drawn.family.or_else(family),
+                        batch_reads: drawn.batch_reads,
+                        batch_arm: drawn.batch_arm,
+                        version: Some(env!("CARGO_PKG_VERSION").to_string()),
                         ..MonitorJson::default()
                     },
                     ..Carried::default()
                 };
-                (record, holdout, carried)
+                (record, drawn.holdout, carried)
             }
         };
         let conv = Conv {
@@ -2239,6 +2447,22 @@ impl Daemon {
             .entry(key.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(conv)))
             .clone()
+    }
+
+    /// What was drawn for the conversation `key` someone works in: as it last
+    /// went out, or as its record says when the daemon restarted since.
+    fn drawn_by(&self, key: &str) -> Option<Drawn> {
+        if let Some(history) = lock(&self.histories).get(key) {
+            return Some(history.drawn.clone());
+        }
+        let record = self.usage.get_usage(&stable_id(&["session", key])).ok().flatten()?;
+        let monitor: MonitorJson = serde_json::from_str(&record.monitor).ok()?;
+        let holdout = match record.mode.as_str() {
+            "proxy" => false,
+            "proxy-holdout" => true,
+            _ => return None,
+        };
+        monitor.background.is_none().then(|| Drawn::of(holdout, &monitor))
     }
 
     /// Start a conversation Argus first meets with history in it from the
@@ -2305,13 +2529,21 @@ impl Daemon {
         if c.requests > 0 || !c.session.decided_nothing() {
             return;
         }
+        let drawn = history.drawn;
         let randomized = c.carried.monitor.randomized;
-        if c.holdout != history.holdout && (randomized || !history.holdout) {
-            c.holdout = history.holdout;
-            c.record.mode = if history.holdout { "proxy-holdout" } else { "proxy" }.to_string();
+        if c.holdout != drawn.holdout && (randomized || !drawn.holdout) {
+            c.holdout = drawn.holdout;
+            c.record.mode = if drawn.holdout { "proxy-holdout" } else { "proxy" }.to_string();
         }
-        // Its arm is as random as its parent's.
-        c.carried.monitor.randomized = randomized && history.randomized;
+        // Its arm is as random as its parent's, and was drawn with it.
+        c.carried.monitor.randomized = randomized && drawn.randomized;
+        c.carried.monitor.share = drawn.share;
+        // It is one piece of work with its parent, and has its batch line.
+        if drawn.family.is_some() {
+            c.carried.monitor.family = drawn.family;
+        }
+        c.carried.monitor.batch_reads = drawn.batch_reads;
+        c.carried.monitor.batch_arm = drawn.batch_arm;
         if let Some(decisions) = decisions {
             c.session = decisions;
             c.copy = Some(CopyStart {
@@ -2339,20 +2571,31 @@ impl Daemon {
         // Codex's request for a compaction's summary: a request of the
         // conversation itself, counted apart, never a background session.
         let compaction = compaction_request(origin.turn_metadata.as_deref(), &value);
+        // An agent the model started: what is typed in its thread, another agent wrote.
+        let spawned = spawned_agent(origin.subagent.as_deref(), origin.turn_metadata.as_deref(), &value);
         // Sub-agents share the cache key of their parent; the thread header tells them apart.
         let key = thread
             .map(str::to_string)
             .or_else(|| seen.conversation.clone())
             .unwrap_or_else(|| stable_id(&["conversation", &seen.first_user_raw, seen.cwd.as_deref().unwrap_or("")]));
-        let conv = self.conv_for(&key, &seen, background.as_deref());
+        let conv = self.conv_for(&key, &seen, background.as_deref(), spawned);
         let arrived = Instant::now();
         if self.cfg.untouched_copies && !again && seen.has_history && background.is_none() {
             self.start_as_copy(&conv, &value);
         }
-        let (mut options, router_apply, enhance) = {
+        let (mut options, router_apply, enhance, batch) = {
             let settings = lock(&self.settings);
-            (settings.options(), settings.router_apply, settings.enhance_prompts)
+            (
+                settings.options(),
+                settings.router_apply,
+                settings.enhance_prompts,
+                settings.batch_reads != Trial::Off,
+            )
         };
+        // The arm of an `argus ab` run with Argus's features off adds nothing.
+        if !enhance && options.working_map != Trial::Off {
+            options.working_map = Trial::Shadow;
+        }
         // One of Codex's background requests, or a request of a background
         // session (a compaction's summary is not: it belongs to the
         // conversation). It never adds a folder to the graph, refreshes an
@@ -2399,6 +2642,7 @@ impl Daemon {
         let seen;
         let mut new_changes;
         let cause;
+        let window;
         let trace;
         let label;
         let mut effort_decided = false;
@@ -2418,6 +2662,11 @@ impl Daemon {
                 .or_else(|| compaction.then(|| COMPACTION_LABEL.to_string()));
             if background.is_some() {
                 options.inject_context = false;
+                options.asked = if is_background {
+                    Asked::Background
+                } else {
+                    Asked::Summary
+                };
             }
             // Every request someone typed is enhanced; Codex's own background
             // requests and a compaction's summary are sent as they are, and
@@ -2451,6 +2700,17 @@ impl Daemon {
             if c.requests == 1 && has_history && !is_background {
                 c.copy.get_or_insert_default();
             }
+            // Told to batch by its AGENTS.md or its instructions, a
+            // conversation says nothing about the line, whichever arm it is in.
+            if c.requests == 1 && !again && !has_history && notes::asks_to_batch(&value, opening(&value).0) {
+                c.carried.monitor.batch_reads = false;
+                c.carried.monitor.batch_arm = None;
+            }
+            options.batch_line = batch && enhance && c.carried.monitor.batch_reads;
+            options.first_request = c.requests == 1;
+            options.family = c.carried.monitor.family.clone().unwrap_or_default();
+            options.typed_by_person = !spawned;
+            options.map_time = self.cfg.map_time;
             if c.record.task.is_empty() {
                 c.record.task = first.clone();
             }
@@ -2567,12 +2827,12 @@ impl Daemon {
             if !is_background {
                 let history = History {
                     items: c.session.last_items(),
-                    holdout: c.holdout,
-                    randomized: c.carried.monitor.randomized,
+                    drawn: Drawn::of(c.holdout, &c.carried.monitor),
                 };
                 lock(&self.histories).insert(key.clone(), history);
             }
             cause = c.session.break_cause().map(str::to_string);
+            window = c.session.window();
             if !seen.prompts.is_empty() {
                 let mut shown = lock(&self.prompts);
                 for p in &seen.prompts {
@@ -2735,6 +2995,7 @@ impl Daemon {
             conv,
             request_at: now,
             guardian,
+            window,
             trace,
         })
     }
@@ -2773,6 +3034,14 @@ impl Daemon {
                 *c.background_cached_basis.entry(label.to_string()).or_default() += usage.input_tokens;
                 let removed = c.last_sent.0;
                 *c.background_removed.entry(label.to_string()).or_default() += removed;
+            }
+            if let Some(window) = r.window {
+                c.session.charge_window(
+                    window,
+                    usage.input_tokens,
+                    usage.cached_input_tokens,
+                    usage.output_tokens,
+                );
             }
             c.observe_response(r.request_at, now, &usage);
             c.record.input_tokens += usage.input_tokens;
@@ -3778,6 +4047,76 @@ impl Daemon {
         Ok(value)
     }
 
+    /// Whether [`Daemon::compact_whatif`] may have a session to show, told from
+    /// the stored records of the last 30 days: no rollout is read here. The
+    /// limits are the what-if's own, lower than those of the note on long
+    /// sessions ([`long_sessions`]). A record without a count of its requests
+    /// (an imported session) counts when so few requests of that size could
+    /// not have added up to its input. Sessions that are in no record (they
+    /// did not go through Argus and were not imported) are not seen. What the
+    /// what-if itself said last is believed until a longer session is recorded.
+    fn whatif_available(&self, records: &[UsageRecord], now: i64) -> bool {
+        use argus_usage::compact::{LONG_SESSION_MEAN_INPUT, LONG_SESSION_REQUESTS};
+        if self.cfg.codex_home.is_none() {
+            return false;
+        }
+        let mut since = now - WINDOW_SECONDS;
+        if let Some((_, _, said)) = lock(&self.compact_cache).as_ref() {
+            if said["sessions"].as_array().is_some_and(|s| !s.is_empty()) {
+                return true;
+            }
+            since = since.max(said["generated_at"].as_i64().unwrap_or(0));
+        }
+        // The input first: the count of requests is inside a long JSON text.
+        let least = LONG_SESSION_REQUESTS as i64 * LONG_SESSION_MEAN_INPUT;
+        let long = |n: u64, r: &UsageRecord| n >= LONG_SESSION_REQUESTS && mean_input(r, n) > LONG_SESSION_MEAN_INPUT;
+        records
+            .iter()
+            .filter(|r| r.input_tokens > least && r.mode != BACKGROUND_MODE)
+            .filter(|r| r.finished_at.max(r.started_at) >= since)
+            .any(|r| argus_usage::stored_requests(r).is_none_or(|n| long(n, r)))
+    }
+
+    /// What Argus and its tests save ([`argus_usage::proof`]): over `window`, the
+    /// stored records started in the last 30 days, and for today over those of
+    /// `records` whose last request was today. Kept for [`PROOF_FRESH_SECONDS`]
+    /// and made again at once when a setting its words depend on changed, so a
+    /// test just switched on is not called off, or when a conversation is new.
+    fn proof(&self, records: &[UsageRecord], window: &[UsageRecord], settings: &Settings, now: i64) -> Value {
+        let today = day_start(now);
+        let (batch, map) = (trial_name(settings.batch_reads), trial_name(settings.working_map));
+        let made_for = format!(
+            "{} {batch} {map} {} {today} {}",
+            settings.holdout_share,
+            settings.inject_context,
+            records.len()
+        );
+        // Held while it is made: a second caller waits for it instead of making it too.
+        let mut cache = lock(&self.proof_cache);
+        if let Some((key, at, value)) = cache.as_ref() {
+            if *key == made_for && (0..PROOF_FRESH_SECONDS).contains(&(now - at)) {
+                return value.clone();
+            }
+        }
+        let last_day: Vec<&UsageRecord> = records
+            .iter()
+            .filter(|r| if r.finished_at > 0 { r.finished_at } else { r.started_at } >= today)
+            .collect();
+        let proofs = argus_usage::proof::all(
+            &window.iter().collect::<Vec<_>>(),
+            &last_day,
+            WINDOW_SECONDS / 86_400,
+            settings.holdout_share,
+            batch,
+            map,
+            !settings.inject_context,
+            now,
+        );
+        let value = serde_json::to_value(proofs).unwrap_or(Value::Null);
+        *cache = Some((made_for, now, value.clone()));
+        value
+    }
+
     /// Delete the graphs no listed folder uses (see [`crate::graphs::unused`]):
     /// on the page's button, and once a day when `prune_graphs_days` is set.
     fn prune_graphs(&self, days: u32) -> Value {
@@ -3887,6 +4226,12 @@ impl Daemon {
             saved.contexts_over_budget += s.contexts_over_budget;
             saved.contexts_too_large += s.contexts_too_large;
             saved.contexts_retired += s.contexts_retired;
+            saved.maps_added += s.maps_added;
+            saved.maps_would_add += s.maps_would_add;
+            saved.batch_lines += s.batch_lines;
+            saved.note_tokens += s.note_tokens;
+            saved.typed_messages += s.typed_messages;
+            saved.prompt_tokens += s.prompt_tokens;
         }
         // Packs a conversation added, from its ledger as well: a session of
         // v0.0.2 had no pack counts, and a pack restored after a restart is
@@ -3996,6 +4341,7 @@ impl Daemon {
             .collect();
         let mut holdout = serde_json::to_value(argus_usage::compare_arms(&window)).unwrap_or(Value::Null);
         holdout["share"] = json!(settings.holdout_share);
+        let proof = self.proof(&records, &window, &settings, now);
 
         // The cache monitor over every proxy session.
         let (mut proxy_breaks, mut client_breaks, mut raw_retries, mut cold_restarts, mut cold_tokens) =
@@ -4166,7 +4512,9 @@ impl Daemon {
             "rules": rules,
             "thresholds": { "min_judged": MIN_JUDGED, "demote_above": DEMOTE_ABOVE, "healthy_below": HEALTHY_BELOW, "window_days": WINDOW_SECONDS / 86_400 },
             "cohorts": cohorts,
+            // Medians per session, for an app from before `proof`.
             "holdout": holdout,
+            "proof": proof,
             "prefix": {
                 "proxy_breaks": proxy_breaks,
                 "lge_breaks": proxy_breaks,
@@ -4195,6 +4543,7 @@ impl Daemon {
             "background": background,
             "guardian": guardian_totals(&records),
             "long_sessions": long_sessions,
+            "whatif_available": self.whatif_available(&records, now),
             "prompts": {
                 "dir": self.cfg.data_dir.join("prompts").to_string_lossy(),
                 "recent": lock(&self.prompts).iter().rev().cloned().collect::<Vec<_>>(),

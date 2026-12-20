@@ -269,10 +269,12 @@ fn the_same_items_get_the_same_bytes_on_every_turn_and_are_counted_once() {
     transform(&mut next, &mut session, None, &opts);
     let prefix = |v: &Value| serde_json::to_string(&v["input"].as_array().unwrap()[..10]).unwrap();
     assert_eq!(prefix(&next), prefix(&first), "the cached prefix must not change");
-    // The one new typed message is the only new count (first seen with no graph).
+    // The one new typed message is all that counts anew (first seen with no graph).
     assert_eq!(session.saved.contexts_no_graph, saved.contexts_no_graph + 1);
+    assert_eq!(session.saved.typed_messages, saved.typed_messages + 1);
     let mut again = session.saved.clone();
     again.contexts_no_graph = saved.contexts_no_graph;
+    again.typed_messages = saved.typed_messages;
     assert_eq!(again, saved, "decided once, counted once");
 
     // Settings change mid-conversation (rules switched, shortening off, the
@@ -304,6 +306,8 @@ fn the_same_items_get_the_same_bytes_on_every_turn_and_are_counted_once() {
     }
     let mut after = session.saved.clone();
     after.contexts_no_graph = saved.contexts_no_graph;
+    assert_eq!(after.typed_messages, saved.typed_messages + 1, "still the same two");
+    after.typed_messages = saved.typed_messages;
     assert_eq!(after, saved);
 
     // A fresh session (a restarted daemon) decides the same from the same items.

@@ -78,6 +78,11 @@ impl Pair {
         }
     }
 
+    /// They stand next to each other.
+    pub fn beside(&self) -> bool {
+        self.first.is_some()
+    }
+
     /// Width of the first card.
     pub fn first(&self) -> f32 {
         self.first.unwrap_or(self.page)
@@ -146,6 +151,21 @@ impl Fact {
     }
 }
 
+/// The least width of a cell of [`facts`], so that its number is not cut: the others of the row
+/// give the room. The widths are a little over those of the system font at [`theme::TITLE`]. Words
+/// ask for nothing and are cut when they are too long.
+fn least_width(value: &str) -> f32 {
+    let digits = value.trim_start_matches(['+', '-']);
+    let number = digits.starts_with(|c: char| c.is_ascii_digit()) && !digits.contains(' ');
+    let glyph = |c| match c {
+        '0'..='9' => 14.,
+        ',' | '.' => 6.,
+        _ => 20.5,
+    };
+    let drawn = if number { value.chars().map(glyph).sum() } else { 0. };
+    drawn + f32::from(theme::LG) * 2. + 1.
+}
+
 /// The numbers of a page in one row over its whole width, divided by lines.
 pub fn facts(facts: Vec<Fact>, p: &Palette) -> AnyElement {
     let line = p.hairline;
@@ -162,7 +182,7 @@ pub fn facts(facts: Vec<Fact>, p: &Palette) -> AnyElement {
             v_flex()
                 .flex_1()
                 .flex_basis(px(0.))
-                .min_w_0()
+                .min_w(px(least_width(&fact.value)))
                 .px(theme::LG)
                 .py(px(14.))
                 .gap(px(2.))
@@ -418,11 +438,33 @@ mod tests {
         assert_eq!(spread(&COLS[1..2], 600.), [80.]);
     }
 
+    /// The widths are those AppKit gives for the system font at 22 px semibold with digits of one
+    /// width. In the smallest window five cells share 668 px, so each has 100 px for its number.
+    #[test]
+    fn a_number_is_not_cut_in_the_smallest_window() {
+        let sides = f32::from(theme::LG) * 2. + 1.;
+        for (value, drawn) in [
+            ("1,204,331", 109.),
+            ("12,204,331", 122.9),
+            ("1.2M", 52.6),
+            ("91%", 47.9),
+            ("\u{2013}", 0.),
+        ] {
+            let room = least_width(value) - sides;
+            assert!(room >= drawn && room < drawn + 12., "{value}: {room} px for {drawn}");
+        }
+        // Words are cut as before instead of pushing the others out.
+        assert_eq!(least_width("Every session"), sides);
+        let row = ["0", "31", "12", "12,204,331", "1,205"].map(least_width);
+        assert!(row.iter().sum::<f32>() <= 668. - 2., "{row:?}");
+    }
+
     #[test]
     fn two_cards_stand_side_by_side_only_when_both_fit() {
         let narrow = Pair::on(1000., 600., 500.);
         assert_eq!((narrow.first(), narrow.second()), (1000., 1000.));
         let wide = Pair::on(1500., 600., 400.);
+        assert_eq!((narrow.beside(), wide.beside()), (false, true));
         assert!(wide.first() >= 600. && wide.second() >= 400.);
         assert_eq!(wide.first() + wide.second() + f32::from(theme::LG), 1500.);
     }

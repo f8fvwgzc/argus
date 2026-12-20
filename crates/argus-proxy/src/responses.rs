@@ -14,6 +14,7 @@
 //! never change, so the same request always gives the same bytes.
 
 use crate::command::{is_read_only, normalise, patch_paths, purpose, script_edits, script_plan, Purpose, ScriptPlan};
+use crate::notes::{self, Did, NewOutput, Step};
 use crate::rules::{Mode, RuleId};
 use crate::session::{
     output_key, producer_of, same_path, Before, CallView, Draft, Graph, ItemKind, Options, Session, What,
@@ -61,8 +62,9 @@ pub struct Seen {
     /// Tokens not sent in this request: over the items replaced in it, the
     /// tokens before less the tokens after.
     pub removed_present: i64,
-    /// Tokens of the context items present in this request, and of the brief
-    /// the board put into a message of it.
+    /// Tokens Argus added that are present in this request: of the context
+    /// items, of the templates around typed requests (less the words that were
+    /// typed), and of the brief the board put into a message of it.
     pub added_present: i64,
     /// One hash per input item as the client sent it.
     pub client_hashes: Vec<u64>,
@@ -285,18 +287,20 @@ fn holds_request(item: &Value, request: &str) -> bool {
         .any(|t| t.as_str().is_some_and(|t| t.contains(request)))
 }
 
-/// `request` replaced by `sent` in the last text part that holds it.
-fn replace_request(item: &mut Value, request: &str, sent: &str) -> bool {
+/// `request` replaced by `sent` in the last text part that holds it. Returns
+/// that part as it was and as it is now.
+fn replace_request(item: &mut Value, request: &str, sent: &str) -> Option<(String, String)> {
     for part in text_parts(item).into_iter().rev() {
         if let Some(text) = part.as_str() {
             if let Some(at) = text.rfind(request) {
+                let typed = text.to_string();
                 let new = format!("{}{}{}", &text[..at], sent, &text[at + request.len()..]);
-                *part = Value::String(new);
-                return true;
+                *part = Value::String(new.clone());
+                return Some((typed, new));
             }
         }
     }
-    false
+    None
 }
 
 /// True when `path` is named in one of `items` before a message: in a tool
@@ -826,6 +830,8 @@ enum CallKind {
 
 #[derive(Debug, Clone)]
 struct Call {
+    /// Its place among the request's items.
+    at: usize,
     call_id: String,
     name: String,
     kind: CallKind,
@@ -854,7 +860,7 @@ fn file_tool(name: &str) -> bool {
 /// The tool calls of a request, in order.
 fn history(items: &[Value]) -> Vec<Call> {
     let mut calls = Vec::new();
-    for item in items {
+    for (at, item) in items.iter().enumerate() {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
         let Some(call_id) = item.get("call_id").and_then(Value::as_str) else {
             continue;
@@ -922,6 +928,7 @@ fn history(items: &[Value]) -> Vec<Call> {
             name.to_string()
         };
         calls.push(Call {
+            at,
             call_id: call_id.to_string(),
             name,
             kind,
@@ -968,6 +975,27 @@ impl Call {
             },
         }
     }
+}
+
+/// The calls from item `from` on, as the notes read them.
+fn steps(calls: &[Call], items: &[Value], from: usize) -> Vec<Step> {
+    calls
+        .iter()
+        .filter(|call| call.at >= from)
+        .map(|call| Step {
+            call_id: call.call_id.clone(),
+            did: match &call.kind {
+                CallKind::Shell(ran) => Did::Ran(vec![ran.clone()], None),
+                CallKind::Script { plan, .. } => {
+                    let script = items[call.at].get("input").and_then(Value::as_str).unwrap_or("");
+                    Did::script(plan.as_ref(), script)
+                }
+                CallKind::Patch(paths) => Did::Patched(paths.clone()),
+                CallKind::Tool(name) if is_own_tool(name) && name.ends_with("search_code_context") => Did::GraphSearch,
+                CallKind::Tool(_) => Did::Other,
+            },
+        })
+        .collect()
 }
 
 /// The string two calls share when they ran the same command.
@@ -1596,6 +1624,23 @@ pub fn background_label(subagent: Option<&str>, turn_metadata: Option<&str>, bod
     None
 }
 
+/// True for a request of an agent that another one started: its
+/// `x-openai-subagent` header (or the same key of `client_metadata`) is
+/// `collab_spawn`, or its turn metadata calls the thread a sub-agent's. What
+/// is typed in such a thread was written by the agent that started it.
+pub fn spawned_agent(subagent: Option<&str>, turn_metadata: Option<&str>, body: &Value) -> bool {
+    let metadata = body.get("client_metadata").and_then(|m| m.get(SUBAGENT_HEADER));
+    let says = |field: &str, value: &str| {
+        turn_metadata_field(turn_metadata, body, field).is_some_and(|v| v.trim().eq_ignore_ascii_case(value))
+    };
+    [subagent, metadata.and_then(Value::as_str)]
+        .into_iter()
+        .flatten()
+        .any(|v| v.trim().eq_ignore_ascii_case(SPAWNED_AGENT))
+        || says("subagent_kind", "thread_spawn")
+        || says("thread_source", "subagent")
+}
+
 /// Read what the request says about itself, without changing it.
 pub fn inspect(body: &Value) -> Seen {
     let mut seen = Seen {
@@ -1684,11 +1729,28 @@ pub fn transform(body: &mut Value, session: &mut Session, graph: Option<&Graph>,
 /// [`transform`] with the thread's marker set.
 fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Graph>, opts: &Options) -> Seen {
     let mut seen = inspect(body);
-    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
         return seen;
     };
     session.begin_request();
+    // What a note may be decided from, read while the request is whole.
+    let client: Vec<u64> = items.iter().map(|item| hash_of(&[item])).collect();
+    let kinds: Vec<ItemKind> = items.iter().map(item_kind).collect();
+    let summaries: Vec<(usize, u64)> = (0..items.len())
+        .filter(|at| kinds[*at].what == What::Summary && !asks_to_compact(&items[*at]))
+        .map(|at| (at, client[at]))
+        .collect();
+    let first_typed = items
+        .iter()
+        .position(|item| typed_text(item).is_some())
+        .filter(|_| !seen.has_history);
+    let memory = session.notes_memory();
+    let mut noted = notes::Request::read(body, &summaries, first_typed, seen.cwd.clone(), memory, opts);
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return seen;
+    };
     let calls = history(items);
+    noted.steps = steps(&calls, items, summaries.last().map_or(0, |(at, _)| at + 1));
     let index: HashMap<&str, usize> = calls.iter().enumerate().map(|(i, c)| (c.call_id.as_str(), i)).collect();
     for call in &calls {
         if !seen.called_tools.contains(&call.name) {
@@ -1722,8 +1784,6 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
             seen.called_tools.push(hosted.to_string());
         }
     }
-    let client: Vec<u64> = items.iter().map(|item| hash_of(&[item])).collect();
-    let kinds: Vec<ItemKind> = items.iter().map(item_kind).collect();
     // Where what the model has not answered yet starts: a typed message from
     // here on is new in this request.
     let unanswered = items.iter().rposition(of_an_earlier_turn).map_or(0, |last| last + 1);
@@ -1735,6 +1795,10 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
     // retired, the newest typed message may keep its own, and every item
     // before it keeps its bytes.
     let client_break = session.client_break(&client);
+    // Behind every item of the last request of the work, or behind a summary
+    // that one did not have (Codex compacted, then added the message): a
+    // message there is new, also one whose text, "continue", was typed before.
+    let added_from = session.added_from(&client, &summaries);
     let prefixes = prefix_hashes(&client);
     let newest = items
         .iter()
@@ -1760,7 +1824,12 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                 let at = index.get(call_id.as_str()).copied();
                 // A new item's size, read before it is rewritten.
                 let fresh = !previous.contains(&client[forwarded.len()]);
-                let tokens = if fresh { output_tokens(&item) } else { 0 };
+                let mut tokens = 0;
+                if fresh {
+                    let parts = new_output(&item, &call_id);
+                    tokens = parts.status + parts.parts.iter().sum::<usize>();
+                    noted.outputs.push(parts);
+                }
                 let replaced = at.and_then(|at| known.output(&mut item, &kind, at));
                 // No command to go by (another tool, a script this cannot read), or an
                 // output of another shape: each text is judged by its content alone.
@@ -1805,12 +1874,16 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                     (text, copy)
                 });
                 let typed_raw = typed.clone();
+                let appended = added_from.is_some_and(|from| at >= from);
+                let met = typed.as_ref().is_some_and(|(text, copy)| {
+                    known.session.meet_typed(text, *copy, at >= unanswered, appended, opts)
+                });
                 let context = match typed {
                     Some((text, copy)) if !copy || copies_replay => {
                         let earlier: &[Value] = &out;
                         let mentioned = |path: &str| mentioned_in(earlier, path);
                         let before = Before {
-                            pack_tokens: known.session.present_tokens().1.max(0) as usize,
+                            pack_tokens: known.session.pack_tokens_present(),
                             mentions: &mentioned,
                             rewritten: client_break.is_some_and(|b| b <= at),
                             // The anchor is the first copy's.
@@ -1851,8 +1924,10 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                             known
                                 .session
                                 .enhanced_request(text, &request, fresh, retyped, opts.enhance.as_deref());
-                        if let Some(sent) = sent {
-                            rewritten = replace_request(&mut item, &request, &sent);
+                        if let Some((typed, sent)) = sent.and_then(|sent| replace_request(&mut item, &request, &sent)) {
+                            rewritten = true;
+                            let tokens = |text: &str| argus_retrieve::budget::count(text) as i64;
+                            known.session.enhanced(text, met, || tokens(&sent) - tokens(&typed));
                         }
                     }
                 }
@@ -1879,13 +1954,26 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                 out.push(item);
             }
         }
+        // A note stands behind its item, and behind the item's pack.
+        let at = forwarded.len() - 1;
+        let place = (at, prefixes[at]);
+        if let Some(text) = known.session.note_behind(&mut noted, place, &out, graph, opts) {
+            let added = context_item(&text);
+            forwarded[at] = hash_of(&[&Value::from(forwarded[at]), &added]);
+            out.push(added);
+            seen.contexts_present += 1;
+        }
     }
     *items = out;
 
     let views: Vec<CallView> = calls.iter().map(Call::view).collect();
     session.judge(&views);
+    session.finish_notes(noted, graph, opts);
     let pairs: Vec<(u64, u64)> = client.iter().copied().zip(forwarded.iter().copied()).collect();
     (seen.proxy_break_item, seen.client_break_item) = session.compare_prefix(pairs, kinds);
+    if opts.asked != notes::Asked::Background {
+        session.remember_work();
+    }
     (seen.removed_present, seen.added_present) = session.present_tokens();
     // Argus added the brief too, before the client had the message.
     seen.added_present += brief_tokens;
@@ -1900,18 +1988,42 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
     seen
 }
 
-/// Tokens of a tool output item's text: the string, or its text parts.
-fn output_tokens(item: &Value) -> usize {
+/// Tokens of a tool output item's text, as it came: the string, or each of its
+/// text parts, a script's status part apart.
+fn new_output(item: &Value, call_id: &str) -> NewOutput {
+    let mut out = NewOutput {
+        call_id: call_id.to_string(),
+        ..NewOutput::default()
+    };
     match item.get("output") {
-        Some(Value::String(s)) => argus_retrieve::budget::count(s),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter(|p| p.get("type").and_then(Value::as_str) == Some("input_text"))
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .map(argus_retrieve::budget::count)
-            .sum(),
-        _ => 0,
+        Some(Value::String(s)) => out.parts.push(argus_retrieve::budget::count(s)),
+        Some(Value::Array(parts)) => {
+            for (i, part) in parts.iter().enumerate() {
+                if part.get("type").and_then(Value::as_str) != Some("input_text") {
+                    continue;
+                }
+                let tokens = part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map_or(0, argus_retrieve::budget::count);
+                if i == 0 && is_script_header(part) {
+                    out.status = tokens;
+                } else {
+                    out.parts.push(tokens);
+                }
+            }
+        }
+        _ => {}
     }
+    out
+}
+
+/// True for the item that asks the provider for a compaction, which stands at
+/// the end of a history and is no summary of it.
+fn asks_to_compact(item: &Value) -> bool {
+    item.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.ends_with("_trigger"))
 }
 
 /// Token usage reported at the end of a streamed response.

@@ -28,6 +28,7 @@ use super::projects::style;
 use super::reader::context_bar;
 use super::sheet::{self, Fact};
 use super::{cache, icons, parts, rules, widgets};
+use crate::api::models::Proofs;
 use crate::api::projects::{
     LiveSession, ModelUse, Project, ProjectsResponse, UsageBucket, UsageSeries, usage_series_path,
 };
@@ -117,7 +118,7 @@ fn hero(totals: &UsageBucket, range: &str) -> Hero {
             label: "Tokens added",
             value: style::compact(-totals.saved),
             note: share(-totals.saved, "more"),
-            line: format!("More graph context added than output removed in {when} · {input} input"),
+            line: format!("Argus added more than it removed in {when} · {input} input"),
         };
     }
     Hero {
@@ -130,6 +131,33 @@ fn hero(totals: &UsageBucket, range: &str) -> Hero {
             style::compact(before)
         ),
     }
+}
+
+/// What the saved tokens come to in cost, when the daemon counts it: over its own days, not the
+/// chosen range, so the words name them.
+fn cost_line(proofs: &Proofs) -> Option<String> {
+    let calculated = proofs.calculated.as_ref()?;
+    if calculated.removed_once == 0 && calculated.added_once == 0 {
+        return None;
+    }
+    // Of everything that went through Argus; the other share leaves the held-out sessions out.
+    let share = calculated.share_of_all.or(calculated.share)?;
+    let days = [calculated.window_days, proofs.window_days]
+        .into_iter()
+        .find(|days| *days > 0)?;
+    let percent = widgets::to_fixed(share.abs() * 100., 1);
+    let templates = match calculated.prompts_note.as_deref() {
+        Some("") => String::new(),
+        Some(note) => format!(". {note}"),
+        None if calculated.prompts_counted => String::new(),
+        None => " without the templates for your requests".into(),
+    };
+    let when = format!("in the last {}, calculated{templates}", widgets::counted(days, "day"));
+    Some(match percent.as_str() {
+        "0.0" => format!("Tokens saved: about 0% of cost {when}"),
+        _ if share < 0. => format!("Tokens added: about {percent}% more cost {when}"),
+        _ => format!("Tokens saved: about {percent}% of cost {when}"),
+    })
 }
 
 /// The numbers over the page: label, value and a few words.
@@ -489,11 +517,13 @@ impl OverviewView {
             .into_iter()
             .map(|(label, value, note)| Fact::new(label, value).note(note))
             .collect();
-        let all_time = self.state.read(cx).status.as_ref().and_then(|s| {
+        let status = self.state.read(cx).status.clone();
+        let cost = status.as_ref().and_then(|s| cost_line(s.proof.as_ref()?));
+        let all_time = status.and_then(|s| {
             let (removed, added) = (s.annuity.removed_tokens_sent, s.annuity.added_tokens_sent);
             (removed > 0 || added > 0).then(|| {
                 format!(
-                    "Since the first run: {} removed from requests, {} of graph context added",
+                    "Since the first run: {} removed from requests, {} added (graph context and templates)",
                     style::compact(removed),
                     style::compact(added)
                 )
@@ -504,13 +534,9 @@ impl OverviewView {
             .flex_none()
             .gap(theme::SM)
             .child(sheet::facts(facts, p))
-            .children(all_time.map(|line| {
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_size(theme::LABEL)
-                    .text_color(p.dim)
-                    .child(line)
+            .children(cost.into_iter().chain(all_time).map(|line| {
+                // It wraps in a narrow window: what the number leaves out stands at its end.
+                div().w_full().text_size(theme::LABEL).text_color(p.dim).child(line)
             }))
             .into_any_element()
     }
@@ -972,6 +998,7 @@ impl Render for OverviewView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::models::Calculated;
 
     fn totals(input: i64, saved: i64) -> UsageBucket {
         UsageBucket {
@@ -996,8 +1023,91 @@ mod tests {
         assert_eq!((h.label, h.value.as_str()), ("Tokens added", "42K"));
         assert_eq!(h.note, "4% more input");
         assert!(h.line.contains("the last 24 hours"), "{}", h.line);
+        // Graph context, notes and templates for typed requests: not one of them alone.
+        assert!(h.line.starts_with("Argus added more than it removed in "), "{}", h.line);
         // More added than sent: nothing to compare with.
         assert_eq!(hero(&totals(10, -20), "24h").note, "");
+    }
+
+    #[test]
+    fn the_cost_is_called_calculated_and_names_its_days() {
+        let line = |share: Option<f64>, share_of_all: Option<f64>| {
+            cost_line(&Proofs {
+                window_days: 30,
+                calculated: Some(Calculated {
+                    removed_once: 9,
+                    share,
+                    share_of_all,
+                    prompts_counted: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            line(Some(0.014), Some(0.0126)).unwrap(),
+            "Tokens saved: about 1.3% of cost in the last 30 days, calculated"
+        );
+        assert_eq!(
+            line(Some(-0.004), None).unwrap(),
+            "Tokens added: about 0.4% more cost in the last 30 days, calculated"
+        );
+        assert_eq!(
+            line(Some(-0.0001), None).unwrap(),
+            "Tokens saved: about 0% of cost in the last 30 days, calculated"
+        );
+        // As long as one conversation misses templates the number is not the whole: the daemon says so.
+        let note =
+            "27 of 28 conversations do not count all templates for your requests yet, so the real saving is smaller.";
+        let noted = |note: &str| {
+            cost_line(&Proofs {
+                window_days: 30,
+                calculated: Some(Calculated {
+                    removed_once: 9,
+                    share_of_all: Some(0.049),
+                    prompts_counted: true,
+                    conversations: 28,
+                    prompts_missing: 27,
+                    prompts_note: Some(note.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            noted(note).unwrap(),
+            format!("Tokens saved: about 4.9% of cost in the last 30 days, calculated. {note}")
+        );
+        assert_eq!(
+            noted("").unwrap(),
+            "Tokens saved: about 4.9% of cost in the last 30 days, calculated"
+        );
+        // A daemon that has no such sentence.
+        let older = Proofs {
+            window_days: 30,
+            calculated: Some(Calculated {
+                removed_once: 9,
+                share: Some(0.0194),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            cost_line(&older).unwrap(),
+            "Tokens saved: about 1.9% of cost in the last 30 days, calculated without the templates for your requests"
+        );
+        // Nothing to say without a cost, without a token moved, and for an older daemon.
+        assert_eq!(line(None, None), None);
+        let idle = Proofs {
+            window_days: 30,
+            calculated: Some(Calculated {
+                share: Some(0.),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(cost_line(&idle), None);
+        assert_eq!(cost_line(&Proofs::default()), None);
     }
 
     #[test]

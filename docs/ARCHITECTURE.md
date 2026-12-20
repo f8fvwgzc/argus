@@ -206,8 +206,13 @@ outputs), `rollout_files` (the session files of the last days, archived ones inc
 (`proxy`, `proxy-holdout`) by per-session medians with `bootstrap_median_diff` (95%
 interval, 2,000 resamples, xorshift64* with a fixed seed), and only from 30 sessions per
 arm (`MIN_ARM_SESSIONS`); `bootstrap_interval` is the same resampling for any statistic,
-which `argus ab` uses for its interval clustered by task. Sessions of Codex's background
-requests (`proxy-background`) are in neither arm, and `background_session` and
+which `argus ab` uses for its interval clustered by task. `proof.rs` answers "Does Argus save?"
+from the stored records, without a database: it compares conversations (with their copies and
+sub-agents) that a coin put into two groups, within the same model and the same share held out,
+measures what Codex looks up again after a compaction (`working_map`) and adds up what Argus
+removed and added (`calculated`). It also writes the sentences of every answer, so the page, the
+app and `argus report` say the same. `compare_arms` is kept for the status of older apps. Sessions
+of Codex's background requests (`proxy-background`) are in neither arm, and `background_session` and
 `background_thread_source` tell such threads apart in rollouts and turn metadata.
 
 ## argus-filter
@@ -341,6 +346,7 @@ The daemon (`server.rs`) and the decisions it makes on each Responses request.
 | `server.rs` | HTTP: the proxy, the page and its API, MCP over HTTP. Settings and `daemon.json`, conversations and their usage records (restored after a restart), the holdout bucket, the retry after a refused request, cold restarts, the periodic recovery check and demotion, the fixed-prefix tool registry, request traces in memory |
 | `responses.rs` | One request body: the history of tool calls (shell, code-mode script, patch, other tool; whether each may change files), the frames around an output (`Exit code:`, `Wall time ... Output:`, a JSON object, exec results as JSON lines), and `transform`, which rewrites tool outputs and adds packs in conversation order |
 | `session.rs` | What one conversation remembers: each item's decision, replayed first; the rule chain for a new item; follow-up judging (`judge`); the cache-break comparison (`compare_prefix`); the ledger of hash prefixes and rule ids, and the text of each pack still inserted, kept with the record; `begin_request` and `revert_new` for the retry; `shadow_decide` for replays |
+| `notes.rs` | The two notes Argus can add besides packs, with their settings (`working_map`, `batch_reads`): the map of the files worked on, right behind the summary of a compaction, and the line that asks to read several things in one step, behind the first message. Each is decided once, at its anchor, and replayed from the ledger. Also the windows: what Codex reads and searches again in the 20 requests after a compaction, with and without a map |
 | `brief.rs` | What a run on an issue is told first: evidence pack, remembered facts and earlier runs, in the frame of a pack, which nothing inside it can end; a message that holds that frame gets no pack, and the next one at most a follow-up |
 | `rules.rs` | The twelve rule ids, their kinds (lossy, lossless, measure-only), modes and defaults, per-rule and per-cohort counters, and the fixed thresholds (`FOLLOW_UP_CALLS` 3, `SKELETON_FOLLOW_UP_CALLS` 5, `MIN_JUDGED` 200, `DEMOTE_ABOVE` 0.15, `HEALTHY_BELOW` 0.05) |
 | `command.rs` | What a shell command was for (`purpose`): normalisation (leading statements that print nothing, wrappers, `ARGUS_RAW=1`, `rtk`), whether it is one producer and whether its exit status is masked, subcommand allowlists, read forms, read-only commands, patch paths; `script_plan` for code-mode scripts with one or several commands |

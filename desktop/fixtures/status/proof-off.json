@@ -1,0 +1,226 @@
+{
+  "version": "0.2.0",
+  "uptime_seconds": 15996,
+  "listen": "127.0.0.1:8787",
+  "settings": {
+    "inject_context": true,
+    "shorten_outputs": true,
+    "shorten_reads": true,
+    "context_budget": 1200,
+    "pack_conversation_budget": 4000,
+    "auto_index": true,
+    "holdout_share": 0.0,
+    "router_apply": "off",
+    "ab_arm": "",
+    "working_map": "off",
+    "batch_reads": "off"
+  },
+  "annuity": {
+    "removed_tokens_sent": 941890,
+    "added_tokens_sent": 346340,
+    "net_tokens": 595550
+  },
+  "holdout": {
+    "proxy": {
+      "arm": "proxy",
+      "sessions": 0,
+      "medians": {}
+    },
+    "holdout": {
+      "arm": "proxy-holdout",
+      "sessions": 0,
+      "medians": {}
+    },
+    "differences": [],
+    "note": "not enough sessions",
+    "left_out": 3,
+    "left_out_note": "3 sessions without a stored request count left out",
+    "share": 0.1
+  },
+  "monitor": {
+    "raw_retries": 4,
+    "cold_restarts": 12,
+    "cold_tokens": 1204300,
+    "proxy_breaks": 0,
+    "client_breaks": 21,
+    "causes": [
+      {
+        "cause": "client: compaction",
+        "breaks": 11,
+        "uncached_tokens": 812400
+      },
+      {
+        "cause": "client: images removed from the history",
+        "breaks": 6,
+        "uncached_tokens": 240100
+      },
+      {
+        "cause": "client: edit of a message",
+        "breaks": 4,
+        "uncached_tokens": 98020
+      }
+    ],
+    "copies": {
+      "from_parent": {
+        "sessions": 34,
+        "input_tokens": 2310400,
+        "cached_input_tokens": 2148700
+      },
+      "no_parent": {
+        "sessions": 5,
+        "input_tokens": 410200,
+        "cached_input_tokens": 102000
+      }
+    }
+  },
+  "prefix": {
+    "proxy_breaks": 0,
+    "client_breaks": 21,
+    "conversations": [
+      {
+        "id": "s1",
+        "task": "Group the trace events by turn and add a retry budget to the client",
+        "proxy_breaks": 0,
+        "client_breaks": 9,
+        "cold_restarts": 4,
+        "causes": {
+          "client: compaction": {
+            "breaks": 7,
+            "uncached_tokens": 600000
+          },
+          "client: images removed from the history": {
+            "breaks": 2,
+            "uncached_tokens": 90000
+          }
+        }
+      },
+      {
+        "id": "s2",
+        "task": "Round prices up in the checkout",
+        "proxy_breaks": 0,
+        "client_breaks": 12,
+        "cold_restarts": 8,
+        "causes": {
+          "client: compaction": {
+            "breaks": 4,
+            "uncached_tokens": 212400
+          }
+        }
+      }
+    ]
+  },
+  "proof": {
+    "weights": {
+      "cached": 0.1,
+      "uncached": 1.0,
+      "output": 8.0
+    },
+    "window_days": 30,
+    "argus": {
+      "verdict": "off",
+      "headline": "Not measured: no conversation is held out.",
+      "detail": "With a share held out above 0, a coin leaves that part of the new conversations without Argus's shortened outputs, packs and notes, and the two groups are compared. The templates for your requests are used in both groups.",
+      "treated": {
+        "families": 0,
+        "requests": 0,
+        "messages": 0,
+        "typical": {}
+      },
+      "control": {
+        "families": 0,
+        "requests": 0,
+        "messages": 0,
+        "typical": {}
+      },
+      "effects": [],
+      "effects_other_weights": [],
+      "left_out": {
+        "short": 0,
+        "mixed": 0,
+        "not_random": 0,
+        "no_count": 0,
+        "old": 0,
+        "no_partner": 0,
+        "no_partner_at_share": 0
+      },
+      "needed": null,
+      "needed_per_request": null,
+      "detect_percent": 10
+    },
+    "batch_reads": {
+      "verdict": "off",
+      "headline": "Off: the test is not running.",
+      "detail": "In the test a coin gives the line to half of the new conversations, and the two halves are compared.",
+      "treated": {
+        "families": 0,
+        "requests": 0,
+        "messages": 0,
+        "typical": {}
+      },
+      "control": {
+        "families": 0,
+        "requests": 0,
+        "messages": 0,
+        "typical": {}
+      },
+      "effects": [],
+      "effects_other_weights": [],
+      "left_out": {
+        "short": 0,
+        "mixed": 0,
+        "not_random": 0,
+        "no_count": 0,
+        "old": 0,
+        "no_partner": 0,
+        "no_partner_at_share": 0
+      },
+      "needed": null,
+      "needed_per_request": null,
+      "detect_percent": 10
+    },
+    "working_map": {
+      "verdict": "off",
+      "headline": "Off: the test is not running.",
+      "detail": "In the test a coin gives the map to half of the compactions, and the two halves are compared.",
+      "compactions": 0,
+      "per_compaction": null,
+      "map_tokens": null,
+      "named_share": null,
+      "trial": null
+    },
+    "calculated": {
+      "window_days": 30,
+      "cost": 0.0,
+      "removed_once": 0,
+      "removed_later": 0,
+      "added_once": 0,
+      "added_later": 0,
+      "prompts_once": 0,
+      "prompts_later": 0,
+      "prompts_counted": false,
+      "conversations": 0,
+      "prompts_missing": 0,
+      "prompts_note": "",
+      "net": 0.0,
+      "share": null,
+      "share_of_all": null
+    },
+    "calculated_today": {
+      "window_days": 1,
+      "cost": 0.0,
+      "removed_once": 0,
+      "removed_later": 0,
+      "added_once": 0,
+      "added_later": 0,
+      "prompts_once": 0,
+      "prompts_later": 0,
+      "prompts_counted": false,
+      "conversations": 0,
+      "prompts_missing": 0,
+      "prompts_note": "",
+      "net": 0.0,
+      "share": null,
+      "share_of_all": null
+    }
+  }
+}

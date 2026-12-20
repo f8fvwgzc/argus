@@ -5,7 +5,7 @@
 
 use crate::values::{col_b, col_i, col_s, rows, st, strings, Prepared, Row};
 use anyhow::Result;
-use argus_core::{NodeLabel, NodeRec};
+use argus_core::{file_id, NodeLabel, NodeRec};
 use lbug::Connection;
 use std::collections::HashSet;
 
@@ -151,6 +151,22 @@ pub(crate) fn symbols_in_file(conn: &Connection, path: &str) -> Result<Vec<NodeR
         columns(NodeLabel::Symbol)
     );
     Ok(rows(conn, &q, vec![("p", st(path))])?
+        .iter()
+        .map(|r| node(NodeLabel::Symbol, r))
+        .collect())
+}
+
+/// [`symbols_in_file`] through the primary key of the file and its CONTAINS
+/// edges. One file per query: a list of them is joined by reading every edge
+/// of the table (measured: 0.4 ms for one file, 16 ms for ten at once, in a
+/// graph of 67,000 symbols).
+pub(crate) fn symbols_of_file(conn: &Connection, path: &str) -> Result<Vec<NodeRec>> {
+    let q = format!(
+        "MATCH (f:File {{id:$f}})-[:CONTAINS]->(n:Symbol) WHERE n.kind <> 'unresolved' \
+         RETURN {} ORDER BY n.start_line, n.end_line DESC, n.id;",
+        columns(NodeLabel::Symbol)
+    );
+    Ok(rows(conn, &q, vec![("f", st(&file_id(path)))])?
         .iter()
         .map(|r| node(NodeLabel::Symbol, r))
         .collect())

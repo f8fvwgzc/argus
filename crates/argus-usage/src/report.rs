@@ -374,7 +374,7 @@ fn push_row<'a>(out: &mut String, cells: impl Iterator<Item = &'a str>, widths: 
 }
 
 /// `1234567` as `1,234,567`.
-fn grouped(n: i64) -> String {
+pub(crate) fn grouped(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
     if n < 0 {
@@ -593,7 +593,7 @@ fn median(values: &[f64]) -> f64 {
 }
 
 /// The `p`-th percentile (0 to 100) of sorted values, interpolated linearly.
-fn percentile(sorted: &[f64], p: f64) -> f64 {
+pub(crate) fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
@@ -663,8 +663,18 @@ pub fn bootstrap_median_diff(a: &[f64], b: &[f64], resamples: usize, seed: u64) 
 pub fn bootstrap_interval(
     resamples: usize,
     seed: u64,
-    mut statistic: impl FnMut(&mut dyn FnMut(usize) -> usize) -> Option<f64>,
+    statistic: impl FnMut(&mut dyn FnMut(usize) -> usize) -> Option<f64>,
 ) -> Option<(f64, f64)> {
+    let draws = bootstrap_draws(resamples, seed, statistic);
+    (!draws.is_empty()).then(|| (percentile(&draws, 2.5), percentile(&draws, 97.5)))
+}
+
+/// The values behind [`bootstrap_interval`], sorted: for intervals of other widths.
+pub(crate) fn bootstrap_draws(
+    resamples: usize,
+    seed: u64,
+    mut statistic: impl FnMut(&mut dyn FnMut(usize) -> usize) -> Option<f64>,
+) -> Vec<f64> {
     let mut rng = XorShift::new(seed);
     let mut draws = Vec::with_capacity(resamples);
     for _ in 0..resamples {
@@ -673,11 +683,8 @@ pub fn bootstrap_interval(
             draws.push(v);
         }
     }
-    if draws.is_empty() {
-        return None;
-    }
     draws.sort_by(f64::total_cmp);
-    Some((percentile(&draws, 2.5), percentile(&draws, 97.5)))
+    draws
 }
 
 #[cfg(test)]

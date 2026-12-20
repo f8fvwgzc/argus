@@ -445,11 +445,15 @@ fn clause(v: &Value, ptr: &str, what: &str) -> Option<String> {
 pub fn render(s: &Value, whatif: Option<&Value>, opts: &Options, h: &Header) -> String {
     let mut o = String::new();
     write_header(&mut o, s, opts, h);
+    let proven = write_proof(&mut o, s);
     write_cards(&mut o, s);
     write_folders(&mut o, s);
     write_sessions(&mut o, s, whatif, opts);
     write_rules(&mut o, s);
-    write_holdout(&mut o, s);
+    // A daemon from before `proof` has only the medians per session.
+    if !proven {
+        write_holdout(&mut o, s);
+    }
     write_cache(&mut o, s);
     write_prefix(&mut o, s);
     write_modes(&mut o, s);
@@ -485,6 +489,312 @@ fn write_header(o: &mut String, s: &Value, opts: &Options, h: &Header) {
     }
     if let Some(e) = text(s, "/settings_error") {
         let _ = writeln!(o, "\nSettings error: {e}");
+    }
+}
+
+/// The measures of a comparison: (metric id, label), in the page's order.
+const PROOF_METRICS: [(&str, &str); 4] = [
+    ("cost_per_message", "Cost per message"),
+    ("cost_per_request", "Cost per request"),
+    ("requests_per_message", "Requests per message"),
+    ("output_tokens_per_request", "Tool output per request"),
+];
+
+/// "Does Argus save?": the daemon's three verdicts with their numbers, and the
+/// calculated saving. The verdicts are the daemon's own sentences, so that the
+/// page, the app and this report say the same. False when the daemon has none.
+fn write_proof(o: &mut String, s: &Value) -> bool {
+    let Some(p) = at(s, "/proof").filter(|p| at(p, "/argus").is_some_and(Value::is_object)) else {
+        return false;
+    };
+    heading(o, "Does Argus save?");
+    let days = n(p, "/window_days");
+    if let Some(share) = float(s, "/settings/holdout_share") {
+        let _ = writeln!(
+            o,
+            "Share held out: {share} (this part of the new conversations goes out without Argus's shortened outputs, packs and notes; the templates for your requests are used in both groups)."
+        );
+    }
+    let _ = writeln!(
+        o,
+        "Conversations started in the last {days} days, each with its copies and sub-agents. Cost counts an input token from the cache as {}, any other as {} and an output token as {}; it is not money.",
+        weight(p, "/weights/cached"),
+        weight(p, "/weights/uncached"),
+        weight(p, "/weights/output"),
+    );
+    write_verdict(o, "Argus", p, "/argus");
+    let mut shown = vec![write_comparison(o, p, "/argus", "With Argus", "Held out")];
+    let mode = |key: &str| text(s, key).map(test_mode);
+    write_verdict(
+        o,
+        &named("Map after a compaction", mode("/settings/working_map")),
+        p,
+        "/working_map",
+    );
+    write_map(o, p);
+    write_verdict(
+        o,
+        &named("Read several things in one step", mode("/settings/batch_reads")),
+        p,
+        "/batch_reads",
+    );
+    shown.push(write_comparison(o, p, "/batch_reads", "With the line", "Without it"));
+    let remarks = join(
+        [
+            (shown.contains(&Shown::Values) || shown.contains(&Shown::Differences)).then(|| {
+                "Cost per request and tool output per request count only conversations with at least 10 requests.".to_string()
+            }),
+            shown.contains(&Shown::Values).then(|| {
+                "Without a difference these values prove nothing: there are too few conversations.".to_string()
+            }),
+            shown.contains(&Shown::Differences).then(|| {
+                "A difference compares conversations on the same model, so it is not exactly that of the two values beside it. An interval is meant for one look: if you look every day, it will exclude 0 by chance more often than 1 time in 20.".to_string()
+            }),
+        ],
+        " ",
+    );
+    if !remarks.is_empty() {
+        let _ = writeln!(o, "\n{remarks}");
+    }
+    write_calculated(o, p, &days);
+    true
+}
+
+/// What the table of a comparison had to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// No number is known yet, so there is no table.
+    Nothing,
+    /// Typical values, but no difference.
+    Values,
+    Differences,
+}
+
+/// A price weight: 0.1, 1 or 8.
+fn weight(v: &Value, ptr: &str) -> String {
+    float(v, ptr).map_or_else(|| DASH.to_string(), |w| w.to_string())
+}
+
+/// What a test setting does now, in the page's words.
+fn test_mode(word: &str) -> &str {
+    match word {
+        "off" => "off",
+        "shadow" => "measured, not sent",
+        "trial" => "test: half get it, by a coin",
+        "on" => "on for all",
+        other => other,
+    }
+}
+
+fn named(test: &str, mode: Option<&str>) -> String {
+    mode.map_or_else(|| test.to_string(), |m| format!("{test} ({m})"))
+}
+
+/// `name: headline`, and the detail below it.
+fn write_verdict(o: &mut String, name: &str, p: &Value, key: &str) {
+    let headline = text(p, &format!("{key}/headline")).unwrap_or("no result.");
+    let _ = writeln!(o, "\n{name}: {headline}");
+    if let Some(detail) = text(p, &format!("{key}/detail")) {
+        let _ = writeln!(o, "{detail}");
+    }
+}
+
+/// A change in percent, with its sign.
+fn signed(percent: Option<f64>) -> String {
+    percent.map_or_else(
+        || DASH.to_string(),
+        |p| match format!("{p:+.1}%").as_str() {
+            "+0.0%" | "-0.0%" => "0.0%".to_string(),
+            text => text.to_string(),
+        },
+    )
+}
+
+/// The typical conversation of both arms, and the difference with its interval.
+/// Nothing while no number is known.
+fn write_comparison(o: &mut String, p: &Value, key: &str, with: &str, without: &str) -> Shown {
+    let Some(c) = at(p, key) else { return Shown::Nothing };
+    let effects = list(c, "/effects").unwrap_or(&[]);
+    let typical = |arm: &str, metric: &str| {
+        let ptr = format!("/{arm}/typical/{metric}");
+        match metric {
+            // A few units: whole numbers would hide the difference.
+            "requests_per_message" => float(c, &ptr).map(|v| format!("{v:.1}")),
+            _ => num(c, &ptr),
+        }
+    };
+    let with = format!("#{with} ({})", n(c, "/treated/families"));
+    let without = format!("#{without} ({})", n(c, "/control/families"));
+    let mut t = Table::new(&["Typical conversation", &with, &without, "#Difference (95% interval)"]);
+    let mut known = false;
+    for (metric, label) in PROOF_METRICS {
+        let (a, b) = (typical("treated", metric), typical("control", metric));
+        let effect = effects.iter().find(|e| text(e, "/metric") == Some(metric));
+        known |= a.is_some() || b.is_some() || effect.is_some();
+        let dash = |v: Option<String>| v.unwrap_or_else(|| DASH.to_string());
+        t.row(vec![
+            label.to_string(),
+            dash(a),
+            dash(b),
+            dash(effect.map(|e| {
+                format!(
+                    "{} ({} to {})",
+                    signed(float(e, "/percent")),
+                    signed(float(e, "/low")),
+                    signed(float(e, "/high"))
+                )
+            })),
+        ]);
+    }
+    if !known {
+        return Shown::Nothing;
+    }
+    o.push('\n');
+    t.write(o, "");
+    let other = list(c, "/effects_other_weights").unwrap_or(&[]);
+    let check = join(
+        [("cost_per_message", "message"), ("cost_per_request", "request")].map(|(metric, of)| {
+            let e = other.iter().find(|e| text(e, "/metric") == Some(metric))?;
+            Some(format!("{} per {of}", signed(float(e, "/percent"))))
+        }),
+        ", ",
+    );
+    if !check.is_empty() {
+        let _ = writeln!(o, "With other price weights: {check}.");
+    }
+    if effects.is_empty() {
+        Shown::Values
+    } else {
+        Shown::Differences
+    }
+}
+
+/// What Codex looks for again after a compaction; and, once the map is tested,
+/// the same with and without it.
+fn write_map(o: &mut String, p: &Value) {
+    let Some(m) = at(p, "/working_map") else { return };
+    let one = |v: Option<f64>| {
+        v.map_or_else(
+            || DASH.to_string(),
+            |v| match format!("{v:.1}").as_str() {
+                "-0.0" => "0.0".to_string(),
+                text => text.to_string(),
+            },
+        )
+    };
+    let mut t = Table::new(&["Per compaction", "#Calls", "#Tokens"]);
+    if at(m, "/per_compaction").is_some() {
+        for (label, key) in [
+            ("Known files read again", "again"),
+            ("Searches and lists of paths", "search"),
+        ] {
+            t.row(vec![
+                label.to_string(),
+                one(float(m, &format!("/per_compaction/{key}_calls"))),
+                n(m, &format!("/per_compaction/{key}_tokens")),
+            ]);
+        }
+    }
+    if at(m, "/trial").is_some() {
+        for (label, arm) in [("Both, with the map", "with"), ("Both, without it", "without")] {
+            t.row(vec![
+                format!("{label} ({})", n(m, &format!("/trial/{arm}/windows"))),
+                one(float(m, &format!("/trial/{arm}/find_calls"))),
+                n(m, &format!("/trial/{arm}/find_tokens")),
+            ]);
+        }
+        let effects = list(m, "/trial/effects").unwrap_or(&[]);
+        let effect = |metric: &str| effects.iter().find(|e| text(e, "/metric") == Some(metric));
+        let cell = |[difference, low, high]: [String; 3]| format!("{difference} ({low} to {high})");
+        let tokens = |e: &Value| cell(["/difference", "/low", "/high"].map(|ptr| n(e, ptr)));
+        if let (Some(calls), Some(found)) = (effect("find_calls"), effect("find_tokens")) {
+            let calls = ["/difference", "/low", "/high"].map(|ptr| one(float(calls, ptr)));
+            t.row(vec![
+                "Difference (95% interval)".to_string(),
+                cell(calls),
+                tokens(found),
+            ]);
+        }
+        // What decides the verdict: the map pays for itself only when this is below 0.
+        if let Some(net) = effect("net_tokens") {
+            t.row(vec![
+                "The map's own tokens counted".to_string(),
+                DASH.to_string(),
+                tokens(net),
+            ]);
+        }
+    }
+    if !t.rows.is_empty() {
+        o.push('\n');
+        t.write(o, "");
+    }
+}
+
+/// The saving worked out from the tokens Argus removed and added, and what that
+/// calculation leaves out. Conversations of an older version do not count what the
+/// templates for typed requests added: as long as there is one, it says so in the
+/// daemon's words, and never "nothing".
+fn write_calculated(o: &mut String, p: &Value, days: &str) {
+    let Some(c) = at(p, "/calculated") else { return };
+    let some = |keys: &[&str]| keys.iter().any(|ptr| int(c, ptr).unwrap_or(0) != 0);
+    let counted = flag(c, "/prompts_counted");
+    let note = match c.get("prompts_note").and_then(Value::as_str) {
+        Some("") => String::new(),
+        Some(note) => format!(" {note}"),
+        None if counted => String::new(),
+        None => " The templates for your requests are not counted: they add tokens too.".to_string(),
+    };
+    if !some(&["/removed_once", "/removed_later", "/added_once", "/added_later"]) {
+        let _ = match (counted && note.is_empty(), float(c, "/cost")) {
+            (false, Some(0.0)) => writeln!(o, "\nCalculated: no conversation to count in the last {days} days."),
+            (true, _) => writeln!(
+                o,
+                "\nCalculated: Argus removed and added nothing in the last {days} days."
+            ),
+            (false, _) => writeln!(
+                o,
+                "\nCalculated: Argus shortened no output and added no pack or note in the last {days} days.{note}"
+            ),
+        };
+        return;
+    }
+    let part = |x: f64| format!("{:.1}% {}", (100.0 * x).abs(), if x < 0.0 { "more" } else { "less" });
+    let share = float(c, "/share").map_or_else(String::new, |share| {
+        let all = float(c, "/share_of_all")
+            .map(|all| format!(", {} with the held-out ones counted", part(all)))
+            .unwrap_or_default();
+        format!(
+            " That comes to about {} cost for the conversations it worked on{all}.",
+            part(share)
+        )
+    });
+    let _ = writeln!(
+        o,
+        "\nCalculated, not measured, for the last {days} days: Argus removed {} tokens (and kept {} out of later requests) and added {}.{share}{note} It does not see cold caches, compactions (a shorter history fills up again to Codex's compaction limit, so the real saving can be smaller) or Codex working in another way because of Argus.",
+        n(c, "/removed_once"),
+        n(c, "/removed_later"),
+        added_words(c, counted),
+    );
+}
+
+/// What Argus added, with the part of the templates for typed requests in it.
+fn added_words(c: &Value, counted: bool) -> String {
+    let (once, later) = (n(c, "/added_once"), n(c, "/added_later"));
+    let part = |ptr: &str| int(c, ptr).unwrap_or(0);
+    match (part("/prompts_once"), part("/prompts_later")) {
+        _ if !counted => format!("{once} (sent again {later})"),
+        (0, 0) => format!("{once} (sent again {later}), none of it by the templates for your requests"),
+        (a, b) if a >= 0 && b >= 0 => format!(
+            "{once}, of which {} by the templates for your requests (sent again {later}, of which {})",
+            group(a),
+            group(b)
+        ),
+        // A template can also make a message shorter.
+        (a, b) => format!(
+            "{once} (sent again {later}); the templates for your requests are counted in it and took {} away (later {})",
+            group(-a),
+            group(-b)
+        ),
     }
 }
 
@@ -551,9 +861,9 @@ fn write_cards(o: &mut String, s: &Value) {
             "all stored sessions, on every request that carried the change".into(),
         ]);
         t.row(vec![
-            "Packs sent".into(),
+            "Added to requests".into(),
             n(an, "/added_tokens_sent"),
-            "all stored sessions, on every request that carried a pack".into(),
+            "packs, notes, briefs and (in newer records) the templates for your requests; all stored sessions that were not held out, on every request that carried them".into(),
         ]);
     }
     if !t.rows.is_empty() {
@@ -945,7 +1255,7 @@ fn write_packs(o: &mut String, s: &Value) {
                 format!("; of them {of_them}")
             };
             parts.push(format!(
-                "{sent} tokens of packs sent over all requests{since}{of_them}."
+                "{sent} tokens of packs, notes and (in newer records) templates for your requests sent over all requests{since}{of_them}."
             ));
         }
         if let Some(w) = num(pk, "/holdout_would_add") {
@@ -1187,10 +1497,7 @@ fn write_holdout(o: &mut String, s: &Value) {
     };
     heading(o, "Holdout");
     if let Some(share) = float(s, "/settings/holdout_share").or_else(|| float(h, "/share")) {
-        let _ = writeln!(
-            o,
-            "Share of new conversations held out (every rule in shadow, no pack added): {share}\n"
-        );
+        let _ = writeln!(o, "Share held out (every rule in shadow, no pack added): {share}\n");
     }
     const METRICS: [(&str, &str); 7] = [
         ("input_tokens", "Input / session"),
@@ -1506,6 +1813,7 @@ fn write_settings(o: &mut String, s: &Value) {
         }
         .to_string()
     });
+    let mode = |ptr: &str| text(st, ptr).map(|word| test_mode(word).to_string());
     let mut t = Table::new(&["", ""]);
     for (label, value) in [
         (
@@ -1522,6 +1830,8 @@ fn write_settings(o: &mut String, s: &Value) {
             num(st, "/pack_conversation_budget"),
         ),
         ("Lower the reasoning effort when the router recommends it", router),
+        ("Map after a compaction", mode("/working_map")),
+        ("Read several things in one step", mode("/batch_reads")),
     ] {
         if let Some(v) = value {
             t.row(vec![format!("{label}:"), v]);
@@ -2215,6 +2525,297 @@ mod tests {
         // The what-if's own session limit is not a candidate.
         assert!(!out.contains("At 200,000"), "{out}");
         assert!(!out.contains("null"), "{out}");
+    }
+
+    /// [`current`] from a daemon that says what Argus and its tests save.
+    fn proven() -> Value {
+        let mut status = current();
+        status["settings"]["working_map"] = json!("trial");
+        status["settings"]["batch_reads"] = json!("off");
+        status["proof"] = serde_json::from_str(
+            r#"
+            {
+              "weights": {"cached": 0.1, "uncached": 1.0, "output": 8.0},
+              "window_days": 30,
+              "argus": {
+                "verdict": "saves",
+                "headline": "Argus saves 8.1% per message you type (between 3.0% and 13.0%).",
+                "detail": "214 conversations with Argus against 31 held out, placed by a coin and compared on the same model. Per request: 6.2% less (between 8.9% less and 3.2% less). Both groups get the templates for your requests, so this does not show what those cost. Left out: 18 recorded by an older version of Argus, 12 not placed by the coin, 4 partly in each group, 7 without a count of requests or tokens, 2 on a model without a conversation in the other group. 96 with fewer than 10 requests count in the cost per message, not in the numbers per request.",
+                "treated": {"families": 214, "requests": 12840, "messages": 1190, "typical": {"cost_per_message": 88120.4, "cost_per_request": 9012.8, "requests_per_message": 9.78}},
+                "control": {"families": 31, "requests": 1902, "messages": 171, "typical": {"cost_per_message": 95890.2, "cost_per_request": 9604.9, "requests_per_message": 9.98}},
+                "effects": [
+                  {"metric": "cost_per_message", "percent": -8.1, "low": -13.0, "high": -3.0},
+                  {"metric": "cost_per_request", "percent": -6.17, "low": -8.9, "high": -3.2},
+                  {"metric": "requests_per_message", "percent": 0.01, "low": -9.4, "high": 6.1}
+                ],
+                "effects_other_weights": [
+                  {"metric": "cost_per_message", "percent": -7.4, "low": -12.1, "high": -2.2},
+                  {"metric": "cost_per_request", "percent": -5.8, "low": -8.4, "high": -2.9}
+                ],
+                "left_out": {"short": 96, "mixed": 4, "not_random": 12, "no_count": 7, "old": 18, "no_partner": 2},
+                "needed": 190, "needed_per_request": 120, "detect_percent": 10
+              },
+              "batch_reads": {
+                "verdict": "off",
+                "headline": "Off: the test is not running.",
+                "detail": "In the test a coin gives the line to half of the new conversations, and the two halves are compared.",
+                "treated": {"families": 0, "requests": 0, "messages": 0, "typical": {}},
+                "control": {"families": 0, "requests": 0, "messages": 0, "typical": {}},
+                "effects": [], "effects_other_weights": [],
+                "left_out": {"short": 0, "mixed": 0, "not_random": 0, "no_count": 0},
+                "needed": null, "detect_percent": 10
+              },
+              "working_map": {
+                "verdict": "saves",
+                "headline": "The map adds 322 tokens and spares about 4,211: 3,888 fewer tokens per compaction in all (between 882 and 7,078).",
+                "detail": "14 compactions with the map against 13 without it, placed by a coin. This is about finding things again, not about cost as a whole. The map names the file of 61% of the known files that Codex read again. 3 more do not count yet, because their conversations go on (1 with the map, 2 without it).",
+                "compactions": 27,
+                "per_compaction": {"again_calls": 5.1, "again_tokens": 7020.0, "search_calls": 2.6, "search_tokens": 1904.5},
+                "map_tokens": 322.4, "named_share": 0.61,
+                "trial": {
+                  "with": {"windows": 14, "find_calls": 5.2, "find_tokens": 6810.2},
+                  "without": {"windows": 13, "find_calls": 9.8, "find_tokens": 11020.7},
+                  "effects": [
+                    {"metric": "find_calls", "difference": -4.6, "low": -7.0, "high": -2.1},
+                    {"metric": "find_tokens", "difference": -4210.5, "low": -7400.1, "high": -1204.0},
+                    {"metric": "net_tokens", "difference": -3888.1, "low": -7077.7, "high": -881.6}
+                  ]
+                }
+              },
+              "calculated": {"window_days": 30, "cost": 18400000.0, "removed_once": 412000, "removed_later": 1904000, "added_once": 96000, "added_later": 1420000, "prompts_once": 12000, "prompts_later": 260000, "prompts_counted": true, "net": 364400.0, "share": 0.01942, "share_of_all": 0.017634},
+              "calculated_today": null
+            }"#,
+        )
+        .expect("fixture");
+        status
+    }
+
+    #[test]
+    fn the_proof_is_near_the_top_and_replaces_the_medians_per_session() {
+        let out = render(&proven(), None, &opts(25, false), &header());
+        let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("`{s}` missing:\n{out}"));
+        assert!(at("# Argus report") < at("## Does Argus save?") && at("## Does Argus save?") < at("## Cards"));
+        assert!(!out.contains("## Holdout"), "{out}");
+        for expected in [
+            "Share held out: 0.25 (this part of the new conversations goes out without Argus's shortened outputs, packs and notes; the templates for your requests are used in both groups).",
+            "an input token from the cache as 0.1, any other as 1 and an output token as 8; it is not money.",
+            "Argus: Argus saves 8.1% per message you type (between 3.0% and 13.0%).",
+            "With Argus (214)",
+            "Held out (31)",
+            "-8.1% (-13.0% to -3.0%)",
+            "0.0% (-9.4% to +6.1%)",
+            "With other price weights: -7.4% per message, -5.8% per request.",
+            "An interval is meant for one look",
+            "Map after a compaction (test: half get it, by a coin): The map adds 322 tokens and spares about 4,211: 3,888 fewer tokens per compaction in all (between 882 and 7,078).",
+            "Both, with the map (14)",
+            "-4.6 (-7.0 to -2.1)",
+            "-4,211 (-7,400 to -1,204)",
+            "The map's own tokens counted",
+            "-3,888 (-7,078 to -882)",
+            "Read several things in one step (off): Off: the test is not running.",
+            "Calculated, not measured, for the last 30 days: Argus removed 412,000 tokens (and kept 1,904,000 out of later requests) and added 96,000, of which 12,000 by the templates for your requests (sent again 1,420,000, of which 260,000).",
+            "about 1.9% less cost for the conversations it worked on, 1.8% less with the held-out ones counted.",
+        ] {
+            assert!(out.contains(expected), "`{expected}` missing:\n{out}");
+        }
+        // A metric no arm has a value for, and a test without a conversation, have no numbers.
+        let row = out.lines().find(|l| l.starts_with("Tool output per request")).unwrap();
+        assert_eq!(row.matches(DASH).count(), 3, "{row}");
+        assert!(!out.contains("With the line (0)"), "{out}");
+        let settings = &out[at("## Settings")..];
+        assert!(settings.contains("Map after a compaction") && settings.contains("test: half get it, by a coin"));
+        assert!(!out.contains("null") && !out.contains("NaN"), "{out}");
+    }
+
+    #[test]
+    fn a_proof_with_parts_missing_or_odd_renders_what_is_there() {
+        // Nothing to prove with: the medians of an older daemon stay.
+        for proof in [Value::Null, json!(3), json!({}), json!({ "argus": null })] {
+            let mut status = current();
+            status["proof"] = proof;
+            let out = render(&status, None, &opts(25, false), &header());
+            assert!(
+                !out.contains("## Does Argus save?") && out.contains("## Holdout"),
+                "{out}"
+            );
+        }
+        let odd = json!({ "proof": {
+            "argus": { "effects": [null, { "metric": 3 }, { "metric": "cost_per_request" }], "treated": 5,
+                       "effects_other_weights": "x" },
+            "working_map": { "trial": { "effects": "x" }, "per_compaction": {} },
+            "calculated": { "removed_once": 5, "share": -0.02 }
+        } });
+        let out = render(&odd, None, &opts(25, false), &header());
+        assert!(out.contains("Argus: no result."), "{out}");
+        assert!(
+            out.contains("Argus removed 5 tokens") && out.contains("about 2.0% more cost"),
+            "{out}"
+        );
+        assert!(!out.contains("null") && !out.contains("NaN"), "{out}");
+    }
+
+    /// The line with the calculated saving of a status with this `calculated`.
+    fn calculated(c: Value) -> String {
+        let status = json!({ "proof": { "window_days": 30, "argus": {}, "calculated": c } });
+        let out = render(&status, None, &opts(25, false), &header());
+        let line = out.lines().find(|l| l.starts_with("Calculated"));
+        line.unwrap_or_else(|| panic!("no line:\n{out}")).to_string()
+    }
+
+    #[test]
+    fn the_calculated_line_never_hides_that_the_templates_are_not_counted() {
+        const NOT_COUNTED: &str = "The templates for your requests are not counted: they add tokens too.";
+        // Records of an older version, or a daemon without the key: what is missing is said.
+        for c in [
+            json!({ "cost": 9, "removed_once": 500, "added_once": 40, "prompts_counted": false }),
+            json!({ "cost": 9, "removed_once": 500, "added_once": 40 }),
+        ] {
+            let line = calculated(c);
+            assert!(line.contains("and added 40 (sent again –)."), "{line}");
+            assert!(line.contains(NOT_COUNTED), "{line}");
+        }
+        // Nothing counted is not "nothing added" while the templates are left out of it.
+        let line = calculated(json!({ "cost": 9, "removed_once": 0, "added_once": 0, "prompts_counted": false }));
+        assert_eq!(
+            line,
+            format!(
+                "Calculated: Argus shortened no output and added no pack or note in the last 30 days. {NOT_COUNTED}"
+            )
+        );
+        let nothing = json!({ "cost": 9, "removed_once": 0, "added_once": 0, "prompts_counted": true });
+        assert_eq!(
+            calculated(nothing),
+            "Calculated: Argus removed and added nothing in the last 30 days."
+        );
+        let empty = json!({ "cost": 0.0, "removed_once": 0, "added_once": 0, "prompts_counted": false });
+        assert_eq!(
+            calculated(empty),
+            "Calculated: no conversation to count in the last 30 days."
+        );
+    }
+
+    /// One new conversation counts its templates, 27 older ones do not: that is said
+    /// in the daemon's words, after the share it is about.
+    #[test]
+    fn the_calculated_line_warns_as_long_as_one_conversation_misses_its_templates() {
+        const NOTE: &str =
+            "27 of 28 conversations do not count all templates for your requests yet, so the real saving is smaller.";
+        let with = |note: &str, removed: i64| {
+            calculated(json!({
+                "cost": 9, "removed_once": removed, "added_once": 0, "share": 0.061, "share_of_all": 0.05,
+                "prompts_counted": true, "conversations": 28, "prompts_missing": 27, "prompts_note": note
+            }))
+        };
+        let line = with(NOTE, 500);
+        assert!(
+            line.contains(&format!(
+                "5.0% less with the held-out ones counted. {NOTE} It does not see cold caches"
+            )),
+            "{line}"
+        );
+        assert!(!line.contains("are not counted"), "said once: {line}");
+        // Nothing moved, and nobody knows what the templates added.
+        assert_eq!(
+            with(NOTE, 0),
+            format!("Calculated: Argus shortened no output and added no pack or note in the last 30 days. {NOTE}")
+        );
+        // Every conversation counts them.
+        assert_eq!(
+            with("", 0),
+            "Calculated: Argus removed and added nothing in the last 30 days."
+        );
+        assert!(!with("", 500).contains("templates for your requests yet"));
+    }
+
+    #[test]
+    fn the_calculated_line_names_the_part_of_the_templates() {
+        let with = |once: i64, later: i64| {
+            calculated(json!({
+                "cost": 9, "removed_once": 5, "removed_later": 6, "added_once": 700, "added_later": 800,
+                "prompts_once": once, "prompts_later": later, "prompts_counted": true
+            }))
+        };
+        let line = with(90, 100);
+        assert!(
+            line.contains("added 700, of which 90 by the templates for your requests (sent again 800, of which 100)."),
+            "{line}"
+        );
+        assert!(!line.contains("not counted"), "{line}");
+        // A template can make a message shorter, and then it is no part of what was added.
+        let line = with(-90, -100);
+        assert!(
+            line.contains("added 700 (sent again 800); the templates for your requests are counted in it and took 90 away (later 100)."),
+            "{line}"
+        );
+        let line = with(0, 0);
+        assert!(
+            line.contains("added 700 (sent again 800), none of it by the templates for your requests."),
+            "{line}"
+        );
+        // A copy only sends again what its parent changed.
+        let copy = calculated(json!({ "cost": 9, "removed_once": 0, "removed_later": 70, "prompts_counted": true }));
+        assert!(copy.contains("kept 70 out of later requests"), "{copy}");
+    }
+
+    #[test]
+    fn what_was_added_names_the_templates_too() {
+        let out = render(&current(), None, &opts(25, false), &header());
+        let row = out
+            .lines()
+            .find(|line| line.contains("Added to requests"))
+            .expect("the card");
+        assert!(row.contains("1,000"), "{row}");
+        assert!(row.contains("templates for your requests"), "{row}");
+        assert!(row.contains("all stored sessions that were not held out"), "{row}");
+        assert!(!out.contains("Packs sent"), "more than packs is in that number");
+        assert!(
+            out.contains("1,000 tokens of packs, notes and (in newer records) templates for your requests sent over all requests"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_blocked_test_shows_the_daemon_s_words() {
+        let mut status = proven();
+        status["settings"]["inject_context"] = json!(false);
+        status["settings"]["batch_reads"] = json!("on");
+        for key in ["working_map", "batch_reads"] {
+            status["proof"][key] =
+                json!({ "verdict": "blocked", "headline": "Not sent: \"Add graph context\" is off.", "detail": "" });
+        }
+        let out = render(&status, None, &opts(25, false), &header());
+        for expected in [
+            "Map after a compaction (test: half get it, by a coin): Not sent: \"Add graph context\" is off.",
+            "Read several things in one step (on for all): Not sent: \"Add graph context\" is off.",
+        ] {
+            assert!(out.contains(expected), "`{expected}` missing:\n{out}");
+        }
+    }
+
+    #[test]
+    fn a_difference_that_rounds_to_nothing_has_no_sign() {
+        let mut status = proven();
+        status["proof"]["working_map"]["trial"]["effects"] = json!([
+            { "metric": "find_calls", "difference": -0.04, "low": -1.5, "high": 1.5 },
+            { "metric": "find_tokens", "difference": -0.4, "low": -90.0, "high": 80.0 }
+        ]);
+        let out = render(&status, None, &opts(25, false), &header());
+        assert!(out.contains("0.0 (-1.5 to 1.5)") && !out.contains("-0.0"), "{out}");
+        assert!(out.contains("0 (-90 to 80)") && !out.contains("-0 ("), "{out}");
+        // An older daemon gives no net difference: no row for it.
+        assert!(!out.contains("The map's own tokens counted"), "{out}");
+    }
+
+    #[test]
+    fn values_without_a_difference_are_said_to_prove_nothing() {
+        const FEW: &str = "Without a difference these values prove nothing";
+        const PER_REQUEST: &str = "count only conversations with at least 10 requests";
+        let mut status = proven();
+        let out = render(&status, None, &opts(25, false), &header());
+        assert!(!out.contains(FEW) && out.contains(PER_REQUEST), "{out}");
+        status["proof"]["argus"]["effects"] = json!([]);
+        let out = render(&status, None, &opts(25, false), &header());
+        assert!(out.contains(FEW) && out.contains(PER_REQUEST), "{out}");
     }
 
     #[test]

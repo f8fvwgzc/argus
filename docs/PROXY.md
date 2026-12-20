@@ -12,7 +12,8 @@ Codex desktop app / Codex CLI  ->  argus on 127.0.0.1:8787  ->  OpenAI
 - the **graph tools** for the agent, over MCP on HTTP (`/mcp`);
 - a **page** (`/`) that shows input, cached, output and reasoning tokens per session,
   what each rule did, the packs, Codex's background requests, the cache monitor, the
-  fixed prefix, the holdout comparison and the folders in the graph.
+  fixed prefix, whether Argus saves (as far as your own conversations prove it), the two
+  tests and the folders in the graph.
   `argus report` prints the same page as plain text (`--redact` to share it, `--json` for
   the status JSON).
 
@@ -317,7 +318,7 @@ not added as already known, not added for lack of room (`over_budget`), not adde
 large for a follow-up (`too_large`; records written before this version count those
 under `over_budget`), and retired after the history was rewritten (a compaction, an
 edit, a rollback), and apart what held-out sessions would have added. The tokens of packs
-present in the requests, and of the brief of a board run, are the session's "Added"; their total over those sessions
+present in the requests, of the notes, of the brief of a board run and of the templates for your requests are the session's "Added"; their total over those sessions
 (`tokens_sent`, every version) comes with how much of it is in sessions whose packs no
 count covers (`tokens_sent_uncounted`: no pack count and no pack in the ledger, recorded
 before v0.0.2), how much in Codex's background sessions (`tokens_sent_background`), and
@@ -567,7 +568,7 @@ page. The file's settings are left as written until settings are saved from the 
 - **The background table** shows cached and uncached input per label (a "-" for sessions
   recorded without it), and the compaction row shows "-" instead of 0 when none of its
   requests counted input.
-- **The holdout comparison** shows "-" for an arm with no sessions, not medians of 0.
+- **A comparison** shows "–" for a value nobody has yet, not 0.
 - **The Configuration entry column** of the fixed-prefix table carries advice for the
   groups Codex has a switch for (all sub-agent tools: `[agents] enabled = false`;
   `request_user_input`; an MCP server or the plugin that declares it). Keys were checked
@@ -581,29 +582,39 @@ page. The file's settings are left as written until settings are saved from the 
 
 ## Holdout
 
-`holdout_share` (0 by default, from 0 to 1) holds out a share of new conversations: in
-them every rule runs in shadow and packs are decided and counted but not added, so the
-client's bytes are forwarded, except for the requests you typed: those are enhanced in
-both arms. A conversation is assigned once, when it is first seen,
+"Share held out" on the page (`holdout_share`, 0 by default, from 0 to 1) holds out a share of
+new conversations. A held-out conversation goes out without Argus's shortened outputs, packs and
+notes: every rule runs in shadow, and packs and maps are decided and counted but not added. It
+still gets one thing from Argus: the requests you type are put into their templates, as in every
+other conversation. A conversation is assigned once, when it is first seen,
 from the first 16 hex characters of the hash of its `prompt_cache_key` (which Codex
 shares between a parent and its sub-agents); a share of 1 holds out every conversation. A
 copy of a conversation goes into its parent's arm (see "Copies of a conversation").
-The arm is stored with the session (`proxy` or `proxy-holdout`) and kept across restarts.
+A sub-agent always follows its parent: it takes the arm, the share and the group for "Read
+several things in one step" that the parent started with, also when you changed the settings in
+between or set the share to 0. Only when Argus does not know the parent does the sub-agent get
+a place of its own.
+The arm is stored with the session (`proxy` or `proxy-holdout`), with the share that was set when
+the conversation started (`share`), and kept across restarts.
 A background session (see "Codex's background requests") is never held out and is left
 out of the comparison. So is a run of the issue board: it has its brief in either arm.
 
-The page compares the two arms over the sessions of the last 30 days that were placed in
-an arm at random: those that started while the holdout share was above 0 (stored as
-`randomized`). A session that started while the share was 0, or was stored before Argus
-recorded this, is left out, and so is one recorded before v0.0.2, which has no request
-count; the page says how many were left out and why (`left_out`, `left_out_note`). It
-shows per-session medians of input, cached, uncached, output and reasoning tokens, model
-requests, and tokens not sent, with the difference (proxy less holdout) and its 95%
-bootstrap interval (2,000 resamples, fixed seed). No difference is shown while either arm
-has fewer than 30 sessions. A held-out conversation gives up whatever the rules would
-have saved in it. The arms differ in the rules, the packs and, with `router_apply` on, the
-effort, so the difference is that of all of it together. It does not include the prompt
-enhancer, which both arms have; `argus ab` does, whose off arm goes without it.
+The two arms are compared under "Does Argus save?" (next section), over the conversations
+of the last 30 days that were placed in an arm at random: those that started while the
+share held out was above 0 (stored as `randomized`). One that started while the share was 0,
+or was stored before Argus recorded this, is left out. A held-out conversation gives up
+whatever the rules would have saved in it. The arms differ in the rules, the packs, the two
+notes below when they are sent and, with `router_apply` on, the effort, so the difference is
+that of all of it together. It does not include the templates for your requests, which both arms
+have, so no comparison on this page sees what they cost or bring. The calculated saving counts
+their tokens (see below), and `argus ab` measures them: its off arm goes without them.
+
+The status JSON still has `holdout` for apps from before that section: per-session medians
+of input, cached, uncached, output and reasoning tokens, model requests and tokens not
+sent, with the difference (proxy less holdout) and its 95% bootstrap interval, once both arms
+have 30 sessions, and what was left out (`left_out`, `left_out_note`). A short question
+counts in them as much as a day of work, and every copy of a conversation counts as one of
+its own, which is why the page no longer shows them.
 
 `argus ab` names its arm in the settings (`ab_arm`, `on` or `off`, never read back from
 `daemon.json`, so a restart ends it). A conversation that starts while it is set keeps it:
@@ -611,6 +622,182 @@ it is listed in the session table, and left out of the cards (sessions, tokens, 
 output removed and packs added; `saved` in the status), the long-session note and the
 proxy's row of "Before and after", which shows it on a row of its own. Runs recorded
 before Argus tagged them cannot be told apart.
+
+## Does Argus save?
+
+The first card of the page's Savings tab, the first section of `argus report`, and `proof` in
+the status JSON. It answers one question three times: for Argus as a whole, for the map
+after a compaction, and for the line that asks for several reads in one step. Each time a
+coin decides who gets the thing, and those who got it are compared with those who did not.
+The answer is one sentence (`headline`) with its numbers (`detail`), and a word (`verdict`).
+
+### What is compared
+
+- **A conversation** is counted once, with its copies and sub-agents (a "family"): they share
+  the coin, so counting them one by one would pretend to more evidence than there is.
+- **Only like with like.** A conversation is compared only with conversations on the same
+  model, over the last 30 days. For Argus as a whole they must also have started under the same
+  share held out: when you change the share, the conversations from before and after the change are
+  compared apart and the results are averaged. Otherwise a busier week would look like an effect of
+  Argus. The test of the line does not need this, because its coin is always one half.
+- **Every conversation counts for the cost per message and the requests per message**, however
+  short it is. Something that saves requests makes conversations shorter, so leaving the short
+  ones out would hide just that saving.
+- **The two numbers per request need at least 10 requests.** A shorter conversation says little
+  about them. When the two groups do not have about the same part of such short conversations,
+  the numbers per request compare unlike things: then they decide nothing, the table shows no
+  difference for them, and the sentence says so.
+- **Left out**, with the number of each: conversations the coin did not place (runs of the issue
+  board and of `argus ab` are among them), those that were partly in each arm, those without a
+  count of requests or tokens, those on a model that has no conversation in the other group,
+  those that started at a share held out with no conversation on the same model in the other group
+  (counted apart: this happens after you change the share), and those recorded by Argus 0.1.0 or
+  older. These old records do not say which sub-agents and copies belong to a conversation, and
+  counting them one by one would make the answer look surer than it is. So for up to 30 days after
+  the update from 0.1.0 there can be fewer conversations than you expect. Codex's background
+  requests are not part of it at all.
+- **Cost** is counted in tokens, weighed as the provider bills them: an input token from the
+  cache counts 0.1, any other input token 1, an output token 8. It is a relative number, not
+  money. The same result with other weights (0.05, 1 and 5) is shown beside it: a result
+  that holds only with one set of weights is a result about the prices.
+
+Four measures: cost per message you type, cost per request, requests per message, and tokens of
+tool output per request. A message that Codex hands to a sub-agent is not one you typed and is not
+counted as one. The first measure is the one that counts. A request can get cheaper while Codex
+needs more of them for the same work, and only the cost per message sees both. It also moves the
+most from one conversation to the next, so it needs the most conversations.
+
+The count of the messages you typed, and of the tokens their templates added, can be a little low
+after a restart of the daemon. Argus then has no earlier request to compare the first one with, and
+counts a message in it only when it is the last thing there and its words are new to the
+conversation. So three kinds are missed: a message with the same words as an earlier one that is
+still in the conversation ("continue"), one with the same words as an earlier one that a compaction
+took away, and one that the model has answered already while Argus was not running. This is the same
+in both groups.
+
+### How to read it
+
+| `verdict` | What it means |
+|---|---|
+| `off` | Nothing to compare: no conversation is held out, or the test is not running |
+| `blocked` | Only for the two tests: one is chosen, but nothing can be sent because "Add graph context" is off. Switch that on, and it starts. When there are numbers from before, the answer stays and the detail says that nothing is sent now |
+| `not_enough` | Fewer than 10 conversations (or compactions) in a group with a partner on the same model. No difference is given. The table can show the typical values of both groups by then, but so few conversations prove nothing. Where it can be worked out, the sentence says about how many are needed to see a change of 10% in the cost per message and, while there are too few, how many more with at least 10 requests for the cost per request |
+| `saves`, `costs` | The whole 95% interval of the cost per message is on one side of 0. For the map: the whole interval of its net number is (see "The window after a compaction") |
+| `saves_per_request`, `costs_per_request` | Only for Argus as a whole: the cost per request is settled, and the number of requests for the same work is not, which can turn the result around. It needs a 99% interval on one side of 0, because it is the second look at the same data. When only the 95% interval is, the answer is `unclear` and says that it points that way but may be chance |
+| `unclear` | There are numbers, and the interval holds 0: it may save, cost or do nothing |
+
+For "Read several things in one step" only the cost per message decides. The line asks for fewer and
+bigger steps, so each request is expected to cost more, and that alone is no bad sign.
+
+Read the interval, not the number in front of it. "8% less (between 3% and 13%)" says that the
+saving is probably somewhere between 3% and 13%. The differences are ratios of typical
+conversations (geometric means), so one very long conversation does not decide the result. The
+interval comes from 2,000 resamples with a fixed seed, made a little wider for small groups.
+
+### Calculated, not measured
+
+The last line of the card needs no held-out conversation. It takes the tokens the rules removed
+and the tokens Argus added (packs, notes and the templates for your requests), counts each token
+as 1 the first time it is sent and as 0.1 on every later request, and sets the difference against
+the cost of the conversations (`calculated` over 30 days, `calculated_today` for the conversations
+worked in today, each with all its days). The line says which part the templates added
+(`prompts_once`, `prompts_later`). A template can also make a message shorter; then that part is
+below 0. The share over all conversations also counts what the templates added in the held-out
+ones.
+
+It is there from the first day, and it leaves out:
+
+- the templates in conversations that Argus 0.1.0 or older recorded, or that began with it: it did
+  not count them. As long as there is one such conversation in the 30 days, the page, the report
+  and the app say how many there are, for example "27 of 28 conversations do not count all
+  templates for your requests yet, so the real saving is smaller" (`prompts_missing` of
+  `conversations`, and the sentence in `prompts_note`). So this can stay for up to 30 days after
+  the update. A sub-agent or a copy that 0.1.0 recorded counts as a conversation of its own here;
+- cold caches: after a break the provider reads everything at the full price again;
+- compactions: with a compaction limit, a conversation with shorter outputs fills up again to
+  the same limit. It then holds more work, not less input, so shorter outputs save less input
+  than the calculation says;
+- what Codex does: a command run again because its output was shortened, or a search it did not
+  need because of a pack. Only the comparison of the two arms sees that.
+
+When the measured and the calculated number disagree, believe the measured one.
+
+### The two tests
+
+Two ideas that may save more. Neither is proven. By default nothing of them reaches the model.
+
+| | Map after a compaction | Read several things in one step |
+|---|---|---|
+| Setting | `working_map`: `off`, `shadow` (the default), `trial`, `on` | `batch_reads`: `off` (the default), `trial`, `on` |
+| What is sent | A map of the files Codex worked on before the compaction: at most 10 files, each on one line of about 50 tokens at most, with up to three symbols and lines it read or changed, who uses them and their tests, and the last two check commands. At most 500 tokens. Only relations the graph knows for certain, no file contents | One line of at most 80 tokens that asks Codex to put related read-only commands into one step. It is the same idea as the line of `argus init --batch`, in other words: a result of one is not a result of the other |
+| Where | Right behind Codex's summary | Right behind the first message you type |
+| `off` | Nothing is built, counted or sent | Nothing is sent |
+| `shadow` | The map is built, and what Codex looks up again is counted; nothing is sent | - |
+| `trial` | A coin for every compaction in every conversation: half of them get the map | A coin for every new conversation, shared with its sub-agents: half of them get the line |
+| `on` | After every compaction with a map | In every new conversation |
+| Compared | The tokens Codex spends to find things again, and the number of those calls, in the next 20 requests | The four measures above |
+
+**The window after a compaction.** In the 20 requests after a compaction Argus counts the
+reads of files that Codex had read or changed before it, and the searches and lists of paths,
+from the tool outputs as they came, before any rule. A compaction that comes sooner ends the
+window. When a conversation ends before its 20 requests, its window counts after a day without a
+request; until then it is open and the sentence says how many are. No window is dropped for being
+short: work that ends early may be just what a good map does. A compaction is not in the test when it
+came before the test, was in a held-out conversation, or had no map; when none is in it yet, the
+sentence says so. This is counted in every mode but
+`off`, and in held-out conversations too, so "Measure" already says how much there is to save, and
+how many of the known files that Codex read again the map names.
+
+The test is about finding things again, not about cost as a whole. One net number decides it: the
+tokens Codex spends less to find things again, with the tokens of the map itself counted
+(`net_tokens`, "The map's own tokens counted" in the table). The map `saves` when the whole
+interval of that number is below 0, and `costs` when all of it is above 0. So a map that spares
+fewer tokens than it adds costs, even when Codex finds things faster with it.
+
+**Check commands** are named only when they are plainly harmless. One is left out when it sets a
+variable (apart from a few such as `RUST_LOG` or `CI`), holds a word such as key, token or pass, a
+long random word, a `$`, an address, an absolute path or a path out of the repository. In doubt it
+is left out.
+
+**Who never gets a note**, whatever the settings say: a held-out conversation, Codex's background
+requests, a run of the issue board (no line), and any conversation while "Add graph context" is
+off (so also the off arm of `argus ab`). The line also needs the prompt enhancer, and does not go
+into a conversation whose instructions have it already, or that Argus did not see from its
+start. A folder without a graph gets no map. A map has 100 ms: what is not ready by then is left
+out, and when the rest says too little there is no map. When the daemon was restarted and the first
+request after it brings a compaction, Argus cannot tell whether that summary is new: there is no
+map and no window for it.
+
+**Prompt cache.** A note is decided once, in the request that brings the item it stands behind,
+where the provider has nothing cached yet. It then goes out byte for byte on every later
+request, after a restart of the daemon and a change of the settings too, until Codex rewrites
+its history. If a note cannot be made, the request goes out without it.
+
+### Its limits
+
+- **Looking many times.** The 95% interval is meant for one look. If you look every day and
+  stop the first time it excludes 0, you will be wrong more often than 1 time in 20. Decide
+  before you start when you will look (the number of conversations needed is a good point),
+  and treat an early answer as a hint.
+- **Two intervals, one sentence.** For Argus as a whole the sentence takes the cost per message
+  and, when that is not settled, the cost per request. Two chances to be wrong are more than one, so
+  the second one has to be surer (99%). It is still the weaker answer: look for it to hold as more
+  conversations come in.
+- **Nobody checks the work.** It compares what conversations cost, not how good the result was. For
+  that, use `argus ab` with a check for each task.
+- **Your work in these 30 days.** The answer is about the conversations in it. Other work, another
+  model or another version of Codex can give another one.
+- **The limit of 10 requests** looks at something Argus itself can change: something that saves
+  requests can push a conversation just below it. That is why only the numbers per request have it,
+  and why they decide nothing when the two groups differ in it.
+- **The templates for your requests** are in both groups. If they make Codex work better or worse,
+  no number here shows it. Only `argus ab` does.
+- **Tests at the same time.** The coins are independent, so the two tests can run together; each
+  is then measured with the other one in half of both groups. Both are part of "Argus" in the
+  first comparison.
+- **The holdout costs.** Held-out conversations go without whatever Argus saves. A share of 0.2
+  is a fair start; a share of 0.5 gives an answer with the fewest conversations. You can change
+  it at any time, but then each share needs conversations of its own in both groups.
 
 ## Cache monitor and fixed prefix
 
@@ -729,6 +916,14 @@ In the usage log (`usage.lbug` in the data directory), one record per conversati
   pack a hash of the client's items up to its message, and the text of each pack Argus
   added that is still inserted: Argus's own text built from the graph, which in a
   conversation of v0.0.4 or older opens with the typed message; no tool output);
+- in the same ledger, the text of each note Argus added (the map after a compaction and the
+  batch line). A map names files, symbols and lines, and up to two check commands you or Codex
+  ran, each cut to 100 characters;
+- for "Does Argus save?": which conversation a copy or a sub-agent belongs to, the number of
+  messages you typed (0 for a sub-agent), the share held out when it started, the tokens the
+  templates added to your messages, the coin of the batch line, and for each of the last 100
+  compactions the counts of its window
+  (requests, calls and tokens; no file name and no text);
 - in the same ledger, the whole text of each enhanced request as it was sent, with what
   was typed in it, so that a restart sends the same bytes; a copy of a conversation keeps
   those of the history it shares;
@@ -755,7 +950,7 @@ never stored or logged. `argus ab` writes its own files in its work dir; see `do
 
 | Endpoint | What it does |
 |---|---|
-| `GET /argus/api/status` | Settings, folders, `saved` (what the conversations live in this daemon saved, each change counted once, with `since`, the unix time the daemon started), sessions (the newest 50 ordinary and 10 background ones; with their background label, `argus ab` arm, requests and mean input per request, null when unknown, and pack counts), rules with their counts and rates, cohorts, holdout comparison (with the sessions left out and why), cache monitor, fixed prefix, unused tools, packs (over the sessions not held out, with what held-out ones would have added, and the tokens sent split into those of sessions whose packs no count covers and those of background sessions), background requests by label (with their input tokens), long sessions (with when each ran) |
+| `GET /argus/api/status` | Settings, folders, `saved` (what the conversations live in this daemon saved, each change counted once, with `since`, the unix time the daemon started), sessions (the newest 50 ordinary and 10 background ones; with their background label, `argus ab` arm, requests and mean input per request, null when unknown, and pack counts), rules with their counts and rates, cohorts, `proof` (what Argus and its tests save, see "Does Argus save?"; made at most every 30 seconds, and at once after a change of the settings or with a new conversation), `holdout` (the medians per session, for older apps), `whatif_available` (whether "What if Codex compacted sooner?" may have something to show), cache monitor, fixed prefix, unused tools, packs (over the sessions not held out, with what held-out ones would have added, and the tokens sent split into those of sessions whose packs no count covers and those of background sessions), background requests by label (with their input tokens), long sessions (with when each ran) |
 | `POST /argus/api/settings` | Changes only the keys the JSON body names. `clear_demotion: "<rule>"` re-enables a demoted rule; `demoted` and `rule_since` in a body are ignored; an unknown rule id is ignored, an unknown mode is an error. `ab_arm` (`"on"`, `"off"` or `""`) is set by `argus ab`. Saving clears an unreadable-file warning |
 | `POST /argus/api/discover` | Replays the Codex sessions of the last 30 days through every rule, in memory |
 | `GET /argus/api/sessions/<thread-id>/requests` | The traces of one conversation, oldest first: per request its status, whether it was retried, the usage, the tokens Argus added and removed, and its three largest new tool outputs (command cut to 120 characters, tokens, whether Argus shortened it; no output text). Keyed by Codex's `thread-id` header, else the `prompt_cache_key`; the last 500 requests of the last 200 conversations, in memory |
@@ -838,7 +1033,9 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
 | `context_budget` | - | `1500` | Tokens of one pack; a message about one file that nothing else uses gets at most 600 |
 | `pack_conversation_budget` | Tokens of graph context in one request | `3000` | Tokens of the packs present in one request together, each whole (frame and remembered facts included). A new pack is built to fit in the room the packs before it leave and is not added with less than 300 tokens of room, so a value under 300 adds no pack; a follow-up pack is at most 600. Packs already sent keep their bytes |
 | `auto_index` | Index a git repository the first time | `true` | A git repository inside the workspace is indexed the first time the agent works in it in a conversation someone works in: never for one of Codex's background requests, and never a folder Codex keeps for itself (a `.git` with Codex's `codex-baseline-version` marker, or any folder inside `<CODEX_HOME>` such as `memories`, `memories_v2`, `.tmp/plugins` and `vendor_imports/skills`, except `<CODEX_HOME>/worktrees`, where the desktop app checks out your own repositories), which is not indexed even when added on the page and is dropped from the saved list when the daemon starts |
-| `holdout_share` | Holdout | `0` | The share of new conversations held out, from 0 to 1; any other value is 0 |
+| `holdout_share` | Does Argus save?, Share held out | `0` | The share of new conversations that go out without Argus's shortened outputs, packs and notes, from 0 to 1; any other value is 0. See "Holdout" |
+| `working_map` | Tests, Map after a compaction | `"shadow"` | `"off"`, `"shadow"` (Measure: counted, not sent), `"trial"` (Test: sent after half of the compactions) or `"on"`; any other value is refused. See "The two tests" |
+| `batch_reads` | Tests, Read several things in one step | `"off"` | `"off"`, `"trial"` (Test: sent in half of the new conversations) or `"on"`; any other value is refused, except `"shadow"`, which is `"off"`: there is nothing to count without sending the line. See "The two tests" |
 | `router_apply` | Lower the reasoning effort when the router recommends it | `"off"` | `"off"`, `"low-only"` or `"low-and-medium"`; any other value is refused. See "Lowering the reasoning effort" |
 | `ab_arm` | - | `""` | The arm of a running `argus ab` (`"on"` or `"off"`); set by `argus ab` and never read from the file. See "Holdout" |
 | `demoted` | The rule's status | `{}` | Rules the recovery check moved to shadow, with the reason. Written by the daemon |
@@ -851,12 +1048,15 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
   the JSON exec lines, the place of the base instructions and the MCP tool names are
   built from Codex's source; they need a real Codex 0.160 capture.
 - No saving has been measured. The page shows real token counts per session and what
-  each rule removed; the holdout arm (without the prompt enhancer) and `argus ab` are how a
-  difference is measured, of all of it together.
+  each rule removed; the holdout arm (the templates for your requests are in both arms) and `argus ab` are how a
+  difference is measured, of all of it together. The map after a compaction and the batch
+  line are unmeasured until their tests have run. The statistics of "Does Argus save?" are
+  checked on simulated conversations with a known effect, not on real ones.
 - The rules in shadow (`skeleton`, `line_clip`, `noise`, `lockfile`) are measured, not
   sent, until their counts and recovery rates have been reviewed.
 - The terse-replies skill and the batch line of `argus init` are unmeasured until
-  `argus ab --variant terse` and `--variant batch` measure them.
+  `argus ab --variant terse` and `--variant batch` (or, for the line, the test on the page)
+  measure them.
 - Background requests are told apart by what Codex's source sends (the sub-agent header
   and `client_metadata`, the turn metadata's `thread_source` and `request_kind`, the
   reviewer's model, a rollout's `session_meta` source) and by the prompts of the desktop
@@ -870,12 +1070,14 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
 
 ## What if Codex compacted sooner? (an estimate)
 
-`Argus usage compact-whatif [--days 30] [--limits 100000,150000,200000] [--session <id-prefix>]
-[--rework-tokens 0] [--json] [--explain]` and the collapsed block under the long-session note
+`argus usage compact-whatif [--days 30] [--limits 100000,120000,150000,200000] [--session <id-prefix>]
+[--rework-tokens <n>] [--json] [--explain]` and the collapsed block on the page's Sessions tab
 (`GET /argus/api/compact-whatif`, read only, cached in memory for ten minutes and made again when a
 rollout changes, never computed inside the status call) replay the long sessions (at least 50
-requests and more than 150,000 input tokens each on average, background threads left out) of
-Codex's own session files at other values of `model_auto_compact_token_limit`.
+requests and more than 60,000 input tokens each on average, background threads left out) of
+Codex's own session files at other values of `model_auto_compact_token_limit`. The page shows the
+block as soon as a session that went through Argus is that long, also when none is long enough for
+the long-session note (150,000).
 
 How: the per-request series comes from the rollouts (`token_usage_record` lines, or `token_count`
 events in older files; a compaction request is the response named by a `compacted` line's
@@ -883,10 +1085,20 @@ events in older files; a compaction request is the response named by a `compacte
 that follows a response whose total (input plus output) reaches the limit (at most 90% of the
 model's window, 95% of it being the hard cap). The replay keeps each request's output and the
 growth of its history as they were, restarts the history at the size the session itself shows
-(or a rule gives), and prices uncached input 1, cached 0.1, output 8. It is first run at the
-session's own limit and shown next to the measured totals, with its error; every change is
-against that run, not against the measured totals. A candidate that would compact every few
-requests is marked thrash and shows no saving.
+(or a rule gives), and prices uncached input 1, cached 0.1, output 8.
+
+After a compaction Codex reads files again that it had read before. The replay takes this
+re-reading out where the session had it (in the 20 requests after each of its compactions) and adds
+it after every compaction of the replay: what the session recorded, when the two compact at the same
+place, and else the mean over the session's compactions, request by request. So a lower limit
+pays for the reading it causes, and a higher one is spared it. A session that never compacted shows
+no re-reading, and then nothing is added. `--rework-tokens <n>` takes the place of that mean: n
+tokens, all at once, right after the first request that follows the compaction. What the session
+itself read again is still taken out where it was. The count of what was read again is approximate.
+
+The replay is first run at the session's own limit and shown next to the measured totals, with its
+error; every change is against that run, not against the measured totals. A candidate that would
+compact every few requests is marked thrash and shows no saving.
 
 The limit is read from `config.toml` (read only), else inferred from the totals before the
 compactions seen (approximate: within about one growth step, possibly low by tokens Codex counts

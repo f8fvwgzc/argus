@@ -1,0 +1,139 @@
+{
+  "version": "0.1.0",
+  "uptime_seconds": 15996,
+  "listen": "127.0.0.1:8787",
+  "settings": {
+    "inject_context": true,
+    "shorten_outputs": true,
+    "shorten_reads": true,
+    "context_budget": 1200,
+    "pack_conversation_budget": 4000,
+    "auto_index": true,
+    "holdout_share": 0.1,
+    "router_apply": "off",
+    "ab_arm": ""
+  },
+  "annuity": {
+    "removed_tokens_sent": 941890,
+    "added_tokens_sent": 346340,
+    "net_tokens": 595550
+  },
+  "holdout": {
+    "proxy": {
+      "arm": "proxy",
+      "sessions": 31,
+      "medians": {
+        "input_tokens": 48211,
+        "cached_input_tokens": 39400,
+        "uncached_input_tokens": 8811,
+        "output_tokens": 1204,
+        "reasoning_tokens": 512,
+        "requests": 1,
+        "removed_tokens_sent": 0
+      }
+    },
+    "holdout": {
+      "arm": "proxy-holdout",
+      "sessions": 30,
+      "medians": {
+        "input_tokens": 51020,
+        "cached_input_tokens": 41200,
+        "uncached_input_tokens": 9820,
+        "output_tokens": 1180,
+        "reasoning_tokens": 498,
+        "requests": 1,
+        "removed_tokens_sent": 0
+      }
+    },
+    "differences": [
+      {
+        "metric": "input_tokens",
+        "difference": -2809.4,
+        "low": -5200.2,
+        "high": -310.8
+      },
+      {
+        "metric": "requests",
+        "difference": 0.0,
+        "low": -1.0,
+        "high": 1.0
+      }
+    ],
+    "note": null,
+    "left_out": 3,
+    "left_out_note": "3 sessions without a stored request count left out",
+    "share": 0.1
+  },
+  "monitor": {
+    "raw_retries": 4,
+    "cold_restarts": 12,
+    "cold_tokens": 1204300,
+    "proxy_breaks": 0,
+    "client_breaks": 21,
+    "causes": [
+      {
+        "cause": "client: compaction",
+        "breaks": 11,
+        "uncached_tokens": 812400
+      },
+      {
+        "cause": "client: images removed from the history",
+        "breaks": 6,
+        "uncached_tokens": 240100
+      },
+      {
+        "cause": "client: edit of a message",
+        "breaks": 4,
+        "uncached_tokens": 98020
+      }
+    ],
+    "copies": {
+      "from_parent": {
+        "sessions": 34,
+        "input_tokens": 2310400,
+        "cached_input_tokens": 2148700
+      },
+      "no_parent": {
+        "sessions": 5,
+        "input_tokens": 410200,
+        "cached_input_tokens": 102000
+      }
+    }
+  },
+  "prefix": {
+    "proxy_breaks": 0,
+    "client_breaks": 21,
+    "conversations": [
+      {
+        "id": "s1",
+        "task": "Group the trace events by turn and add a retry budget to the client",
+        "proxy_breaks": 0,
+        "client_breaks": 9,
+        "cold_restarts": 4,
+        "causes": {
+          "client: compaction": {
+            "breaks": 7,
+            "uncached_tokens": 600000
+          },
+          "client: images removed from the history": {
+            "breaks": 2,
+            "uncached_tokens": 90000
+          }
+        }
+      },
+      {
+        "id": "s2",
+        "task": "Round prices up in the checkout",
+        "proxy_breaks": 0,
+        "client_breaks": 12,
+        "cold_restarts": 8,
+        "causes": {
+          "client: compaction": {
+            "breaks": 4,
+            "uncached_tokens": 212400
+          }
+        }
+      }
+    ]
+  }
+}

@@ -6,8 +6,12 @@
 //! against a model of Codex's rule: after a response whose total (input plus
 //! output) reaches the limit, the next request is preceded by a request for a
 //! summary over the whole history, and the history restarts at a size the
-//! session itself shows (or a rule gives). Codex then works from a summary, a
-//! behaviour change this cannot model. The model is first run at the session's
+//! session itself shows (or a rule gives). The files Codex read again after a
+//! compaction belong to that compaction: they are taken out of the growth where
+//! the session had them, and the mean is added after every compaction of the
+//! replay (one at the same place as in the session keeps what was recorded
+//! there). Codex then works from a summary, a behaviour change this cannot
+//! model. The model is first run at the session's
 //! own limit and set beside the measured totals, so its error is visible, and
 //! every change is reported against that run, not against the measured totals.
 //! Exact on a clean synthetic series, within 5% on a noisy one; a session whose
@@ -16,15 +20,19 @@
 //! Pure functions over [`RolloutSeries`]; the only file read is `config.toml`,
 //! and nothing is ever written.
 use crate::codex::{ReqKind, ReqUsage, RolloutSeries};
+use crate::trim;
 use serde::Serialize;
 use std::path::Path;
 
 /// Weights of the cost model: uncached input 1, cached input 0.1, output 8.
 pub const CACHED_WEIGHT: f64 = 0.1;
 pub const OUTPUT_WEIGHT: f64 = 8.0;
-/// A session is long from this many requests and this mean input per request.
+/// A session is long from this many requests and this mean input per request. The
+/// mean of a session that compacts at 150,000 tokens is well below that limit, so
+/// the filter has to be too, or it hides every session of someone who already
+/// compacts early. (The daemon warns about long sessions at its own, higher value.)
 pub const LONG_SESSION_REQUESTS: u64 = 50;
-pub const LONG_SESSION_MEAN_INPUT: i64 = 150_000;
+pub const LONG_SESSION_MEAN_INPUT: i64 = 60_000;
 /// Fewer work requests than this make the model low confidence.
 pub const MIN_REQUESTS_FOR_CONFIDENCE: usize = 200;
 /// The summary's size when the session never compacted (an assumption, flagged).
@@ -85,6 +93,30 @@ pub enum ParamSource {
     Estimate,
     Rule,
     Prior,
+}
+
+/// Where the tokens Codex reads again after a compaction came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ReworkSource {
+    /// The mean per compaction of the files the session read again soon after one.
+    #[serde(rename = "measured")]
+    Measured,
+    /// `--rework-tokens`.
+    #[serde(rename = "given")]
+    Given,
+    /// The session never compacted: nothing to measure, so 0.
+    #[serde(rename = "none seen")]
+    NoneSeen,
+}
+
+impl ReworkSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            ReworkSource::Measured => "measured",
+            ReworkSource::Given => "given",
+            ReworkSource::NoneSeen => "none seen",
+        }
+    }
 }
 
 /// Tokens of one replay.
@@ -183,6 +215,10 @@ pub struct Analysis {
     pub model_run: Run,
     pub error_pct: ErrorPct,
     pub params: Params,
+    /// Tokens read again after a compaction, on average: what the replay reads again
+    /// after each compaction the session did not have at that place.
+    pub rework_tokens: i64,
+    pub rework_source: ReworkSource,
     pub candidates: Vec<Candidate>,
     pub body_after_prefix_note: bool,
     pub confidence: &'static str,
@@ -248,7 +284,74 @@ struct Model {
     summary: i64,
     post: i64,
     window: i64,
-    rework: i64,
+    rework: Rework,
+}
+
+/// What Codex read again after compactions.
+struct Rework {
+    /// Of the growth after each request, the tokens that were reading again.
+    recorded: Vec<i64>,
+    /// What follows a compaction the session did not have: by requests since it, the
+    /// mean over the compactions the session had.
+    mean: Vec<i64>,
+}
+
+impl Rework {
+    /// Places what was read again (`seen`, by place in the series) in the work. `given`
+    /// takes the place of the mean: all of it at once, right after the first request.
+    fn new(work: &Work, requests: &[ReqUsage], seen: &[(usize, i64)], given: Option<i64>) -> Rework {
+        let m = work.input.len();
+        let mut recorded = vec![0; m];
+        let mut sums: Vec<i64> = Vec::new();
+        // The place of each request of the series among those of the work.
+        let mut places = Vec::with_capacity(requests.len());
+        let mut k = 0;
+        for r in requests {
+            let regular = r.kind == ReqKind::Regular;
+            places.push(regular.then_some(k));
+            k += usize::from(regular);
+        }
+        for (request, tokens) in seen {
+            let Some(k) = places.get(*request).copied().flatten() else {
+                continue;
+            };
+            let Some(start) = (1..=k).rev().find(|k| work.first_of_window[*k]) else {
+                continue;
+            };
+            // Counted approximately: never more than the history grew there.
+            let tokens = match work.growth[k] {
+                Some(growth) => (*tokens).clamp(0, growth - recorded[k]),
+                None => (*tokens).max(0),
+            };
+            if work.growth[k].is_some() {
+                recorded[k] += tokens;
+            }
+            if sums.len() <= k - start {
+                sums.resize(k - start + 1, 0);
+            }
+            sums[k - start] += tokens;
+        }
+        let compactions = work.first_of_window.iter().skip(1).filter(|f| **f).count().max(1) as i64;
+        let mean = match given {
+            Some(n) => vec![n],
+            None => sums.iter().map(|sum| sum / compactions).collect(),
+        };
+        Rework { recorded, mean }
+    }
+
+    fn per_compaction(&self) -> i64 {
+        self.mean.iter().sum()
+    }
+}
+
+/// What the replay reads again at the moment.
+#[derive(Clone, Copy)]
+enum Reading {
+    Nothing,
+    /// What the session recorded: the replay compacted where the session did.
+    Recorded,
+    /// The mean, this many requests after the compaction.
+    Mean(usize),
 }
 
 impl Model {
@@ -263,9 +366,13 @@ impl Model {
         }
         let mut s = w.input[0];
         let mut post = false;
+        let mut reading = Reading::Nothing;
+        // Tokens this request reads more than the recorded one did: its part of the
+        // reading again, less what the session read there.
+        let mut more = 0;
         let (mut close, mut since_compaction) = (0usize, usize::MAX);
         for k in 0..m {
-            let observed_uncached = w.input[k] - w.cached[k];
+            let observed_uncached = (w.input[k] - w.cached[k] + more).max(0);
             // What this request had to read fresh: as observed for a warm request, the whole
             // history less the static prefix after a compaction or an idle gap, and the
             // median tail for a request that began a window in the session but does not here.
@@ -300,17 +407,38 @@ impl Model {
                     thrash = true;
                 }
                 // What Codex keeps, plus what the next request adds (its fresh tail).
-                s = self.post + self.tail + self.rework;
+                s = self.post + self.tail;
                 post = true;
+                reading = if w.first_of_window[k + 1] {
+                    Reading::Recorded
+                } else {
+                    Reading::Mean(0)
+                };
+                more = 0;
             } else {
                 since_compaction = since_compaction.saturating_add(1);
-                s += w.growth[k].unwrap_or(self.g);
+                let recorded = self.rework.recorded[k];
+                let again = match &mut reading {
+                    Reading::Nothing => 0,
+                    Reading::Recorded => recorded,
+                    Reading::Mean(requests) => {
+                        *requests += 1;
+                        self.rework.mean.get(*requests - 1).copied().unwrap_or(0)
+                    }
+                };
+                // The session compacted here and the replay does not: what it read
+                // again from here on belongs to that compaction.
+                if w.first_of_window[k + 1] && matches!(reading, Reading::Recorded) {
+                    reading = Reading::Nothing;
+                }
+                more = again - recorded;
+                s += w.growth[k].unwrap_or(self.g) + more;
                 post = false;
             }
         }
         if let Some(l) = limit {
             // The history restarts so close to the limit that every request compacts again.
-            if self.post + self.rework + self.g >= l {
+            if self.post + self.rework.per_compaction() + self.g >= l {
                 thrash = true;
             }
         }
@@ -331,16 +459,18 @@ fn pct(model: f64, measured: f64) -> f64 {
 pub struct Options {
     /// Candidate limits to replay, besides the session's own and "never".
     pub limits: Vec<i64>,
-    /// Tokens added to the first request after a compaction (what Codex has to re-read).
-    pub rework_tokens: i64,
+    /// Tokens Codex has to read again after a compaction the session did not have.
+    /// `None`: measured in each session ([`whatif`]), from the files it read again;
+    /// [`analyse`] alone has no tool calls to measure, so there it is 0.
+    pub rework_tokens: Option<i64>,
     pub config: CompactConfig,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Options {
-            limits: vec![100_000, 150_000, 200_000],
-            rework_tokens: 0,
+            limits: vec![100_000, 120_000, 150_000, 200_000],
+            rework_tokens: None,
             config: CompactConfig::default(),
         }
     }
@@ -348,6 +478,34 @@ impl Default for Options {
 
 /// Analyses one session, or `None` when it has fewer than two work requests.
 pub fn analyse(series: &RolloutSeries, opts: &Options) -> Option<Analysis> {
+    analyse_with(series, opts, &Reread::default())
+}
+
+/// What a session read again after its compactions, from its rollout's tool calls. The
+/// count is approximate (four bytes a token): a replay is no more exact than that.
+#[derive(Default)]
+struct Reread {
+    /// Mean tokens per compaction; `None` when it had none, or cannot be read.
+    tokens: Option<i64>,
+    /// The request before each output that was read again (its place in
+    /// [`RolloutSeries::requests`], which a timeline lists alike), and its tokens.
+    places: Vec<(usize, i64)>,
+}
+
+impl Reread {
+    fn of(rollout: &Path) -> Reread {
+        let Ok(timeline) = trim::read_timeline(rollout, trim::approx_count) else {
+            return Reread::default();
+        };
+        let (seen, places) = trim::reread_places(&timeline);
+        Reread {
+            tokens: (seen.compactions > 0).then(|| seen.tokens.max(0) / seen.compactions as i64),
+            places,
+        }
+    }
+}
+
+fn analyse_with(series: &RolloutSeries, opts: &Options, reread: &Reread) -> Option<Analysis> {
     let work_refs: Vec<&ReqUsage> = series.requests.iter().filter(|r| r.kind == ReqKind::Regular).collect();
     if work_refs.len() < 2 {
         return None;
@@ -436,7 +594,14 @@ pub fn analyse(series: &RolloutSeries, opts: &Options) -> Option<Analysis> {
             }
         }
     };
+    let given = opts.rework_tokens.map(|n| n.max(0));
+    let (rework_tokens, rework_source) = match (given, reread.tokens) {
+        (Some(n), _) => (n, ReworkSource::Given),
+        (None, Some(n)) => (n, ReworkSource::Measured),
+        (None, None) => (0, ReworkSource::NoneSeen),
+    };
     let model = Model {
+        rework: Rework::new(&work, &series.requests, &reread.places, given),
         work,
         g,
         tail,
@@ -444,7 +609,6 @@ pub fn analyse(series: &RolloutSeries, opts: &Options) -> Option<Analysis> {
         summary,
         post,
         window,
-        rework: opts.rework_tokens.max(0),
     };
     let (baseline, _) = model.run(Some(limit));
     let error_pct = ErrorPct {
@@ -514,6 +678,8 @@ pub fn analyse(series: &RolloutSeries, opts: &Options) -> Option<Analysis> {
             post_size: post,
             post_source,
         },
+        rework_tokens,
+        rework_source,
         candidates,
         body_after_prefix_note: opts.config.body_after_prefix,
         confidence: if low { "low" } else { "ok" },
@@ -530,7 +696,7 @@ pub fn is_long(series: &RolloutSeries) -> bool {
 }
 
 /// The caveat the page and the command print with every figure.
-pub const CAVEAT: &str = "An estimate, not a measurement: the work is replayed with the output tokens and the growth of each request as they were, and Codex would work from a summary after each compaction, which this cannot model. Changes are against the model at your current limit, so the model's own error cancels to first order. Exact on a clean synthetic series, within 5% on a noisy one; a limit inferred from the compactions seen is approximate (within about one growth step, possibly low by the tokens Codex adds that the last response did not report). Argus never changes your configuration: set model_auto_compact_token_limit in ~/.codex/config.toml yourself if you decide to.";
+pub const CAVEAT: &str = "An estimate, not a measurement: the work is replayed with the output tokens and the growth of each request as they were, and Codex would work from a summary after each compaction, which this cannot model. The files Codex read again after a compaction are taken out where the session had them, and the mean of them, counted approximately, is added after every compaction of the replay. Changes are against the model at your current limit, so the model's own error cancels to first order. Exact on a clean synthetic series, within 5% on a noisy one; a limit inferred from the compactions seen is approximate (within about one growth step, possibly low by the tokens Codex adds that the last response did not report). Argus never changes your configuration: set model_auto_compact_token_limit in ~/.codex/config.toml yourself if you decide to.";
 
 /// What the command and the page show: the analysis of every long session of
 /// the last days, with a total over them.
@@ -614,7 +780,7 @@ pub fn whatif(codex_home: &Path, days: i64, session: Option<&str>, opts: &Option
             usage_records: series.usage_records,
             compaction_requests: series.requests.iter().filter(|r| r.kind == ReqKind::Compaction).count(),
         });
-        if let Some(a) = analyse(&series, opts) {
+        if let Some(a) = analyse_with(&series, opts, &Reread::of(f)) {
             sessions.push(a);
         }
     }
@@ -689,6 +855,12 @@ pub fn render(w: &WhatIf, explain: bool) -> String {
             a.limit_source,
             a.observed_compactions,
             a.confidence
+        );
+        let _ = writeln!(
+            o,
+            "  read again after a compaction: {} tokens ({}), after every compaction of the replay",
+            a.rework_tokens,
+            a.rework_source.as_str()
         );
         row(&mut o, "measured", &a.measured, None, "");
         row(

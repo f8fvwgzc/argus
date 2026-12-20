@@ -592,6 +592,14 @@ impl Rereads {
 
 /// Counts the file re-reads after each compaction of a timeline.
 pub fn rereads(tl: &Timeline) -> Rereads {
+    reread_places(tl).0
+}
+
+/// [`rereads`], and where they are: for each output that counts, the place among the
+/// timeline's requests of the one before it, and its tokens.
+pub(crate) fn reread_places(tl: &Timeline) -> (Rereads, Vec<(usize, i64)>) {
+    let mut places = Vec::new();
+    let mut requests = 0usize;
     // Requests left until the next compaction, after each event.
     let mut left = vec![0usize; tl.events.len()];
     let mut n = 0;
@@ -610,12 +618,17 @@ pub fn rereads(tl: &Timeline) -> Rereads {
     let mut pending: HashMap<String, bool> = HashMap::new();
     for (i, e) in tl.events.iter().enumerate() {
         match e {
+            // A compaction can be written twice, as a `compacted` line and as a
+            // `context_compacted` event, with no request between: one compaction. Taken
+            // as two, the second would forget what was read before the first.
+            Event::Reset if since_reset == Some(0) => {}
             Event::Reset => {
                 r.compactions += 1;
                 before = std::mem::take(&mut current);
                 since_reset = Some(0);
             }
             Event::Request { .. } => {
+                requests += 1;
                 if let Some(k) = since_reset.as_mut() {
                     *k += 1;
                 }
@@ -632,12 +645,15 @@ pub fn rereads(tl: &Timeline) -> Rereads {
                     r.outputs += 1;
                     r.tokens += tokens;
                     r.cost += *tokens as f64 * (1.0 + CACHED_WEIGHT * left[i] as f64);
+                    if let Some(request) = requests.checked_sub(1) {
+                        places.push((request, *tokens));
+                    }
                 }
             }
             Event::Turn => {}
         }
     }
-    r
+    (r, places)
 }
 
 /// One long session under every policy.

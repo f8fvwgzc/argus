@@ -122,7 +122,10 @@ bar's light or dark look. There is no Dock icon while only the menu-bar item is 
 **Left click** opens the panel under the icon (360 px wide):
 
 - the proxy's state ("Proxy running · v0.1.0" or "Proxy not running") with Start or Stop;
-- the tokens saved and the sessions finished today;
+- "Saved in today's sessions": the tokens Argus kept out of the sessions with a request today,
+  less those it added to them. A session counts whole, with the days before today too. When Argus
+  added more than it kept out, the label says "Added in today's sessions". Next to it, the sessions
+  finished today;
 - the five most recently active projects, each with its state dot; a click opens the main
   window on that project (projects load once the main window has been opened);
 - **Open Argus**, an "Update <version>" row when a newer release exists, and a "…" menu with
@@ -193,9 +196,9 @@ and actions, after a dashboard of the app's own:
 
 | Page | What it shows and does |
 |---|---|
-| **Dashboard** | For the last 24 hours, 7 days or 30 days: tokens saved, cached input, input, output and requests. Then a map of the last year day by day, tokens week by week and in the chosen range, the last 7 days against the 7 before, where the tokens went (cached input, fresh input, output, reasoning), your projects, the models, and what runs now. |
+| **Dashboard** | For the last 24 hours, 7 days or 30 days: tokens saved, cached input, input, output and requests. Under them, what the saved tokens come to in cost ("about 1.8% of cost in the last 30 days, calculated"): a calculation over 30 days, whatever range you chose, and not a measurement. As long as some conversations were recorded by an older version, the same line says how many of them do not count all templates for your requests, so that the real saving is smaller. Then a map of the last year day by day, tokens week by week and in the chosen range, the last 7 days against the 7 before, where the tokens went (cached input, fresh input, output, reasoning), your projects, the models, and what runs now. |
 | **Sessions** | Sessions through the proxy, Codex's background requests, and the before-and-after table. A click on a row opens the session panel with every field and the request trace. **Import past Codex sessions** reads Codex's own session files. |
-| **Savings** | The holdout comparison (set the share of conversations held out), the prompt-cache cards and the conversations whose cache broke, and "What if Codex compacted sooner?" (computed when you open it). |
+| **Savings** | The prompt-cache numbers. **Does Argus save?**: the setting **Share held out**, the answer in one sentence, what it rests on, and four measures per conversation with Argus and held out. **Tests**: two ideas that may save more, each with its switch and its answer so far: **Map after a compaction** (Off, Measure, Test, On) and **Read several things in one step** (Off, Test, On). Test gives the idea to half of the cases, by a coin; both need "Add graph context" in Settings. Then the conversations whose cache broke, and "What if Codex compacted sooner?" (computed when you open it). How to read the answers: "Does Argus save?" in [PROXY.md](PROXY.md). |
 | **Rules** | The twelve rules with their mode (`off`, `shadow`, `on`), what each removed and would remove, and its health. A rule the daemon moved to shadow by itself shows why, with a Re-enable button that asks first. |
 | **Cache** | The fixed prefix of every request (instructions and tool groups, with the config entry that turns each off) and the tools Codex never called since the daemon started. |
 | **Folders** | The folders in the graph with their state, Re-index and Remove; add a folder by path or with Browse; the graph folders on disk with their size, Delete for unlisted ones, and the automatic clean-up after N days. |

@@ -99,6 +99,23 @@ pub trait GraphStore: Send + Sync {
     /// Symbols defined in a file, ordered by start line.
     fn symbols_in_file(&self, path: &str) -> Result<Vec<NodeRec>>;
 
+    /// The same symbols as [`symbols_in_file`](Self::symbols_in_file), found
+    /// from the file's own node: what it costs follows the file, not the size
+    /// of the graph. For a reader that must not wait.
+    fn symbols_of_file(&self, path: &str) -> Result<Vec<NodeRec>> {
+        self.symbols_in_file(path)
+    }
+
+    /// What depends on symbol `id` by an edge written in the source (a static
+    /// call, reference, base or interface): for each edge the file it is
+    /// written in, and whether the symbol it starts at is a test. At most
+    /// `most`, in no order; as many as that means there may be more. A symbol
+    /// that everything uses costs no more than any other.
+    fn users_of(&self, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
+        let _ = (id, most);
+        bail!("users_of is not implemented by this store")
+    }
+
     /// Stored source text of a symbol.
     fn symbol_body(&self, id: &str) -> Result<Option<String>>;
 

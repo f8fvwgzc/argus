@@ -50,6 +50,7 @@
 mod codex;
 pub mod compact;
 mod prices;
+pub mod proof;
 mod record;
 mod report;
 pub mod trim;

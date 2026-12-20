@@ -331,7 +331,7 @@ fn lex(command: &str) -> Option<(Vec<Sh>, bool)> {
     Some((lx.toks, lx.complex))
 }
 
-fn basename(word: &str) -> &str {
+pub(crate) fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
@@ -950,7 +950,7 @@ pub enum Purpose {
 const AFTER_SEARCH: [&str; 8] = ["head", "tail", "sort", "uniq", "grep", "rg", "egrep", "fgrep"];
 
 /// Tools whose output is reduced to its result. `argus_filter` has a parser for each.
-const CHECK_TOOLS: [&str; 24] = [
+pub(crate) const CHECK_TOOLS: [&str; 24] = [
     "pytest",
     "py.test",
     "cargo",
@@ -978,7 +978,7 @@ const CHECK_TOOLS: [&str; 24] = [
 ];
 
 /// Programs and words that run the tool named after them.
-const LAUNCHERS: [&str; 22] = [
+pub(crate) const LAUNCHERS: [&str; 22] = [
     "npx", "pnpx", "bunx", "uvx", "npm", "pnpm", "yarn", "bun", "node", "python", "python3", "uv", "poetry", "pipenv",
     "pdm", "hatch", "run", "exec", "dlx", "time", "nice", "timeout",
 ];
@@ -1502,6 +1502,172 @@ pub fn purpose(command: &str) -> Purpose {
 }
 
 // ---------------------------------------------------------------------------
+// The statements of a command line
+// ---------------------------------------------------------------------------
+
+/// One statement of a command line, read apart from the ones around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Statement {
+    /// Its words as they were written, one space between them.
+    pub text: String,
+    /// What it is for. `rtk` and `ARGUS_RAW=1` are looked through: they say
+    /// how an output is shown, not what was asked for.
+    pub purpose: Purpose,
+    /// The folders the `cd DIR` statements before it changed into, in order.
+    pub dirs: Vec<String>,
+    /// For a reader whose lines `purpose` does not name (`cat a b`,
+    /// `cat a | grep x`) and for the list of a `for` loop: its arguments, some
+    /// of which are the files.
+    pub reads: Vec<String>,
+}
+
+/// Programs that print the files they are given.
+const READERS: [&str; 8] = ["cat", "head", "tail", "nl", "sed", "awk", "bat", "less"];
+/// Shell words in front of the command they belong to.
+const BEFORE_COMMAND: [&str; 5] = ["do", "then", "else", "{", "!"];
+
+/// The statements of a command line joined by `&&`, `;`, `||` and line
+/// breaks, without the `cd DIR` ones, which the later statements carry.
+/// `None` when the line holds more than that (a substitution, a here-document,
+/// a redirection to a file), a quote is left open, or a `cd` goes to a folder
+/// that is only known when the line runs.
+pub fn statements(command: &str) -> Option<Vec<Statement>> {
+    let (toks, complex) = lex(command)?;
+    if complex {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut dirs: Vec<String> = Vec::new();
+    for statement in toks.split(|t| matches!(t, Sh::Op(Op::And | Op::Or | Op::Semi))) {
+        let skip = statement
+            .iter()
+            .take_while(|t| matches!(t, Sh::Word(w) if BEFORE_COMMAND.contains(&w.raw.as_str())))
+            .count();
+        let statement = &statement[skip..];
+        if statement.is_empty() {
+            continue;
+        }
+        if let [Sh::Word(cd), Sh::Word(dir)] = statement {
+            if cd.raw == "cd" {
+                dirs.push(plain_path(dir)?);
+                continue;
+            }
+        }
+        let text = statement
+            .iter()
+            .map(|t| match t {
+                Sh::Word(w) => w.raw.as_str(),
+                Sh::Op(op) => op.text(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let Some(mut parsed) = parse(&text) else { continue };
+        parsed.norm.raw = false;
+        parsed.norm.rtk = Rtk::No;
+        let purpose = purpose_of(&parsed);
+        let reads = match purpose {
+            Purpose::Other => read_arguments(&parsed),
+            _ => Vec::new(),
+        };
+        out.push(Statement {
+            text,
+            purpose,
+            dirs: dirs.clone(),
+            reads,
+        });
+    }
+    Some(out)
+}
+
+/// The words of one plain command as its programs receive them, a list for
+/// each `|` stage. `None` for anything more: several statements, a
+/// substitution, a variable, a pattern the shell replaces, a redirection to a
+/// file, an open quote.
+pub(crate) fn plain_stages(command: &str) -> Option<Vec<Vec<String>>> {
+    let (toks, complex) = lex(command)?;
+    if complex {
+        return None;
+    }
+    let mut stages = vec![Vec::new()];
+    for t in toks {
+        match t {
+            Sh::Word(w) if w.glob || w.expands => return None,
+            Sh::Word(w) => stages.last_mut()?.push(w.value),
+            Sh::Op(Op::Pipe) => stages.push(Vec::new()),
+            Sh::Op(Op::Redirect(_)) => {}
+            Sh::Op(_) => return None,
+        }
+    }
+    Some(stages)
+}
+
+/// See [`Statement::reads`].
+fn read_arguments(p: &Parsed) -> Vec<String> {
+    let args = p.producer().args();
+    let args = match p.program() {
+        // `sed -i` writes the file.
+        "sed"
+            if args
+                .iter()
+                .any(|a| a.value.starts_with("-i") || a.value.starts_with("--in-place")) =>
+        {
+            return Vec::new()
+        }
+        program if READERS.contains(&program) => args,
+        // `for f in a b`: what the loop's body goes over.
+        "for" if args.get(1).is_some_and(|w| w.raw == "in") => &args[2..],
+        _ => return Vec::new(),
+    };
+    args.iter().filter_map(plain_path).collect()
+}
+
+/// Words of a text looked at for paths at most: each one is looked up on disk.
+const MAX_PATH_WORDS: usize = 200;
+
+/// The words of a script or a command line that look like paths, each once: for
+/// one this module cannot read. Most are no file; the caller looks.
+pub fn path_words(text: &str) -> Vec<String> {
+    static WORD: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[A-Za-z0-9_@.+/-]+").expect("valid regex"));
+    // A line break inside a script's string is written `\n`: not a letter of the next word.
+    let text = text.replace("\\n", " ").replace("\\t", " ");
+    let mut seen = std::collections::HashSet::new();
+    WORD.find_iter(&text)
+        .map(|m| m.as_str().trim_end_matches('.'))
+        .filter(|w| w.len() < 300 && looks_like_path(w) && seen.insert(w.to_string()))
+        .take(MAX_PATH_WORDS)
+        .map(str::to_string)
+        .collect()
+}
+
+/// `src/lib.rs`, `lib.rs`: a folder in it, or an extension that starts with a letter.
+fn looks_like_path(word: &str) -> bool {
+    let base = basename(word);
+    let extension = base.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && ext.len() <= 10 && ext.starts_with(|c: char| c.is_ascii_alphabetic())
+    });
+    !base.is_empty() && !word.starts_with('-') && (word.contains('/') || extension)
+}
+
+/// The files a text's `apply_patch` patches change. Unlike [`patch_paths`] it
+/// also reads a patch inside a script's string, whose line breaks are written
+/// `\n`.
+pub fn patched_in(text: &str) -> Vec<String> {
+    static FILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\*\*\* (?:Update File|Add File|Delete File|Move to): ([^\n\r\\"'`]+)"#)
+            .expect("valid regex")
+    });
+    let mut out: Vec<String> = Vec::new();
+    for c in FILE.captures_iter(text) {
+        let path = c[1].trim();
+        if !path.is_empty() && !out.iter().any(|p| p == path) {
+            out.push(path.to_string());
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Read-only commands and patches
 // ---------------------------------------------------------------------------
 
@@ -1862,6 +2028,17 @@ fn regex(s: &[char], i: &mut usize) -> Option<()> {
 /// the script cannot be read with certainty (an open string or comment).
 fn tokens(script: &str, code: &mut String) -> Option<Vec<Tok>> {
     tokens_lines(script, code).map(|(toks, _)| toks)
+}
+
+/// The string literals of a script in its order, at most `most`; none when it
+/// cannot be read. Nothing says what the script does with them.
+pub(crate) fn script_strings(script: &str, most: usize) -> Vec<String> {
+    let strings = tokens(script, &mut String::new()).unwrap_or_default();
+    let strings = strings.into_iter().filter_map(|tok| match tok {
+        Tok::Str(value) => value,
+        _ => None,
+    });
+    strings.take(most).collect()
 }
 
 /// A line terminator, as JavaScript counts them.
@@ -2533,6 +2710,81 @@ pub fn script_edits(script: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_range(path: &str, start: usize, end: usize) -> Purpose {
+        range(path.to_string(), start, end, false)
+    }
+
+    #[test]
+    fn a_chain_is_read_statement_by_statement() {
+        let found = statements(
+            "cd crates/a && sed -n '10,40p' src/lib.rs; ARGUS_RAW=1 cat src/b.rs && cd ../c\nrg -n foo src || true; cargo test -p a 2>&1",
+        )
+        .unwrap();
+        let of = |k: usize| {
+            (
+                &found[k].purpose,
+                found[k].dirs.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(found.len(), 5, "{found:#?}");
+        assert_eq!(of(0), (&read_range("src/lib.rs", 10, 40), vec!["crates/a"]));
+        assert_eq!(
+            of(1),
+            (
+                &Purpose::ReadWhole {
+                    path: "src/b.rs".into(),
+                    numbered: false
+                },
+                vec!["crates/a"]
+            )
+        );
+        assert!(matches!(found[2].purpose, Purpose::Search(_)), "{:?}", found[2]);
+        assert_eq!(found[2].dirs, ["crates/a", "../c"]);
+        assert!(matches!(found[4].purpose, Purpose::Check { .. }), "{:?}", found[4]);
+        assert_eq!(found[4].text, "cargo test -p a 2>&1");
+        // `rtk` condenses what is printed; what was asked for stays a read.
+        assert_eq!(
+            statements("rtk sed -n 1,5p a.rs").unwrap()[0].purpose,
+            read_range("a.rs", 1, 5)
+        );
+    }
+
+    #[test]
+    fn readers_of_several_files_name_them_and_writers_do_not() {
+        let reads = |c: &str| {
+            let found = statements(c).unwrap();
+            found.into_iter().flat_map(|s| s.reads).collect::<Vec<_>>()
+        };
+        assert_eq!(reads("cat a.rs b.rs"), ["a.rs", "b.rs"]);
+        assert_eq!(reads("cat a.rs | grep -n foo"), ["a.rs"]);
+        assert_eq!(reads("for f in a.rs b.rs; do cat \"$f\"; done"), ["a.rs", "b.rs"]);
+        assert!(reads("sed -i 's/a/b/' a.rs").is_empty());
+        assert!(reads("git add a.rs").is_empty());
+        // More than plain statements, or a folder only the shell knows.
+        for line in [
+            "cat $(ls)",
+            "cat > a.rs <<'EOF'\nx\nEOF",
+            "cd $X && cat a.rs",
+            "echo 'open",
+        ] {
+            assert_eq!(statements(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn paths_are_found_in_text_that_cannot_be_read() {
+        assert_eq!(
+            path_words(
+                r#"for (const f of ["src/a.rs","b.py"]) { const r = await tools.exec_command({cmd: `cat ${f}\nsrc/c.rs`}); } // 1.5 -x/y"#
+            ),
+            ["src/a.rs", "b.py", "src/c.rs"]
+        );
+        assert_eq!(
+            patched_in("*** Begin Patch\\n*** Update File: src/a.rs\\n@@\\n*** Add File: b/new one.rs\n*** End Patch"),
+            ["src/a.rs", "b/new one.rs"]
+        );
+    }
 
     fn cmd(script: &str) -> Option<(String, Option<String>)> {
         script_command(script).map(|c| (c.cmd, c.workdir))

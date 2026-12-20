@@ -348,8 +348,8 @@ pub fn packs_line(pk: &Packs) -> String {
     format!(
         "Packs (sessions not held out): {} added, {} not added as already known, {} not added: no room left in the \
          conversation budget, {} not added: larger than a follow-up pack may be (600 tokens), {} retired after the \
-         history was rewritten (compaction, edit, rollback). {} tokens of packs sent over all requests since {}, \
-         every version; {} of them in sessions whose records count no pack (recorded before v0.0.2: their packs are \
+         history was rewritten (compaction, edit, rollback). {} tokens of packs, notes and (in newer \
+         records) templates for your requests sent over all requests since {}, every version; {} of them in sessions whose records count no pack (recorded before v0.0.2: their packs are \
          not counted above), {} in Codex's background sessions. Sessions recorded by v0.0.2 count their packs as \
          added (from their ledger), never as already known, no room or too large. Held-out sessions would have \
          added {}. {} typed messages were first seen while their folder had no graph yet (no pack, for good; see \

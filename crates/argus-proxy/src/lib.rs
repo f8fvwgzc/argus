@@ -12,6 +12,7 @@ pub mod graphs;
 pub mod guardian;
 pub mod lockfile;
 pub mod noise;
+pub mod notes;
 pub mod responses;
 pub mod rules;
 pub mod server;

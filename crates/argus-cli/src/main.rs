@@ -340,14 +340,15 @@ enum UsageCmd {
         #[arg(long, default_value_t = 30)]
         days: i64,
         /// Candidate limits, comma separated.
-        #[arg(long, value_delimiter = ',', default_values_t = [100_000i64, 150_000, 200_000])]
+        #[arg(long, value_delimiter = ',', default_values_t = [100_000i64, 120_000, 150_000, 200_000])]
         limits: Vec<i64>,
         /// Only the session whose id starts with this.
         #[arg(long)]
         session: Option<String>,
         /// Tokens Codex has to read again after a compaction, on top of the history it keeps.
-        #[arg(long, default_value_t = 0)]
-        rework_tokens: i64,
+        /// Measured in each session when not given.
+        #[arg(long)]
+        rework_tokens: Option<i64>,
         #[arg(long)]
         json: bool,
         /// Say what each rollout held (compacted lines, events, usage records).

@@ -103,20 +103,24 @@ nothing whatever the file says. The report says which note was used.
    | Apply the rules to tool output (`shorten_outputs`) | off: no rule runs, not even in shadow | on |
    | Enhance typed requests (`enhance_prompts`) | off: sent as typed | on |
    | Rule modes (`rules`, the skeleton's included) | as you set them, but switched off by the line above | as you set them on the page |
-   | Holdout share (`holdout_share`) | 0 | 0 |
+   | Share held out (`holdout_share`) | 0 | 0 |
    | Index on first use (`auto_index`) | off | off |
    | The run's arm (`ab_arm`) | `off` | `on` |
 
    That is the default variant, `features`. For `--variant terse` and `--variant batch`
-   both arms keep your settings as they are, except holdout 0, indexing on first use off
+   both arms keep your settings as they are, except a share held out of 0, indexing on first use off
    and the arm's name; what differs is `AGENTS.md` (see "Variants"). Every other setting
    stays as it is, `router_apply` included, so with it on both arms of `features` differ
-   in the effort too. `ab_arm` tags the sessions of the run: the daemon lists them, and
+   in the effort too. So do the two tests of the page: with "Add graph context" off the off
+   arm gets neither the map after a compaction (`working_map`) nor the line that asks for
+   several reads in one step (`batch_reads`), and the on arm gets them as you set them. For a
+   run that measures Argus without them, set them to Measure and Off first. The sessions of a
+   run are not counted in "Does Argus save?" or in the two tests. `ab_arm` tags the sessions of the run: the daemon lists them, and
    keeps them out of its cards, its long-session note and the proxy's row of "Before and
    after"; a daemon that restarts forgets it.
    For an arm whose settings use the graph (graph context or the rules on), the copy is
    added to the daemon and indexed before the session starts, so the first message already
-   gets its context; it is removed from the daemon afterwards. The holdout is 0 in both
+   gets its context; it is removed from the daemon afterwards. The share held out is 0 in both
    arms because a held-out conversation would run every rule in shadow.
 3. `setup` runs, then one session: `codex exec --json` in the copy, with the prompt (and
    the note) on stdin and the sandbox `workspace-write` (`--sandbox` changes it; `codex
@@ -167,6 +171,12 @@ For `terse` and `batch` the runner writes `AGENTS.md` in the folder the session 
 that needs a clean `git status` sees that file as changed, in both arms alike. The
 variant is printed at the start and in the report (`variant` in `--json`). These texts are
 unmeasured until such a run measures them.
+
+The same idea can also be tested in your daily work, without tasks of your own making: "Read
+several things in one step" on the page (`batch_reads`) gives a line like it to half of your new
+conversations by a coin. The words of the two lines differ, so a result of one is not a result of
+the other. That test leaves out a conversation whose `AGENTS.md` has the line
+already, so use one or the other in a repository. See "Does Argus save?" in `docs/PROXY.md`.
 
 ## Preflight
 

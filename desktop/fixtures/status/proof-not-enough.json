@@ -1,0 +1,257 @@
+{
+  "version": "0.2.0",
+  "uptime_seconds": 15996,
+  "listen": "127.0.0.1:8787",
+  "settings": {
+    "inject_context": true,
+    "shorten_outputs": true,
+    "shorten_reads": true,
+    "context_budget": 1200,
+    "pack_conversation_budget": 4000,
+    "auto_index": true,
+    "holdout_share": 0.1,
+    "router_apply": "off",
+    "ab_arm": "",
+    "working_map": "shadow",
+    "batch_reads": "off"
+  },
+  "annuity": {
+    "removed_tokens_sent": 941890,
+    "added_tokens_sent": 346340,
+    "net_tokens": 595550
+  },
+  "holdout": {
+    "proxy": {
+      "arm": "proxy",
+      "sessions": 212,
+      "medians": {
+        "input_tokens": 48211,
+        "cached_input_tokens": 39400,
+        "uncached_input_tokens": 8811,
+        "output_tokens": 1204,
+        "reasoning_tokens": 512,
+        "requests": 1,
+        "removed_tokens_sent": 0
+      }
+    },
+    "holdout": {
+      "arm": "proxy-holdout",
+      "sessions": 18,
+      "medians": {
+        "input_tokens": 51020,
+        "cached_input_tokens": 41200,
+        "uncached_input_tokens": 9820,
+        "output_tokens": 1180,
+        "reasoning_tokens": 498,
+        "requests": 1,
+        "removed_tokens_sent": 0
+      }
+    },
+    "differences": [],
+    "note": "not enough sessions",
+    "left_out": 3,
+    "left_out_note": "3 sessions without a stored request count left out",
+    "share": 0.1
+  },
+  "monitor": {
+    "raw_retries": 4,
+    "cold_restarts": 12,
+    "cold_tokens": 1204300,
+    "proxy_breaks": 0,
+    "client_breaks": 21,
+    "causes": [
+      {
+        "cause": "client: compaction",
+        "breaks": 11,
+        "uncached_tokens": 812400
+      },
+      {
+        "cause": "client: images removed from the history",
+        "breaks": 6,
+        "uncached_tokens": 240100
+      },
+      {
+        "cause": "client: edit of a message",
+        "breaks": 4,
+        "uncached_tokens": 98020
+      }
+    ],
+    "copies": {
+      "from_parent": {
+        "sessions": 34,
+        "input_tokens": 2310400,
+        "cached_input_tokens": 2148700
+      },
+      "no_parent": {
+        "sessions": 5,
+        "input_tokens": 410200,
+        "cached_input_tokens": 102000
+      }
+    }
+  },
+  "prefix": {
+    "proxy_breaks": 0,
+    "client_breaks": 21,
+    "conversations": [
+      {
+        "id": "s1",
+        "task": "Group the trace events by turn and add a retry budget to the client",
+        "proxy_breaks": 0,
+        "client_breaks": 9,
+        "cold_restarts": 4,
+        "causes": {
+          "client: compaction": {
+            "breaks": 7,
+            "uncached_tokens": 600000
+          },
+          "client: images removed from the history": {
+            "breaks": 2,
+            "uncached_tokens": 90000
+          }
+        }
+      },
+      {
+        "id": "s2",
+        "task": "Round prices up in the checkout",
+        "proxy_breaks": 0,
+        "client_breaks": 12,
+        "cold_restarts": 8,
+        "causes": {
+          "client: compaction": {
+            "breaks": 4,
+            "uncached_tokens": 212400
+          }
+        }
+      }
+    ]
+  },
+  "proof": {
+    "weights": {
+      "cached": 0.1,
+      "uncached": 1.0,
+      "output": 8.0
+    },
+    "window_days": 30,
+    "argus": {
+      "verdict": "not_enough",
+      "headline": "Not proven yet: 42 of about 225 conversations.",
+      "detail": "37 conversations with Argus and 5 held out; a comparison needs at least 10 of each on the same model. About 183 more are needed to see a 10% change in the cost per message, and about 132 more with at least 10 requests for the cost per request. Left out: 61 recorded by an older version of Argus, 2 partly in each group, 3 on a model without a conversation in the other group. 14 with fewer than 10 requests count in the cost per message, not in the numbers per request.",
+      "treated": {
+        "families": 37,
+        "requests": 2104,
+        "messages": 190,
+        "typical": {
+          "cost_per_message": 91240.6,
+          "cost_per_request": 9312.2,
+          "output_tokens_per_request": 1204.4,
+          "requests_per_message": 9.83
+        }
+      },
+      "control": {
+        "families": 5,
+        "requests": 310,
+        "messages": 29,
+        "typical": {
+          "cost_per_message": 96110.1,
+          "cost_per_request": 9604.9,
+          "output_tokens_per_request": 1311.0,
+          "requests_per_message": 10.21
+        }
+      },
+      "effects": [],
+      "effects_other_weights": [],
+      "left_out": {
+        "short": 14,
+        "mixed": 2,
+        "not_random": 0,
+        "no_count": 0,
+        "old": 61,
+        "no_partner": 3,
+        "no_partner_at_share": 0
+      },
+      "needed": 225,
+      "needed_per_request": 160,
+      "detect_percent": 10
+    },
+    "batch_reads": {
+      "verdict": "off",
+      "headline": "Off: the test is not running.",
+      "detail": "In the test a coin gives the line to half of the new conversations, and the two halves are compared.",
+      "treated": {
+        "families": 0,
+        "requests": 0,
+        "messages": 0,
+        "typical": {}
+      },
+      "control": {
+        "families": 0,
+        "requests": 0,
+        "messages": 0,
+        "typical": {}
+      },
+      "effects": [],
+      "effects_other_weights": [],
+      "left_out": {
+        "short": 0,
+        "mixed": 0,
+        "not_random": 0,
+        "no_count": 0,
+        "old": 0,
+        "no_partner": 0,
+        "no_partner_at_share": 0
+      },
+      "needed": null,
+      "needed_per_request": null,
+      "detect_percent": 10
+    },
+    "working_map": {
+      "verdict": "off",
+      "headline": "Only measured, not sent: after a compaction Codex finds things again with about 12,161 tokens.",
+      "detail": "Over 9 compactions, Codex read known files again with 6.2 calls (9,140 tokens) and searched with 4.1 calls (3,021 tokens) in up to 20 requests after each. The map has about 310 tokens. The map would name the file of 58% of the known files that Codex read again. In the test a coin gives the map to half of the compactions, and the two halves are compared.",
+      "compactions": 9,
+      "per_compaction": {
+        "again_calls": 6.2,
+        "again_tokens": 9140.4,
+        "search_calls": 4.1,
+        "search_tokens": 3020.5
+      },
+      "map_tokens": 310.2,
+      "named_share": 0.58,
+      "trial": null
+    },
+    "calculated": {
+      "window_days": 30,
+      "cost": 18400000.0,
+      "removed_once": 412000,
+      "removed_later": 1904000,
+      "added_once": 96000,
+      "added_later": 1420000,
+      "prompts_once": 12000,
+      "prompts_later": 260000,
+      "prompts_counted": true,
+      "conversations": 108,
+      "prompts_missing": 61,
+      "prompts_note": "61 of 108 conversations do not count all templates for your requests yet, so the real saving is smaller.",
+      "net": 364400.0,
+      "share": 0.01942,
+      "share_of_all": 0.017634
+    },
+    "calculated_today": {
+      "window_days": 1,
+      "cost": 610000.0,
+      "removed_once": 9000,
+      "removed_later": 52000,
+      "added_once": 4000,
+      "added_later": 31000,
+      "prompts_once": 900,
+      "prompts_later": 6000,
+      "prompts_counted": true,
+      "conversations": 5,
+      "prompts_missing": 0,
+      "prompts_note": "",
+      "net": 7100.0,
+      "share": 0.011505,
+      "share_of_all": 0.011505
+    }
+  }
+}

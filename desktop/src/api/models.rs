@@ -120,6 +120,8 @@ wire! {
         pub thresholds: Thresholds,
         pub cohorts: Vec<Cohort>,
         pub holdout: Holdout,
+        /// What Argus and its tests save. Missing from a daemon that only has `holdout`.
+        pub proof: Option<Proofs>,
         pub prefix: Prefix,
         pub ghost_tools: Vec<GhostTool>,
         pub monitor: Monitor,
@@ -152,6 +154,12 @@ wire! {
         pub router_apply: String,
         /// `"on" | "off" | ""`.
         pub ab_arm: String,
+        /// The map after a compaction: `"off" | "shadow" | "trial" | "on"`. Empty from a daemon
+        /// without it.
+        pub working_map: String,
+        /// Reading several things in one step: `"off" | "trial" | "on"`. Empty from a daemon
+        /// without it.
+        pub batch_reads: String,
     }
 
     /// `status.repos[]`.
@@ -364,6 +372,148 @@ wire! {
         pub difference: f64,
         pub low: f64,
         pub high: f64,
+    }
+
+    /// `status.proof`: the sessions of the last `window_days` days. The words in it are the
+    /// daemon's, and are shown as they are.
+    pub struct Proofs {
+        pub weights: CostWeights,
+        pub window_days: i64,
+        /// With Argus against held out.
+        pub argus: Proof,
+        /// The test of reading several things in one step: with the line against without it.
+        pub batch_reads: Proof,
+        pub working_map: MapProof,
+        pub calculated: Option<Calculated>,
+        pub calculated_today: Option<Calculated>,
+    }
+
+    /// One comparison of conversations that got something with conversations that did not.
+    pub struct Proof {
+        /// `"off" | "blocked" | "not_enough" | "saves" | "costs" | "saves_per_request" |
+        /// "costs_per_request" | "unclear"`. Blocked: a test that is chosen but cannot run.
+        pub verdict: String,
+        /// One short sentence.
+        pub headline: String,
+        /// The numbers in a sentence or two.
+        pub detail: String,
+        pub treated: ProofArm,
+        pub control: ProofArm,
+        pub effects: Vec<Effect>,
+        /// The two cost metrics with other price weights, as a check.
+        pub effects_other_weights: Vec<Effect>,
+        pub left_out: LeftOut,
+        /// Conversations in all that a change of `detect_percent` needs to be seen: in the cost per
+        /// message, and in the cost per request.
+        pub needed: Option<i64>,
+        pub needed_per_request: Option<i64>,
+        pub detect_percent: Option<f64>,
+    }
+
+    /// One side of a [`Proof`]. A family is a conversation with its copies and sub-agents.
+    pub struct ProofArm {
+        pub families: i64,
+        pub requests: i64,
+        pub messages: i64,
+        /// metric -> geometric mean; `null` while it is not known.
+        pub typical: BTreeMap<String, Option<f64>>,
+    }
+
+    /// The change of a metric in percent, with its 95% interval; negative is less.
+    pub struct Effect {
+        pub metric: String,
+        pub percent: Option<f64>,
+        pub low: Option<f64>,
+        pub high: Option<f64>,
+    }
+
+    /// The conversations a [`Proof`] does not compare, by the reason.
+    pub struct LeftOut {
+        /// Not used for the numbers per request only: too few requests.
+        pub short: i64,
+        pub mixed: i64,
+        pub not_random: i64,
+        pub no_count: i64,
+        /// Recorded by a version that did not say which copies and sub-agents belong together.
+        pub old: i64,
+        /// On a model without a conversation in the other group.
+        pub no_partner: i64,
+        /// On a model with one, but none that started under the same share held out.
+        pub no_partner_at_share: i64,
+    }
+
+    /// `status.proof.working_map`: what Codex looks up again after a compaction.
+    pub struct MapProof {
+        pub verdict: String,
+        pub headline: String,
+        pub detail: String,
+        pub compactions: i64,
+        /// Missing before the first compaction.
+        pub per_compaction: Option<PerCompaction>,
+        /// Mean size of a map, where one was built.
+        pub map_tokens: Option<f64>,
+        /// The part of the files read again that the maps name.
+        pub named_share: Option<f64>,
+        pub trial: Option<MapTrial>,
+    }
+
+    /// Means per compaction.
+    pub struct PerCompaction {
+        pub again_calls: Option<f64>,
+        pub again_tokens: Option<f64>,
+        pub search_calls: Option<f64>,
+        pub search_tokens: Option<f64>,
+    }
+
+    /// Compactions with the map against compactions without it.
+    pub struct MapTrial {
+        pub with: MapArm,
+        pub without: MapArm,
+        /// `find_calls`, `find_tokens`, and `net_tokens`: the tokens with the map's own counted.
+        pub effects: Vec<MapEffect>,
+    }
+
+    /// One side of a [`MapTrial`]: means per compaction.
+    pub struct MapArm {
+        pub windows: i64,
+        pub find_calls: Option<f64>,
+        pub find_tokens: Option<f64>,
+    }
+
+    /// A difference of means, with its 95% interval.
+    pub struct MapEffect {
+        pub metric: String,
+        pub difference: Option<f64>,
+        pub low: Option<f64>,
+        pub high: Option<f64>,
+    }
+
+    /// `status.proof.calculated`: what the tokens removed and added come to in cost. Counted from
+    /// what was sent, not measured against anything.
+    pub struct Calculated {
+        pub window_days: i64,
+        pub cost: f64,
+        pub removed_once: i64,
+        pub removed_later: i64,
+        pub added_once: i64,
+        pub added_later: i64,
+        /// The part of the two above that the templates for typed requests added; below 0 when they
+        /// made them shorter.
+        pub prompts_once: i64,
+        pub prompts_later: i64,
+        /// False when no record counts them: then they are missing from what was added.
+        pub prompts_counted: bool,
+        /// The conversations in these numbers, and those that do not count all their templates.
+        pub conversations: i64,
+        pub prompts_missing: i64,
+        /// What that means for the numbers, in a sentence; empty when none of them is missing any.
+        pub prompts_note: Option<String>,
+        pub net: f64,
+        /// The part of the cost of the conversations Argus worked on, 0 to 1. Negative when more
+        /// was added than removed.
+        pub share: Option<f64>,
+        /// The same of all conversations, the held-out ones too.
+        pub share_of_all: Option<f64>,
     }
 
     /// `status.prefix`.
@@ -883,6 +1033,12 @@ pub struct SettingsPatch {
     /// A rule id: removes its demotion.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clear_demotion: Option<String>,
+    /// `"off" | "shadow" | "trial" | "on"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_map: Option<String>,
+    /// `"off" | "trial" | "on"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_reads: Option<String>,
 }
 
 impl Status {
@@ -1015,6 +1171,40 @@ mod tests {
         assert_eq!(status.proxy_mode().sessions, 20);
         assert_eq!(status.holdout.note.as_deref(), Some("not enough sessions"));
         assert_eq!(status.guardian.splits["key_same"].shareable_uncached, 9);
+    }
+
+    #[test]
+    fn a_proof_is_optional_in_every_part() {
+        assert_eq!(from_value::<Status>(&json!({"proof": null})).proof, None);
+        let status: Status = from_value(&json!({"proof": {
+            "argus": {"verdict": "not_enough", "treated": {"typical": {"cost_per_message": 12, "cost_per_request": null}},
+                      "effects": [{"metric": "cost_per_request"}], "needed": null},
+            "working_map": {"trial": null, "per_compaction": null},
+            "batch_reads": {"needed_per_request": 80, "left_out": {"old": 5, "no_partner": 2}},
+            "calculated": {"share": null, "net": -3, "prompts_once": -4}
+        }}));
+        let proof = status.proof.unwrap();
+        assert_eq!(proof.argus.verdict, "not_enough");
+        // One unknown value does not take the known ones with it.
+        assert_eq!(proof.argus.treated.typical["cost_per_message"], Some(12.0));
+        assert_eq!(proof.argus.treated.typical["cost_per_request"], None);
+        assert_eq!(proof.argus.effects[0].percent, None);
+        assert_eq!((proof.argus.needed, proof.argus.needed_per_request), (None, None));
+        let left_out = LeftOut {
+            old: 5,
+            no_partner: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            (proof.batch_reads.needed_per_request, proof.batch_reads.left_out),
+            (Some(80), left_out)
+        );
+        assert_eq!(proof.working_map, MapProof::default());
+        let calculated = proof.calculated.unwrap();
+        assert_eq!((calculated.net, calculated.share), (-3.0, None));
+        // The templates' part can be negative; a daemon that says nothing has not counted them.
+        assert_eq!((calculated.prompts_once, calculated.prompts_counted), (-4, false));
+        assert_eq!(proof.calculated_today, None);
     }
 
     #[test]

@@ -1,0 +1,295 @@
+{
+  "version": "0.2.0",
+  "uptime_seconds": 15996,
+  "listen": "127.0.0.1:8787",
+  "settings": {
+    "inject_context": true,
+    "shorten_outputs": true,
+    "shorten_reads": true,
+    "context_budget": 1200,
+    "pack_conversation_budget": 4000,
+    "auto_index": true,
+    "holdout_share": 0.1,
+    "router_apply": "off",
+    "ab_arm": "",
+    "working_map": "shadow",
+    "batch_reads": "off"
+  },
+  "annuity": {
+    "removed_tokens_sent": 941890,
+    "added_tokens_sent": 346340,
+    "net_tokens": 595550
+  },
+  "holdout": {
+    "proxy": {
+      "arm": "proxy",
+      "sessions": 212,
+      "medians": {
+        "input_tokens": 48211,
+        "cached_input_tokens": 39400,
+        "uncached_input_tokens": 8811,
+        "output_tokens": 1204,
+        "reasoning_tokens": 512,
+        "requests": 1,
+        "removed_tokens_sent": 0
+      }
+    },
+    "holdout": {
+      "arm": "proxy-holdout",
+      "sessions": 18,
+      "medians": {
+        "input_tokens": 51020,
+        "cached_input_tokens": 41200,
+        "uncached_input_tokens": 9820,
+        "output_tokens": 1180,
+        "reasoning_tokens": 498,
+        "requests": 1,
+        "removed_tokens_sent": 0
+      }
+    },
+    "differences": [],
+    "note": "not enough sessions",
+    "left_out": 3,
+    "left_out_note": "3 sessions without a stored request count left out",
+    "share": 0.1
+  },
+  "monitor": {
+    "raw_retries": 4,
+    "cold_restarts": 12,
+    "cold_tokens": 1204300,
+    "proxy_breaks": 0,
+    "client_breaks": 21,
+    "causes": [
+      {
+        "cause": "client: compaction",
+        "breaks": 11,
+        "uncached_tokens": 812400
+      },
+      {
+        "cause": "client: images removed from the history",
+        "breaks": 6,
+        "uncached_tokens": 240100
+      },
+      {
+        "cause": "client: edit of a message",
+        "breaks": 4,
+        "uncached_tokens": 98020
+      }
+    ],
+    "copies": {
+      "from_parent": {
+        "sessions": 34,
+        "input_tokens": 2310400,
+        "cached_input_tokens": 2148700
+      },
+      "no_parent": {
+        "sessions": 5,
+        "input_tokens": 410200,
+        "cached_input_tokens": 102000
+      }
+    }
+  },
+  "prefix": {
+    "proxy_breaks": 0,
+    "client_breaks": 21,
+    "conversations": [
+      {
+        "id": "s1",
+        "task": "Group the trace events by turn and add a retry budget to the client",
+        "proxy_breaks": 0,
+        "client_breaks": 9,
+        "cold_restarts": 4,
+        "causes": {
+          "client: compaction": {
+            "breaks": 7,
+            "uncached_tokens": 600000
+          },
+          "client: images removed from the history": {
+            "breaks": 2,
+            "uncached_tokens": 90000
+          }
+        }
+      },
+      {
+        "id": "s2",
+        "task": "Round prices up in the checkout",
+        "proxy_breaks": 0,
+        "client_breaks": 12,
+        "cold_restarts": 8,
+        "causes": {
+          "client: compaction": {
+            "breaks": 4,
+            "uncached_tokens": 212400
+          }
+        }
+      }
+    ]
+  },
+  "proof": {
+    "weights": {
+      "cached": 0.1,
+      "uncached": 1.0,
+      "output": 8.0
+    },
+    "window_days": 30,
+    "argus": {
+      "verdict": "unclear",
+      "headline": "No clear difference yet: per message you type between 9.2% less and 6.4% more.",
+      "detail": "120 conversations with Argus against 14 held out, placed by a coin and compared on the same model and at the same share held out. Per request: 0.8% less (between 4.1% less and 2.7% more). Both groups get the templates for your requests, so this does not show what those cost. About 190 more are needed to see a 10% change in the cost per message, and about 56 more with at least 10 requests for the cost per request. Left out: 1 partly in each group, 7 without a count of requests or tokens, 3 on a model without a conversation in the other group, 2 that started at a share held out with no conversation on the same model in the other group. 40 with fewer than 10 requests count in the cost per message, not in the numbers per request.",
+      "treated": {
+        "families": 120,
+        "requests": 7204,
+        "messages": 640,
+        "typical": {
+          "cost_per_message": 90210.4,
+          "cost_per_request": 9211.8,
+          "output_tokens_per_request": 1190.2,
+          "requests_per_message": 9.79
+        }
+      },
+      "control": {
+        "families": 14,
+        "requests": 880,
+        "messages": 77,
+        "typical": {
+          "cost_per_message": 91780.2,
+          "cost_per_request": 9288.1,
+          "output_tokens_per_request": 1198.6,
+          "requests_per_message": 9.88
+        }
+      },
+      "effects": [
+        {
+          "metric": "cost_per_message",
+          "percent": -1.7,
+          "low": -9.2,
+          "high": 6.4
+        },
+        {
+          "metric": "cost_per_request",
+          "percent": -0.82,
+          "low": -4.1,
+          "high": 2.7
+        },
+        {
+          "metric": "requests_per_message",
+          "percent": -0.02,
+          "low": -7.4,
+          "high": 8.1
+        },
+        {
+          "metric": "output_tokens_per_request",
+          "percent": 0.7,
+          "low": -6.0,
+          "high": 7.9
+        }
+      ],
+      "effects_other_weights": [
+        {
+          "metric": "cost_per_message",
+          "percent": -1.4,
+          "low": -8.8,
+          "high": 6.9
+        },
+        {
+          "metric": "cost_per_request",
+          "percent": -0.6,
+          "low": -3.9,
+          "high": 2.9
+        }
+      ],
+      "left_out": {
+        "short": 40,
+        "mixed": 1,
+        "not_random": 0,
+        "no_count": 7,
+        "old": 0,
+        "no_partner": 3,
+        "no_partner_at_share": 2
+      },
+      "needed": 324,
+      "needed_per_request": 150,
+      "detect_percent": 10
+    },
+    "batch_reads": {
+      "verdict": "off",
+      "headline": "Off: the test is not running.",
+      "detail": "In the test a coin gives the line to half of the new conversations, and the two halves are compared.",
+      "treated": {
+        "families": 0,
+        "requests": 0,
+        "messages": 0,
+        "typical": {}
+      },
+      "control": {
+        "families": 0,
+        "requests": 0,
+        "messages": 0,
+        "typical": {}
+      },
+      "effects": [],
+      "effects_other_weights": [],
+      "left_out": {
+        "short": 0,
+        "mixed": 0,
+        "not_random": 0,
+        "no_count": 0,
+        "old": 0,
+        "no_partner": 0,
+        "no_partner_at_share": 0
+      },
+      "needed": null,
+      "needed_per_request": null,
+      "detect_percent": 10
+    },
+    "working_map": {
+      "verdict": "off",
+      "headline": "Only measured, not sent: after a compaction Codex finds things again with about 12,161 tokens.",
+      "detail": "Over 9 compactions, Codex read known files again with 6.2 calls (9,140 tokens) and searched with 4.1 calls (3,021 tokens) in up to 20 requests after each. The map has about 310 tokens. The map would name the file of 58% of the known files that Codex read again. In the test a coin gives the map to half of the compactions, and the two halves are compared.",
+      "compactions": 9,
+      "per_compaction": {
+        "again_calls": 6.2,
+        "again_tokens": 9140.4,
+        "search_calls": 4.1,
+        "search_tokens": 3020.5
+      },
+      "map_tokens": 310.2,
+      "named_share": 0.58,
+      "trial": null
+    },
+    "calculated": {
+      "window_days": 30,
+      "cost": 18400000.0,
+      "removed_once": 12000,
+      "removed_later": 104000,
+      "added_once": 96000,
+      "added_later": 1420000,
+      "prompts_once": 41000,
+      "prompts_later": 610000,
+      "prompts_counted": true,
+      "conversations": 147,
+      "prompts_missing": 0,
+      "prompts_note": "",
+      "net": -215600.0,
+      "share": -0.011856,
+      "share_of_all": -0.010735
+    },
+    "calculated_today": {
+      "window_days": 1,
+      "cost": 0.0,
+      "removed_once": 0,
+      "removed_later": 0,
+      "added_once": 0,
+      "added_later": 0,
+      "prompts_once": 0,
+      "prompts_later": 0,
+      "prompts_counted": false,
+      "conversations": 0,
+      "prompts_missing": 0,
+      "prompts_note": "",
+      "net": 0.0,
+      "share": null,
+      "share_of_all": null
+    }
+  }
+}

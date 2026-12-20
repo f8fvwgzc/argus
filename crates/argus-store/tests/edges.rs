@@ -28,6 +28,49 @@ fn raw_rows(store: &Store, cypher: &str) -> Vec<String> {
 }
 
 #[test]
+fn the_users_of_one_symbol_are_its_static_edges_and_never_more_than_asked_for() {
+    let (_dir, store, fx, resolved) = indexed();
+    let used = [
+        EdgeType::Calls,
+        EdgeType::Inherits,
+        EdgeType::Implements,
+        EdgeType::References,
+    ];
+    let mut tests = 0;
+    for s in fx.files.iter().flat_map(|f| &f.symbols) {
+        let mut expected: Vec<(String, bool)> = resolved
+            .edges
+            .iter()
+            .filter(|e| e.to == s.id && e.method == method::STATIC && used.contains(&e.edge_type))
+            .map(|e| {
+                let from = fx.files.iter().flat_map(|f| &f.symbols).find(|s| s.id == e.from);
+                (e.evidence_file.clone(), from.unwrap().is_test)
+            })
+            .collect();
+        expected.sort();
+        tests += expected.iter().filter(|(_, test)| *test).count();
+        let mut found = store.users_of(&s.id, 100).unwrap();
+        found.sort();
+        assert_eq!(found, expected, "{}", s.qualified_name);
+        assert_eq!(store.users_of(&s.id, 1).unwrap().len(), expected.len().min(1));
+    }
+    assert!(tests > 0, "the fixture has a test that calls something");
+    assert!(store.users_of("no such symbol", 100).unwrap().is_empty());
+}
+
+#[test]
+fn the_symbols_of_a_file_are_the_same_whichever_way_they_are_read() {
+    let (_dir, store, fx, _resolved) = indexed();
+    for f in &fx.files {
+        let path = &f.file.as_ref().unwrap().path;
+        let found = store.symbols_of_file(path).unwrap();
+        assert!(!found.is_empty(), "{path}");
+        assert_eq!(found, store.symbols_in_file(path).unwrap(), "{path}");
+    }
+    assert!(store.symbols_of_file("not/indexed.py").unwrap().is_empty());
+}
+
+#[test]
 fn every_edge_type_keeps_its_provenance() {
     let (_dir, store, _fx, resolved) = indexed();
     assert_eq!(store.last_skipped_edges(), 0);

@@ -23,6 +23,8 @@ struct Spec {
     growth: Box<dyn Fn(usize) -> i64>,
     output: Box<dyn Fn(usize) -> i64>,
     cold_every: Option<usize>,
+    /// Tokens of the file read before the work and again right after each compaction.
+    reread: i64,
     shape: Shape,
 }
 
@@ -38,6 +40,7 @@ fn clean(shape: Shape, work: usize) -> Spec {
         growth: Box::new(|_| 5_000),
         output: Box::new(|_| 500),
         cold_every: None,
+        reread: 0,
         shape,
     }
 }
@@ -73,10 +76,21 @@ fn synthetic_rollout(spec: &Spec) -> (String, usize) {
             lines.push(json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "last_token_usage": u, "total_token_usage": u, "model_context_window": 258_400 } } }).to_string());
         }
     };
+    let read = |lines: &mut Vec<String>, id: &str| {
+        if spec.reread > 0 {
+            let args = json!({ "cmd": "cat src/a.rs" }).to_string();
+            let output = "abcd".repeat(spec.reread as usize);
+            lines.push(json!({ "type": "response_item", "payload": { "type": "function_call", "name": "exec_command", "arguments": args, "call_id": id } }).to_string());
+            lines.push(json!({ "type": "response_item", "payload": { "type": "function_call_output", "call_id": id, "output": output } }).to_string());
+        }
+    };
+    read(&mut lines, "call-0");
     let mut s = spec.start;
     let mut post = false;
     let mut compactions = 0;
     let mut tail = vec![];
+    // What a request sends for the first time: its tail, and a file just read again.
+    let mut fresh = spec.tail;
     for k in 0..spec.work {
         let cold = spec.cold_every.is_some_and(|e| k > 0 && k % e == 0) && !post;
         let cached = if k == 0 || cold {
@@ -84,8 +98,9 @@ fn synthetic_rollout(spec: &Spec) -> (String, usize) {
         } else if post {
             spec.static_cached
         } else {
-            s - spec.tail
+            s - fresh
         };
+        fresh = spec.tail;
         let out = (spec.output)(k);
         n += 1;
         let v2 = spec.shape == Shape::V2;
@@ -110,6 +125,11 @@ fn synthetic_rollout(spec: &Spec) -> (String, usize) {
             post = true;
         } else {
             s += (spec.growth)(k);
+            if post {
+                read(&mut lines, &format!("call-{k}"));
+                s += spec.reread;
+                fresh += spec.reread;
+            }
             post = false;
         }
     }
@@ -528,18 +548,24 @@ fn rollout_series_falls_back_to_token_count_events_when_there_are_no_usage_recor
 }
 
 #[test]
-fn a_session_is_long_from_fifty_work_requests_and_a_mean_input_above_150000() {
-    let long = Spec {
-        start: 160_000,
+fn a_session_is_long_from_fifty_work_requests_and_a_mean_input_above_60000() {
+    let of = |start: i64| Spec {
+        start,
         limit: 10_000_000,
         growth: Box::new(|_| 100),
         ..clean(Shape::V2, 60)
     };
-    assert!(is_long(&series_of(&long).0));
-    assert!(
-        !is_long(&series_of(&clean(Shape::V2, 60)).0),
-        "mean input is below 150,000"
-    );
+    assert!(is_long(&series_of(&of(160_000)).0));
+    assert!(!is_long(&series_of(&of(50_000)).0), "mean input is below 60,000");
+    // Someone who compacts at 150,000 already: the mean is far below the limit, and the
+    // session is the kind the what-if is for.
+    let early = Spec {
+        limit: 150_000,
+        ..clean(Shape::V2, 200)
+    };
+    let (series, _) = series_of(&early);
+    let mean = analyse(&series, &Options::default()).unwrap().measured.mean_input;
+    assert!(mean < 100_000 && is_long(&series), "{mean}");
     let few = Spec {
         start: 160_000,
         limit: 10_000_000,
@@ -569,11 +595,11 @@ fn compact_whatif_lists_a_long_session_with_a_baseline_row_and_one_row_per_candi
     let w = whatif(home.path(), 100_000, None, &Options::default());
     assert_eq!(w.sessions.len(), 1, "{:?}", w.explain);
     let a = &w.sessions[0];
-    assert_eq!(a.candidates.len(), 3 + 2, "three limits, the session's own and never");
+    assert_eq!(a.candidates.len(), 4 + 2, "four limits, the session's own and never");
     let text = render(&w, true);
     assert!(text.contains("measured") && text.contains("model at "), "{text}");
     assert!(
-        text.contains("limit 100000") && text.contains("never compact"),
+        text.contains("limit 100000") && text.contains("limit 120000") && text.contains("never compact"),
         "{text}"
     );
     assert!(
@@ -598,4 +624,213 @@ fn compact_whatif_reports_nothing_when_no_session_is_long_and_leaves_the_home_un
     assert!(render(&w, false).contains("no session with enough requests"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     assert!(!home.path().join("config.toml").exists());
+}
+
+/// A session that reads a file of 12,000 tokens again after each compaction, as a rollout.
+fn rereading(limit: i64) -> Spec {
+    Spec {
+        limit,
+        reread: 12_000,
+        ..clean(Shape::V2, 400)
+    }
+}
+
+fn home_with(spec: &Spec) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let day = home.path().join("sessions/2026/01/01");
+    std::fs::create_dir_all(&day).unwrap();
+    std::fs::write(
+        day.join("rollout-2026-01-01T00-00-00-sess-1.jsonl"),
+        synthetic_rollout(spec).0,
+    )
+    .unwrap();
+    home
+}
+
+#[test]
+fn compact_whatif_measures_what_the_session_read_again_after_its_compactions() {
+    let home = home_with(&rereading(150_000));
+    let w = whatif(home.path(), 100_000, None, &Options::default());
+    let a = &w.sessions[0];
+    assert_eq!((a.rework_tokens, a.rework_source), (12_000, ReworkSource::Measured));
+    // What it read again is in the growth that is replayed: the model at the session's own
+    // limit does not count it a second time.
+    assert_eq!(a.model_run.compactions, a.measured.compactions);
+    assert!(a.error_pct.cost.abs() < 1.0, "{:?}", a.error_pct);
+    // At a lower limit there are more compactions, and each of those costs the reading again:
+    // the model comes close to the same session when it really runs at that limit.
+    let (lower, _) = series_of(&rereading(100_000));
+    let real = analyse(&lower, &Options::default()).unwrap().measured;
+    let at = |w: &WhatIf| w.sessions[0].candidates[0].run.clone();
+    let with = at(&w);
+    let without = at(&whatif(
+        home.path(),
+        100_000,
+        None,
+        &Options {
+            rework_tokens: Some(0),
+            ..Options::default()
+        },
+    ));
+    let off = |r: &Run| pct(r.cost, real.cost).abs();
+    assert!(
+        off(&with) < 5.0 && off(&with) < off(&without),
+        "{} {}",
+        off(&with),
+        off(&without)
+    );
+    assert!(
+        without.cost < with.cost,
+        "without it a lower limit looks cheaper than it is"
+    );
+    let text = render(&w, false);
+    assert!(
+        text.contains("read again after a compaction: 12000 tokens (measured)"),
+        "{text}"
+    );
+    let json = serde_json::to_value(&w).unwrap();
+    assert_eq!(json["sessions"][0]["rework_tokens"], 12_000);
+    assert_eq!(json["sessions"][0]["rework_source"], "measured");
+}
+
+#[test]
+fn compact_whatif_takes_the_given_rework_and_says_when_there_was_none_to_measure() {
+    let home = home_with(&rereading(150_000));
+    let given = |n: i64| Options {
+        rework_tokens: Some(n),
+        ..Options::default()
+    };
+    let w = whatif(home.path(), 100_000, None, &given(7_000));
+    let a = &w.sessions[0];
+    assert_eq!((a.rework_tokens, a.rework_source), (7_000, ReworkSource::Given));
+    let w = whatif(home.path(), 100_000, None, &given(-3));
+    assert_eq!(w.sessions[0].rework_tokens, 0);
+    // A session that never compacted.
+    let never = Spec {
+        start: 100_000,
+        limit: 10_000_000,
+        growth: Box::new(|_| 100),
+        ..clean(Shape::V2, 60)
+    };
+    let w = whatif(home_with(&never).path(), 100_000, None, &Options::default());
+    let a = &w.sessions[0];
+    assert_eq!((a.rework_tokens, a.rework_source), (0, ReworkSource::NoneSeen));
+    assert!(render(&w, false).contains("0 tokens (none seen)"));
+    assert_eq!(serde_json::to_value(a).unwrap()["rework_source"], "none seen");
+    // It compacted and read nothing again: that is measured.
+    let w = whatif(
+        home_with(&clean(Shape::V2, 200)).path(),
+        100_000,
+        None,
+        &Options::default(),
+    );
+    let a = &w.sessions[0];
+    assert_eq!((a.rework_tokens, a.rework_source), (0, ReworkSource::Measured));
+}
+
+/// The same work really run at four limits, reading a file again after each compaction:
+/// what the replay of one of them says about the others is what happened there.
+/// (Replayed at its old places, the reading made lower limits look better than they
+/// are: -8.7% for -5.4%, and -9.1% for -3.1%.)
+#[test]
+fn compact_whatif_agrees_with_sessions_really_run_at_the_other_limits_when_files_are_read_again() {
+    const LIMITS: [i64; 4] = [100_000, 120_000, 150_000, 200_000];
+    for reread in [0, 12_000, 25_000] {
+        let spec = |limit: i64| Spec {
+            limit,
+            reread,
+            growth: Box::new(|_| 3_000),
+            ..clean(Shape::V2, 600)
+        };
+        let real = LIMITS.map(|limit| {
+            let (series, _) = series_of(&spec(limit));
+            analyse(&series, &Options::default()).unwrap().measured
+        });
+        for own in [0, 2] {
+            let w = whatif(home_with(&spec(LIMITS[own])).path(), 100_000, None, &Options::default());
+            let a = &w.sessions[0];
+            assert_eq!(a.rework_tokens, reread);
+            assert!(
+                a.error_pct.cost.abs() < 0.5,
+                "at its own limit it stays exact: {:?}",
+                a.error_pct
+            );
+            for (at, limit) in LIMITS.into_iter().enumerate().filter(|(at, _)| *at != own) {
+                let said = a.candidates[at].delta_pct.unwrap();
+                let happened = pct(real[at].cost, real[own].cost);
+                println!(
+                    "read again {reread}, ran at {}: limit {limit} says {said:+.1}%, really {happened:+.1}%",
+                    LIMITS[own]
+                );
+                assert!((said - happened).abs() < 1.0, "{said} {happened}");
+            }
+        }
+    }
+}
+
+/// A noisy session that reads again after some of its compactions only, replayed at
+/// several limits with its reading measured, without it, and by [`analyse`] alone.
+fn noisy_rereading(cold_every: Option<usize>) -> [Analysis; 3] {
+    let growth = noise(5, 500, 2_000, 9_000);
+    let spec = Spec {
+        reread: 9_000,
+        growth: Box::new(move |k| growth[k]),
+        cold_every,
+        ..clean(Shape::V2, 500)
+    };
+    let home = home_with(&spec);
+    let file = home
+        .path()
+        .join("sessions/2026/01/01/rollout-2026-01-01T00-00-00-sess-1.jsonl");
+    // Every fourth reading is of a file never read before: it is work, not reading again,
+    // and the one after it is not either (only the window before counts).
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut calls = 0;
+    let text: Vec<String> = text
+        .lines()
+        .map(|line| {
+            calls += usize::from(line.contains("src/a.rs"));
+            if calls.is_multiple_of(4) {
+                line.replace("src/a.rs", &format!("src/new{calls}.rs"))
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    std::fs::write(&file, text.join("\n")).unwrap();
+    let opts = |rework_tokens| Options {
+        rework_tokens,
+        config: CompactConfig {
+            limit: Some(100_000),
+            body_after_prefix: false,
+        },
+        ..Options::default()
+    };
+    let of = |rework| whatif(home.path(), 100_000, None, &opts(rework)).sessions[0].clone();
+    let plain = analyse(&rollout_series(&file).unwrap(), &opts(None)).unwrap();
+    [of(None), of(Some(0)), plain]
+}
+
+#[test]
+fn compact_whatif_keeps_the_recorded_reading_where_the_replay_compacts_at_the_same_place() {
+    let [measured, none, plain] = noisy_rereading(None);
+    assert!(
+        (3_000..6_000).contains(&measured.rework_tokens),
+        "{}",
+        measured.rework_tokens
+    );
+    // At the session's own limit the replay gives back what it recorded, wherever the
+    // reading was and whatever is assumed for other compactions.
+    assert_eq!(measured.model_run, plain.model_run);
+    assert_eq!(none.model_run, plain.model_run);
+    assert!(measured.error_pct.cost.abs() < 0.5, "{:?}", measured.error_pct);
+    assert_ne!(measured.candidates[3].run, plain.candidates[3].run, "another limit");
+    let never = |a: &Analysis| a.candidates.last().unwrap().run.cost;
+    assert!(
+        never(&none) < never(&measured),
+        "a history as long as the model's window is compacted too, and read again after"
+    );
+    // After an idle gap the replay is no longer at the recorded places: close, as before.
+    let [measured, _, _] = noisy_rereading(Some(37));
+    assert!(measured.error_pct.cost.abs() < 5.0, "{:?}", measured.error_pct);
 }

@@ -470,6 +470,14 @@ impl GraphStore for LadybugStore {
         nodes::symbols_in_file(&*self.conn()?, path)
     }
 
+    fn symbols_of_file(&self, path: &str) -> Result<Vec<NodeRec>> {
+        nodes::symbols_of_file(&*self.conn()?, path)
+    }
+
+    fn users_of(&self, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
+        traverse::users_of(&*self.conn()?, id, most)
+    }
+
     fn symbol_body(&self, id: &str) -> Result<Option<String>> {
         nodes::symbol_body(&*self.conn()?, id)
     }

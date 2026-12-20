@@ -92,11 +92,28 @@ and the window's frame.
   **Projects**, and **Token mix**, **Models** and **Live now**. Projects lists as many rows as it takes for both
   columns to end at the same height. Below 980 px of content everything stands in one column. A card without data
   says so in one line; someone who has not used Codex yet sees no empty pictures. Numbers come from
-  `usage/series` and `status`.
+  `usage/series` and `status`. Under the five numbers stands what the saved tokens come to in cost, "about 1.8%
+  of cost in the last 30 days, calculated" (`proof.calculated`): the days are the daemon's, not the chosen range.
+  As long as a conversation does not count all its templates for typed requests (`prompts_missing`), the daemon's
+  sentence about it (`prompts_note`) ends the line, which wraps in a narrow window instead of being cut.
+  In a row of numbers (`sheet::facts`, every page) the cells are equally wide, but a long number is never cut in
+  the smallest window: its cell gets the width it needs and the others give it.
 - **Sessions, Savings, Rules, Cache, Folders, Replay, Prompts**: the tabs of the web page
   (`.notes/map_web-ui.md`) with the same numbers, help texts and actions. Numbers that belong together share a
   cell of two lines, the second one quiet. Tables have a header line and no row or column lines. A session's
   details open as a `Sheet` at the right. A session is named by its first message on one line.
+- **Savings**: under the prompt-cache numbers come two cards.
+  - **Does Argus save?** answers in one sentence, then says what it rests on, then shows four metrics per
+    conversation: with Argus, held out, the difference in percent with its 95% interval as a quiet second line.
+    "Share held out" is set in its header; the setting has this name everywhere. The note says what a held-out
+    conversation still gets. The foot says what cost is, and that it is not money.
+  - **Tests** has a row for "Map after a compaction" (Off, Measure, Test, On) and one for "Read several things in
+    one step" (Off, Test, On): what it does in one line, the modes, and the answer so far. When a test is
+    `blocked` ("Add graph context" is off) its headline says so, and its modes can still be changed.
+  - The verdicts and the sentences behind them are the daemon's (`status.proof`), never the app's, so the CLI, the
+    web page and the app say the same. The app adds no colour to them: an answer is not an alarm.
+  - A daemon without `proof` shows the medians of both arms as before; without the two settings there is no Tests
+    card.
 - **Conversations** (a Codex session, an issue, a review; all drawn by `ui/chat.rs`): the first line over what
   is read says what it is and its state, then come the title (TITLE) and two lines of facts, each with its icon.
   Below, the text in a centred column:
@@ -125,9 +142,9 @@ and the window's frame.
   - Two cards stand next to each other when the page has the width both need (`Pair`), else one under the other.
 - **Nothing chosen**: a card in the middle (at most 360 px): an icon in a circle, a title, one sentence.
 - **Menu-bar panel** (360 px, `WindowKind::PopUp` under the status item, closes when it loses the focus): the
-  proxy's state with Start or Stop, today's tokens saved and sessions finished, the projects last used with
-  their dots, then a 44 px bar with "Open Argus", an update and "…". The status item is an eye as a template
-  image. If the panel cannot be placed, the item falls back to an `NSMenu` with the same commands.
+  proxy's state with Start or Stop, "Saved in today's sessions" (removed less added, each session with all its days; "Added in
+  today's sessions" when Argus added more) and sessions finished, the projects last used with their dots, then a 44 px bar with "Open Argus",
+  an update and "…". The status item is an eye as a template image. If the panel cannot be placed, the item falls back to an `NSMenu` with the same commands.
 
 ### Design system (binding for every screen)
 
@@ -224,7 +241,7 @@ poll of the menu-bar panel runs.
 | `ui/providers/mod.rs`, `data.rs`, `words.rs`, `picker.rs` | providers | section 10: the providers and every change to them (one entity, kept by `ReviewData`, for both windows), their states and rules in words, and the button a model is chosen with |
 | `ui/providers/page.rs`, `connections.rs`, `models.rs`, `rules.rs` | providers | Settings > AI providers |
 | `ui/sessions.rs`, `ui/drawer.rs` | tabs A | Sessions tab, background requests, before/after table, import, session sheet |
-| `ui/rules.rs`, `ui/savings.rs` | tabs B | Rules tab (modes, demotions), Savings tab (+ compact what-if) |
+| `ui/rules.rs`, `ui/savings.rs` | tabs B | Rules tab (modes, demotions), Savings tab (the proof, the tests, compact what-if); `rules.rs` has the mode buttons and the pending mode both use |
 | `ui/cache.rs`, `ui/folders.rs` | tabs C | Cache tab, Folders tab (add/re-index/remove, browse picker, graphs, prune) |
 | `ui/replay.rs`, `ui/prompts.rs`, `ui/settings.rs` | tabs D | Replay, Prompts, Settings (incl. proxy, Codex, updates, appearance) |
 | `ui/projects/mod.rs`, `page.rs`, `project.rs`, `sessions.rs`, `worktrees.rs`, `lanes.rs`, `branches.rs`, `review.rs` | projects UI | phase-2 views |
@@ -331,6 +348,25 @@ live sessions in the daemon (no new database); when per-request times are unknow
 land in the bucket of its `finished_at` (say so in a code comment). `saved` = net tokens Argus removed
 (the same quantity the status JSON reports as net tokens). The Dashboard reads this
 endpoint, twice (the chosen range and `1y`), and `status`.
+
+### `proof` in `GET status`, and two settings
+```json
+{"settings": {"working_map": "off|shadow|trial|on", "batch_reads": "off|trial|on"},
+ "proof": {"weights": {"cached": 0.1, "uncached": 1.0, "output": 8.0}, "window_days": 30,
+  "argus": {"verdict": "saves", "headline": "…", "detail": "…",
+    "treated": {"families": 214, "requests": 12840, "messages": 1190, "typical": {"cost_per_message": 88120.4}},
+    "control": {}, "effects": [{"metric": "cost_per_message", "percent": -8.1, "low": -13.0, "high": -3.0}],
+    "effects_other_weights": [], "left_out": {"short": 0, "mixed": 0, "not_random": 0, "no_count": 0},
+    "needed": 190, "detect_percent": 10},
+  "batch_reads": {},
+  "working_map": {"verdict": "off", "headline": "…", "detail": "…", "compactions": 9, "per_compaction": null,
+    "map_tokens": null, "named_share": null, "trial": null},
+  "calculated": {"window_days": 30, "net": 364400, "share": 0.0194, "share_of_all": 0.0176},
+  "calculated_today": {}}}
+```
+`batch_reads` has the shape of `argus`. `percent`, `low` and `high` are percent, negative = less with Argus; the
+shares are 0 to 1. The app reads every field as optional. Both settings are changed with `POST settings`, one key
+alone. `fixtures/status/` has a whole status for each case the Savings page has to show.
 
 ### `GET projects/<id>/review?worktree=<abs path>`
 ```json

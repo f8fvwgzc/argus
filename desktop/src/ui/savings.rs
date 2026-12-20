@@ -1,17 +1,22 @@
-//! Savings page: what broke the prompt cache, what Argus saves against held-out sessions, and the
-//! compaction what-if.
+//! Savings page: what broke the prompt cache, what Argus saves against held-out conversations, two
+//! tests of new ideas, and the compaction what-if.
 //!
 //! The numbers and the help texts are those of the web page's Savings tab
 //! (`.notes/map_web-ui.md` §4.3, `#p_savings` in `crates/argus-proxy/src/ui.html`), laid out by
 //! [`sheet`]:
 //!
 //! - **The numbers** on top are the page's five prompt-cache cards.
-//! - **Holdout**: the share held out (`POST settings {"holdout_share": Number(value) || 0}` on
-//!   Save or Enter; the field follows the daemon's value unless it has the focus), the seven
-//!   medians of both arms with the 95% interval of their difference, and the arms' notes. While
-//!   none of them is known, the card says when they appear instead.
-//! - **Prompt cache breaks**: the help note and what changed at each break. Next to it, or under
-//!   the holdout while that is short, the first requests of sessions that started with a history.
+//! - **Does Argus save?**: the daemon's verdict in its own words (`status.proof.argus`), four
+//!   metrics per conversation with and without Argus, the change in percent with its 95% interval,
+//!   and the share held out (`POST settings {"holdout_share": Number(value) || 0}` on Save or
+//!   Enter; the field follows the daemon's value unless it has the focus). A daemon without
+//!   `proof` has the seven medians of both arms and their notes instead. While no number is
+//!   known, the card has only the words.
+//! - **Tests**: the map after a compaction and reading several things in one step, each with its
+//!   modes (`POST settings {"working_map": …}` or `{"batch_reads": …}`) and its verdict. A daemon
+//!   without these settings has no such card.
+//! - **Prompt cache breaks**: the help note and what changed at each break. Next to it, or where
+//!   there is room, the first requests of sessions that started with a history.
 //! - **Sessions with a break or a cold restart**, over the whole width: their names are long.
 //! - **What if Codex compacted sooner?**: the web page shows it under the Sessions table when
 //!   there are long sessions; here it always has its own card, folded at first. Like the page it
@@ -24,7 +29,7 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight, HighlightStyle,
+    AnyElement, App, AppContext as _, Context, Div, Entity, Focusable as _, FontWeight, HighlightStyle,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, StyledText, Subscription, Task, Window, div, px,
 };
@@ -38,17 +43,28 @@ use gpui_component::{Disableable as _, IconName, Sizable as _, WindowExt as _, h
 
 use crate::api;
 use crate::api::models::{
-    CompactWhatIf, CopyTotals, Difference, Holdout, Monitor, Prefix, SessionRow, Settings, SettingsPatch, Status,
+    CompactWhatIf, CopyTotals, CostWeights, Difference, Effect, Holdout, Monitor, Prefix, Proof, Proofs, SessionRow,
+    Settings, SettingsPatch, Status,
 };
 use crate::log::info;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::cache::{self, num_cell, text_cell};
-use crate::ui::rules::{ROW, TWO_LINES, content_width, error_text, number_over};
+use crate::ui::rules::{PendingMode, ROW, TWO_LINES, content_width, error_text, mode_buttons, number_over};
 use crate::ui::sheet::{self, Col, Fact, Fit, Fitted, Pair, middle};
 use crate::ui::widgets::{self, UNKNOWN, counted, js_round, js_string, n, pct, task_name, to_fixed};
 
-/// The holdout table's metrics, in the page's order: (metric id, label).
+/// What [`Proof`] compares, in the order of the table: (metric id, label).
+pub const PROOF_METRICS: [(&str, &str); 4] = [
+    ("cost_per_message", "Cost per message"),
+    ("cost_per_request", "Cost per request"),
+    (REQUESTS_PER_MESSAGE, "Requests per message"),
+    ("output_tokens_per_request", "Tool output per request"),
+];
+/// The one metric of a few units: its values have a decimal.
+const REQUESTS_PER_MESSAGE: &str = "requests_per_message";
+
+/// The medians of a daemon without `proof`, in the page's order: (metric id, label).
 pub const METRICS: [(&str, &str); 7] = [
     ("input_tokens", "Input"),
     ("cached_input_tokens", "Cached input"),
@@ -59,9 +75,13 @@ pub const METRICS: [(&str, &str); 7] = [
     ("removed_tokens_sent", "Kept out by Argus"),
 ];
 
-/// Note of the "Holdout" card.
-pub const HOLDOUT_NOTE: &str = "Share of new conversations held out: every rule in shadow, no pack added. The two arms \
-                                measure what Argus saves without the prompt enhancer, which both have.";
+/// Note of the "Does Argus save?" card: what the share over it is.
+pub const HOLDOUT_NOTE: &str = "Share held out: this part of the new conversations goes out without Argus's shortened \
+                                outputs, packs and notes. The templates for your requests are used in both groups.";
+
+/// Note of the "Tests" card.
+pub const TESTS_NOTE: &str = "Two ideas that may save more. Measure only counts and sends nothing. Test gives the idea \
+                              to half of the cases, by a coin. Both need \"Add graph context\" in Settings.";
 
 /// Note of the "Prompt cache breaks" card.
 pub const BREAKS_NOTE: &str = "A break caused by Argus is a bug: the bytes Argus sent for an earlier item changed. A \
@@ -78,7 +98,7 @@ const AROUND_SESSIONS: f32 = 240.;
 /// A session of the what-if is at least this wide; as many stand in a row as fit.
 const WHATIF_WIDTH: f32 = 420.;
 /// What the holdout and the causes of cache breaks need next to each other.
-const HALF: f32 = 482.;
+const HALF: f32 = 520.;
 
 // ------------------------------------------------------------------------------------------
 // Data: what the page computes (pure, tested below)
@@ -95,22 +115,141 @@ pub struct HoldoutLine {
     pub interval: SharedString,
 }
 
-/// What the holdout card shows.
+/// What the "Does Argus save?" card shows.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HoldoutLines {
-    /// Seven rows.
+    /// The answer in one sentence; empty when the numbers have to speak for themselves.
+    pub headline: SharedString,
+    /// The numbers behind it, or when they appear; a paragraph each.
+    pub detail: Vec<SharedString>,
+    /// What a row is of: the name of the first column.
+    pub per: &'static str,
     pub rows: Vec<HoldoutLine>,
-    /// No value of any row is known: the card shows `waiting` in their place.
+    /// No value of any row is known: the card has no table.
     pub unknown: bool,
+    /// The detail says what the share is, so the card's own note is not shown.
+    pub explained: bool,
     /// What the rows are, for the note over them.
     pub reading: String,
-    /// When numbers appear, a paragraph each.
-    pub waiting: Vec<SharedString>,
-    /// The foot (`#holdout_note`); empty when there is nothing to say.
+    /// The foot under the table; empty when there is nothing to say.
     pub note: SharedString,
 }
 
-/// Builds the holdout table from the web page's numbers.
+/// No value of any row is known.
+fn nothing_known(rows: &[HoldoutLine]) -> bool {
+    let unknown = |r: &HoldoutLine| [&r.with_argus, &r.held_out, &r.difference].map(|v| v.as_ref() == UNKNOWN);
+    rows.iter().all(|r| unknown(r) == [true; 3])
+}
+
+/// Percent with a sign, `+3.2%`: a change, not a share.
+fn signed(percent: f64) -> String {
+    let text = to_fixed(percent, 1);
+    match text.as_str() {
+        "0.0" | "-0.0" => "0.0%".into(),
+        _ if percent > 0. => format!("+{text}%"),
+        _ => format!("{text}%"),
+    }
+}
+
+/// The verdict on Argus and its table. The verdict's words are the daemon's: the app prints them
+/// as they are, so that every place says the same.
+pub fn proof_lines(proofs: &Proofs) -> HoldoutLines {
+    let Proof {
+        headline,
+        detail,
+        treated,
+        control,
+        effects,
+        effects_other_weights,
+        ..
+    } = &proofs.argus;
+    let typical = |arm: &BTreeMap<String, Option<f64>>, metric: &str| match arm.get(metric).copied().flatten() {
+        Some(value) if metric == REQUESTS_PER_MESSAGE => to_fixed(value, 1),
+        Some(value) => n(js_round(value)),
+        None => UNKNOWN.into(),
+    };
+    let rows: Vec<HoldoutLine> = PROOF_METRICS
+        .iter()
+        .map(|(metric, label)| {
+            let effect = effects.iter().find(|effect| effect.metric == *metric);
+            let interval = effect.and_then(|e| Some(format!("{} to {}", signed(e.low?), signed(e.high?))));
+            HoldoutLine {
+                metric: SharedString::from(*label),
+                with_argus: typical(&treated.typical, metric).into(),
+                held_out: typical(&control.typical, metric).into(),
+                difference: effect
+                    .and_then(|e| e.percent)
+                    .map_or_else(|| UNKNOWN.into(), |percent| signed(percent).into()),
+                interval: interval.unwrap_or_default().into(),
+            }
+        })
+        .collect();
+    // How many conversations these are is in the daemon's detail, right above.
+    let mut reading =
+        "Typical values (geometric means); copies and sub-agents count with their conversation. Cost per \
+                       request and tool output per request count only conversations with at least 10 requests."
+            .to_string();
+    if rows.iter().any(|r| !r.interval.is_empty()) {
+        reading.push_str(
+            " The difference compares conversations on the same model, so it is not exactly that of the two values; \
+             the small line under it is its 95% interval.",
+        );
+    } else {
+        reading.push_str(" Without a difference these values prove nothing: there are too few conversations.");
+    }
+    let unknown = nothing_known(&rows);
+    let note = match unknown {
+        true => [None, None],
+        false => [cost_words(&proofs.weights), check_words(effects_other_weights)],
+    };
+    HoldoutLines {
+        headline: if headline.is_empty() {
+            NO_NUMBERS.into()
+        } else {
+            headline.clone().into()
+        },
+        detail: (!detail.is_empty())
+            .then(|| detail.clone().into())
+            .into_iter()
+            .collect(),
+        per: "Per conversation",
+        rows,
+        unknown,
+        explained: proofs.argus.verdict == "off",
+        reading,
+        note: note.into_iter().flatten().collect::<Vec<_>>().join(" ").into(),
+    }
+}
+
+/// What the table's cost is.
+fn cost_words(weights: &CostWeights) -> Option<String> {
+    (weights.uncached != 0.).then(|| {
+        format!(
+            "Cost counts an input token from the cache as {}, any other as {} and an output token as {}. It is not \
+             money.",
+            js_string(weights.cached),
+            js_string(weights.uncached),
+            js_string(weights.output)
+        )
+    })
+}
+
+/// The same two costs with other weights: a check that the answer does not hang on them.
+fn check_words(effects: &[Effect]) -> Option<String> {
+    let words: Vec<String> = [("cost_per_message", "message"), ("cost_per_request", "request")]
+        .iter()
+        .filter_map(|(metric, of)| {
+            let percent = effects.iter().find(|effect| effect.metric == *metric)?.percent?;
+            Some(format!("{} per {of}", signed(percent)))
+        })
+        .collect();
+    (!words.is_empty()).then(|| format!("With other price weights: {}.", words.join(", ")))
+}
+
+/// The headline of a card whose numbers are still to come.
+const NO_NUMBERS: &str = "No numbers yet";
+
+/// Builds the table of a daemon without `proof` from the web page's numbers.
 pub fn holdout_lines(h: &Holdout) -> HoldoutLines {
     let med = |m: &BTreeMap<String, f64>, k: &str| m.get(k).map_or_else(|| UNKNOWN.to_string(), |v| n(js_round(*v)));
     // Object.fromEntries: a later entry for the same metric wins.
@@ -130,11 +269,7 @@ pub fn holdout_lines(h: &Holdout) -> HoldoutLines {
             }
         })
         .collect();
-    let unknown = rows.iter().all(|r| {
-        [&r.with_argus, &r.held_out, &r.difference]
-            .iter()
-            .all(|v| v.as_ref() == UNKNOWN)
-    });
+    let unknown = nothing_known(&rows);
     let mut reading = format!(
         "Medians of {} with Argus and {} held out.",
         counted(h.proxy.sessions, "session"),
@@ -142,16 +277,6 @@ pub fn holdout_lines(h: &Holdout) -> HoldoutLines {
     );
     if rows.iter().any(|r| !r.interval.is_empty()) {
         reading.push_str(" The small line under a difference is its 95% interval.");
-    }
-    let mut waiting = vec![
-        "The medians of an arm appear with its first session, the difference once both arms have enough of them."
-            .into(),
-    ];
-    if h.share == 0. {
-        waiting.push(
-            "The share is 0 now, so no conversation is held out and none is measured. Save a share above 0 to start."
-                .into(),
-        );
     }
     let note = [
         h.note
@@ -166,13 +291,138 @@ pub fn holdout_lines(h: &Holdout) -> HoldoutLines {
     .flatten()
     .collect::<Vec<_>>()
     .join(" ");
+    if !unknown {
+        return HoldoutLines {
+            per: "Per session",
+            rows,
+            reading,
+            note: note.into(),
+            ..Default::default()
+        };
+    }
+    let mut waiting = vec![
+        "The medians of an arm appear with its first session, the difference once both arms have enough of them."
+            .into(),
+    ];
+    if h.share == 0. {
+        waiting.push(
+            "The share is 0 now, so no conversation is held out and none is measured. Save a share above 0 to start."
+                .into(),
+        );
+    }
+    if !note.is_empty() {
+        waiting.push(note.into());
+    }
     HoldoutLines {
+        headline: NO_NUMBERS.into(),
+        detail: waiting,
+        per: "Per session",
         rows,
         unknown,
         reading,
-        waiting,
-        note: note.into(),
+        ..Default::default()
     }
+}
+
+/// An idea that may save more, and is tested on the user's own work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Idea {
+    WorkingMap,
+    BatchReads,
+}
+
+impl Idea {
+    pub const ALL: [Self; 2] = [Self::WorkingMap, Self::BatchReads];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::WorkingMap => "Map after a compaction",
+            Self::BatchReads => "Read several things in one step",
+        }
+    }
+
+    /// What it does, in one line.
+    pub fn what(self) -> &'static str {
+        match self {
+            Self::WorkingMap => {
+                "After Codex shortens a conversation, Argus adds a small map of the files it worked on."
+            }
+            Self::BatchReads => "Argus asks Codex to read several things in one step, not one after the other.",
+        }
+    }
+
+    /// The daemon's words for its modes. [`Idea::labels`] has the user's.
+    pub fn modes(self) -> &'static [&'static str] {
+        match self {
+            Self::WorkingMap => &["off", "shadow", "trial", "on"],
+            Self::BatchReads => &["off", "trial", "on"],
+        }
+    }
+
+    pub fn labels(self) -> &'static [&'static str] {
+        match self {
+            Self::WorkingMap => &["Off", "Measure", "Test", "On"],
+            Self::BatchReads => &["Off", "Test", "On"],
+        }
+    }
+
+    /// Its mode in the settings; empty when the daemon does not have it.
+    fn mode(self, settings: &Settings) -> &str {
+        match self {
+            Self::WorkingMap => &settings.working_map,
+            Self::BatchReads => &settings.batch_reads,
+        }
+    }
+
+    /// `{"working_map": mode}` or `{"batch_reads": mode}`.
+    pub fn patch(self, mode: &str) -> SettingsPatch {
+        let mode = Some(mode.to_string());
+        match self {
+            Self::WorkingMap => SettingsPatch {
+                working_map: mode,
+                ..Default::default()
+            },
+            Self::BatchReads => SettingsPatch {
+                batch_reads: mode,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// One row of the "Tests" card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdeaLine {
+    pub idea: Idea,
+    /// The mode it is in; none for a word this app does not know.
+    pub mode: Option<&'static str>,
+    /// The daemon's verdict, in its own words; empty from one that has none.
+    pub headline: SharedString,
+    pub detail: SharedString,
+}
+
+/// The ideas the daemon has, with how they stand.
+pub fn idea_lines(status: &Status) -> Vec<IdeaLine> {
+    Idea::ALL
+        .into_iter()
+        .filter(|idea| !idea.mode(&status.settings).is_empty())
+        .map(|idea| {
+            let mode = idea.mode(&status.settings);
+            let words = status.proof.as_ref().map(|proof| match idea {
+                Idea::WorkingMap => (&proof.working_map.headline, &proof.working_map.detail),
+                Idea::BatchReads => (&proof.batch_reads.headline, &proof.batch_reads.detail),
+            });
+            let (headline, detail) = words.map_or_else(Default::default, |(headline, detail)| {
+                (headline.clone().into(), detail.clone().into())
+            });
+            IdeaLine {
+                idea,
+                mode: idea.modes().iter().copied().find(|known| *known == mode),
+                headline,
+                detail,
+            }
+        })
+        .collect()
 }
 
 /// `text` with a capital at its start: the daemon's notes have none.
@@ -427,18 +677,21 @@ pub fn whatif_body(w: &CompactWhatIf, sessions: &[SessionRow]) -> WhatIfBody {
 // Tables
 // ------------------------------------------------------------------------------------------
 
-/// Delegate of the holdout table.
+/// Delegate of the table of both arms.
 #[derive(Default)]
 pub struct HoldoutTable {
+    /// The name of the first column.
+    per: &'static str,
     rows: Vec<HoldoutLine>,
     fit: Fit,
 }
 
 impl Fitted for HoldoutTable {
     const COLS: &'static [Col] = &[
-        Col::text("metric", "Per session", 130., 1.),
+        // The longer of its two names.
+        Col::text("metric", "Per conversation", 162., 1.),
         Col::number("with_argus", "With Argus", 96.),
-        Col::number("held_out", "Held out", 90.),
+        Col::number("held_out", "Held out", 96.),
         Col::number("difference", "Difference", 148.),
     ];
 
@@ -465,7 +718,11 @@ impl TableDelegate for HoldoutTable {
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
-        sheet::column::<Self>(&self.fit, col_ix)
+        let mut column = sheet::column::<Self>(&self.fit, col_ix);
+        if col_ix == 0 {
+            column.name = self.per.into();
+        }
+        column
     }
 
     fn render_td(
@@ -752,7 +1009,11 @@ pub struct SavingsView {
     /// The snapshot the rows were built from.
     shown: Option<Arc<Status>>,
     holdout: HoldoutLines,
+    ideas: Vec<IdeaLine>,
+    /// Modes of the ideas that no snapshot shows yet.
+    pending: BTreeMap<Idea, PendingMode>,
     cards: Vec<MonitorCard>,
+    /// The share is being saved.
     saving: bool,
     whatif_open: bool,
     whatif: WhatIf,
@@ -787,6 +1048,8 @@ impl SavingsView {
             breaks,
             shown: None,
             holdout: HoldoutLines::default(),
+            ideas: Vec::new(),
+            pending: BTreeMap::new(),
             cards: Vec::new(),
             saving: false,
             whatif_open: false,
@@ -810,29 +1073,43 @@ impl SavingsView {
         if same {
             return;
         }
+        self.pending.retain(|_, pending| pending.lasts(&status));
         self.shown = status.clone();
         let Some(status) = status else {
             cx.notify();
             return;
         };
-        self.holdout = holdout_lines(&status.holdout);
+        self.holdout = match &status.proof {
+            Some(proofs) => proof_lines(proofs),
+            None => holdout_lines(&status.holdout),
+        };
+        self.ideas = idea_lines(&status);
         self.cards = monitor_cards(&status.monitor);
         let rows = break_lines(&status.prefix);
+        let (with_argus, held_out, differences) = match &status.proof {
+            Some(Proofs { argus, .. }) => (argus.treated.families, argus.control.families, argus.effects.len()),
+            None => {
+                let h = &status.holdout;
+                (h.proxy.sessions, h.holdout.sessions, h.differences.len())
+            }
+        };
         let counts = (
-            status.holdout.proxy.sessions,
-            status.holdout.holdout.sessions,
-            status.holdout.differences.len(),
+            with_argus,
+            held_out,
+            differences,
             rows.len(),
             status.prefix.conversations.len(),
         );
         if self.logged != Some(counts) {
             info!(
-                "savings tab: holdout {} rows ({} / {} sessions, {} differences), {} cache numbers, {} break rows of \
-                 {} conversations, share {}",
+                "savings tab: verdict {:?}, {} rows ({} / {} held out, {} differences), {} tests, {} cache numbers, \
+                 {} break rows of {} conversations, share {}",
+                status.proof.as_ref().map(|proofs| proofs.argus.verdict.as_str()),
                 self.holdout.rows.len(),
                 counts.0,
                 counts.1,
                 counts.2,
+                self.ideas.len(),
                 self.cards.len(),
                 counts.3,
                 counts.4,
@@ -840,8 +1117,12 @@ impl SavingsView {
             );
             self.logged = Some(counts);
         }
-        let arms = self.holdout.rows.clone();
+        let (arms, per) = (self.holdout.rows.clone(), self.holdout.per);
         self.arms.update(cx, |table, cx| {
+            if table.delegate().per != per {
+                table.delegate_mut().per = per;
+                table.refresh(cx);
+            }
             if table.delegate().rows != arms {
                 table.delegate_mut().rows = arms;
                 cx.notify();
@@ -868,9 +1149,71 @@ impl SavingsView {
         cx.notify();
     }
 
+    /// True while a write is in flight: two at once could lose one of them, as on the Rules page.
+    fn busy(&self) -> bool {
+        self.saving || self.pending.values().any(PendingMode::in_flight)
+    }
+
+    /// `POST settings {"working_map": mode}` or `{"batch_reads": mode}`. The new mode shows at once;
+    /// when the daemon did not take it, its own shows again.
+    fn set_idea(&mut self, line: &IdeaLine, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let idea = line.idea;
+        if self.busy() || self.shown_mode(line) == Some(mode) {
+            return;
+        }
+        self.pending.insert(idea, PendingMode::new(mode));
+        cx.notify();
+        let patch = idea.patch(mode);
+        let task = self
+            .state
+            .read(cx)
+            .call(cx, move |client| client.post::<Settings>(api::SETTINGS, &patch));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                let label = |mode: &str| {
+                    let known = idea.modes().iter().position(|known| *known == mode);
+                    known.map_or(UNKNOWN, |ix| idea.labels()[ix])
+                };
+                match result {
+                    Ok(saved) if idea.mode(&saved) == mode => {
+                        let seen = this.shown.clone();
+                        if let Some(pending) = this.pending.get_mut(&idea) {
+                            pending.done(seen);
+                        }
+                        window
+                            .push_notification(Notification::success(format!("{}: {}.", idea.name(), label(mode))), cx);
+                    }
+                    Ok(saved) => {
+                        this.pending.remove(&idea);
+                        let text = format!("It stays on {}.", label(idea.mode(&saved)));
+                        window.push_notification(Notification::error(text).title("The test was not changed"), cx);
+                    }
+                    Err(error) => {
+                        this.pending.remove(&idea);
+                        info!("changing a test failed: {error:?}");
+                        window.push_notification(
+                            Notification::error(error_text(&error)).title("The test was not changed"),
+                            cx,
+                        );
+                    }
+                }
+                this.state.update(cx, |s, cx| s.refresh(cx));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The mode an idea shows: a change in progress wins over the snapshot.
+    fn shown_mode(&self, line: &IdeaLine) -> Option<&'static str> {
+        self.pending.get(&line.idea).map(|p| p.mode).or(line.mode)
+    }
+
     /// `POST settings {"holdout_share": Number(value) || 0}`.
     fn save_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.busy() {
             return;
         }
         let value = parse_share(&self.share.read(cx).value());
@@ -954,9 +1297,9 @@ impl SavingsView {
         }));
     }
 
-    /// The holdout's numbers, or when they appear.
+    /// What Argus saves: the answer, the numbers behind it, and the share held out.
     fn holdout_pane(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let saving = self.saving;
+        let (saving, busy) = (self.saving, self.busy());
         let right = h_flex()
             .flex_none()
             .gap(theme::SM)
@@ -968,43 +1311,29 @@ impl SavingsView {
                     .label("Save")
                     .xsmall()
                     .loading(saving)
-                    .disabled(saving)
+                    .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| this.save_share(window, cx))),
             )
             .into_any_element();
         let HoldoutLines {
+            headline,
+            detail,
             unknown,
+            explained,
             reading,
-            waiting,
             note,
             ..
         } = &self.holdout;
         let pane = widgets::pane(p)
             .w_full()
             .flex_none()
-            .child(widgets::section_header("Holdout", Some(right), p));
+            .child(widgets::section_header("Does Argus save?", Some(right), p))
+            .when(!headline.is_empty(), |pane| {
+                pane.child(verdict(headline, detail, p).px(theme::LG).pb(theme::MD))
+            });
         if *unknown {
-            let words = waiting.iter().chain((!note.is_empty()).then_some(note));
             return pane
-                .child(cache::note(HOLDOUT_NOTE, p))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .flex_none()
-                        .px(theme::LG)
-                        .pb(theme::LG)
-                        .gap(theme::SM)
-                        .text_size(theme::CAPTION)
-                        .text_color(p.dim)
-                        .child(
-                            div()
-                                .text_size(theme::MESSAGE)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.ink)
-                                .child("No numbers yet"),
-                        )
-                        .children(words.map(|text| div().child(text.clone()))),
-                )
+                .when(!explained, |pane| pane.child(cache::note(HOLDOUT_NOTE, p)))
                 .into_any_element();
         }
         pane.child(cache::note(format!("{HOLDOUT_NOTE} {reading}"), p))
@@ -1023,6 +1352,74 @@ impl SavingsView {
                 )
             })
             .into_any_element()
+    }
+
+    /// The ideas that are tested, each with its modes and how it stands.
+    fn ideas_pane(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.ideas.is_empty() {
+            return None;
+        }
+        let busy = self.busy();
+        let rows = self.ideas.iter().enumerate().map(|(ix, line)| {
+            let (view, changed, modes) = (cx.weak_entity(), line.clone(), line.idea.modes());
+            let shown = self.shown_mode(line);
+            let buttons = mode_buttons(
+                ("idea-mode", ix),
+                line.idea.labels(),
+                modes.iter().position(|mode| shown == Some(*mode)),
+                busy,
+                self.pending.get(&line.idea).is_some_and(PendingMode::in_flight),
+                p,
+                move |ix, window, cx| {
+                    view.update(cx, |this, cx| this.set_idea(&changed, modes[ix], window, cx))
+                        .ok();
+                },
+            );
+            let words = std::slice::from_ref(&line.detail);
+            v_flex()
+                .w_full()
+                .flex_none()
+                .gap(theme::SM)
+                .px(theme::LG)
+                .py(theme::MD)
+                .border_t_1()
+                .border_color(p.hairline)
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(2.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(theme::MD)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(theme::BODY)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(line.idea.name()),
+                                )
+                                .child(div().flex_none().child(buttons)),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::CAPTION)
+                                .text_color(p.dim)
+                                .child(line.idea.what()),
+                        ),
+                )
+                .when(!line.headline.is_empty(), |row| {
+                    row.child(verdict(&line.headline, words, p))
+                })
+        });
+        let pane = widgets::pane(p)
+            .w_full()
+            .flex_none()
+            .child(widgets::section_header("Tests", None, p))
+            .child(cache::note(TESTS_NOTE, p))
+            .children(rows);
+        Some(pane.into_any_element())
     }
 
     /// Height of the holdout's rows: two lines once there is an interval.
@@ -1179,6 +1576,26 @@ fn whatif_block(block: &WhatIfBlock, p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
+/// What is known in one sentence, and the quiet words behind it, a paragraph each.
+fn verdict(headline: &SharedString, detail: &[SharedString], p: &Palette) -> Div {
+    let detail = detail.iter().filter(|text| !text.is_empty());
+    v_flex()
+        .w_full()
+        .flex_none()
+        .max_w(theme::READING_WIDTH)
+        .gap(theme::XS)
+        .text_size(theme::CAPTION)
+        .text_color(p.dim)
+        .child(
+            div()
+                .text_size(theme::MESSAGE)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.ink)
+                .child(headline.clone()),
+        )
+        .children(detail.map(|text| div().child(text.clone())))
+}
+
 /// Cards under each other: one half of a [`Pair`].
 fn column(cards: impl IntoIterator<Item = AnyElement>) -> AnyElement {
     v_flex().w_full().gap(theme::LG).children(cards).into_any_element()
@@ -1212,12 +1629,21 @@ impl Render for SavingsView {
             }
         });
         let facts = sheet::facts(facts.collect(), &p);
-        let (mut left, mut right) = (vec![self.holdout_pane(&p, cx)], vec![self.causes_pane(&p, cx)]);
-        // The holdout is the short card until it has numbers, then the tall one: the third card
-        // goes where the room is.
-        let third = self.starts_pane(&p, cx);
-        let room = if self.holdout.unknown { &mut left } else { &mut right };
-        room.extend(third);
+        let (holdout, causes) = (self.holdout_pane(&p, cx), self.causes_pane(&p, cx));
+        let starts = self.starts_pane(&p, cx);
+        // Next to each other, both sides end at about the same height: the first card is the tall
+        // one once it has numbers. Under each other, the tests follow what they are about.
+        let (left, right) = match (self.ideas_pane(&p, cx), self.holdout.unknown) {
+            (Some(ideas), false) if pair.beside() => {
+                (vec![holdout].into_iter().chain(starts).collect(), vec![ideas, causes])
+            }
+            (Some(ideas), _) => (vec![holdout, ideas], vec![causes].into_iter().chain(starts).collect()),
+            (None, true) => (vec![holdout].into_iter().chain(starts).collect(), vec![causes]),
+            (None, false) => (
+                vec![holdout],
+                vec![causes].into_iter().chain(starts).collect::<Vec<_>>(),
+            ),
+        };
         sheet::sheet(
             "savings-page",
             [
@@ -1237,6 +1663,198 @@ mod tests {
         Arm, BreakCause, Candidate, CauseCount, Copies, ErrorPct, PrefixConversation, Run, WhatIfAnalysis,
     };
     use crate::ui::rules::tests::assert_fits;
+
+    /// The status of `fixtures/status/<name>.json`.
+    macro_rules! status {
+        ($name:literal) => {
+            crate::api::models::from_value::<Status>(
+                &serde_json::from_str(include_str!(concat!("../../fixtures/status/", $name, ".json"))).unwrap(),
+            )
+        };
+    }
+
+    fn cells(line: &HoldoutLine) -> [&str; 5] {
+        [
+            &line.metric,
+            &line.with_argus,
+            &line.held_out,
+            &line.difference,
+            &line.interval,
+        ]
+        .map(|text| text.as_ref())
+    }
+
+    #[test]
+    fn a_daemon_without_a_proof_has_the_old_table_and_no_tests() {
+        let status = status!("no-proof");
+        assert!(status.proof.is_none());
+        assert!(idea_lines(&status).is_empty());
+        let lines = holdout_lines(&status.holdout);
+        assert_eq!((lines.per, lines.rows.len(), lines.unknown), ("Per session", 7, false));
+        assert_eq!(lines.headline, "", "the table speaks for itself");
+        assert_eq!(
+            cells(&lines.rows[0]),
+            ["Input", "48,211", "51,020", "-2,809", "-5,200 to -311"]
+        );
+    }
+
+    #[test]
+    fn nobody_held_out_is_said_in_words_without_an_empty_table() {
+        let status = status!("proof-off");
+        let lines = proof_lines(status.proof.as_ref().unwrap());
+        assert!(lines.unknown);
+        assert_eq!(lines.headline, "Not measured: no conversation is held out.");
+        assert_eq!(lines.detail.len(), 1);
+        assert_eq!(lines.note, "", "what cost is belongs to a table");
+        assert!(
+            lines.explained && lines.detail[0].contains("share held out"),
+            "said once, by the daemon"
+        );
+        let ideas = idea_lines(&status);
+        assert_eq!(
+            ideas.iter().map(|line| (line.idea, line.mode)).collect::<Vec<_>>(),
+            [(Idea::WorkingMap, Some("off")), (Idea::BatchReads, Some("off"))]
+        );
+        // A proof that says nothing, from a daemon in the middle of a change.
+        let empty = proof_lines(&Proofs::default());
+        assert_eq!((empty.headline.as_ref(), empty.detail.len()), (NO_NUMBERS, 0));
+        assert!(!empty.explained);
+    }
+
+    #[test]
+    fn typical_values_are_shown_before_there_is_a_difference() {
+        let status = status!("proof-not-enough");
+        let lines = proof_lines(status.proof.as_ref().unwrap());
+        assert!(!lines.unknown);
+        assert_eq!(lines.headline, "Not proven yet: 42 of about 225 conversations.");
+        assert_eq!(
+            lines.rows.iter().map(cells).collect::<Vec<_>>(),
+            [
+                ["Cost per message", "91,241", "96,110", "\u{2013}", ""],
+                ["Cost per request", "9,312", "9,605", "\u{2013}", ""],
+                ["Requests per message", "9.8", "10.2", "\u{2013}", ""],
+                ["Tool output per request", "1,204", "1,311", "\u{2013}", ""],
+            ]
+        );
+        assert!(
+            !lines.reading.contains("interval"),
+            "there is none to explain: {}",
+            lines.reading
+        );
+        assert!(!lines.note.contains("other price weights"), "{}", lines.note);
+        assert!(!lines.explained);
+        assert!(lines.reading.contains("prove nothing"), "{}", lines.reading);
+    }
+
+    #[test]
+    fn the_share_s_note_says_what_a_held_out_conversation_still_gets() {
+        assert!(HOLDOUT_NOTE.starts_with("Share held out: "), "the setting has one name");
+        assert!(HOLDOUT_NOTE.contains("templates for your requests are used in both groups"));
+    }
+
+    #[test]
+    fn a_blocked_test_says_why_and_keeps_its_mode() {
+        let status = status!("tests-blocked");
+        let ideas = idea_lines(&status);
+        assert_eq!(
+            ideas.iter().map(|line| line.mode).collect::<Vec<_>>(),
+            [Some("trial"), Some("on")],
+            "the modes stay what was chosen, and can be changed"
+        );
+        let proof = status.proof.as_ref().unwrap();
+        for (line, verdict) in ideas
+            .iter()
+            .zip([&proof.working_map.verdict, &proof.batch_reads.verdict])
+        {
+            assert_eq!(verdict, "blocked");
+            assert!(line.headline.contains("Add graph context"), "{}", line.headline);
+        }
+    }
+
+    #[test]
+    fn a_saving_has_its_interval_and_the_daemon_s_own_words() {
+        let status = status!("proof-saves");
+        let lines = proof_lines(status.proof.as_ref().unwrap());
+        assert_eq!(
+            lines.headline,
+            "Argus saves 8.1% per message you type (between 3.0% and 13.0%)."
+        );
+        assert_eq!(lines.per, "Per conversation");
+        assert_eq!(
+            lines.rows.iter().map(|line| cells(line)[3]).collect::<Vec<_>>(),
+            ["-8.1%", "-6.2%", "-2.0%", "-10.0%"]
+        );
+        assert_eq!(lines.rows[0].interval, "-13.0% to -3.0%");
+        assert_eq!(lines.rows[2].interval, "-9.4% to +6.1%");
+        assert!(
+            lines.reading.contains("not exactly that of the two values") && !lines.reading.contains("prove nothing"),
+            "{}",
+            lines.reading
+        );
+        assert!(
+            lines.reading.contains("only conversations with at least 10 requests"),
+            "{}",
+            lines.reading
+        );
+        assert!(lines.detail[0].starts_with("214 conversations with Argus against 31 held out"));
+        assert_eq!(
+            lines.note,
+            "Cost counts an input token from the cache as 0.1, any other as 1 and an output token as 8. It is not \
+             money. With other price weights: -7.4% per message, -5.8% per request."
+        );
+        let ideas = idea_lines(&status);
+        assert_eq!((ideas[0].mode, ideas[1].mode), (Some("shadow"), Some("trial")));
+        assert_eq!(ideas[1].headline, "Not proven yet: 14 of about 130 conversations.");
+    }
+
+    #[test]
+    fn an_interval_around_zero_shows_both_of_its_signs() {
+        let status = status!("proof-unclear");
+        let lines = proof_lines(status.proof.as_ref().unwrap());
+        assert_eq!(status.proof.as_ref().unwrap().argus.verdict, "unclear");
+        assert_eq!(cells(&lines.rows[0])[3..], ["-1.7%", "-9.2% to +6.4%"]);
+        assert_eq!(cells(&lines.rows[2])[3..], ["0.0%", "-7.4% to +8.1%"], "not -0.0%");
+        assert_eq!(cells(&lines.rows[3])[3..], ["+0.7%", "-6.0% to +7.9%"]);
+    }
+
+    #[test]
+    fn a_test_of_the_map_says_what_its_numbers_mean() {
+        let status = status!("map-trial");
+        let map = &status.proof.as_ref().unwrap().working_map;
+        let trial = map.trial.as_ref().unwrap();
+        assert_eq!((trial.with.windows, trial.without.windows), (14, 13));
+        assert_eq!(trial.effects[1].difference, Some(-4210.5));
+        assert_eq!(map.per_compaction.as_ref().unwrap().search_calls, Some(2.6));
+        let ideas = idea_lines(&status);
+        assert_eq!((ideas[0].idea, ideas[0].mode), (Idea::WorkingMap, Some("trial")));
+        assert_eq!(ideas[0].headline.as_ref(), map.headline);
+        assert!(ideas[0].detail.contains("not about cost as a whole"));
+    }
+
+    #[test]
+    fn a_mode_is_sent_alone_and_in_the_daemon_s_words() {
+        for idea in Idea::ALL {
+            assert_eq!(idea.modes().len(), idea.labels().len(), "{idea:?}");
+        }
+        let sent = |idea: Idea, label: &str| {
+            let ix = idea.labels().iter().position(|known| *known == label).unwrap();
+            serde_json::to_string(&idea.patch(idea.modes()[ix])).unwrap()
+        };
+        assert_eq!(sent(Idea::WorkingMap, "Measure"), r#"{"working_map":"shadow"}"#);
+        assert_eq!(sent(Idea::WorkingMap, "Test"), r#"{"working_map":"trial"}"#);
+        assert_eq!(sent(Idea::BatchReads, "Test"), r#"{"batch_reads":"trial"}"#);
+        // A word of a newer daemon selects nothing, and is not shown as "Off".
+        let mut status = status!("map-trial");
+        status.settings.working_map = "half".into();
+        assert_eq!(idea_lines(&status)[0].mode, None);
+        // The settings can be there before the verdicts are.
+        status.proof = None;
+        assert!(
+            idea_lines(&status)
+                .iter()
+                .all(|line| line.headline.is_empty() && line.detail.is_empty())
+        );
+    }
 
     #[test]
     fn holdout_matches_the_page() {
@@ -1287,6 +1905,7 @@ mod tests {
         );
 
         assert_eq!(holdout_lines(&Holdout::default()).note, "");
+        assert_eq!(holdout_lines(&Holdout::default()).detail.len(), 2, "no note to add");
     }
 
     #[test]
@@ -1297,14 +1916,15 @@ mod tests {
         };
         let empty = holdout_lines(&h);
         assert!(empty.unknown);
+        assert_eq!(empty.headline, NO_NUMBERS);
+        assert_eq!(empty.detail.len(), 3);
+        assert!(empty.detail[1].contains("The share is 0 now"));
         assert_eq!(
-            empty.note,
+            empty.detail[2],
             "Not enough sessions: each arm needs 30 sessions of the last 30 days."
         );
-        assert_eq!(empty.waiting.len(), 2);
-        assert!(empty.waiting[1].contains("The share is 0 now"));
         h.share = 0.1;
-        assert_eq!(holdout_lines(&h).waiting.len(), 1, "sessions are being held out");
+        assert_eq!(holdout_lines(&h).detail.len(), 2, "sessions are being held out");
         // One median is enough to show the table, without words about intervals it does not have.
         h.proxy.sessions = 1;
         h.proxy.medians.insert("requests".into(), 4.);
@@ -1438,6 +2058,14 @@ mod tests {
 
     #[test]
     fn the_columns_fit_the_page() {
+        // The longest metric takes 142 px next to its padding: it is not cut where two cards
+        // only just stand next to each other.
+        let names = PROOF_METRICS.iter().chain(&METRICS).map(|(_, name)| name.len());
+        assert_eq!(names.max(), Some("Tool output per request".len()));
+        assert!(HoldoutTable::COLS[0].width >= 142. + 20.);
+        // Both groups have the same room, and 13,129,048 (71 px) is not cut in either.
+        assert_eq!(HoldoutTable::COLS[1].width, HoldoutTable::COLS[2].width);
+        assert!(HoldoutTable::COLS[2].width >= 71. + 20.);
         // The narrowest card of a pair, and the page in the smallest window.
         assert_fits(HoldoutTable::COLS, HALF);
         assert_fits(Causes::COLS, HALF);

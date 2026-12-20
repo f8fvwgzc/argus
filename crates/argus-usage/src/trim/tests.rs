@@ -361,3 +361,14 @@ fn rereads_ignore_reads_without_a_compaction_and_reads_after_the_window() {
     let x = rereads(&late.timeline());
     assert_eq!((x.compactions, x.outputs), (1, 0));
 }
+
+#[test]
+fn rereads_take_a_compaction_written_as_a_line_and_as_an_event_for_one() {
+    let mut r = Rollout::new("sess-twice");
+    r.turn().exec("cat a.rs", 3_000).req(60_000, 0, 100);
+    r.compacted();
+    r.push(json!({ "type": "event_msg", "payload": { "type": "context_compacted" } }));
+    r.turn().exec("cat a.rs", 3_000).req(20_000, 0, 100);
+    let x = rereads(&r.timeline());
+    assert_eq!((x.compactions, x.outputs, x.tokens), (1, 1, 3_000));
+}

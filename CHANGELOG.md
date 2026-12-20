@@ -1,5 +1,59 @@
 # Changelog
 
+## Unreleased
+
+Argus can now say whether it saves on your own conversations, and can test two ideas that may
+save more. Nothing new is sent to the model by default: you start a test yourself. No saving
+of either idea is measured yet.
+
+- **Does Argus save?** (the page's Savings tab, `argus report`, `proof` in the status JSON)
+  compares the conversations with Argus with the held-out ones: cost per message you type, cost
+  per request, requests per message and tool output per request, each difference with its 95%
+  interval, and one sentence that says what is proven and what is not. A conversation counts
+  once with its copies and sub-agents, and only against conversations on the same model that
+  started under the same share held out. Short conversations count too; only the two numbers per
+  request need at least 10 requests. Before there are 10 conversations in each group it gives no
+  difference, and when it can tell, it says about how many are needed. Conversations recorded by
+  0.1.0 or older are left out: they do not say which sub-agents belong together. It replaces the
+  medians per session on the page; the status still has `holdout` for older apps.
+- The setting behind it is called "Share held out" everywhere (`holdout_share`, as before). A
+  held-out conversation goes out without Argus's shortened outputs, packs and notes. The templates
+  for your requests are used in both groups.
+- The same card says what Argus removed and added in the last 30 days, weighed as the provider
+  bills cached and other tokens. That is calculated, not measured, and the card says what it
+  leaves out.
+- **The templates for your requests are counted.** Argus puts what you type into a template, and
+  those tokens were in no number before. They are now in what Argus added: per session, in the
+  totals, in the calculated saving and in the app. So a net number can be lower than before, and
+  it is the more honest one. Conversations that an older version recorded or began do not count
+  them all. As long as there is one of these in the last 30 days, the page, the report and the app
+  say how many, and that the real saving is smaller. The card "Packs sent" is now "Added to
+  requests".
+- **Map after a compaction** (`working_map`, "Measure" by default). After Codex shortens a
+  conversation, Argus counts which files Codex reads again and what it searches for in the next
+  20 requests. With "Test", half of the compactions get a map of the files worked on before (at
+  most 10 files and 500 tokens, from the graph, no file contents) right behind Codex's
+  summary, and the page compares the two halves. The map saves only when it spares more tokens than
+  it adds itself. With "Measure" the map is built and counted and nothing is sent.
+- **Read several things in one step** (`batch_reads`, off by default). With "Test", half of the
+  new conversations get one line after the first message that asks Codex to put related reads
+  into one step. It is the same idea as the line of `argus init --batch`, in other words, and a
+  conversation that has that one gets no second.
+- Both notes are decided once, go out with the same bytes on every later request, also after a
+  restart of the daemon, and are never sent to a held-out conversation, to one of Codex's
+  background requests, or with "Add graph context" off. A test that is chosen while that setting
+  is off says that nothing is sent.
+- `argus usage compact-whatif` and the block on the page count what Codex reads again after a
+  compaction, as each session itself shows it (`--rework-tokens` sets a number instead), look at
+  sessions from 60,000 input tokens per request on average (before: 150,000), and try a limit of
+  120,000 too. `argus usage trim-whatif` looks at the same sessions. The page shows the block as
+  soon as there is such a session.
+- The app's panel says "Saved in today's sessions": a session counts whole, also with what it
+  saved on the days before. A long number in a row of numbers, such as "Tokens not cached", is no
+  longer cut in a small window.
+- Going back to 0.1.0 is possible, and costs one cache miss for each open conversation that has a
+  note (a map or the line): 0.1.0 does not know the note and sends the conversation without it.
+
 ## v0.1.0 (2026-12-19)
 
 lge (token-reasoner, the Local Graph Intelligence Engine) is now **Argus**. The command

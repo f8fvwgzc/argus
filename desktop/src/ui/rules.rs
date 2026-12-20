@@ -15,8 +15,8 @@
 //! One write is in flight at a time; each ends with a toast and a status refresh. Both tables are
 //! `DataTable`s laid out by [`sheet`]; the rules are always all shown.
 //!
-//! [`content_width`], [`data_table`], the row heights and [`error_text`] are shared with the other
-//! pages.
+//! [`content_width`], [`data_table`], the row heights, [`mode_buttons`], [`PendingMode`] and
+//! [`error_text`] are shared with the other pages.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -24,9 +24,9 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, HighlightStyle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledText, Subscription, WeakEntity, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, FontWeight, HighlightStyle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, WeakEntity, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonGroup};
 use gpui_component::notification::Notification;
@@ -313,6 +313,38 @@ pub(crate) fn data_table<D: TableDelegate>(state: &Entity<TableState<D>>, row: P
         .with_size(Size::Size(row))
 }
 
+/// The modes of something as small buttons next to each other, the chosen one in the accent
+/// colour. `busy`: a write is under way, so none can be pressed; `saving`: it is this one's.
+pub(crate) fn mode_buttons(
+    id: impl Into<ElementId>,
+    labels: &'static [&'static str],
+    selected: Option<usize>,
+    busy: bool,
+    saving: bool,
+    p: &Palette,
+    on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    ButtonGroup::new(id)
+        .xsmall()
+        .outline()
+        .disabled(busy)
+        .children(labels.iter().enumerate().map(|(ix, label)| {
+            let selected = selected == Some(ix);
+            Button::new(*label)
+                .label(*label)
+                .selected(selected)
+                .text_color(if selected { p.accent } else { p.dim })
+                .when(selected, |button| button.bg(p.accent_soft))
+                .loading(saving && selected)
+        }))
+        .on_click(move |clicked: &Vec<usize>, window, cx| {
+            if let Some(ix) = clicked.first().copied().filter(|ix| *ix < labels.len()) {
+                on_pick(ix, window, cx);
+            }
+        })
+        .into_any_element()
+}
+
 // ------------------------------------------------------------------------------------------
 // Tables
 // ------------------------------------------------------------------------------------------
@@ -366,27 +398,18 @@ impl Fitted for RuleTable {
 impl RuleTable {
     fn mode_control(&self, row_ix: usize, row: &RuleLine, p: &Palette) -> AnyElement {
         let (view, id, modes) = (self.view.clone(), row.id.clone(), row.modes);
-        let saving = self.saving.as_ref() == Some(&row.id);
-        ButtonGroup::new(("rule-mode", row_ix))
-            .xsmall()
-            .outline()
-            .disabled(self.busy)
-            .children(modes.iter().map(|mode| {
-                let selected = row.selected == Some(*mode);
-                Button::new(*mode)
-                    .label(*mode)
-                    .selected(selected)
-                    .text_color(if selected { p.accent } else { p.dim })
-                    .when(selected, |button| button.bg(p.accent_soft))
-                    .loading(saving && selected)
-            }))
-            .on_click(move |clicked: &Vec<usize>, window, cx| {
-                if let Some(mode) = clicked.first().and_then(|ix| modes.get(*ix)).copied() {
-                    view.update(cx, |this, cx| this.set_mode(id.clone(), mode, window, cx))
-                        .ok();
-                }
-            })
-            .into_any_element()
+        mode_buttons(
+            ("rule-mode", row_ix),
+            modes,
+            modes.iter().position(|mode| row.selected == Some(*mode)),
+            self.busy,
+            self.saving.as_ref() == Some(&row.id),
+            p,
+            move |ix, window, cx| {
+                view.update(cx, |this, cx| this.set_mode(id.clone(), modes[ix], window, cx))
+                    .ok();
+            },
+        )
     }
 }
 
@@ -613,10 +636,41 @@ enum Phase {
     Done(Option<Arc<Status>>),
 }
 
+/// A mode the user just chose, shown until a snapshot carries it.
 #[derive(Debug, Clone)]
-struct PendingMode {
-    mode: &'static str,
+pub(crate) struct PendingMode {
+    pub(crate) mode: &'static str,
     phase: Phase,
+}
+
+impl PendingMode {
+    /// The change starts.
+    pub(crate) fn new(mode: &'static str) -> Self {
+        Self {
+            mode,
+            phase: Phase::InFlight,
+        }
+    }
+
+    pub(crate) fn in_flight(&self) -> bool {
+        matches!(self.phase, Phase::InFlight)
+    }
+
+    /// The daemon has stored it, while this snapshot was shown.
+    pub(crate) fn done(&mut self, shown: Option<Arc<Status>>) {
+        self.phase = Phase::Done(shown);
+    }
+
+    /// A finished change is dropped once a newer snapshot shows the daemon's own value.
+    pub(crate) fn lasts(&self, now: &Option<Arc<Status>>) -> bool {
+        match &self.phase {
+            Phase::InFlight => true,
+            Phase::Done(seen) => match (seen, now) {
+                (Some(seen), Some(now)) => Arc::ptr_eq(seen, now),
+                _ => false,
+            },
+        }
+    }
 }
 
 /// Rules view.
@@ -680,14 +734,7 @@ impl RulesView {
         if same {
             return;
         }
-        // A finished change is dropped once a newer snapshot shows the daemon's own value.
-        self.pending.retain(|_, pending| match &pending.phase {
-            Phase::InFlight => true,
-            Phase::Done(seen) => match (seen, &status) {
-                (Some(seen), Some(now)) => Arc::ptr_eq(seen, now),
-                _ => false,
-            },
-        });
+        self.pending.retain(|_, pending| pending.lasts(&status));
         self.shown = status.clone();
         let Some(status) = status else {
             cx.notify();
@@ -737,8 +784,7 @@ impl RulesView {
                 ..line.clone()
             })
             .collect();
-        let in_flight = |pending: &PendingMode| matches!(pending.phase, Phase::InFlight);
-        let saving = self.pending.iter().find(|(_, pending)| in_flight(pending));
+        let saving = self.pending.iter().find(|(_, pending)| pending.in_flight());
         let saving = saving.map(|(id, _)| id.clone());
         let busy = self.busy();
         self.rules.update(cx, |table, cx| {
@@ -755,7 +801,7 @@ impl RulesView {
     /// True while a write is in flight (writes are serialised: two concurrent `POST settings`
     /// can lose one of them, `.notes/map_api.md` §3).
     fn busy(&self) -> bool {
-        self.enabling.is_some() || self.pending.values().any(|p| matches!(p.phase, Phase::InFlight))
+        self.enabling.is_some() || self.pending.values().any(PendingMode::in_flight)
     }
 
     /// The mode a rule shows: a change in progress wins over the snapshot.
@@ -776,13 +822,7 @@ impl RulesView {
         if current == Some(mode) {
             return; // a <select> fires no change when the same option is picked
         }
-        self.pending.insert(
-            id.clone(),
-            PendingMode {
-                mode,
-                phase: Phase::InFlight,
-            },
-        );
+        self.pending.insert(id.clone(), PendingMode::new(mode));
         self.show_rules(cx);
         cx.notify();
         let patch = SettingsPatch {
@@ -800,7 +840,7 @@ impl RulesView {
                     Ok(_) => {
                         let seen = this.shown.clone();
                         if let Some(pending) = this.pending.get_mut(&id) {
-                            pending.phase = Phase::Done(seen);
+                            pending.done(seen);
                         }
                         window.push_notification(
                             Notification::success(format!("{id} now runs {}.", mode_phrase(mode))),

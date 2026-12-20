@@ -1,6 +1,6 @@
 //! The menu-bar panel: a 360 px `WindowKind::PopUp` (a non-activating `NSPanel`) right under
 //! the status item, like JetBrains Toolbox. It shows the proxy pill with Start/Stop, the
-//! tokens kept out of requests today, the most recent projects with state dots, "Open Argus",
+//! net tokens kept out of requests today, the most recent projects with state dots, "Open Argus",
 //! the update badge and a "…" menu with Quit. It closes when it loses focus.
 //!
 //! Positioning: gpui places a window by its top-left corner relative to the top-left of the
@@ -20,6 +20,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::DropdownMenu as _;
 use gpui_component::{Disableable as _, Root, Sizable as _, h_flex, v_flex};
 
+use crate::api::models::SessionRow;
 use crate::app::{OpenArgus, OpenSettings, Quit};
 use crate::cli::DaemonAction;
 use crate::log::{debug, info};
@@ -93,6 +94,24 @@ pub fn bounds_for(anchor: Anchor, display_width: Option<f32>) -> Bounds<gpui::Pi
     Bounds {
         origin: point(px(x), px(anchor.bottom + GAP)),
         size: size(px(WIDTH), px(HEIGHT)),
+    }
+}
+
+/// What Argus kept out of the requests of sessions, less what it added to them, and how many
+/// sessions there are. The net can be below 0, and is then no saving.
+fn net_saved<'a>(sessions: impl Iterator<Item = &'a SessionRow>) -> (i64, i64) {
+    sessions.fold((0, 0), |(net, count), row| {
+        (net + row.removed_tokens_sent - row.added_tokens_sent, count + 1)
+    })
+}
+
+/// The net in words: the value and its label. A session counts whole, with the days before today
+/// too, and the label says so.
+fn saved_words(net: i64) -> (String, &'static str) {
+    if net < 0 {
+        (style::compact(-net), "Added in today's sessions")
+    } else {
+        (style::compact(net), "Saved in today's sessions")
     }
 }
 
@@ -237,23 +256,19 @@ impl PanelView {
         let p = theme::palette(cx);
         let state = self.state.read(cx);
         let today = widgets::local_day(widgets::unix_now());
-        let (kept, sessions) = state.status.as_ref().map_or((0, 0), |s| {
-            s.foreground_sessions()
-                .filter(|row| {
-                    let at = if row.finished_at > 0 {
-                        row.finished_at
-                    } else {
-                        row.started_at
-                    };
-                    at > 0 && widgets::local_day(at) == today
-                })
-                .fold((0i64, 0i64), |(kept, n), row| {
-                    (kept + row.removed_tokens_sent.max(0), n + 1)
-                })
+        let (net, sessions) = state.status.as_ref().map_or((0, 0), |s| {
+            net_saved(s.foreground_sessions().filter(|row| {
+                let at = if row.finished_at > 0 {
+                    row.finished_at
+                } else {
+                    row.started_at
+                };
+                at > 0 && widgets::local_day(at) == today
+            }))
         });
-        let kept = match &state.status {
-            Some(_) => style::compact(kept),
-            None => widgets::UNKNOWN.to_string(),
+        let (saved, label) = match &state.status {
+            Some(_) => saved_words(net),
+            None => (widgets::UNKNOWN.to_string(), saved_words(0).1),
         };
         let stat = |value: String, label: &'static str| {
             v_flex()
@@ -269,7 +284,7 @@ impl PanelView {
         };
         h_flex()
             .gap(px(40.))
-            .child(stat(kept, "Tokens saved today"))
+            .child(stat(saved, label))
             .child(stat(widgets::n(sessions), "Sessions finished"))
             .into_any_element()
     }
@@ -418,6 +433,22 @@ impl Render for PanelView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokens_saved_are_what_is_left_after_what_was_added() {
+        let row = |removed_tokens_sent, added_tokens_sent| SessionRow {
+            removed_tokens_sent,
+            added_tokens_sent,
+            ..Default::default()
+        };
+        let sessions = [row(120_000, 20_000), row(0, 1_756), row(5_000, 0)];
+        assert_eq!(net_saved(sessions.iter()), (103_244, 3));
+        assert_eq!(saved_words(103_244), ("103K".into(), "Saved in today's sessions"));
+        // More added than removed is not a saving, and is not hidden as one of 0.
+        let (net, _) = net_saved(sessions[1..2].iter());
+        assert_eq!(saved_words(net), ("1.8K".into(), "Added in today's sessions"));
+        assert_eq!(saved_words(0), ("0".into(), "Saved in today's sessions"));
+    }
 
     #[test]
     fn the_panel_sits_under_the_item_and_stays_on_screen() {

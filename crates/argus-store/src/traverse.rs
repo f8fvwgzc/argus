@@ -4,7 +4,7 @@
 use crate::nodes::{by_ids, distinct, ID_CHUNK};
 use crate::schema::rel_pairs;
 use crate::search::{hit, HIT_COLS};
-use crate::values::{col_f, col_i, col_list, col_s, count, rows, run, st, strings, Prepared};
+use crate::values::{col_b, col_f, col_i, col_list, col_s, count, rows, run, st, strings, Prepared};
 use anyhow::{bail, Result};
 use argus_core::{kind, method, Direction, EdgeRec, EdgeType, Hit, NodeLabel, NodeRec};
 use lbug::Connection;
@@ -110,6 +110,31 @@ pub(crate) fn edges(conn: &Connection, ids: &[String], types: &[EdgeType], dir: 
 
     out.sort_by(|a, b| (a.edge_type, &a.from, &a.to, a.start_line).cmp(&(b.edge_type, &b.from, &b.to, b.start_line)));
     Ok(out)
+}
+
+/// What depends on one symbol by an edge written in the source, as (file the
+/// edge is written in, whether it starts at a test), at most `most`.
+///
+/// One symbol per query: the limit then ends the read of that symbol's edges,
+/// while [`edges`] reads the whole table for any list of ids (measured: 1 to
+/// 2 ms here, 120 ms there, in a graph of 640,000 calls).
+pub(crate) fn users_of(conn: &Connection, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
+    let types: Vec<&str> = [
+        EdgeType::Calls,
+        EdgeType::Inherits,
+        EdgeType::Implements,
+        EdgeType::References,
+    ]
+    .iter()
+    .map(|t| t.as_str())
+    .collect();
+    let q = format!(
+        "MATCH (b:Symbol {{id:$id}})<-[r:{}]-(a:Symbol) WHERE r.method = $method \
+         RETURN r.evidence_file, a.is_test LIMIT {most};",
+        types.join("|")
+    );
+    let found = rows(conn, &q, vec![("id", st(id)), ("method", st(method::STATIC))])?;
+    Ok(found.iter().map(|r| (col_s(r, 0), col_b(r, 1))).collect())
 }
 
 /// Reverse CALLS traversal: every symbol that reaches `id` within `depth` hops

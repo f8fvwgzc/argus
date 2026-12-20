@@ -10,6 +10,7 @@
 //! first time.
 
 use crate::command::{normalise, purpose, Normalised, Purpose};
+use crate::notes::{self, Asked, StoredNote, Trial, Window};
 use crate::rules::{cohort_key, CohortStats, Mode, RuleId, RuleModes, RuleStats};
 use crate::shorten::{
     cap_numbered_search, cap_search, check_run, clip_match_lines, condensed_upstream, inert, minify_json, skeleton,
@@ -54,6 +55,27 @@ pub struct Options {
     /// The prompt templates: a new typed message is enhanced with them
     /// (see [`crate::enhance`]). `None` for Codex's background requests.
     pub enhance: Option<std::sync::Arc<crate::enhance::Templates>>,
+    /// The working map after a compaction (see [`crate::notes`]). Sent only
+    /// with `inject_context`, and never in a held-out conversation.
+    pub working_map: Trial,
+    /// This conversation gets the line that asks to read several things in
+    /// one step, under the same conditions.
+    pub batch_line: bool,
+    /// Who asks with this request. Only the work itself decides a note.
+    pub asked: Asked,
+    /// This is the conversation's first request, counted over restarts too.
+    /// Only it can bring the first message the batch line stands behind: a
+    /// restarted daemon has seen none, and would take the same request sent
+    /// again for the first.
+    pub first_request: bool,
+    /// What this conversation shares with its copies and sub-agents: the coin
+    /// of the working map is tossed with it.
+    pub family: String,
+    /// The typed messages are the person's own. False in the thread of an
+    /// agent that another one started and wrote the message of.
+    pub typed_by_person: bool,
+    /// How long the reads for one working map may take together.
+    pub map_time: std::time::Duration,
 }
 
 impl Default for Options {
@@ -67,6 +89,13 @@ impl Default for Options {
             max_contexts: 6,
             pack_conversation_budget: PACK_CONVERSATION_BUDGET,
             enhance: None,
+            working_map: Trial::Shadow,
+            batch_line: false,
+            asked: Asked::Work,
+            first_request: true,
+            family: String::new(),
+            typed_by_person: true,
+            map_time: notes::MAP_TIME,
         }
     }
 }
@@ -171,6 +200,19 @@ pub struct Saved {
     pub contexts_no_graph: usize,
     /// Tokens of every tool output decided (the base of the unread share).
     pub output_tokens_seen: u64,
+    /// Working maps and batch lines added (see [`crate::notes`]), their tokens,
+    /// and the maps that were built and not sent.
+    pub maps_added: usize,
+    pub batch_lines: usize,
+    pub note_tokens: usize,
+    pub maps_would_add: usize,
+    /// Messages the person typed in this conversation, a text typed twice
+    /// counted twice; those a copy brings with its history are not its own.
+    pub typed_messages: usize,
+    /// Tokens the prompt enhancer added to typed messages: those of each text
+    /// as it went out less those of the text as it was typed, once for each
+    /// message. Below 0 when its templates came out shorter.
+    pub prompt_tokens: i64,
 }
 
 impl Saved {
@@ -197,7 +239,8 @@ fn ledger_key(id: &str) -> String {
 /// whatever the settings say by then, without counting them again. Kept in the
 /// conversation's usage record: hashes and rule ids, and the text of each pack
 /// Argus added that is still inserted (its own text, built from the graph),
-/// never a tool output or a message.
+/// never a tool output or a message. The text of a working map can name the
+/// last check commands of the conversation.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Ledger {
@@ -262,6 +305,11 @@ pub struct Ledger {
     /// conversation, so a restarted daemon sends the same bytes.
     #[serde(default)]
     pub marker: u8,
+    /// The notes behind items of the conversation, newest last, at most
+    /// [`notes::MAX_NOTES`] (see [`crate::notes`]). Missing in a ledger of an
+    /// older version, which added none.
+    #[serde(default)]
+    pub notes: Vec<StoredNote>,
 }
 
 /// A typed request the prompt enhancer rewrote in this request, for the page.
@@ -298,6 +346,7 @@ impl Default for Ledger {
             prompt_full: BTreeMap::new(),
             prompts_on_wire: true,
             marker: Marker::Current.version(),
+            notes: Vec::new(),
         }
     }
 }
@@ -441,6 +490,7 @@ pub fn shared_start(sent: &[(u64, u64)], client: &[u64]) -> (usize, bool) {
 fn break_cause(by_proxy: bool, old: ItemKind, new: ItemKind, compaction: bool) -> String {
     let what = match old.what {
         _ if by_proxy && old.what == What::Typed => "typed message (its pack or enhanced request)",
+        _ if by_proxy && old.what == What::Summary => "compaction summary (the note behind it)",
         _ if by_proxy => "tool output",
         _ if compaction => "compaction",
         _ if old.other_image(&new) => "image",
@@ -557,8 +607,11 @@ struct RequestLog {
     kinds_present: BTreeSet<String>,
     /// The cause of the request's first cache break.
     cause: Option<String>,
+    /// Texts of the typed messages that are new in this request.
+    typed: HashSet<String>,
     saved_before: Saved,
     prefix_before: (SentItems, Vec<ItemKind>, PrefixStats),
+    work_before: SentItems,
     /// Items judged in this request, with their entry as it was pending.
     judged_added: Vec<(String, Pending)>,
     pending_added: Vec<String>,
@@ -566,8 +619,11 @@ struct RequestLog {
     shadow_files_added: Vec<String>,
     /// Tokens not sent because of replaced items present in this request.
     removed_present: i64,
-    /// Tokens of the context items present in this request.
-    added_present: i64,
+    /// Tokens Argus added that are present in this request: its packs, its
+    /// notes, and what the enhancer added to typed messages.
+    packs_present: i64,
+    notes_present: i64,
+    prompts_present: i64,
     /// What this request's packs added to what the conversation is about.
     symbols_added: Vec<String>,
     relevant_files_added: Vec<String>,
@@ -580,6 +636,14 @@ struct RequestLog {
     /// Starting points of the packs inserted so far in this request: what the
     /// items before the next message already show.
     present_seeds: BTreeSet<String>,
+    /// Keys of the notes present in this request, the empty ones too, and of
+    /// those first sent in it; what its end made room of, each with its place;
+    /// and the window it is in.
+    notes_used: BTreeSet<String>,
+    notes_added: Vec<String>,
+    notes_evicted: Vec<(usize, StoredNote)>,
+    window: Option<u64>,
+    memory_before: notes::Memory,
 }
 
 /// What comes before a typed message in its request: what the decision about
@@ -684,6 +748,10 @@ pub struct Session {
     prefix_pairs: SentItems,
     prefix_kinds: Vec<ItemKind>,
     pub prefix: PrefixStats,
+    /// The same items of the last request that was not one of Codex's own (a
+    /// title under the same id): only what counts the typed messages compares
+    /// with them, never what decides what is sent.
+    work_items: SentItems,
     /// Set in a conversation that started from another one's decisions
     /// ([`Session::for_copy`]) until its first request is done: the decisions
     /// that request used (item keys, and ledger keys of typed requests).
@@ -694,6 +762,15 @@ pub struct Session {
     pub saved: Saved,
     /// Every item's decision by hash, for a restart (see [`Ledger`]).
     ledger: Ledger,
+    /// What the notes are decided from, and the windows after compactions.
+    notes: notes::Memory,
+    /// The next request is the last one again, after the provider refused it,
+    /// and the typed messages that were new in it.
+    retrying: bool,
+    typed_in_refused: HashSet<String>,
+    /// Ledger key of an enhanced request -> the tokens the enhancer added to
+    /// its message. Counted once while the daemon runs.
+    prompt_added: HashMap<String, i64>,
     /// Packs the conversation added before the daemon restarted, from the
     /// ledger, retired ones included: not counted again, but they count
     /// towards [`Options::max_contexts`].
@@ -711,6 +788,11 @@ fn key(parts: &[&str]) -> String {
         bytes.push(0);
     }
     content_hash(&bytes)
+}
+
+/// What a note is remembered as used by.
+fn note_id(key: &str) -> String {
+    format!("note:{key}")
 }
 
 /// The key of the output `text` of the item `id` (a call id, and its part)
@@ -1176,7 +1258,7 @@ impl Session {
                 let tokens = count(&d.text);
                 self.saved.contexts_added += 1;
                 self.saved.context_tokens += tokens;
-                self.request.added_present += tokens as i64;
+                self.request.packs_present += tokens as i64;
                 self.ledger.pack_caps.insert(lk.to_string(), d.cap);
                 if d.max_seeds != PACK_SEEDS {
                     self.ledger.pack_seeds.insert(lk.to_string(), d.max_seeds as u8);
@@ -1234,7 +1316,7 @@ impl Session {
             self.request.anchors_before.push((lk.to_string(), anchor));
             self.ledger.anchors.insert(lk.to_string(), prefix);
         }
-        self.request.added_present += tokens as i64;
+        self.request.packs_present += tokens as i64;
         Some(text)
     }
 
@@ -1585,8 +1667,158 @@ impl Session {
                 self.prefix_kinds.clone(),
                 self.prefix.clone(),
             ),
+            work_before: self.work_items.clone(),
+            memory_before: self.notes.clone(),
             ..RequestLog::default()
         };
+    }
+
+    /// Count a message the person typed, before anything is decided for it:
+    /// `at_end`, with nothing of the model after it, it is new in this request
+    /// when its text is, or when it stands where nothing old can (`appended`):
+    /// behind the items of the previous request, or behind a summary that one
+    /// did not have. `copy`: the same text stands earlier in the request.
+    /// Returns whether it is new.
+    pub(crate) fn meet_typed(&mut self, text: &str, copy: bool, at_end: bool, appended: bool, opts: &Options) -> bool {
+        if opts.asked != Asked::Work || !at_end {
+            return false;
+        }
+        let known = copy || self.ledger.contexts.contains_key(&ledger_key(&key(&["context", text])));
+        // In the retry of a refused request it was counted already.
+        let new = !known || appended || (self.retrying && self.typed_in_refused.contains(text));
+        if new && !self.retrying {
+            self.request.typed.insert(text.to_string());
+            self.saved.typed_messages += usize::from(opts.typed_by_person);
+        }
+        new
+    }
+
+    /// The enhancer changed the message `text` of this request. `tokens` says
+    /// by how many; it is asked once for each message, as the answer is the
+    /// same for every request the message is in. `new`: this request brings
+    /// the message.
+    pub(crate) fn enhanced(&mut self, text: &str, new: bool, tokens: impl FnOnce() -> i64) {
+        let lk = ledger_key(&key(&["prompt", text]));
+        let decided_now = self.request.prompt_keys.contains(&lk);
+        let added = *self.prompt_added.entry(lk).or_insert_with(tokens);
+        self.request.prompts_present += added;
+        if new || decided_now {
+            self.saved.prompt_tokens += added;
+        }
+    }
+
+    /// The note behind item `at` of the request, when there is one. `prefix`
+    /// is the hash of the client's items up to it, `earlier` those items as
+    /// they go out. A note decided before is sent again as it was, whatever
+    /// `opts` says.
+    pub(crate) fn note_behind(
+        &mut self,
+        request: &mut notes::Request,
+        (at, prefix): (usize, u64),
+        earlier: &[serde_json::Value],
+        graph: Option<&Graph>,
+        opts: &Options,
+    ) -> Option<String> {
+        if self.ledger.notes.is_empty() && !request.is_anchor(at) {
+            return None;
+        }
+        let key = format!("{prefix:016x}");
+        if !self.retrying && self.ledger.notes.iter().any(|n| n.key == key) {
+            request.known_before(at);
+        }
+        let mut around = notes::Around {
+            memory: &self.notes,
+            graph,
+            marker: self.marker(),
+            opts,
+        };
+        let text = match self.ledger.notes.iter().find(|n| n.key == key) {
+            Some(known) => {
+                // The provider refused the request that decided it: nothing
+                // is sent now, but the compaction is counted like any other.
+                if self.retrying && request.is_anchor(at) {
+                    let shadow = Options {
+                        holdout: true,
+                        ..opts.clone()
+                    };
+                    around.opts = &shadow;
+                    let map = request.decide(at, &key, earlier, &around).and_then(|note| note.map);
+                    self.saved.maps_would_add += usize::from(map.is_some());
+                }
+                known.text.clone()
+            }
+            None if !request.is_anchor(at) => return None,
+            None => {
+                let note = request.decide(at, &key, earlier, &around)?;
+                self.saved.maps_added += usize::from(note.map == Some(true));
+                self.saved.maps_would_add += usize::from(note.map == Some(false));
+                self.saved.batch_lines += usize::from(note.line);
+                if !note.text.is_empty() {
+                    self.saved.note_tokens += count(&note.text);
+                    self.request.notes_added.push(key.clone());
+                }
+                self.ledger.notes.push(StoredNote {
+                    key: key.clone(),
+                    text: note.text.clone(),
+                });
+                note.text
+            }
+        };
+        self.mark_used(&note_id(&key));
+        self.request.notes_used.insert(key);
+        if text.is_empty() {
+            return None;
+        }
+        self.request.notes_present += count(&text) as i64;
+        Some(text)
+    }
+
+    /// What the notes of the next request are decided from.
+    pub(crate) fn notes_memory(&self) -> &notes::Memory {
+        &self.notes
+    }
+
+    /// The request is read to its end.
+    pub(crate) fn finish_notes(&mut self, request: notes::Request, graph: Option<&Graph>, opts: &Options) {
+        self.request.window = request.finish(&mut self.notes, graph, opts);
+        self.retrying = false;
+        // Only a request of the work says which notes are still sent: one of
+        // Codex's own under the same id carries none of them.
+        if opts.asked == Asked::Work {
+            self.make_room_for_notes();
+        }
+    }
+
+    /// Keep at most [`notes::MAX_NOTES`] notes, and every one this request
+    /// carries: the next request carries it again, and must find its bytes.
+    /// What says "nothing here" goes first, then the oldest.
+    fn make_room_for_notes(&mut self) {
+        while self.ledger.notes.len() > notes::MAX_NOTES {
+            let free = self.ledger.notes.iter().enumerate();
+            let free = free.filter(|(_, n)| !self.request.notes_used.contains(&n.key));
+            let Some((at, _)) = free.min_by_key(|(at, n)| (!n.text.is_empty(), *at)) else {
+                break;
+            };
+            let note = self.ledger.notes.remove(at);
+            self.request.notes_evicted.push((at, note));
+        }
+    }
+
+    /// The windows after the compactions seen since the daemon started.
+    pub fn windows(&self) -> &[Window] {
+        &self.notes.windows
+    }
+
+    /// The window the current request is in, for [`Session::charge_window`].
+    pub fn window(&self) -> Option<u64> {
+        self.request.window
+    }
+
+    /// Add the usage of a response to the window of its request, also when
+    /// the next request, which may still be reverted, has already started.
+    pub fn charge_window(&mut self, window: u64, input: i64, cached: i64, output: i64) {
+        self.notes.charge(window, input, cached, output);
+        self.request.memory_before.charge(window, input, cached, output);
     }
 
     /// The request of a typed message as it is sent, or `None` when it is
@@ -1633,6 +1865,8 @@ impl Session {
                 self.ledger.prompt_full.insert(lk.clone(), e.label.clone());
                 self.request.kinds_present.insert(e.label.clone());
             }
+            // Its size is another one than when it was decided before.
+            self.prompt_added.remove(&lk);
             self.request.prompt_keys.push(lk.clone());
             self.request.prompts.push(PromptRewrite {
                 kind: e.label.clone(),
@@ -1657,8 +1891,8 @@ impl Session {
 
     /// Items first decided in the current request whose decision sends other
     /// bytes than the client's: a replaced output, a pointer, an added
-    /// context, an enhanced request. A retry without them would send a
-    /// different body.
+    /// context, an enhanced request, a note. A retry without them would send
+    /// a different body.
     pub fn new_changes(&self) -> usize {
         self.new_this_request
             .iter()
@@ -1669,6 +1903,7 @@ impl Session {
             })
             .count()
             + self.request.prompt_keys.len()
+            + self.request.notes_added.len()
     }
 
     /// The cause of the current request's first cache break, if it had one.
@@ -1687,6 +1922,30 @@ impl Session {
     /// How many input items the previous request had.
     pub(crate) fn previous_len(&self) -> usize {
         self.prefix_pairs.len()
+    }
+
+    /// Where what the person added since the last request of the work starts:
+    /// behind all of its items, when this request starts with them, or behind
+    /// the last of the `summaries` (index, hash), when that one did not have
+    /// it. `None` without such a request, or when nothing says. For the count
+    /// of typed messages only.
+    pub(crate) fn added_from(&self, client: &[u64], summaries: &[(usize, u64)]) -> Option<usize> {
+        let last = &self.work_items;
+        if last.is_empty() {
+            return None;
+        }
+        let goes_on = last.iter().zip(client).all(|((old, _), new)| old == new);
+        let new_summary = summaries
+            .last()
+            .filter(|(_, hash)| !last.iter().any(|(old, _)| old == hash))
+            .map(|(at, _)| at + 1);
+        let behind = goes_on.then_some(last.len());
+        behind.into_iter().chain(new_summary).min()
+    }
+
+    /// This request was one of the work: the next one is compared with it.
+    pub(crate) fn remember_work(&mut self) {
+        self.work_items = self.prefix_pairs.clone();
     }
 
     /// The client hashes of the previous request's input items: an item whose
@@ -1722,6 +1981,16 @@ impl Session {
         for lk in &log.prompt_keys {
             self.ledger.prompts.insert(lk.clone(), None);
             self.ledger.prompt_full.remove(lk);
+            self.prompt_added.remove(lk);
+        }
+        // What made room for this request's notes stands where it stood.
+        for (at, note) in log.notes_evicted.iter().rev() {
+            self.ledger.notes.insert(*at, note.clone());
+        }
+        for note in &mut self.ledger.notes {
+            if log.notes_added.contains(&note.key) {
+                note.text.clear();
+            }
         }
         for symbol in &log.symbols_added {
             self.relevant_symbols.remove(symbol);
@@ -1755,11 +2024,23 @@ impl Session {
                 None => self.ledger.anchors.remove(k),
             };
         }
-        self.saved = log.saved_before.clone();
+        // A message stays typed when the provider refuses its request, and the
+        // retry does not count it again.
+        let typed_messages = self.saved.typed_messages;
+        self.saved = Saved {
+            typed_messages,
+            ..log.saved_before.clone()
+        };
+        self.retrying = true;
+        self.typed_in_refused = log.typed;
         (self.prefix_pairs, self.prefix_kinds, self.prefix) = log.prefix_before.clone();
+        self.work_items = log.work_before.clone();
+        self.notes = log.memory_before.clone();
         self.request = RequestLog {
             saved_before: log.saved_before,
             prefix_before: log.prefix_before,
+            work_before: log.work_before,
+            memory_before: log.memory_before,
             ..RequestLog::default()
         };
     }
@@ -2382,9 +2663,11 @@ impl Session {
     /// new to it, and one of them sent with other bytes is a break Argus caused.
     pub fn for_copy(&self, shared: usize) -> Session {
         let shared = shared.min(self.prefix_pairs.len());
+        let pairs = Arc::new(self.prefix_pairs[..shared].to_vec());
         Session {
-            prefix_pairs: Arc::new(self.prefix_pairs[..shared].to_vec()),
+            prefix_pairs: pairs.clone(),
             prefix_kinds: self.prefix_kinds.iter().take(shared).copied().collect(),
+            work_items: pairs,
             outputs: self.outputs.clone(),
             pointers: self.pointers.clone(),
             removed: self.removed.clone(),
@@ -2408,6 +2691,7 @@ impl Session {
         self.removed.retain(|id, _| ids.contains(id));
         self.raw_calls.retain(|id| ids.contains(id));
         self.shortened_files = self.outputs.values().filter_map(|d| d.file.clone()).collect();
+        self.ledger.notes.retain(|n| ids.contains(&note_id(&n.key)));
         let keys: HashSet<String> = ids.iter().map(|id| ledger_key(id)).collect();
         let ledger = &mut self.ledger;
         ledger.outputs.retain(|k, _| keys.contains(k));
@@ -2430,8 +2714,6 @@ impl Session {
         }
     }
 
-    /// Tokens removed by the replaced items and added by the context items
-    /// present in the current request so far.
     /// Every item's decision by hash, to keep with the conversation's record.
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
@@ -2498,8 +2780,17 @@ impl Session {
         self.ledger.outputs.get(&ledger_key(id)).copied()
     }
 
+    /// Tokens removed by the replaced items, and added by the packs, the notes
+    /// and the enhancer, present in the current request so far.
     pub(crate) fn present_tokens(&self) -> (i64, i64) {
-        (self.request.removed_present, self.request.added_present)
+        let r = &self.request;
+        (r.removed_present, r.packs_present + r.notes_present + r.prompts_present)
+    }
+
+    /// Tokens of the packs present in the request so far: neither a note nor
+    /// an enhanced request takes their room.
+    pub(crate) fn pack_tokens_present(&self) -> usize {
+        self.request.packs_present.max(0) as usize
     }
 
     /// Forget every output decision and the ledger, as if the daemon had
