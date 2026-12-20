@@ -125,7 +125,8 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
     Prisma `prisma.order.findMany()` reads `order`; `create/update/delete/upsert` write it
     (`literal = false`, because the table name is derived from the property). A string counts
     when it gets to a call that runs SQL (`run.rs`), not when it is only data. A call on an object
-    (`owners.save(owner)`, `Plant.objects.filter()`, `session.add(x)`, `Repository<Leaf>`) has
+    (`owners.save(owner)`, `Plant.objects.filter()`, `session.add(x)`, `select(Leaf.id)`,
+    `leaf.state = "old"` on a loaded row, `Repository<Leaf>`) has
     `detail = "by_object"`, no key, and the class of the object as its `target`; `literal` says
     whether the source writes what the object is. The table is the one of that class.
     Where the fact holds only when a file describes the table, `detail` says so
@@ -276,6 +277,8 @@ tables `CallSite`, `ImportSite`, `FactSite` and `SchemaSite` hold what the index
 `UsageRecord` and `HandoffNote` hold the usage log; timestamps are INT64 unix seconds.
 Every relationship table except CONTAINS has the columns
 `confidence DOUBLE, method STRING, evidence_file STRING, start_line INT64, end_line INT64, commit STRING, created_at INT64`.
+A database that never holds a graph, such as the usage log, keeps version 3
+(`Store::open_records`), because none of its tables changed since and 0.1.0 refuses a higher one.
 An older schema version is migrated by dropping and recreating the graph tables (they
 are rebuilt by the next `argus index`); usage and handoff tables are kept. A kept table
 that gained columns after its first release gets them added (`ADDED_COLUMNS`), and rows

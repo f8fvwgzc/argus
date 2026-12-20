@@ -22,6 +22,8 @@ const QUERY_WRITES: &[&str] = &["delete", "update"];
 
 /// Most calls that are followed in a chain.
 const MOST_CALLS: usize = 40;
+/// Most names that are followed from a row to the statement that asked for it.
+const MOST_NAMES: usize = 4;
 /// Most nodes of a file that are read to find the classes of its objects: each
 /// object is looked for in its whole function.
 pub(super) const MOST_NODES: usize = 500_000;
@@ -87,59 +89,209 @@ fn class_made<'t>(value: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
     None
 }
 
-/// The class of the object that `name` stands for at `name`: of every value
-/// that the function around it gives to that name. `None` when there is another.
+/// Whether a name is written like that of a class: `Order`, `models.Order`.
+fn is_class(node: Node, src: &[u8]) -> bool {
+    let name = match node.kind() {
+        "identifier" => Some(node),
+        "attribute" => node.child_by_field_name("attribute"),
+        _ => None,
+    };
+    name.is_some_and(|n| text(n, src).starts_with(char::is_uppercase))
+}
+
+/// The only argument of a call, when that is a class.
+fn only_class<'t>(call: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
+    let args = Args::of(call, src).positional;
+    args.first().copied().filter(|a| args.len() == 1 && is_class(*a, src))
+}
+
+/// The class whose rows a session of SQLAlchemy loads: `Order` in
+/// `await db.get(Order, 1)`, `(await db.scalars(select(Order))).all()` and
+/// `session.query(Order).first()`.
+fn class_loaded<'t>(value: Node<'t>, ctx: &mut Ctx, steps: usize) -> Option<Node<'t>> {
+    let mut cur = value;
+    for _ in 0..MOST_CALLS {
+        match cur.kind() {
+            "await" | "parenthesized_expression" => cur = cur.named_child(0)?,
+            "subscript" => cur = cur.child_by_field_name("value")?,
+            "call" => {
+                let function = cur.child_by_field_name("function")?;
+                let object = function.child_by_field_name("object")?;
+                if !is_session(object, ctx.src) {
+                    cur = object;
+                    continue;
+                }
+                let method = text(function.child_by_field_name("attribute")?, ctx.src);
+                let first = Args::of(cur, ctx.src).positional.first().copied();
+                return match method {
+                    "get" | "get_one" => first.filter(|f| is_class(*f, ctx.src)),
+                    "query" => only_class(cur, ctx.src),
+                    "scalar" | "scalars" | "execute" | "exec" => class_selected(first?, ctx, steps),
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The class whose rows a statement asks for: `Order` in
+/// `select(Order).where(...)`, also when a variable holds the statement.
+fn class_selected<'t>(statement: Node<'t>, ctx: &mut Ctx, steps: usize) -> Option<Node<'t>> {
+    let mut cur = statement;
+    for _ in 0..MOST_CALLS {
+        match cur.kind() {
+            "parenthesized_expression" => cur = cur.named_child(0)?,
+            "identifier" if steps < MOST_NAMES => return Some(held(cur, true, ctx, steps + 1)?.class),
+            "call" if is_of_sqlalchemy(cur, &["select"], ctx) => return only_class(cur, ctx.src),
+            // `.where(...)`
+            "call" => cur = cur.child_by_field_name("function")?.child_by_field_name("object")?,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The class of the objects that a value is, or that a list of them holds.
+fn class_in<'t>(value: Node<'t>, ctx: &mut Ctx, steps: usize) -> Option<Held<'t>> {
+    if matches!(value.kind(), "list_comprehension" | "generator_expression") {
+        return class_in(value.child_by_field_name("body")?, ctx, steps);
+    }
+    if let Some(class) = class_loaded(value, ctx, steps) {
+        return Some(Held { class, is_loaded: true });
+    }
+    let class = class_made(value, ctx.src)?;
+    Some(Held {
+        class,
+        is_loaded: false,
+    })
+}
+
+/// What the function around a name gives to it.
+struct Held<'t> {
+    class: Node<'t>,
+    /// Whether a session loaded one of the values, so that it knows the object.
+    is_loaded: bool,
+}
+
+/// The class of the object that `name` stands for at `name`.
 fn class_of<'t>(name: Node<'t>, ctx: &mut Ctx) -> Option<Node<'t>> {
+    let held = match name.kind() {
+        "identifier" => held(name, false, ctx, 0)?,
+        _ => class_in(name, ctx, 0)?,
+    };
+    Some(held.class)
+}
+
+/// The class of every value that the function around `name` gives to that name:
+/// of objects, or of the rows that a statement asks for. `None` when there is
+/// another value.
+fn held<'t>(name: Node<'t>, is_statement: bool, ctx: &mut Ctx, steps: usize) -> Option<Held<'t>> {
     let src = ctx.src;
-    if name.kind() != "identifier" {
-        return class_made(name, src);
-    }
     let wanted = text(name, src);
-    let mut around = name.parent()?;
-    while !matches!(around.kind(), "function_definition" | "module") {
-        around = around.parent()?;
-    }
-    let mut found: Option<Node<'t>> = None;
+    let around = function_around(name)?;
+    let mut found: Option<Held<'t>> = None;
     let mut open = vec![around];
     while let Some(node) = open.pop() {
         ctx.nodes_left = ctx.nodes_left.checked_sub(1)?;
-        let said = match node.kind() {
-            "assignment" | "named_expression" => {
-                let left = node
-                    .child_by_field_name("left")
-                    .or_else(|| node.child_by_field_name("name"));
-                let is_it = left.is_some_and(|l| l.kind() == "identifier" && text(l, src) == wanted);
-                let value = node
-                    .child_by_field_name("right")
-                    .or_else(|| node.child_by_field_name("value"));
-                is_it.then(|| value.and_then(|v| class_made(v, src)))
-            }
-            "for_statement" => {
-                let is_it = node.child_by_field_name("left").is_some_and(|l| text(l, src) == wanted);
-                let rows = node.child_by_field_name("right");
-                is_it.then(|| rows.and_then(|v| class_made(v, src)))
-            }
-            // `def close(order: Order)`
-            "typed_parameter" => {
-                let is_it = node.named_child(0).is_some_and(|n| text(n, src) == wanted);
-                let class = node.child_by_field_name("type").and_then(|t| t.named_child(0));
-                is_it.then(|| class.filter(|c| matches!(c.kind(), "identifier" | "attribute")))
-            }
+        let is_it = |field: &str| node.child_by_field_name(field).is_some_and(|n| text(n, src) == wanted);
+        let value = match node.kind() {
+            "assignment" if is_it("left") => node.child_by_field_name("right"),
+            "named_expression" if is_it("name") => node.child_by_field_name("value"),
+            "for_statement" if is_it("left") && !is_statement => node.child_by_field_name("right"),
             // A function inside has names of its own.
             "function_definition" | "class_definition" | "lambda" if node.id() != around.id() => continue,
             _ => None,
         };
-        if let Some(class) = said {
-            let class = class?;
-            if found.is_some_and(|f| text(f, src) != text(class, src)) {
-                return None;
+        let is_parameter = node.kind() == "typed_parameter" && !is_statement;
+        let said = match value {
+            Some(value) if value.kind() == "none" => None,
+            // `query = query.where(...)`
+            Some(value) if is_statement && starts_with(value, wanted, src) => None,
+            Some(value) if is_statement => Some(class_selected(value, ctx, steps).map(|class| Held {
+                class,
+                is_loaded: false,
+            })),
+            Some(value) => Some(class_in(value, ctx, steps)),
+            // `def close(order: Order)`
+            None if is_parameter && node.named_child(0).is_some_and(|n| text(n, src) == wanted) => {
+                let class = node.child_by_field_name("type").and_then(|t| t.named_child(0));
+                let class = class.filter(|c| matches!(c.kind(), "identifier" | "attribute"));
+                Some(class.map(|class| Held {
+                    class,
+                    is_loaded: false,
+                }))
             }
-            found = Some(class);
+            None => None,
+        };
+        if let Some(said) = said {
+            let mut said = said?;
+            if let Some(before) = &found {
+                if text(before.class, src) != text(said.class, src) {
+                    return None;
+                }
+                said.is_loaded |= before.is_loaded;
+            }
+            found = Some(said);
         }
         let mut cursor = node.walk();
         open.extend(node.named_children(&mut cursor));
     }
     found
+}
+
+/// The function that a node is in, or the module.
+fn function_around(node: Node) -> Option<Node> {
+    let mut around = node.parent()?;
+    while !matches!(around.kind(), "function_definition" | "module") {
+        around = around.parent()?;
+    }
+    Some(around)
+}
+
+/// Whether a value is a chain of calls on this name.
+fn starts_with(value: Node, name: &str, src: &[u8]) -> bool {
+    let mut cur = value;
+    for _ in 0..MOST_CALLS {
+        let object = cur
+            .child_by_field_name("function")
+            .and_then(|f| f.child_by_field_name("object"));
+        match object {
+            Some(object) => cur = object,
+            None => break,
+        }
+    }
+    cur.id() != value.id() && cur.kind() == "identifier" && text(cur, src) == name
+}
+
+/// Whether a call is one of these functions of SQLAlchemy or SQLModel: `select(...)`
+/// after `from sqlalchemy import select`, `sa.select(...)` after `import sqlalchemy as sa`.
+fn is_of_sqlalchemy(call: Node, functions: &[&str], ctx: &Ctx) -> bool {
+    let Some(function) = call.child_by_field_name("function") else {
+        return false;
+    };
+    let (module, name) = match function.kind() {
+        "identifier" => (None, Some(function)),
+        _ => (
+            function.child_by_field_name("object"),
+            function.child_by_field_name("attribute"),
+        ),
+    };
+    if !name.is_some_and(|n| functions.contains(&text(n, ctx.src))) {
+        return false;
+    }
+    let local = module.or(name).map_or("", |n| text(n, ctx.src));
+    ctx.out.imports.iter().any(|i| {
+        let bound = match (i.alias.as_str(), i.name.as_str()) {
+            ("", "") => i.module.as_str(),
+            ("", name) => name,
+            (alias, _) => alias,
+        };
+        let is_module = i.name.is_empty();
+        let library = i.module.split('.').next().unwrap_or("");
+        bound == local && is_module == module.is_some() && matches!(library, "sqlalchemy" | "sqlmodel")
+    })
 }
 
 impl Ctx<'_> {
@@ -203,11 +355,15 @@ pub(super) fn call_facts(call: Node, object: Node, method: &str, args: &Args, ct
             }
         }
         "add_all" if is_session(object, src) => {
-            let Some(all) = args.positional.first().filter(|a| a.kind() == "list") else {
+            let Some(all) = args.positional.first().copied() else {
                 return;
             };
             let mut cursor = all.walk();
-            let rows: Vec<Node> = all.named_children(&mut cursor).collect();
+            let rows: Vec<Node> = match all.kind() {
+                "list" => all.named_children(&mut cursor).collect(),
+                // `labels = [Label(name=n) for n in names]`
+                _ => vec![all],
+            };
             let mut classes: Vec<Node> = rows.iter().filter_map(|r| class_of(*r, ctx)).collect();
             classes.dedup_by_key(|c| text(*c, src).to_string());
             for class in classes {
@@ -225,20 +381,84 @@ pub(super) fn call_facts(call: Node, object: Node, method: &str, args: &Args, ct
     }
 }
 
-/// `insert(Order).values(...)`, `update(Order)` and `delete(Order)` of SQLAlchemy.
-pub(super) fn statement_facts(call: Node, function: &str, args: &Args, ctx: &mut Ctx, scope: &Scope) {
-    if !matches!(function, "insert" | "update" | "delete") {
+/// `select(Order.id)`, `insert(Order).values(...)`, `update(Order)` and
+/// `delete(Order)` of SQLAlchemy, and `setattr(order, name, value)`.
+pub(super) fn statement_facts(call: Node, args: &Args, ctx: &mut Ctx, scope: &Scope) {
+    let function = call.child_by_field_name("function").map_or("", |f| text(f, ctx.src));
+    if function == "setattr" {
+        if let Some(row) = args.positional.first() {
+            changed_row(*row, lines(call), ctx, scope);
+        }
         return;
     }
-    let imported = |i: &argus_core::ImportSite| {
-        let local = if i.alias.is_empty() { &i.name } else { &i.alias };
-        local == function && i.module.split('.').next() == Some("sqlalchemy")
-    };
-    if !ctx.out.imports.iter().any(imported) {
+    if is_of_sqlalchemy(call, &["select"], ctx) {
+        let mut classes: Vec<Node> = Vec::new();
+        for asked in &args.positional {
+            classes_in(*asked, ctx, &mut classes);
+        }
+        for class in classes {
+            ctx.by_object(class, false, lines(call), true, scope);
+        }
+        return;
+    }
+    if !is_of_sqlalchemy(call, &["insert", "update", "delete"], ctx) {
         return;
     }
     let class = args.positional.first();
     if let Some(class) = class.filter(|c| matches!(c.kind(), "identifier" | "attribute")) {
         ctx.by_object(*class, true, lines(call), true, scope);
+    }
+}
+
+/// The classes in what a `select` asks for, each once: `Order` in `Order`,
+/// `Order.id`, `Order.id.label("order")` and `func.max(Order.total)`.
+fn classes_in<'t>(asked: Node<'t>, ctx: &Ctx, found: &mut Vec<Node<'t>>) {
+    let mut open = vec![asked];
+    while let Some(node) = open.pop() {
+        if is_class(node, ctx.src) {
+            if !found.iter().any(|f| text(*f, ctx.src) == text(node, ctx.src)) {
+                found.push(node);
+            }
+            continue;
+        }
+        match node.kind() {
+            // Another statement inside says it by itself.
+            "call" if is_of_sqlalchemy(node, &["select"], ctx) => {}
+            "attribute" => open.extend(node.child_by_field_name("object")),
+            "call" => {
+                open.extend(node.child_by_field_name("function").filter(|f| f.kind() == "attribute"));
+                open.extend(Args::of(node, ctx.src).positional);
+            }
+            _ => {}
+        }
+        if found.len() >= MOST_CALLS || open.len() >= MOST_CALLS {
+            return;
+        }
+    }
+}
+
+/// A row that a session loaded gets a new value, which the session writes when it
+/// is committed: `order.state = "closed"`.
+pub(super) fn field_facts(assignment: Node, ctx: &mut Ctx, scope: &Scope) {
+    let left = assignment
+        .child_by_field_name("left")
+        .filter(|l| l.kind() == "attribute");
+    if let Some(row) = left.and_then(|l| l.child_by_field_name("object")) {
+        changed_row(row, lines(assignment), ctx, scope);
+    }
+}
+
+fn changed_row(row: Node, at: (i64, i64), ctx: &mut Ctx, scope: &Scope) {
+    let name = text(row, ctx.src);
+    if row.kind() != "identifier" || matches!(name, "self" | "cls") {
+        return;
+    }
+    let Some(around) = function_around(row) else { return };
+    // Said once for each row of a function.
+    if !ctx.changed_rows.insert((around.id(), name.to_string())) {
+        return;
+    }
+    if let Some(held) = held(row, false, ctx, 0).filter(|h| h.is_loaded) {
+        ctx.by_object(held.class, true, at, false, scope);
     }
 }

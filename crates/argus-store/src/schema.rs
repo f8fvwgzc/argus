@@ -15,6 +15,11 @@ use std::path::Path;
 
 pub const SCHEMA_VERSION: i64 = 4;
 
+/// The version of a database that holds no graph: the usage log of the daemon.
+/// None of the tables such a database uses changed since, and Argus 0.1.0 refuses
+/// every higher number: its daemon would not start again on the way back.
+pub(crate) const RECORDS_VERSION: i64 = 3;
+
 /// A full-text index: the table, the name of the index and the columns it covers.
 pub(crate) struct FtsIndex {
     pub table: &'static str,
@@ -230,16 +235,17 @@ fn mentions_ddl() -> String {
     format!("CREATE REL TABLE IF NOT EXISTS {MENTIONS}({});", pairs.join(", "))
 }
 
-/// Bring the database to [`SCHEMA_VERSION`]: migrate an older one, create
-/// whatever is missing, and record the version.
-pub(crate) fn prepare(conn: &Connection, fts_loaded: bool) -> Result<()> {
+/// Bring the database to `version`, which is [`SCHEMA_VERSION`] or
+/// [`RECORDS_VERSION`]: migrate an older one, create whatever is missing, and
+/// record the version.
+pub(crate) fn prepare(conn: &Connection, fts_loaded: bool, version: i64) -> Result<()> {
     create(conn, &[META_TABLE])?;
     match stored_version(conn)? {
         Some(v) if v > SCHEMA_VERSION => bail!(
             "the database has schema version {v}, but this build of Argus only knows version {SCHEMA_VERSION}; \
              use a newer Argus or a new database path"
         ),
-        Some(v) if v < SCHEMA_VERSION => {
+        Some(v) if v < version => {
             // Read again by whoever finds the graph empty, also much later.
             if has_files(conn) {
                 set_meta(conn, EMPTIED, &v.to_string())?;
@@ -261,8 +267,8 @@ pub(crate) fn prepare(conn: &Connection, fts_loaded: bool) -> Result<()> {
         run(conn, &rel_ddl(t))?;
     }
     run(conn, &mentions_ddl())?;
-    if stored_version(conn)? != Some(SCHEMA_VERSION) {
-        set_meta(conn, "schema_version", &SCHEMA_VERSION.to_string())?;
+    if stored_version(conn)? != Some(version) {
+        set_meta(conn, "schema_version", &version.to_string())?;
     }
     Ok(())
 }

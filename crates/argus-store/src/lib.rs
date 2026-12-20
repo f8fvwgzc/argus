@@ -189,17 +189,23 @@ impl LadybugStore {
     /// A database file can be open once per process: the store is `Send + Sync`
     /// and is meant to be shared.
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with(path, true)
+        Self::open_with(path, true, SCHEMA_VERSION)
+    }
+
+    /// Open or create a database of records, facts and pages that never holds a
+    /// graph, such as the usage log. Argus 0.1.0 can open it too.
+    pub fn open_records(path: &Path) -> Result<Self> {
+        Self::open_with(path, true, schema::RECORDS_VERSION)
     }
 
     /// Open as on a machine where the `fts` extension is not installed: it is
     /// not loaded, and search uses the substring scorer. For tests of that path.
     #[doc(hidden)]
     pub fn open_without_fts(path: &Path) -> Result<Self> {
-        Self::open_with(path, false)
+        Self::open_with(path, false, SCHEMA_VERSION)
     }
 
-    fn open_with(path: &Path, load_fts: bool) -> Result<Self> {
+    fn open_with(path: &Path, load_fts: bool, version: i64) -> Result<Self> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
@@ -238,7 +244,7 @@ impl LadybugStore {
             // It is loaded before the schema is touched: a table that has a
             // full-text index cannot be written or dropped without it.
             let fts = load_fts && conn.query("LOAD fts;").is_ok();
-            schema::prepare(&conn, fts)?;
+            schema::prepare(&conn, fts, version)?;
             schema::settle_fts_indexes(&conn, fts, recovered)
                 .context("cannot bring the full-text indexes up to date")?;
             if !fts {

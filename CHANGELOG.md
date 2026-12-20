@@ -53,6 +53,7 @@ of either idea is measured yet.
   longer cut in a small window.
 - Going back to 0.1.0 is possible, and costs one cache miss for each open conversation that has a
   note (a map or the line): 0.1.0 does not know the note and sends the conversation without it.
+  The usage log keeps the form that 0.1.0 reads. The graphs do not: 0.1.0 needs them made again.
 
 Answers from the graph are more often right, and they say how sure they are. This is for correct
 answers; it is no promise of fewer tokens. Guide: `docs/ONTOLOGY.md`.
@@ -107,6 +108,10 @@ answers; it is no promise of fewer tokens. Guide: `docs/ONTOLOGY.md`.
   written list are read, as a *maybe* and only for a table that a file describes. SQL that a function of
   another file gets (`execute_with_retry(conn, "...")`) is read as a *maybe*. In a file that imports no
   database library, `cur.execute("...")` is certain only when a file describes the table. The text of a log line or an error message is no use of a table.
+- **SQLAlchemy says more about its tables**: `select(Order.id)` and `select(func.max(Order.total))` read
+  the table of `Order`. Which class an object has is also known when a session loads it
+  (`await db.get(Order, key)`, `(await db.scalars(select(Order))).all()`), so `db.delete(order)` is a
+  write, as a *maybe*, and so is a new value of a loaded object (`order.state = "closed"`).
 - **Classes and migrations in two folders are one database**, when Alembic's `env.py` imports the classes;
   when only the names of the tables agree, it is a *maybe*. Before, each table was there twice and every
   use was a *maybe*. Two services whose tables have other columns, or that make their tables themselves,

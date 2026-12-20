@@ -52,6 +52,8 @@ struct Ctx<'a> {
     given: Option<Given>,
     /// Nodes that may still be read to find the classes of objects.
     nodes_left: usize,
+    /// Variables that were asked for a row that is changed, with their function.
+    changed_rows: HashSet<(usize, String)>,
     /// Names whose meaning depends on where they are written.
     asks: Vec<Ask>,
     /// Definitions by node id -> the symbol recorded for each.
@@ -123,6 +125,7 @@ pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Re
         imports_database: false,
         given: None,
         nodes_left: objects::MOST_NODES,
+        changed_rows: HashSet::new(),
         asks: Vec::new(),
         defined: HashMap::new(),
         depth: 0,
@@ -248,6 +251,10 @@ fn visit(node: Node, ctx: &mut Ctx, scope: &Scope) {
                 if scope.in_class {
                     model_table(child, ctx, scope);
                 }
+                visit(child, ctx, scope);
+            }
+            "assignment" | "augmented_assignment" => {
+                objects::field_facts(child, ctx, scope);
                 visit(child, ctx, scope);
             }
             "string" | "concatenated_string" | "binary_operator" => {
@@ -821,9 +828,8 @@ fn call_facts(call: Node, ctx: &mut Ctx, scope: &Scope) {
         if let Some(object) = f.child_by_field_name("object") {
             objects::call_facts(call, object, method, &args, ctx, scope);
         }
-    } else if f.kind() == "identifier" {
-        objects::statement_facts(call, text(f, ctx.src), &args, ctx, scope);
     }
+    objects::statement_facts(call, &args, ctx, scope);
     ctx.references(&args, scope);
 }
 

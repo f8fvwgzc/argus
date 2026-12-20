@@ -916,3 +916,43 @@ fn a_version_3_usage_table_gains_the_proxy_columns() {
     assert_eq!(store.list_usage(0).unwrap(), vec![counted]);
     assert_eq!(store.get_usage("nope").unwrap(), None);
 }
+
+/// Argus 0.1.0 opens no database with a version above 3. An update that does not
+/// come up puts it back, and it has to find its usage log.
+#[test]
+fn a_database_without_a_graph_stays_open_to_0_1_0() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.lbug");
+    let usage = |id: &str| UsageRecord {
+        id: id.to_string(),
+        started_at: 1000,
+        input_tokens: 5,
+        ..UsageRecord::default()
+    };
+    let store = Store::open_records(&path).unwrap();
+    assert_eq!(stored_version(&store), ["3"]);
+    store.put_usage(&usage("a")).unwrap();
+    drop(store);
+
+    // Opened again, also after a build of Argus that gave it the version of a graph.
+    for version in ["3", "4"] {
+        let store = Store::open(&path).unwrap();
+        store
+            .raw(&format!(
+                "MATCH (m:Meta) WHERE m.key = 'schema_version' SET m.value = '{version}';"
+            ))
+            .unwrap();
+        drop(store);
+        let store = Store::open_records(&path).unwrap();
+        assert_eq!(stored_version(&store), ["3"], "from {version}");
+        assert_eq!(store.list_usage(0).unwrap(), [usage("a")], "from {version}");
+    }
+
+    // What only a later version knows is refused here too.
+    let store = Store::open(&path).unwrap();
+    store
+        .raw("MATCH (m:Meta) WHERE m.key = 'schema_version' SET m.value = '5';")
+        .unwrap();
+    drop(store);
+    assert!(Store::open_records(&path).is_err());
+}

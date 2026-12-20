@@ -456,6 +456,79 @@ def read(session, seen):
 }
 
 #[test]
+fn rows_that_a_session_loads_know_their_table() {
+    let src = r#"from sqlalchemy import func, select
+from app.models import Root, Leaf
+
+async def put(db, key):
+    root = await db.get(Root, key, with_for_update=True)
+    if root is None:
+        root = Root(key=key)
+        db.add(root)
+    root.state = "new"
+    root.name = key
+
+async def drop(db, key):
+    leaf = await db.scalar(select(Leaf).where(Leaf.key == key))
+    await db.delete(leaf)
+
+async def clean(db):
+    q = select(Leaf).where(Leaf.old)
+    q = q.order_by(Leaf.id)
+    for leaf in (await db.scalars(q.limit(1))).all():
+        setattr(leaf, "state", "clean")
+
+async def seed(db):
+    leaves = [Leaf(name=n) for n in ("a", "b")]
+    db.add_all(leaves)
+
+async def count(db):
+    return await db.scalar(select(func.max(Root.version), Leaf.id.label("leaf")))
+"#;
+    assert_eq!(
+        by_object(&parse("app/store.py", src)),
+        [
+            "8 put db_write Root ?",
+            "9 put db_write Root ?",
+            "13 drop db_read Leaf",
+            "14 drop db_write Leaf ?",
+            "17 clean db_read Leaf",
+            "20 clean db_write Leaf ?",
+            "24 seed db_write Leaf ?",
+            "27 count db_read Leaf",
+            "27 count db_read Root",
+        ]
+    );
+}
+
+#[test]
+fn objects_that_no_session_loads_are_left_out() {
+    // A new value of an object that only the program knows is no write, and a
+    // `select` of another library asks no database.
+    let src = r#"from select import select
+from app.models import Root, Leaf
+
+def build(cache, key, given: Leaf):
+    root = Root(key=key)
+    root.state = "new"
+    given.state = "old"
+    cached = cache.get(Root, key)
+    cached.state = "used"
+    self.state = "done"
+
+async def mixed(db, key):
+    row = await db.get(Root, key)
+    if key:
+        row = load(key)
+    row.state = "any"
+
+def wait(files):
+    return select(Root, files)
+"#;
+    assert_eq!(by_object(&parse("app/build.py", src)), [""; 0]);
+}
+
+#[test]
 fn pika_calls_publish_and_consume() {
     let src = r#"
 import pika

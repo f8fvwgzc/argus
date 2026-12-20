@@ -1963,7 +1963,7 @@ impl Daemon {
     pub fn open(cfg: Config) -> Result<Arc<Daemon>> {
         std::fs::create_dir_all(&cfg.data_dir).with_context(|| format!("cannot create {}", cfg.data_dir.display()))?;
         let providers = argus_providers::Providers::new(cfg.data_dir.clone());
-        let usage = Store::open(&cfg.data_dir.join("usage.lbug")).map_err(|e| {
+        let usage = Store::open_records(&cfg.data_dir.join("usage.lbug")).map_err(|e| {
             let hint = if argus_store::is_in_use(&e) {
                 " (is another Argus daemon running?)"
             } else {
