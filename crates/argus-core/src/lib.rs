@@ -219,11 +219,18 @@ pub mod fact {
     /// prefix (`orders.Register(v1.Group("/orders"))`, `.nest("/orders", orders::router())`).
     /// key = the whole prefix known here ("" for none), target = that symbol as written.
     pub const API_MOUNT: &str = "api_mount";
+    /// The symbol has its route written above it, and a router that names the symbol
+    /// takes it from there (`#[utoipa::path(get, path = "/orders")]` with `routes!(list)`).
+    /// key and detail as for [`API_EXPOSE`]. It is a route only when an
+    /// [`API_MOUNT`] names the symbol, under the prefix of that.
+    pub const API_DOCUMENTED: &str = "api_documented";
     /// The symbol reads a database table. key = table name. When the code names the
     /// model class and not the table (`JpaRepository<Owner, Integer>`,
     /// `db.Find(&users)`), key is empty and target = the class as written.
+    /// detail = "", or one of [`super::described`] when it depends on the tables
+    /// that all files together describe whether the fact holds.
     pub const DB_READ: &str = "db_read";
-    /// The symbol writes a database table. key and target as for [`DB_READ`].
+    /// The symbol writes a database table. key, detail and target as for [`DB_READ`].
     pub const DB_WRITE: &str = "db_write";
     /// detail of a [`DB_READ`] or [`DB_WRITE`] that rests on a call on an object
     /// (`owners.save(owner)`, `Order.objects.filter(...)`): target = the class of
@@ -257,6 +264,16 @@ pub mod fact {
     /// detail = one of [`super::bound`], or the id of the symbol that is meant.
     /// Produces no edge; the resolver asks it before it takes a name for a symbol.
     pub const BOUND: &str = "bound";
+}
+
+/// What a reader that sees one file leaves to the resolver, which knows the
+/// tables that the files describe (see [`fact::DB_READ`]).
+pub mod described {
+    /// Nothing in the file says that this is the name of a table: `"orders"` in
+    /// `FROM {}` with `self.table("orders")`, or `index.query("select one from
+    /// orders")`, which can be English. A guess when the table is described, and
+    /// nothing otherwise.
+    pub const COUNTS: &str = "counts_if_described";
 }
 
 /// What a name can mean besides one symbol of its file (see [`fact::BOUND`]).

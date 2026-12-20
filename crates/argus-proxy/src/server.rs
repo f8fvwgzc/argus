@@ -2078,6 +2078,13 @@ impl Daemon {
         unix_now() + self.clock_offset.load(Ordering::Relaxed)
     }
 
+    /// [`Daemon::now`] in milliseconds, as files have their times: what was written
+    /// in this second is not from a time to come.
+    fn now_ms(&self) -> i64 {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.map_or(0, |d| d.as_millis() as i64) + self.clock_offset.load(Ordering::Relaxed) * 1000
+    }
+
     /// Move this daemon's clock forward by `seconds`: for tests and
     /// simulations of idle gaps. Nothing else uses it.
     #[doc(hidden)]
@@ -4931,7 +4938,7 @@ impl Daemon {
     fn shelf(&self, root: &Path, time: Duration) -> Shelf {
         Shelf {
             kept: self.profiles.of(&owner_of(root)),
-            now: self.now() * 1000,
+            now: self.now_ms(),
             time,
         }
     }
@@ -4984,7 +4991,7 @@ impl Daemon {
                     title: title.as_deref(),
                     root: &root,
                     service_depth: guess_service_depth(&root),
-                    now: self.now() * 1000,
+                    now: self.now_ms(),
                 };
                 let (kept, dropped) = self.profiles.import(&self.usage, &owner_of(&root), &from)?;
                 Ok(json!({
@@ -5026,7 +5033,7 @@ impl Daemon {
             Some(id) => {
                 let (owner, kept) = self.profiles.find(id)?;
                 let root = self.checkout(&owner, root);
-                let now = self.now() * 1000;
+                let now = self.now_ms();
                 let said = self.with_graph(&root, |graph| kept.measured(graph.store, graph.root, now));
                 (Some(kept), said.and_then(|said| said))
             }

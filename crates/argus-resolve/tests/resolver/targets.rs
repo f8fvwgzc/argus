@@ -644,3 +644,100 @@ fn a_guessed_call_on_a_class_counts_only_when_the_class_is_known() {
     assert_eq!(edges_from(&res, EdgeType::WritesTo, &keep).len(), 0);
     expect(&res, EdgeType::ReadsFrom, &list, &table, "inferred", 0.50);
 }
+
+// ---------------------------------------------------------------------------
+// Paths of Rust
+// ---------------------------------------------------------------------------
+
+/// Adds `mod name;` to a file, which is one line.
+fn declares(r: &mut Repo, path: &str, name: &str) {
+    let module = r.def(path, name, "module");
+    r.symbol(&module).end_line = r.symbol(&module).start_line;
+}
+
+#[test]
+fn a_path_of_rust_goes_through_the_files_of_the_modules() {
+    let mut r = Repo::new();
+    for path in [
+        "src/main.rs",
+        "src/api/mod.rs",
+        "src/api/books.rs",
+        "src/api/books/loans.rs",
+    ] {
+        r.file(path, "library");
+    }
+    for path in ["src/tests.rs", "src/tests/store.rs", "tests/store.rs"] {
+        r.file(path, "library");
+    }
+    r.function("tests/store.rs", "list");
+    // `lib.rs` is another crate, which has none of these modules.
+    r.file("src/lib.rs", "library");
+    r.function("src/lib.rs", "list");
+    declares(&mut r, "src/main.rs", "tests");
+    declares(&mut r, "src/tests.rs", "store");
+    declares(&mut r, "src/main.rs", "api");
+    declares(&mut r, "src/api/mod.rs", "books");
+    declares(&mut r, "src/api/books.rs", "loans");
+    // `mod inner { ... }`
+    r.def("src/api/books.rs", "inner", "module");
+    // The same names everywhere: by the name alone nothing could be said.
+    for path in [
+        "src/main.rs",
+        "src/api/mod.rs",
+        "src/api/books.rs",
+        "src/api/books/loans.rs",
+    ] {
+        r.function(path, "list");
+    }
+    r.function("src/api/books.rs", "inner.list");
+    r.class("src/api/books.rs", "Store");
+    r.method("src/api/books.rs", "Store", "list");
+    for (n, (by, path, handler)) in [
+        ("src/main.rs", "api::books::list", "src.api.books.list"),
+        ("src/main.rs", "self::api::list", "src.api.mod.list"),
+        ("src/api/books.rs", "super::list", "src.api.mod.list"),
+        ("src/api/books.rs", "super::super::list", "src.main.list"),
+        ("src/api/books.rs", "loans::list", "src.api.books.loans.list"),
+        ("src/api/books.rs", "inner::list", "src.api.books.inner.list"),
+        ("src/api/books/loans.rs", "crate::list", "src.main.list"),
+        (
+            "src/api/books/loans.rs",
+            "crate::api::books::Store::list",
+            "src.api.books.Store.list",
+        ),
+        (
+            "src/api/books/loans.rs",
+            "super::loans::list",
+            "src.api.books.loans.list",
+        ),
+        // A module of the crate in one folder `tests`, a crate of its own in the other.
+        ("src/tests/store.rs", "crate::list", "src.main.list"),
+        ("tests/store.rs", "self::list", "tests.store.list"),
+        ("tests/store.rs", "crate::list", "tests.store.list"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let app = r.function(by, &format!("app{n}"));
+        let line = r.symbol(&app).start_line + 1;
+        r.route_to(&app, &format!("/r{n}"), path, line);
+        let res = run(&r);
+        let route = endpoint_id("GET", &format!("/r{n}"));
+        expect(&res, EdgeType::ExposesApi, &r.id(handler), &route, "static", 0.90);
+    }
+}
+
+#[test]
+fn a_path_of_rust_that_no_module_declares_is_a_guess() {
+    let mut r = Repo::new();
+    for path in ["src/main.rs", "src/cars.rs"] {
+        r.file(path, "garage");
+    }
+    let list = r.function("src/cars.rs", "list");
+    let main = r.function("src/main.rs", "main");
+    let line = r.symbol(&main).start_line + 1;
+    // `cars` can be a crate as well: `main.rs` has no `mod cars;`.
+    r.route_to(&main, "/cars", "cars::list", line);
+    let route = endpoint_id("GET", "/cars");
+    expect(&run(&r), EdgeType::ExposesApi, &list, &route, "inferred", 0.50);
+}

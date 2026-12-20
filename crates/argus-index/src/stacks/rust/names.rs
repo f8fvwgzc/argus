@@ -145,6 +145,22 @@ pub(super) struct Var {
     pub maybe: bool,
     /// What the variable was before the assignment.
     pub before: Option<usize>,
+    /// The list a loop takes it from, and its place in each thing of the list
+    /// when that is a tuple: `for (table, key) in [("books", "id")]`.
+    pub each: Option<(At, Option<usize>)>,
+}
+
+impl Var {
+    fn new(kind: VarKind, value: Option<At>, declared: Option<At>) -> Var {
+        Var {
+            kind,
+            value,
+            declared,
+            maybe: false,
+            before: None,
+            each: None,
+        }
+    }
 }
 
 pub(super) struct Names {
@@ -160,7 +176,19 @@ pub(super) struct Names {
     /// The type of each field of the structs of the file; `None` when two
     /// structs disagree.
     fields: HashMap<String, Option<At>>,
+    /// What each field of a struct (its name and that of the field) is given
+    /// where the program makes one; `None` when that is not one expression alone.
+    field_values: HashMap<(String, String), Option<At>>,
+    /// The fields that are changed somewhere, of whatever struct.
+    changed_fields: HashSet<String>,
     pub functions: HashMap<String, At>,
+    /// The functions that a name alone can mean, by the block or module they are
+    /// written in; `None` for two of one name (`#[cfg(...)]`).
+    free: HashMap<(At, String), Option<At>>,
+    /// The functions in the `impl` blocks of the file, by type and name.
+    methods: HashMap<(String, String), Option<At>>,
+    /// The modules the file declares.
+    modules: HashSet<String>,
     /// The attributes written above an item.
     attributes: HashMap<At, Vec<At>>,
     crates: HashSet<&'static str>,
@@ -179,7 +207,12 @@ impl Names {
             dsl: Scoped::default(),
             members: HashMap::new(),
             fields: HashMap::new(),
+            field_values: HashMap::new(),
+            changed_fields: HashSet::new(),
             functions: HashMap::new(),
+            free: HashMap::new(),
+            methods: HashMap::new(),
+            modules: HashSet::new(),
             attributes: HashMap::new(),
             crates: HashSet::new(),
             types: HashMap::new(),
@@ -198,7 +231,8 @@ impl Names {
                     let closure = tree.parent(at);
                     names.note_pattern(tree, at, closure);
                 }
-                "for_expression" | "match_arm" => {
+                "for_expression" => names.note_loop(tree, at),
+                "match_arm" => {
                     if let Some(pattern) = tree.child(at, "pattern") {
                         names.note_pattern(tree, pattern, at);
                     }
@@ -206,9 +240,15 @@ impl Names {
                 "let_condition" => names.note_condition(tree, at),
                 "assignment_expression" => assigned.push(at),
                 "field_declaration" => names.note_field(tree, at),
-                "function_item" => {
+                "field_initializer" => {
+                    names.note_field_value(tree, at, tree.child(at, "field"), tree.child(at, "value"));
+                }
+                // `Store { table }`: what the variable holds is not looked at.
+                "shorthand_field_initializer" => names.note_field_value(tree, at, tree.children(at).next(), None),
+                "function_item" => names.note_function(tree, at),
+                "mod_item" => {
                     if let Some(name) = tree.child(at, "name") {
-                        names.functions.entry(tree.text(name).to_string()).or_insert(at);
+                        names.modules.insert(tree.text(name).to_string());
                     }
                 }
                 "struct_item" | "enum_item" => {
@@ -327,13 +367,7 @@ impl Names {
         };
         let name = tree.text(name);
         let scope = tree.get(at).scope;
-        let var = Var {
-            kind: VarKind::Constant,
-            value,
-            declared: None,
-            maybe: false,
-            before: None,
-        };
+        let var = Var::new(VarKind::Constant, value, None);
         let owner = tree.parent(scope);
         if matches!(tree.kind(owner), "impl_item" | "mod_item" | "trait_item") {
             let field = if tree.kind(owner) == "impl_item" {
@@ -357,19 +391,53 @@ impl Names {
         let Some(pattern) = tree.child(at, "pattern") else {
             return;
         };
-        let end = tree.get(tree.get(at).scope).end;
-        if tree.kind(pattern) != "identifier" {
-            self.note_names(tree, pattern, (tree.get(at).end, end), VarKind::Pattern, None);
+        let range = (tree.get(at).end, tree.get(tree.get(at).scope).end);
+        let value = tree.child(at, "value");
+        if tree.kind(pattern) == "identifier" {
+            let var = Var::new(VarKind::Let, value, tree.child(at, "type"));
+            self.vars.add(tree.text(pattern), range, var);
             return;
         }
-        let var = Var {
-            kind: VarKind::Let,
-            value: tree.child(at, "value"),
-            declared: tree.child(at, "type"),
-            maybe: false,
-            before: None,
+        let parts: Vec<At> = match tree.kind(pattern) {
+            "tuple_pattern" => tree.children(pattern).collect(),
+            _ => Vec::new(),
         };
-        self.vars.add(tree.text(pattern), (tree.get(at).end, end), var);
+        let values = value.map_or(Vec::new(), |v| tuple_values(tree, v, parts.len()));
+        if values.is_empty() {
+            self.note_names(tree, pattern, range, VarKind::Pattern, None);
+            return;
+        }
+        for (part, value) in parts.into_iter().zip(values) {
+            match (plain_name(tree, part), value) {
+                (Some(name), Some(value)) => {
+                    let var = Var::new(VarKind::Let, Some(value), None);
+                    self.vars.add(tree.text(name), range, var);
+                }
+                _ => self.note_names(tree, part, range, VarKind::Pattern, None),
+            }
+        }
+    }
+
+    /// `for table in ["books", "loans"]` and `for (table, key) in [("books", "id")]`.
+    fn note_loop(&mut self, tree: &Tree, at: At) {
+        let Some(pattern) = tree.child(at, "pattern") else {
+            return;
+        };
+        let range = (pattern, tree.get(at).end);
+        let parts: Vec<(At, Option<usize>)> = match tree.kind(pattern) {
+            "tuple_pattern" => tree.children(pattern).enumerate().map(|(i, p)| (p, Some(i))).collect(),
+            _ => vec![(pattern, None)],
+        };
+        for (part, place) in parts {
+            match (plain_name(tree, part), tree.child(at, "value")) {
+                (Some(name), Some(list)) => {
+                    let mut var = Var::new(VarKind::Pattern, None, None);
+                    var.each = Some((list, place));
+                    self.vars.add(tree.text(name), range, var);
+                }
+                _ => self.note_names(tree, part, range, VarKind::Pattern, None),
+            }
+        }
     }
 
     fn note_parameter(&mut self, tree: &Tree, at: At) {
@@ -426,14 +494,7 @@ impl Names {
                 continue;
             }
             if tree.kind(at) == "identifier" {
-                let var = Var {
-                    kind,
-                    value: None,
-                    declared,
-                    maybe: false,
-                    before: None,
-                };
-                self.vars.add(tree.text(at), range, var);
+                self.vars.add(tree.text(at), range, Var::new(kind, None, declared));
             }
             at += 1;
         }
@@ -449,6 +510,9 @@ impl Names {
                 continue;
             };
             if tree.kind(left) != "identifier" {
+                if let Some(field) = tree.child(left, "field") {
+                    self.changed_fields.insert(tree.text(field).to_string());
+                }
                 continue;
             }
             let Some(of) = self.vars.find(tree.text(left), *at) else {
@@ -465,13 +529,8 @@ impl Names {
         let mut ids = Vec::new();
         for (left, range, value, declared, maybe) in found {
             ids.push((self.vars.entries.len(), left));
-            let var = Var {
-                kind: VarKind::Assigned,
-                value: Some(value),
-                declared,
-                maybe,
-                before: None,
-            };
+            let mut var = Var::new(VarKind::Assigned, Some(value), declared);
+            var.maybe = maybe;
             self.vars.add(tree.text(left), range, var);
         }
         self.vars.finish();
@@ -492,6 +551,44 @@ impl Names {
                 }
             })
             .or_insert(Some(declared));
+    }
+
+    /// `Store { table: "books" }`. What a test puts in says nothing about the program.
+    fn note_field_value(&mut self, tree: &Tree, at: At, name: Option<At>, value: Option<At>) {
+        let made = tree.child(tree.parent(tree.parent(at)), "name");
+        let (Some(name), Some(made)) = (name, made) else { return };
+        let of = match tree.text(made) {
+            "Self" => self.own_type(tree, at),
+            written => Some(type_name(written)),
+        };
+        let Some(of) = of.filter(|_| !self.is_in_test(tree, at)) else {
+            return;
+        };
+        self.field_values
+            .entry((of.to_string(), tree.text(name).to_string()))
+            .and_modify(|known| *known = None)
+            .or_insert(value);
+    }
+
+    fn note_function(&mut self, tree: &Tree, at: At) {
+        let Some(name) = tree.child(at, "name") else { return };
+        let name = tree.text(name).to_string();
+        self.functions.entry(name.clone()).or_insert(at);
+        let place = tree.get(at).scope;
+        let holder = tree.parent(place);
+        match tree.kind(holder) {
+            "impl_item" => {
+                let of = tree.child(holder, "type").map_or("", |t| type_name(tree.text(t)));
+                let known = self.methods.entry((of.to_string(), name));
+                known.and_modify(|known| *known = None).or_insert(Some(at));
+            }
+            // Each type can have its own in place of it.
+            "trait_item" => {}
+            _ => {
+                let known = self.free.entry((place, name));
+                known.and_modify(|known| *known = None).or_insert(Some(at));
+            }
+        }
     }
 
     /// Attributes are written as brothers in front of what they are about.
@@ -545,6 +642,109 @@ impl Names {
     /// The type a field of this name has, whatever struct it is in.
     pub fn field_type(&self, name: &str) -> Option<At> {
         self.fields.get(name).copied().flatten()
+    }
+
+    /// The type of the value that `self`, `store` or `self.store` stands for at `at`.
+    fn type_of<'t>(&self, tree: &Tree<'t>, value: &str, at: At) -> Option<&'t str> {
+        match value.trim() {
+            "self" | "Self" => self.own_type(tree, at),
+            value => Some(type_name(tree.text(self.declared(tree, value, at)?))),
+        }
+    }
+
+    /// The type that is written for a variable or a field: `store`, `self.store`.
+    pub fn declared(&self, tree: &Tree, value: &str, at: At) -> Option<At> {
+        let mut declared = match value.rsplit_once('.') {
+            Some((_, field)) => self.field_type(field.trim())?,
+            None => self.vars.get(self.vars.find(value, at)?).value.declared?,
+        };
+        while tree.kind(declared) == "reference_type" {
+            declared = tree.child(declared, "type")?;
+        }
+        Some(declared)
+    }
+
+    /// What the field `self.table` or `store.table` is given, when one place of
+    /// the file alone says it.
+    pub fn field_value(&self, tree: &Tree, written: &str, at: At) -> Option<At> {
+        let (value, field) = written.rsplit_once('.')?;
+        let key = (self.type_of(tree, value, at)?.to_string(), field.trim().to_string());
+        let given = *self.field_values.get(&key)?;
+        given.filter(|_| !self.changed_fields.contains(&key.1))
+    }
+
+    /// The function of this file that is called at `at` as `select`,
+    /// `self.select`, `Self::select` or `Store::select`. `None` when it can be
+    /// one of another file, or one of several.
+    pub fn function_called(&self, tree: &Tree, written: &str, at: At) -> Option<At> {
+        let of_type = |of: &str, name: &str| {
+            let key = (of.to_string(), name.trim().to_string());
+            self.methods.get(&key).copied().flatten()
+        };
+        if let Some((value, name)) = written.rsplit_once('.') {
+            return of_type(self.type_of(tree, value, at)?, name);
+        }
+        if let Some((of, name)) = written.rsplit_once("::") {
+            let own = || self.own_type(tree, at);
+            return of_type(if of == "Self" { own()? } else { of }, name);
+        }
+        if self.vars.find(written, at).is_some() {
+            return None;
+        }
+        let module = self.module_around(tree, tree.get(at).scope);
+        // A module has the functions of the one around it by a `use` alone.
+        let outside = || match module {
+            0 => None,
+            module => self.free_in(tree, tree.get(tree.parent(module)).scope, written),
+        };
+        match self.uses.find(written, at).map(|id| &self.uses.get(id).value) {
+            Some(path) if *path == format!("super::{written}") => outside()?,
+            Some(_) => None,
+            None => {
+                let inside = self.free_in(tree, tree.get(at).scope, written);
+                inside.or_else(|| outside().filter(|_| self.glob("super", at).is_some()))?
+            }
+        }
+    }
+
+    /// The body of the module around a block, or the whole file.
+    fn module_around(&self, tree: &Tree, mut place: At) -> At {
+        while place != 0 && tree.kind(tree.parent(place)) != "mod_item" {
+            place = tree.get(place).scope;
+        }
+        place
+    }
+
+    /// What a name means as that of a function, from a block out to its module.
+    fn free_in(&self, tree: &Tree, mut place: At, name: &str) -> Option<Option<At>> {
+        let module = self.module_around(tree, place);
+        loop {
+            match self.free.get(&(place, name.to_string())) {
+                None if place != module => place = tree.get(place).scope,
+                found => return found.copied(),
+            }
+        }
+    }
+
+    /// Whether the file declares a module of this name.
+    pub fn has_module(&self, name: &str) -> bool {
+        self.modules.contains(name)
+    }
+
+    /// Whether it is written in a test, or in a module for tests.
+    fn is_in_test(&self, tree: &Tree, at: At) -> bool {
+        let of_test = |a: &Attribute| match a.path {
+            "cfg" => a.tokens.is_some_and(|t| tree.flag(t, "test")),
+            path => last_segment(path) == "test",
+        };
+        let mut holder = at;
+        while holder != NONE {
+            if self.attributes(tree, holder).iter().any(of_test) {
+                return true;
+            }
+            holder = tree.parent(holder);
+        }
+        false
     }
 
     /// The type an `impl` block around `at` is for.
@@ -615,6 +815,31 @@ pub(super) struct Attribute<'t> {
     pub tokens: Option<At>,
     /// The expression behind `#[name = value]`.
     pub value: Option<At>,
+}
+
+/// What each name of `let (a, b) = ...` is given; empty when that is not written.
+fn tuple_values(tree: &Tree, value: At, parts: usize) -> Vec<Option<At>> {
+    let value = tree.strip(value);
+    if tree.kind(value) == "tuple_expression" {
+        let values: Vec<Option<At>> = tree.children(value).map(Some).collect();
+        return if values.len() == parts { values } else { Vec::new() };
+    }
+    // utoipa-axum: `let (router, api) = OpenApiRouter::new()...split_for_parts()`,
+    // where the first is still the router.
+    let method = tree.callee(value).and_then(|f| tree.child(f, "field"));
+    if parts == 2 && method.is_some_and(|m| tree.text(m) == "split_for_parts") {
+        return vec![Some(value), None];
+    }
+    Vec::new()
+}
+
+/// The name of a pattern that is nothing but a name: `x`, `mut x`, `&x`.
+fn plain_name(tree: &Tree, pattern: At) -> Option<At> {
+    let mut at = pattern;
+    while matches!(tree.kind(at), "mut_pattern" | "ref_pattern" | "reference_pattern") {
+        at = tree.children(at).find(|c| tree.kind(*c) != "mutable_specifier")?;
+    }
+    (tree.kind(at) == "identifier").then_some(at)
 }
 
 /// `model::Cart<'a, T>` is `Cart`.

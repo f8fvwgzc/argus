@@ -774,7 +774,17 @@ fn tables_of(input: &ResolveInput, res: &Resolved, f: &FactSite) -> BTreeSet<Str
         }
     };
     if !f.key.trim().is_empty() {
-        return sure(&f.key, &f.file_path);
+        let mut ids = sure(&f.key, &f.file_path);
+        if f.kind != fact::TABLE_MODEL && !f.detail.is_empty() {
+            // Sure only of a table that a database has.
+            let described = res
+                .nodes
+                .iter()
+                .filter(|n| n.label == NodeLabel::DbTable && !n.kind.is_empty());
+            let described: BTreeSet<&str> = described.map(|n| n.id.as_str()).collect();
+            ids.retain(|id| described.contains(id.as_str()));
+        }
+        return ids;
     }
     let name = |id: &str| {
         input
@@ -844,13 +854,23 @@ pub fn exposes(input: &ResolveInput, res: &Resolved, f: &FactSite, endpoint: &st
         let rest = whole.strip_suffix(route.as_str());
         rest.is_some_and(|rest| is_mounted_at(input, rest, literal))
     };
-    f.kind == fact::API_EXPOSE && method.eq_ignore_ascii_case(&endpoint.kind) && routes.iter().any(fits)
+    let is_route = f.kind == fact::API_EXPOSE || f.kind == fact::API_DOCUMENTED;
+    is_route && method.eq_ignore_ascii_case(&endpoint.kind) && routes.iter().any(fits)
+}
+
+/// Whether a path of Rust (`super::books::list`) is the end of a qualified name.
+/// Its files are never imported by name; the modules are the way to them.
+fn is_rust_path_to(written: &str, qualified_name: &str) -> bool {
+    let is_module = |part: &&str| !matches!(*part, "crate" | "self" | "super" | "mod" | "main");
+    let path: Vec<&str> = written.split("::").filter(is_module).collect();
+    let name: Vec<&str> = qualified_name.split('.').filter(is_module).collect();
+    written.contains("::") && name.ends_with(&path)
 }
 
 /// Whether a literal fact names the node `to`, for an edge of this type.
 fn justifies(input: &ResolveInput, res: &Resolved, f: &FactSite, edge_type: EdgeType, to: &str) -> bool {
     match (f.kind.as_str(), edge_type) {
-        (fact::API_EXPOSE, EdgeType::ExposesApi) => exposes(input, res, f, to, true),
+        (fact::API_EXPOSE | fact::API_DOCUMENTED, EdgeType::ExposesApi) => exposes(input, res, f, to, true),
         (fact::DB_READ, EdgeType::ReadsFrom)
         | (fact::DB_WRITE, EdgeType::WritesTo)
         | (fact::TABLE_MODEL, EdgeType::ReadsFrom | EdgeType::WritesTo) => tables_of(input, res, f).contains(to),
@@ -906,11 +926,13 @@ pub fn assert_static_is_justified(input: &ResolveInput, res: &Resolved) {
                 let file = file_of[e.from.as_str()];
                 let named = input.symbols.iter().find(|s| s.id == e.from);
                 let name = named.map_or("", |s| s.name.as_str());
+                let whole_name = named.map_or("", |s| s.qualified_name.as_str());
                 let owns = |f: &FactSite| {
                     let named = stands_for(input, &f.target, name);
                     f.symbol_id == e.from
                         || (!file_of.contains_key(f.symbol_id.as_str()) && file == f.file_path)
                         || (named && (f.file_path == file || reaches(&f.file_path, file)))
+                        || is_rust_path_to(&f.target, whole_name)
                 };
                 let literal = input
                     .facts

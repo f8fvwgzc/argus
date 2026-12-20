@@ -288,3 +288,11 @@ pub(super) fn last_segment(path: &str) -> &str {
 pub(super) fn path_before(path: &str) -> &str {
     path.rsplit_once("::").map_or("", |(before, _)| before)
 }
+
+/// Whether every word of `name` is one of these, and one of them is in `needed`:
+/// `execute_sql`, but not `execute_later`.
+pub(super) fn has_only_words(name: &str, needed: &[&str], beside: &[&str]) -> bool {
+    let mut words = name.split('_').filter(|word| !word.is_empty());
+    words.clone().any(|word| needed.contains(&word))
+        && words.all(|word| needed.contains(&word) || beside.contains(&word))
+}

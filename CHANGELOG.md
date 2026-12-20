@@ -93,6 +93,19 @@ answers; it is no promise of fewer tokens. Guide: `docs/ONTOLOGY.md`.
   service describes is linked by a guess, also when it is the only one of that name.
 - The first `argus index` after the update reads every file again, once. With many files it takes as
   long as the first one did. `argus index --force` does that at any time.
+- **More of who uses a table in Rust projects.** SQL that is given to a function of the project itself
+  (`db.execute("INSERT INTO books ...")`) is read too, as a *maybe*, also inside `println!` and other
+  macros. It is certain only when that function is in the same file and hands it to a known database
+  crate. SQL for a crate that Argus does not know is a *maybe* too. Table names that go through a
+  helper (`self.table("books")`), a loop over a written list or a function that returns the query
+  are a *maybe*, and only for a table that a file describes. A schema that the file spells out is put
+  in front of the table (`auth.users`), and one that is put in when the program runs no longer hides
+  the table behind it.
+- **Routes of utoipa-axum** are found when the handlers are in other files than the router, with all
+  prefixes. A documented handler that no router names is no longer listed as a route. Paths of Rust
+  modules (`api::books::router`) are followed to their file, so more routes of axum, actix-web and
+  rocket have their prefix and are certain. A route whose router cannot be followed, or that nobody
+  calls, is a *maybe*.
 - **Where the time goes** (`argus profile import`, `profile_notes`, "shadow" by default): a recorded
   profile is tied to your functions, and Codex can get the list when you ask it to make something
   faster. By default this is only counted and nothing is sent.

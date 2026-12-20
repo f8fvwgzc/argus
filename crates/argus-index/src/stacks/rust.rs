@@ -51,9 +51,13 @@ const WORDS: &[&str] = &[
     "rdkafka",
     "lapin",
     "nats",
-    // SQL in constants of a file that runs none itself.
+    // SQL in a file that names none of the crates.
     "SELECT ",
+    "SELECT\n",
     "select ",
+    "select\n",
+    "INSERT OR ",
+    "insert or ",
     "INSERT INTO ",
     "insert into ",
     "UPDATE ",

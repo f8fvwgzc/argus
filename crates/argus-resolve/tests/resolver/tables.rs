@@ -3,7 +3,7 @@
 
 use crate::support::*;
 use argus_core::schema::{ColumnDef, Key, KeyKind, Reference, SchemaOp, SchemaSite, SchemaSource, TableDef};
-use argus_core::{fact, service_id, table_id, table_id_in, EdgeType, NodeLabel, Resolved};
+use argus_core::{described, fact, service_id, table_id, table_id_in, EdgeType, NodeLabel, Resolved};
 
 /// The tables a symbol has edges to, with the method of each edge.
 fn touched(res: &Resolved, edge_type: EdgeType, symbol: &str) -> Vec<(String, &'static str)> {
@@ -285,6 +285,53 @@ fn of_several_databases_the_nearest_is_a_guess() {
         let table = table_id_in(&format!("migrations:{database}"), "users");
         assert_eq!(read_by(&res, symbol), [(table, "inferred")], "{database}");
     }
+}
+
+#[test]
+fn what_counts_only_of_a_described_table() {
+    let mut r = Repo::new();
+    for path in ["db/1.sql", "src/store.rs"] {
+        r.file(path, "shop");
+    }
+    for table in ["items", "audit.events"] {
+        r.creates("db/1.sql", table);
+    }
+    let mut uses = |name: &str, literal: bool| {
+        let symbol = r.function("src/store.rs", &format!("f{}", r.input.symbols.len()));
+        r.fact(&symbol, fact::DB_READ, name, described::COUNTS, 7, literal);
+        symbol
+    };
+    let id = |name: &str| table_id_in("migrations:db", name);
+    let cases = [
+        ("items", false, Some((id("items"), "inferred"))),
+        // Whatever else the fact says, it is a guess.
+        ("items", true, Some((id("items"), "inferred"))),
+        // The only one of the name, in a schema that nobody wrote.
+        ("events", false, Some((id("audit.events"), "inferred"))),
+        ("drafts", false, None),
+    ];
+    let symbols: Vec<String> = cases.iter().map(|(name, literal, _)| uses(name, *literal)).collect();
+    let res = run(&r);
+    for ((name, _, expected), symbol) in cases.iter().zip(&symbols) {
+        let expected: Vec<_> = expected.clone().into_iter().collect();
+        assert_eq!(read_by(&res, symbol), expected, "{name}");
+    }
+    assert_eq!(res.stats.counts.get("READS_FROM/external"), Some(&1));
+}
+
+#[test]
+fn a_word_that_no_database_but_several_have_is_a_guess_too() {
+    let mut r = Repo::new();
+    for n in 0..17 {
+        let path = format!("tenants/t{n}/1.sql");
+        r.file(&path, "shop");
+        r.creates(&path, "orders");
+    }
+    r.file("src/store.rs", "shop");
+    let load = r.function("src/store.rs", "load");
+    r.fact(&load, fact::DB_READ, "orders", described::COUNTS, 7, false);
+    // It is a table, though nothing says of which of the many.
+    assert_eq!(read_by(&run(&r), &load), [(table_id("orders"), "inferred")]);
 }
 
 #[test]

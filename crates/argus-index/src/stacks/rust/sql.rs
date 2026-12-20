@@ -2,14 +2,14 @@
 //! to run, and the SQL a file keeps in constants.
 
 use super::names::VarKind;
-use super::text::{For, Text};
-use super::tree::{last_segment, At, Chain, Step, NONE};
+use super::text::{one_line, For, Text};
+use super::tree::{has_only_words, last_segment, path_before, squeeze, At, Chain, Step, NONE};
 use super::{File, Out, Site};
 use crate::ddl;
 use crate::facts::{self, Piece};
 use crate::sites::takes_away;
-use argus_core::fact;
 use argus_core::schema::{SchemaOp, SchemaSource};
+use argus_core::{described, fact};
 use std::collections::{HashMap, HashSet};
 
 /// Crates that run SQL text.
@@ -32,6 +32,44 @@ const SQL_CRATES: &[&str] = &[
     "tokio_postgres",
     "tokio_rusqlite",
 ];
+
+/// Crates that hand out a connection of one of these.
+const POOL_CRATES: &[&str] = &["bb8", "deadpool", "mobc", "r2d2"];
+
+/// Crates whose types and functions are around a value of another one:
+/// `std::sync::Arc::new(client)`.
+const AROUND_CRATES: &[&str] = &[
+    "alloc",
+    "anyhow",
+    "async_std",
+    "core",
+    "futures",
+    "once_cell",
+    "parking_lot",
+    "std",
+    "tokio",
+];
+
+/// Whether what a path names is of a crate for SQL, or of a part of one:
+/// `sqlx_postgres`, `deadpool_sqlite`.
+fn is_sql_crate(path: &str) -> bool {
+    let first = path.split("::").next().unwrap_or(path);
+    let is = |name: &&str| {
+        first
+            .strip_prefix(*name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+    };
+    SQL_CRATES.iter().chain(POOL_CRATES).any(is)
+}
+
+/// Whether a path, as the `use` declarations spell it out, is of a crate that is
+/// none of these. Of a name alone, or of a type, it is not known.
+fn is_of_another_crate(path: &str) -> bool {
+    let Some((first, _)) = path.split_once("::") else {
+        return false;
+    };
+    first.starts_with(|c: char| c.is_lowercase()) && !AROUND_CRATES.contains(&first) && !is_sql_crate(path)
+}
 
 /// Functions and methods of these crates that take a statement.
 fn runs_sql(name: &str) -> bool {
@@ -85,6 +123,84 @@ fn runs_sql(name: &str) -> bool {
     )
 }
 
+/// Words of the name of a function that runs a statement, and words that can
+/// stand beside them without saying anything else.
+const RUNNING: &[&str] = &["batch", "exec", "execute", "fetch", "prepare", "query", "run"];
+const BESIDE_RUNNING: &[&str] = &[
+    "all",
+    "and",
+    "args",
+    "as",
+    "async",
+    "blocking",
+    "cached",
+    "conn",
+    "count",
+    "db",
+    "drop",
+    "first",
+    "in",
+    "iter",
+    "list",
+    "many",
+    "map",
+    "named",
+    "one",
+    "opt",
+    "optional",
+    "params",
+    "pool",
+    "raw",
+    "retry",
+    "returning",
+    "row",
+    "rows",
+    "scalar",
+    "script",
+    "simple",
+    "single",
+    "sql",
+    "statement",
+    "statements",
+    "stmt",
+    "stream",
+    "then",
+    "transaction",
+    "try",
+    "tx",
+    "typed",
+    "unprepared",
+    "value",
+    "values",
+    "vec",
+    "with",
+];
+
+/// Whether a function is called like one that runs the statement it is given:
+/// `execute_sql`, `query_one`, `run`. Every word of the name must say so, because
+/// `query_hash` and `run_parser` do something else with it. `with_query` tells
+/// somebody what to expect.
+fn is_called_to_run(name: &str) -> bool {
+    has_only_words(name, RUNNING, BESIDE_RUNNING) && !name.starts_with("with_")
+}
+
+/// What is known of who runs a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    /// It is given to a function of one of the crates.
+    Crate,
+    /// It is given to a function that is called like one of these. Whether that
+    /// one runs it, and in which database, nobody has seen.
+    Named,
+    /// Nobody is seen to run it.
+    Unseen,
+}
+
+/// Macros that write down code, which nothing runs here.
+fn makes_code(name: &str) -> bool {
+    matches!(name, "quote" | "quote_spanned" | "parse_quote" | "stringify")
+}
+
 /// `sqlx::query!` and its brothers. `query_file!` names a file and no SQL.
 fn is_query_macro(name: &str) -> bool {
     matches!(
@@ -130,22 +246,23 @@ pub(super) fn read(file: &File, statements: Ddl, out: &mut Out) {
     let runs = file.names.mentions(SQL_CRATES);
     let mut sql = Sql {
         file,
+        runs,
         grown: HashMap::new(),
         read: HashSet::new(),
     };
-    if runs {
-        sql.note_growth();
-        for chain in &file.chains {
-            sql.chain(chain, out);
-        }
-        sql.macros(out);
+    sql.note_growth();
+    for chain in &file.chains {
+        sql.chain(chain, out);
     }
-    sql.rest(runs, out);
-    sql.schema(runs, statements, out);
+    sql.macros(out);
+    sql.rest(out);
+    sql.schema(statements, out);
 }
 
 struct Sql<'f, 'a> {
     file: &'f File<'a>,
+    /// Whether the file names one of the crates.
+    runs: bool,
     /// What is added to a variable after it is made (`sql.push_str(" JOIN x")`),
     /// in order: the place and the string, or a hole for a value and for what
     /// another function adds (`push_order(&mut sql)`).
@@ -221,12 +338,14 @@ impl<'a> Sql<'_, 'a> {
                 text.lines.extend(more.lines.iter().skip(1));
                 text.literals.extend(more.literals);
             }
+            // `q.push(table("books"))`: what it makes is asked where it is written.
             None => {
                 // Another function adds whole words, and no end of the last one.
                 if self.file.tree.kind(place) == "reference_expression" {
                     text.pieces.push(Piece::Text(" ".to_string()));
                 }
-                text.pieces.push(Piece::Hole(String::new()));
+                let made = added.map(|a| self.file.strings.guess(&one_line(self.file.tree.text(a)), a));
+                text.pieces.push(Piece::Hole(made.unwrap_or_default()));
             }
         }
     }
@@ -238,24 +357,147 @@ impl<'a> Sql<'_, 'a> {
             let name = tree.text(path);
             let function = last_segment(name);
             if function == "new" || function == "with_arguments" {
-                if super::names::strip_type_arguments(name).contains("QueryBuilder") {
+                if self.runs && super::names::strip_type_arguments(name).contains("QueryBuilder") {
                     self.builder(chain, out);
                 }
-            } else if runs_sql(function) || (function == "up" && name.starts_with("M::")) {
-                self.call(chain.base, out);
+            } else if self.runs && function == "up" && name.starts_with("M::") {
+                self.call(chain.base, Run::Crate, out);
+            } else {
+                self.call(chain.base, self.run_by_path(&squeeze(name), chain.base), out);
             }
         }
-        for step in chain.steps.iter().filter(|s| runs_sql(s.name)) {
-            self.call(step.call, out);
+        for (i, step) in chain.steps.iter().enumerate() {
+            // What the first one is called on is written; the others are called
+            // on what the one before gives back.
+            let receiver = (i == 0).then_some(chain.base);
+            self.call(step.call, self.run_by_method(receiver, step.name, step.call), out);
         }
-        self.parameter(chain, out);
+        if self.runs {
+            self.parameter(chain, out);
+        }
+    }
+
+    /// Who runs a statement that is given to a function of this name.
+    fn run_by(&self, function: &str) -> Run {
+        match function {
+            _ if self.runs && runs_sql(function) => Run::Crate,
+            _ if is_called_to_run(function) => Run::Named,
+            _ => Run::Unseen,
+        }
+    }
+
+    /// The same for a function that is called by its path at `at`.
+    fn run_by_path(&self, path: &str, at: At) -> Run {
+        let (file, run) = (self.file, self.run_by(last_segment(path)));
+        // `DbError::query("SELECT ...")` tells what went wrong.
+        if run == Run::Unseen || path_before(path).ends_with("Error") {
+            return Run::Unseen;
+        }
+        if let Some(function) = file.names.function_called(file.tree, path, at) {
+            return self.run_inside(function);
+        }
+        let path = file.names.expand(file.tree, path, at);
+        match self.is_of_project(&path) || is_of_another_crate(&path) {
+            true => Run::Named,
+            false => run,
+        }
+    }
+
+    /// The same for a method, and the value it is called on where that is written.
+    fn run_by_method(&self, receiver: Option<At>, name: &str, at: At) -> Run {
+        let (file, run) = (self.file, self.run_by(name));
+        let Some(receiver) = receiver.filter(|_| run != Run::Unseen) else {
+            return run;
+        };
+        if matches!(file.tree.kind(receiver), "self" | "identifier" | "field_expression") {
+            let path = format!("{}.{name}", squeeze(file.tree.text(receiver)));
+            if let Some(function) = file.names.function_called(file.tree, &path, at) {
+                return self.run_inside(function);
+            }
+        }
+        match self.is_made_elsewhere(receiver) {
+            true => Run::Named,
+            false => run,
+        }
+    }
+
+    /// Whether a value is seen to be of a crate that is none of these:
+    /// `client: &warehouse::Client`. A type of the project can be another name for
+    /// one of theirs.
+    fn is_made_elsewhere(&self, value: At) -> bool {
+        let path = self.made_by(value);
+        path.is_some_and(|path| !self.is_of_project(&path) && is_of_another_crate(&path))
+    }
+
+    /// The path of the type a value has, or of the function that makes it:
+    /// `warehouse::Client` for `client: &warehouse::Client`. Not for a type with
+    /// arguments, which can be around anything: `Arc<Mutex<Connection>>`.
+    fn made_by(&self, value: At) -> Option<String> {
+        let (tree, names) = (self.file.tree, self.file.names);
+        let called = |call: At| Some(self.file.path(tree.called_path(tree.chain(call).base)?));
+        if tree.kind(value) == "call_expression" {
+            return called(value);
+        }
+        let written = tree.text(value);
+        match names.declared(tree, written, value) {
+            Some(of) if matches!(tree.kind(of), "type_identifier" | "scoped_type_identifier") => {
+                Some(self.file.path(of))
+            }
+            Some(_) => None,
+            None => called(names.vars.get(names.vars.find(written, value)?).value.value?),
+        }
+    }
+
+    /// Whether a path, as the `use` declarations spell it out, starts in the project.
+    fn is_of_project(&self, path: &str) -> bool {
+        let Some((first, _)) = path.split_once("::") else {
+            return false;
+        };
+        matches!(first, "crate" | "self" | "super") || self.file.names.has_module(first)
+    }
+
+    /// What a function of this file does with the statement it is given: it hands
+    /// it to one of the crates, it runs something, or it runs nothing.
+    fn run_inside(&self, function: At) -> Run {
+        let tree = self.file.tree;
+        let parameters = tree.child(function, "parameters");
+        let parameters = parameters.map_or(Vec::new(), |list| tree.children(list).collect());
+        let is_given = |argument: &At| {
+            let name = tree.text(tree.strip(*argument));
+            let names = parameters.iter().filter_map(|p| tree.child(*p, "pattern"));
+            names.into_iter().any(|p| tree.text(p) == name)
+        };
+        let mut found = Run::Unseen;
+        for at in function..tree.get(function).end {
+            let name = match tree.kind(at) {
+                "call_expression" => tree.callee(at),
+                // `sqlx::query!(...)`
+                "macro_invocation" => tree.child(at, "macro"),
+                _ => None,
+            };
+            let Some(callee) = name else { continue };
+            let name = tree.child(callee, "field").unwrap_or(callee);
+            let is_elsewhere = || {
+                let value = tree.child(callee, "value").map(|v| tree.strip(v));
+                value.is_some_and(|v| self.is_made_elsewhere(v))
+            };
+            match self.run_by(last_segment(tree.text(name))) {
+                Run::Crate if tree.arguments(at).first().is_some_and(is_given) && !is_elsewhere() => return Run::Crate,
+                Run::Unseen => {}
+                _ => found = Run::Named,
+            }
+        }
+        found
     }
 
     /// The statement among the first arguments of a call.
-    fn call(&mut self, call: At, out: &mut Out) {
+    fn call(&mut self, call: At, run: Run, out: &mut Out) {
+        if run == Run::Unseen {
+            return;
+        }
         for argument in self.file.tree.arguments(call).into_iter().take(3) {
             if let Some(text) = self.statement(argument) {
-                self.tables(&text, argument, true, out);
+                self.tables(&text, argument, run, out);
             }
         }
     }
@@ -287,14 +529,14 @@ impl<'a> Sql<'_, 'a> {
             self.add_part(*place, *part, &mut whole);
         }
         if !facts::sql_refs(&whole.pieces).is_empty() {
-            self.tables(&whole, first, true, out);
+            self.tables(&whole, first, Run::Crate, out);
             return;
         }
         // Parts of a statement whose start, or another part, is made elsewhere.
         let defined = defined(&whole);
         for (place, part) in parts {
             if let Some(text) = part.and_then(|p| file.strings.of(p, For::Sql)) {
-                self.tables(&fragment(text, &defined), place, false, out);
+                self.tables(&fragment(text, &defined), place, Run::Unseen, out);
             }
         }
     }
@@ -320,14 +562,18 @@ impl<'a> Sql<'_, 'a> {
             let Some(text) = added(file, step).flatten().and_then(|a| file.strings.of(a, For::Sql)) else {
                 continue;
             };
-            self.tables(&fragment(text, &[]), step.call, false, out);
+            self.tables(&fragment(text, &[]), step.call, Run::Unseen, out);
         }
     }
 
     fn macros(&mut self, out: &mut Out) {
         let file = self.file;
         let tree = &file.tree;
+        let run = if self.runs { Run::Crate } else { Run::Named };
         for at in 0..tree.len() {
+            if tree.kind(at) == "token_tree" {
+                self.call_in_macro(at, out);
+            }
             if tree.kind(at) != "macro_invocation" {
                 continue;
             }
@@ -348,52 +594,114 @@ impl<'a> Sql<'_, 'a> {
                 self.add_part(*part, Some(*part), &mut text);
             }
             let lines = (tree.get(group[0]).lines.0, tree.get(group[group.len() - 1]).lines.1);
-            self.give(&text, at, lines, true, out);
+            self.give(&text, at, lines, run, out);
+        }
+    }
+
+    /// `println!("{}", db.query_one("SELECT ..."))`: the arguments of a macro are
+    /// loose signs, where a name in front of a `(` is a function that is called.
+    fn call_in_macro(&mut self, list: At, out: &mut Out) {
+        let file = self.file;
+        let tree = &file.tree;
+        let holder = tree.parent(list);
+        if tree.kind(holder) != "token_tree" || tree.kind(list - 1) != "identifier" {
+            return;
+        }
+        let name = list - 1;
+        if self.run_by(tree.text(name)) == Run::Unseen || !tree.text(list).starts_with('(') {
+            return;
+        }
+        let mut around = holder;
+        while tree.kind(around) == "token_tree" {
+            around = tree.parent(around);
+        }
+        let called = tree.child(around, "macro").map_or("", |m| last_segment(tree.text(m)));
+        if tree.kind(around) != "macro_invocation" || makes_code(called) {
+            return;
+        }
+        // The path or the value in front: `crate::db::`, `self.db.`.
+        let mut first = name;
+        while first >= holder + 4 && matches!(tree.kind(first - 1), "::" | ".") {
+            first -= 2;
+        }
+        let run = match tree.kind(name - 1) {
+            "::" => self.run_by_path(&squeeze(tree.span(first, name)), name),
+            "." => self.run_by_method((first == name - 2).then_some(first), tree.text(name), name),
+            _ => self.run_by_path(tree.text(name), name),
+        };
+        if run == Run::Unseen {
+            return;
+        }
+        for argument in tree.groups(list).iter().take(3) {
+            self.tables(&file.strings.of_tokens(argument), argument[0], run, out);
         }
     }
 
     /// A fact for each table of a statement written or named at `at`.
-    fn tables(&mut self, text: &Text, at: At, sure: bool, out: &mut Out) {
+    fn tables(&mut self, text: &Text, at: At, run: Run, out: &mut Out) {
         let file = self.file;
         let lines = file.tree.get(at).lines;
-        self.give(text, at, lines, sure, out);
+        self.give(text, at, lines, run, out);
     }
 
-    fn give(&mut self, text: &Text, at: At, lines: (i64, i64), sure: bool, out: &mut Out) {
+    fn give(&mut self, text: &Text, at: At, lines: (i64, i64), run: Run, out: &mut Out) {
         let file = self.file;
-        for found in facts::sql_refs(&text.pieces) {
+        let pieces = self.with_schemas(&text.pieces, at);
+        // `index.query("select a book")`: English and SQL are told apart by what
+        // the files describe, where nobody is seen to run it.
+        let is_plain = run == Run::Named && !is_shouted(&pieces);
+        for found in facts::sql_refs(&pieces) {
             self.read.extend(&text.literals);
-            let (table, literal) = match found.hole {
-                None => (found.table, sure && found.known),
-                // The name is held by a constant of this file, or is not known.
-                Some(hole) => {
-                    let Some(Piece::Hole(expression)) = text.pieces.get(hole) else {
-                        continue;
-                    };
-                    let word = file.strings.word(expression, at);
-                    let Some(table) = word.and_then(|w| facts::table_name(&w)) else {
-                        continue;
-                    };
-                    (table, false)
-                }
-            };
-            // What SQLite answers to a `PRAGMA`, as a table.
-            if !found.write && table.starts_with("pragma_") {
-                continue;
-            }
             let kind = if found.write { fact::DB_WRITE } else { fact::DB_READ };
-            out.fact(file, lines, kind, &table, "", literal);
+            let Some(hole) = found.hole else {
+                let detail = if is_plain { described::COUNTS } else { "" };
+                let literal = run == Run::Crate && found.known;
+                // What SQLite answers to a `PRAGMA`, as a table.
+                if found.write || !found.table.starts_with("pragma_") {
+                    out.fact(file, lines, kind, &found.table, detail, literal);
+                }
+                continue;
+            };
+            let Some(Piece::Hole(expression)) = text.pieces.get(hole) else {
+                continue;
+            };
+            let (words, is_held) = file.strings.table_words(expression, at);
+            let schema = schema_before(&pieces[..hole]);
+            // A constant at that place, in a file that works with a database, is
+            // the name of a table also when no file describes one.
+            let detail = if is_held && self.runs { "" } else { described::COUNTS };
+            for table in words.iter().filter_map(|w| facts::table_name(w)) {
+                let table = match &schema {
+                    Some(schema) if !table.contains('.') => format!("{schema}.{table}"),
+                    _ => table,
+                };
+                out.fact(file, lines, kind, &table, detail, false);
+            }
         }
+    }
+
+    /// The pieces with the schema in front of a table where the file says what it
+    /// is (`{AUTH}.users`), each at its old place. One that it does not say stays
+    /// a hole, and the table can then be one of any schema.
+    fn with_schemas(&self, pieces: &[Piece], at: At) -> Vec<Piece> {
+        let written = pieces.iter().enumerate().map(|(i, piece)| {
+            let schema = match piece {
+                Piece::Hole(expression) if is_in_front(pieces, i) => self.file.strings.schema(expression, at),
+                _ => None,
+            };
+            schema.map_or_else(|| piece.clone(), Piece::Text)
+        });
+        written.collect()
     }
 
     /// SQL that no call here is seen to run: constants, which other files may
     /// use, and, in a file that names one of the crates, what a function of the
     /// project is given.
-    fn rest(&mut self, runs: bool, out: &mut Out) {
+    fn rest(&mut self, out: &mut Out) {
         let file = self.file;
         for (root, place) in &file.roots {
             let constant = *place == Place::Constant;
-            if !(runs || constant) || *place == Place::Message {
+            if !(self.runs || constant) || *place == Place::Message {
                 continue;
             }
             let Some(text) = file.strings.of(*root, For::Sql) else {
@@ -402,18 +710,22 @@ impl<'a> Sql<'_, 'a> {
             if text.literals.iter().all(|l| self.read.contains(l)) {
                 continue;
             }
-            self.tables(&text, *root, runs && constant, out);
+            let run = if self.runs && constant { Run::Crate } else { Run::Unseen };
+            self.tables(&text, *root, run, out);
         }
     }
 
     /// The statements about the schema, where they are written.
-    fn schema(&mut self, runs: bool, statements: Ddl, out: &mut Out) {
+    fn schema(&mut self, statements: Ddl, out: &mut Out) {
         let file = self.file;
         let tree = &file.tree;
+        let runs = self.runs;
         let mut found = Vec::new();
         for (root, place) in &file.roots {
             let constant = *place == Place::Constant;
-            if !(runs || constant) || *place == Place::Message || goes_back(file, *root) {
+            // Given to a function of the project: read, and never certain.
+            let is_run = || called_with(file, *root).is_some_and(is_called_to_run);
+            if *place == Place::Message || !(runs || constant || is_run()) || goes_back(file, *root) {
                 continue;
             }
             let Some(text) = file.strings.of(*root, For::Key) else {
@@ -454,6 +766,45 @@ impl<'a> Sql<'_, 'a> {
             }
         }
     }
+}
+
+/// Whether a hole has a `.` and a name behind it: `{schema}.books`.
+fn is_in_front(pieces: &[Piece], hole: usize) -> bool {
+    let Some(Piece::Text(after)) = pieces.get(hole + 1) else {
+        return false;
+    };
+    let after = after.strip_prefix(['"', '`', ']']).unwrap_or(after);
+    match after.strip_prefix('.').map(|rest| rest.chars().next()) {
+        Some(Some(first)) => first.is_alphabetic() || matches!(first, '_' | '"' | '`' | '['),
+        Some(None) => matches!(pieces.get(hole + 2), Some(Piece::Hole(_))),
+        None => false,
+    }
+}
+
+/// The schema that is written at the end of a text, in front of the name of a
+/// table that is not: `SELECT id FROM "auth".`
+fn schema_before(pieces: &[Piece]) -> Option<String> {
+    let mut before = String::new();
+    for piece in pieces {
+        match piece {
+            Piece::Text(text) => before.push_str(text),
+            // Nothing of what is in front of it is of one name with the table.
+            Piece::Hole(_) => before = " ".to_string(),
+        }
+    }
+    let before = before.trim_end_matches(['"', '`', '[']).strip_suffix('.')?;
+    let is_between = |c: char| c.is_whitespace() || matches!(c, '(' | ',');
+    facts::table_name(before.rsplit(is_between).next()?)
+}
+
+/// Whether the first word of a text is in capital letters: `SELECT`.
+fn is_shouted(pieces: &[Piece]) -> bool {
+    let Some(Piece::Text(text)) = pieces.first() else {
+        return false;
+    };
+    let text = text.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    let mut letters = text.chars().take_while(|c| c.is_alphabetic()).peekable();
+    letters.peek().is_some() && letters.all(char::is_uppercase)
 }
 
 /// A part of a statement as a statement, so that the tables it names are read.
@@ -580,7 +931,10 @@ fn goes_back(file: &File, root: At) -> bool {
 /// The name of the function or macro a string is an argument of.
 pub(super) fn called_with<'a>(file: &File<'a>, root: At) -> Option<&'a str> {
     let tree = &file.tree;
-    let list = tree.parent(root);
+    let mut list = tree.parent(root);
+    if tree.kind(list) == "reference_expression" {
+        list = tree.parent(list);
+    }
     let call = tree.parent(list);
     match (tree.kind(list), tree.kind(call)) {
         ("arguments", "call_expression") => {

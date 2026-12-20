@@ -10,10 +10,10 @@ use crate::edges::Prov;
 use crate::imports::Slot;
 use crate::lookup::{At, Resolver};
 use crate::routes::{has_hole, join_prefixes};
-use crate::symbols::{Index, Lang};
+use crate::symbols::{Index, Lang, Want};
 use crate::targets::{Named, Targets};
 use crate::written::{folder_of, Written};
-use argus_core::{fact, kind, FactSite, SymbolRec};
+use argus_core::{fact, kind, lang, CallSite, FactSite, SymbolRec};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How many mounts are followed from a route outwards.
@@ -56,9 +56,13 @@ pub(crate) struct Mounts<'a> {
     around: Around<'a>,
     /// Symbol id -> who mounts it.
     by_router: HashMap<&'a str, Mounted<'a>>,
-    /// Names that a mount with a prefix uses and several symbols have: the routes
-    /// of each of them can have that prefix.
-    doubtful: HashSet<(&'a str, &'a str)>,
+    /// The names of the mounts whose router can be one that was not found, with
+    /// the family of languages they are written in.
+    unfollowed: HashSet<(&'a str, &'a str)>,
+    /// The symbols whose own routes may be under a prefix that is not known, or
+    /// not be served at all: a mount that cannot be followed has their name, or
+    /// they are [`idle`].
+    in_doubt: HashSet<&'a str>,
     /// file -> the mounted routers of other files that it imports. A route of
     /// the file can be registered on one of them (`from shop import blueprint`).
     imported: HashMap<&'a str, BTreeMap<&'a str, &'a SymbolRec>>,
@@ -71,31 +75,45 @@ pub(crate) struct Mounts<'a> {
 
 impl<'a> Mounts<'a> {
     /// `facts` are in a fixed order.
-    pub fn new(targets: &Targets<'_, 'a>, facts: &[&'a FactSite]) -> Mounts<'a> {
+    pub fn new(targets: &Targets<'_, 'a>, facts: &[&'a FactSite], calls: &[CallSite]) -> Mounts<'a> {
         let ix = targets.resolver.ix;
         let mounts = || facts.iter().copied().filter(|f| f.kind == fact::API_MOUNT);
         let mut found = Mounts {
             around: Around::default(),
             by_router: HashMap::new(),
-            doubtful: HashSet::new(),
+            unfollowed: HashSet::new(),
+            in_doubt: idle(ix, facts, calls),
             imported: HashMap::new(),
             known: HashMap::new(),
             external: 0,
             ambiguous: 0,
         };
-        if mounts().next().is_none() {
+        if mounts().next().is_none() && found.in_doubt.is_empty() {
             return found;
         }
-        let registered = facts
-            .iter()
-            .filter(|f| f.kind == fact::API_MOUNT || f.kind == fact::API_EXPOSE);
-        found.around = Around::new(ix, registered.map(|f| f.file_path.as_str()).collect());
+        let registered = || {
+            let kinds = [fact::API_MOUNT, fact::API_EXPOSE, fact::API_DOCUMENTED];
+            facts.iter().filter(move |f| kinds.contains(&f.kind.as_str()))
+        };
+        found.around = Around::new(ix, registered().map(|f| f.file_path.as_str()).collect());
         for f in mounts() {
             let by = found.around.registrars(ix, f);
             let Some(user) = ix.sym(&f.symbol_id).or_else(|| by.first().copied()) else {
                 continue;
             };
-            match router(targets, user, f) {
+            let found_router = router(targets, user, f);
+            // What a `use` of Rust hands on is not read, so a router that is not
+            // found can be of the project. In the others it is one of a package.
+            let is_open = match found_router {
+                Named::One(..) => false,
+                _ if ix.lang_name(&f.file_path) == lang::RUST => true,
+                Named::Several => !f.key.trim().is_empty(),
+                Named::Nothing => false,
+            };
+            if let Some(written) = Written::of(&f.target).filter(|_| is_open) {
+                found.unfollowed.insert((ix.family(&f.file_path), written.name));
+            }
+            match found_router {
                 Named::One(router, prov) => {
                     let mounted = found.by_router.entry(&router.symbol.id).or_default();
                     mounted.variables.insert(router.variable);
@@ -106,14 +124,15 @@ impl<'a> Mounts<'a> {
                         by,
                     });
                 }
-                Named::Several => {
-                    found.ambiguous += 1;
-                    if let Some(written) = Written::of(&f.target).filter(|_| !f.key.trim().is_empty()) {
-                        found.doubtful.insert((ix.family(&f.file_path), written.name));
-                    }
-                }
+                Named::Several => found.ambiguous += 1,
                 Named::Nothing => found.external += 1,
             }
+        }
+        for f in registered().filter(|_| !found.unfollowed.is_empty()) {
+            let around = found.around.registrars(ix, f).into_iter();
+            let named = around.filter(|s| s.kind != kind::MODULE && found.may_name(ix, s));
+            let named: Vec<&str> = named.map(|s| s.id.as_str()).collect();
+            found.in_doubt.extend(named);
         }
         found.note_imported(targets.resolver, facts);
         found
@@ -150,6 +169,27 @@ impl<'a> Mounts<'a> {
         }
     }
 
+    /// Whether a mount names this symbol itself. One in a test says nothing
+    /// about the program.
+    pub fn names(&self, symbol: &SymbolRec) -> bool {
+        let mounted = self.by_router.get(symbol.id.as_str());
+        mounted.is_some_and(|m| m.mounts.iter().any(|m| symbol.is_test || !m.is_test))
+    }
+
+    /// Whether a mount that could not be followed has the name of this symbol.
+    pub fn may_name(&self, ix: &Index, symbol: &SymbolRec) -> bool {
+        let family = ix.family(&symbol.file_path);
+        self.unfollowed.contains(&(family, symbol.name.as_str()))
+    }
+
+    /// How sure the routes are that nothing is seen to put under a prefix.
+    fn at_the_end(&self, around: &[&SymbolRec]) -> Prov {
+        match around.iter().any(|s| self.in_doubt.contains(s.id.as_str())) {
+            true => Prov::INFERRED_BARE,
+            false => Prov::SAME_FILE,
+        }
+    }
+
     /// The prefixes of a route that the fact registers: one for each way its
     /// router is mounted, and an empty one when it is mounted nowhere.
     pub fn prefixes(&mut self, ix: &Index<'a>, f: &FactSite) -> Vec<Prefix> {
@@ -159,7 +199,7 @@ impl<'a> Mounts<'a> {
                 prov,
             }]
         };
-        if self.by_router.is_empty() && self.doubtful.is_empty() {
+        if self.by_router.is_empty() && self.in_doubt.is_empty() {
             return bare(Prov::SAME_FILE);
         }
         let around = self.around.registrars(ix, f);
@@ -171,12 +211,7 @@ impl<'a> Mounts<'a> {
             imported.values().next().copied().filter(|_| imported.len() == 1)
         });
         let Some(router) = router else {
-            let can_be = |s: &&'a SymbolRec| {
-                let name = (ix.family(&s.file_path), s.name.as_str());
-                s.kind != kind::MODULE && self.doubtful.contains(&name)
-            };
-            let in_doubt = around.iter().any(can_be);
-            return bare(if in_doubt { Prov::INFERRED_BARE } else { sure });
+            return bare(sure.weaker(self.at_the_end(&around)));
         };
         let id = router.id.as_str();
         if !self.known.contains_key(id) {
@@ -247,7 +282,7 @@ impl<'a> Mounts<'a> {
                     way.routers.pop();
                     complete
                 }
-                None => way.ends(prov, found),
+                None => way.ends(prov.weaker(self.at_the_end(&mount.by)), found),
             };
             way.prefixes.pop();
             if !complete {
@@ -257,6 +292,38 @@ impl<'a> Mounts<'a> {
         // Mounted only by what it mounts itself.
         goes_on || way.ends(prov.weaker(Prov::INFERRED_BARE), found)
     }
+}
+
+/// The functions of Rust that register routes though nobody asks for them: they
+/// are not called, and no router names them. Only in a service with a `main` in
+/// which another one is followed to the end, because a program can also begin in
+/// a function that an attribute marks (`#[launch]`).
+fn idle<'a>(ix: &Index<'a>, facts: &[&'a FactSite], calls: &[CallSite]) -> HashSet<&'a str> {
+    let targets = |kind: &'static str| {
+        let facts = facts.iter().filter(move |f| f.kind == kind);
+        facts.filter_map(|f| Some(Written::of(&f.target)?.name))
+    };
+    let mounted: HashSet<&str> = targets(fact::API_MOUNT).collect();
+    let handlers: HashSet<&str> = targets(fact::API_EXPOSE).collect();
+    let called: HashSet<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+    let registering = facts
+        .iter()
+        .filter(|f| f.kind == fact::API_MOUNT || f.kind == fact::API_EXPOSE)
+        .filter_map(|f| ix.sym(&f.symbol_id))
+        .filter(|s| s.kind == kind::FUNCTION && !s.is_test && ix.lang_name(&s.file_path) == lang::RUST);
+    let registering: Vec<&SymbolRec> = registering.collect();
+    let is_main = |s: &&SymbolRec| s.name == "main";
+    let is_end =
+        |s: &&&SymbolRec| is_main(s) || (called.contains(s.name.as_str()) && !mounted.contains(s.name.as_str()));
+    let followed: HashSet<&str> = registering.iter().filter(is_end).map(|s| s.service.as_str()).collect();
+    let mains = ix.named_iter("main", Want::Callable);
+    let programs: HashSet<&str> = mains.map(|s| s.service.as_str()).collect();
+    let is_idle = |s: &&SymbolRec| {
+        let name = s.name.as_str();
+        let is_named = is_main(s) || [&called, &mounted, &handlers].iter().any(|names| names.contains(name));
+        !is_named && followed.contains(s.service.as_str()) && programs.contains(s.service.as_str())
+    };
+    registering.into_iter().filter(is_idle).map(|s| s.id.as_str()).collect()
 }
 
 /// The routers from a route outwards, and the prefixes they are given.
@@ -395,20 +462,31 @@ impl<'a> Around<'a> {
     fn registrars(&self, ix: &Index<'a>, f: &FactSite) -> Vec<&'a SymbolRec> {
         let file = f.file_path.as_str();
         let symbols = self.by_file.get(file).map_or(&[][..], Vec::as_slice);
-        let before = symbols.partition_point(|(s, _)| s.start_line <= f.line);
-        let mut at = before.checked_sub(1);
-        while let Some(i) = at.filter(|i| symbols[*i].0.end_line < f.line) {
-            at = symbols[i].1;
+        let innermost = |line: i64| {
+            let before = symbols.partition_point(|(s, _)| s.start_line <= line);
+            let mut at = before.checked_sub(1);
+            while let Some(i) = at.filter(|i| symbols[*i].0.end_line < line) {
+                at = symbols[i].1;
+            }
+            at
+        };
+        let (mut line, mut at) = (f.line, innermost(f.line));
+        // A symbol of Rust begins below its attributes, and the route can be in one:
+        // then the line is in no function. Otherwise it is where the route is
+        // registered, and the symbol can be a handler further down.
+        let handler = ix.sym(&f.symbol_id).filter(|s| s.start_line > line);
+        if let Some(handler) = handler.filter(|_| ix.lang_name(file) == lang::RUST) {
+            if at.is_none_or(|i| is_scope(symbols[i].0)) {
+                line = handler.start_line;
+                at = innermost(line);
+            }
         }
         let mut found = Vec::new();
         while let Some(i) = at {
             let (symbol, around) = symbols[i];
             found.push(symbol);
-            let is_scope = matches!(
-                symbol.kind.as_str(),
-                kind::CLASS | kind::INTERFACE | kind::ENUM | kind::MODULE
-            );
-            if !is_scope && !(symbol.id == f.symbol_id && is_decorator(symbol, f.line)) {
+            let is_above = line > f.line || is_decorator(symbol, f.line);
+            if !is_scope(symbol) && !(symbol.id == f.symbol_id && is_above) {
                 return found;
             }
             at = around;
@@ -418,6 +496,12 @@ impl<'a> Around<'a> {
         found.extend(outermost.filter(|o| !found.iter().any(|s| s.id == o.id)));
         found
     }
+}
+
+/// True for what holds functions and runs no code of its own.
+fn is_scope(symbol: &SymbolRec) -> bool {
+    let kind = symbol.kind.as_str();
+    matches!(kind, kind::CLASS | kind::INTERFACE | kind::ENUM | kind::MODULE)
 }
 
 /// True when a line of a symbol is a decorator or an annotation above it.

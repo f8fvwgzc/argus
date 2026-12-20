@@ -2,7 +2,7 @@
 //! Every project here is invented.
 
 use argus_core::schema::{KeyKind, SchemaOp, SchemaSource, TableDef};
-use argus_core::{fact, ParsedFile};
+use argus_core::{described, fact, EdgeType, NodeLabel, ParsedFile, ResolveInput, Resolved};
 use argus_index::parse_file;
 
 fn parse(path: &str, src: &str) -> ParsedFile {
@@ -46,7 +46,13 @@ fn mounts(src: &str) -> Vec<String> {
     facts_of(&parse("src/web.rs", src), &[fact::API_MOUNT])
 }
 
-/// Tables read and written: `r orders @list`, `w orders @create`.
+/// Routes that are written above their handlers, for a router to take.
+fn documented(src: &str) -> Vec<String> {
+    facts_of(&parse("src/web.rs", src), &[fact::API_DOCUMENTED])
+}
+
+/// Tables read and written: `r orders @list`, `w orders @create`, with what the
+/// use depends on behind it.
 fn tables(src: &str) -> Vec<String> {
     let parsed = parse("src/store.rs", src);
     let mut found: Vec<_> = parsed
@@ -62,7 +68,12 @@ fn tables(src: &str) -> Vec<String> {
             let guess = if f.literal { "" } else { "?" };
             let how = if f.kind == fact::DB_READ { "r" } else { "w" };
             let what = if f.key.is_empty() { &f.target } else { &f.key };
-            format!("{guess}{how} {what} @{}", owner.name)
+            let depends = match f.detail.as_str() {
+                "" => "",
+                described::COUNTS => ", counts if described",
+                other => panic!("{other}"),
+            };
+            format!("{guess}{how} {what} @{}{depends}", owner.name)
         })
         .collect()
 }
@@ -80,6 +91,54 @@ fn queues(src: &str) -> Vec<String> {
             .map(|f| format!("< {f}")),
     );
     all
+}
+
+/// Reads and resolves files given as (path, source).
+fn project(files: &[(&str, &str)]) -> (Resolved, Vec<(String, String)>) {
+    let mut input = ResolveInput::default();
+    let mut names = Vec::new();
+    for (path, src) in files {
+        let parsed = parse(path, src);
+        names.extend(parsed.symbols.iter().map(|s| (s.id.clone(), s.qualified_name.clone())));
+        input.files.extend(parsed.file);
+        input.symbols.extend(parsed.symbols);
+        input.calls.extend(parsed.calls);
+        input.imports.extend(parsed.imports);
+        input.facts.extend(parsed.facts);
+        input.schema.extend(parsed.schema);
+    }
+    (argus_resolve::resolve(&input), names)
+}
+
+/// The edges of some types as `node symbol`, sorted, with a `?` in front of a
+/// guess.
+fn edges_of(files: &[(&str, &str)], types: &[(EdgeType, &str)], label: NodeLabel) -> Vec<String> {
+    let (res, names) = project(files);
+    let mut found = Vec::new();
+    for e in &res.edges {
+        let Some((_, how)) = types.iter().find(|(t, _)| *t == e.edge_type) else {
+            continue;
+        };
+        let node = res
+            .nodes
+            .iter()
+            .find(|n| n.label == label && n.id == e.to)
+            .expect("a node");
+        let symbol = names.iter().find(|(id, _)| *id == e.from).expect("a symbol");
+        let guess = if e.method == "static" { "" } else { "?" };
+        found.push(format!("{guess}{how}{} {}", node.name, symbol.1));
+    }
+    found.sort();
+    found
+}
+
+fn served(files: &[(&str, &str)]) -> Vec<String> {
+    edges_of(files, &[(EdgeType::ExposesApi, "")], NodeLabel::ApiEndpoint)
+}
+
+fn used(files: &[(&str, &str)]) -> Vec<String> {
+    let types = [(EdgeType::ReadsFrom, "r "), (EdgeType::WritesTo, "w ")];
+    edges_of(files, &types, NodeLabel::DbTable)
 }
 
 fn table_of(op: &SchemaOp) -> &TableDef {
@@ -283,8 +342,9 @@ fn router() -> OpenApiRouter {
     OpenApiRouter::new().nest("/api", OpenApiRouter::new().routes(routes!(find, save)).routes(routes!(crate::other::list)))
 }
 "#;
+    assert_eq!(routes(src), [] as [&str; 0]);
     assert_eq!(
-        routes(src),
+        documented(src),
         [
             "GET /orders/{id} @find",
             "POST /shop/orders @save",
@@ -310,7 +370,8 @@ async fn real() {}
 #[my::path(get, path = "/no")]
 async fn other() {}
 "#;
-    assert_eq!(routes(src), ["?GET /orders @list", "GET /real @real"]);
+    assert_eq!(routes(src), ["GET /real @real"]);
+    assert_eq!(documented(src), ["GET /orders @list"]);
 }
 
 #[test]
@@ -818,12 +879,12 @@ fn counts() { assert_eq!(query_scalar("SELECT count(*) FROM checked").fetch_one(
 #[test]
 fn the_same_words_without_a_database_are_no_tables() {
     let src = r#"
-fn query(text: &str) {}
+fn explain(text: &str) {}
 /// SELECT * FROM documented
 fn f() {
     // sqlx::query("SELECT * FROM commented")
-    query("SELECT * FROM orders");
-    db.execute("DELETE FROM orders");
+    explain("SELECT * FROM orders");
+    db.remember("DELETE FROM orders");
     println!("INSERT INTO orders VALUES (1)");
 }
 "#;
@@ -850,12 +911,915 @@ use rusqlite::Connection;
 const SQL: &str = "SELECT * FROM orders";
 const TABLE: &str = "orders";
 fn loops(conn: &Connection) {
-    for table in ["a", "b"] { conn.execute(&format!("DELETE FROM {table}"), []); }
+    for TABLE in names { conn.execute(&format!("DELETE FROM {TABLE}"), []); }
 }
 fn shadowed(conn: &Connection, TABLE: &str) { conn.execute(&format!("DELETE FROM {TABLE}"), []); }
 fn closure(conn: &Connection) { rows.iter().map(|SQL| conn.execute(SQL, [])); }
 "#;
     assert_eq!(tables(src), ["r orders @store"]);
+}
+
+// ---------------------------------------------------------------------------
+// SQL in a project with a layer of its own in front of the database
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sql_given_to_a_function_of_the_project() {
+    let src = r#"
+use crate::db::{run, Db};
+
+const OVERDUE: &str = "SELECT b.id FROM books b JOIN loans l ON l.book = b.id";
+
+fn add(db: &Db) { db.execute("INSERT INTO books (id) VALUES (?1)", &values![1]); }
+fn find(conn: &Conn) { conn.query_one("SELECT id FROM books WHERE id = $1", &[&1]); }
+fn clean(db: &Db) { run(db, "DELETE FROM loans WHERE closed"); }
+fn overdue(db: &Db) { db.fetch_all(OVERDUE); }
+fn both(db: &Db) { db.run_sql(concat!("DELETE FROM loans;", "DELETE FROM books;")); }
+fn move_to(db: &Db, shelf: i64) {
+    let sql = format!("UPDATE books SET shelf = {}", shelf);
+    db.execute_raw(&sql);
+}
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            // Nobody sees what the function does with it, so it is never certain.
+            "?w books @add",
+            "?r books @find",
+            "?w loans @clean",
+            // The function that hands the constant on, not the file that has it.
+            "?r books @overdue",
+            "?r loans @overdue",
+            "?w loans @both",
+            "?w books @both",
+            "?w books @move_to",
+        ]
+    );
+}
+
+#[test]
+fn sql_given_to_what_does_not_run_it() {
+    let src = r#"
+use crate::db::Db;
+
+fn f(db: &Db) -> Result<(), DbError> {
+    log("DELETE FROM books");
+    text.push_str("DELETE FROM books");
+    let error = DbError::query("SELECT * FROM books");
+    mock.expect_query("SELECT * FROM books");
+    mock.on_query("SELECT * FROM books");
+    mock.with_query("SELECT * FROM books");
+    let key = query_hash("SELECT * FROM books");
+    let parsed = parse_sql("SELECT * FROM books");
+    runner.run_parser("SELECT * FROM books");
+    menu.run("Select a book from the shelf");
+    menu.run("books");
+    db.execute(what, limit, offset, "DELETE FROM books");
+}
+"#;
+    assert_eq!(tables(src), [] as [&str; 0]);
+}
+
+#[test]
+fn the_name_of_a_table_that_goes_through_a_call() {
+    let src = r##"
+use crate::db::Db;
+
+const EVERY: &[&str] = &["books", LOANS];
+const LOANS: &str = "loans";
+static SHELVES: &str = "shelves";
+
+struct Store { db: Db, members: String }
+
+fn open(db: Db) -> Store { Store { db, members: "members".to_string() } }
+
+impl Store {
+    fn on_shelf(&self) { self.db.query(&format!("SELECT id FROM {} WHERE shelf = $1", self.table("books"))); }
+    fn named(&self) { self.db.query(&format!("SELECT id FROM {of}", of = quote(&self.table("books"))?)); }
+    fn lent(&self) {
+        let (b, l) = (self.t("books"), self.t("loans"));
+        self.db.query(&format!("SELECT * FROM {b} JOIN {l} ON {l}.book = {b}.id"));
+    }
+    fn remove(&self) { let books = self.t("books").to_string(); self.db.execute(&format!("DELETE FROM {books}")); }
+    fn joined(&self) { self.db.query(&format!("SELECT * FROM {} JOIN {SHELVES} ON true", self.members)); }
+    fn of_list(&self) {
+        for table in ["books", "loans"] { self.db.execute(&format!("DELETE FROM {table}")); }
+        for (table, key) in [("members", "id"), ("shelves", "nr")].iter() {
+            self.db.query(&format!("SELECT {key} FROM {table}"));
+        }
+    }
+    fn every(&self) { for table in EVERY { self.db.execute(&format!("DELETE FROM {}", table)); } }
+}
+"##;
+    assert_eq!(
+        tables(src),
+        [
+            "?r books @on_shelf, counts if described",
+            "?r books @named, counts if described",
+            "?r books @lent, counts if described",
+            "?r loans @lent, counts if described",
+            "?w books @remove, counts if described",
+            "?r members @joined, counts if described",
+            "?r shelves @joined, counts if described",
+            "?w books @of_list, counts if described",
+            "?w loans @of_list, counts if described",
+            "?r members @of_list, counts if described",
+            "?r shelves @of_list, counts if described",
+            "?w books @every, counts if described",
+            "?w loans @every, counts if described",
+        ]
+    );
+}
+
+#[test]
+fn a_name_that_nothing_in_the_file_says() {
+    let src = r#"
+use crate::db::Db;
+
+struct Store { db: Db, name: String }
+
+fn books(db: Db) -> Store { Store { db, name: "books".into() } }
+fn loans(db: Db) -> Store { Store { db, name: "loans".into() } }
+
+impl Store {
+    // Two strings, none, a name that is put together, and one of several values.
+    fn two(&self) { self.db.query(&format!("SELECT id FROM {}", self.table("shop", "books"))); }
+    fn none(&self) { self.db.query(&format!("SELECT id FROM {}", self.table(kind))); }
+    fn part(&self) { self.db.query(&format!("SELECT id FROM {}_old", self.table("books"))); }
+    fn field(&self) { self.db.query(&format!("SELECT id FROM {}", self.name)); }
+    fn list(&self, names: &[String]) { for name in names { self.db.execute(&format!("DELETE FROM {name}")); } }
+    fn column(&self) { self.db.query(&format!("SELECT {} FROM books", self.column("loans"))); }
+}
+"#;
+    assert_eq!(tables(src), ["?r books @column"]);
+}
+
+#[test]
+fn a_schema_that_is_put_in_when_the_program_runs() {
+    let src = r#"
+use tokio_postgres::Client;
+
+fn clean(client: &Client, schema: &str) { client.execute(&format!("DELETE FROM {}.loans", quote(schema)), &[]); }
+fn list(client: &Client, schema: &str) { client.query(&format!("SELECT l.id FROM \"{schema}\".\"loans\" l"), &[]); }
+fn written(client: &Client) { client.query("SELECT id FROM archive.loans", &[]); }
+fn value(client: &Client, n: f64) { client.query(&format!("SELECT id, {n}.5 FROM books"), &[]); }
+fn both(client: &Client) { client.query(&format!("SELECT id FROM {schema}.{}", table("books")), &[]); }
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            // It can be a table of any schema, also of one that nobody described.
+            "?w loans @clean",
+            "?r loans @list",
+            "r archive.loans @written",
+            "r books @value",
+            "?r books @both, counts if described",
+        ]
+    );
+}
+
+#[test]
+fn a_statement_made_by_a_function_of_the_file() {
+    let src = r#"
+use crate::db::Db;
+
+fn full_select(table: &str) -> String { format!("SELECT * FROM {table} WHERE id = $1") }
+fn all_of(table: &str, order: &str) -> String {
+    let columns = "id, name";
+    format!("SELECT {columns} FROM {} ORDER BY {order}", table)
+}
+fn early(table: &str) -> String {
+    if table.is_empty() { return String::new(); }
+    format!("SELECT * FROM {table}")
+}
+
+struct Store;
+impl Store {
+    fn counted(&self, table: &str) -> String { format!("SELECT count(*) FROM {table}") }
+    fn one(&self, db: &Db) { db.query_one(&full_select("books")); }
+    fn many(&self, db: &Db) { db.query(&all_of("loans", "books")); }
+    fn count(&self, db: &Db) { let sql = self.counted("books"); db.query(&sql); }
+    fn unknown(&self, db: &Db, table: &str) { db.query(&full_select(table)); }
+    fn hidden(&self, db: &Db, full_select: fn(&str) -> String) { db.query(&full_select("books")); }
+    fn twice(&self, db: &Db) { db.query(&early("books")); }
+}
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            "?r books @one, counts if described",
+            "?r loans @many, counts if described",
+            "?r books @count, counts if described",
+        ]
+    );
+}
+
+#[test]
+fn sql_for_another_database() {
+    let migration = ("migrations/1.sql", "CREATE TABLE loans (id INTEGER PRIMARY KEY);\n");
+    let only = r#"pub fn lent(client: &clickhouse::Client) { client.query("SELECT id FROM loans"); }"#;
+    assert_eq!(used(&[migration, ("src/lib.rs", only)]), ["?r loans src.lib.lent"]);
+
+    // One file with both: the type of the value says which of them is asked.
+    let both = r#"
+use clickhouse::Client;
+use rusqlite::Connection;
+use std::sync::{Arc, Mutex};
+
+struct Report { warehouse: Client, store: Connection }
+
+fn lent(client: &Client) { client.query("SELECT id FROM loans"); }
+fn made() { let client = Client::default().with_url("x"); client.query("SELECT id FROM loans"); }
+fn own(conn: &Connection) { conn.execute("DELETE FROM loans", []); }
+fn shared(conn: Arc<Mutex<Connection>>) { conn.execute("DELETE FROM loans", []); }
+fn opened() { let conn = Connection::open("x"); conn.execute("DELETE FROM loans", []); }
+fn pooled(conn: r2d2::Connection) { conn.execute("DELETE FROM loans", []); }
+fn wrapped(conn: Connection) { let conn = Arc::new(conn); conn.execute("DELETE FROM loans", []); }
+impl Report {
+    fn count(&self) { self.warehouse.query("SELECT count(*) FROM loans"); }
+    fn clean(&self) { self.store.execute("DELETE FROM loans", []); }
+}
+"#;
+    assert_eq!(
+        tables(both),
+        [
+            "?r loans @lent",
+            "?r loans @made",
+            "w loans @own",
+            "w loans @shared",
+            "w loans @opened",
+            "w loans @pooled",
+            "w loans @wrapped",
+            "?r loans @count",
+            "w loans @clean",
+        ]
+    );
+}
+
+#[test]
+fn a_function_of_the_file_that_is_given_sql() {
+    let src = r#"
+use rusqlite::Connection;
+
+struct Store { conn: Connection, cache: Cache }
+impl Store {
+    // It hands the statement to the crate, under a name that no crate has.
+    fn run_sql(&self, sql: &str) { self.conn.execute_batch(sql); }
+    // Something is run, and it is not seen to be this.
+    fn run_all(&self, sql: &str) { for one in cut(sql) { self.conn.execute(one, []); } }
+    fn clean(&self) { self.run_sql("DELETE FROM books"); }
+    fn empty(&self) { self.run_all("DELETE FROM loans"); }
+    // What `execute` is called on is another thing than the store.
+    fn sweep(&self) { self.conn.execute("DELETE FROM members", []); }
+    fn fetch(&self, key: &str) -> usize { self.cache.get(key) }
+    fn cached(&self) { self.fetch("SELECT id FROM shelves"); }
+}
+
+pub fn run(sql: &str) -> usize { sql.split(' ').count() }
+pub fn check() { let n = run("SELECT id FROM books"); }
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            "w books @clean",
+            "?w loans @empty",
+            "w members @sweep",
+            // Seen by the file that works with a database, run by nobody.
+            "?r shelves @cached",
+            "?r books @check",
+        ]
+    );
+    // The same without a database in the file: there is nothing to say.
+    let src = r#"
+pub fn run(sql: &str) -> usize { sql.split(' ').count() }
+pub fn check() { let n = run("SELECT id FROM books"); println!("{n}"); }
+"#;
+    assert_eq!(tables(src), [] as [&str; 0]);
+}
+
+#[test]
+fn small_letters_can_be_english() {
+    let src = r#"
+pub struct Index;
+pub fn find(index: &Index) { index.query("select title from books"); }
+pub fn ask(agent: &Agent) { agent.run("delete from orders whatever is old"); }
+pub fn speak(agent: &Agent) { agent.run("Select title from books"); }
+pub fn shouted(index: &Index) { index.query("SELECT title FROM books"); }
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            "?r books @find, counts if described",
+            "?w orders @ask, counts if described",
+            "?r books @shouted",
+        ]
+    );
+    // Where a crate runs it, it is SQL.
+    let src = "use rusqlite::Connection;\nfn all(c: &Connection) { c.execute(\"delete from books\", []); }\n";
+    assert_eq!(tables(src), ["w books @all"]);
+}
+
+#[test]
+fn a_schema_that_the_file_spells_out() {
+    let src = r#"
+use sqlx::PgPool;
+
+const AUTH: &str = "auth";
+const USERS: &str = "users";
+
+struct Names;
+impl Names { const SCHEMA: &'static str = "auth"; }
+
+fn select(schema: &str) -> String { format!("SELECT id FROM {schema}.users") }
+
+async fn held(p: &PgPool) { let schema = "auth"; sqlx::query(&format!("SELECT id FROM {schema}.users")).execute(p).await; }
+async fn constant(p: &PgPool) { sqlx::query(&format!("SELECT id FROM {AUTH}.users u")).execute(p).await; }
+async fn member(p: &PgPool) { sqlx::query(&format!("SELECT id FROM \"{}\".\"users\"", Names::SCHEMA)).execute(p).await; }
+async fn summed(p: &PgPool) { sqlx::query(&("SELECT id FROM ".to_string() + "auth" + ".users")).execute(p).await; }
+async fn handed(p: &PgPool) { sqlx::query(&select("auth")).execute(p).await; }
+async fn both(p: &PgPool) { sqlx::query(&format!("SELECT id FROM {AUTH}.{USERS}")).execute(p).await; }
+async fn half(p: &PgPool) { sqlx::query(&format!("SELECT id FROM auth.{USERS}")).execute(p).await; }
+async fn given(p: &PgPool, schema: &str) { sqlx::query(&format!("SELECT id FROM {schema}.users")).execute(p).await; }
+async fn helped(p: &PgPool) { sqlx::query(&format!("SELECT id FROM {}.users", quote("auth"))).execute(p).await; }
+async fn changed(p: &PgPool) {
+    let mut schema = "auth";
+    if old() { schema = "public"; }
+    sqlx::query(&format!("SELECT id FROM {schema}.users")).execute(p).await;
+}
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            "r auth.users @held",
+            "r auth.users @constant",
+            "r auth.users @member",
+            "r auth.users @summed",
+            "r auth.users @handed",
+            "?r auth.users @both",
+            "?r auth.users @half",
+            // Which schema it is nobody says here.
+            "?r users @given",
+            "?r users @helped",
+            "?r users @changed",
+        ]
+    );
+    let migration = (
+        "migrations/1.sql",
+        "CREATE TABLE public.users (id INTEGER PRIMARY KEY);\n",
+    );
+    let store = r#"
+pub async fn names(pool: &sqlx::PgPool) { let schema = "auth"; sqlx::query(&format!("SELECT id FROM {schema}.users")).execute(pool).await; }
+pub async fn tenants(pool: &sqlx::PgPool, tenant: &str) { sqlx::query(&format!("SELECT id FROM {tenant}.users")).execute(pool).await; }
+"#;
+    assert_eq!(
+        used(&[migration, ("src/lib.rs", store)]),
+        ["?r public.users src.lib.tenants", "r auth.users src.lib.names"]
+    );
+    // An attached database has the tables of another file.
+    let migration = ("migrations/1.sql", "CREATE TABLE books (id INTEGER PRIMARY KEY);\n");
+    let store = r#"
+pub fn copy(conn: &rusqlite::Connection, old: &str) { conn.execute(&format!("INSERT INTO books SELECT * FROM {old}.books"), []); }
+"#;
+    assert_eq!(
+        used(&[migration, ("src/lib.rs", store)]),
+        ["?r books src.lib.copy", "w books src.lib.copy"]
+    );
+}
+
+#[test]
+fn the_function_that_makes_a_query_is_the_one_that_is_called() {
+    // The free function is imported, and the method is another one.
+    let src = r#"
+mod sql;
+use crate::sql::select;
+pub struct Shelf;
+impl Shelf { pub fn select(&self) -> &str { "SELECT id FROM books" } }
+pub fn a(db: &Db) { db.query_all(select()); }
+pub fn b(db: &Db, shelf: &Shelf) { db.query_all(shelf.select()); }
+pub struct Db;
+"#;
+    assert_eq!(tables(src), ["?r books @b"]);
+    // A function of the tests, which the program does not see.
+    let src = r#"
+use crate::sql::*;
+pub fn a(db: &Db) { db.query_all(select()); }
+#[cfg(test)]
+mod tests { fn select() -> &'static str { "SELECT id FROM books" } }
+"#;
+    assert_eq!(tables(src), [] as [&str; 0]);
+    // The method is in another file, the free function in this one.
+    let src = r#"
+use crate::store::Store;
+fn all() -> &'static str { "SELECT id FROM books" }
+impl Store {
+    fn a(&self, db: &Db) { db.query_all(self.all()); }
+    fn b(&self, db: &Db) { db.query_all(all()); }
+}
+mod inner {
+    fn c(db: &Db) { db.query_all(all()); }
+    fn d(db: &Db) { use super::all; db.query_all(all()); }
+}
+mod tests {
+    use super::*;
+    fn e(db: &Db) { db.query_all(all()); }
+}
+"#;
+    assert_eq!(tables(src), ["?r books @b", "?r books @d", "?r books @e"]);
+    // Two of one name, of which one is compiled.
+    let src = r#"
+#[cfg(unix)]
+fn all() -> &'static str { "SELECT id FROM books" }
+#[cfg(windows)]
+fn all() -> &'static str { "SELECT id FROM loans" }
+fn a(db: &Db) { db.query_all(all()); }
+"#;
+    assert_eq!(tables(src), [] as [&str; 0]);
+}
+
+#[test]
+fn a_helper_that_makes_another_name() {
+    let src = r#"
+fn history(name: &str) -> String { format!("{name}_history") }
+fn old(name: &str) -> String { format!("old_{}", name) }
+fn table(name: &str) -> String { format!("shop.{name}") }
+fn tenant(schema: &str, name: &str) -> String { format!("\"{schema}\".\"{name}\"") }
+fn prefixed(prefix: &str, name: &str) -> String { format!("{prefix}_{name}") }
+fn members() -> &'static str { "members" }
+
+struct Store { schema: String }
+impl Store {
+    fn archive(&self, name: &str) -> String { format!("{name}_archive") }
+    fn full(&self, name: &str) -> String { format!("{}.{name}", self.schema) }
+    fn a(&self, db: &Db) { db.execute(&format!("DELETE FROM {}", self.archive("books"))); }
+    fn b(&self, db: &Db) { db.execute(&format!("DELETE FROM {}", self.full("books"))); }
+}
+
+fn wipe(db: &Db) { db.execute(&format!("DELETE FROM {}", history("books"))); }
+fn drop_old(db: &Db) { db.execute(&format!("DELETE FROM {}", old("books"))); }
+fn of_shop(db: &Db) { db.execute(&format!("DELETE FROM {}", table("books"))); }
+fn of_tenant(db: &Db, shop: &str) { db.execute(&format!("DELETE FROM {}", tenant(shop, "books"))); }
+fn no_name(db: &Db, shop: &str) { db.execute(&format!("DELETE FROM {}", prefixed(shop, "books"))); }
+fn no_word(db: &Db) { db.execute(&format!("DELETE FROM {}", members())); }
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            "?w books_archive @a, counts if described",
+            "?w books @b, counts if described",
+            "?w books_history @wipe, counts if described",
+            "?w old_books @drop_old, counts if described",
+            "?w shop.books @of_shop, counts if described",
+            "?w books @of_tenant, counts if described",
+            "?w members @no_word, counts if described",
+        ]
+    );
+    // Of a helper in another file only the name is known.
+    let src = r#"
+use crate::names::{history, quote_ident, table_name};
+const BOOKS: &str = "books";
+fn a(db: &Db) { db.execute(&format!("DELETE FROM {}", history("books"))); }
+fn b(db: &Db) { db.execute(&format!("DELETE FROM {}", quote_ident(&table_name("books"))?)); }
+fn c(db: &Db) { db.execute(&format!("DELETE FROM {}", crate::names::table("books".into()).await?.to_string())); }
+fn d(db: &Db) { db.execute(&format!("DELETE FROM {}", quote_ident(BOOKS))); }
+fn e(db: &Db) { db.execute(&format!("DELETE FROM {}", table_name("shop", "books"))); }
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            "?w books @b, counts if described",
+            "?w books @c, counts if described",
+            "?w books @d, counts if described",
+        ]
+    );
+}
+
+#[test]
+fn a_word_that_is_cut_off_or_looked_up() {
+    let src = r#"
+fn a(db: &Db, name: &str) { let rest = name.trim_start_matches("books"); db.query_one(&format!("SELECT count(*) FROM {rest}")); }
+fn b(db: &Db, name: &str) { db.query_one(&format!("SELECT count(*) FROM {}", name.split("books").last().unwrap())); }
+fn c(db: &Db, map: &Map) { db.query_one(&format!("SELECT count(*) FROM {}", map.get("books").unwrap())); }
+fn d(db: &Db, map: &Map) { db.query_one(&format!("SELECT count(*) FROM {}", map.get("books").unwrap_or("loans"))); }
+fn e(db: &Db) { db.query_one(&format!("SELECT count(*) FROM {}", "books".to_uppercase())); }
+fn f(db: &Db) { db.query_one(&format!("SELECT count(*) FROM {}", "books".to_string())); }
+"#;
+    assert_eq!(tables(src), ["?r books @f, counts if described"]);
+}
+
+#[test]
+fn a_field_of_another_struct_or_of_a_test() {
+    let src = r#"
+pub struct Store { table: String }
+pub struct Menu { table: &'static str, kind: &'static str }
+const MENU: Menu = Menu { table: "books", kind: "loans" };
+impl Store {
+    pub fn size(&self, db: &Db) { db.query_one(&format!("SELECT count(*) FROM {}", self.table)); }
+}
+impl Menu {
+    pub fn rows(&self, db: &Db) { db.query_one(&format!("SELECT count(*) FROM {}", self.table)); }
+}
+pub fn given(store: &Store, db: &Db) { db.query_one(&format!("SELECT count(*) FROM {}", store.table)); }
+pub fn menu(menu: &Menu, db: &Db) { db.query_one(&format!("SELECT count(*) FROM {}", menu.table)); }
+pub fn changed(menu: &mut Menu, db: &Db) {
+    menu.kind = "members";
+    db.query_one(&format!("SELECT count(*) FROM {}", menu.kind));
+}
+#[cfg(test)]
+mod tests { #[test] fn t() { super::Store { table: "books".into() }.size(&super::Db); } }
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            "?r books @rows, counts if described",
+            "?r books @menu, counts if described",
+        ]
+    );
+}
+
+#[test]
+fn a_query_that_is_put_together_in_steps() {
+    let src = r#"
+use sqlx::{PgPool, QueryBuilder};
+pub async fn a(p: &PgPool) {
+    let mut q = QueryBuilder::new("SELECT id FROM ");
+    q.push(table("orders"));
+    q.build().execute(p).await;
+}
+pub async fn b(p: &PgPool) {
+    let mut q = String::from("SELECT id FROM ");
+    q.push_str(&quote_ident("items"));
+    q += " WHERE id = 1";
+    sqlx::query(&q).execute(p).await;
+}
+pub async fn c(p: &PgPool) {
+    let mut q = QueryBuilder::new("SELECT id FROM ");
+    q.push(name());
+    q.push(" WHERE id = ").push_bind(table("orders"));
+}
+pub async fn d(p: &PgPool) { let q = "SELECT id FROM ".to_string() + &table("orders"); sqlx::query(&q).execute(p).await; }
+fn table(name: &str) -> String { format!("acme.{name}") }
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            "?r acme.orders @a, counts if described",
+            "?r items @b, counts if described",
+            "?r acme.orders @d, counts if described",
+        ]
+    );
+    let migration = ("migrations/1.sql", "CREATE TABLE orders (id INTEGER PRIMARY KEY);\n");
+    assert_eq!(
+        used(&[migration, ("src/lib.rs", src)]),
+        ["?r orders src.lib.a", "?r orders src.lib.d"]
+    );
+}
+
+#[test]
+fn a_part_of_a_query_that_is_replaced() {
+    let src = r#"
+const AUTH: &str = "auth";
+pub fn a(db: &Db, schema: &str) { let sql = "SELECT id FROM {schema}.books".replace("{schema}", schema); db.query_all(&sql); }
+pub fn b(db: &Db) { db.query_all(&"SELECT id FROM :schema.books".replace(":schema", AUTH)); }
+pub fn c(db: &Db) { db.query_all(&"SELECT id FROM books".replace("books", "loans")); }
+pub fn d(db: &Db) { db.query_all(&"SELECT id FROM books_{year}".replace("{year}", year)); }
+pub fn e(db: &Db) { db.query_all(&"SELECT id FROM {t} WHERE a = '{a}'".replace("{t}", &table("books")).replace("{a}", a)); }
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            "?r books @a",
+            "?r auth.books @b",
+            "?r loans @c",
+            "?r books @e, counts if described",
+        ]
+    );
+}
+
+#[test]
+fn a_function_that_makes_a_query_inside_another_string() {
+    let src = r#"
+fn select(table: &str) -> String { format!("SELECT id FROM {table}") }
+fn columns(what: &str) -> String { format!("SELECT {what} FROM products") }
+struct Store;
+impl Store {
+    fn of(&self, table: &str) -> String { format!("SELECT id FROM {table}") }
+    fn a(&self, db: &Db) { db.query_all(&format!("{} WHERE id = 1", self.of("loans"))); }
+}
+pub fn b(db: &Db) { db.query_all(&format!("{} WHERE id = 1", select("members"))); }
+pub fn c(db: &Db) { db.query_all(&format!("{} WHERE id = 1", columns("id, name"))); }
+pub fn d(db: &Db) { db.query_all(&format!("{} WHERE id = 1", selected("members"))); }
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            "?r loans @a, counts if described",
+            "?r members @b, counts if described",
+            "?r products @c",
+        ]
+    );
+}
+
+#[test]
+fn a_query_inside_the_arguments_of_a_macro() {
+    let src = r#"
+use rusqlite::Connection;
+const COUNT: &str = "SELECT count(*) FROM shelves";
+fn a(c: &Connection) { println!("{}", c.query_one("SELECT count(*) FROM books", [], first)); }
+fn b(c: &Connection) { let s = format!("{} loans", c.query_one(&format!("SELECT count(*) FROM {}", "loans"), [], first)); }
+fn c(c: &Connection) { info!(count = c.query_one(COUNT, [], first), "counted"); }
+fn d(store: &clickhouse::Client) { write!(f, "{}", store.query("SELECT count(*) FROM members")); }
+fn e(c: &Connection) { println!("DELETE FROM orders {}", explain("DELETE FROM orders")); }
+fn f() { quote! { conn.execute("DELETE FROM orders", []) }; }
+"#;
+    assert_eq!(
+        tables(src),
+        ["r books @a", "r loans @b", "r shelves @c", "?r members @d",]
+    );
+}
+
+#[test]
+fn tables_of_a_project_with_its_own_layer() {
+    let migration = "CREATE TABLE books (id INT);\nCREATE TABLE loans (id INT);\n";
+    let store = r#"
+use crate::db::Db;
+
+fn add(db: &Db) { db.execute("INSERT INTO books (id) VALUES (?1)"); }
+fn draft(db: &Db) { db.execute("INSERT INTO drafts (id) VALUES (?1)"); }
+fn clean(db: &Db, schema: &str) { db.execute(&format!("DELETE FROM {schema}.loans")); }
+fn empty(db: &Db) { for name in ["books", "drafts"] { db.execute(&format!("DELETE FROM {name}")); } }
+fn find(db: &Db) { db.query(&format!("SELECT id FROM {}", table("loans"))); }
+fn gone(db: &Db) { db.query(&format!("SELECT id FROM {}", table("visits"))); }
+"#;
+    let files = [("migrations/001_books.sql", migration), ("src/store.rs", store)];
+    assert_eq!(
+        used(&files),
+        [
+            "?r loans src.store.find",
+            "?w books src.store.add",
+            "?w books src.store.empty",
+            // No file describes this one.
+            "?w drafts src.store.draft",
+            "?w loans src.store.clean",
+        ]
+    );
+    // Two tables of the name: the variable says which, and nobody can tell.
+    let archive = ("migrations/002_archive.sql", "CREATE TABLE archive.loans (id INT);\n");
+    let clean = "use crate::db::Db;\nfn clean(db: &Db) { db.execute(&format!(\"DELETE FROM {schema}.loans\")); }\n";
+    assert_eq!(
+        used(&[files[0], archive, ("src/store.rs", clean)]),
+        ["?w loans src.store.clean"]
+    );
+}
+
+#[test]
+fn tables_that_a_function_of_the_project_creates() {
+    let src = r#"
+use crate::db::Db;
+
+fn open(db: &Db) {
+    db.execute("CREATE TABLE IF NOT EXISTS books (id INTEGER PRIMARY KEY, title TEXT)");
+    explain("CREATE TABLE loans (id INTEGER)");
+}
+fn find(db: &Db) { db.query_one(&format!("SELECT title FROM {}", table("books"))); }
+fn lent(db: &Db) { db.query_one(&format!("SELECT id FROM {}", table("loans"))); }
+"#;
+    let parsed = parse("src/store.rs", src);
+    let made: Vec<(&str, bool)> = parsed
+        .schema
+        .iter()
+        .map(|s| (table_of(&s.op).name.as_str(), s.certain))
+        .collect();
+    // Nothing says that the function runs it, so the table is never certain.
+    assert_eq!(made, [("books", false)]);
+    assert_eq!(used(&[("src/store.rs", src)]), ["?r books src.store.find"]);
+}
+
+// ---------------------------------------------------------------------------
+// Routes of several files together
+// ---------------------------------------------------------------------------
+
+const LIBRARY_BOOKS: &str = r#"
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+#[utoipa::path(get, path = "", responses((status = 200)))]
+pub async fn list() {}
+
+/// With a comment between the attribute and the function.
+#[utoipa::path(
+    path = "/{id}",
+    params(("id" = i64, Path)),
+    method(get, delete),
+)]
+#[tracing::instrument]
+pub async fn one() {}
+
+#[utoipa::path(post, path = "/forgotten")]
+pub async fn forgotten() {}
+
+pub fn router() -> OpenApiRouter {
+    OpenApiRouter::new().routes(routes!(list)).routes(routes!(one).layer(limit()))
+}
+"#;
+
+#[test]
+fn routes_of_handlers_in_other_files_than_the_router() {
+    let main = r#"
+mod api;
+use utoipa::OpenApi;
+use utoipa_axum::router::OpenApiRouter;
+
+fn app() -> axum::Router {
+    let (router, docs) = OpenApiRouter::with_openapi(Docs::openapi())
+        .nest("/api", api::router())
+        .split_for_parts();
+    axum::Router::new().nest("/library", router)
+}
+"#;
+    let api = r#"
+mod books;
+mod members;
+use utoipa_axum::router::OpenApiRouter;
+
+pub fn router() -> OpenApiRouter {
+    OpenApiRouter::new().nest("/books", books::router()).merge(members::router())
+}
+"#;
+    // The handlers are in a module of their own, and the path is cut in two.
+    let members = r#"
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+pub fn router() -> OpenApiRouter {
+    OpenApiRouter::new().routes(routes!(handlers::show, handlers::remove))
+}
+
+mod handlers {
+    #[utoipa::path(get, context_path = "/members", path = "/{id}")]
+    pub async fn show() {}
+    #[utoipa::path(path = "/{id}", context_path = "/members", delete)]
+    pub async fn remove() {}
+}
+"#;
+    assert_eq!(
+        served(&[
+            ("src/main.rs", main),
+            ("src/api/mod.rs", api),
+            ("src/api/books.rs", LIBRARY_BOOKS),
+            ("src/api/members.rs", members),
+        ]),
+        [
+            "DELETE /library/api/books/{} src.api.books.one",
+            "DELETE /library/api/members/{} src.api.members.handlers.remove",
+            "GET /library/api/books src.api.books.list",
+            "GET /library/api/books/{} src.api.books.one",
+            "GET /library/api/members/{} src.api.members.handlers.show",
+        ]
+    );
+}
+
+#[test]
+fn a_documented_handler_that_no_router_names() {
+    // axum alone: the route is the one of the router, whatever the documentation says.
+    let axum = r#"
+use axum::{routing::get, Router};
+#[utoipa::path(get, path = "/cars")]
+async fn cars() {}
+#[utoipa::path(get, path = "/old")]
+async fn old() {}
+fn app() -> Router { Router::new().route("/api/cars", get(cars)) }
+"#;
+    assert_eq!(served(&[("src/main.rs", axum)]), ["GET /api/cars src.main.cars"]);
+
+    // A route that says nothing about the documented handlers, whose router is
+    // made in a way that cannot be read.
+    let hidden = r#"
+use axum::{routing::get, Router};
+async fn health() {}
+#[utoipa::path(get, path = "/cars")]
+async fn cars() {}
+fn app() -> Router { register!(Router::new().route("/health", get(health)), cars) }
+"#;
+    let only = "use axum::{routing::get, Router};\nasync fn health() {}\nfn app() -> Router { Router::new().route(\"/health\", get(health)) }\n";
+    assert_eq!(
+        served(&[("src/main.rs", only), ("src/cars.rs", hidden)]),
+        ["?GET /cars src.cars.cars", "GET /health src.main.health"]
+    );
+
+    // Two functions of the name, so the router cannot be followed to one.
+    let handler = "#[utoipa::path(get, path = \"/cars\")]\npub async fn cars() {}\n";
+    let router = r#"
+use utoipa_axum::{router::OpenApiRouter, routes};
+use garage::prelude::*;
+fn app() -> OpenApiRouter { OpenApiRouter::new().nest("/api", OpenApiRouter::new().routes(routes!(cars))) }
+"#;
+    let files = [
+        ("src/a.rs", handler),
+        ("src/b/c.rs", handler),
+        ("src/web/app.rs", router),
+    ];
+    assert_eq!(served(&files), ["?GET /cars src.a.cars", "?GET /cars src.b.c.cars"]);
+
+    // No router at all is seen.
+    assert_eq!(served(&files[..1]), ["?GET /cars src.a.cars"]);
+}
+
+#[test]
+fn a_router_that_is_handed_on() {
+    let version = |handler: &str| {
+        format!(
+            "use utoipa_axum::{{router::OpenApiRouter, routes}};\n\
+             #[utoipa::path(get, path = \"/{handler}\")]\nasync fn {handler}() {{}}\n\
+             pub fn router() -> OpenApiRouter {{ OpenApiRouter::new().routes(routes!({handler})) }}\n"
+        )
+    };
+    let main = "mod api;\nfn main() { let _ = utoipa_axum::router::OpenApiRouter::<()>::new().nest(\"/api\", api::router()); }\n";
+    let api = "mod v1;\nmod v2;\npub use v2::router;\n";
+    let (v1, v2) = (version("old"), version("new"));
+    // Which of the two it is, is not read. So neither is certain.
+    assert_eq!(
+        served(&[
+            ("src/main.rs", main),
+            ("src/api/mod.rs", api),
+            ("src/api/v1.rs", &v1),
+            ("src/api/v2.rs", &v2),
+        ]),
+        ["?GET /new src.api.v2.new", "?GET /old src.api.v1.old"]
+    );
+
+    // Routers of two other crates of the workspace.
+    let server = "fn main() { let _ = utoipa_axum::router::OpenApiRouter::<()>::new()\n\
+                  .nest(\"/cars\", cars::router()).nest(\"/parts\", parts::router()); }\n";
+    let list = version("list");
+    assert_eq!(
+        served(&[
+            ("server/src/main.rs", server),
+            ("cars/src/lib.rs", &list),
+            ("parts/src/lib.rs", &list),
+        ]),
+        ["?GET /list cars.src.lib.list", "?GET /list parts.src.lib.list"]
+    );
+}
+
+#[test]
+fn a_router_that_nobody_asks_for() {
+    let main = r#"
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+#[utoipa::path(get, path = "/old")]
+async fn old() {}
+#[utoipa::path(get, path = "/new")]
+async fn new() {}
+
+#[allow(dead_code)]
+fn routes_before() -> OpenApiRouter { OpenApiRouter::new().routes(routes!(old)) }
+fn routes_now() -> OpenApiRouter { OpenApiRouter::new().routes(routes!(new)) }
+fn main() { let app = OpenApiRouter::<()>::new().nest("/api", routes_now()); }
+"#;
+    assert_eq!(
+        served(&[("src/main.rs", main)]),
+        ["?GET /old src.main.old", "GET /api/new src.main.new"]
+    );
+    let axum = r#"
+use axum::{routing::get, Router};
+async fn old() {}
+async fn cars() {}
+pub fn before() -> Router { Router::new().route("/old", get(old)) }
+fn app() -> Router { Router::new().route("/cars", get(cars)) }
+fn main() { serve(app()); }
+"#;
+    assert_eq!(
+        served(&[("src/main.rs", axum)]),
+        ["?GET /old src.main.old", "GET /cars src.main.cars"]
+    );
+    // A library has no `main` to follow a router to, and neither has a program of
+    // rocket that begins where an attribute says.
+    let library = axum.replace("fn main()", "fn start()");
+    assert_eq!(
+        served(&[("src/lib.rs", &library)]),
+        ["GET /cars src.lib.cars", "GET /old src.lib.old"]
+    );
+    let rocket = r#"
+use rocket::{get, routes};
+#[get("/cars")]
+fn cars() {}
+fn parts() -> Vec<rocket::Route> { routes![cars] }
+#[launch]
+fn rocket() -> _ { rocket::build().mount("/garage", parts()) }
+"#;
+    assert_eq!(served(&[("src/main.rs", rocket)]), ["GET /garage/cars src.main.cars"]);
+}
+
+#[test]
+fn handlers_of_rocket_in_another_file_than_the_mount() {
+    let main = r#"
+mod cars;
+#[launch]
+fn rocket() -> _ { rocket::build().mount("/garage", routes![cars::list]) }
+"#;
+    let cars = "use rocket::get;\n#[get(\"/cars\")]\npub fn list() {}\n";
+    assert_eq!(
+        served(&[("src/main.rs", main), ("src/cars.rs", cars)]),
+        ["GET /garage/cars src.cars.list"]
+    );
 }
 
 // ---------------------------------------------------------------------------

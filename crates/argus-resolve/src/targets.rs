@@ -5,10 +5,10 @@ use crate::calls::bare_call;
 use crate::edges::Prov;
 use crate::imports::Slot;
 use crate::lookup::{At, Found, Resolver};
-use crate::symbols::{Lang, Want};
+use crate::symbols::{one, Index, Lang, Want};
 use crate::written::{folder_of, ByName, Fit, Fitting, Written, ITSELF};
 use argus_core::schema::{SchemaOp, SchemaSite};
-use argus_core::{fact, lang, FactSite, SymbolRec};
+use argus_core::{fact, kind, lang, FactSite, SymbolRec};
 
 /// What a written name stands for.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,7 +96,12 @@ impl<'r, 'a> Targets<'r, 'a> {
                 Some((inherited, Prov::IMPORTED))
             })
         } else if !prefix.is_empty() {
-            resolver.on_receiver(at, prefix, name, Want::Callable, Want::CallTarget)
+            let of_module = || {
+                let symbol = in_rust_module(resolver.ix, user, file, written)?;
+                Some((symbol, Prov::IMPORTED))
+            };
+            let on_receiver = || resolver.on_receiver(at, prefix, name, Want::Callable, Want::CallTarget);
+            of_module().or_else(on_receiver)
         } else if resolver.ix.lang(file) == Lang::Other {
             bare_call(resolver, user, at, name)
         } else {
@@ -185,6 +190,162 @@ impl<'r, 'a> Targets<'r, 'a> {
                 found => Named::of(found, guess),
             }
         })
+    }
+}
+
+/// What a path of Rust names, followed from module to module and file to file as
+/// the compiler does: `crate::api::books::router`, `super::db::Store::open`,
+/// `books::router` of a file that has `mod books;`.
+fn in_rust_module<'a>(ix: &Index<'a>, user: &SymbolRec, file: &str, written: &Written) -> Option<&'a SymbolRec> {
+    if ix.lang_name(file) != lang::RUST {
+        return None;
+    }
+    let mut module = RustModule::around(ix, user, file)?;
+    let mut segments = written.prefix.split("::").peekable();
+    while let Some(segment) = segments.next() {
+        module = match segment {
+            "self" => module,
+            "super" => module.outer(ix)?,
+            "crate" => module.root(ix)?,
+            name => match module.inner(ix, name) {
+                Some(inner) => inner,
+                // The last one can be a type that has the function.
+                None if segments.peek().is_none() => {
+                    let member = format!("{}.{name}.{}", module.name, written.name);
+                    return ix.member(&module.file, &member, Want::CallTarget);
+                }
+                None => return None,
+            },
+        };
+    }
+    let name = format!("{}.{}", module.name, written.name);
+    ix.member(&module.file, &name, Want::CallTarget)
+}
+
+/// A module of Rust: a file, or a `mod` with braces in one.
+struct RustModule {
+    file: String,
+    /// The qualified name of its symbol.
+    name: String,
+}
+
+impl RustModule {
+    fn of_file(ix: &Index, file: String) -> Option<RustModule> {
+        let name = ix.module_of(&file)?.qualified_name.clone();
+        Some(RustModule { file, name })
+    }
+
+    /// The first of some files that the repository has.
+    fn of_first(ix: &Index, files: impl IntoIterator<Item = String>) -> Option<RustModule> {
+        files.into_iter().find_map(|file| RustModule::of_file(ix, file))
+    }
+
+    /// The innermost module around a symbol of the file.
+    fn around(ix: &Index, user: &SymbolRec, file: &str) -> Option<RustModule> {
+        let mut module = RustModule::of_file(ix, file.to_string())?;
+        let inside = user
+            .qualified_name
+            .strip_prefix(&format!("{}.", module.name))
+            .unwrap_or("");
+        for name in inside.split('.') {
+            match module.inner(ix, name) {
+                Some(inner) => module = inner,
+                None => break,
+            }
+        }
+        Some(module)
+    }
+
+    /// Whether it is the file itself, and not a `mod` with braces in it.
+    fn is_file(&self, ix: &Index) -> bool {
+        ix.module_of(&self.file).is_some_and(|m| m.qualified_name == self.name)
+    }
+
+    /// The symbol of `mod name`, as the module has it.
+    fn declared<'a>(&self, ix: &Index<'a>, name: &str) -> Option<&'a SymbolRec> {
+        let found = ix.in_scope(&self.file, &format!("{}.{name}", self.name));
+        found.into_iter().find(|s| s.kind == kind::MODULE)
+    }
+
+    /// `mod name`, with braces or as a file.
+    fn inner(&self, ix: &Index, name: &str) -> Option<RustModule> {
+        let declared = self.declared(ix, name)?;
+        let in_files = || {
+            let (folder, stem) = cut_path(&self.file);
+            let folder = match is_crate_root(&self.file) || stem == "mod" {
+                true => folder.to_string(),
+                false => joined(folder, stem),
+            };
+            let files = [format!("{name}.rs"), format!("{name}/mod.rs")];
+            RustModule::of_first(ix, files.map(|f| joined(&folder, &f)))
+        };
+        // The resolver is not given the text of a symbol, and `mod name;` is one line.
+        let can_be_file = declared.start_line == declared.end_line && self.is_file(ix);
+        can_be_file.then(in_files).flatten().or_else(|| {
+            Some(RustModule {
+                file: self.file.clone(),
+                name: declared.qualified_name.clone(),
+            })
+        })
+    }
+
+    /// The module that declares this one.
+    fn outer(&self, ix: &Index) -> Option<RustModule> {
+        if !self.is_file(ix) {
+            return Some(RustModule {
+                file: self.file.clone(),
+                name: self.name.rsplit_once('.')?.0.to_string(),
+            });
+        }
+        if is_crate_root(&self.file) {
+            return None;
+        }
+        // `api` has both `api/books.rs` and `api/books/mod.rs`.
+        let (folder, name) = match cut_path(&self.file) {
+            (folder, "mod") => cut_path(folder),
+            other => other,
+        };
+        let files = ["mod.rs", "lib.rs", "main.rs"].map(|f| joined(folder, f));
+        let files = files.into_iter().chain([format!("{folder}.rs")]);
+        let outer = files.filter_map(|file| RustModule::of_file(ix, file));
+        one(outer.filter(|m| m.declared(ix, name).is_some()).collect())
+    }
+
+    fn root(self, ix: &Index) -> Option<RustModule> {
+        let mut module = self;
+        while !(is_crate_root(&module.file) && module.is_file(ix)) {
+            module = module.outer(ix)?;
+        }
+        Some(module)
+    }
+}
+
+/// Whether a crate begins with the file: `src/main.rs`, `src/bin/import.rs`,
+/// `tests/orders.rs`.
+fn is_crate_root(file: &str) -> bool {
+    let (folder, stem) = cut_path(file);
+    let within = folder.rsplit('/').next().unwrap_or(folder);
+    let is_alone = match within {
+        "bin" => true,
+        // `src/tests/orders.rs` is a module of the crate.
+        "tests" | "examples" | "benches" => !folder.split('/').any(|f| f == "src"),
+        _ => false,
+    };
+    matches!(stem, "main" | "lib") || (is_alone && stem != "mod")
+}
+
+/// The folder of a file, and its name without `.rs`.
+fn cut_path(file: &str) -> (&str, &str) {
+    let folder = folder_of(file);
+    let name = file[folder.len()..].trim_start_matches('/');
+    (folder, name.strip_suffix(".rs").unwrap_or(name))
+}
+
+fn joined(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_string()
+    } else {
+        format!("{folder}/{name}")
     }
 }
 

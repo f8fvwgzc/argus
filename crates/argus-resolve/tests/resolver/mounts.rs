@@ -15,6 +15,10 @@ fn routes(res: &Resolved) -> Vec<(String, &str)> {
     found
 }
 
+fn routes_only(res: &Resolved) -> Vec<String> {
+    routes(res).into_iter().map(|(route, _)| route).collect()
+}
+
 fn expect_routes(r: &Repo, expected: &[(&str, &str)]) -> Resolved {
     let res = run(r);
     let expected: Vec<(String, &str)> = expected
@@ -418,4 +422,159 @@ fn many_routes_and_mounts_are_quick() {
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     assert_eq!(routes(&res).len(), 2500);
     assert!(routes(&res).iter().any(|(route, _)| route == "GET /77/x"));
+}
+
+/// The readers of some languages give a route to its handler, and that can be
+/// written below the function that registers the route.
+#[test]
+fn a_route_is_registered_in_its_line_and_not_where_its_handler_is() {
+    for (main, routes, router) in [
+        ("cmd/main.go", "orders/routes.go", "orders.Register"),
+        ("src/main.rs", "src/orders.rs", "orders::Register"),
+    ] {
+        let mut r = Repo::new();
+        r.file(main, "shop");
+        r.file(routes, "shop");
+        if main.ends_with(".rs") {
+            let orders = r.def(main, "orders", "module");
+            r.symbol(&orders).end_line = r.symbol(&orders).start_line;
+        }
+        let main = r.function(main, "main");
+        let register = r.function(routes, "Register");
+        let list = r.function(routes, "List");
+        let line = r.symbol(&register).start_line + 1;
+        assert!(r.symbol(&list).start_line > line);
+        r.fact(&list, fact::API_EXPOSE, "/list", "GET", line, true);
+        let line = r.symbol(&main).start_line + 1;
+        r.mount(&main, "/orders", router, line);
+        let found = run(&r);
+        assert_eq!(routes_only(&found), ["GET /orders/list"], "{router}");
+    }
+}
+
+/// A handler of Rust with its route in an attribute, which is above the symbol.
+fn documents(r: &mut Repo, path: &str, name: &str, route: &str) -> String {
+    let handler = r.function(path, name);
+    let line = r.symbol(&handler).start_line;
+    r.fact(&handler, fact::API_DOCUMENTED, route, "GET", line - 1, true);
+    handler
+}
+
+#[test]
+fn a_route_written_above_its_handler_is_served_where_a_router_names_it() {
+    let mut r = Repo::new();
+    for path in ["src/main.rs", "src/books.rs"] {
+        r.file(path, "library");
+    }
+    let books = r.def("src/main.rs", "books", "module");
+    r.symbol(&books).end_line = r.symbol(&books).start_line;
+    let main = r.function("src/main.rs", "main");
+    let router = r.function("src/books.rs", "router");
+    documents(&mut r, "src/books.rs", "list", "/");
+    documents(&mut r, "src/books.rs", "show", "/{id}");
+    // Named by no router, while the others are: not served.
+    documents(&mut r, "src/books.rs", "old", "/old");
+    let line = r.symbol(&router).start_line + 1;
+    r.mount(&router, "", "list", line);
+    r.mount(&router, "", "show", line);
+    // Without a mount of the router itself the routes are as they are.
+    expect_routes(&r, &[("/", "static"), ("/{}", "static")]);
+    let line = r.symbol(&main).start_line + 1;
+    r.mount(&main, "/books", "books::router", line);
+    expect_routes(&r, &[("/books", "static"), ("/books/{}", "static")]);
+}
+
+#[test]
+fn a_route_written_above_its_handler_when_no_router_is_seen_to_name_it() {
+    let mut r = Repo::new();
+    for path in [
+        "shop/src/a.rs",
+        "shop/src/b.rs",
+        "shop/src/web.rs",
+        "garage/src/cars.rs",
+    ] {
+        r.file(path, path.split('/').next().unwrap_or(""));
+    }
+    documents(&mut r, "shop/src/a.rs", "list", "/a");
+    // Nobody names anything in the garage, so how it is served is not known.
+    documents(&mut r, "garage/src/cars.rs", "cars", "/cars");
+    expect_routes(&r, &[("/a", "inferred"), ("/cars", "inferred")]);
+    // In the shop a router names one of two functions, and it cannot be told which.
+    documents(&mut r, "shop/src/b.rs", "list", "/b");
+    documents(&mut r, "shop/src/b.rs", "old", "/old");
+    let web = r.function("shop/src/web.rs", "app");
+    let line = r.symbol(&web).start_line + 1;
+    r.mount(&web, "/api", "list", line);
+    expect_routes(&r, &[("/a", "inferred"), ("/b", "inferred"), ("/cars", "inferred")]);
+}
+
+#[test]
+fn a_documented_handler_with_a_route_of_its_own_has_only_that_one() {
+    let mut r = Repo::new();
+    r.file("src/main.rs", "garage");
+    documents(&mut r, "src/main.rs", "cars", "/cars");
+    let main = r.function("src/main.rs", "main");
+    let line = r.symbol(&main).start_line + 1;
+    r.route_to(&main, "/api/cars", "cars", line);
+    expect_routes(&r, &[("/api/cars", "static")]);
+}
+
+#[test]
+fn a_router_of_rust_that_is_not_found_may_be_any_of_the_name() {
+    let mut r = Repo::new();
+    for path in ["src/lib.rs", "src/cars.rs", "src/vans.rs"] {
+        r.file(path, "garage");
+    }
+    let app = r.function("src/lib.rs", "app");
+    let cars = r.function("src/cars.rs", "router");
+    let parts = r.function("src/cars.rs", "parts");
+    let vans = r.function("src/vans.rs", "router");
+    for (router, route) in [(&cars, "/cars"), (&parts, "/parts"), (&vans, "/vans")] {
+        let line = r.symbol(router).start_line;
+        r.fact(router, fact::API_EXPOSE, route, "GET", line, true);
+    }
+    expect_routes(&r, &[("/cars", "static"), ("/parts", "static"), ("/vans", "static")]);
+    // `pub use cars::router` in a third file says which one it is. It is not read.
+    let line = r.symbol(&app).start_line;
+    r.mount(&app, "", "shop::router", line);
+    expect_routes(
+        &r,
+        &[("/cars", "inferred"), ("/parts", "static"), ("/vans", "inferred")],
+    );
+
+    // The imports of TypeScript are read: this one is of a package.
+    let mut r = Repo::new();
+    r.file("web/app.ts", "web");
+    r.file("web/cars.ts", "web");
+    let app = r.id_of_module("web/app.ts");
+    let cars = r.function("web/cars.ts", "router");
+    let line = r.symbol(&cars).start_line;
+    r.fact(&cars, fact::API_EXPOSE, "/cars", "GET", line, true);
+    r.import("web/app.ts", "shop-pages", "router", "router");
+    r.mount(&app, "/shop", "router", 8);
+    expect_routes(&r, &[("/cars", "static")]);
+}
+
+#[test]
+fn a_function_of_rust_that_nobody_asks_for_its_routes() {
+    let mut r = Repo::new();
+    for path in ["shop/src/main.rs", "garage/src/lib.rs"] {
+        r.file(path, path.split('/').next().unwrap_or(""));
+    }
+    let main = r.function("shop/src/main.rs", "main");
+    let now = r.function("shop/src/main.rs", "routes_now");
+    let before = r.function("shop/src/main.rs", "routes_before");
+    let garage = r.function("garage/src/lib.rs", "routes");
+    for (router, route) in [(&now, "/new"), (&before, "/old"), (&garage, "/cars")] {
+        let line = r.symbol(router).start_line;
+        r.fact(router, fact::API_EXPOSE, route, "GET", line, true);
+    }
+    // No router is followed to its end, so nothing is known of who asks for them.
+    expect_routes(&r, &[("/cars", "static"), ("/new", "static"), ("/old", "static")]);
+    let line = r.symbol(&main).start_line;
+    r.mount(&main, "/api", "routes_now", line);
+    expect_routes(&r, &[("/api/new", "static"), ("/cars", "static"), ("/old", "inferred")]);
+    // Somebody calls it, from wherever.
+    r.call(&main, "", "routes_before", line + 1);
+    expect_routes(&r, &[("/api/new", "static"), ("/cars", "static"), ("/old", "static")]);
 }

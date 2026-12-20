@@ -270,8 +270,30 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   gorilla/mux. Java and Kotlin: Spring, JAX-RS, Micronaut and Ktor. C#: ASP.NET controllers,
   minimal APIs and FastEndpoints. A route that is declared in another way (`@mcp.custom_route`, a
   table of paths) is not in the graph. Answers that list endpoints say so.
+- In Rust the route can stand above the handler (`#[utoipa::path(get, path = "/books")]`). It is a
+  route where a router of utoipa-axum names the handler (`routes!(list_books)`), with the prefixes of
+  `nest` and `context_path`, also through several files. While other handlers are named and one is
+  not, nothing is said about that one. When no router is found, the path is a *maybe*, as written.
+- A `pub use` in Rust and the names of other crates are not followed. A router that is mounted
+  through one of them keeps its routes as they are written, without the prefix, and they are a
+  *maybe*. So is the route of a function that builds a router and that nobody calls, in a program
+  where the other routers are followed from `main`.
 - A query whose table name is put in when the program runs (`SELECT * FROM {name}`) has no link.
   Answers about tables count such queries and say "at least".
+- In Rust, a link is certain when the SQL goes to one of the database crates the reader knows (sqlx,
+  rusqlite, tokio-postgres, diesel and others), directly or through a function of the same file that
+  hands it on. Given to any other function that is called like one that runs SQL (`execute`,
+  `query_one`, `run_sql`), or to a crate it does not know, it is a *maybe*: nobody sees which database
+  that is. A query in small letters (`select title from books`) can be English there, so it counts only
+  when a file describes the table. A function of the same file that runs nothing gives no link, and
+  neither does one with another name (`log`, `parse_sql`); in a file that uses one of those crates
+  both are a *maybe*.
+- In Rust, a table name that goes through a helper (`FROM {}` with `self.table("books")`), a field, a
+  loop over a written list or a function of the same file that returns the query is a *maybe*, and
+  only when a file describes a table of that name. A helper of the same file is read: `history("books")`
+  can make `books_history`. One of another file counts only when its name says that it makes the name
+  of a table (`table`, `quote_ident`). A schema that a constant or a variable holds is put in front of
+  the table. One that is known only when the program runs (`FROM {schema}.loans`) makes it a *maybe*.
 
 **The answers**
 
@@ -285,8 +307,9 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   token-optimizer, headroom), each number of a headline held against the rows under it. 0 answers
   differ; before the repairs it was 35. In 25 places the rows are too many to list and the answer
   says so. This shows that an answer agrees with itself, not that the graph is right.
-- Not found: a table whose name a helper function puts together (it is listed as *unknown*); an
-  endpoint behind two missing links; a package that is only started as a command.
+- Not found: a table whose name a helper function puts together (it is listed as *unknown*), but for
+  the cases in Rust named above; an endpoint behind two missing links; a package that is only started
+  as a command.
 
 **The claims**
 

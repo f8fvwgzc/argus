@@ -49,6 +49,7 @@ pub(crate) fn database_folders(input: &ResolveInput) -> HashSet<&str> {
                 | fact::TABLE_MODEL
                 | fact::API_EXPOSE
                 | fact::API_MOUNT
+                | fact::API_DOCUMENTED
                 | fact::QUEUE_PUBLISH
                 | fact::QUEUE_CONSUME
         );

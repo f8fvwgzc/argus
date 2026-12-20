@@ -6416,6 +6416,23 @@ impl Running {
     }
 }
 
+/// Code and profile are often written in the second of the import.
+#[test]
+fn a_profile_was_recorded_when_its_file_was_written_to_the_millisecond() {
+    let r = start();
+    r.add_repo();
+    let imported = r.import_profile("the import", 240);
+    let file = r.dir.path().join("the import.folded").metadata().unwrap();
+    let written = file.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+    assert_eq!(
+        imported["profile"]["recorded_at"],
+        json!(written.as_millis() as i64),
+        "{imported}"
+    );
+    let hot = r.profiles("/hot");
+    assert!(hot["text"].as_str().is_some_and(|t| t.starts_with(MEASURED)), "{hot}");
+}
+
 #[test]
 fn a_profile_is_imported_listed_drawn_shown_and_deleted() {
     let r = start();

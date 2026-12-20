@@ -4,16 +4,16 @@
 use crate::edges::{edge, Evidence, Output, Prov};
 use crate::lookup::{At, Found, Resolver};
 use crate::model_classes::{ModelClasses, TableOf};
-use crate::mounts::Mounts;
+use crate::mounts::{Mounts, Prefix};
 use crate::routes::{has_hole, http_method, join_route, methods_agree, routes_match};
 use crate::symbols::{Index, Want};
 use crate::tables::Tables;
 use crate::targets::{Named, Targets};
 use argus_core::{
-    endpoint_id, fact, kind, method, normalize_route, queue_id, EdgeType, FactSite, NodeLabel, NodeRec, ResolveInput,
-    SymbolRec,
+    described, endpoint_id, fact, kind, method, normalize_route, queue_id, CallSite, EdgeType, FactSite, NodeLabel,
+    NodeRec, ResolveInput, SymbolRec,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Counted next to the stored edges of a type, for what has none: a call to a
 /// URL no service of the repository exposes, a query for a class that stands for
@@ -44,7 +44,7 @@ pub(crate) fn resolve<'a>(
     let targets = Targets::new(resolver, &input.facts, &input.schema);
     let models = ModelClasses::new(&targets, tables, &facts, &input.schema);
     // Every exposed route must be known before the first client call is matched.
-    let endpoints = expose(&targets, &facts, out);
+    let endpoints = expose(&targets, &facts, &input.calls, out);
     for f in facts {
         let Some(owner) = owner(resolver.ix, f) else {
             continue;
@@ -136,23 +136,27 @@ fn evidence<'e>(owner: &'e SymbolRec, f: &'e FactSite) -> Evidence<'e> {
 /// router that is mounted under several prefixes is one endpoint for each. The
 /// handler that a fact names has the edge when it is found, and otherwise the
 /// symbol that registers the route.
-fn expose<'a>(targets: &Targets<'_, 'a>, facts: &[&'a FactSite], out: &mut Output) -> Vec<Endpoint> {
+///
+/// `api_documented`: the same for a route that is written above its handler and
+/// that a router takes from there. When routers are seen to name such handlers and
+/// none names this one, it is not served, and nothing is said about it.
+fn expose<'a>(
+    targets: &Targets<'_, 'a>,
+    facts: &[&'a FactSite],
+    calls: &[CallSite],
+    out: &mut Output,
+) -> Vec<Endpoint> {
     let ix = targets.resolver.ix;
-    let mut mounts = Mounts::new(targets, facts);
+    let mut mounts = Mounts::new(targets, facts, calls);
     for (count, what) in [(mounts.external, EXTERNAL), (mounts.ambiguous, AMBIGUOUS)] {
         for _ in 0..count {
             out.stats.add(EdgeType::ExposesApi, what);
         }
     }
     let mut endpoints: BTreeMap<String, Endpoint> = BTreeMap::new();
-    for f in facts.iter().filter(|f| f.kind == fact::API_EXPOSE) {
-        let Some(registers) = owner(ix, f) else { continue };
-        let (handler, found) = match targets.handler(registers, At::fact(registers, f), &f.target) {
-            Named::One(handler, prov) => (handler, prov),
-            Named::Several | Named::Nothing => (registers, Prov::SAME_FILE),
-        };
+    let mut add = |f: &FactSite, registers: &SymbolRec, handler: &SymbolRec, found: Prov, prefixes: &[Prefix]| {
         let method = http_method(&f.detail);
-        for prefix in mounts.prefixes(ix, f) {
+        for prefix in prefixes {
             let route = normalize_route(&join_route(&prefix.text, &f.key));
             // A hole in a route that has no prefix is the reader's to judge.
             let is_written = f.literal && (prefix.text.is_empty() || !has_hole(&f.key));
@@ -190,6 +194,39 @@ fn expose<'a>(targets: &Targets<'_, 'a>, facts: &[&'a FactSite], out: &mut Outpu
                 .services
                 .insert(handler.service.clone());
         }
+    };
+    let mut served: HashSet<&str> = HashSet::new();
+    for f in facts.iter().filter(|f| f.kind == fact::API_EXPOSE) {
+        let Some(registers) = owner(ix, f) else { continue };
+        let (handler, found) = match targets.handler(registers, At::fact(registers, f), &f.target) {
+            Named::One(handler, prov) => (handler, prov),
+            Named::Several | Named::Nothing => (registers, Prov::SAME_FILE),
+        };
+        served.insert(&handler.id);
+        add(f, registers, handler, found, &mounts.prefixes(ix, f));
+    }
+    let documented = facts.iter().filter(|f| f.kind == fact::API_DOCUMENTED);
+    let documented: Vec<_> = documented.filter_map(|f| Some((*f, ix.sym(&f.symbol_id)?))).collect();
+    // The services where a router is seen to name one of these handlers.
+    let is_named = |s: &SymbolRec| mounts.names(s) || mounts.may_name(ix, s) || served.contains(s.id.as_str());
+    let named = documented.iter().filter(|(_, s)| is_named(s));
+    let seen: HashSet<&str> = named.map(|(_, s)| s.service.as_str()).collect();
+    for (f, handler) in documented {
+        let prefixes = if mounts.names(handler) {
+            mounts.prefixes(ix, f)
+        } else if served.contains(handler.id.as_str()) {
+            // The router says the route itself.
+            continue;
+        } else if mounts.may_name(ix, handler) || !seen.contains(handler.service.as_str()) {
+            // A router there is, but not one that could be followed.
+            vec![Prefix {
+                text: String::new(),
+                prov: Prov::INFERRED_BARE,
+            }]
+        } else {
+            continue;
+        };
+        add(f, handler, handler, Prov::SAME_FILE, &prefixes);
     }
     endpoints.into_values().collect()
 }
@@ -256,6 +293,14 @@ fn table<'a>(
     let resolver = targets.resolver;
     let ev = evidence(owner, f);
     let written = Prov::written(f.literal);
+    if f.detail == described::COUNTS {
+        let service = resolver.ix.file(ev.file).map_or(owner.service.as_str(), |f| &f.service);
+        let meant = tables.meant(&f.key, service, ev.file);
+        if !meant.is_described() {
+            return out.stats.add(edge_type, EXTERNAL);
+        }
+        return tables.touch(&owner.id, &meant, edge_type, Prov::INFERRED_BARE, ev, out);
+    }
     let found = if f.key.trim().is_empty() {
         if f.target.trim().is_empty() {
             return;

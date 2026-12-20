@@ -77,8 +77,9 @@ fn attributes(file: &File, out: &mut Out) {
     }
 }
 
-/// `#[utoipa::path(get, path = "/x")]` describes a route. utoipa-axum makes the
-/// route from it; with anything else it is what the author believes.
+/// `#[utoipa::path(get, path = "/x")]` describes a route. The router of
+/// utoipa-axum that names the function makes the route from it, in this file or in
+/// another one; with anything else it is what the author believes.
 fn documented(file: &File, at: At, out: &mut Out) {
     let tree = file.tree;
     for attribute in file.names.attributes(tree, at) {
@@ -86,11 +87,9 @@ fn documented(file: &File, at: At, out: &mut Out) {
         if file.names.expand(tree, attribute.path, attribute.at) != "utoipa::path" {
             continue;
         }
-        let text = |name: &str| {
-            let value = tree.option(tokens, name)?;
-            file.strings.key(*value.first()?)
-        };
-        let Some((path, known)) = text("path").filter(|(p, _)| p.starts_with('/')) else {
+        let text = |name: &str| Some(file.strings.key_of_tokens(&tree.option(tokens, name)?));
+        // `path = ""` is the path of the router itself.
+        let Some((path, known)) = text("path").filter(|(p, _)| p.is_empty() || p.starts_with('/')) else {
             continue;
         };
         let (context, context_known) = text("context_path").unwrap_or((String::new(), true));
@@ -104,7 +103,6 @@ fn documented(file: &File, at: At, out: &mut Out) {
                 _ => {}
             }
         }
-        let literal = known && context_known && file.names.mentions(&["utoipa_axum"]);
         let key = if context.is_empty() {
             path
         } else {
@@ -113,7 +111,8 @@ fn documented(file: &File, at: At, out: &mut Out) {
         let owner = tree.get(at).lines.0;
         let lines = (tree.get(attribute.at).lines.0, owner);
         for method in methods {
-            out.fact_on(file, owner, lines, fact::API_EXPOSE, &key, method, literal, "");
+            let literal = known && context_known;
+            out.fact_on(file, owner, lines, fact::API_DOCUMENTED, &key, method, literal, "");
         }
     }
 }
@@ -354,6 +353,8 @@ impl<'f, 'a> Groups<'f, 'a> {
                 Some(own) => self.list[group].own = own,
                 None => self.mount(chain.base, group, String::new(), true, tree.get(chain.base).lines),
             },
+            // `routes!(list, create).layer(...)`
+            "macro_invocation" => self.attach(chain.base, group, String::new(), true, tree.get(chain.base).lines),
             // `self.orders_router().merge(...)`
             "self" => {
                 if let (Some(first), Some(own)) = (chain.steps.first(), file.names.own_type(tree, chain.base)) {
@@ -526,7 +527,11 @@ impl<'f, 'a> Groups<'f, 'a> {
             ("mount", [at, what]) => {
                 file.names.mentions(&["rocket"]) && path(at) && self.routes_macro(file.tree.strip(*what)).is_some()
             }
-            ("routes", [what]) => self.routes_macro(file.tree.strip(*what)).is_some(),
+            ("routes", [what]) => {
+                let what = file.tree.strip(*what);
+                let what = self.chain(what).map_or(what, |c| c.base);
+                self.routes_macro(what).is_some()
+            }
             ("service", [what]) => {
                 let what = file.tree.strip(*what);
                 self.chain(what)
@@ -759,7 +764,9 @@ impl<'f, 'a> Groups<'f, 'a> {
         let tree = file.tree;
         let Some(callee) = tree.called_path(call) else { return };
         let target = file.path(callee);
-        if matches!(target.as_str(), "Ok" | "Some" | "Box::new") {
+        // `Router::from(router)` is the same router as one of another crate.
+        let converts = last_segment(&target) == "from" && is_router_type(path_before(&target));
+        if converts || matches!(target.as_str(), "Ok" | "Some" | "Box::new") {
             for argument in tree.arguments(call) {
                 self.attach(argument, group, prefix.clone(), literal, lines);
             }

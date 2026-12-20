@@ -99,6 +99,11 @@ impl<'a> Meant<'a> {
         }
     }
 
+    /// Whether some database has it, also when nothing says which.
+    pub fn is_described(&self) -> bool {
+        !matches!(self, Meant::Named { is_sure: true, .. })
+    }
+
     /// False when a read or write of it can be at most inferred.
     pub fn is_sure(&self) -> bool {
         match self {

@@ -111,6 +111,9 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
     (`owners.save(owner)`, `Plant.objects.filter()`, `session.add(x)`, `Repository<Leaf>`) has
     `detail = "by_object"`, no key, and the class of the object as its `target`; `literal` says
     whether the source writes what the object is. The table is the one of that class.
+    Where the fact holds only when a file describes the table, `detail` says so
+    (`argus_core::described`): a word that a helper turns into a name, and SQL in small letters
+    that nobody is seen to run.
   - `table_model`: SQLAlchemy `__tablename__ = "orders"`, Django `db_table = "orders"`,
     TypeORM `@Entity("orders")`, on the class symbol.
   - `queue_publish` / `queue_consume`: pika `basic_publish(exchange=..., routing_key=...)`
@@ -167,6 +170,10 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
 - **Facts.**
   - `api_expose` -> ApiEndpoint node (`endpoint_id(method, route)`, name `"GET /orders/{}"`,
     service of the handler) and `EXPOSES_API`; `static` 0.90 if literal, else `inferred` 0.50.
+  - `api_documented` -> the same for a route that stands above its handler, under the prefixes of
+    the `api_mount` facts that name the handler. Named by none while others of the service are:
+    nothing. A router that is not found: the path as written, `inferred`. Paths of Rust are followed
+    through the `mod` declarations to the file (`targets.rs`), and are `static` then.
   - `api_call` -> match the normalized path against exposed endpoints segment by
     segment (`{}` in the declaration matches any segment; methods must agree unless
     either is `ANY`). One endpoint -> `CALLS_API`, always `inferred` (0.60 when the call
@@ -181,6 +188,8 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
     `public.users`). What no file describes gets a node for its name, with an empty `kind`.
     A fact `by_object` takes the table of its class, also through a repository class that names
     it; without a class that has a table there is no edge.
+    With `counts_if_described` the use is `inferred`, and left out (external) when no file
+    describes the table.
   - `table_model` -> the class gets `READS_FROM` and `WRITES_TO` to its table (`static`
     0.90). Any symbol with a stored `CALLS` or `REFERENCES` edge to that class gets
     `READS_FROM` the table as `inferred` 0.50 (read or write is not known).

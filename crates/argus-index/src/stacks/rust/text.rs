@@ -175,9 +175,24 @@ impl<'a, 't> Strings<'a, 't> {
         self.add(at, want, 0, &mut text).then_some(text)
     }
 
+    /// The string that an argument of a macro stands for, in a statement.
+    pub fn of_tokens(&self, tokens: &[At]) -> Text {
+        let mut text = Text::default();
+        self.add_tokens(tokens, For::Sql, 0, &mut text);
+        text
+    }
+
     /// The key of a fact written at `at`.
     pub fn key(&self, at: At) -> Option<(String, bool)> {
         self.of(at, For::Key).map(|t| t.key())
+    }
+
+    /// [`Strings::key`] for the tokens of an attribute or a macro: a string, a
+    /// constant, `concat!(...)`; a hole for everything else.
+    pub fn key_of_tokens(&self, tokens: &[At]) -> (String, bool) {
+        let mut text = Text::default();
+        self.add_tokens(tokens, For::Key, 0, &mut text);
+        text.key()
     }
 
     /// The value of a constant or variable named in a hole, when it is one word.
@@ -186,6 +201,148 @@ impl<'a, 't> Strings<'a, 't> {
         let name = name.strip_prefix("self::").unwrap_or(name);
         let value = self.value_of(name, at)?.0;
         self.of(value, For::Key)?.whole()
+    }
+
+    /// The names that a hole at the place of a table can stand for, and whether
+    /// a constant or a variable holds just that word. What a call is given
+    /// (`self.table("books")`), a field or a thing of a list is a word of which
+    /// this file does not say that it is the name of a table.
+    pub fn table_words(&self, expression: &str, at: At) -> (Vec<String>, bool) {
+        if let Some(word) = self.word(expression, at) {
+            return (vec![word], true);
+        }
+        let mut expression = expression.trim().trim_start_matches('&').to_string();
+        for _ in 0..DEPTH {
+            let Some(var) = self.names.vars.find(&expression, at) else {
+                break;
+            };
+            let var = &self.names.vars.get(var).value;
+            if let Some((list, place)) = var.each {
+                return (self.words_of_list(list, place), false);
+            }
+            match var.value.filter(|_| !var.maybe) {
+                Some(value) => expression = one_line(self.tree.text(value).trim_start_matches('&')),
+                None => return (Vec::new(), false),
+            }
+        }
+        (self.made(&expression, at, 0).into_iter().collect(), false)
+    }
+
+    /// What an expression at the place of a table makes, for a hole that is read
+    /// at another place. With a sign in front it is not taken for what is written.
+    pub fn guess(&self, expression: &str, at: At) -> String {
+        match self.table_words(expression, at).0.as_slice() {
+            [only] => format!("&\"{only}\""),
+            _ => String::new(),
+        }
+    }
+
+    /// The word that stands for a schema, when a constant or a variable holds it.
+    pub fn schema(&self, expression: &str, at: At) -> Option<String> {
+        let quoted = expression.strip_prefix('"').and_then(|e| e.strip_suffix('"'));
+        let word = quoted.map(str::to_string).or_else(|| self.word(expression, at))?;
+        crate::facts::table_name(&word)
+    }
+
+    /// The name of a table that an expression makes, as the source writes it:
+    /// `self.table("books")`, `quote(&t("books"))?`, `self.members`. What a
+    /// function of this file makes of the string is read there. The name of any
+    /// other one must say that it makes nothing else than the name of the table:
+    /// `history("books")` is another table, and `names.get("books")` any.
+    fn made(&self, expression: &str, at: At, depth: usize) -> Option<String> {
+        if depth > DEPTH || !self.spend(1) {
+            return None;
+        }
+        let text = expression.trim().trim_start_matches(['&', '*']);
+        let text = text.trim_end_matches('?').trim_end();
+        if let Some(before) = text.strip_suffix(".await") {
+            return self.made(before, at, depth + 1);
+        }
+        if let Some(string) = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            return (!string.contains('"')).then(|| string.to_string());
+        }
+        let Some((callee, arguments)) = cut_call(text) else {
+            let field = || self.of(self.names.field_value(self.tree, text, at)?, For::Key)?.whole();
+            return self.word(text, at).or_else(field);
+        };
+        let name = callee.rsplit(['.', ':']).next().unwrap_or(callee).trim();
+        if let Some((value, _)) = callee.rsplit_once('.') {
+            if keeps_text(name) || (arguments.is_empty() && is_called_to_name(name)) {
+                return self.made(value, at, depth + 1);
+            }
+        }
+        // A macro, or a sum of which the call is one part.
+        if callee.contains(['"', '!', '+', '|', '{', '=']) {
+            return None;
+        }
+        if let Some(function) = self.names.function_called(self.tree, callee, at) {
+            if let Some(text) = self.returned(function, For::Key, depth) {
+                return self.name_in(&text, function, &arguments, at, depth);
+            }
+        }
+        if !is_called_to_name(name) && !matches!(callee, "String::from" | "Cow::from" | "Cow::Borrowed" | "Some" | "Ok")
+        {
+            return None;
+        }
+        let is_string = |a: &&str| a.trim_start_matches('&').starts_with('"');
+        let mut strings = arguments.iter().copied().filter(is_string);
+        match (strings.next(), strings.next(), arguments.as_slice()) {
+            (Some(one), None, _) => self.made(one, at, depth + 1),
+            (None, _, [only]) => self.made(only, at, depth + 1),
+            _ => None,
+        }
+    }
+
+    /// The name in what a function of the file returns when it is called with
+    /// `arguments` at `at`. Only the schema in front of it may be unknown.
+    fn name_in(&self, text: &Text, function: At, arguments: &[&str], at: At, depth: usize) -> Option<String> {
+        let parameters = self.parameters(function);
+        let mut name = String::new();
+        for piece in &text.pieces {
+            match piece {
+                Piece::Text(text) => name.push_str(text),
+                Piece::Hole(expression) => {
+                    let place = parameters.iter().position(|p| *p == expression.trim_start_matches('&'));
+                    match place.and_then(|i| self.made(arguments.get(i)?, at, depth + 1)) {
+                        Some(word) => name.push_str(&word),
+                        None => name = MARK.to_string(),
+                    }
+                }
+            }
+        }
+        let Some(known) = name.strip_prefix(MARK) else {
+            return Some(name);
+        };
+        let known = known.strip_prefix(['"', '`', ']']).unwrap_or(known);
+        known.strip_prefix('.').map(str::to_string)
+    }
+
+    /// The strings of `["books", "loans"]`, or of one place of its tuples.
+    fn words_of_list(&self, list: At, place: Option<usize>) -> Vec<String> {
+        let tree = self.tree;
+        let mut list = tree.strip(list);
+        for _ in 0..DEPTH {
+            let callee = tree.callee(list).filter(|_| tree.arguments(list).is_empty());
+            let next = match (tree.kind(list), callee) {
+                ("identifier" | "scoped_identifier", _) => self.value_of(&squeeze(tree.text(list)), list).map(|v| v.0),
+                (_, Some(callee)) if tree.kind(callee) == "field_expression" => tree.child(callee, "value"),
+                _ => break,
+            };
+            match next {
+                Some(next) => list = tree.strip(next),
+                None => return Vec::new(),
+            }
+        }
+        if tree.kind(list) != "array_expression" {
+            return Vec::new();
+        }
+        let things = tree.children(list).map(|thing| tree.strip(thing));
+        let things = things.filter_map(|thing| match (place, tree.kind(thing)) {
+            (None, _) => Some(thing),
+            (Some(i), "tuple_expression") => tree.children(thing).nth(i),
+            _ => None,
+        });
+        things.filter_map(|thing| self.of(thing, For::Key)?.whole()).collect()
     }
 
     /// Whether `at` is written as a string in place.
@@ -352,6 +509,12 @@ impl<'a, 't> Strings<'a, 't> {
             [name, sign, tokens] if tree.kind(*sign) == "!" && tree.kind(*tokens) == "token_tree" => {
                 self.add_macro_tokens(tree.text(*name), *tokens, want, depth + 1, out)
             }
+            // `select("books")` inside `format!`.
+            [callee @ .., tokens] if !callee.is_empty() && tree.text(*tokens).starts_with('(') => {
+                let arguments = tree.groups(*tokens);
+                let arguments = arguments.iter().map(|g| one_line(tree.span(g[0], g[g.len() - 1])));
+                want == For::Sql && self.add_result(&tree.joined(callee), arguments.collect(), first, depth, out)
+            }
             many if many.len() > 1 && tree.joined(many).contains("::") => {
                 self.add_word(&tree.joined(many), first, want, depth, out)
             }
@@ -444,17 +607,14 @@ impl<'a, 't> Strings<'a, 't> {
         let tree = self.tree;
         let Some(callee) = tree.callee(at) else { return false };
         let arguments = tree.arguments(at);
+        let written = |arguments: &[At]| -> Vec<String> { arguments.iter().map(|a| one_line(tree.text(*a))).collect() };
         if tree.kind(callee) == "field_expression" {
             let (Some(value), Some(method)) = (tree.child(callee, "value"), tree.child(callee, "field")) else {
                 return false;
             };
             return match (tree.text(method), arguments.as_slice()) {
-                (
-                    "to_string" | "to_owned" | "into" | "as_str" | "clone" | "as_ref" | "trim" | "unwrap" | "parse"
-                    | "into_owned" | "as_bytes" | "to_vec",
-                    [],
-                ) => self.add(value, want, depth + 1, out),
-                ("expect" | "context" | "unwrap_or_default", _) => self.add(value, want, depth + 1, out),
+                (name, _) if keeps_text(name) => self.add(value, want, depth + 1, out),
+                ("replace", [from, to]) if want == For::Sql => self.add_replaced(value, *from, *to, depth, out),
                 // `Url::join`: what is written is a path below an address.
                 ("join", [path]) if want == For::Key => {
                     let mut below = Text::default();
@@ -475,6 +635,9 @@ impl<'a, 't> Strings<'a, 't> {
                     text.assembled = true;
                     out.append(&text);
                     true
+                }
+                _ if want == For::Sql && matches!(tree.kind(value), "self" | "identifier" | "field_expression") => {
+                    self.add_result(&squeeze(tree.text(callee)), written(&arguments), at, depth, out)
                 }
                 _ => false,
             };
@@ -508,9 +671,197 @@ impl<'a, 't> Strings<'a, 't> {
                 out.append(&text);
                 true
             }
-            _ => false,
+            (path, _) => want == For::Sql && self.add_result(path, written(&arguments), at, depth, out),
         }
     }
+
+    /// `"SELECT id FROM {schema}.books".replace("{schema}", schema)`.
+    fn add_replaced(&self, value: At, from: At, to: At, depth: usize, out: &mut Text) -> bool {
+        let mut text = Text::default();
+        let from = self.of(from, For::Key).and_then(|t| t.whole());
+        let Some(from) = from.filter(|f| !f.is_empty() && !f.contains(['\n', FOLD])) else {
+            return false;
+        };
+        if !self.add(value, For::Sql, depth + 1, &mut text) {
+            return false;
+        }
+        // What is put in: as in a template, one word that a name holds stays apart.
+        let mut given = Text::default();
+        let to = self.tree.strip(to);
+        let is_known = match self.tree.kind(to) {
+            "identifier" | "scoped_identifier" => {
+                self.add_word(&squeeze(self.tree.text(to)), to, For::Sql, depth, &mut given)
+            }
+            _ => self.add(to, For::Sql, depth + 1, &mut given),
+        };
+        if !is_known || given.lines.len() > 1 {
+            given = Text::default();
+            given.hole(&one_line(self.tree.text(to)), self.tree.get(to).lines.0);
+        }
+        let mut pieces = Vec::new();
+        for piece in std::mem::take(&mut text.pieces) {
+            let Piece::Text(written) = piece else {
+                pieces.push(piece);
+                continue;
+            };
+            for (i, part) in written.split(&from).enumerate() {
+                for piece in given.pieces.iter().filter(|_| i > 0) {
+                    match piece {
+                        Piece::Text(text) => push_text(&mut pieces, text),
+                        hole => pieces.push(hole.clone()),
+                    }
+                }
+                push_text(&mut pieces, part);
+            }
+        }
+        text.pieces = pieces;
+        text.assembled = true;
+        out.append(&text);
+        true
+    }
+
+    /// What a function of the file returns when that is one string, and its
+    /// parameters as holes.
+    fn returned(&self, function: At, want: For, depth: usize) -> Option<Text> {
+        let tree = self.tree;
+        let last = self.last_of(function)?;
+        let returns = (function..tree.get(function).end).any(|at| tree.kind(at) == "return_expression");
+        let mut text = Text::default();
+        (!returns && self.add(last, want, depth + 1, &mut text)).then_some(text)
+    }
+
+    /// The last expression of a function.
+    fn last_of(&self, function: At) -> Option<At> {
+        self.tree.children(self.tree.child(function, "body")?).last()
+    }
+
+    /// The names of the parameters of a function, without `self`.
+    fn parameters(&self, function: At) -> Vec<&'a str> {
+        let tree = self.tree;
+        tree.child(function, "parameters").map_or(Vec::new(), |list| {
+            let all = tree.children(list).filter(|p| tree.kind(*p) == "parameter");
+            all.map(|p| tree.child(p, "pattern").map_or("", |p| tree.text(p)))
+                .collect()
+        })
+    }
+
+    /// The statement that a function of the file makes:
+    /// `fn select(table: &str) -> String { format!("SELECT id FROM {table}") }`.
+    /// Where the string has a parameter, the argument takes its place.
+    fn add_result(&self, callee: &str, arguments: Vec<String>, at: At, depth: usize, out: &mut Text) -> bool {
+        let tree = self.tree;
+        let Some(function) = self.names.function_called(tree, callee, at) else {
+            return false;
+        };
+        let Some(mut text) = self.returned(function, For::Sql, depth) else {
+            return false;
+        };
+        // `fn table(&self, name: &str)`, which makes a name and no statement: the
+        // hole it fills is read by [`Strings::made`].
+        let has_space = |piece: &Piece| matches!(piece, Piece::Text(t) if t.contains(char::is_whitespace));
+        if !text.pieces.iter().any(has_space) {
+            return false;
+        }
+        let parameters = self.parameters(function);
+        let inside = self.last_of(function).unwrap_or(function);
+        for piece in &mut text.pieces {
+            let Piece::Hole(expression) = piece else { continue };
+            let place = parameters.iter().position(|p| *p == expression.trim_start_matches('&'));
+            *expression = match place.and_then(|i| arguments.get(i)) {
+                Some(argument) => argument.clone(),
+                // A name of the function says nothing where it is called.
+                None => match self.word(expression, inside) {
+                    Some(held) => format!("\"{held}\""),
+                    None => self.guess(expression, inside),
+                },
+            };
+        }
+        text.assembled = true;
+        out.append(&text);
+        true
+    }
+}
+
+/// Methods that hand on the string they are called on.
+fn keeps_text(method: &str) -> bool {
+    matches!(
+        method,
+        "to_string"
+            | "to_owned"
+            | "into"
+            | "as_str"
+            | "clone"
+            | "as_ref"
+            | "trim"
+            | "unwrap"
+            | "parse"
+            | "into_owned"
+            | "as_bytes"
+            | "to_vec"
+            | "expect"
+            | "context"
+            | "unwrap_or_default"
+    )
+}
+
+/// Whether a function is called like one that makes the name of a table in SQL
+/// out of the name it is given, and changes nothing but its schema or its
+/// quotes: `table`, `quote_ident`, `full_table_name`.
+fn is_called_to_name(function: &str) -> bool {
+    const NAMING: &[&str] = &[
+        "escape",
+        "escaped",
+        "ident",
+        "identifier",
+        "name",
+        "qualified",
+        "qualify",
+        "quote",
+        "quoted",
+        "relation",
+        "schema",
+        "t",
+        "table",
+        "tbl",
+    ];
+    const BESIDE: &[&str] = &[
+        "db", "for", "full", "fully", "get", "in", "of", "pg", "sql", "str", "string", "to", "with",
+    ];
+    super::tree::has_only_words(function, NAMING, BESIDE)
+}
+
+/// `x.f(a, b)` as `x.f` and its arguments.
+fn cut_call(text: &str) -> Option<(&str, Vec<&str>)> {
+    let mut open: Vec<usize> = Vec::new();
+    // Where the arguments of the last call begin, and the commas between them.
+    let mut cuts: Vec<usize> = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '(' | '[' | '{' => {
+                if open.is_empty() {
+                    cuts = vec![i];
+                }
+                open.push(i);
+            }
+            ',' if open.len() == 1 => cuts.push(i),
+            ')' | ']' | '}' => {
+                open.pop()?;
+                if open.is_empty() && i + 1 == text.len() && c == ')' {
+                    cuts.push(i);
+                    let arguments = cuts.windows(2).map(|w| text[w[0] + 1..w[1]].trim());
+                    return Some((&text[..cuts[0]], arguments.filter(|a| !a.is_empty()).collect()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 enum Part {
