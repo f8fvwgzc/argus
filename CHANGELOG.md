@@ -97,8 +97,9 @@ answers; it is no promise of fewer tokens. Guide: `docs/ONTOLOGY.md`.
   (`db.execute("INSERT INTO books ...")`) is read too, as a *maybe*, also inside `println!` and other
   macros. It is certain only when that function is in the same file and hands it to a known database
   crate. SQL for a crate that Argus does not know is a *maybe* too. Table names that go through a
-  helper (`self.table("books")`), a loop over a written list or a function that returns the query
-  are a *maybe*, and only for a table that a file describes. A schema that the file spells out is put
+  helper (`self.table("books")`), a loop over a written list, the fields of a struct that holds the
+  names (`tables.books`) or a function that returns the query are a *maybe*, and only for a table that
+  a file describes. SQL that a macro of the file writes is read. A schema that the file spells out is put
   in front of the table (`auth.users`), and one that is put in when the program runs no longer hides
   the table behind it.
 - **Routes of utoipa-axum** are found when the handlers are in other files than the router, with all

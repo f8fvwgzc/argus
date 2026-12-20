@@ -262,7 +262,11 @@ impl<'a, 't> Strings<'a, 't> {
             return (!string.contains('"')).then(|| string.to_string());
         }
         let Some((callee, arguments)) = cut_call(text) else {
-            let field = || self.of(self.names.field_value(self.tree, text, at)?, For::Key)?.whole();
+            let field = || {
+                let value = self.names.field_value(self.tree, text, at)?;
+                let whole = self.of(value, For::Key).and_then(|t| t.whole());
+                whole.or_else(|| self.made(&one_line(self.tree.text(value)), value, depth + 1))
+            };
             return self.word(text, at).or_else(field);
         };
         let name = callee.rsplit(['.', ':']).next().unwrap_or(callee).trim();
@@ -486,8 +490,29 @@ impl<'a, 't> Strings<'a, 't> {
                 true
             }
             _ if is_template_macro(name) => self.add_template(tokens, want, depth, out),
-            _ => false,
+            _ => self.add_own_macro(name, want, depth, out),
         }
+    }
+
+    /// `unpaid!()` of this file, which stands for a string or for `concat!(...)`.
+    /// What it is given is a hole.
+    fn add_own_macro(&self, name: &str, want: For, depth: usize, out: &mut Text) -> bool {
+        if depth > DEPTH || !self.spend(1) {
+            return false;
+        }
+        let Some(body) = self.names.macro_body(name) else {
+            return false;
+        };
+        let groups = self.tree.groups(body);
+        let mut text = Text::default();
+        if let [only] = groups.as_slice() {
+            self.add_tokens(only, want, depth + 1, &mut text);
+        }
+        if text.literals.is_empty() {
+            return false;
+        }
+        out.append(&text);
+        true
     }
 
     /// One argument of a macro: a string, a name, another macro, or a hole.

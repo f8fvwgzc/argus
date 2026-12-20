@@ -1436,6 +1436,103 @@ mod tests { #[test] fn t() { super::Store { table: "books".into() }.size(&super:
     );
 }
 
+/// One struct holds the names of all tables, each with the schema in front.
+#[test]
+fn table_names_that_a_struct_holds() {
+    let src = r#"
+use sqlx::PgPool;
+
+pub struct Store { pool: PgPool, schema: String }
+struct Tables { books: String, loans: String, old: String, now: String }
+
+impl Tables {
+    fn of(s: &Store) -> Self {
+        Self { books: s.t("books"), loans: s.t("loans"), old: format!("{}_old", s.t("books")), now: s.t("now_ms()") }
+    }
+    fn open(s: &Store) -> Result<Tables, Error> { Ok(Self::of(s)) }
+    fn names(s: &Store) -> Vec<String> { vec![s.t("books")] }
+}
+
+impl Store {
+    fn t(&self, table: &str) -> String { format!("\"{}\".{table}", self.schema) }
+    async fn list(&self) {
+        let t = Tables::of(self);
+        sqlx::query(&format!("SELECT id FROM {} WHERE until > {}", t.books, t.now)).fetch_all(&self.pool).await;
+    }
+    async fn add(&self) {
+        let t = Tables::open(self)?;
+        sqlx::query(&format!("INSERT INTO {l} (id) VALUES ($1)", l = t.loans)).execute(&self.pool).await;
+    }
+    // Another name, what is no struct of tables, and a struct of another file.
+    async fn old(&self) {
+        let t = Tables::of(self);
+        sqlx::query(&format!("SELECT id FROM {}", t.old)).fetch_all(&self.pool).await;
+    }
+    async fn other(&self) {
+        let t = Tables::names(self);
+        sqlx::query(&format!("SELECT id FROM {}", t.books)).fetch_all(&self.pool).await;
+        let t = crate::db::names(self);
+        sqlx::query(&format!("SELECT id FROM {}", t.books)).fetch_all(&self.pool).await;
+    }
+}
+
+async fn clean(pool: &PgPool, t: &Tables) {
+    sqlx::query(&format!("DELETE FROM {}", t.loans)).execute(pool).await;
+}
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            "?r books @list, counts if described",
+            "?w loans @add, counts if described",
+            "?w loans @clean, counts if described",
+        ]
+    );
+}
+
+#[test]
+fn sql_that_a_macro_of_the_file_writes() {
+    let src = r#"
+use rusqlite::Connection;
+
+macro_rules! unpaid {
+    () => { "EXISTS (SELECT 1 FROM fines f WHERE f.book_id = books.id)" };
+}
+macro_rules! held_by {
+    ($who:literal, $now:literal) => {
+        concat!("EXISTS (SELECT 1 FROM loans WHERE loans.who = ", $who, " AND loans.until > ", $now, ")")
+    };
+}
+macro_rules! one_of {
+    (a) => { "SELECT id FROM authors" };
+    (b) => { "SELECT id FROM members" };
+}
+macro_rules! round { () => { concat!("SELECT id FROM authors", round!()) }; }
+macro_rules! code { ($c:expr) => { $c.execute("DELETE FROM carts", []) }; }
+
+const STATE: &str = concat!("(CASE WHEN ", unpaid!(), " THEN 'waiting' ELSE books.state END)");
+
+fn list(c: &Connection) { c.execute(&format!("SELECT id, {STATE} FROM books"), []); }
+fn lend(c: &Connection) {
+    c.execute(concat!("UPDATE books SET state = 'out' WHERE id = ?1 AND NOT ", unpaid!()), []);
+}
+fn back(c: &Connection) { c.execute(concat!("DELETE FROM books WHERE ", held_by!("?1", "?2"), " AND id = 1"), []); }
+fn either(c: &Connection) { c.execute(one_of!(a), []); }
+"#;
+    let found = tables(src);
+    for (function, expected) in [
+        ("list", vec!["r books @list", "r fines @list"]),
+        ("lend", vec!["r fines @lend", "w books @lend"]),
+        ("back", vec!["r loans @back", "w books @back"]),
+        ("either", vec![]),
+    ] {
+        let of = |f: &&String| f.ends_with(&format!("@{function}"));
+        let mut found: Vec<&str> = found.iter().filter(of).map(String::as_str).collect();
+        found.sort();
+        assert_eq!(found, expected, "{function}");
+    }
+}
+
 #[test]
 fn a_query_that_is_put_together_in_steps() {
     let src = r#"

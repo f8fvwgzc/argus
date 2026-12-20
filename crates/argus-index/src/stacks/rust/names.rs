@@ -187,6 +187,9 @@ pub(super) struct Names {
     free: HashMap<(At, String), Option<At>>,
     /// The functions in the `impl` blocks of the file, by type and name.
     methods: HashMap<(String, String), Option<At>>,
+    /// What a macro of the file stands for, when it has one rule; `None` when it
+    /// has more, or when there are two of its name.
+    macros: HashMap<String, Option<At>>,
     /// The modules the file declares.
     modules: HashSet<String>,
     /// The attributes written above an item.
@@ -212,6 +215,7 @@ impl Names {
             functions: HashMap::new(),
             free: HashMap::new(),
             methods: HashMap::new(),
+            macros: HashMap::new(),
             modules: HashSet::new(),
             attributes: HashMap::new(),
             crates: HashSet::new(),
@@ -246,6 +250,7 @@ impl Names {
                 // `Store { table }`: what the variable holds is not looked at.
                 "shorthand_field_initializer" => names.note_field_value(tree, at, tree.children(at).next(), None),
                 "function_item" => names.note_function(tree, at),
+                "macro_definition" => names.note_macro(tree, at),
                 "mod_item" => {
                     if let Some(name) = tree.child(at, "name") {
                         names.modules.insert(tree.text(name).to_string());
@@ -591,6 +596,22 @@ impl Names {
         }
     }
 
+    fn note_macro(&mut self, tree: &Tree, at: At) {
+        let Some(name) = tree.child(at, "name") else { return };
+        let mut rules = tree.children(at).filter(|c| tree.kind(*c) == "macro_rule");
+        let body = match (rules.next(), rules.next()) {
+            (Some(only), None) => tree.child(only, "right"),
+            _ => None,
+        };
+        let known = self.macros.entry(tree.text(name).to_string());
+        known.and_modify(|known| *known = None).or_insert(body);
+    }
+
+    /// What a macro of the file puts in its place, whatever it is given.
+    pub fn macro_body(&self, name: &str) -> Option<At> {
+        self.macros.get(name).copied().flatten()
+    }
+
     /// Attributes are written as brothers in front of what they are about.
     fn note_attribute(&mut self, tree: &Tree, at: At) {
         let parent = tree.parent(at);
@@ -648,8 +669,31 @@ impl Names {
     fn type_of<'t>(&self, tree: &Tree<'t>, value: &str, at: At) -> Option<&'t str> {
         match value.trim() {
             "self" | "Self" => self.own_type(tree, at),
-            value => Some(type_name(tree.text(self.declared(tree, value, at)?))),
+            value => match self.declared(tree, value, at) {
+                Some(declared) => Some(type_name(tree.text(declared))),
+                None => self.made_type(tree, value, at),
+            },
         }
+    }
+
+    /// The type of `let store = Store::open(path)?`, when a function of this file
+    /// with that name returns one, and of `let menu = Menu { .. }`.
+    fn made_type<'t>(&self, tree: &Tree<'t>, name: &str, at: At) -> Option<&'t str> {
+        let var = &self.vars.get(self.vars.find(name, at)?).value;
+        let value = tree.strip(var.value.filter(|_| !var.maybe)?);
+        let named = |written: &'t str| match type_name(written) {
+            "Self" => self.own_type(tree, value),
+            name => Some(name),
+        };
+        if tree.kind(value) == "struct_expression" {
+            return named(tree.text(tree.child(value, "name")?));
+        }
+        let (of, function) = tree.text(tree.called_path(value)?).rsplit_once("::")?;
+        let of = named(of)?;
+        let made = (*self.methods.get(&(of.to_string(), function.to_string()))?)?;
+        let returned = tree.text(tree.child(made, "return_type")?);
+        let returned = what_is_in_a_result(returned);
+        (returned == "Self" || type_name(returned) == of).then_some(of)
     }
 
     /// The type that is written for a variable or a field: `store`, `self.store`.
@@ -865,4 +909,14 @@ pub(super) fn strip_type_arguments(path: &str) -> String {
         out.truncate(out.len() - 2);
     }
     out.trim_start_matches("::").to_string()
+}
+
+/// `Store` of `Result<Store, Error>` and `Option<Store>`, which `?` takes out.
+fn what_is_in_a_result(returned: &str) -> &str {
+    let inner = ["Result<", "Option<"].iter().find_map(|holder| {
+        let (before, inner) = returned.split_once(holder)?;
+        (before.is_empty() || before.ends_with("::")).then_some(inner)
+    });
+    let Some(inner) = inner else { return returned.trim() };
+    inner.split([',', '<', '>']).next().unwrap_or(inner).trim()
 }

@@ -288,12 +288,14 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   when a file describes the table. A function of the same file that runs nothing gives no link, and
   neither does one with another name (`log`, `parse_sql`); in a file that uses one of those crates
   both are a *maybe*.
-- In Rust, a table name that goes through a helper (`FROM {}` with `self.table("books")`), a field, a
-  loop over a written list or a function of the same file that returns the query is a *maybe*, and
-  only when a file describes a table of that name. A helper of the same file is read: `history("books")`
-  can make `books_history`. One of another file counts only when its name says that it makes the name
-  of a table (`table`, `quote_ident`). A schema that a constant or a variable holds is put in front of
-  the table. One that is known only when the program runs (`FROM {schema}.loans`) makes it a *maybe*.
+- In Rust, a table name that goes through a helper (`FROM {}` with `self.table("books")`), a field
+  (also one of a struct that holds the names of all tables), a loop over a written list or a function
+  of the same file that returns the query is a *maybe*, and only when a file describes a table of that
+  name. SQL that a macro of the same file writes is read when the macro has one rule. A helper of the
+  same file is read: `history("books")` can make `books_history`. One of another file counts only when
+  its name says that it makes the name of a table (`table`, `quote_ident`). A schema that a constant or
+  a variable holds is put in front of the table. One that is known only when the program runs
+  (`FROM {schema}.loans`) makes it a *maybe*.
 
 **The answers**
 
