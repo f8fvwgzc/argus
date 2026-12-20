@@ -16,6 +16,7 @@
 mod apart;
 mod beside;
 mod classes;
+mod completed;
 mod models;
 mod order;
 mod replay;
@@ -29,6 +30,7 @@ use argus_core::schema::{
 use argus_core::FileRec;
 use beside::Beside;
 use classes::{class_name, wanted_name, Classes, Included, Meant, Named};
+pub(crate) use completed::completed;
 use models::Models;
 use order::{chain_folder, folder_of, in_order, ChainFile, Paths};
 pub(crate) use order::{is_aside, is_numbered};
@@ -44,12 +46,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// no table of these.
 /// The result is sorted, and the same for every order of `files` and `sites`.
 pub fn schema(files: &[FileRec], sites: &[SchemaSite]) -> Schema {
-    schema_of(files, sites, &HashSet::new(), &Apart::default())
+    let shared = HashSet::new();
+    let sites = completed(files, &[], sites, &shared);
+    schema_of(files, &sites, &shared, &Apart::default())
 }
 
 /// [`schema`] of a repository in which the services of `shared` are no more than
 /// the database of the others ([`crate::shared`]), and the migrations of `apart`
-/// have their classes in another service.
+/// have their classes in another service. `sites` are [`completed`].
 pub(crate) fn schema_of(files: &[FileRec], sites: &[SchemaSite], shared: &HashSet<&str>, apart: &Apart) -> Schema {
     let mut sites = relevant(files, sites);
     sites.retain(|s| !matches!(s.op, SchemaOp::View { .. }));

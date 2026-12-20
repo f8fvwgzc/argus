@@ -190,12 +190,12 @@ fn what_the_source_names_is_called_whatever_its_name() {
 
 #[test]
 fn a_receiver_that_names_the_type_keeps_a_standard_name() {
-    // `Ledger::from_str(text)`: Rust imports are not read, the type is written.
+    // `Ledger::from_str(text)`: the type is written, with the whole way to it.
     let (mut r, caller, method) = one_method("rs", "from_str");
     r.call(&caller, "crate::store::Ledger", "from_str", 3);
     r.call(&caller, "serde_json", "from_str", 4);
     let res = run(&r);
-    expect(&res, EdgeType::Calls, &caller, &method, "inferred", 0.40);
+    expect(&res, EdgeType::Calls, &caller, &method, "static", 0.90);
     assert_eq!(res.stats.calls_dropped.get("from_str"), Some(&1));
 }
 
@@ -337,7 +337,7 @@ fn a_javascript_module_that_defines_the_name_of_a_built_in_means_its_own() {
     r.file("web/geo.ts", "web");
     r.file("web/tiles.ts", "web");
     let draw = r.function("web/geo.ts", "draw");
-    let own = r.class("web/geo.ts", "Map");
+    let own = r.function("web/geo.ts", "Map");
     r.class("web/tiles.ts", "Tiles");
     let zoom = r.method("web/tiles.ts", "Tiles", "zoomTo");
     r.import("web/geo.ts", "./tiles", "Tiles", "Tiles");

@@ -75,8 +75,9 @@ pub(crate) fn is_name(name: &str) -> bool {
 
 /// Start of the expression that ends at `end`: identifiers chained with `.`,
 /// `::` or `->`, and balanced `(...)` / `[...]` groups (`Repo().save`,
-/// `items[0].save`, `[math]::Floor`).
-fn expression_start(src: &[u8], end: usize) -> usize {
+/// `items[0].save`, `[math]::Floor`). A chain goes on over the lines it is
+/// written in (`orders\n    .open()`), but for R, where a point starts a name.
+fn expression_start(src: &[u8], end: usize, syntax: CallSyntax) -> usize {
     // A receiver longer than this is cut anyway; the bound keeps a minified
     // line from being walked once per call on it.
     let floor = end.saturating_sub(4 * RECEIVER_CAP);
@@ -87,7 +88,7 @@ fn expression_start(src: &[u8], end: usize) -> usize {
             i -= 1;
         } else if i >= 2 && matches!(&src[i - 2..i], b"::" | b"->") {
             i -= 2;
-        } else if (b == b'?' || b == b'!') && src.get(i) == Some(&b'.') {
+        } else if matches!(b, b'?' | b'!') && src.get(i) == Some(&b'.') || is_tried(src, i, syntax) {
             i -= 1;
         } else if b == b')' || b == b']' {
             match group_start(src, i) {
@@ -100,11 +101,38 @@ fn expression_start(src: &[u8], end: usize) -> usize {
                 Some(open) if open > 0 && (is_ident(src[open - 1]) || src[..open].ends_with(b"::")) => i = open,
                 _ => break,
             }
+        } else if let Some(before) = line_before(src, i).filter(|_| !syntax.dollar) {
+            i = before;
         } else {
             break;
         }
     }
     i
+}
+
+/// Whether the text up to `end` ends with a question mark that takes a value out
+/// (`open()?`), and not with one that stands before something (`path = ?store.path()`).
+fn is_tried(src: &[u8], end: usize, syntax: CallSyntax) -> bool {
+    let is_value = |b: &u8| is_ident(*b) || matches!(b, b')' | b']' | b'?');
+    syntax.tries && matches!(&src[..end], [.., b, b'?'] if is_value(b))
+}
+
+/// Where the line before ends, for a step of a chain that starts its line at `at`
+/// (`.open()`). `None` when the line before is, or ends with, a comment: what the
+/// step is taken from is then not read.
+fn line_before(src: &[u8], at: usize) -> Option<usize> {
+    let sign = [&b"."[..], b"?.", b"->"]
+        .into_iter()
+        .find(|s| src[at..].starts_with(s))?;
+    let end = trim_ascii_end(src, at);
+    let is_step = src.get(at + sign.len()).is_some_and(|b| is_ident(*b));
+    if !is_step || !src[end..at].contains(&b'\n') {
+        return None;
+    }
+    let start = src[..end].iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
+    let line = &src[start..end];
+    let has = |sign: &[u8]| line.windows(sign.len()).any(|w| w == sign);
+    (!has(b"//") && !has(b"*/") && !has(b"# ")).then_some(end)
 }
 
 /// Start of the type argument list that closes at `end - 1`: a balanced
@@ -153,6 +181,23 @@ fn group_start(src: &[u8], end: usize) -> Option<usize> {
     None
 }
 
+/// A chain without the line breaks between its steps.
+fn on_one_line(chain: &str) -> String {
+    if !chain.contains('\n') {
+        return chain.to_string();
+    }
+    let mut lines = chain.lines().map(str::trim);
+    let mut text = lines.next().unwrap_or("").to_string();
+    for line in lines {
+        let is_step = line.starts_with(['.', '?', '-']);
+        if !is_step && !text.ends_with(['(', '[', '{']) && !line.starts_with([')', ']', '}']) {
+            text.push(' ');
+        }
+        text.push_str(line);
+    }
+    text
+}
+
 fn trim_ascii_end(src: &[u8], mut end: usize) -> usize {
     while end > 0 && src[end - 1].is_ascii_whitespace() {
         end -= 1;
@@ -172,6 +217,19 @@ fn receiver_text(text: &str, self_var: Option<&str>) -> String {
     } else {
         text.chars().take(RECEIVER_CAP).collect()
     }
+}
+
+/// Where the first name of the receiver of a call is written, for a call through a
+/// point: `store` of `store.files().open()`. `None` behind a receiver that is cut.
+pub(crate) fn first_name_before(src: &[u8], at: usize, syntax: CallSyntax) -> Option<std::ops::Range<usize>> {
+    let before = src.get(..at)?.strip_suffix(b".")?;
+    let end = trim_ascii_end(before, before.len());
+    let start = expression_start(before, end, syntax);
+    if on_one_line(&lossy(&before[start..end])).chars().count() > RECEIVER_CAP {
+        return None;
+    }
+    let len = before[start..].iter().take_while(|b| is_ident(**b)).count();
+    (len > 0 && before.get(start + len) != Some(&b'(')).then_some(start..start + len)
 }
 
 /// The receiver of a call whose name starts at byte `at`.
@@ -200,7 +258,7 @@ pub(crate) fn receiver_before(src: &[u8], at: usize, syntax: CallSyntax, self_va
     };
     if op == 0 {
         return if syntax.message {
-            message_receiver(before, self_var)
+            message_receiver(before, syntax, self_var)
         } else {
             String::new()
         };
@@ -214,14 +272,27 @@ pub(crate) fn receiver_before(src: &[u8], at: usize, syntax: CallSyntax, self_va
         end -= 1;
     }
     // A chained call on the next line: `items\n    .map(...)`.
-    let end = trim_ascii_end(before, end);
-    let mut start = expression_start(before, end);
+    let mut end = trim_ascii_end(before, end);
+    // `open()?.load()` is another call than `open().load()`. A name alone stays one.
+    if syntax.tries && before.get(end) == Some(&b'?') {
+        end += 1;
+    }
+    if syntax.tries && matches!(before[..end], [.., b, b'?'] if b != b')') && !before[..end].ends_with(b"await?") {
+        end -= 1;
+    }
+    let mut start = expression_start(before, end, syntax);
     // Erlang's `?MODULE:f()`: the macro sign is part of the receiver.
     if syntax.colon && start > 0 && before[start - 1] == b'?' {
         start -= 1;
     }
-    let text = lossy(&before[start..end]);
-    let text = text.trim_start_matches(['.', ':']);
+    let text = on_one_line(&lossy(&before[start..end]));
+    // `.open()` behind something that is not read is no `open()` of its own.
+    let is_cut = text.starts_with('.') && before[..start].ends_with(b" ") && text.contains('(');
+    let text = if is_cut {
+        &text
+    } else {
+        text.trim_start_matches(['.', ':'])
+    };
     if !text.is_empty() {
         return receiver_text(text, self_var);
     }
@@ -249,12 +320,12 @@ pub(crate) fn cascade_target(src: &[u8], start: usize, name_start: usize, self_v
 }
 
 /// Objective-C's `[receiver message]`: the name follows the receiver and a space.
-fn message_receiver(before: &[u8], self_var: Option<&str>) -> String {
+fn message_receiver(before: &[u8], syntax: CallSyntax, self_var: Option<&str>) -> String {
     let end = trim_ascii_end(before, before.len());
     if end == before.len() {
         return String::new();
     }
-    let start = expression_start(before, end);
+    let start = expression_start(before, end, syntax);
     let open = trim_ascii_end(before, start);
     if start == end || open == 0 || before[open - 1] != b'[' {
         return String::new();

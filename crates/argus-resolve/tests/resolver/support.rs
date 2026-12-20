@@ -25,6 +25,7 @@ fn lang_of(path: &str) -> &'static str {
         "rb" => "ruby",
         "java" => "java",
         "kt" => "kotlin",
+        "cs" => "csharp",
         "c" => "c",
         "cpp" => "cpp",
         "ex" => "elixir",
@@ -913,6 +914,34 @@ fn justifies(input: &ResolveInput, res: &Resolved, f: &FactSite, edge_type: Edge
     }
 }
 
+/// Whether the type that has the target is written where the call is: in front of
+/// the name (`crate::store::Ledger::open()`), or as the type of something the
+/// caller, its class or a function has. The parts of a class have one name.
+fn names_the_type(input: &ResolveInput, e: &EdgeRec) -> bool {
+    let target = input.symbols.iter().find(|s| s.id == e.to).expect("a target");
+    let mut parts = target.qualified_name.rsplit('.');
+    let (name, owner) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let caller = input.symbols.iter().find(|s| s.id == e.from).expect("a caller");
+    if caller.qualified_name.rsplit('.').nth(1) == Some(owner) {
+        return true;
+    }
+    let is_owner = |written: &str| {
+        let mut parts = written.split(['<', '[', '>']);
+        parts.any(|part| [name, owner].contains(&part.rsplit(['.', ':']).next().unwrap_or(part)))
+    };
+    let mut calls = input.calls.iter().filter(|c| c.caller_id == e.from);
+    let kinds = [
+        fact::TYPED,
+        fact::FIELD,
+        fact::RETURNS,
+        fact::INHERITS,
+        fact::IMPLEMENTS,
+    ];
+    let mut facts = input.facts.iter().filter(|f| kinds.contains(&f.kind.as_str()));
+    calls.any(|c| c.name == name && c.receiver.split(['(', ')']).any(is_owner))
+        || facts.any(|f| is_owner(&f.key) || is_owner(&f.detail))
+}
+
 /// A static edge must follow from the source: the two symbols share a file, the
 /// file of one imports the file of the other (directly or through one
 /// re-exporting file), or a literal fact names the target. Worked out here
@@ -940,7 +969,13 @@ pub fn assert_static_is_justified(input: &ResolveInput, res: &Resolved) {
         match e.edge_type {
             EdgeType::Calls | EdgeType::Inherits | EdgeType::Implements | EdgeType::References => {
                 let (a, b) = (file_of[e.from.as_str()], file_of[e.to.as_str()]);
-                assert!(a == b || reaches(a, b), "static edge between unrelated files: {e:?}");
+                let folder = |path: &str| path.rsplit_once('/').map_or("", |(f, _)| f).to_string();
+                let is_package = a.ends_with(".go") && b.ends_with(".go") && folder(a) == folder(b);
+                let written = || is_package || names_the_type(input, e);
+                assert!(
+                    a == b || reaches(a, b) || written(),
+                    "static edge between unrelated files: {e:?}"
+                );
                 if e.confidence > 0.90 {
                     assert_eq!(a, b, "the same-file band across files: {e:?}");
                 }

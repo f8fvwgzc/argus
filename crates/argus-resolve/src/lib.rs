@@ -17,11 +17,14 @@
 //! so the same input gives the same output whatever order its vectors are in.
 
 mod calls;
+mod crates;
 mod derive;
 mod dropped;
 mod edges;
 mod facts;
 mod folders;
+mod go_modules;
+mod implied;
 mod imports;
 mod lookup;
 mod model_classes;
@@ -29,12 +32,15 @@ mod mounts;
 mod near;
 mod python_modules;
 mod reach;
+mod receiver;
 mod routes;
 mod schema;
 mod shared;
 mod symbols;
 mod tables;
 mod targets;
+mod typed;
+mod types;
 mod written;
 
 pub use dropped::{dropped_name, Dropped};
@@ -46,7 +52,7 @@ use argus_core::{ResolveInput, Resolved};
 /// Counts the changes of the rules that make edges. Raise it with every one:
 /// edges are only made again when a file changed, so a graph stored by an older
 /// Argus keeps its old edges until somebody sees that this number is another.
-pub const RULES: u32 = 11;
+pub const RULES: u32 = 21;
 
 /// Resolve a whole repository. Nodes are sorted by label and id, edges by type,
 /// `from` and `to`, with at most one edge per (from, to, type).
@@ -64,30 +70,34 @@ pub fn resolve(input: &ResolveInput) -> Resolved {
             .push((f.key.as_str(), f.line));
     }
     let meanings = lookup::Meanings::new(&input.facts);
+    let types = types::Types::new(&ix, &imports, input);
     let resolver = lookup::Resolver {
         ix: &ix,
         imports: &imports,
         bases: &bases,
         meanings: &meanings,
+        types: &types,
     };
-    calls::resolve(&resolver, &input.calls, &mut out);
+    let typed = typed::Typed::new(&resolver, &input.facts);
+    calls::resolve(&typed, &input.calls, &mut out);
     // Before the edges to tables: they end at the tables that are described.
     let working = shared::working_files(input);
     let shared = shared::database_folders(input, &working);
+    let sites = schema::completed(&input.files, &input.symbols, &input.schema, &shared);
     let known = schema::Known {
         files: &input.files,
-        sites: &input.schema,
+        sites: &sites,
         calls: &input.calls,
         shared: &shared,
         working: &working,
     };
     let apart = schema::Apart::new(&known, out.edges());
-    let schema = schema::schema_of(&input.files, &input.schema, &shared, &apart);
+    let schema = schema::schema_of(&input.files, &sites, &shared, &apart);
     let tables = tables::Tables::new(&ix, &schema, &shared, &apart);
     tables.add_nodes(&schema, &mut out);
     tables.add_keys(&schema, &mut out);
-    tables.add_views(&ix, &input.schema, &mut out);
-    let models = facts::resolve(&resolver, &tables, input, &mut out);
+    tables.add_views(&ix, &sites, &mut out);
+    let models = facts::resolve(&resolver, &tables, input, &sites, &mut out);
     derive::derive(&ix, &tables, &models, &mut out);
     let mut resolved = out.finish();
     resolved.schema = schema;

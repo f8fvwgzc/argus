@@ -83,9 +83,18 @@ fn queues(src: &str) -> Vec<String> {
     publish.chain(consume.iter().map(|f| format!("consume {f}"))).collect()
 }
 
-/// Every fact and site of the reader.
+/// Every fact and site of the reader. What a class extends and what a name means
+/// are none of its.
 fn anything(parsed: &ParsedFile) -> Vec<String> {
-    let facts = parsed.facts.iter().filter(|f| f.kind != fact::RATIONALE);
+    let of_others = [
+        fact::RATIONALE,
+        fact::INHERITS,
+        fact::BOUND,
+        fact::TYPED,
+        fact::FIELD,
+        fact::RETURNS,
+    ];
+    let facts = parsed.facts.iter().filter(|f| !of_others.contains(&f.kind.as_str()));
     let facts = facts.map(|f| format!("{} {} {}", f.kind, f.detail, f.key));
     facts
         .chain(parsed.schema.iter().map(|s| format!("{:?}", s.op)))
@@ -1212,6 +1221,8 @@ public partial class Odd : Migration
 
 #[test]
 fn generated_parts_of_a_migration_are_left_out() {
+    // The snapshot names no context here; what one that does says is in
+    // `csharp_project.rs`.
     for path in ["M/1_Initial.Designer.cs", "M/ShopContextModelSnapshot.cs"] {
         let src = r#"
 partial class ShopContextModelSnapshot : ModelSnapshot

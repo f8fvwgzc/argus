@@ -531,3 +531,30 @@ def every(): ...
         ]
     );
 }
+
+#[test]
+fn a_router_of_another_module_keeps_its_name_under_a_new_one() {
+    let found = facts(
+        r#"
+from fastapi import Depends
+from . import agents
+
+router = agents.router
+
+@router.get("/proposals")
+async def proposals(): ...
+
+@router.post("/proposals/{key}/accept")
+async def accept(key: str): ...
+"#,
+    );
+    assert_eq!(
+        found,
+        [
+            "GET /proposals @proposals",
+            "?on agents.router @proposals",
+            "POST /proposals/{key}/accept @accept",
+            "?on agents.router @accept",
+        ]
+    );
+}

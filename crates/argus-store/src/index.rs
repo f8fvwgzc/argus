@@ -379,8 +379,10 @@ fn symbol_params(s: &SymbolRec, rationale: &[String]) -> Vec<(&'static str, Valu
 }
 
 /// Everything the resolver needs, in a fixed order so that the same database
-/// always gives the resolver the same input. Symbol bodies are not loaded and
-/// placeholders are left out: they are the resolver's own output.
+/// always gives the resolver the same input. Of symbols only the bodies of
+/// interfaces, of names for other types and of what names a crate or a package are
+/// loaded, which are few and say what no other symbol does. Placeholders are left
+/// out: they are the resolver's own output.
 pub(crate) fn load_resolve_input(conn: &Connection) -> Result<ResolveInput> {
     let mut input = ResolveInput::default();
     for r in rows(
@@ -400,7 +402,10 @@ pub(crate) fn load_resolve_input(conn: &Connection) -> Result<ResolveInput> {
         conn,
         "MATCH (s:Symbol) WHERE s.kind <> 'unresolved' \
          RETURN s.id, s.name, s.qualified_name, s.kind, s.signature, s.doc, s.file_path, s.service, \
-         s.start_line, s.end_line, s.is_test;",
+         s.start_line, s.end_line, s.is_test, \
+         CASE WHEN s.kind IN ['interface', 'type'] \
+         OR (s.name IN ['package', 'lib'] AND s.file_path ENDS WITH 'Cargo.toml') \
+         OR (s.name = 'name' AND s.file_path ENDS WITH 'package.json') THEN s.body ELSE '' END;",
         vec![],
     )? {
         input.symbols.push(SymbolRec {
@@ -410,7 +415,7 @@ pub(crate) fn load_resolve_input(conn: &Connection) -> Result<ResolveInput> {
             kind: col_s(&r, 3),
             signature: col_s(&r, 4),
             doc: col_s(&r, 5),
-            body: String::new(),
+            body: col_s(&r, 11),
             file_path: col_s(&r, 6),
             service: col_s(&r, 7),
             start_line: col_i(&r, 8),

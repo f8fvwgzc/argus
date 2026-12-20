@@ -263,8 +263,11 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
     folders::settle(&mut ctx);
     folders::settings(root, &mut ctx);
     ctx.out.schema = schema::read(root, &ctx);
-    let meanings = names::script::meanings(root, src, ctx.asks.iter().map(|a| a.at));
+    let typed = ctx.out.file.as_ref().is_some_and(|f| f.lang == lang::TYPESCRIPT);
+    let meanings = names::script::meanings(root, src, &ctx.asks, typed);
+    let types = meanings.type_facts(path, &ctx.asks, &ctx.defined);
     names::tell(path, ctx.asks, &meanings, &ctx.defined, &mut ctx.out);
+    ctx.out.facts.extend(types);
     unique_ids(&mut ctx.out);
     Ok(ctx.out)
 }
@@ -555,7 +558,13 @@ fn call(node: Node, ctx: &mut Ctx, scope: &Scope) {
 /// `util.slug()` and in `new util.Repo().save()`. A type starts with none, because
 /// types have names of their own.
 fn first_name(expr: Node) -> Option<Node> {
+    first_in(expr).map(|(name, _)| name)
+}
+
+/// [`first_name`], and whether it is called itself there.
+fn first_in(expr: Node) -> Option<(Node, bool)> {
     let mut root = expr;
+    let mut called = false;
     while let Some(inner) = match root.kind() {
         "member_expression" | "nested_identifier" => root.child_by_field_name("object"),
         "call_expression" => root.child_by_field_name("function"),
@@ -563,19 +572,20 @@ fn first_name(expr: Node) -> Option<Node> {
         "non_null_expression" => root.named_child(0),
         _ => None,
     } {
+        called = matches!(root.kind(), "call_expression" | "new_expression");
         root = inner;
     }
-    (root.kind() == "identifier").then_some(root)
+    (root.kind() == "identifier").then_some((root, called))
 }
 
 impl Ctx<'_> {
     /// Asks what the name in front of the call of `callee` means there. `owner`
     /// and `line` are those of the call.
     fn ask(&mut self, callee: Node, owner: &str, line: i64) {
-        if let Some(name) = first_name(callee) {
+        if let Some((name, called)) = first_in(callee) {
             let used = match callee.kind() {
                 "identifier" | "non_null_expression" => Use::Called,
-                _ => Use::Receiver,
+                _ => Use::Receiver { typed: !called },
             };
             self.asks.push(Ask::new(name, self.src, owner, line, used));
         }

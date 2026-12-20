@@ -11,8 +11,7 @@
 use super::{children, Bound, Frame, Given, Meaning, Scopes};
 use argus_core::{bound, lang};
 use std::collections::{HashMap, HashSet};
-use tree_sitter::{Node, Parser};
-use tree_sitter_language::LanguageFn;
+use tree_sitter::Node;
 
 /// A syntax node that binds names. A part is the name of a field, the kind of a
 /// child, or `0` for the first child.
@@ -337,22 +336,15 @@ impl Calls<'_> {
 
 /// The calls whose name is a value there ([`bound::VALUE`]), or is taken from
 /// elsewhere under that name ([`bound::IMPORT`]), by the byte offset of the name.
-pub(crate) fn local_calls(lang: &str, language: LanguageFn, src: &[u8], calls: &Calls) -> HashMap<usize, &'static str> {
+pub(crate) fn local_calls(lang: &str, root: Node, src: &[u8], calls: &Calls) -> HashMap<usize, &'static str> {
     let Some(syntax) = LANGS.iter().find(|s| s.langs.contains(&lang)) else {
         return HashMap::new();
     };
-    let mut parser = Parser::new();
-    let tree = match parser.set_language(&language.into()) {
-        Ok(()) => parser.parse(src, None),
-        Err(_) => None,
-    };
-    let Some(tree) = tree else { return HashMap::new() };
     let mut walk = Walk {
         syntax,
         defined: &calls.defined,
         scopes: Scopes::new(src, calls.at.keys().copied(), no_origin),
     };
-    let root = tree.root_node();
     walk.scopes.frames.push(Frame::default());
     walk.children(root);
     let found = walk.scopes.finish().found;

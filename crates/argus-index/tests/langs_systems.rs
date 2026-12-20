@@ -391,9 +391,9 @@ fn rust_resolution_keeps_provenance() {
     // Into another file: by name only.
     inferred_call(&input, &res, "shop.cart.checkout", "shop.money.format_money");
     inferred_call(&input, &res, "shop.report.report", "shop.money.format_money");
-    inferred_call(&input, &res, "shop.report.report", "shop.cart.Cart.subtotal");
     unresolved_call(&input, &res, "shop.report.report", "summarize");
-    static_stays_in_file(&input, &res);
+    // A parameter whose type is written with its path.
+    static_call(&input, &res, "shop.report.report", "shop.cart.Cart.subtotal", 0.90);
 }
 
 const RUST_GEO: &str = r##"pub mod geometry {
@@ -685,7 +685,8 @@ fn rust_trait_default_methods_are_call_targets() {
     );
     has_call(&p, "geo.shape.show", "summary", "s");
     let (input, res) = resolve(&[&p]);
-    inferred_call(&input, &res, "geo.shape.show", "geo.shape.Shape.summary");
+    // `s: &dyn Shape`
+    static_call(&input, &res, "geo.shape.show", "geo.shape.Shape.summary", 0.95);
 }
 
 const RUST_ENUM: &str = r##"pub enum Shape {
@@ -1022,12 +1023,12 @@ fn go_resolution_keeps_provenance() {
     static_call(&input, &res, "store.stack.Labels", "store.stack.double", 0.95);
     static_call(&input, &res, "store.stack.NewStack", "store.stack.double", 0.95);
     static_call(&input, &res, "store.stack.Größe", "store.stack.double", 0.95);
-    // `s.Push(1)` on a local variable: matched by name.
-    inferred_call(&input, &res, "store.stack.NewStack", "store.stack.Stack.Push");
-    inferred_call(&input, &res, "store.report.Report", "store.money.FormatMoney");
-    inferred_call(&input, &res, "store.report.Report", "store.stack.Größe");
+    // `s.Push(1)` on a local variable whose type is written where it is made.
+    static_call(&input, &res, "store.stack.NewStack", "store.stack.Stack.Push", 0.95);
+    // The files of a folder are one package, which has one function of a name.
+    static_call(&input, &res, "store.report.Report", "store.money.FormatMoney", 0.90);
+    static_call(&input, &res, "store.report.Report", "store.stack.Größe", 0.90);
     unresolved_call(&input, &res, "store.report.Report", "Summarize");
-    static_stays_in_file(&input, &res);
 }
 
 const GO_CACHE: &str = r##"package store
@@ -1160,12 +1161,12 @@ func helperTotal() int { return 1 }
 fn go_receiver_variable_is_self_only_inside_its_method() {
     let p = parse("store/cart.go", GO_CART);
     has_call(&p, "store.cart.Cart.Total", "Subtotal", "self");
-    // A parameter called `c` in a plain function is just a variable.
+    // A parameter called `c` in a plain function is just a variable, of its own type.
     has_call(&p, "store.cart.Process", "Total", "c");
     has(&p, GO_CART, "store.cart.Cart.Name", M, "func (Cart) Name", "");
     let (input, res) = resolve(&[&p]);
     static_call(&input, &res, "store.cart.Cart.Total", "store.cart.Cart.Subtotal", 0.95);
-    inferred_call(&input, &res, "store.cart.Process", "store.cart.Cart.Total");
+    static_call(&input, &res, "store.cart.Process", "store.cart.Cart.Total", 0.95);
 }
 
 #[test]
@@ -1199,7 +1200,7 @@ fn go_test_files_benchmarks_and_broken_files() {
         .iter()
         .find(|e| e.edge_type == EdgeType::TestedBy && e.from == *total && e.to == *test)
         .expect("Cart.Total is tested by TestTotal");
-    assert_eq!(tested.method, method::INFERRED);
+    assert_eq!(tested.method, method::STATIC);
 
     let broken = parse(
         "store/broken.go",

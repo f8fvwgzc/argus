@@ -155,9 +155,15 @@ fn key_text(k: &Key) -> String {
 }
 
 fn nothing(src: &str) {
-    let p = parse(src);
-    assert_eq!(p.facts, vec![], "{src}");
-    assert_eq!(p.schema, vec![], "{src}");
+    nothing_in(&parse(src), src);
+}
+
+/// The types that the file writes are no business of this reader.
+fn nothing_in(p: &ParsedFile, what: &str) {
+    let of_types = [fact::TYPED, fact::FIELD, fact::RETURNS];
+    let facts = p.facts.iter().filter(|f| !of_types.contains(&f.kind.as_str()));
+    assert_eq!(facts.collect::<Vec<_>>(), Vec::<&FactSite>::new(), "{what}");
+    assert_eq!(p.schema, vec![], "{what}");
 }
 
 // ---------------------------------------------------------------------------
@@ -857,9 +863,7 @@ type T struct {
 }
 "#;
     for path in ["shop/orders_test.go", "test/orders.go"] {
-        let p = parse_as(path, src);
-        assert_eq!(p.facts, vec![], "{path}");
-        assert_eq!(p.schema, vec![], "{path}");
+        nothing_in(&parse_as(path, src), path);
     }
 }
 

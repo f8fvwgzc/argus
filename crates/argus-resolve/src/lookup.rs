@@ -9,6 +9,7 @@
 use crate::edges::Prov;
 use crate::imports::{Imports, Slot};
 use crate::symbols::{one, Index, Lang, Want};
+use crate::types::{Meant, Types};
 use argus_core::{bound, fact, kind, lang, method, FactSite, SymbolRec};
 use std::collections::HashMap;
 
@@ -80,6 +81,7 @@ pub(crate) struct Resolver<'r, 'a> {
     /// and the line of each.
     pub bases: &'r HashMap<&'a str, Vec<(&'a str, i64)>>,
     pub meanings: &'r Meanings<'a>,
+    pub types: &'r Types<'r, 'a>,
 }
 
 impl<'a> Resolver<'_, 'a> {
@@ -129,7 +131,7 @@ impl<'a> Resolver<'_, 'a> {
     /// defined out of line, a Lua `function Cart:total()`) has that owner as its
     /// scope. With `modules`, a module counts as the scope of its functions
     /// (Elixir `__MODULE__.f()`, Erlang `?MODULE:f()`).
-    fn scope_of(&self, owner: &SymbolRec, modules: bool) -> Option<String> {
+    pub fn scope_of(&self, owner: &SymbolRec, modules: bool) -> Option<String> {
         let file = owner.file_path.as_str();
         let is_type = |k: &str| Want::Scope.admits(k) || (modules && k == kind::MODULE);
         if is_type(&owner.kind) {
@@ -172,9 +174,10 @@ impl<'a> Resolver<'_, 'a> {
             return false;
         };
         self.bases.get(class.id.as_str()).is_some_and(|bases| {
-            bases
-                .iter()
-                .any(|(b, line)| self.bare(at_class(class, *line), b, Want::Base).is_none())
+            bases.iter().any(|(b, line)| {
+                self.bare(at_class(class, *line), b, Want::Base).is_none()
+                    && !matches!(self.types.named(class, &class.file_path, b), Meant::One(_, true))
+            })
         })
     }
 

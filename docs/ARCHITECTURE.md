@@ -153,6 +153,14 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
     Python, TypeScript and JavaScript the scopes of the language decide. In the languages of
     `names/blocks.rs` only bare calls are looked at, and a file is read a second time for it
     only when a called name is also written where it is no call.
+  - `typed` / `field` / `returns`: the type that the source writes for what a member is called
+    on. Java, Kotlin, C#, Go, Python, TypeScript/JavaScript and Rust (`receivers/`, `names/`).
+    `typed` is on the calling symbol and the line of the call: the first name of the receiver,
+    and its type (`OwnerMapper`) or what gives it (`Store::open()`). `field` is on a class,
+    `returns` on a function, with the wrappers around the type (`Result`, `Promise`). None is
+    written for a type that no repository has (numbers, text, lists), for a variable that is
+    set to two types, or where no call asks for it. **They are for the resolver alone**:
+    no edge, no search, no pack and no text has them (`argus-retrieve/tests/resolver_facts.rs`).
   - For SQL, `literal` describes the table name: a table written out in a template
     string or f-string that interpolates only values is still `literal = true`.
 
@@ -172,7 +180,23 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
   specifier is tried as written, then with `.ts .tsx .js .jsx .mjs .cjs`, then as a
   directory with `index.*`; a bare specifier is external. A resolved import gives an
   `IMPORTS` edge File -> File, `static`, confidence 0.90.
-- **Calls.** `self` receiver -> method of the same class (static 0.95); bare name -> the
+- **Calls on a value of a written type** (`typed.rs`, `types.rs`). `mapper.map(x)` with
+  `private final OwnerMapper mapper` goes to the `map` of `OwnerMapper`, before any name is
+  matched. The type of the first name is followed field by field and call by call
+  (`self.store.open()?.load()`), then to the member of the last type or of a base of it.
+  - `static` (0.90, in the same file 0.95) only when the type is written and each step is
+    found without a guess: the file itself, its package or namespace, an import, a path.
+  - `inferred` (0.50) when a type was found only because one class of the repository is called
+    so, or through a step that is not read (a `pub use` of Rust).
+  - The method of an interface or a trait gets the link, and a second one, `inferred`, goes to the
+    method that runs when exactly one class outside of the tests implements it.
+  - Two types fit -> `unresolved`. A type of a library -> external: such a call is no longer
+    given to a function of the repository that has the same name.
+  - Which type a name means is the rule of each language: packages and imports (JVM),
+    namespaces and `global using` (C#), folders and the module path (`go_modules.rs`),
+    crates and modules (`crates.rs`, with the names in `Cargo.toml`), imports (Python,
+    TypeScript, with the names in `package.json`).
+- **Other calls.** `self` receiver -> method of the same class (static 0.95); bare name -> the
   callable of the same file that is in reach there (static 0.95) or imported name (static
   0.90), as a `bound` fact says, and without one the only callable of the file with that
   name. A parameter or another local value is no static call, unless the file says which
@@ -234,7 +258,8 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
     `READS_FROM` the table as `inferred` 0.50 (read or write is not known).
   - `queue_publish` / `queue_consume` -> Queue node and `PUBLISHES` / `CONSUMES`; `static`
     0.90 if literal, else `inferred` 0.50.
-  - `inherits` / `implements` / `reference` -> looked up like a bare call but against
+  - `inherits` / `implements` / `reference` -> in Java, Kotlin, C# and Rust the base of a class
+    is looked for by the same rules as a written type. Else looked up like a bare call but against
     classes and interfaces (any symbol for `reference`): same file `static` 0.95,
     imported `static` 0.90, single repository-wide match `inferred` 0.50, several
     `unresolved` (not stored for `reference`), none external.

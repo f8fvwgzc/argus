@@ -680,10 +680,37 @@ fn check_calls(input: &ResolveInput, res: &Resolved) {
             let several = sites
                 .iter()
                 .any(|c| c.name == name && name_candidates(input, caller, name, c.receiver.is_empty()).len() >= 2);
+            // Or two types of the name that the receiver has, which both have it.
+            let of_named_type = |c: &CallSite| {
+                let has = |s: &&SymbolRec| {
+                    let owner = s.qualified_name.rsplit('.').nth(1).unwrap_or("");
+                    s.name == name && s.kind == kind::METHOD && c.receiver.contains(owner)
+                };
+                c.name == name && input.symbols.iter().filter(has).count() > 1
+            };
+            let several = several || sites.iter().any(|c| of_named_type(c));
             assert!(several, "unresolved without two candidates: {e:?}");
             continue;
         }
         let callee = by_id[e.to.as_str()];
+        if e.method == "inferred" && e.confidence == 0.60 {
+            // The receiver names the type that has it, or the type implements the
+            // interface that is called.
+            let scope = callee.qualified_name.rsplit_once('.').map_or("", |(scope, _)| scope);
+            let owner = scope.rsplit('.').next().unwrap_or(scope);
+            let is_named = sites.iter().any(|c| {
+                let named = c.receiver.trim_end_matches("()");
+                c.name == callee.name && (c.receiver.contains(owner) || bases_of(input, named).contains(owner))
+            });
+            let implements = input.facts.iter().any(|f| {
+                let of_owner = by_id
+                    .get(f.symbol_id.as_str())
+                    .is_some_and(|s| s.qualified_name == scope);
+                of_owner && [fact::IMPLEMENTS, fact::INHERITS].contains(&f.kind.as_str())
+            });
+            assert!(is_named || implements, "a type that nothing names: {e:?}");
+            continue;
+        }
         if e.method == "inferred" {
             let confidence = |c: &CallSite| if c.receiver.is_empty() { 0.50 } else { 0.40 };
             let only = sites.iter().any(|c| {
@@ -721,22 +748,37 @@ fn check_calls(input: &ResolveInput, res: &Resolved) {
         let file = caller.file_path.as_str();
         let justified = sites.iter().any(|c| {
             if c.receiver == "self" {
-                let Some((scope, _)) = caller.qualified_name.rsplit_once('.') else {
-                    return false;
+                let types = [kind::CLASS, kind::INTERFACE, kind::TYPE, kind::ENUM];
+                let is_type = |s: &SymbolRec| types.contains(&s.kind.as_str());
+                // The value of a field belongs to the class itself.
+                let scope = match is_type(caller) {
+                    true => Some(caller.qualified_name.as_str()),
+                    false => caller.qualified_name.rsplit_once('.').map(|(scope, _)| scope),
                 };
+                let Some(scope) = scope else { return false };
                 let member = format!("{scope}.{}", c.name);
-                let classes = in_file(file, &|s| s.qualified_name == scope && s.kind == kind::CLASS);
+                // Or an interface, whose methods can have a body in Java and C#.
+                let classes = in_file(file, &|s| s.qualified_name == scope && is_type(s));
                 let members = in_file(file, &|s| {
                     s.qualified_name == member && [kind::FUNCTION, kind::METHOD, kind::CLASS].contains(&s.kind.as_str())
                 });
-                classes.len() == 1 && members.len() == 1 && members[0].id == callee.id
+                // A class and an interface of one name are one type in TypeScript.
+                let is_one = classes.iter().filter(|s| s.kind == kind::CLASS).count() < 2 && !classes.is_empty();
+                is_one && members.len() == 1 && members[0].id == callee.id
             } else if c.receiver.is_empty() {
                 let callables = in_file(file, &|s| {
                     s.name == c.name && (s.kind == kind::FUNCTION || s.kind == kind::CLASS)
                 });
                 callables.len() == 1 && callables[0].id == callee.id
             } else {
-                false
+                // `Repo().save()`, with the class and its method in the file, or the
+                // method of a class that it extends.
+                let class = c.receiver.trim_end_matches("()");
+                let owner = callee.qualified_name.rsplit_once('.').map_or("", |(scope, _)| scope);
+                let owner = owner.rsplit('.').next().unwrap_or(owner);
+                c.name == callee.name
+                    && (callee.qualified_name.ends_with(&format!(".{class}.{}", c.name))
+                        || bases_of(input, class).contains(owner))
             }
         });
         assert!(justified, "0.95 without a same-file justification: {e:?}");
@@ -790,6 +832,26 @@ fn check_static_bindings(input: &ResolveInput, res: &Resolved) {
             _ => {}
         }
     }
+}
+
+/// The names of the classes and interfaces that a type of this name extends or
+/// implements, also through others: a member of one of them is a member of it.
+fn bases_of<'a>(input: &'a ResolveInput, name: &str) -> BTreeSet<&'a str> {
+    let mut found: BTreeSet<&str> = BTreeSet::new();
+    let mut open: Vec<String> = vec![name.to_string()];
+    while let Some(of) = open.pop() {
+        for f in &input.facts {
+            let is_base = [fact::IMPLEMENTS, fact::INHERITS].contains(&f.kind.as_str());
+            let owner = input.symbols.iter().find(|s| s.id == f.symbol_id);
+            if is_base && owner.is_some_and(|s| s.name == of) {
+                let base = f.key.rsplit('.').next().unwrap_or(&f.key);
+                if found.insert(base) {
+                    open.push(base.to_string());
+                }
+            }
+        }
+    }
+    found
 }
 
 #[test]

@@ -22,3 +22,4 @@ mod script;
 mod support;
 mod tables;
 mod targets;
+mod typed;

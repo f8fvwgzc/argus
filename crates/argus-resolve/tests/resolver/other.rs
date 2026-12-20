@@ -104,7 +104,7 @@ fn an_implicit_this_prefers_the_member_over_a_function_of_the_file() {
 }
 
 #[test]
-fn other_files_are_reached_by_name_only() {
+fn other_files_are_reached_by_name_or_through_the_package() {
     let mut r = Repo::new();
     r.file("shop/cart.go", "shop");
     r.file("shop/money.go", "shop");
@@ -123,7 +123,8 @@ fn other_files_are_reached_by_name_only() {
     r.call(&checkout, "", "Missing", 6);
     r.call(&checkout, "m", "get", 7);
     let res = run(&r);
-    expect(&res, EdgeType::Calls, &checkout, &format, "inferred", 0.50);
+    // The files of a folder are one package of Go.
+    expect(&res, EdgeType::Calls, &checkout, &format, "static", 0.90);
     expect(&res, EdgeType::Calls, &checkout, &rate, "inferred", 0.40);
     expect(&res, EdgeType::Calls, &checkout, "unresolved:Round", "unresolved", 0.0);
     assert_eq!(edges_from(&res, EdgeType::Calls, &checkout).len(), 3);

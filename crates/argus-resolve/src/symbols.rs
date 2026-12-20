@@ -63,6 +63,8 @@ pub(crate) enum Want {
     Scope,
     /// What a class can extend or implement.
     Base,
+    /// What a variable, a field or a result can be written to be.
+    Type,
     /// What a bare identifier can name: anything but a method.
     Nameable,
     Any,
@@ -78,6 +80,7 @@ impl Want {
             Want::Class => k == kind::CLASS,
             Want::Scope => k == kind::CLASS || k == kind::ENUM || k == kind::INTERFACE,
             Want::Base => k == kind::CLASS || k == kind::INTERFACE,
+            Want::Type => Want::Scope.admits(k) || k == kind::TYPE,
             Want::Nameable => k != kind::METHOD,
             Want::Any => true,
         }

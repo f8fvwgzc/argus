@@ -82,6 +82,43 @@ const SHAPES: &[(&str, &str, usize, Make)] = &[
         let uses = each(n, |i| format!("app.get('/{i}', h{i});\n"));
         format!("{functions}function f() {{\n{uses}}}\n")
     }),
+    ("variables made of each other", "py", 1000, |n| {
+        format!(
+            "def f(x0: X):\n{}",
+            each(n, |i| format!("    x{} = x{i}.go()\n    x{i}.run()\n", i + 1))
+        )
+    }),
+    ("a variable that is set often", "py", 2000, |n| {
+        format!("def f():\n{}", each(n, |_| "    x = X()\n    x.run()\n".to_string()))
+    }),
+    ("fields and methods of a class", "ts", 1000, |n| {
+        let set = each(n, |i| format!("this.a{i} = new A{i}();\n"));
+        let methods = each(n, |i| {
+            format!("m{i}(): B {{ const x = this.a{i}; x.run(); this.m{i}().go(); }}\n")
+        });
+        format!("class A {{\nconstructor() {{ {set} }}\n{methods}}}\n")
+    }),
+    ("variables made of each other", "rs", 1000, |n| {
+        let lets = each(n, |i| format!("let x{} = x{i}.go()?;\nx{i}.run();\n", i + 1));
+        format!("fn f(x0: X) {{\n{lets}}}\n")
+    }),
+    ("fields and methods of a type", "rs", 1000, |n| {
+        let fields = each(n, |i| format!("a{i}: A{i},\n"));
+        let methods = each(n, |i| {
+            format!("fn m{i}(&self) -> B {{ let x = &self.a{i}; x.run(); self.m{i}().go(); }}\n")
+        });
+        format!("struct S {{\n{fields}}}\nimpl S {{\n{methods}}}\n")
+    }),
+    ("variants and what they hold", "rs", 1000, |n| {
+        let variants = each(n, |i| format!("V{i}(A{i}),\n"));
+        let arms = each(n, |i| format!("Self::V{i}(x) => x.run(),\n"));
+        format!("enum S {{\n{variants}}}\nimpl S {{ fn f(self) {{ match self {{\n{arms}}} }} }}\n")
+    }),
+    ("imports", "rs", 2000, |n| {
+        each(n, |i| {
+            format!("use a{i}::{{self, B{i}}};\nfn f{i}(b: B{i}) {{ b.run(); }}\n")
+        })
+    }),
     ("imports and calls of clients", "ts", 4000, |n| {
         each(n, |i| {
             format!("import {{ a{i} }} from 'm{i}'\nclient.emit('x{i}', 1)\n")

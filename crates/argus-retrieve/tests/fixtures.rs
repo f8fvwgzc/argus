@@ -209,7 +209,7 @@ fn unverified_edges_are_listed_for_the_reader_to_check() {
     let text = &pack.text;
     assert!(text.contains("## Check before relying on these"), "{text}");
     assert!(
-        text.contains("AuditLog.recordDelivery  CALLS inferred 0.40  at notifier/src/consumer.ts:22"),
+        text.contains("-> customers  READS_FROM inferred 0.50  at notifier/src/consumer.ts:18"),
         "{text}"
     );
     assert!(
@@ -349,7 +349,8 @@ fn dependencies_list_both_directions_with_provenance() {
         .collect();
     for want in [
         (EdgeType::Calls, "sendEmail", "static"),
-        (EdgeType::Calls, "recordDelivery", "inferred"),
+        // `audit = auditLog`, which is written to be a `new AuditLog()`.
+        (EdgeType::Calls, "recordDelivery", "static"),
         (EdgeType::Calls, "render", "unresolved"),
         // The table is in the database of another service.
         (EdgeType::ReadsFrom, "customers", "inferred"),
@@ -610,9 +611,9 @@ fn an_answer_writes_a_path_once_and_marks_every_line() {
         render_deps(&deps, "c0ffee1", 2000),
         "# Dependencies of notifier/src/consumer.ts:16-23  function handleOrderCreated  async function handleOrderCreated(message, audit = auditLog, tpl = templates)  -- Email the customer of a new order.\n\
          ## Uses (5), at lines of notifier/src/consumer.ts\n\
+         CALLS notifier/src/audit.ts: AuditLog.recordDelivery 14-16 at 22\n\
          CALLS notifier/src/mailer.ts: sendEmail 26-28 at 21\n\
          CONSUMES: queue order.created at 28\n\
-         CALLS notifier/src/audit.ts [inferred 0.40]: AuditLog.recordDelivery 14-16 at 22\n\
          READS_FROM [inferred 0.50]: table customers at 18\n\
          CALLS [unresolved 0.00]: render at 20\n\
          ## Used by (2)\n\

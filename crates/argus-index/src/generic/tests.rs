@@ -1,7 +1,7 @@
 use super::grammars::{CallSyntax, GRAMMARS};
 use super::text::{
-    comment_text, go_receiver, is_test_path, module_doc, qualifier_before, receiver_before, signature, Lines,
-    SourceLines,
+    comment_text, first_name_before, go_receiver, is_test_path, module_doc, qualifier_before, receiver_before,
+    signature, Lines, SourceLines,
 };
 use super::*;
 use argus_core::lang;
@@ -12,6 +12,7 @@ const PLAIN: CallSyntax = CallSyntax {
     message: false,
     hash: false,
     slash: false,
+    tries: false,
 };
 
 /// The receiver of the call whose name is the last occurrence of `name` in `src`.
@@ -124,6 +125,26 @@ fn a_member_operator_before_the_name_makes_a_receiver() {
 }
 
 #[test]
+fn a_question_mark_behind_a_call_of_rust_is_kept() {
+    let rust = CallSyntax { tries: true, ..PLAIN };
+    for (src, want) in [
+        ("open(path)?.load()", "open(path)?"),
+        ("store.later().await?.load()", "store.later().await?"),
+        ("Store::open(1)?\n    .load()", "Store::open(1)?"),
+        ("a.open(1)?\n    .files()\n    .load()", "a.open(1)?.files()"),
+        // A variable, and no call.
+        ("store?.load()", "store"),
+        ("self?.load()", "self"),
+        ("open().load()", "open()"),
+        // What a macro writes before a value.
+        ("debug!(path = ?store.path().load())", "store.path()"),
+    ] {
+        assert_eq!(receiver(src, "load", rust), want, "{src}");
+    }
+    assert_eq!(receiver("find()?.load()", "load", PLAIN), "find()");
+}
+
+#[test]
 fn self_and_this_receivers_are_self() {
     for src in [
         "self.subtotal()",
@@ -141,6 +162,23 @@ fn self_and_this_receivers_are_self() {
     let src = b"return c.Subtotal()";
     assert_eq!(receiver_before(src, 9, PLAIN, Some("c")), "self");
     assert_eq!(receiver_before(src, 9, PLAIN, Some("x")), "c");
+}
+
+#[test]
+fn the_first_name_of_a_receiver_is_found_where_it_is_written() {
+    let first = |src: &str| {
+        let at = src.rfind("open").unwrap();
+        let range = first_name_before(src.as_bytes(), at, PLAIN)?;
+        Some((range.start, src[range].to_string()))
+    };
+    let store = Some((4, "store".to_string()));
+    assert_eq!(first("x = store.open()"), store);
+    assert_eq!(first("x = store.files(a, b).first.open()"), store);
+    assert_eq!(first("x = store\n        .files()\n        .open()"), store);
+    // What is called has no name of its own, and a long receiver is cut.
+    assert_eq!(first("x = store().open()"), None);
+    assert_eq!(first("open()"), None);
+    assert_eq!(first(&format!("x = store.{}().open()", "files".repeat(20))), None);
 }
 
 #[test]

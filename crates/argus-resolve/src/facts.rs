@@ -3,6 +3,7 @@
 
 use crate::edges::{edge, Evidence, Output, Prov};
 use crate::folders::Projects;
+use crate::implied::Implied;
 use crate::lookup::{At, Found, Resolver};
 use crate::model_classes::{ModelClasses, TableOf};
 use crate::mounts::{Mounts, Prefix};
@@ -12,8 +13,10 @@ use crate::routes::{
 use crate::symbols::{Index, Want};
 use crate::tables::Tables;
 use crate::targets::{Named, Targets};
+use crate::types::Meant;
+use argus_core::schema::SchemaSite;
 use argus_core::{
-    described, endpoint_id, endpoint_id_in, fact, kind, method, normalize_route, queue_id, CallSite, EdgeType,
+    described, endpoint_id, endpoint_id_in, fact, kind, lang, method, normalize_route, queue_id, CallSite, EdgeType,
     FactSite, NodeLabel, NodeRec, ResolveInput, SymbolRec,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -42,6 +45,31 @@ struct Endpoint<'a> {
     is_by_folder: bool,
 }
 
+impl<'a> Endpoint<'a> {
+    fn new(id: String, r: &Registered<'a>, route: &str) -> Endpoint<'a> {
+        Endpoint {
+            id,
+            method: r.method.clone(),
+            route: route.to_string(),
+            services: BTreeSet::new(),
+            in_tests: BTreeSet::new(),
+            programs: BTreeSet::new(),
+            is_by_folder: r.project.is_some(),
+        }
+    }
+
+    /// Adds who serves it.
+    fn is_served(&mut self, r: &Registered<'a>, projects: &Projects<'a>) {
+        let services = match r.registers.is_test || r.handler.is_test {
+            true => &mut self.in_tests,
+            false => &mut self.services,
+        };
+        services.insert(r.serves().service.clone());
+        let file = evidence(r.registers, r.fact).file;
+        self.programs.insert(r.project.or_else(|| projects.program(file)));
+    }
+}
+
 /// One handler of one route.
 struct Registered<'a> {
     fact: &'a FactSite,
@@ -51,19 +79,33 @@ struct Registered<'a> {
     method: String,
     /// Normalized, with all that is in front.
     route: String,
+    /// The same with the parts that a client may leave out, when there are some.
+    whole: Option<String>,
     project: Option<&'a str>,
 }
 
+impl<'a> Registered<'a> {
+    /// A folder is served by the project it is in, wherever the handler is.
+    fn serves(&self) -> &'a SymbolRec {
+        match self.project {
+            Some(_) => self.registers,
+            None => self.handler,
+        }
+    }
+}
+
 /// Adds the edges of all facts. Returns the classes that stand for tables.
+/// `sites` are those of `input`, completed ([`crate::schema::completed`]).
 pub(crate) fn resolve<'a>(
     resolver: &Resolver<'_, 'a>,
     tables: &'a Tables<'a>,
     input: &'a ResolveInput,
+    sites: &'a [SchemaSite],
     out: &mut Output,
 ) -> ModelClasses<'a> {
     let facts = in_fixed_order(&input.facts);
-    let targets = Targets::new(resolver, &input.facts, &input.schema);
-    let models = ModelClasses::new(&targets, tables, &facts, &input.schema);
+    let targets = Targets::new(resolver, &input.facts, sites);
+    let models = ModelClasses::new(&targets, tables, &facts, sites);
     let projects = Projects::new(input, &facts);
     // Every exposed route must be known before the first client call is matched.
     let endpoints = expose(&targets, &projects, &facts, &input.calls, out);
@@ -180,19 +222,29 @@ fn expose<'a>(
             out.stats.add(EdgeType::ExposesApi, what);
         }
     }
+    let implied = Implied::new(ix, facts);
     let mut registered: Vec<Registered<'a>> = Vec::new();
     let mut add = |f: &'a FactSite, registers, handler, found: Prov, prefixes: &[Prefix]| {
         for prefix in prefixes {
             let (whole, under) = prefix.of(&f.key);
             // A hole in a route that has no prefix is the reader's to judge.
             let is_written = f.literal && (prefix.text.is_empty() || !has_hole(&f.key));
+            let whole = normalize_route(&whole);
+            let shorter = implied
+                .shorter(handler, f, &whole)
+                .filter(|short| prefix.text.is_empty() && *short != whole);
+            let (route, whole) = match shorter {
+                Some(route) => (route, Some(whole)),
+                None => (whole, None),
+            };
             registered.push(Registered {
                 fact: f,
                 registers,
                 handler,
                 prov: Prov::written(is_written).weaker(found).weaker(under),
                 method: http_method(&f.detail),
-                route: normalize_route(&whole),
+                route,
+                whole,
                 project: None,
             });
         }
@@ -256,6 +308,7 @@ fn expose<'a>(
             prov: Prov::written(f.literal && served.is_sure).weaker(found),
             method: http_method(&f.detail),
             route,
+            whole: None,
             project: Some(served.project),
         });
         match f.literal {
@@ -281,8 +334,6 @@ fn endpoints_of<'a>(registered: &[Registered<'a>], projects: &Projects<'a>, out:
     let mut endpoints: BTreeMap<String, Endpoint<'a>> = BTreeMap::new();
     for r in registered {
         let (method, route, f) = (&r.method, &r.route, r.fact);
-        // A folder is served by the project it is in, wherever the handler is.
-        let serves = if r.project.is_some() { r.registers } else { r.handler };
         let id = match r.project {
             Some(project) if programs[&(method.as_str(), route.as_str())].len() > 1 => {
                 endpoint_id_in(project, method, route)
@@ -293,7 +344,7 @@ fn endpoints_of<'a>(registered: &[Registered<'a>], projects: &Projects<'a>, out:
         // The lines are those of the registration, also when the handler
         // is in another file.
         node.file_path = evidence(r.registers, f).file.to_string();
-        node.service = serves.service.clone();
+        node.service = r.serves().service.clone();
         node.start_line = f.line;
         node.end_line = f.end_line.max(f.line);
         out.add_node(node);
@@ -304,22 +355,16 @@ fn endpoints_of<'a>(registered: &[Registered<'a>], projects: &Projects<'a>, out:
             r.prov,
             evidence(r.registers, f),
         ));
-        let endpoint = endpoints.entry(id.clone()).or_insert_with(|| Endpoint {
-            id,
-            method: method.clone(),
-            route: route.clone(),
-            services: BTreeSet::new(),
-            in_tests: BTreeSet::new(),
-            programs: BTreeSet::new(),
-            is_by_folder: r.project.is_some(),
-        });
-        let services = match r.registers.is_test || r.handler.is_test {
-            true => &mut endpoint.in_tests,
-            false => &mut endpoint.services,
-        };
-        services.insert(serves.service.clone());
-        let program = r.project.or_else(|| projects.program(evidence(r.registers, f).file));
-        endpoint.programs.insert(program);
+        let endpoint = endpoints.entry(id.clone());
+        let endpoint = endpoint.or_insert_with(|| Endpoint::new(id, r, route));
+        endpoint.is_served(r, projects);
+    }
+    // A client can also write what it may leave out, and means the same endpoint.
+    for r in registered {
+        let Some(whole) = &r.whole else { continue };
+        let endpoint = endpoints.entry(endpoint_id(&r.method, whole));
+        let endpoint = endpoint.or_insert_with(|| Endpoint::new(endpoint_id(&r.method, &r.route), r, whole));
+        endpoint.is_served(r, projects);
     }
     endpoints.into_values().collect()
 }
@@ -648,7 +693,7 @@ fn queue(owner: &SymbolRec, f: &FactSite, edge_type: EdgeType, out: &mut Output)
 
 /// `inherits`, `implements`, `reference`: the written name is looked up like a
 /// call, against classes and interfaces (any symbol for a reference).
-fn named(resolver: &Resolver, owner: &SymbolRec, f: &FactSite, edge_type: EdgeType, out: &mut Output) {
+fn named<'a>(resolver: &Resolver<'_, 'a>, owner: &'a SymbolRec, f: &FactSite, edge_type: EdgeType, out: &mut Output) {
     let Some((prefix, name)) = written_name(&f.key) else {
         return;
     };
@@ -667,7 +712,23 @@ fn named(resolver: &Resolver, owner: &SymbolRec, f: &FactSite, edge_type: EdgeTy
         file,
         line: f.line,
     };
+    // The languages whose imports only say what types mean. A base that is none of
+    // the repository must not become the class of it that has the same name.
+    let of_package = edge_type != EdgeType::References
+        && (resolver.types.knows_packages(file) || matches!(resolver.ix.lang_name(file), lang::CSHARP | lang::RUST));
     let hit = match prefix {
+        _ if of_package => {
+            // Rust: the whole path that the name is imported from.
+            let written = if f.target.is_empty() { &f.key } else { &f.target };
+            let end = written.find(['<', '[', '(']).unwrap_or(written.len());
+            match resolver.types.named(owner, file, &written[..end]) {
+                Meant::One(target, true) if target.file_path == file => Some((target, Prov::SAME_FILE)),
+                Meant::One(target, true) => Some((target, Prov::IMPORTED)),
+                Meant::One(target, false) => Some((target, Prov::INFERRED_BARE)),
+                Meant::Outside => return,
+                Meant::Several(_) | Meant::Unclear => None,
+            }
+        }
         None => resolver.bare(at, name, near),
         Some("self" | "this" | "cls") => resolver.own_member(owner, name, wide).map(|s| (s, Prov::SAME_FILE)),
         Some(receiver) => resolver.on_receiver(at, receiver, name, near, wide),
@@ -679,6 +740,11 @@ fn named(resolver: &Resolver, owner: &SymbolRec, f: &FactSite, edge_type: EdgeTy
     match found {
         Found::Symbol(target, prov) => {
             let prov = prov.unless_literal(f.literal);
+            // `class Orders : IOrders` does not say which of its bases is a class.
+            let edge_type = match of_package && target.kind == kind::INTERFACE && owner.kind != kind::INTERFACE {
+                true => EdgeType::Implements,
+                false => edge_type,
+            };
             out.add_edge(edge(&owner.id, &target.id, edge_type, prov, evidence(owner, f)));
         }
         // An ambiguous base is a dependency the graph must not lose. An ambiguous

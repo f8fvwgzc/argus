@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 (2026-12-21)
 
 Argus can now say whether it saves on your own conversations, and can test two ideas that may
 save more. Nothing new is sent to the model by default: you start a test yourself. No saving
@@ -74,6 +74,19 @@ answers; it is no promise of fewer tokens. Guide: `docs/ONTOLOGY.md`.
   Two services that name the same table are linked by a guess, not a certain link, unless one
   imports the other. A Python module is not taken from a copy in another folder, and
   `import platform` is not a `platform.py` somewhere in the repository.
+- **Calls on an object lead to the right class**, in Java, Kotlin, C#, Go, Python, TypeScript,
+  JavaScript and Rust. Where the source writes the type (`private final OwnerMapper mapper`, a
+  parameter, a variable, what a function returns), `mapper.map(x)` goes to the `map` of that class,
+  also when ten classes have one. Before, it was a guess by name or had no known target. A call on an
+  object of a library is no longer taken for a function of yours with the same name. Behind an
+  interface with one implementation, the one that runs is named too, as a *maybe*.
+  Checked on 22 projects that were not looked at while the rules were written, against a list of
+  1,138 calls made by reading their code: 881 are found (before: 726), 695 of them as certain
+  (before: 430); of 418 calls on an object, 266 (before: 178). 2 lead to a wrong function (before: 4), and 36 of 390 calls into a
+  library are still linked to a function of the repository (before: 46).
+  The types themselves are for this only: they are in no search, no pack and nothing that is sent.
+- Java, Kotlin, C# and Rust: which class extends or implements which is in the graph, with the
+  class of the right package when two have the same name.
 - **Every table of the database is in the graph**, with its columns, keys, checks, indexes and the
   code that reads and writes it: `argus schema`, `argus schema orders`, and `POST /argus/api/schema`.
   It is worked out from migrations, schema files and model classes, in the order they run: SQL,
@@ -117,7 +130,8 @@ answers; it is no promise of fewer tokens. Guide: `docs/ONTOLOGY.md`.
   use was a *maybe*. Two services whose tables have other columns, or that make their tables themselves,
   stay two.
 - **Routes of FastAPI, Starlette and Flask have their whole path**: with the prefix of `include_router`,
-  `register_blueprint`, `app.mount` and `Mount`, through several files. Before, only the prefix that
+  `register_blueprint`, `app.mount` and `Mount`, through several files, also when a module takes the
+  router of another one under a name of its own (`router = agents.router`). Before, only the prefix that
   a router has itself was read, and a path without the other ones was called certain. The path of an
   `APIRouter` or a `Blueprint` that nothing is seen to put into an application is a *maybe* now. Routes
   in `Route(...)` and `add_api_route(...)` are new. A route that only a test registers no longer counts

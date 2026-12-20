@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ops::Range;
-use tree_sitter::{Language, Node, Parser, Query, QueryCursor, QueryMatch, QueryPredicateArg, StreamingIterator};
+use tree_sitter::{Language, Node, Parser, Query, QueryCursor, QueryMatch, QueryPredicateArg, StreamingIterator, Tree};
 
 /// Levels of the tree that are read in one piece. Written code is rarely deeper.
 const LEVELS: u32 = 64;
@@ -107,20 +107,24 @@ impl TagsQuery {
 
     /// Every tag of a file, one for each name, in the order of the names. When
     /// several patterns tag one name, the first of them in the query counts.
-    pub fn tags(&self, src: &[u8]) -> Result<Vec<Tag<'_>>> {
-        self.tags_in_pieces(src, LEVELS)
+    pub fn tags(&self, tree: &Tree, src: &[u8]) -> Vec<Tag<'_>> {
+        self.tags_in_pieces(tree, src, LEVELS)
     }
 
-    fn tags_in_pieces(&self, src: &[u8], levels: u32) -> Result<Vec<Tag<'_>>> {
+    /// The syntax tree of a file in the language of the query.
+    pub fn parse(&self, src: &[u8]) -> Result<Tree> {
         let mut parser = Parser::new();
         parser.set_language(&self.language)?;
-        let tree = parser.parse(src, None).context("the file was not parsed")?;
+        parser.parse(src, None).context("the file was not parsed")
+    }
+
+    fn tags_in_pieces(&self, tree: &Tree, src: &[u8], levels: u32) -> Vec<Tag<'_>> {
         let mut found = self.found(tree.root_node(), src, levels);
         // Outer before inner, so that a scope is open when its variables come.
         found.sort_by_key(|f| (f.at.start, Reverse(f.at.end), f.pattern));
         let mut tags = self.named(found, src);
         tags.sort_by_key(|t| (t.name_range.start, t.name_range.end));
-        Ok(tags)
+        tags
     }
 
     /// Everything the query matches in the tree, read in pieces of `levels` levels.
@@ -426,9 +430,9 @@ mod tests {
             let (language, tags, locals) = query(ext);
             let query = TagsQuery::new(language, &tags, locals).unwrap();
             for levels in [1, 2, 3, 7, LEVELS] {
+                let tree = query.parse(src.as_bytes()).unwrap();
                 let tags: Vec<_> = query
-                    .tags_in_pieces(src.as_bytes(), levels)
-                    .unwrap()
+                    .tags_in_pieces(&tree, src.as_bytes(), levels)
                     .into_iter()
                     .map(|t| {
                         (

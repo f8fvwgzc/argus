@@ -264,6 +264,20 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   This is why answers say "at least".
 - Python's search path is not known. A module that a script only finds because it changes
   `sys.path` has no link, or a guessed one, when the repository has it in several places.
+- **What a call on an object leads to.** In Java, Kotlin, C#, Go, Python, TypeScript, JavaScript and
+  Rust, Argus reads the type where the source writes it: a field, a parameter, a variable, what a
+  function returns (`mapper.map(x)` with `private final OwnerMapper mapper`). It follows fields and
+  results step by step, and bases. Such a link is *certain* when each step is written, and a *maybe*
+  when a type was found only by its name. Behind an interface with one implementation, the call
+  leads to the method of the interface, and as a *maybe* to the one that runs.
+  On 22 projects that were not looked at while the rules were written (1,138 calls listed by reading
+  their code), 881 calls are found, 695 of them as certain; 2 lead to a wrong function, and 36 of 390
+  calls into a library are linked to a function of the repository all the same.
+  Not followed: a type that only the compiler works out (the element of a list in a loop,
+  `if let Some(found)`, a lambda's parameter), what a library's function returns, reflection,
+  generated code (Lombok, macros), and a dependency container that picks one of two
+  implementations. In Rust a type that another module hands on (`pub use`) is a *maybe*; in Go
+  the module's path is worked out from the imports, since `go.mod` is not read.
 - Calls to very common names (`get`, `run`) and to names of the standard library (`unwrap`,
   `forEach`) on an object of unknown type are not in the graph. The answer about such a name
   says so.

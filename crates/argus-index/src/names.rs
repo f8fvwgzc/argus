@@ -10,7 +10,9 @@
 
 pub(crate) mod blocks;
 pub(crate) mod python;
+pub(crate) mod rust;
 pub(crate) mod script;
+mod types;
 
 use crate::facts::{fact_about, fact_site};
 use argus_core::{bound, fact, kind, FactSite, ParsedFile};
@@ -19,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use tree_sitter::Node;
+use types::{Event, Events, FileTypes, Reader, Types};
 
 /// Deepest syntax nesting that is followed, as in the extractors.
 const MAX_DEPTH: usize = 400;
@@ -69,6 +72,11 @@ enum Part<'s> {
 }
 
 impl<'t> Bound<'_, 't> {
+    /// Whether it is a value, and no function, class or import.
+    fn is_variable(self) -> bool {
+        matches!(self, Bound::Given(_) | Bound::Value)
+    }
+
     /// What other code of the file can replace by assigning to the name.
     fn node(self) -> Option<Node<'t>> {
         match self {
@@ -108,8 +116,9 @@ pub(crate) enum Use {
     /// Called as it is. A variable that is called is always told, because the
     /// resolver could still match it with a function of another file.
     Called,
-    /// The first word of a receiver: `util` in `util.slug()`.
-    Receiver,
+    /// The first word of a receiver: `util` in `util.slug()`. Its type is asked for
+    /// unless it is called itself, as in `util().slug()`.
+    Receiver { typed: bool },
     /// Handed over, or a base of a class: the fact that says so. It is written
     /// down only when the name can stand for a symbol, not for a variable, and then
     /// after the first `place` facts of the file.
@@ -141,6 +150,24 @@ struct Frame<'s, 't> {
     names: HashMap<&'s str, Bound<'s, 't>>,
     /// The body of a Python class: only code directly in it sees what it binds.
     class: bool,
+    /// Counts the scopes of the file.
+    number: usize,
+    /// Where the names get their types.
+    events: Events<'s, 't>,
+    this: This,
+    /// The names of types, in TypeScript: an interface, an alias, a parameter.
+    types: HashMap<&'s str, Node<'t>>,
+}
+
+/// The class that `self` or `this` is an object of in a scope.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+enum This {
+    /// What it is around the scope.
+    #[default]
+    Around,
+    Nothing,
+    /// The class written at the node with this id.
+    Of(usize),
 }
 
 /// What a name that was asked for means. The numbers are ids of syntax nodes.
@@ -179,12 +206,23 @@ struct Scopes<'s, 't> {
     found: HashMap<usize, (Meaning, Vec<usize>)>,
     /// Definitions, imports and variables that code of the file assigns to later.
     replaced: HashSet<usize>,
+    /// What the walk learns of types, when it is told how the language writes them.
+    types: Types<'s>,
+    scopes: usize,
     depth: usize,
 }
 
 /// What the walk found, by the byte offset of each name that was asked for.
 pub(crate) struct Meanings {
     found: HashMap<usize, Meaning>,
+    types: FileTypes,
+}
+
+impl Meanings {
+    /// The facts about types. `defined` gives the symbol recorded for a definition node.
+    pub fn type_facts(&self, path: &str, asks: &[Ask], defined: &HashMap<usize, String>) -> Vec<FactSite> {
+        self.types.facts(path, asks, defined)
+    }
 }
 
 impl<'s, 't> Scopes<'s, 't> {
@@ -197,7 +235,18 @@ impl<'s, 't> Scopes<'s, 't> {
             wanted: wanted.collect(),
             found: HashMap::new(),
             replaced: HashSet::new(),
+            types: Types::default(),
+            scopes: 0,
             depth: 0,
+        }
+    }
+
+    /// The scopes of a language that writes types. `checked` when its compiler makes
+    /// sure that a variable keeps the type it is declared with.
+    fn with_types(src: &'s [u8], asks: &[Ask], origin: Origin, reader: &'static Reader, checked: bool) -> Self {
+        Scopes {
+            types: Types::new(reader, checked, asks),
+            ..Scopes::new(src, asks.iter().map(|a| a.at), origin)
         }
     }
 
@@ -278,10 +327,17 @@ impl<'s, 't> Scopes<'s, 't> {
             },
         };
         self.found.insert(at, (meaning, trail));
+        if matches!(meaning, Meaning::Value | Meaning::Taken) {
+            if let Some((scope, _)) = self.lookup(name, self.frames.len()).filter(|(_, b)| b.is_variable()) {
+                self.note_type(scope, name, at);
+            }
+        }
     }
 
     /// Runs `inside` with one more scope.
-    fn within(&mut self, frame: Frame<'s, 't>, inside: impl FnOnce(&mut Self)) {
+    fn within(&mut self, mut frame: Frame<'s, 't>, inside: impl FnOnce(&mut Self)) {
+        self.scopes += 1;
+        frame.number = self.scopes;
         self.frames.push(frame);
         inside(self);
         self.frames.pop();
@@ -308,6 +364,7 @@ impl<'s, 't> Scopes<'s, 't> {
         };
         Meanings {
             found: self.found.into_iter().map(settle).collect(),
+            types: self.types.finish(),
         }
     }
 }
@@ -319,11 +376,27 @@ struct Bindings<'s, 't> {
     /// Names that keep what they stand for, if that is anything, because they are
     /// given a value made from it (`load = cached(load)`) or Python's `None`.
     keep: Vec<&'s str>,
+    /// Where each name gets its type from.
+    events: Vec<(&'s str, Event<'s, 't>)>,
+    /// The interfaces and the aliases of types.
+    types: Vec<(&'s str, Node<'t>)>,
 }
 
 impl<'s, 't> Bindings<'s, 't> {
     fn add(&mut self, name: &'s str, bound: Bound<'s, 't>) {
         self.all.push((name, bound));
+    }
+
+    /// The scope that binds all of it.
+    fn frame(mut self) -> Frame<'s, 't> {
+        let events = Events::of_scope(std::mem::take(&mut self.events));
+        let types = std::mem::take(&mut self.types).into_iter().collect();
+        Frame {
+            names: self.settle(),
+            events,
+            types,
+            ..Frame::default()
+        }
     }
 
     /// One meaning per name. A definition that is wrapped under its own name is
@@ -410,7 +483,7 @@ pub(crate) fn tell(
         };
         let called = matches!(ask.used, Use::Called);
         match ask.used {
-            Use::Called | Use::Receiver => {}
+            Use::Called | Use::Receiver { .. } => {}
             // The object that stands for a table is a variable, and no symbol.
             // One of another file is known by its import.
             Use::Mentioned { said, place } if said.kind == fact::DB_READ || said.kind == fact::DB_WRITE => {

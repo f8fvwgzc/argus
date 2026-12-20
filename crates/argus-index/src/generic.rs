@@ -10,16 +10,15 @@
 //! so a call into another file is matched by name and is at most `inferred`.
 
 mod grammars;
+mod hidden;
 mod tags;
 mod text;
 
 use crate::facts::fact_site;
-use crate::names::blocks;
+use crate::names::{blocks, rust};
 use crate::{cap_body, unique_ids};
 use anyhow::{anyhow, Context, Result};
-use argus_core::{
-    fact, file_id, kind, lang, stable_id, symbol_id, CallSite, FactSite, FileRec, ImportSite, ParsedFile, SymbolRec,
-};
+use argus_core::{fact, file_id, kind, lang, stable_id, symbol_id, CallSite, FactSite, FileRec, ParsedFile, SymbolRec};
 use grammars::{by_extension, position, Grammar, Qualifier, Query, GRAMMARS};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -27,6 +26,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 use tags::{Tag, TagsQuery};
 use text::{Lines, SourceLines};
+use tree_sitter::Tree;
 
 /// The language of a file extension (without the dot), when a grammar reads it.
 pub(crate) fn lang_of_extension(ext: &str) -> Option<&'static str> {
@@ -163,6 +163,7 @@ struct File<'a> {
     text: SourceLines<'a>,
     grammar: &'a Grammar,
     is_test: bool,
+    tree: Tree,
 }
 
 /// Parse one file of a language read through a grammar and a tags query.
@@ -170,7 +171,7 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
     let lang = grammar_lang(rel_path, src, lang);
     let large = src.len() > CALLS_UP_TO_BYTES;
     let i = position(lang).with_context(|| format!("no grammar for language {lang:?}"))?;
-    let tags = tags_for(tags_query(i)?, &GRAMMARS[i], src).with_context(|| format!("tags of {rel_path}"))?;
+    let (tags, tree) = tags_for(tags_query(i)?, &GRAMMARS[i], src).with_context(|| format!("tags of {rel_path}"))?;
     let text = String::from_utf8_lossy(src);
     let file = File {
         path: rel_path,
@@ -180,6 +181,7 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
         text: SourceLines::new(text.lines().collect()),
         grammar: &GRAMMARS[i],
         is_test: text::is_test_path(rel_path),
+        tree,
     };
     let module = module_name(rel_path);
     let module_id = symbol_id(rel_path, &module, kind::MODULE);
@@ -219,33 +221,39 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
     if file.grammar.case_insensitive {
         same_case_as_definitions(&mut out);
     }
-    if file.grammar.lang == lang::GO {
-        out.imports = go_dot_imports(&file);
-    }
+    out.imports = crate::packages::imports(rel_path, file.grammar.lang, &text);
     let bases = tags.iter().filter(|t| !t.is_definition && t.syntax == "base");
     out.facts.extend(base_facts(&file, bases, &defs, &ids));
+    if !large && file.grammar.lang == lang::RUST {
+        out.facts.extend(rust_types(&file, &calls, &defs, &ids, &module_id));
+    }
     if !large {
+        crate::receivers::add(&mut out, rel_path, file.grammar.lang, file.grammar.language.into(), src);
+        crate::jvm_types::add(&mut out, rel_path, file.grammar.lang, file.grammar.language.into(), src);
+        let hidden = hidden::receivers(&file, &calls, &defs, &ids, &module_id, &out);
+        out.facts.extend(hidden);
         crate::stacks::add(&mut out, rel_path, file.grammar.lang, file.grammar.language.into(), src);
     }
     unique_ids(&mut out);
     Ok(out)
 }
 
-/// Every tag of a file. A grammar that needs `;` where a newline ends a
-/// statement reads the file with them written out; the tags are then moved
-/// back to the offsets of `src`.
-fn tags_for<'q>(query: &'q TagsQuery, grammar: &Grammar, src: &[u8]) -> Result<Vec<Tag<'q>>> {
+/// Every tag of a file, and its syntax tree. A grammar that needs `;` where a
+/// newline ends a statement reads the file with them written out; the tags are
+/// then moved back to the offsets of `src`.
+fn tags_for<'q>(query: &'q TagsQuery, grammar: &Grammar, src: &[u8]) -> Result<(Vec<Tag<'q>>, Tree)> {
+    let tree = query.parse(src)?;
     if !grammar.semicolons {
-        return query.tags(src);
+        return Ok((query.tags(&tree, src), tree));
     }
     let (parsed, inserted) = text::with_semicolons(src);
-    let mut tags = query.tags(&parsed)?;
+    let mut tags = query.tags(&query.parse(&parsed)?, &parsed);
     let back = |r: &Range<usize>| text::unshift(&inserted, r.start)..text::unshift(&inserted, r.end);
     for t in &mut tags {
         t.range = back(&t.range);
         t.name_range = back(&t.name_range);
     }
-    Ok(tags)
+    Ok((tags, tree))
 }
 
 /// The symbols of a file's definitions. An impl block of a type the file
@@ -452,7 +460,7 @@ fn call_site(file: &File, t: &Tag, owner: Option<&Definition>, caller_id: &str) 
 
 /// A `bound` fact for each bare call of a local value (a closure, a parameter),
 /// or of a name a Rust `use` inside a function or a module brings in. The tags
-/// do not say it, so the file is read a second time, but only when a called name
+/// do not say it, so the file is walked a second time, but only when a called name
 /// is also written somewhere as no call.
 fn local_calls<'t, 'q: 't>(
     file: &File,
@@ -482,7 +490,7 @@ fn local_calls<'t, 'q: 't>(
     if !calls.may_be_local(src) {
         return Vec::new();
     }
-    let mut local: Vec<(usize, &str)> = blocks::local_calls(lang, file.grammar.language, file.src, &calls)
+    let mut local: Vec<(usize, &str)> = blocks::local_calls(lang, file.tree.root_node(), file.src, &calls)
         .into_iter()
         .collect();
     local.sort_by_key(|(at, _)| *at);
@@ -498,26 +506,20 @@ fn local_calls<'t, 'q: 't>(
         .collect()
 }
 
-/// `import . "shop/tax"` makes the names of another package bare names of the
-/// file. It is the one import that changes what a bare name can mean in Go.
-fn go_dot_imports(file: &File) -> Vec<ImportSite> {
-    fn package(line: &str) -> Option<&str> {
-        let line = line.trim_start();
-        let spec = line.strip_prefix("import").unwrap_or(line).trim_start();
-        let path = spec.strip_prefix('.')?.trim_start();
-        let quote = path.chars().next().filter(|q| matches!(q, '"' | '`'))?;
-        path[1..].split(quote).next()
-    }
-    let packages = file.text.text.iter().filter_map(|line| package(line));
-    packages
-        .map(|module| ImportSite {
-            id: stable_id(&["import", file.path, module, "*", "."]),
-            file_path: file.path.to_string(),
-            module: module.to_string(),
-            name: "*".to_string(),
-            alias: ".".to_string(),
-        })
-        .collect()
+/// What a Rust file says of the types of variables, fields and results.
+fn rust_types(file: &File, calls: &[&Tag], defs: &[Definition], ids: &[String], module_id: &str) -> Vec<FactSite> {
+    let called: HashSet<usize> = calls.iter().map(|t| t.name_range.start).collect();
+    let (types, receivers) = rust::types(file.src, file.tree.root_node(), &called);
+    let at: Vec<usize> = receivers.iter().map(|r| r.call).collect();
+    let owners = innermost(defs, at.iter().copied());
+    let owners: HashMap<usize, Option<usize>> = at.into_iter().zip(owners).collect();
+    let asks = rust::asks(&types, receivers, |call| {
+        let owner = owners.get(&call).copied().flatten();
+        let id = owner.map_or(module_id, |o| ids[o].as_str());
+        (id.to_string(), file.lines.line(call))
+    });
+    let defined = defs.iter().zip(ids).map(|(d, id)| (d.name_start, id.clone())).collect();
+    types.facts(file.path, &asks, &defined)
 }
 
 /// PowerShell command names are case-insensitive: a call written `get-tax`

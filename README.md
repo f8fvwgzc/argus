@@ -45,91 +45,25 @@ off and on, and a share of conversations can be held out: they go out without Ar
 outputs, packs and notes. "Does Argus save?" on the page says what your own conversations prove
 so far, with the range the answer may lie in, or that they do not prove anything yet.
 
-What v0.0.6 adds (details in [CHANGELOG.md](CHANGELOG.md) and [docs/PROXY.md](docs/PROXY.md)):
+What 0.2.0 adds (every version is in [CHANGELOG.md](CHANGELOG.md)):
 
-- **A pack is read from what you asked.** When Codex puts context before your text
-  (`## My request for Codex:`), the task, the router and a new pack use the request, not
-  the context; what Argus sends for earlier messages stays the same bytes.
-- **Fewer wrong numbers.** `read_delta` measures a narrower re-read against its own lines;
-  the skeleton shadow counts a file once; the "Never called" table sees tools called from
-  inside `exec` scripts; a cold restart is judged on idle time before the request; a long
-  session is no longer hidden by hundreds of background sessions; the cards say what they
-  count; Codex's own folders under its home are never indexed; compressed (`.zst`)
-  rollouts are imported.
-- **New measurements.** Scripts Argus could not read, the approval reviewer's shareable
-  prefix, packs lost to the limit or a missing graph, graph sizes (with a confirmed delete),
-  cached input of background labels, and advice for turning tool groups off.
-- **`argus usage compact-whatif`**, and a page block: what a different Codex compaction limit
-  would have cost, replayed from your rollouts. An estimate only.
-
-What v0.0.5 added (details in [CHANGELOG.md](CHANGELOG.md) and [docs/PROXY.md](docs/PROXY.md)):
-
-- **Page numbers that compare like with like.** Sessions of Codex's background requests
-  stored by older versions (told by Codex's own prompts) count as background ones; a
-  session recorded before v0.0.2 shows "–" for its requests instead of 0; the holdout
-  comparison takes only sessions placed in an arm at random and says how many it left
-  out; the sessions of an `argus ab` run are listed but kept out of the cards; the packs
-  line tells "no room" from "too large"; compactions are counted with their input
-  tokens; and the long-session note says when each session last ran.
-- **Codex's background requests leave your folders alone.** They never add a folder to
-  the graph, refresh an index or change the folder the graph tools answer for, and the
-  git folders Codex keeps for itself (its memory folders) are never indexed.
-- **Packs.** A pack no longer repeats the message it follows; a follow-up too large with
-  4 starting points is built with fewer; and each pack's text is kept, so a restart sends
-  the same bytes whatever changed in the graph.
-- **Effort lowering fixed** (`router_apply`, off by default): decided only when Argus sees a
-  conversation from its start, from the first 4,000 characters of its first message,
-  stored at once, the same for a compaction's request, and back to your effort after a
-  refusal on any request.
-
-What v0.0.4 added:
-
-- **The router can lower the reasoning effort, if you ask.** `router_apply` (on the page:
-  "Lower the reasoning effort when the router recommends it") is `off` by default. With
-  `low-only`, a conversation whose task the graph bounds to one file is sent at `low`
-  effort; with `low-and-medium`, a task in one service is sent at `medium` too. The
-  effort is only ever lowered, decided once on a conversation's first request and kept
-  for all of it (a restart included), and never changed for held-out or background
-  sessions. If the provider refuses the request, the conversation goes back to your
-  effort. No saving or quality effect is measured yet; the holdout arm and `argus ab`
-  measure the effort only together with the rest of Argus's changes.
-- **Tests that pass on Linux and as root**: the A/B preflight test accepts dash's
-  `not found`, and the read-only-folder test is skipped where root can delete it.
-
-What v0.0.3 added:
-
-- **Packs that stay small in long conversations.** Every pack is re-sent on every later
-  request, so the packs in one request share one budget (`pack_conversation_budget`,
-  3,000 tokens), a pack after the first is at most 600 tokens and only for a file nothing
-  before it named, and after Codex compacts, packs of older messages are retired. Every
-  byte before the point where Codex changed its history stays the same, so the prompt
-  cache keeps working.
-- **Codex's background requests** (the approval reviewer, `/review`, task titles and
-  recaps, memory consolidation) get no pack, are counted by label, and stay out of the
-  holdout comparison and "Before and after".
-- **Counters and a long-session note**: packs added, already known, over budget and
-  retired; input tokens per request; sessions that re-send a very large input on every
-  request are named (see "Long sessions" in section 5).
-
-What v0.0.2 added:
-
-- **Certain verdicts.** A test, lint or build run is called passed only when its own
-  closing line ends the output, its exit code (when known) is 0 and nothing says it
-  failed; warnings are listed with every location.
-- **Twelve rules, each with a switch** (`off`, `shadow`, `on`): check results, search
-  caps, repeat pointers, lossless clean-up, path folding and JSON minifying are on;
-  skeletons, long-line clipping, progress noise and lock files are measured in shadow;
-  re-run and re-read deltas are measured only. Running a command again with nothing
-  changed in between returns its output whole.
-- **Measurement.** A recovery rate per rule (a rule whose cuts are fetched back too often
-  moves to shadow by itself), a holdout arm, a prompt-cache monitor, the fixed prefix of
-  every request and the tools never called, and `argus usage discover` to replay your past
-  Codex sessions through every rule.
-- **Codex.** Code-mode scripts with several commands, exec results printed as JSON, RTK's
-  output recognised, and one retry without the new rewrites when the provider refuses a
-  request.
-- **Tools.** `argus init --terse` (an opt-in terse-replies skill), `argus init --batch`, and
-  `argus ab --variant`, `--resume`, a preflight, traces and bootstrap intervals.
+- **Answers about your code without a model.** `argus ask "who calls create_order"`, or the ⌘K
+  panel in the app: questions of 14 fixed forms are answered from the graph, with file and line.
+  What is certain, what is a guess and what is not known stand apart.
+- **Every table of your database**, with its columns, keys and the code that reads and writes it:
+  `argus schema`. It is worked out from migrations, schema files and model classes; no database
+  is opened.
+- **More languages for endpoints, tables and queues**: Rust, Go, Java, Kotlin and C#, besides
+  Python, TypeScript and JavaScript. [docs/ONTOLOGY.md](docs/ONTOLOGY.md) says what is read, how
+  sure each link is, and what is missed.
+- **Whole routes**: the prefixes that one file gives the routers of another are followed, and the
+  routes that the folders of Next.js and SvelteKit make are found, with the requests that go to them.
+- **Calls on an object lead to the right class** where the source writes its type, in Java, Kotlin,
+  C#, Go, Python, TypeScript, JavaScript and Rust.
+- **Where the time goes**: `argus profile import` ties a recorded profile (the data behind a flame
+  graph) to your functions. What Codex would be told is only counted until you turn it on.
+- **Checked reviews**: the files, lines and names that a review mentions are looked up, and what is
+  not there is marked.
 
 ---
 

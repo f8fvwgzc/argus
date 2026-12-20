@@ -5,11 +5,15 @@ use crate::dropped::{in_family, Dropped};
 use crate::edges::{edge, Evidence, Output, Prov};
 use crate::lookup::{At, Found, Resolver};
 use crate::symbols::{Lang, Want};
+use crate::typed::{Member, Typed};
 use argus_core::{bound, kind, lang, CallSite, EdgeType, SymbolRec};
 
-pub(crate) fn resolve(resolver: &Resolver, calls: &[CallSite], out: &mut Output) {
+/// What a call means, and behind the method of an interface the one that runs.
+type Called<'a> = (Found<'a>, Option<(&'a SymbolRec, Prov)>);
+
+pub(crate) fn resolve(typed: &Typed, calls: &[CallSite], out: &mut Output) {
     for call in calls {
-        let Some(caller) = resolver.ix.sym(&call.caller_id) else {
+        let Some(caller) = typed.resolver.ix.sym(&call.caller_id) else {
             continue;
         };
         // A call is written in its caller's file; a site without a path says nothing else.
@@ -19,7 +23,11 @@ pub(crate) fn resolve(resolver: &Resolver, calls: &[CallSite], out: &mut Output)
             call.file_path.as_str()
         };
         let evidence = Evidence::line(file, call.line);
-        match find(resolver, caller, call, file) {
+        let (found, runs) = find(typed, caller, call, file);
+        if let Some((callee, prov)) = runs {
+            out.add_edge(edge(&caller.id, &callee.id, EdgeType::Calls, prov, evidence));
+        }
+        match found {
             Found::Symbol(callee, prov) => {
                 out.add_edge(edge(&caller.id, &callee.id, EdgeType::Calls, prov, evidence));
             }
@@ -30,7 +38,8 @@ pub(crate) fn resolve(resolver: &Resolver, calls: &[CallSite], out: &mut Output)
     }
 }
 
-fn find<'a>(resolver: &Resolver<'_, 'a>, caller: &SymbolRec, call: &CallSite, file: &str) -> Found<'a> {
+fn find<'a>(typed: &Typed<'_, 'a>, caller: &'a SymbolRec, call: &CallSite, file: &str) -> Called<'a> {
+    let resolver = typed.resolver;
     let (name, receiver) = (call.name.as_str(), call.receiver.as_str());
     let bare = receiver.is_empty();
     let at = At {
@@ -39,7 +48,18 @@ fn find<'a>(resolver: &Resolver<'_, 'a>, caller: &SymbolRec, call: &CallSite, fi
         line: call.line,
     };
     let other = resolver.ix.lang(file) == Lang::Other;
-    let near = if receiver == "self" {
+    // A type that is written for the value comes before everything its name could
+    // mean otherwise.
+    if !bare && receiver != "self" {
+        if let Some(known) = known(resolver, at, call, typed.of_value(caller, at, call)) {
+            return known;
+        }
+    }
+    // In a function inside of a method, `this` can be anything.
+    let is_other_this = receiver == "self" && resolver.meanings.of(at, "this") == bound::VALUE;
+    let near = if is_other_this {
+        None
+    } else if receiver == "self" {
         resolver
             .own_member(caller, name, Want::CallTarget)
             .map(|callee| (callee, Prov::SAME_FILE))
@@ -52,7 +72,7 @@ fn find<'a>(resolver: &Resolver<'_, 'a>, caller: &SymbolRec, call: &CallSite, fi
     } else if other && is_local_value(resolver, at, call) {
         // A closure or a parameter. What it holds is not written here, and it is
         // not the function of that name, which it hides.
-        return Found::External;
+        return (Found::External, None);
     } else if bare && other {
         bare_call(resolver, caller, at, name)
     } else if bare {
@@ -61,20 +81,63 @@ fn find<'a>(resolver: &Resolver<'_, 'a>, caller: &SymbolRec, call: &CallSite, fi
         resolver.on_receiver(at, receiver, name, Want::Callable, Want::CallTarget)
     };
     if let Some((callee, prov)) = near {
-        return Found::Symbol(callee, prov);
+        return (Found::Symbol(callee, prov), None);
+    }
+    let implicit = bare && other && has_implicit_this(resolver, file);
+    if is_other_this {
+        return (by_name(resolver, caller, call, at, implicit), None);
+    }
+    if receiver == "self" || implicit {
+        // A member of a base class in another file.
+        if let Member::Is(callee, prov, runs) = typed.of_own_type(caller, at, name) {
+            return (Found::Symbol(callee, prov), runs);
+        }
+    } else if !bare {
+        if let Some(known) = known(resolver, at, call, typed.of_name(caller, at, call)) {
+            return known;
+        }
+    }
+    if bare && other {
+        if let Some(known) = known(resolver, at, call, typed.of_bare_name(caller, at, name)) {
+            return known;
+        }
     }
     // Nothing in the source says which symbol is meant: match by name alone.
-    if !bare {
+    (by_name(resolver, caller, call, at, implicit), None)
+}
+
+/// What the type of the receiver says. `None` when the source does not write it.
+fn known<'a>(resolver: &Resolver<'_, 'a>, at: At, call: &CallSite, member: Member<'a>) -> Option<Called<'a>> {
+    Some(match member {
+        Member::Is(callee, prov, runs) => (Found::Symbol(callee, prov), runs),
+        // Two types of one name: a name that many have would only fill the graph
+        // with placeholders.
+        Member::Several if in_family(resolver.ix.family(at.file), &call.name).is_some() => (Found::Dropped, None),
+        Member::Several => (Found::Ambiguous, None),
+        Member::Outside => (Found::External, None),
+        Member::Unwritten => return None,
+    })
+}
+
+fn by_name<'a>(
+    resolver: &Resolver<'_, 'a>,
+    caller: &SymbolRec,
+    call: &CallSite,
+    at: At,
+    implicit_this: bool,
+) -> Found<'a> {
+    let name = call.name.as_str();
+    if !call.receiver.is_empty() {
         return on_unknown(resolver, caller, call, at, Prov::INFERRED_RECEIVER);
     }
     let found = resolver.anywhere(caller, at, ("", name), Want::Callable, Prov::INFERRED_BARE);
     // Inside a type of a language with an implicit `this`, a bare name can be a
     // method inherited from a class of another file, or the other half of a
     // partial class: matched by name like `this.name()` would be.
-    if matches!(found, Found::External) && other && has_implicit_this(resolver, file) && resolver.in_type(caller) {
+    if matches!(found, Found::External) && implicit_this && resolver.in_type(caller) {
         return on_unknown(resolver, caller, call, at, Prov::INFERRED_BARE);
     }
-    if !matches!(found, Found::External) && is_short_local(resolver, file, name) {
+    if !matches!(found, Found::External) && is_short_local(resolver, at.file, name) {
         return Found::Dropped;
     }
     found
@@ -146,7 +209,7 @@ const IMPLICIT_THIS: [&str; 12] = [
     lang::R,
 ];
 
-fn has_implicit_this(resolver: &Resolver, file: &str) -> bool {
+pub(crate) fn has_implicit_this(resolver: &Resolver, file: &str) -> bool {
     IMPLICIT_THIS.contains(&resolver.ix.lang_name(file))
 }
 

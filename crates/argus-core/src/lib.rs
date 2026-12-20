@@ -278,6 +278,13 @@ pub mod fact {
     /// The file says something about the project in its folder. key = the framework
     /// (`next`, `sveltekit`), detail = one of [`super::project`].
     pub const WEB_PROJECT: &str = "web_project";
+    /// The symbol registers a pattern for the routes that are made from the names of
+    /// a class and its method, and a client can leave out the last parts of it
+    /// (`{controller=Home}/{action=Index}`). key = the pattern as a route with what
+    /// can be left out (`/Home/Index`): the class and the method last, `{}` for a
+    /// part that has no such value. Produces no edge; the resolver gives an endpoint
+    /// the short route.
+    pub const API_IMPLIED: &str = "api_implied";
     /// The symbol reads a database table. key = table name. When the code names the
     /// model class and not the table (`JpaRepository<Owner, Integer>`,
     /// `db.Find(&users)`), key is empty and target = the class as written.
@@ -327,6 +334,27 @@ pub mod fact {
     /// detail = one of [`super::bound`], or the id of the symbol that is meant.
     /// Produces no edge; the resolver asks it before it takes a name for a symbol.
     pub const BOUND: &str = "bound";
+    /// The type of the value a member is called on, where the source writes it:
+    /// `repository` in `repository.save(x)` with a parameter, field or variable
+    /// `OwnerRepository repository`. The fact belongs to the calling symbol, on the
+    /// line of the call. key = the first name of the receiver as the call has it
+    /// (`self.store` and `this.store` are asked for as [`FIELD`] `store` of the
+    /// class and need no fact). detail = the type as written, without type
+    /// arguments, pointers, `?` and `&` (`OwnerRepository`, `common.Config`), or
+    /// `name()` for what that function or method returns (`let s = Store::open(p)?`
+    /// gives `Store::open()`). Noted only when every assignment in reach at that
+    /// line says the same type; nothing at all when one does not.
+    /// Produces no edge; the resolver follows it to the member that is called.
+    pub const TYPED: &str = "typed";
+    /// The class, struct or interface has a field of this type. key = field name,
+    /// detail = its type, written as for [`TYPED`]. Produces no edge.
+    pub const FIELD: &str = "field";
+    /// The function or method returns this type. key = the type, written as for
+    /// [`TYPED`], without the wrapper the caller takes off at once (`Result`,
+    /// `Option`, `Task`, `Promise`, an `error` beside it), which detail names.
+    /// Not noted for types no symbol of a repository can have (numbers, text,
+    /// lists). Produces no edge.
+    pub const RETURNS: &str = "returns";
 }
 
 /// The folders that make routes (see [`fact::API_BY_FOLDER`]).
@@ -437,6 +465,13 @@ pub struct CallSite {
 /// TypeScript and JavaScript: `module` is the specifier as written (`./service`,
 /// `../shared/util`, `express`); `name` is the exported name, `default` for a
 /// default import and `*` for a namespace import or `require`.
+///
+/// Java, Kotlin, C# and Go load no file with an import, it only says what a name of
+/// a type means. `module` is the package, the namespace or the import path, `name`
+/// what is taken from it (`Owner` of `import shop.model.Owner;`), and `*` for all of
+/// it (`import shop.model.*;`, `using Shop.Models;`). The alias is `*` then, `global`
+/// for a `global using`, and `.` for a dot import of Go. The package a file of Java
+/// or Kotlin is in has neither name nor alias.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImportSite {
     pub id: String,

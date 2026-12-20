@@ -2,7 +2,8 @@
 
 use super::strings::{dotted, expr_text};
 use super::{text, Ctx};
-use argus_core::{stable_id, CallSite};
+use crate::facts::fact_site;
+use argus_core::{bound, fact, stable_id, CallSite};
 use tree_sitter::Node;
 
 /// Longest receiver text kept on a call site.
@@ -39,6 +40,11 @@ fn ask(call: Node, callee: &str, ctx: &mut Ctx, caller_id: &str) {
 fn push(at: Node, name: &str, receiver: String, ctx: &mut Ctx, caller_id: &str) {
     let line = at.start_position().row as i64 + 1;
     let col = at.start_position().column.to_string();
+    if (receiver == "self" || receiver.starts_with("this.")) && is_other_this(at) {
+        let lines = (line, line);
+        let hidden = fact_site(ctx.path, caller_id, fact::BOUND, "this", bound::VALUE, lines, true);
+        ctx.out.facts.push(hidden);
+    }
     ctx.out.calls.push(CallSite {
         id: stable_id(&["call", ctx.path, caller_id, name, &line.to_string(), &col]),
         caller_id: caller_id.to_string(),
@@ -47,6 +53,27 @@ fn push(at: Node, name: &str, receiver: String, ctx: &mut Ctx, caller_id: &str) 
         receiver,
         line,
     });
+}
+
+/// Whether `this` is written inside of a class, but in a function or in the method of
+/// an object, where it is whatever that is called on. An arrow function keeps the one
+/// around it.
+fn is_other_this(node: Node) -> bool {
+    let mut found = false;
+    let mut inner = node;
+    while let Some(around) = inner.parent() {
+        match around.kind() {
+            "class_body" => return found,
+            "function_expression"
+            | "function_declaration"
+            | "generator_function"
+            | "generator_function_declaration" => found = true,
+            "object" if inner.kind() == "method_definition" => found = true,
+            _ => {}
+        }
+        inner = around;
+    }
+    false
 }
 
 /// Called name and receiver of a callee expression. `None` for a callee that

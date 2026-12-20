@@ -12,6 +12,7 @@
 
 mod clients;
 mod controllers;
+mod default_route;
 mod endpoints;
 mod entities;
 mod fields;
@@ -21,6 +22,7 @@ mod messages;
 mod migrations;
 mod names;
 mod queries;
+mod snapshot;
 mod sql;
 mod strings;
 mod syntax;
@@ -69,15 +71,16 @@ pub(crate) fn may_have(text: &str) -> bool {
 }
 
 pub(crate) fn read(src: &Source) -> Found {
-    if is_generated(src.path) || is_test(src) {
+    if is_test(src) || src.path.ends_with(".Designer.cs") {
+        // The second kind is written by tools. Beside a migration it is the whole
+        // model as it was then.
         return Found::default();
     }
-    walk::Reader::new(src).read()
-}
-
-/// What the EF tools write next to a migration: the model once more.
-fn is_generated(path: &str) -> bool {
-    path.ends_with(".Designer.cs") || path.ends_with("ModelSnapshot.cs")
+    let reader = walk::Reader::new(src);
+    if src.path.ends_with("ModelSnapshot.cs") {
+        return reader.snapshot();
+    }
+    reader.read()
 }
 
 /// Code of a test project. Its routes, tables and calls are made up for the test.

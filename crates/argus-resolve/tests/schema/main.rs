@@ -10,6 +10,7 @@ mod beside;
 mod chains;
 mod class_steps;
 mod classes;
+mod completed;
 mod django;
 mod random;
 mod replay;

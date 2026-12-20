@@ -64,6 +64,8 @@ enum Origin {
     OutsideModule,
     /// Not in the repository, and the local name is a name of the module.
     OutsideName,
+    /// A package of TypeScript that nothing in the repository is called like.
+    Package,
     /// In the repository, or nothing says that it is not.
     Other,
 }
@@ -100,8 +102,11 @@ impl<'a> Imports<'a> {
                     let file = imports.bind_script(ix, file, site);
                     file.map(|file| Module { file, is_sure: true })
                 }
+                // The others are for the names of types ([`crate::types`]).
                 Lang::Other => {
-                    imports.dots.entry(&file.path).or_default().push(&site.module);
+                    if site.alias == "." {
+                        imports.dots.entry(&file.path).or_default().push(&site.module);
+                    }
                     continue;
                 }
             };
@@ -187,6 +192,7 @@ impl<'a> Imports<'a> {
         let origin = match outside {
             true if site.name.is_empty() || site.name == "*" || site.name == "default" => Origin::OutsideModule,
             true => Origin::OutsideName,
+            false if Lang::of(file) == Lang::Script && self.here.lacks_package(&site.module) => Origin::Package,
             false => Origin::Other,
         };
         self.bound
@@ -218,7 +224,7 @@ impl<'a> Imports<'a> {
     pub fn is_outside(&self, file: &str, written: &str) -> bool {
         let origin = |name: &str| self.bound.get(&(file, name)).copied();
         match origin(written) {
-            Some(o) => o != Origin::Other,
+            Some(o) => !matches!(o, Origin::Other | Origin::Package),
             None => written.rsplit_once('.').is_some_and(|(module, part)| {
                 origin(module) == Some(Origin::OutsideModule) && part.chars().all(|c| c.is_alphanumeric() || c == '_')
             }),
@@ -231,6 +237,13 @@ impl<'a> Imports<'a> {
             true => Prov::INFERRED_BARE,
             false => Prov::IMPORTED,
         }
+    }
+
+    /// The same for a type, which is of a library too when it comes from a package
+    /// that nothing of the repository is called like. Such a package can still be one
+    /// of the workspace, so that is not enough to take a function for another one.
+    pub fn is_of_library(&self, file: &str, written: &str) -> bool {
+        self.bound.get(&(file, written)) == Some(&Origin::Package) || self.is_outside(file, written)
     }
 
     /// What the local `alias` in `file` stands for when an import bound it to a name.
@@ -393,6 +406,9 @@ impl<'a> Imports<'a> {
 /// Every directory and file name of the repository, without an extension.
 struct PathNames {
     names: HashSet<String>,
+    /// The names that each `package.json` gives its package: code of the workspace
+    /// imports `shop-client` from a folder that is called `sdk`.
+    packages: HashSet<String>,
 }
 
 impl PathNames {
@@ -407,7 +423,17 @@ impl PathNames {
                 }
             }
         }
-        PathNames { names }
+        let manifests = ix
+            .symbols()
+            .filter(|s| s.name == "name" && s.file_path.ends_with("package.json"));
+        PathNames {
+            names,
+            // `"name": "shop-client",`
+            packages: manifests
+                .filter_map(|s| s.body.split('"').nth(3))
+                .map(str::to_string)
+                .collect(),
+        }
     }
 
     /// True for a module of Node. Any other bare specifier can be a package of
@@ -415,6 +441,15 @@ impl PathNames {
     fn lacks_script(&self, specifier: &str) -> bool {
         let root = specifier.split('/').next().unwrap_or(specifier);
         specifier.starts_with("node:") || (NODE_MODULES.contains(&root) && !self.names.contains(root))
+    }
+
+    /// True for a package when no file or directory has the name of one of its parts,
+    /// and none of the repository is called so.
+    fn lacks_package(&self, specifier: &str) -> bool {
+        let ends = specifier.match_indices('/').map(|(at, _)| at).chain([specifier.len()]);
+        !specifier.starts_with(['.', '/'])
+            && !specifier.split('/').any(|part| self.names.contains(part))
+            && !ends.into_iter().any(|end| self.packages.contains(&specifier[..end]))
     }
 }
 

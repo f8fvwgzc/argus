@@ -30,6 +30,8 @@ pub(crate) struct CallSyntax {
     pub hash: bool,
     /// `ns/f` (Clojure).
     pub slash: bool,
+    /// `open()?.load()` (Rust): `load` is called on what the question mark takes out.
+    pub tries: bool,
 }
 
 /// What a name written before a definition's own name is: `Cart:total` (Lua),
@@ -77,6 +79,7 @@ const PLAIN: CallSyntax = CallSyntax {
     message: false,
     hash: false,
     slash: false,
+    tries: false,
 };
 const COLON: CallSyntax = CallSyntax { colon: true, ..PLAIN };
 
@@ -122,14 +125,17 @@ const fn with_crate(
 }
 
 pub(crate) static GRAMMARS: [Grammar; 33] = [
-    with_crate(
-        lang::RUST,
-        &["rs"],
-        tree_sitter_rust::LANGUAGE,
-        include_str!("../../queries/rust.scm"),
-        tree_sitter_rust::TAGS_QUERY,
-        "//",
-    ),
+    Grammar {
+        calls: CallSyntax { tries: true, ..PLAIN },
+        ..with_crate(
+            lang::RUST,
+            &["rs"],
+            tree_sitter_rust::LANGUAGE,
+            include_str!("../../queries/rust.scm"),
+            tree_sitter_rust::TAGS_QUERY,
+            "//",
+        )
+    },
     with_crate(
         lang::GO,
         &["go"],

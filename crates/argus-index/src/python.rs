@@ -168,8 +168,10 @@ pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Re
     visit(root, &mut ctx, &scope);
     routers::tell_prefixes(&module_id, &mut ctx);
     ctx.out.schema = schema::read(root, &ctx);
-    let meanings = names::python::meanings(root, src, ctx.asks.iter().map(|a| a.at));
+    let meanings = names::python::meanings(root, src, &ctx.asks);
+    let types = meanings.type_facts(path, &ctx.asks, &ctx.defined);
     names::tell(path, ctx.asks, &meanings, &ctx.defined, &mut ctx.out);
+    ctx.out.facts.extend(types);
     unique_ids(&mut ctx.out);
     Ok(ctx.out)
 }
@@ -529,23 +531,34 @@ fn decorator_expr(decorator: Node) -> Option<Node> {
 /// The name that an expression starts with: `load` in `load()`, `util` in
 /// `util.slug()` and in `util.Repo().save()`.
 fn first_name(expr: Node) -> Option<Node> {
+    first_in(expr).map(|(name, _)| name)
+}
+
+/// [`first_name`], and whether it is called itself there.
+fn first_in(expr: Node) -> Option<(Node, bool)> {
     let mut root = expr;
+    let mut called = false;
     while let Some(inner) = match root.kind() {
         "attribute" => root.child_by_field_name("object"),
         "call" => root.child_by_field_name("function"),
         _ => None,
     } {
+        called = root.kind() == "call";
         root = inner;
     }
-    (root.kind() == "identifier").then_some(root)
+    (root.kind() == "identifier").then_some((root, called))
 }
 
 impl Ctx<'_> {
     /// Asks what the name in front of the call of `callee` means there. `owner`
     /// and `line` are those of the call.
     fn ask(&mut self, callee: Node, owner: &str, line: i64) {
-        if let Some(name) = first_name(callee) {
-            let used = if name == callee { Use::Called } else { Use::Receiver };
+        if let Some((name, called)) = first_in(callee) {
+            let used = if name == callee {
+                Use::Called
+            } else {
+                Use::Receiver { typed: !called }
+            };
             self.asks.push(Ask::new(name, self.src, owner, line, used));
         }
     }

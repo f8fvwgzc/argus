@@ -2,7 +2,8 @@
 //! read through a grammar and a tags query) and resolves each language on its
 //! own: symbols with their kinds and line ranges, a bare call and a member call
 //! with its receiver, a call to a function of the same file that is `static`,
-//! and a call into another file of the same language that is `inferred`.
+//! and a call into another file of the same language that is `inferred`, or static
+//! where the file says which package or namespace it names.
 
 use argus_core::{fact, kind, method, EdgeRec, EdgeType, ParsedFile, ResolveInput, Resolved, SymbolRec};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +35,13 @@ const M: &str = kind::METHOD;
 const I: &str = kind::INTERFACE;
 const MOD: &str = kind::MODULE;
 const T: &str = kind::TYPE;
+
+/// The languages whose package and import lines are read.
+const WITH_PACKAGES: [&str; 4] = ["csharp", "go", "java", "kotlin"];
+
+/// Of these, the ones whose call into another file is made on a class or, in Go, is
+/// one inside a package.
+const SAYS_WHICH: [&str; 3] = ["csharp", "go", "java"];
 
 const CASES: &[Case] = &[
     Case {
@@ -664,7 +672,8 @@ fn symbols_have_their_kind_and_lines() {
                 module.qualified_name,
                 file.path.rsplit_once('.').unwrap().0.replace('/', ".")
             );
-            assert!(p.imports.is_empty(), "{}: no import sites", file.path);
+            let is_read = WITH_PACKAGES.contains(&case.lang);
+            assert!(is_read || p.imports.is_empty(), "{}: no import sites", file.path);
         }
     }
 }
@@ -721,7 +730,7 @@ fn calls_have_their_receiver() {
 }
 
 #[test]
-fn a_same_file_call_is_static_and_a_call_into_another_file_is_inferred() {
+fn a_same_file_call_is_static_and_a_call_into_another_file_is_what_the_source_says() {
     let parsed = parsed();
     for case in CASES {
         let (input, res) = resolve(&parsed[case.lang]);
@@ -735,7 +744,11 @@ fn a_same_file_call_is_static_and_a_call_into_another_file_is_inferred() {
         );
         let (from, to) = case.other_file;
         let e = call_edge(&res, &input, from, to);
-        assert_eq!(e.method, method::INFERRED, "{}: {from} -> {to}", case.lang);
+        let how = match SAYS_WHICH.contains(&case.lang) {
+            true => method::STATIC,
+            false => method::INFERRED,
+        };
+        assert_eq!(e.method, how, "{}: {from} -> {to}", case.lang);
         if let Some((from, to)) = case.own_member {
             let e = call_edge(&res, &input, from, to);
             assert_eq!(
@@ -745,8 +758,9 @@ fn a_same_file_call_is_static_and_a_call_into_another_file_is_inferred() {
                 case.lang
             );
         }
-        // Nothing crosses files as static: these languages have no import sites.
-        for e in res.edges.iter().filter(|e| e.method == method::STATIC) {
+        // Nothing crosses files as static where there are no import sites.
+        let is_read = WITH_PACKAGES.contains(&case.lang);
+        for e in res.edges.iter().filter(|e| e.method == method::STATIC && !is_read) {
             let file = |id: &str| input.symbols.iter().find(|s| s.id == id).map(|s| s.file_path.clone());
             assert_eq!(file(&e.from), file(&e.to), "{}: {e:?}", case.lang);
         }

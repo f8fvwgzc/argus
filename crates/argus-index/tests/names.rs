@@ -681,7 +681,7 @@ fn go_a_bare_name_means_the_same_package() {
         ),
         ("shop/tax/tax.go", "package tax\n\nfunc pick(n int) int { return n }\n"),
     ]);
-    assert_eq!(g.calls("shop.cart.cart.Total"), ["inferred shop.cart.money.round"]);
+    assert_eq!(g.calls("shop.cart.cart.Total"), ["static shop.cart.money.round"]);
     assert_eq!(g.calls("shop.cart.cart.Other"), [""; 0]);
 }
 

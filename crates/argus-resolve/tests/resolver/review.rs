@@ -128,9 +128,10 @@ fn a_name_the_import_target_lacks_is_only_a_name_match() {
     r.call(&main, "", "helper", 3);
     r.call(&main, "Repo()", "save_all", 4);
     let res = run(&r);
-    // `b` defines neither: the only symbols of that name are found by name alone.
+    // `b` has no `helper`: the only one there is is found by its name alone.
     expect(&res, EdgeType::Calls, &main, &helper, "inferred", 0.50);
-    expect(&res, EdgeType::Calls, &main, &save, "inferred", 0.40);
+    // It has the class, and that has no `save_all`: the one of `Store` is not meant.
+    assert!(edge(&res, EdgeType::Calls, &main, &save).is_none());
     assert_eq!(res.stats.get(EdgeType::Calls, "static"), 0);
 }
 

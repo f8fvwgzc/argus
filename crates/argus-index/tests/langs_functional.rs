@@ -1135,7 +1135,8 @@ fn solidity_contracts_members_and_calls() {
     w.expect_call(&mv, &format!("{t}._debit"), method::STATIC, 0.95);
     w.expect_call(&mv, &format!("{t}.credit"), method::STATIC, 0.95);
     w.expect_call(&mv, "contracts.Token.helper", method::STATIC, 0.95);
-    w.expect_call(&mv, "contracts.Fees.Fees.compute", method::INFERRED, 0.40);
+    // The one contract of that name in the repository.
+    w.expect_call(&mv, "contracts.Fees.Fees.compute", method::INFERRED, 0.60);
 }
 
 /// Library functions (`SafeMath.add`, `Strings.toString`, ...) are the

@@ -2,25 +2,26 @@
 //! holds the `var`s of all its blocks, and members of classes and objects are
 //! never reached by a bare name. Types bind no value and are left out.
 
-use super::{children, Bindings, Bound, Frame, Given, Made, Meanings, Part, Scopes};
+mod types;
+
+use super::types::{Event, Source};
+use super::{children, Ask, Bindings, Bound, Frame, Given, Made, Meanings, Part, Scopes, This};
 use crate::typescript::{is_class_value, is_function_value, loads_module, unwrap};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-pub(crate) fn meanings(root: Node, src: &[u8], wanted: impl Iterator<Item = usize>) -> Meanings {
-    let mut scopes = Scopes::new(src, wanted, origin);
+/// `typed` for TypeScript, whose compiler checks the types that are written.
+pub(crate) fn meanings(root: Node, src: &[u8], asks: &[Ask], typed: bool) -> Meanings {
+    let mut scopes = Scopes::with_types(src, asks, origin, &types::READER, typed);
     let mut found = Bindings::default();
     variables_of_function(root, &scopes, &mut found);
     declarations(root, &scopes, &mut found);
-    scopes.within(frame(found), |s| walk_children(root, s));
+    let module = Frame {
+        this: This::Nothing,
+        ..found.frame()
+    };
+    scopes.within(module, |s| walk_children(root, s));
     scopes.finish()
-}
-
-fn frame<'s, 't>(found: Bindings<'s, 't>) -> Frame<'s, 't> {
-    Frame {
-        names: found.settle(),
-        ..Frame::default()
-    }
 }
 
 fn walk_children<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
@@ -31,67 +32,126 @@ fn walk_children<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
     });
 }
 
+/// Each kind of scope has a function of its own, so that this one, which calls itself
+/// for every level of the tree, stays small.
 fn walk<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
-    let mut found = Bindings::default();
     match node.kind() {
         "identifier" => scopes.see(node),
-        // `patch(other)` with `load = other` in it: the function `load` of the
-        // file is not always the one that is called.
         "assignment_expression" => {
-            if let Some(left) = node.child_by_field_name("left") {
-                let mut names = Bindings::default();
-                pattern(left, scopes, node.child_by_field_name("right"), &mut names);
-                for (name, _) in names.all {
-                    let bound = scopes.lookup(name, scopes.frames.len());
-                    scopes
-                        .replaced
-                        .extend(bound.and_then(|(_, b)| b.node()).map(|n| n.id()));
-                }
-            }
+            assignment(node, scopes);
             walk_children(node, scopes);
         }
-        "function_declaration"
-        | "generator_function_declaration"
-        | "function_expression"
-        | "generator_function"
-        | "arrow_function"
-        | "method_definition" => {
-            // The name of a function expression is known only inside of it.
-            let own = node.child_by_field_name("name").filter(|_| is_function_value(node));
-            if let Some(own) = own {
-                found.add(scopes.text(own), Bound::Function(node));
-            }
-            scopes.within(frame(found), |s| {
-                let inside = frame(of_function(node, s));
-                s.within(inside, |s| walk_children(node, s));
-            });
+        "function_declaration" | "generator_function_declaration" | "function_expression" | "generator_function" => {
+            function(node, This::Nothing, scopes)
         }
-        "class" => {
-            if let Some(own) = node.child_by_field_name("name") {
-                found.add(scopes.text(own), Bound::Class(node));
-            }
-            scopes.within(frame(found), |s| walk_children(node, s));
-        }
-        "statement_block" | "switch_body" | "class_static_block" | "for_statement" => {
-            declarations(node, scopes, &mut found);
-            scopes.within(frame(found), |s| walk_children(node, s));
-        }
-        "for_in_statement" => {
-            if node.child_by_field_name("kind").is_some_and(|k| k.kind() != "var") {
-                if let Some(left) = node.child_by_field_name("left") {
-                    pattern(left, scopes, None, &mut found);
+        "arrow_function" | "method_definition" => function(node, This::Around, scopes),
+        "object" => scopes.deeper(|s| {
+            for member in children(node) {
+                // There, `this` can be anything.
+                match member.kind() {
+                    "method_definition" => s.deeper(|s| function(member, This::Nothing, s)),
+                    _ => walk(member, s),
                 }
             }
-            scopes.within(frame(found), |s| walk_children(node, s));
+        }),
+        "class" | "class_declaration" | "abstract_class_declaration" => class(node, scopes),
+        "interface_declaration" | "type_alias_declaration" => shape(node, scopes),
+        "statement_block" | "switch_body" | "class_static_block" | "for_statement" => {
+            block(node, scopes, |found, s| declarations(node, s, found))
         }
-        "catch_clause" => {
-            if let Some(error) = node.child_by_field_name("parameter") {
-                pattern(error, scopes, None, &mut found);
+        "for_in_statement" => block(node, scopes, |found, s| {
+            if node.child_by_field_name("kind").is_some_and(|k| k.kind() != "var") {
+                if let Some(left) = node.child_by_field_name("left") {
+                    pattern(left, s, None, types::each(node), found);
+                }
             }
-            scopes.within(frame(found), |s| walk_children(node, s));
-        }
+        }),
+        "catch_clause" => block(node, scopes, |found, s| {
+            if let Some(error) = node.child_by_field_name("parameter") {
+                pattern(error, s, None, Source::Unknown, found);
+            }
+        }),
         _ => walk_children(node, scopes),
     }
+}
+
+/// `patch(other)` with `load = other` in it: the function `load` of the file is not
+/// always the one that is called.
+fn assignment<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
+    let Some(left) = node.child_by_field_name("left") else {
+        return;
+    };
+    let mut names = Bindings::default();
+    let right = node.child_by_field_name("right");
+    let from = right.map_or(Source::Unknown, Source::Value);
+    pattern(left, scopes, right, from, &mut names);
+    for (name, _) in names.all {
+        let bound = scopes.lookup(name, scopes.frames.len());
+        scopes
+            .replaced
+            .extend(bound.and_then(|(_, b)| b.node()).map(|n| n.id()));
+    }
+    for (name, event) in names.events {
+        scopes.set_outside(name, event);
+    }
+    types::field_of_this(left, right, scopes);
+}
+
+fn function<'t>(node: Node<'t>, this: This, scopes: &mut Scopes<'_, 't>) {
+    // The name of a function expression is known only inside of it.
+    let mut found = Bindings::default();
+    if let Some(own) = node.child_by_field_name("name").filter(|_| is_function_value(node)) {
+        found.add(scopes.text(own), Bound::Function(node));
+    }
+    let own = Frame {
+        types: types::parameters(node, scopes),
+        ..found.frame()
+    };
+    scopes.within(own, |s| {
+        types::returns(node, s);
+        let inside = Frame {
+            this,
+            ..of_function(node, s).frame()
+        };
+        s.within(inside, |s| walk_children(node, s));
+    });
+}
+
+fn class<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
+    let mut found = Bindings::default();
+    if let Some(own) = node.child_by_field_name("name").filter(|_| node.kind() == "class") {
+        found.add(scopes.text(own), Bound::Class(node));
+    }
+    let inside = Frame {
+        this: This::Of(node.id()),
+        types: types::parameters(node, scopes),
+        ..found.frame()
+    };
+    scopes.within(inside, |s| {
+        types::class(node, s);
+        walk_children(node, s)
+    });
+}
+
+/// An interface, or the alias of a type.
+fn shape<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
+    let inside = Frame {
+        this: This::Of(node.id()),
+        types: types::parameters(node, scopes),
+        ..Frame::default()
+    };
+    scopes.within(inside, |s| types::shape(node, s));
+}
+
+/// A scope with the names that `bind` finds.
+fn block<'s, 't>(
+    node: Node<'t>,
+    scopes: &mut Scopes<'s, 't>,
+    bind: impl FnOnce(&mut Bindings<'s, 't>, &Scopes<'s, 't>),
+) {
+    let mut found = Bindings::default();
+    bind(&mut found, scopes);
+    scopes.within(found.frame(), |s| walk_children(node, s));
 }
 
 /// What a function binds outside of its blocks: its parameters and its `var`s.
@@ -99,10 +159,11 @@ fn of_function<'s, 't>(node: Node<'t>, scopes: &Scopes<'s, 't>) -> Bindings<'s, 
     let mut found = Bindings::default();
     // `x => x()` has a parameter without a list.
     if let Some(only) = node.child_by_field_name("parameter") {
-        pattern(only, scopes, None, &mut found);
+        pattern(only, scopes, None, Source::Unknown, &mut found);
     }
     for p in node.child_by_field_name("parameters").map(children).unwrap_or_default() {
-        pattern(p.child_by_field_name("pattern").unwrap_or(p), scopes, None, &mut found);
+        let target = p.child_by_field_name("pattern").unwrap_or(p);
+        pattern(target, scopes, None, types::of_parameter(p), &mut found);
     }
     if let Some(body) = node.child_by_field_name("body") {
         variables_of_function(body, scopes, &mut found);
@@ -126,6 +187,11 @@ fn declarations<'s, 't>(block: Node<'t>, scopes: &Scopes<'s, 't>, found: &mut Bi
                 }
             }
             "import_statement" => imports(statement, scopes, found),
+            "interface_declaration" | "type_alias_declaration" => {
+                if let Some(name) = statement.child_by_field_name("name") {
+                    found.types.push((scopes.text(name), statement));
+                }
+            }
             // The declaration is inside of these.
             "export_statement" | "ambient_declaration" | "switch_case" | "switch_default" => {
                 declarations(statement, scopes, found)
@@ -170,7 +236,7 @@ fn variables_of_function<'s, 't>(body: Node<'t>, scopes: &Scopes<'s, 't>, found:
             "variable_declaration" => variables(n, scopes, found),
             "for_in_statement" if n.child_by_field_name("kind").is_some_and(|k| k.kind() == "var") => {
                 if let Some(left) = n.child_by_field_name("left") {
-                    pattern(left, scopes, None, found);
+                    pattern(left, scopes, None, types::each(n), found);
                 }
             }
             _ => {}
@@ -191,7 +257,8 @@ fn variables<'s, 't>(declaration: Node<'t>, scopes: &Scopes<'s, 't>, found: &mut
             value = v.child_by_field_name("right").map(unwrap);
         }
         let mut names = Bindings::default();
-        pattern(name, scopes, value, &mut names);
+        pattern(name, scopes, value, types::of_declarator(declarator), &mut names);
+        found.events.append(&mut names.events);
         let whole = name.kind() == "identifier";
         for (local, bound) in names.all {
             let bound = match value {
@@ -208,8 +275,14 @@ fn variables<'s, 't>(declaration: Node<'t>, scopes: &Scopes<'s, 't>, found: &mut
 }
 
 /// Every name a parameter or the left side of an assignment binds. `a.b` and
-/// `a[0]` bind nothing. `value` is what is assigned to it.
-fn pattern<'s, 't>(target: Node<'t>, scopes: &Scopes<'s, 't>, value: Option<Node<'t>>, found: &mut Bindings<'s, 't>) {
+/// `a[0]` bind nothing. `value` is what is assigned to it, and `from` says its type.
+fn pattern<'s, 't>(
+    target: Node<'t>,
+    scopes: &Scopes<'s, 't>,
+    value: Option<Node<'t>>,
+    from: Source<'t>,
+    found: &mut Bindings<'s, 't>,
+) {
     // A pattern inside a pattern takes no part of the value that can be named here.
     let mut stack = vec![(target, Some(Part::Whole))];
     let mut names = Vec::new();
@@ -241,6 +314,13 @@ fn pattern<'s, 't>(target: Node<'t>, scopes: &Scopes<'s, 't>, value: Option<Node
     }
     let wrapped = value.map(|v| mentioned(v, &names, scopes)).unwrap_or_default();
     for (n, name, part) in names {
+        let event = Event {
+            source: from,
+            part,
+            at: n.start_byte(),
+            reach: None,
+        };
+        found.events.push((name, event));
         if wrapped.contains(name) {
             found.keep.push(name);
             continue;

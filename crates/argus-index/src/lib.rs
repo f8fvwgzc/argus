@@ -13,9 +13,12 @@ mod document;
 pub mod facts;
 mod generic;
 pub mod git;
+mod jvm_types;
 mod names;
+mod packages;
 mod prisma;
 mod python;
+mod receivers;
 mod run;
 mod sites;
 mod stacks;
@@ -36,7 +39,7 @@ use std::path::{Path, PathBuf};
 /// Counts the changes of what this crate takes out of a file. Raise it with every
 /// one: an unchanged file is not read again, so a graph stored by an older Argus
 /// keeps its old calls and facts until somebody sees that this number is another.
-pub const RULES: u32 = 12;
+pub const RULES: u32 = 21;
 
 /// A source file found by [`scan`].
 #[derive(Debug, Clone, PartialEq)]

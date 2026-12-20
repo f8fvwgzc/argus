@@ -14,3 +14,8 @@
 
 (call_expression . (identifier) @name) @reference.call
 (call_expression . (navigation_expression (_) (identifier) @name .)) @reference.call
+
+; What a class extends and implements.
+(delegation_specifier (user_type) @name) @reference.base
+(delegation_specifier (constructor_invocation (user_type) @name)) @reference.base
+(delegation_specifier (explicit_delegation (user_type) @name)) @reference.base

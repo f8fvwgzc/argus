@@ -94,18 +94,22 @@ fn resolve_input_is_everything_that_was_staged() {
     files.sort_by(|a, b| a.path.cmp(&b.path));
     assert_eq!(input.files, files);
 
-    // Bodies are not loaded; everything else is.
+    // Bodies are only loaded of interfaces and of names for types; everything else is.
     let mut symbols: Vec<SymbolRec> = fx
         .files
         .iter()
         .flat_map(|p| p.symbols.iter().cloned())
-        .map(|s| SymbolRec {
-            body: String::new(),
-            ..s
+        .map(|s| match [kind::INTERFACE, kind::TYPE].contains(&s.kind.as_str()) {
+            true => s,
+            false => SymbolRec {
+                body: String::new(),
+                ..s
+            },
         })
         .collect();
     symbols.sort_by(|a, b| (&a.file_path, a.start_line, &a.id).cmp(&(&b.file_path, b.start_line, &b.id)));
     assert_eq!(input.symbols, symbols);
+    assert!(symbols.iter().any(|s| !s.body.is_empty()) && symbols.iter().any(|s| s.body.is_empty()));
 
     let mut calls: Vec<_> = fx.files.iter().flat_map(|p| p.calls.iter().cloned()).collect();
     calls.sort_by(|a, b| (&a.file_path, a.line, &a.id).cmp(&(&b.file_path, b.line, &b.id)));
@@ -134,6 +138,34 @@ fn resolve_input_is_everything_that_was_staged() {
     assert_eq!(again.symbols, input.symbols);
     assert_eq!(again.calls, input.calls);
     assert_eq!(again.schema, input.schema);
+}
+
+/// How a crate and a package are called is only written in the text of a section.
+#[test]
+fn the_names_of_crates_and_packages_are_given_to_the_resolver() {
+    let (_dir, store) = open();
+    let sections = [
+        ("core/Cargo.toml", "package", true),
+        ("core/Cargo.toml", "dependencies", false),
+        ("sdk/package.json", "name", true),
+        ("sdk/package.json", "scripts", false),
+        ("sdk/other.json", "name", false),
+    ];
+    for path in ["core/Cargo.toml", "sdk/package.json", "sdk/other.json"] {
+        let f = file(path, "core", "");
+        let of_file = sections.iter().filter(|(p, _, _)| *p == path);
+        let symbols = of_file.map(|(_, name, _)| SymbolRec {
+            body: format!("the text of {name}"),
+            ..sym(&f, &format!("{path}.{name}"), kind::SECTION, 1, 2)
+        });
+        let symbols = symbols.collect();
+        store.insert_parsed(&parsed(f, symbols), COMMIT, NOW).unwrap();
+    }
+    let input = store.load_resolve_input().unwrap();
+    for (path, name, is_given) in sections {
+        let found = input.symbols.iter().find(|s| s.file_path == path && s.name == name);
+        assert_eq!(!found.unwrap().body.is_empty(), is_given, "{path} {name}");
+    }
 }
 
 /// The statements of a file build on each other, so they come back in the order

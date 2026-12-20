@@ -635,7 +635,7 @@ fn named(op: &SchemaOp) -> String {
 }
 
 /// The table a statement names.
-fn table_of(op: &mut SchemaOp) -> Option<&mut String> {
+pub(super) fn table_of(op: &mut SchemaOp) -> Option<&mut String> {
     match op {
         SchemaOp::DropTable { table }
         | SchemaOp::RenameTable { table, .. }

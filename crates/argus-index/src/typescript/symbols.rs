@@ -323,7 +323,8 @@ fn declared_method(signature: Node, ctx: &mut Ctx, scope: &Scope) {
         return;
     };
     let written = ctx.signature(signature.start_byte(), signature.end_byte());
-    ctx.symbol(scope, &name, kind::METHOD, Extent::of(signature), written, false);
+    let (id, _) = ctx.symbol(scope, &name, kind::METHOD, Extent::of(signature), written, false);
+    ctx.defined.insert(signature.id(), id);
 }
 
 /// The method signatures in the body of an interface or an object type, as
@@ -367,6 +368,7 @@ pub(super) fn interface(decl: Node, outer: Node, ctx: &mut Ctx, scope: &Scope) -
     let body = decl.child_by_field_name("body");
     let signature = ctx.signature(decl.start_byte(), body.map_or(decl.end_byte(), |b| b.start_byte()));
     let (id, qn) = ctx.symbol(scope, &name, kind::INTERFACE, Extent::of(outer), signature, false);
+    ctx.defined.insert(decl.id(), id.clone());
     for clause in children_of_kind(decl, "extends_type_clause") {
         let mut c = clause.walk();
         let bases: Vec<Node> = clause.children_by_field_name("type", &mut c).collect();
@@ -385,6 +387,7 @@ pub(super) fn type_alias(decl: Node, outer: Node, ctx: &mut Ctx, scope: &Scope) 
     let name = text(decl.child_by_field_name("name")?, ctx.src).to_string();
     let signature = ctx.signature(decl.start_byte(), decl.end_byte());
     let (id, qn) = ctx.symbol(scope, &name, kind::TYPE, Extent::of(outer), signature, false);
+    ctx.defined.insert(decl.id(), id.clone());
     if let Some(shape) = decl.child_by_field_name("value").filter(|v| v.kind() == "object_type") {
         declared_methods(shape, &qn, ctx, scope);
     }

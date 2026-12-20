@@ -732,9 +732,28 @@ fn tell_router(way: &Home, key: &str, at: Node, ctx: &mut Ctx, scope: &Scope) {
     let is_imported = !ctx.given(at).is_variable(&router.1, at.start_byte());
     let is_in_doubt = router.0 != 0 || ctx.routers.are_several || scope.locals.is_some() || is_imported;
     if is_in_doubt || !is_served {
-        let name = written(router, ctx.given(at));
+        let name = match imported_under(router, at, ctx) {
+            Some(original) => original,
+            None => written(router, ctx.given(at)),
+        };
         ctx.fact(scope.owner_id, fact::API_ROUTER, &name, key, lines(at), is_served);
     }
+}
+
+/// The router of another module that a variable of the file holds under a name of
+/// its own: `agents.router` for `router = agents.router` after `from . import agents`.
+fn imported_under(router: &Router, at: Node, ctx: &mut Ctx) -> Option<String> {
+    if router.0 != 0 || ctx.routers.own.contains_key(router) {
+        return None;
+    }
+    let value = ctx.reader(at).held(&router.1, at.start_byte())?;
+    let original = dotted(value, ctx.src).filter(|_| value.kind() == "attribute")?;
+    let module = original.split('.').next()?;
+    let binds = |i: &argus_core::ImportSite| {
+        let local = if i.alias.is_empty() { &i.name } else { &i.alias };
+        local == module
+    };
+    ctx.out.imports.iter().any(binds).then_some(original)
 }
 
 /// A router as the key of a fact tells it.

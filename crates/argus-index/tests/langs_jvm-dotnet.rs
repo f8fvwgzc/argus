@@ -181,7 +181,7 @@ impl Repo {
         self.call_edges().find(|e| e.from == *from && e.to == to)
     }
 
-    /// No import sites in these languages: a static edge never leaves its file,
+    /// No import sites in most of these languages: a static edge never leaves its file,
     /// and every edge into another file was matched by name.
     fn expect_static_stays_in_its_file(&self) {
         let file = |id: &str| {
@@ -447,19 +447,23 @@ fn java_resolution_keeps_provenance() {
         method::STATIC,
         Some(0.95),
     );
-    // Into another file: by name only.
-    r.expect_edge("shop.Order.Order.pay", "shop.Payment.Payment", method::INFERRED, None);
+    // Into another file: the package says which class is meant.
+    r.expect_edge(
+        "shop.Order.Order.pay",
+        "shop.Payment.Payment",
+        method::STATIC,
+        Some(0.9),
+    );
     r.expect_edge(
         "shop.Order.Order.pay",
         "shop.Payment.Payment.charge",
-        method::INFERRED,
-        None,
+        method::STATIC,
+        Some(0.9),
     );
     let settle = r
         .unresolved("shop.Order.Order.pay", "settle")
         .expect("settle: two candidates");
     assert_eq!((settle.method.as_str(), settle.confidence), (method::UNRESOLVED, 0.0));
-    r.expect_static_stays_in_its_file();
 }
 
 // ---------------------------------------------------------------------------
@@ -582,14 +586,14 @@ fn kotlin_calls_resolve_with_provenance() {
     r.expect_edge("shop.Shop.checkout", "shop.Shop.applyTax", method::STATIC, Some(0.95));
     r.expect_edge("shop.Shop.größe", "shop.Shop.checkout", method::STATIC, Some(0.95));
     r.expect_edge("shop.Shop.größe", "shop.Shop.Cart", method::STATIC, Some(0.95));
-    // A receiver whose type is unknown is matched by name.
+    // The parameter is a `Cart`.
     r.expect_edge(
         "shop.Shop.checkout",
         "shop.Shop.Cart.discounted",
-        method::INFERRED,
-        None,
+        method::STATIC,
+        Some(0.95),
     );
-    r.expect_edge("shop.Shop.checkout", "shop.Shop.Cart.total", method::INFERRED, None);
+    r.expect_edge("shop.Shop.checkout", "shop.Shop.Cart.total", method::STATIC, Some(0.95));
     r.expect_edge("shop.Shop.checkout", "shop.Money.formatMoney", method::INFERRED, None);
     // A local lambda is no symbol.
     assert!(r.call_edges().all(|e| r.qn(&e.to) != "fmt"));
@@ -898,22 +902,21 @@ fn csharp_calls_resolve_with_provenance() {
     r.expect_edge(
         &cs("Biller.SaveAsync"),
         "Billing.Formats.Shop.Billing.Formats.FormatMoney",
-        method::INFERRED,
-        None,
+        method::STATIC,
+        Some(0.9),
     );
     r.expect_edge(
         &cs("Biller.SaveAsync"),
         "Billing.Formats.Shop.Billing.Ledger",
-        method::INFERRED,
-        None,
+        method::STATIC,
+        Some(0.9),
     );
     r.expect_edge(
         &cs("Biller.SaveAsync"),
         "Billing.Formats.Shop.Billing.Ledger.Post",
-        method::INFERRED,
-        None,
+        method::STATIC,
+        Some(0.9),
     );
-    r.expect_static_stays_in_its_file();
 }
 
 /// `namespace Shop.Scoped;` (C# 10, the default in new projects) scopes the
@@ -1985,14 +1988,16 @@ fn concrete_methods_of_interfaces_traits_and_protocol_extensions_are_call_target
 /// the other half of a C# `partial class`, or the type's declaration seen from
 /// a Swift extension file. The source does not say which file, so it is a
 /// match by name: `inferred` with one candidate. It is not dropped as external
-/// while `this.helper()` is matched.
+/// while `this.helper()` is matched. Where the package or the namespace is read,
+/// the source says which class it is.
 #[test]
-fn a_bare_call_to_a_member_defined_in_another_file_is_matched_by_name() {
-    let check = |files: &'static [(&'static str, &'static str)], from: &'static str, to: &'static str| {
+fn a_bare_call_to_a_member_defined_in_another_file_is_matched() {
+    type Files = &'static [(&'static str, &'static str)];
+    let check = |files: Files, from: &'static str, to: &'static str, how: &'static str| {
         move || -> Result<(), String> {
             let r = Repo::new(files);
             match r.edge(from, to) {
-                Some(e) if e.method == method::INFERRED => Ok(()),
+                Some(e) if e.method == how => Ok(()),
                 Some(e) => Err(format!("{from} -> {to} is {}", e.method)),
                 None => Err(format!("no edge {from} -> {to}")),
             }
@@ -2008,6 +2013,7 @@ fn a_bare_call_to_a_member_defined_in_another_file_is_matched_by_name() {
         ],
         "j.Child.Child.run",
         "j.Base.Base.helper",
+        method::STATIC,
     );
     let kotlin = check(
         &[
@@ -2019,6 +2025,7 @@ fn a_bare_call_to_a_member_defined_in_another_file_is_matched_by_name() {
         ],
         "k.Child.Child.run",
         "k.Base.Base.helper",
+        method::STATIC,
     );
     let csharp = check(
         &[
@@ -2033,6 +2040,7 @@ fn a_bare_call_to_a_member_defined_in_another_file_is_matched_by_name() {
         ],
         "c.Cart.Cart.Total",
         "c.Cart.Items.Cart.Subtotal",
+        method::STATIC,
     );
     let swift = check(
         &[
@@ -2044,6 +2052,7 @@ fn a_bare_call_to_a_member_defined_in_another_file_is_matched_by_name() {
         ],
         "s.Cart+Total.Cart.total",
         "s.Cart.Cart.subtotal",
+        method::INFERRED,
     );
     each_case(&[
         ("java", &java),

@@ -143,9 +143,13 @@ pub(super) fn verb(name: &str) -> Option<&'static str> {
     })
 }
 
+/// What an app calls on its pipeline to register routes.
+const STARTS_ROUTES: &[&str] = &["UseEndpoints", "UseMvc", "UseMvcWithDefaultRoute"];
+
 /// What the framework itself puts on a builder: no method of this project.
 const FRAMEWORK_MAPS: &[&str] = &[
     "MapAreaControllerRoute",
+    "MapAreaRoute",
     "MapBananaCakePop",
     "MapBlazorHub",
     "MapCarter",
@@ -164,13 +168,16 @@ const FRAMEWORK_MAPS: &[&str] = &[
     "MapIdentityApi",
     "MapMcp",
     "MapMetrics",
+    "MapODataServiceRoute",
     "MapOpenApi",
     "MapPrometheusScrapingEndpoint",
     "MapRazorComponents",
     "MapRazorPages",
     "MapReverseProxy",
+    "MapRoute",
     "MapScalarApiReference",
     "MapShortCircuit",
+    "MapSpaFallbackRoute",
     "MapStaticAssets",
     "MapSwagger",
     "MapWhen",
@@ -221,7 +228,9 @@ impl<'a> Reader<'_, 'a> {
                 }
                 Role::Model => self.model_link(link),
                 Role::Routes(ref prefix) => self.route_link(&prefix.clone(), link),
-                Role::Pipeline(ref prefix) if link.name == "UseEndpoints" => self.route_link(&prefix.clone(), link),
+                Role::Pipeline(ref prefix) if STARTS_ROUTES.contains(&link.name) => {
+                    self.route_link(&prefix.clone(), link);
+                }
                 _ => {}
             }
             if self.words.routes && !matches!(role, Role::Routes(_) | Role::Pipeline(_)) {
@@ -298,11 +307,14 @@ impl<'a> Reader<'_, 'a> {
     /// One call on something that registers routes.
     fn route_link(&mut self, prefix: &Prefix, link: &Link<'a>) {
         let Some(args) = &link.args else { return };
+        if self.conventional_route(link) {
+            return;
+        }
         let handler = args.get("handler", 1).or_else(|| args.get("requestDelegate", 1));
         let pattern = args.get("pattern", 0);
         match link.name {
-            "UseEndpoints" => {
-                if let Some(lambda) = args.get("configure", 0) {
+            "UseEndpoints" | "UseMvc" => {
+                if let Some(lambda) = args.get("configure", 0).or_else(|| args.get("configureRoutes", 0)) {
                     self.handed
                         .insert(lambda.id(), vec![Var::with_role(Role::Routes(prefix.clone()))]);
                 }

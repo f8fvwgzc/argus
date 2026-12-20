@@ -19,4 +19,11 @@
 (invocation_expression function: (member_access_expression name: (identifier) @name)) @reference.call
 (invocation_expression function: (generic_name (identifier) @name)) @reference.call
 (invocation_expression function: (member_access_expression name: (generic_name (identifier) @name))) @reference.call
+; `store?.Load()`, with or without type arguments.
+(invocation_expression function: (conditional_access_expression (member_binding_expression name: (identifier) @name))) @reference.call
+(invocation_expression function: (conditional_access_expression (member_binding_expression name: (generic_name (identifier) @name)))) @reference.call
 (object_creation_expression type: (identifier) @name) @reference.call
+
+; What a class extends and implements.
+(base_list [(identifier) (qualified_name) (generic_name)] @name) @reference.base
+(base_list (primary_constructor_base_type . (_) @name)) @reference.base
