@@ -98,7 +98,7 @@ pub(super) fn belonging<'a>(
 }
 
 /// The tables that the statements name, as they are compared.
-fn tables_in(sites: &[&SchemaSite]) -> HashSet<String> {
+pub(super) fn tables_in(sites: &[&SchemaSite]) -> HashSet<String> {
     let mut names: HashSet<String> = HashSet::new();
     for site in sites {
         names.extend(table_in(&site.op).map(compared));

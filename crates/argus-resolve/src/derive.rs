@@ -70,10 +70,14 @@ fn tested_by(ix: &Index, out: &Output) -> Vec<EdgeRec> {
 /// queue B publishes to, or reads a table B writes.
 ///
 /// Every underlying edge proposes a dependency; the strongest proposal for a pair
-/// of services is the one kept.
+/// of services is the one kept. An endpoint that only a test of B exposes is none
+/// that the program of A calls.
 fn depends_on(ix: &Index, tables: &Tables, out: &Output) -> Vec<EdgeRec> {
     let symbol_service = |id: &str| ix.sym(id).map(|s| s.service.as_str()).unwrap_or("");
     let file_service = |id: &str| ix.file_by_id(id).map(|f| f.service.as_str()).unwrap_or("");
+    let is_test = |id: &str| ix.sym(id).is_some_and(|s| s.is_test);
+    let is_of_test =
+        |e: &EdgeRec| is_test(&e.from) || ix.module_of(&e.evidence_file).is_some_and(|module| module.is_test);
     let mut deps = Vec::new();
     for e in out.edges().filter(resolved) {
         let (from, to) = match e.edge_type {
@@ -93,19 +97,23 @@ fn depends_on(ix: &Index, tables: &Tables, out: &Output) -> Vec<EdgeRec> {
     for (uses, provides) in meeting_points {
         // Per shared node and providing service, the surest providing edge: a
         // weaker one of the same service could only propose a weaker dependency.
-        let mut providers: HashMap<&str, BTreeMap<&str, &EdgeRec>> = HashMap::new();
+        let mut providers: HashMap<&str, BTreeMap<(&str, bool), &EdgeRec>> = HashMap::new();
         for p in out.edges_of(provides).filter(resolved) {
+            let is_stand_in = uses == EdgeType::CallsApi && is_of_test(p);
             let surest = providers
                 .entry(&p.to)
                 .or_default()
-                .entry(symbol_service(&p.from))
+                .entry((symbol_service(&p.from), is_stand_in))
                 .or_insert(p);
             if by_strength(p, surest) == Ordering::Greater {
                 *surest = p;
             }
         }
         for u in out.edges_of(uses).filter(resolved) {
-            for (service, p) in providers.get(u.to.as_str()).into_iter().flatten() {
+            for ((service, is_stand_in), p) in providers.get(u.to.as_str()).into_iter().flatten() {
+                if *is_stand_in && !is_test(&u.from) {
+                    continue;
+                }
                 let found = dependency(symbol_service(&u.from), service, u, weaker(u, p));
                 // Of a table that no database of the repository has only the name is
                 // known. Two services that both write out `users` can each have one of

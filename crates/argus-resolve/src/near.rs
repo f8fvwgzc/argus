@@ -64,6 +64,14 @@ impl<'a, T> Near<'a, T> {
         self.note(name, &[Whose::Service(service), Whose::Any], path, thing);
     }
 
+    /// Notes that a thing is one of another service too, after it was added.
+    pub fn add_for(&mut self, name: &str, service: &'a str, path: &'a str, thing: T)
+    where
+        T: Copy,
+    {
+        self.note(name, &[Whose::Service(service)], path, thing);
+    }
+
     /// Notes that the other services share a thing, after it was added.
     pub fn share(&mut self, name: &str, path: &'a str, thing: T)
     where
@@ -137,6 +145,8 @@ mod tests {
         assert!(near.find("y", "a", "a/x.go").is_none());
         // What all share is for those that have none of their own.
         near.add("x", "db", "db/1.sql", 4);
+        near.add_for("x", "d", "db/1.sql", 4);
+        assert_eq!(found(&near, "d", "d/x.go"), Some((vec![4], true)));
         near.share("x", "db/1.sql", 4);
         assert_eq!(found(&near, "a", "db/x.go"), Some((vec![1], true)));
         assert_eq!(found(&near, "c", "a/x.go"), Some((vec![4], true)));

@@ -2,8 +2,9 @@
 //! scope its inside is visited in.
 
 use super::comments::leading_doc;
+use super::folders::declared;
 use super::scope::{member_names, Bindings};
-use super::strings::dotted;
+use super::strings::{dotted, plain_string};
 use super::{
     after_decorators, arguments, callee_name, children_of_kind, collapse, data, decorator_expr, exports_target, http,
     is_class_value, is_function_value, lines, member_name, text, unwrap, visit, visit_children, ClassInfo, Ctx,
@@ -455,9 +456,58 @@ pub(super) fn variables(decl: Node, outer: Node, ctx: &mut Ctx, scope: &Scope) {
             (Some(name), Some(value)) if value.kind() == "object" => {
                 object_members(value, &format!("{}.{name}", scope.qn), ctx, scope);
             }
+            (Some(name), Some(value)) if scope.locals.is_none() && ctx.answers_with(&name) => {
+                define_constant(value, &name, extent, sig_start, ctx, scope);
+            }
+            (None, Some(value)) if scope.locals.is_none() => {
+                // `const { GET, POST } = handlers`
+                let names: Vec<String> = declared(declarator, ctx.src)
+                    .into_iter()
+                    .filter(|name| ctx.answers_with(name))
+                    .map(str::to_string)
+                    .collect();
+                if let [only] = names.as_slice() {
+                    define_constant(value, only, extent, sig_start, ctx, scope);
+                    continue;
+                }
+                for name in names {
+                    let signature = ctx.signature(sig_start, extent.last.end_byte());
+                    ctx.symbol(scope, &name, kind::FUNCTION, extent, signature, false);
+                }
+                visit_children(declarator, ctx, scope);
+            }
             _ => visit_children(declarator, ctx, scope),
         }
     }
+}
+
+/// `const POST = withAuth(async (request) => { ... })`, where `POST` answers
+/// requests: what a wrapper returns is a function too, and the code inside is its
+/// own. Returns the symbol id.
+fn define_constant(value: Node, name: &str, extent: Extent, start: usize, ctx: &mut Ctx, scope: &Scope) -> String {
+    let body = callback_body(value).unwrap_or(extent.last.end_byte());
+    let signature = ctx.signature(start, body);
+    let (id, qn) = ctx.symbol(scope, name, kind::FUNCTION, extent, signature, false);
+    let locals = Bindings::of(value, ctx.src, scope.locals);
+    let inner = Scope {
+        qn: &qn,
+        owner_id: &id,
+        caller_id: &id,
+        locals: Some(&locals),
+        ..*scope
+    };
+    ctx.references(&[value], &inner);
+    visit(value, ctx, &inner);
+    id
+}
+
+/// Where the body of the function starts that is written as an argument of a call.
+fn callback_body(call: Node) -> Option<usize> {
+    let mut callbacks = arguments(call)
+        .into_iter()
+        .map(unwrap)
+        .filter(|a| is_function_value(*a));
+    Some(callbacks.next()?.child_by_field_name("body")?.start_byte())
 }
 
 /// Members of an object literal bound to a name: its functions are symbols
@@ -525,6 +575,8 @@ fn define_value(value: Node, fallback: &str, outer: Node, ctx: &mut Ctx, scope: 
             ctx,
             scope,
         )
+    } else if ctx.answers_with(fallback) {
+        define_constant(value, fallback, Extent::of(outer), outer.start_byte(), ctx, scope)
     } else {
         return None;
     };
@@ -578,7 +630,14 @@ pub(super) fn assignment(node: Node, ctx: &mut Ctx, scope: &Scope) {
 /// `export ...`. A re-export (`export { a } from "./b"`) is an import site and
 /// was read by the prescan.
 pub(super) fn export(node: Node, ctx: &mut Ctx, scope: &Scope) {
-    if node.child_by_field_name("source").is_some() {
+    if let Some(source) = node.child_by_field_name("source") {
+        // A file of the repository is followed to the function itself. What comes
+        // from anywhere else has no other symbol than the name it is exported by.
+        let is_followed = plain_string(source, ctx.src).is_none_or(|s| s.starts_with('.'));
+        for name in ctx.handed_on(lines(node)).into_iter().filter(|_| !is_followed) {
+            let signature = ctx.signature(node.start_byte(), node.end_byte());
+            ctx.symbol(scope, &name, kind::FUNCTION, Extent::of(node), signature, false);
+        }
         return;
     }
     let decorators = children_of_kind(node, "decorator");

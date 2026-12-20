@@ -1,20 +1,27 @@
 //! Python extraction: symbols, call sites, import sites and fact sites.
 
+mod given;
 mod objects;
+mod routers;
 mod schema;
 mod scope;
+mod sql;
 mod strings;
 
 use crate::facts::{self, fact_site, Piece, UrlShape};
 use crate::names::{self, Ask, Use};
+use crate::run::{who_runs, By};
+use crate::stacks::is_called_to_run;
 use crate::{cap_body, unique_ids};
 use anyhow::{Context, Result};
 use argus_core::{
     fact, file_id, kind, lang, stable_id, symbol_id, CallSite, FileRec, ImportSite, ParsedFile, SymbolRec,
 };
+use given::Given;
+use routers::Routers;
 use scope::{bindings_of, is_builtin, method_names, Bindings};
 use std::collections::{HashMap, HashSet};
-use strings::{dotted, expr_text, text_of};
+use strings::{dotted, text_of};
 use tree_sitter::{Node, Parser};
 
 /// Deepest syntax nesting that is followed. Real code stays far below it; the
@@ -28,8 +35,8 @@ struct Ctx<'a> {
     file_is_test: bool,
     /// Names bound at module level, and the string constants among them.
     module: Bindings<'static>,
-    /// Router and blueprint variables: name -> (URL prefix, the prefix is a literal).
-    prefixes: HashMap<String, (String, bool)>,
+    /// Its routers, and which of them is put into which.
+    routers: Routers,
     /// Variables bound to an HTTP session or client.
     http_clients: HashSet<String>,
     /// Calls that are a decorator expression, by node id.
@@ -38,7 +45,11 @@ struct Ctx<'a> {
     /// docstring), by node id.
     sql_seen: HashSet<usize>,
     /// Strings that something in this file runs as SQL, by node id.
-    running: HashSet<usize>,
+    running: HashMap<usize, By>,
+    /// Whether the file imports a package that sends SQL to a database.
+    imports_database: bool,
+    /// What the names of the file are given, once somebody has asked for one.
+    given: Option<Given>,
     /// Nodes that may still be read to find the classes of objects.
     nodes_left: usize,
     /// Names whose meaning depends on where they are written.
@@ -104,11 +115,13 @@ pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Re
             || path.contains("/tests/")
             || path.starts_with("tests/"),
         module: bindings_of(root, src, None),
-        prefixes: HashMap::new(),
+        routers: Routers::default(),
         http_clients: HashSet::new(),
         decorator_calls: HashSet::new(),
         sql_seen: HashSet::new(),
-        running: crate::run::texts_that_run(root, src),
+        running: who_runs(root, src, &is_called_to_run),
+        imports_database: false,
+        given: None,
         nodes_left: objects::MOST_NODES,
         asks: Vec::new(),
         defined: HashMap::new(),
@@ -150,6 +163,7 @@ pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Re
         locals: None,
     };
     visit(root, &mut ctx, &scope);
+    routers::tell_prefixes(&module_id, &mut ctx);
     ctx.out.schema = schema::read(root, &ctx);
     let meanings = names::python::meanings(root, src, ctx.asks.iter().map(|a| a.at));
     names::tell(path, ctx.asks, &meanings, &ctx.defined, &mut ctx.out);
@@ -215,19 +229,29 @@ fn visit(node: Node, ctx: &mut Ctx, scope: &Scope) {
             "call" => {
                 record_call(child, ctx, scope.caller_id);
                 call_facts(child, ctx, scope);
+                let is_about_routers = routers::is_about_routers(child, ctx.src)
+                    || ctx.routers.makes_one(child, ctx.src)
+                    || ctx.routers.is_given_one(child, ctx.src);
+                if is_about_routers {
+                    routers::call_facts(child, ctx, scope);
+                }
+                if sql::is_format(child, ctx.src) {
+                    sql::text_facts(child, ctx, scope);
+                }
                 visit(child, ctx, scope);
             }
             "import_statement" => record_import(child, ctx),
             "import_from_statement" => record_import_from(child, ctx),
             "expression_statement" => {
-                skip_docstring(child, ctx);
+                sql::skip_docstring(child, ctx);
+                routers::list_facts(child, ctx, scope);
                 if scope.in_class {
                     model_table(child, ctx, scope);
                 }
                 visit(child, ctx, scope);
             }
             "string" | "concatenated_string" | "binary_operator" => {
-                sql_facts(child, ctx, scope);
+                sql::text_facts(child, ctx, scope);
                 // Interpolations can hold calls.
                 visit(child, ctx, scope);
             }
@@ -583,8 +607,9 @@ impl Ctx<'_> {
         None
     }
 
-    /// Finds router prefixes and HTTP client variables anywhere in the file.
+    /// Finds routers and HTTP client variables anywhere in the file.
     fn prescan(&mut self, root: Node) {
+        let (mut of_routers, mut routes, mut aliases, mut is_web) = (Vec::new(), Vec::new(), Vec::new(), false);
         let mut stack = vec![root];
         while let Some(n) = stack.pop() {
             match n.kind() {
@@ -592,7 +617,14 @@ impl Ctx<'_> {
                     if let (Some(left), Some(right)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) {
                         self.note_binding(left, right);
                     }
+                    aliases.extend(Some(n).filter(|n| routers::is_alias(*n)));
                 }
+                "import_statement" | "import_from_statement" => {
+                    self.imports_database |= sql::is_of_database(n, self.src);
+                    is_web |= routers::is_web(n, self.src);
+                }
+                "call" if routers::is_about_routers(n, self.src) => of_routers.push(n),
+                "decorator" => routes.extend(decorator_expr(n).filter(|e| e.kind() == "call")),
                 // `with requests.Session() as s:`
                 "as_pattern" => {
                     let alias = n.child_by_field_name("alias").and_then(|a| a.named_child(0));
@@ -605,6 +637,7 @@ impl Ctx<'_> {
             let mut c = n.walk();
             stack.extend(n.named_children(&mut c));
         }
+        routers::read(&of_routers, &routes, &aliases, is_web, self);
     }
 
     fn note_binding(&mut self, target: Node, value: Node) {
@@ -616,23 +649,11 @@ impl Ctx<'_> {
             return;
         };
         let class = callee.rsplit('.').next().unwrap_or("");
-        match class {
-            "APIRouter" | "Blueprint" => {
-                let args = Args::of(value, self.src);
-                let keyword = if class == "APIRouter" { "prefix" } else { "url_prefix" };
-                let prefix = match args.keyword(keyword) {
-                    None => (String::new(), true),
-                    // A prefix this file does not spell out stays as a hole.
-                    Some(n) => self
-                        .key_of(n, None)
-                        .unwrap_or_else(|| (format!("${{{}}}", expr_text(n, self.src)), false)),
-                };
-                self.prefixes.insert(name, prefix);
-            }
-            "Session" | "session" | "Client" | "AsyncClient" | "ClientSession" => {
-                self.http_clients.insert(name);
-            }
-            _ => {}
+        if matches!(
+            class,
+            "Session" | "session" | "Client" | "AsyncClient" | "ClientSession"
+        ) {
+            self.http_clients.insert(name);
         }
     }
 
@@ -745,32 +766,6 @@ impl Ctx<'_> {
         }
     }
 
-    /// A route decorator on the symbol `def_id`. `object` is what the decorator
-    /// was called on (`app`, `router`, `bp`).
-    fn expose(&mut self, at: Node, object: Node, methods: &[String], route: Option<Node>, scope: &Scope, def_id: &str) {
-        let Some((route, route_literal)) = route.and_then(|n| self.key_of(n, scope.locals)) else {
-            return;
-        };
-        let prefix = dotted(object, self.src).and_then(|name| self.prefixes.get(&name).cloned());
-        // `@mock.patch("pkg.mod.name")` has the same shape; a route starts with a slash.
-        let is_route = route.starts_with('/') || route.starts_with("${") || (route.is_empty() && prefix.is_some());
-        if !is_route {
-            return;
-        }
-        let (prefix, prefix_literal) = prefix.unwrap_or((String::new(), true));
-        let key = facts::join_route(&prefix, &route);
-        for method in methods {
-            self.fact(
-                def_id,
-                fact::API_EXPOSE,
-                &key,
-                method,
-                lines(at),
-                route_literal && prefix_literal,
-            );
-        }
-    }
-
     /// A `reference` fact for a name passed around without being called. A
     /// builtin, or an attribute of `self` that is not a method, is no symbol.
     fn reference(&mut self, node: Node, name: &str, owner: &str, scope: &Scope) {
@@ -792,62 +787,12 @@ impl Ctx<'_> {
             // `cur.execute(GET_ORDER)`: SQL kept in a module constant is run by
             // the function that passes it on. Reached through a variable, so not literal.
             let module_constant = scope.locals.is_some_and(|l| !l.holds(&name));
-            match self.module.string(&name).filter(|_| module_constant).cloned() {
-                Some(pieces) => self.sql_pieces(&pieces, lines(arg), scope, false),
-                None => self.reference(arg, &name, scope.owner_id, scope),
+            match module_constant && self.module.string(&name).is_some() {
+                true => sql::constant_facts(arg, &name, self, scope),
+                false => self.reference(arg, &name, scope.owner_id, scope),
             }
         }
     }
-
-    /// Table facts for SQL text. `direct` is false when the text came through a
-    /// variable or nothing here runs it; a table the text itself leaves open is
-    /// not literal either.
-    fn sql_pieces(&mut self, pieces: &[Piece], at: (i64, i64), scope: &Scope, direct: bool) {
-        for r in facts::sql_refs(pieces) {
-            let (table, literal) = match r.hole {
-                None => (r.table, direct && r.known),
-                // The table name is interpolated: known only when it is a constant of this file.
-                Some(i) => {
-                    let Some(Piece::Hole(expr)) = pieces.get(i) else {
-                        continue;
-                    };
-                    let Some(table) = self.const_text(expr, scope.locals).and_then(|t| facts::table_name(&t)) else {
-                        continue;
-                    };
-                    (table, false)
-                }
-            };
-            let kind = if r.write { fact::DB_WRITE } else { fact::DB_READ };
-            self.fact(scope.owner_id, kind, &table, "", at, literal);
-        }
-    }
-}
-
-/// A string that stands alone as a statement is documentation, not a query.
-fn skip_docstring(stmt: Node, ctx: &mut Ctx) {
-    if stmt.named_child_count() != 1 {
-        return;
-    }
-    let Some(expr) = stmt
-        .named_child(0)
-        .filter(|e| matches!(e.kind(), "string" | "concatenated_string"))
-    else {
-        return;
-    };
-    if let Some(t) = text_of(expr, ctx.src) {
-        ctx.sql_seen.extend(t.nodes);
-    }
-}
-
-/// SQL in a string, an f-string or a concatenation.
-fn sql_facts(node: Node, ctx: &mut Ctx, scope: &Scope) {
-    if ctx.sql_seen.contains(&node.id()) {
-        return;
-    }
-    let Some(t) = text_of(node, ctx.src) else { return };
-    ctx.sql_seen.extend(t.nodes.iter().copied());
-    let runs = ctx.running.contains(&node.id());
-    ctx.sql_pieces(&t.pieces, lines(node), scope, runs);
 }
 
 /// Facts from one call: HTTP client calls, queue calls, and names passed as arguments.
@@ -1014,5 +959,9 @@ fn inherits(def: Node, ctx: &mut Ctx, class_id: &str) {
     }
 }
 
+#[cfg(test)]
+mod router_tests;
+#[cfg(test)]
+mod sql_tests;
 #[cfg(test)]
 mod tests;

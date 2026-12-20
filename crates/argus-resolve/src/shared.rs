@@ -15,6 +15,28 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// No folder has this name.
 pub(crate) const SHARED: &str = "/";
 
+/// The files that work with a table, or for a route or a queue.
+pub(crate) fn working_files(input: &ResolveInput) -> HashSet<&str> {
+    let is_work = |kind: &str| {
+        matches!(
+            kind,
+            fact::DB_READ
+                | fact::DB_WRITE
+                | fact::TABLE_MODEL
+                | fact::API_EXPOSE
+                | fact::API_MOUNT
+                | fact::API_DOCUMENTED
+                | fact::API_BY_FOLDER
+                | fact::QUEUE_PUBLISH
+                | fact::QUEUE_CONSUME
+        )
+    };
+    // Many a function is given something that is called `app`.
+    let working = input.facts.iter();
+    let working = working.filter(|f| is_work(&f.kind) && f.detail != fact::GIVEN);
+    working.map(|f| f.file_path.as_str()).collect()
+}
+
 /// The services that are no more than a database: something in them describes
 /// one, and they have no code but that of the migrations. That is
 ///
@@ -24,7 +46,9 @@ pub(crate) const SHARED: &str = "/";
 ///   for a route or a queue;
 /// * `env.py` of Alembic, under the same condition, and the script that fills a
 ///   new database (`prisma/seed.ts`), beside the migrations or above them.
-pub(crate) fn database_folders(input: &ResolveInput) -> HashSet<&str> {
+///
+/// `works` are the [`working_files`].
+pub(crate) fn database_folders<'a>(input: &'a ResolveInput, works: &HashSet<&str>) -> HashSet<&'a str> {
     let mut describing: HashSet<&str> = HashSet::new();
     let mut steps: HashSet<&str> = HashSet::new();
     for site in input.schema.iter().filter(|s| s.source != SchemaSource::Model) {
@@ -40,23 +64,6 @@ pub(crate) fn database_folders(input: &ResolveInput) -> HashSet<&str> {
         .filter(|s| code_kinds.contains(&s.kind.as_str()))
         .map(|s| s.file_path.as_str())
         .collect();
-    let mut works: HashSet<&str> = HashSet::new();
-    for f in &input.facts {
-        let is_work = matches!(
-            f.kind.as_str(),
-            fact::DB_READ
-                | fact::DB_WRITE
-                | fact::TABLE_MODEL
-                | fact::API_EXPOSE
-                | fact::API_MOUNT
-                | fact::API_DOCUMENTED
-                | fact::QUEUE_PUBLISH
-                | fact::QUEUE_CONSUME
-        );
-        if is_work {
-            works.insert(&f.file_path);
-        }
-    }
     let mut by_service: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for f in &input.files {
         by_service.entry(&f.service).or_default().push(&f.path);

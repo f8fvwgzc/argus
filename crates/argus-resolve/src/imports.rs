@@ -254,10 +254,11 @@ impl<'a> Imports<'a> {
     }
 
     /// Every name an import binds to one name of one file: the file it is bound
-    /// in, the file it is from, and its name there. In no particular order.
-    pub fn bound_names(&self) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> + '_ {
-        self.names.iter().filter_map(|((file, _), slot)| match slot {
-            Slot::One((from, name)) => Some((*file, *from, *name)),
+    /// in and its name there, the file it is from and its name in that one. In no
+    /// particular order.
+    pub fn bound_names(&self) -> impl Iterator<Item = [&'a str; 4]> + '_ {
+        self.names.iter().filter_map(|((file, alias), slot)| match slot {
+            Slot::One((from, name)) => Some([*file, *alias, *from, *name]),
             Slot::Ambiguous => None,
         })
     }

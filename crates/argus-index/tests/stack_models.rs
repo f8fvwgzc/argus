@@ -1919,6 +1919,39 @@ fn prose_with_the_words_of_sql_is_no_schema() {
     assert_eq!(schema("svc/app/help.py", src), Vec::<String>::new());
 }
 
+/// What is compared, printed or the message of an error makes no table. A list
+/// that nothing in the file runs can be run by another one, so it stays.
+#[test]
+fn a_statement_that_is_only_looked_at_makes_no_table() {
+    let tables = |path: &str, src: &str| -> Vec<String> {
+        let parsed = parse(path, src);
+        let named = parsed.schema.iter().filter_map(|s| match &s.op {
+            SchemaOp::CreateTable(table) => Some(table.name.clone()),
+            _ => None,
+        });
+        named.collect()
+    };
+    let python = "\
+def check(sql, cur):
+    if sql == \"CREATE TABLE seen (id integer)\" or sql.startswith(\"CREATE TABLE cut (id integer)\"):
+        print(\"CREATE TABLE shown (id integer)\")
+        raise ValueError(\"CREATE TABLE \" + \"wrong (id integer)\")
+    assert \"CREATE TABLE wanted (id integer)\" in sql
+    log.warning(f\"CREATE TABLE told (id {sql})\")
+
+STEPS = [\"CREATE TABLE books (id integer)\"]
+";
+    assert_eq!(tables("svc/app/steps.py", python), ["books"]);
+    let script = "\
+export function check(sql: string) {
+  if (sql === \"CREATE TABLE seen (id integer)\") console.log(\"CREATE TABLE shown (id integer)\");
+  throw new Error(`CREATE TABLE wrong (id integer)`);
+}
+export const STEPS = [\"CREATE TABLE books (id integer)\"];
+";
+    assert_eq!(tables("web/src/steps.ts", script), ["books"]);
+}
+
 // ---------------------------------------------------------------------------
 // Files that are broken, deep or long
 // ---------------------------------------------------------------------------

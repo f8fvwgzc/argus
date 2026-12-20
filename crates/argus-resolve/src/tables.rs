@@ -4,7 +4,7 @@
 use crate::edges::{edge, Evidence, Output, Prov};
 use crate::facts::{AMBIGUOUS, EXTERNAL};
 use crate::near::{Near, Whose, MOST_TIED};
-use crate::schema::is_aside;
+use crate::schema::{is_aside, Apart};
 use crate::symbols::Index;
 use argus_core::schema::{compared, last_part, Key, KeyKind, Schema, SchemaOp, SchemaSite, Table};
 use argus_core::{table_id, table_id_in, EdgeType, NodeLabel, NodeRec};
@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Schemas that hold what a product keeps for itself (PostgreSQL, MySQL, SQL
 /// Server, SQLite, Supabase): no table without a schema is meant by one of them.
-const SCHEMAS_OF_PRODUCTS: [&str; 8] = [
+pub(crate) const SCHEMAS_OF_PRODUCTS: [&str; 8] = [
     "auth",
     "information_schema",
     "mysql",
@@ -29,7 +29,7 @@ fn without_schema(table: &str) -> String {
 }
 
 /// The schema in a name that is written with one.
-fn schema_of(name: &str) -> Option<&str> {
+pub(crate) fn schema_of(name: &str) -> Option<&str> {
     name.rsplit_once('.').map(|(before, _)| last_part(before))
 }
 
@@ -61,6 +61,9 @@ pub(crate) struct Tables<'a> {
     ids: HashSet<String>,
     /// Schemas in which a database has a table.
     schemas: HashSet<String>,
+    /// Tables and the services that have them by nothing but their names
+    /// ([`Apart`]).
+    perhaps_of: HashSet<(usize, &'a str)>,
 }
 
 /// The table, or the tables, a name in some file stands for.
@@ -114,8 +117,9 @@ impl<'a> Meant<'a> {
 
 impl<'a> Tables<'a> {
     /// `shared`: the services that are no more than a database of the others
-    /// ([`crate::shared`]).
-    pub fn new(ix: &Index<'a>, schema: &'a Schema, shared: &HashSet<&str>) -> Tables<'a> {
+    /// ([`crate::shared`]). `apart`: the migrations whose classes are in another
+    /// service.
+    pub fn new(ix: &Index<'a>, schema: &'a Schema, shared: &HashSet<&str>, apart: &Apart<'a>) -> Tables<'a> {
         let mut found = Tables {
             tables: Vec::new(),
             databases: Vec::new(),
@@ -123,6 +127,7 @@ impl<'a> Tables<'a> {
             unclear: HashSet::new(),
             ids: HashSet::new(),
             schemas: HashSet::new(),
+            perhaps_of: HashSet::new(),
         };
         for database in &schema.databases {
             let database_id = database.id();
@@ -173,6 +178,12 @@ impl<'a> Tables<'a> {
                 found.near.add(name, service, &t.place.file, *table);
                 if shared.contains(service) {
                     found.near.share(name, &t.place.file, *table);
+                }
+                for joined in apart.of_database(database) {
+                    found.near.add_for(name, joined.service, &t.place.file, *table);
+                    if !joined.is_sure {
+                        found.perhaps_of.insert((*table, joined.service));
+                    }
                 }
             }
             found.databases.push(by_name);
@@ -231,7 +242,8 @@ impl<'a> Tables<'a> {
             && hit.whose != Whose::Any
             && hit.things.iter().all(|t| {
                 let table = self.tables[*t].table;
-                table.certain && compared(&table.name) == wanted
+                let is_of_service = hit.whose != Whose::Service(service) || !self.perhaps_of.contains(&(*t, service));
+                table.certain && compared(&table.name) == wanted && is_of_service
             });
         Some((hit.things, is_sure, hit.whose))
     }

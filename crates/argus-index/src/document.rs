@@ -588,6 +588,9 @@ pub fn parse_document(rel_path: &str, service: &str, src: &[u8], hash: &str, lan
         PRISMA => prisma_sites(rel_path, blocks, &document, &out.symbols[2..]),
         _ => Vec::new(),
     };
+    if file_name == "package.json" {
+        out.facts = crate::typescript::dependencies(rel_path, &out.symbols[0].id, &text);
+    }
     unique_ids(&mut out);
     Ok(out)
 }

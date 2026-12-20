@@ -227,6 +227,54 @@ fn two_routers_of_one_file_cannot_be_told_apart() {
 }
 
 #[test]
+fn two_routers_of_one_file_are_told_apart_by_their_names() {
+    let mut r = Repo::new();
+    r.file("app/main.py", "app");
+    r.file("app/books.py", "app");
+    let main = r.id_of_module("app/main.py");
+    let books = r.id_of_module("app/books.py");
+    let register = |r: &mut Repo, name: &str, route: &str, variable: &str| {
+        let handler = r.function("app/books.py", name);
+        let line = r.symbol(&handler).start_line;
+        r.fact(&handler, fact::API_EXPOSE, route, "GET", line, true);
+        r.fact(&handler, fact::API_ROUTER, variable, "", line, true);
+    };
+    register(&mut r, "every", "/books", "router");
+    register(&mut r, "fees", "/fees", "admin");
+    register(&mut r, "health", "/health", "app");
+    r.import("app/main.py", "app.books", "router", "router");
+    r.import("app/main.py", "app.books", "admin", "admin_router");
+    r.mount(&main, "/v1", "router", 8);
+    r.mount(&main, "/staff", "admin_router", 9);
+    expect_routes(
+        &r,
+        &[
+            ("/health", "static"),
+            ("/staff/fees", "static"),
+            ("/v1/books", "static"),
+        ],
+    );
+    // Something that a function puts into a router of its file is under the
+    // prefix of that router too.
+    let setup = r.function("app/books.py", "setup");
+    let line = r.symbol(&setup).start_line + 1;
+    r.fact(&setup, fact::API_EXPOSE, "/late", "GET", line, true);
+    r.fact(&setup, fact::API_ROUTER, "admin", "", line, true);
+    r.fact(&books, fact::API_EXPOSE, "/unsaid", "GET", 2, true);
+    expect_routes(
+        &r,
+        &[
+            ("/health", "static"),
+            ("/staff/fees", "static"),
+            ("/staff/late", "static"),
+            ("/staff/unsaid", "inferred"),
+            ("/v1/books", "static"),
+            ("/v1/unsaid", "inferred"),
+        ],
+    );
+}
+
+#[test]
 fn a_route_on_an_imported_router_may_have_its_prefix() {
     let mut r = Repo::new();
     for path in ["shop/__init__.py", "shop/routes.py", "shop/forms.py", "app.py"] {
@@ -251,6 +299,317 @@ fn a_route_on_an_imported_router_may_have_its_prefix() {
     r.import("app.py", "admin", "admin", "admin");
     r.mount(&app, "/admin", "admin", 6);
     expect_routes(&r, &[("/health", "static"), ("/index", "inferred")]);
+}
+
+#[test]
+fn a_route_on_an_imported_router_has_the_prefixes_of_that_one() {
+    let mut r = Repo::new();
+    for path in ["shop/books.py", "shop/routes.py", "app.py"] {
+        r.file(path, "shop");
+    }
+    let books = r.id_of_module("shop/books.py");
+    // `books = Blueprint(..., url_prefix="/books")`, and two with no prefix here.
+    r.router(&books, "books", "/books", "books");
+    for name in ["books", "fees", "app"] {
+        r.import("shop/routes.py", "shop.books", name, name);
+        let handler = r.function("shop/routes.py", &format!("{name}_index"));
+        let line = r.symbol(&handler).start_line;
+        r.fact(&handler, fact::API_EXPOSE, &format!("/{name}-index"), "GET", line, true);
+        r.fact(&handler, fact::API_ROUTER, name, "", line, true);
+    }
+    // Only its own prefix is known as long as nothing is seen to mount it, and a
+    // blueprint serves nothing by itself.
+    let own = [
+        ("/app-index", "static"),
+        ("/books/books-index", "inferred"),
+        ("/fees-index", "static"),
+    ];
+    expect_routes(&r, &own);
+    let app = r.id_of_module("app.py");
+    for name in ["books", "fees"] {
+        r.import("app.py", "shop.books", name, name);
+        r.mount(&app, "/v1", name, 5);
+    }
+    let mounted = [
+        ("/app-index", "static"),
+        ("/v1/books/books-index", "static"),
+        ("/v1/fees-index", "static"),
+    ];
+    expect_routes(&r, &mounted);
+}
+
+#[test]
+fn an_imported_router_goes_with_the_one_that_it_is_put_into() {
+    let mut r = Repo::new();
+    for path in ["shop/api.py", "shop/routes.py", "app.py"] {
+        r.file(path, "shop");
+    }
+    let api = r.id_of_module("shop/api.py");
+    // `api.include_router(books, prefix="/books")`, `api.include_router(fees)`,
+    // and one that a function puts into an application of its own.
+    r.router(&api, "books", "/books", "api");
+    r.router(&api, "fees", "", "api");
+    r.router(&api, "staff", "/staff", "()");
+    for name in ["books", "fees", "staff"] {
+        r.import("shop/routes.py", "shop.api", name, name);
+        let handler = r.function("shop/routes.py", &format!("{name}_index"));
+        let line = r.symbol(&handler).start_line;
+        r.fact(&handler, fact::API_EXPOSE, &format!("/{name}-index"), "GET", line, true);
+        r.fact(&handler, fact::API_ROUTER, name, "", line, true);
+    }
+    let app = r.id_of_module("app.py");
+    r.import("app.py", "shop.api", "api", "api");
+    r.mount(&app, "/v1", "api", 5);
+    expect_routes(
+        &r,
+        &[
+            ("/staff/staff-index", "static"),
+            ("/v1/books/books-index", "static"),
+            ("/v1/fees-index", "static"),
+        ],
+    );
+}
+
+/// A route in the function or the file `by`, on the router that is told.
+fn on_router(r: &mut Repo, by: &str, route: &str, router: &str, is_served: bool) {
+    let line = r.symbol(by).start_line + 1;
+    r.fact(by, fact::API_EXPOSE, route, "GET", line, true);
+    r.fact(by, fact::API_ROUTER, router, "", line, is_served);
+}
+
+#[test]
+fn a_router_that_nobody_is_seen_to_mount_gives_a_guess() {
+    let mut r = Repo::new();
+    for path in ["shop/books.py", "shop/main.py"] {
+        r.file(path, "shop");
+    }
+    let books = r.function("shop/books.py", "every");
+    on_router(&mut r, &books, "/books", "router", false);
+    let health = r.function("shop/main.py", "health");
+    on_router(&mut r, &health, "/health", "app", true);
+    expect_routes(&r, &[("/books", "inferred"), ("/health", "static")]);
+    let main = r.id_of_module("shop/main.py");
+    r.import("shop/main.py", "shop", "books", "books");
+    r.mount(&main, "/api", "books.router", 5);
+    expect_routes(&r, &[("/api/books", "static"), ("/health", "static")]);
+}
+
+#[test]
+fn a_function_that_is_given_a_router_registers_on_that_one() {
+    // `def add_routes(app): app.include_router(books.router, prefix="/api")`
+    let mut r = Repo::new();
+    for path in ["shop/books.py", "shop/wiring.py", "shop/main.py"] {
+        r.file(path, "shop");
+    }
+    let books = r.function("shop/books.py", "every");
+    on_router(&mut r, &books, "/books", "router", false);
+    let add = r.function("shop/wiring.py", "add_routes");
+    r.import("shop/wiring.py", "shop", "books", "books");
+    let line = r.symbol(&add).start_line + 1;
+    r.mount(&add, "/api", "books.router", line);
+    r.fact(&add, fact::API_ROUTER, "add_routes(app)", "", line, false);
+    // A router that the function makes itself is another one.
+    r.fact(&add, fact::API_EXPOSE, "/own", "GET", line + 1, true);
+    r.fact(&add, fact::API_ROUTER, "add_routes()", "", line + 1, true);
+    expect_routes(&r, &[("/api/books", "inferred"), ("/own", "static")]);
+    // `add_routes(v1)`, with `v1` under "/v1".
+    let main = r.id_of_module("shop/main.py");
+    r.import("shop/main.py", "shop.wiring", "add_routes", "add_routes");
+    r.fact(&main, fact::API_MOUNT, "/v1", fact::GIVEN, 5, true);
+    r.target("add_routes");
+    let expected = [("/own", "static"), ("/v1/api/books", "static")];
+    let res = expect_routes(&r, &expected);
+    assert_eq!(res.stats.counts.get("EXPOSES_API/external"), None);
+    // `print(app)` and `uvicorn.run(app)` are no routers that were not found.
+    r.fact(&main, fact::API_MOUNT, "", fact::GIVEN, 6, true);
+    r.target("uvicorn.run");
+    let res = expect_routes(&r, &expected);
+    assert_eq!(res.stats.counts.get("EXPOSES_API/external"), None);
+    // `def add_routes(app, admin)`: which of the two `v1` is, is not told.
+    r.fact(&add, fact::API_EXPOSE, "/fees", "GET", line + 2, true);
+    r.fact(&add, fact::API_ROUTER, "add_routes(admin)", "", line + 2, false);
+    let expected = [
+        ("/own", "static"),
+        ("/v1/api/books", "inferred"),
+        ("/v1/fees", "inferred"),
+    ];
+    expect_routes(&r, &expected);
+}
+
+#[test]
+fn a_route_is_followed_into_the_function_that_makes_the_application() {
+    // `def create(): app = FastAPI(); app.include_router(books); return app`
+    let mut r = Repo::new();
+    for path in ["shop/v1.py", "shop/main.py"] {
+        r.file(path, "shop");
+    }
+    let books = r.function("shop/v1.py", "every");
+    r.function("shop/v1.py", "create");
+    on_router(&mut r, &books, "/books", "create()", true);
+    expect_routes(&r, &[("/books", "static")]);
+    let main = r.id_of_module("shop/main.py");
+    r.import("shop/main.py", "shop.v1", "create", "create");
+    r.mount(&main, "/v1", "create()", 5);
+    expect_routes(&r, &[("/v1/books", "static")]);
+}
+
+#[test]
+fn a_mount_on_an_imported_router_goes_on_from_that_one() {
+    // `api = APIRouter(prefix="/api")`, and `api.include_router(books.router)` in
+    // another file than the one that includes `api`.
+    let mut r = Repo::new();
+    for path in ["shop/api.py", "shop/books.py", "shop/routes.py", "shop/main.py"] {
+        r.file(path, "shop");
+    }
+    let api = r.id_of_module("shop/api.py");
+    r.router(&api, "api", "/api", "api");
+    let books = r.function("shop/books.py", "every");
+    on_router(&mut r, &books, "/books", "router", false);
+    let routes = r.id_of_module("shop/routes.py");
+    r.import("shop/routes.py", "shop.api", "api", "api");
+    r.import("shop/routes.py", "shop", "books", "books");
+    r.mount(&routes, "", "books.router", 5);
+    r.fact(&routes, fact::API_ROUTER, "api", "", 5, true);
+    expect_routes(&r, &[("/api/books", "inferred")]);
+    let main = r.id_of_module("shop/main.py");
+    r.import("shop/main.py", "shop.api", "api", "api");
+    r.mount(&main, "/v1", "api", 5);
+    expect_routes(&r, &[("/v1/api/books", "static")]);
+}
+
+#[test]
+fn a_prefix_takes_the_place_of_the_one_of_a_blueprint() {
+    let mut r = Repo::new();
+    for path in ["shop/books.py", "shop/late.py", "shop/main.py"] {
+        r.file(path, "shop");
+    }
+    let books = r.id_of_module("shop/books.py");
+    r.router(&books, "bp", "/books", "bp");
+    let every = r.function("shop/books.py", "every");
+    on_router(&mut r, &every, "/books/all", "bp", false);
+    // A route on it in another file does not have its prefix yet.
+    let late = r.function("shop/late.py", "late");
+    r.import("shop/late.py", "shop.books", "bp", "bp");
+    on_router(&mut r, &late, "/late", "bp", false);
+    expect_routes(&r, &[("/books/all", "inferred"), ("/books/late", "inferred")]);
+    let main = r.id_of_module("shop/main.py");
+    r.import("shop/main.py", "shop.books", "bp", "bp");
+    r.fact(&main, fact::API_MOUNT, "/v2", fact::REPLACES, 5, true);
+    r.target("bp");
+    expect_routes(&r, &[("/v2/all", "static"), ("/v2/late", "static")]);
+    // Of one that is not known to be without a prefix nothing is certain.
+    let mut r = Repo::new();
+    for path in ["shop/books.py", "shop/main.py"] {
+        r.file(path, "shop");
+    }
+    let make = r.function("shop/books.py", "make");
+    on_router(&mut r, &make, "/books/all", "make()", false);
+    let main = r.id_of_module("shop/main.py");
+    r.import("shop/main.py", "shop.books", "make", "make");
+    r.fact(&main, fact::API_MOUNT, "/v2", fact::REPLACES, 5, true);
+    r.target("make()");
+    expect_routes(&r, &[("/v2/books/all", "inferred")]);
+}
+
+#[test]
+fn a_router_that_is_put_in_here_and_elsewhere_has_both_routes() {
+    // `v1.include_router(books)` in its file, and both of them in another one.
+    let mut r = Repo::new();
+    for path in ["shop/v1.py", "shop/main.py"] {
+        r.file(path, "shop");
+    }
+    let every = r.function("shop/v1.py", "every");
+    on_router(&mut r, &every, "/v1/books", "v1", false);
+    let line = r.symbol(&every).start_line;
+    r.fact(&every, fact::API_DOCUMENTED, "/books", "GET", line, true);
+    r.target("books");
+    let main = r.id_of_module("shop/main.py");
+    r.import("shop/main.py", "shop.v1", "v1", "v1");
+    r.mount(&main, "", "v1", 5);
+    expect_routes(&r, &[("/v1/books", "static")]);
+    r.import("shop/main.py", "shop.v1", "books", "books");
+    r.mount(&main, "", "books", 6);
+    expect_routes(&r, &[("/books", "static"), ("/v1/books", "static")]);
+}
+
+#[test]
+fn a_router_in_two_others_is_told_for_each_route() {
+    let mut r = Repo::new();
+    for path in ["shop/api.py", "shop/main.py"] {
+        r.file(path, "shop");
+    }
+    let every = r.function("shop/api.py", "every");
+    let line = r.symbol(&every).start_line;
+    for (route, router) in [("/new/books", "new"), ("/old/books", "old")] {
+        r.fact(&every, fact::API_EXPOSE, route, "GET", line, true);
+        r.fact(&every, fact::API_ROUTER, router, route, line, false);
+    }
+    let main = r.id_of_module("shop/main.py");
+    for (router, prefix) in [("new", "/a"), ("old", "/b")] {
+        r.import("shop/main.py", "shop.api", router, router);
+        r.mount(&main, prefix, router, 5);
+    }
+    expect_routes(&r, &[("/a/new/books", "static"), ("/b/old/books", "static")]);
+}
+
+#[test]
+fn a_way_that_ends_nowhere_counts_only_when_there_is_no_other() {
+    // `routers = [books.router]`, which `main` goes through with a prefix.
+    let mut r = Repo::new();
+    for path in ["shop/books.py", "shop/api.py", "shop/main.py"] {
+        r.file(path, "shop");
+    }
+    let books = r.function("shop/books.py", "every");
+    on_router(&mut r, &books, "/books", "router", false);
+    let api = r.id_of_module("shop/api.py");
+    r.import("shop/api.py", "shop", "books", "books");
+    r.mount(&api, "", "books.router", 3);
+    r.fact(&api, fact::API_ROUTER, "routers", "", 3, false);
+    expect_routes(&r, &[("/books", "inferred")]);
+    let main = r.id_of_module("shop/main.py");
+    r.import("shop/main.py", "shop", "books", "books");
+    r.mount(&main, "/api", "books.router", 5);
+    expect_routes(&r, &[("/api/books", "static")]);
+}
+
+#[test]
+fn a_route_that_only_a_test_serves_is_not_called_by_the_program() {
+    let build = |url: &str, has_route: bool| {
+        let mut r = Repo::new();
+        for path in ["api/main.py", "client/use.py"] {
+            r.file(path, path.split('/').next().unwrap_or(""));
+        }
+        r.test_file("client/tests/test_use.py", "client");
+        if has_route {
+            let add = r.function("api/main.py", "add");
+            let line = r.symbol(&add).start_line;
+            r.fact(&add, fact::API_EXPOSE, "/books", "POST", line, true);
+        }
+        let fake = r.function("client/tests/test_use.py", "fake");
+        let line = r.symbol(&fake).start_line;
+        r.fact(&fake, fact::API_EXPOSE, "/books", "POST", line, true);
+        let mut found = Vec::new();
+        for (path, name) in [("client/use.py", "load"), ("client/tests/test_use.py", "test_load")] {
+            let caller = r.function(path, name);
+            let line = r.symbol(&caller).start_line;
+            r.fact(&caller, fact::API_CALL, url, "POST", line, true);
+            found.push(caller);
+        }
+        let res = run(&r);
+        let methods = |caller: &String| {
+            edges_from(&res, EdgeType::CallsApi, caller)
+                .first()
+                .map(|e| e.method.clone())
+        };
+        let [program, test] = [&found[0], &found[1]].map(|c| methods(c).unwrap_or_else(|| "none".to_string()));
+        format!("{program} {test}")
+    };
+    let here = "http://localhost:8000/books";
+    // The test can mean both.
+    assert_eq!(build(here, true), "inferred unresolved");
+    assert_eq!(build(here, false), "none inferred");
+    // The test stands in for a server on the internet, or for this one.
+    assert_eq!(build("https://api.library.org/books", true), "unresolved unresolved");
 }
 
 #[test]

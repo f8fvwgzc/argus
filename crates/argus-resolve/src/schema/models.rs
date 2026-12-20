@@ -12,7 +12,8 @@ use super::order::folder_of;
 use super::replay::{is_marker, place_of, Doubt, NewTable, Replay};
 use super::Described;
 use crate::shared::SHARED;
-use argus_core::schema::{compared, Database, Place, SchemaOp, SchemaSite, SchemaSource, Table, TableDef};
+use crate::tables::{schema_of as schema_in, SCHEMAS_OF_PRODUCTS};
+use argus_core::schema::{compared, last_part, Database, Place, SchemaOp, SchemaSite, SchemaSource, Table, TableDef};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -91,6 +92,8 @@ fn names_of_table<'a>(said: &[Said<'a>]) -> BTreeMap<String, Vec<Said<'a>>> {
 struct Tables<'a> {
     /// Migrations and snapshots apart: a class is in both when both have it.
     by_name: [Nearest<'a, TableAt>; 2],
+    /// Tables with a schema, by their name without it.
+    by_last_part: Nearest<'a, TableAt>,
     /// By the class a migration names. The name of these tables follows from
     /// that of the class.
     by_class: Nearest<'a, TableAt>,
@@ -101,37 +104,61 @@ impl<'a> Tables<'a> {
     fn new(described: &[Described<'a>], asked: &HashSet<String>) -> Tables<'a> {
         let mut tables = Tables {
             by_name: [Nearest::new(), Nearest::new()],
+            by_last_part: Nearest::new(),
             by_class: Nearest::new(),
         };
         for (d, found) in described.iter().enumerate() {
             let database = &found.finished.database;
             let side = usize::from(database.source != SchemaSource::Migration);
             for (t, table) in database.tables.iter().enumerate() {
-                let name = in_service(found.service, &table.name);
-                if asked.contains(&name) {
-                    tables.by_name[side].add(&name, found.path, (d, t));
+                for service in &found.services {
+                    let name = in_service(service, &table.name);
+                    if asked.contains(&name) {
+                        tables.by_name[side].add(&name, found.path, (d, t));
+                    }
+                    let of_product = |schema| SCHEMAS_OF_PRODUCTS.contains(&schema);
+                    let last = in_service(service, last_part(&compared(&table.name)));
+                    let has_schema = schema_in(&compared(&table.name)).is_some_and(|s| !of_product(s));
+                    if has_schema && asked.contains(&last) {
+                        tables.by_last_part.add(&last, "", (d, t));
+                    }
                 }
             }
-            for (class, t) in &found.finished.classes {
-                if found.finished.named_by_rule.contains(t) {
-                    tables
-                        .by_class
-                        .add(&in_service(found.service, class), found.path, (d, *t));
+            let of_classes = found.finished.classes.iter();
+            for (class, t) in of_classes.filter(|(_, t)| found.finished.named_by_rule.contains(t)) {
+                for service in &found.services {
+                    let name = in_service(service, class);
+                    tables.by_class.add(&name, found.path, (d, *t));
                 }
             }
         }
         tables
     }
 
-    /// The tables a class in the file at `path` means with this name: those of
-    /// its service, or else those that all services share.
-    fn named(&self, service: &str, name: &str, path: &str) -> Vec<TableAt> {
+    /// The tables a class means with this name: those of its service, or else
+    /// those that all services share. A class that writes no schema can have it
+    /// from its base class or from the connection, so it also means the only table
+    /// of that name in a schema, when the columns fit that one.
+    fn named(&self, described: &[Described], service: &str, name: &str, said: &Said) -> Vec<TableAt> {
+        let path = said.site.file_path.as_str();
+        let is_fitting = |(d, t): &TableAt| {
+            let columns = &described[*d].finished.database.tables[*t].columns;
+            let names = columns.iter().flat_map(|c| [plain(&c.name), plain(&c.field)]);
+            fits(said.def, &names.collect()) == Some(true)
+        };
         let of = |service: &str| -> Vec<TableAt> {
             let wanted = in_service(service, name);
             let hits = self.by_name.iter().filter_map(|near| near.find(&wanted, path));
-            hits.filter(|hit| hit.things.len() <= MOST_TIED)
+            let exact: Vec<TableAt> = hits
+                .filter(|hit| hit.things.len() <= MOST_TIED)
                 .flat_map(|hit| hit.things.iter().copied())
-                .collect()
+                .collect();
+            if !exact.is_empty() {
+                return exact;
+            }
+            let in_schema = self.by_last_part.find(&wanted, path);
+            let only = in_schema.filter(|hit| hit.things.len() == 1 && hit.things.iter().all(is_fitting));
+            only.map_or_else(Vec::new, |hit| hit.things.to_vec())
         };
         match of(service) {
             own if own.is_empty() => of(SHARED),
@@ -150,6 +177,27 @@ impl<'a> Tables<'a> {
     }
 }
 
+/// A column as it is compared: a setting of the connection can write
+/// `supplierId` as `supplier_id`.
+pub(super) fn plain(column: &str) -> String {
+    column.trim().replace('_', "").to_lowercase()
+}
+
+/// Whether the table with these columns, which are [`plain`], can be the one that
+/// a class stands for: it has at least half of those that the class writes. `id`
+/// does not count, because every table has it. `None` when one of the two has no
+/// other.
+pub(super) fn fits(class: &TableDef, columns: &HashSet<String>) -> Option<bool> {
+    let says_something = |name: &str| !name.is_empty() && name != "id";
+    let written = class.columns.iter().filter(|c| c.certain).map(|c| plain(&c.name));
+    let written: Vec<String> = written.filter(|name| says_something(name)).collect();
+    if written.is_empty() || !columns.iter().any(|name| says_something(name)) {
+        return None;
+    }
+    let there = written.iter().filter(|name| columns.contains(*name)).count();
+    Some(2 * there >= written.len())
+}
+
 /// The columns a class says its table has and that nothing gives the table: a
 /// migration is missing, or the class is not up to date. Which of the two is not
 /// in the source, so the table stays what the migrations say. Nothing is said
@@ -158,8 +206,6 @@ fn not_in_table(said: &Said, table: &Table) -> Option<Place> {
     if !table.certain || !said.site.certain {
         return None;
     }
-    // A setting of the connection can write `supplierId` as `supplier_id`.
-    let plain = |name: &str| name.trim().replace('_', "").to_lowercase();
     let there: HashSet<String> = table
         .columns
         .iter()
@@ -235,7 +281,7 @@ impl<'a> Models<'a> {
                 let path = declared.unwrap_or(first.site).file_path.as_str();
                 let mut found = Vec::new();
                 for one in &from {
-                    found.extend(tables.named(service, &name, &one.site.file_path));
+                    found.extend(tables.named(described, service, &name, one));
                 }
                 if found.is_empty() && first.site.certain {
                     // The class writes the name that the migration did not.
@@ -252,6 +298,13 @@ impl<'a> Models<'a> {
                     let table = &mut described[*d].finished.database.tables[*t];
                     table.models.extend(places.iter().cloned());
                     unlike.extend(from.iter().filter_map(|one| Some((*d, not_in_table(one, table)?))));
+                    if !name.contains('.') && compared(&table.name).ends_with(&format!(".{name}")) {
+                        let why = format!(
+                            "the class {class} writes no schema, and is taken for {} because no other table has that name",
+                            table.name
+                        );
+                        unlike.push((*d, place_of(first.site, &why)));
+                    }
                 }
                 let table = found.first().map(|at| {
                     let name = || described[at.0].finished.database.tables[at.1].name.clone();
@@ -273,7 +326,8 @@ impl<'a> Models<'a> {
             let of_this = renames.range((d, 0)..(d + 1, 0)).map(|((_, t), name)| (*t, name));
             give_written_names(found, of_this);
             for table in &mut found.finished.database.tables {
-                models.described.insert(in_service(found.service, &table.name));
+                let services = found.services.iter();
+                models.described.extend(services.map(|s| in_service(s, &table.name)));
                 table.models.sort();
                 table.models.dedup();
             }
@@ -324,8 +378,10 @@ impl<'a> Models<'a> {
     pub fn databases(&mut self, classes: &Classes<'a>, described: &[Described<'a>]) -> Vec<Described<'a>> {
         let mut enums: HashSet<String> = HashSet::new();
         for found in described {
-            let names = found.finished.database.enums.iter();
-            enums.extend(names.map(|e| in_service(found.service, &e.name)));
+            for service in &found.services {
+                let names = found.finished.database.enums.iter();
+                enums.extend(names.map(|e| in_service(service, &e.name)));
+            }
         }
         let by_service = std::mem::take(&mut self.by_service);
         let mut found: Vec<Described> = by_service
@@ -341,8 +397,8 @@ impl<'a> Models<'a> {
             let name = &mut d.finished.database.name;
             if named[name.as_str()] > 1 {
                 *name = match name.as_str() {
-                    "" => d.service.to_string(),
-                    folder => format!("{folder} ({})", d.service),
+                    "" => d.services.concat(),
+                    folder => format!("{folder} ({})", d.services.concat()),
                 };
             }
         }
@@ -445,7 +501,7 @@ impl<'a> Models<'a> {
         finished.database.source = SchemaSource::Model;
         Described {
             finished,
-            service,
+            services: vec![service],
             path: "",
         }
     }

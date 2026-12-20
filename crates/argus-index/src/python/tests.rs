@@ -1,7 +1,7 @@
 use super::*;
 use crate::BODY_CAP;
 
-fn parse(path: &str, src: &str) -> ParsedFile {
+pub(super) fn parse(path: &str, src: &str) -> ParsedFile {
     parse_python(path, "svc", src.as_bytes(), "h").unwrap()
 }
 
@@ -261,7 +261,7 @@ def with_client():
 
 #[test]
 fn sql_in_strings_reads_and_writes_tables() {
-    let src = r#"
+    let src = r#"import psycopg2
 ORDERS = "orders"
 COUNT_SQL = "SELECT count(*) FROM orders"
 
@@ -745,7 +745,10 @@ def f(cur):
     assert!(unique(p.imports.iter().map(|i| i.id.as_str()).collect()));
     assert!(unique(p.facts.iter().map(|f| f.id.as_str()).collect()));
     assert_eq!(p.imports.len(), 1);
-    assert_eq!(facts_of(&p, fact::DB_READ), vec![row("svc.dup.f", "t", "", true)]);
+    assert_eq!(
+        facts_of(&p, fact::DB_READ),
+        vec![row("svc.dup.f", "t", argus_core::described::SURE, true)]
+    );
     assert_eq!(facts_of(&p, fact::REFERENCE), vec![row("svc.dup.f", "g", "", true)]);
 }
 

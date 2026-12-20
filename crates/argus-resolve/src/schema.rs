@@ -13,6 +13,7 @@
 //! * a name that fits several classes or tables is left as it is written;
 //! * what was seen and not understood is listed in [`Database::unread`].
 
+mod apart;
 mod beside;
 mod classes;
 mod models;
@@ -21,6 +22,7 @@ mod replay;
 mod words;
 
 use crate::shared::owners;
+pub(crate) use apart::{Apart, Known};
 use argus_core::schema::{
     compared, Database, Key, NoTable, Schema, SchemaOp, SchemaSite, SchemaSource, TableDef, WhyNoTable,
 };
@@ -42,12 +44,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// no table of these.
 /// The result is sorted, and the same for every order of `files` and `sites`.
 pub fn schema(files: &[FileRec], sites: &[SchemaSite]) -> Schema {
-    schema_of(files, sites, &HashSet::new())
+    schema_of(files, sites, &HashSet::new(), &Apart::default())
 }
 
 /// [`schema`] of a repository in which the services of `shared` are no more than
-/// the database of the others ([`crate::shared`]).
-pub(crate) fn schema_of(files: &[FileRec], sites: &[SchemaSite], shared: &HashSet<&str>) -> Schema {
+/// the database of the others ([`crate::shared`]), and the migrations of `apart`
+/// have their classes in another service.
+pub(crate) fn schema_of(files: &[FileRec], sites: &[SchemaSite], shared: &HashSet<&str>, apart: &Apart) -> Schema {
     let mut sites = relevant(files, sites);
     sites.retain(|s| !matches!(s.op, SchemaOp::View { .. }));
     let wanted = wanted_packages(&sites);
@@ -55,6 +58,12 @@ pub(crate) fn schema_of(files: &[FileRec], sites: &[SchemaSite], shared: &HashSe
     let services = owners(files.iter().map(|f| (f.path.as_str(), f.service.as_str())), shared);
     let snapshots = by_file(&sites, SchemaSource::Snapshot);
     let (mut found, joined) = migrations(&sites, &snapshots, &classes, &services);
+    for chain in &mut found {
+        for joined in apart.of_chain(chain.path) {
+            chain.services.push(joined.service);
+            chain.finished.database.unread.extend(joined.doubt());
+        }
+    }
     found.extend(databases_of(&snapshots, &joined, &classes, &services));
     let mut models = Models::new(&sites, &services, &classes, &wanted, &mut found);
     let of_models = models.databases(&classes, &found);
@@ -116,7 +125,9 @@ fn rank_of(why: &WhyNoTable) -> u8 {
 /// A database and where it stands, for a class that looks for its table.
 struct Described<'a> {
     finished: Finished,
-    service: &'a str,
+    /// The service of its files, and those whose classes are found in it all the
+    /// same ([`Apart`]).
+    services: Vec<&'a str>,
     /// The folder of the migrations, or the snapshot file.
     path: &'a str,
 }
@@ -241,7 +252,7 @@ fn migrations<'a>(
         finished.database.source = SchemaSource::Migration;
         found.push(Described {
             finished,
-            service,
+            services: vec![service],
             path: folder,
         });
     }
@@ -301,7 +312,7 @@ fn databases_of<'a>(
         finished.database.source = SchemaSource::Snapshot;
         found.push(Described {
             finished,
-            service: services.get(path).copied().unwrap_or(""),
+            services: vec![services.get(path).copied().unwrap_or("")],
             path,
         });
     }

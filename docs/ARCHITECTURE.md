@@ -93,16 +93,33 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
 - Fact sites (`argus_core::fact`). `literal` is true only when the key is a plain string
   literal with no interpolation.
   - `api_expose`: Flask `@app.route("/x", methods=[...])`, `@bp.get("/x")`; FastAPI
-    `@app.get("/x")`, `@router.post("/x")` (join an `APIRouter(prefix=...)` or
-    `Blueprint(url_prefix=...)` literal declared in the same file); Express
+    `@app.get("/x")`, `@router.post("/x")` (with the prefixes that the router has in the same
+    file: its own, and those of `include_router`, `register_blueprint`, `mount` and `Mount`);
+    `add_api_route`, and `Route("/x", handler)` of Starlette; Express
     `app.get("/x", handler)`, `router.post("/x", mw, handler)` (the fact belongs to the
     handler symbol when it is a named function in the file or an import, otherwise to
     the enclosing symbol); NestJS `@Controller("prefix")` with `@Get(":id")` and friends.
+  - `api_mount`, `api_router` (Python: `python/routers.rs`): a router of another file or one that a
+    function makes gets a prefix (detail `replaces`: in place of its own), or a function is given a
+    router (detail `given`); on which router something is registered (`books` a variable, `create()`
+    made by a function, `add_routes(app)` given to one, `Books().router` held by a class) and whether
+    that serves anything by itself (`literal`); and what a router is for the routes that other files
+    register on it: its prefix there, and what they can mount.
+  - `api_by_folder`: a method that a file answers because of its folder (Next.js, SvelteKit;
+    `typescript/folders.rs`). The key is the way of the framework (`argus_core::folders`), not the
+    path: that needs the project around it. On the exported function; `target` names one that is
+    imported (`list`, `books.list`). `literal = false` for each name that is only given to a wrapper:
+    a function of the file, or an imported name, of which the resolver sees whether it is a function.
+    A constant that answers (`export const POST = withAuth(...)`) is a symbol of kind `function`; a
+    value that can be no function (a text, a number, an object) answers nothing.
+  - `web_project`: what a `package.json` or a settings file says about such a project: that it
+    depends on the framework, the `basePath`, other endings of route files (`argus_core::project`).
   - `api_call`: `requests.get/post/...`, `httpx.get/...`, `session.get/...` when the
     first argument looks like a URL or path; `fetch(url, { method })`,
     `axios.get/post/...`, `axios({ url, method })`, `http.get`. The key is the URL as
     written; for a template or concatenation, write the pieces with `${}` holes
-    (`${BASE}/orders/${id}`) and set `literal = false`.
+    (`${BASE}/orders/${id}`) and set `literal = false`. Also the key of `useSWR("/orders", fetcher)`,
+    with `literal = false`: the fetcher sends the request.
   - `db_read` / `db_write`: table names from SQL in string literals (`SELECT ... FROM t`,
     `JOIN t`, `INSERT INTO t`, `UPDATE t`, `DELETE FROM t`), via `facts::sql_tables`.
     Prisma `prisma.order.findMany()` reads `order`; `create/update/delete/upsert` write it
@@ -170,16 +187,36 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
 - **Facts.**
   - `api_expose` -> ApiEndpoint node (`endpoint_id(method, route)`, name `"GET /orders/{}"`,
     service of the handler) and `EXPOSES_API`; `static` 0.90 if literal, else `inferred` 0.50.
+  - `api_mount` -> no edge of its own: the routes of the router it names get its prefix
+    (`mounts.rs`), from the innermost router outwards. A file with several routers says on which
+    one a route or a mount is registered (`api_router`); without that it is a guess. So is a route
+    on a router that serves nothing by itself and that nobody is seen to mount.
   - `api_documented` -> the same for a route that stands above its handler, under the prefixes of
     the `api_mount` facts that name the handler. Named by none while others of the service are:
     nothing. A router that is not found: the path as written, `inferred`. Paths of Rust are followed
-    through the `mod` declarations to the file (`targets.rs`), and are `static` then.
+    through the `mod` declarations to the file (`targets.rs`), and are `static` then. In Python, with
+    the router as target: the route that it has too when another file mounts that router itself.
+  - `api_by_folder` -> the same for a route that the folders make (`folders.rs`), when
+    `web_project` facts or an import say that the folder is in a project of the framework;
+    otherwise nothing. The rest of a path is `{...}` (`argus_core::REST`) and matches one segment
+    or more. Two projects that serve the same method and route have an endpoint each
+    (`endpoint_id_in`); all other ids stay `endpoint_id`. Facts with `literal = false` of one export
+    count only when they name one function between them.
   - `api_call` -> match the normalized path against exposed endpoints segment by
     segment (`{}` in the declaration matches any segment; methods must agree unless
-    either is `ANY`). One endpoint -> `CALLS_API`, always `inferred` (0.60 when the call
+    either is `ANY`). What stands in front of the path (`routes.rs`, `Front`) says whose endpoints
+    count. Nothing: those of the program the call is written in (the nearest `package.json` or
+    project around a script), and in a program that goes by folders and has none, not those of
+    another such program. `${basePath}`: the same, with the base path of the settings in front; any
+    other hole: both readings, open when both fit. A host of the internet: no `{...}`, and the
+    others stay open. A route with `{...}` counts only when no other fits, and within one program
+    that goes by folders the closest route does (a written segment before `{}` before `{...}`).
+    One endpoint -> `CALLS_API`, always `inferred` (0.60 when the call
     is literal, else 0.50): a URL path is a name match, not proof. Several ->
     `unresolved` edge to a placeholder ApiEndpoint (`unresolved:GET /x`, kind
-    `unresolved`). None -> external, counted under `"CALLS_API/external"`, not stored.
+    `unresolved`). None -> external, counted under `"CALLS_API/external"`, not stored. A
+    route that only a test registers is left out for a caller that is no test; when it stands in
+    for a host on the internet, the edge is `unresolved`.
   - `db_read` / `db_write` -> DbTable node and `READS_FROM` / `WRITES_TO`; `static` 0.90
     if literal, else `inferred` 0.50. The table is looked for among those the files describe
     (`tables.rs`, `near.rs`): first those of the same service, then those of a service that
@@ -189,7 +226,8 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
     A fact `by_object` takes the table of its class, also through a repository class that names
     it; without a class that has a table there is no edge.
     With `counts_if_described` the use is `inferred`, and left out (external) when no file
-    describes the table.
+    describes the table. With `sure_if_described` (Python: a call named as one of a database library,
+    `cur.execute`, in a file that imports none) it is `static` only when a file describes the table.
   - `table_model` -> the class gets `READS_FROM` and `WRITES_TO` to its table (`static`
     0.90). Any symbol with a stored `CALLS` or `REFERENCES` edge to that class gets
     `READS_FROM` the table as `inferred` 0.50 (read or write is not known).
@@ -202,11 +240,13 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
 - **Databases** (`schema.rs` and its folder). `schema(files, sites)` replays what the migrations,
   schema files and model classes say into `Resolved.schema`: which files belong to one database and
   in which order they run (`order.rs`), what each statement changes (`replay.rs`), which schema file
-  describes the database of the migrations next to it (`beside.rs`), and which class stands for
-  which table (`models.rs`). Each table is a DbTable node, `kind` is the id of its database. A
-  foreign key is `REFERS_TO`: to a table of its database, or else of the same service. The key of a
-  class may also lead to a database the services share, as a guess. `no_tables` says why a name the
-  code uses is none: a view, renamed, dropped, or made only by a file nobody runs.
+  describes the database of the migrations next to it (`beside.rs`), which migrations belong to the
+  classes of another service (`apart.rs`, by the imports of `env.py`, or as a guess by the names
+  alone; never when the columns differ), and which class stands for which table (`models.rs`). Each
+  table is a DbTable node, `kind` is the id of its database. A foreign key is `REFERS_TO`: to a table of
+  its database, or else of the same service. The key of a class may also lead to a database the services
+  share, as a guess. `no_tables` says why a name the code uses is none: a view, renamed, dropped, or made
+  only by a file nobody runs.
 - **Derived edges.**
   - `TESTED_BY` symbol -> test, for every stored non-unresolved `CALLS` edge from a test
     symbol to a non-test symbol, with the call's provenance.

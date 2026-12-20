@@ -7,9 +7,15 @@
 
 use crate::traverse::resources_named;
 use anyhow::Result;
-use argus_core::{endpoint_id, file_id, kind, lang, normalize_route, NodeLabel, NodeRec};
+use argus_core::{file_id, kind, lang, normalize_route, NodeLabel, NodeRec};
 use argus_store::GraphStore;
 use std::collections::BTreeSet;
+
+/// The method of an endpoint that answers every one.
+pub(crate) const ANY: &str = "ANY";
+
+/// What can stand in front of the route of an endpoint.
+pub(crate) const METHODS: [&str; 8] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", ANY];
 
 /// A target as a model writes it, cleaned of what is not part of the name:
 /// back-ticks and quotes, `def `/`fn `/`class ` in front, a call's
@@ -246,20 +252,26 @@ fn ends_with(store: &dyn GraphStore, dotted: &str) -> Result<Vec<NodeRec>> {
 }
 
 /// `GET /orders/{id}` whatever its parameter is called, or every endpoint at
-/// the route `/orders/{id}`.
+/// the route `/orders/{id}`. Several programs of the repository can have it. One
+/// for any method answers where none has the method that is asked about.
 fn endpoints_at(store: &dyn GraphStore, text: &str) -> Result<Vec<NodeRec>> {
-    if let Some((verb, route)) = text.split_once(' ') {
-        return store.nodes(&[endpoint_id(verb, route.trim())]);
-    }
-    if !text.starts_with('/') {
+    let (verb, route) = match text.split_once(' ') {
+        Some((verb, route)) => (Some(verb), route.trim()),
+        None => (None, text),
+    };
+    if verb.is_none() && !route.starts_with('/') {
         return Ok(Vec::new());
     }
-    let route = normalize_route(text);
-    Ok(store
-        .nodes_by_label(NodeLabel::ApiEndpoint, 100_000)?
-        .into_iter()
-        .filter(|n| n.kind != kind::UNRESOLVED && n.qualified_name == route)
-        .collect())
+    let route = normalize_route(route);
+    let mut found = store.nodes_by_label(NodeLabel::ApiEndpoint, 100_000)?;
+    found.retain(|n| n.kind != kind::UNRESOLVED && n.qualified_name == route);
+    if let Some(verb) = verb {
+        let verb = verb.to_ascii_uppercase();
+        let has_own = found.iter().any(|n| n.kind == verb) || !METHODS.contains(&verb.as_str());
+        let wanted = if has_own { verb.as_str() } else { ANY };
+        found.retain(|n| n.kind == wanted);
+    }
+    Ok(found)
 }
 
 /// The indexed files a path stands for: itself, or those whose path ends with

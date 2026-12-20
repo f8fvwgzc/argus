@@ -70,6 +70,55 @@ fn a_class_with_more_columns_than_its_table_is_reported() {
 }
 
 #[test]
+fn a_model_without_a_schema_is_the_only_table_of_that_name_in_one() {
+    let mut f = Files::new();
+    for table in ["library.books", "library.loans", "archive.loans", "auth.users"] {
+        f.migration("db/migrations/1.sql", create(table, &["id", "name"]));
+    }
+    f.model("app/models.py", class("Book", "books", &["id", "name"], &[]));
+    // Of two tables with that name nothing says which, and `auth` is not the
+    // schema of a program.
+    f.model("app/models.py", class("Loan", "loans", &["id", "name"], &[]));
+    f.model("app/models.py", class("User", "users", &["id", "name"], &[]));
+    // Another schema is another table.
+    f.model("app/models.py", class("Fee", "shop.books", &["id", "name"], &[]));
+    let schema = f.schema();
+    let migrated = database(&schema, "db/migrations");
+    assert_eq!(models(table_of(migrated, "library.books")), ["Book app/models.py"]);
+    assert_eq!(
+        said(&schema),
+        ["the class Book writes no schema, and is taken for library.books because no other table has that name"]
+    );
+    for table in ["library.loans", "archive.loans", "auth.users"] {
+        assert!(models(table_of(migrated, table)).is_empty(), "{table}");
+    }
+    assert_eq!(table_names(database(&schema, "app")), ["loans", "shop.books", "users"]);
+}
+
+#[test]
+fn a_table_of_another_schema_with_other_columns_is_not_that_of_a_model() {
+    for (columns, is_meant) in [
+        (&["id", "kept_until"][..], false),
+        // Of these three columns one is there.
+        (&["id", "title", "kept_until"], false),
+        (&["id", "title", "shelf"], true),
+        // Every table has an `id`, so this says nothing.
+        (&["id"], false),
+    ] {
+        let mut f = Files::new();
+        f.migration("db/migrations/1.sql", create("archive.books", columns));
+        f.model(
+            "app/models.py",
+            class("Book", "books", &["id", "title", "shelf", "color"], &[]),
+        );
+        let schema = f.schema();
+        let archived = table_of(database(&schema, "db/migrations"), "archive.books");
+        assert_eq!(!models(archived).is_empty(), is_meant, "{columns:?}");
+        assert_eq!(schema.databases.len(), if is_meant { 1 } else { 2 }, "{columns:?}");
+    }
+}
+
+#[test]
 fn a_model_belongs_to_the_database_of_its_service_that_is_nearest() {
     let mut f = Files::new();
     for svc in ["a", "b"] {

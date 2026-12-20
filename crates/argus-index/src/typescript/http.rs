@@ -80,6 +80,16 @@ impl Ctx<'_> {
         Role::Unknown
     }
 
+    /// The method of the request that a function of SWR sends to the key it is given.
+    fn method_of_key(&self, function: &str) -> Option<&'static str> {
+        let (module, name) = self.import_sources.get(function)?;
+        match (module.as_str(), name.as_str()) {
+            ("swr" | "swr/immutable", "default") | ("swr", "preload") => Some("GET"),
+            ("swr/mutation", "default") => Some("ANY"),
+            _ => None,
+        }
+    }
+
     /// The URL written at `url`. A path given to a client made with
     /// `axios.create({ baseURL })` is joined to that base.
     fn url_of(&self, url: Node, client: Option<&str>, scope: &Scope) -> Option<(String, bool)> {
@@ -128,6 +138,8 @@ pub(super) fn call_facts(call: Node, args: &[Node], ctx: &mut Ctx, scope: &Scope
                 fetch(call, args, ctx, scope);
             } else if HTTP_CALLABLES.contains(&name) || ctx.http_clients.contains_key(name) {
                 client_call(call, name, args, ctx, scope);
+            } else if let Some(method) = ctx.method_of_key(name) {
+                asked_by_key(call, method, args, ctx, scope);
             }
         }
         "member_expression" => {
@@ -260,6 +272,28 @@ fn fetch(call: Node, args: &[Node], ctx: &mut Ctx, scope: &Scope) {
         super::lines(call),
         literal,
     );
+}
+
+/// `useSWR("/api/books", fetcher)`. The fetcher is given the key and sends the
+/// request, so that the address is asked is only likely.
+fn asked_by_key(call: Node, method: &str, args: &[Node], ctx: &mut Ctx, scope: &Scope) {
+    let Some(given) = args.first() else { return };
+    // Without a key nothing is asked: `useSWR(id ? "/api/books" : null, fetcher)`.
+    let fields: &[&str] = match given.kind() {
+        "ternary_expression" => &["consequence", "alternative"],
+        "binary_expression" => &["right"],
+        _ => &[],
+    };
+    let mut keys: Vec<Node> = fields.iter().filter_map(|f| given.child_by_field_name(f)).collect();
+    if keys.is_empty() {
+        keys.push(*given);
+    }
+    for key in keys {
+        let key = ctx.key_of(key, scope.locals);
+        if let Some((key, _)) = key.filter(|(key, _)| shared::url_shape(key).is_some()) {
+            ctx.fact(scope.owner_id, fact::API_CALL, &key, method, super::lines(call), false);
+        }
+    }
 }
 
 /// `axios({ url, method })`, `axios(url, config)`, `got(url, options)`.

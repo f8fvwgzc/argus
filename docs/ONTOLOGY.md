@@ -97,6 +97,18 @@ it, and the code that reads and writes it.
 - A schema file beside migrations (a Prisma schema, a dumped `schema.sql`) is one database with them
   when at least half of the tables are the same. The migrations then say what a table is; the file
   adds only the tables no migration creates.
+- Classes and the migrations that make their tables are one database, also in two folders of which the
+  one with the migrations has code of its own (`core/models.py`, `db/alembic/versions`, `db/session.py`).
+  Either the imports of Alembic's `env.py` lead to the classes and at least half of the tables of the
+  smaller side are in both; or, without such an import, at least two and half of the larger side are,
+  for one folder of classes only, and the folder with the migrations neither works with tables nor has
+  classes. That second one is a *maybe*, and the answer says so. A table is in both when the columns
+  agree too, as far as they are known. A folder whose code makes its tables itself (`create_all`) has
+  its own database. A class whose table no migration makes, and a migrated table without a class, stay
+  listed as that. Two services that both have a class for `users` stay two. `alembic.ini` is not read.
+- A class that writes no schema is the only migrated table of that name in one (`books` and
+  `library.books`) when at least half of its columns are in that table. Which schema it has is not in
+  the class, so its uses are a *maybe*. With other columns it is a table of its own.
 - A folder with one schema for each product (`db/mysql`, `db/postgres`) gives one database for each.
   `argus ask` answers about a table of that name in all of them together.
 - "Read from statements in code" is said when a program creates its tables itself.
@@ -264,16 +276,57 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   nothing but the database, describes it. A table of another service is a *maybe*, also when it is
   the only one of that name.
 - Routes are read where code declares them in the way of a framework the readers know. Python:
-  decorators as FastAPI and Flask have them (`@app.get`, `@app.route`, `@app.api_route`).
+  decorators as FastAPI and Flask have them (`@app.get`, `@app.route`, `@app.api_route`),
+  `app.add_api_route(path, handler)`, and `Route(path, handler)` of Starlette in a list or a `Mount`.
   TypeScript and JavaScript: Express (`app.get(path, handler)`, `router.route(path)`) and NestJS
   controllers. Rust: axum, actix-web, poem and rocket. Go: net/http, gin, echo, fiber, chi and
   gorilla/mux. Java and Kotlin: Spring, JAX-RS, Micronaut and Ktor. C#: ASP.NET controllers,
   minimal APIs and FastEndpoints. A route that is declared in another way (`@mcp.custom_route`, a
   table of paths) is not in the graph. Answers that list endpoints say so.
+- **Next.js and SvelteKit** make a route from the folder of a file. Read are `app/**/route.ts`
+  (one route for each exported method), `pages/api/**` (the default export, for any method) and
+  `src/routes/**/+server.ts`, with groups, slots, private folders, `[id]`, `[...path]` (written
+  `{...}`, one part or more) and `basePath`. The folders count only in a project of the framework:
+  its `package.json` names it, or its settings file is there, or there is no `package.json` and the
+  file imports the framework. When the `package.json` stands further out, or does not name what the
+  file imports, the route is a *maybe*, and so it is when `basePath` is worked out when the program
+  runs. The handler is the exported function, or the function that it is another name of, also one
+  that a module, an object or a class holds (`export const GET = books.list`). An export that is a
+  text, a number, an object or a list is no route. With a wrapper (`withRole(createBook, ADMIN)`) the
+  handler is the exported name, and `createBook` is a *maybe* when it is the only function among the
+  names; of two functions none is named. A file imported by `@/` is looked for in the project and its
+  `src`, as a *maybe*: `tsconfig.json` is not read.
+  Not read: pages (`page.tsx`), server actions (`"use server"`), middleware, `rewrites()` and
+  `redirects()`, metadata files (`sitemap.ts`), folders whose name begins with a dot
+  (`app/.well-known`) and those that are never indexed (`app/api/build`, `app/api/dist`), files that
+  end with `.mts`, a method of an object that `new` makes, and that `GET` also answers `HEAD`.
+- **Which endpoint a request goes to** is told by its path, so it is a *maybe* at most. A path without
+  a host (`/api/books`) goes to the Next.js or SvelteKit project it is written in. When that has no
+  such route, a service of the repository can be meant (a *maybe*), but another Next.js or SvelteKit
+  project only leaves the request open, unless the path begins with the `basePath` of that. A path
+  behind a variable that is called like the base path (`BASE_PATH`, `basePath`, `base` in SvelteKit)
+  gets the `basePath` of its project. From code that several projects share, a route that two of them
+  have stays open. A route that names the path comes before `{...}`. An address on the internet
+  (`https://maps.example.com/api/books`) stays open when the path fits, and never goes to a `{...}`.
+  Hosts without a dot, numbers, `localhost`, `.local`, `.internal` and `.test` can be the repository.
+- **Requests** are read where the address is written in the call: `fetch`, axios, got, ky and
+  superagent, and the key of `useSWR`. One whose address comes from a variable of another file or from
+  a function, one that goes through a function of the project (`api("/api/books")`), and everything in
+  `.svelte`, `.vue` and `.astro` files is not in the graph. "The graph knows no caller" is then no
+  proof that there is none, and the answer says so.
 - In Rust the route can stand above the handler (`#[utoipa::path(get, path = "/books")]`). It is a
   route where a router of utoipa-axum names the handler (`routes!(list_books)`), with the prefixes of
   `nest` and `context_path`, also through several files. While other handlers are named and one is
   not, nothing is said about that one. When no router is found, the path is a *maybe*, as written.
+- In Python a route has the prefixes of `include_router`, `register_blueprint`, `app.mount` and
+  `Mount`, also through several files, through a function that makes the application
+  (`app.mount("/v1", create_v1())`) or is given it (`add_routes(v1)`), and, as a *maybe*, through a loop
+  over a written list of routers or modules and through a class that holds the router. A `url_prefix`
+  of `register_blueprint` takes the place of the one that the blueprint has itself. An `APIRouter` or a
+  `Blueprint` serves nothing alone: while nothing is seen to put it into an application, its path is a
+  *maybe*, as written. A `StaticFiles` mount is no route, and `root_path` changes none.
+- A route that only a test registers is not what the program calls. When a test registers the path of a
+  URL that names a host on the internet, nothing is said about which of the two the program means.
 - A `pub use` in Rust and the names of other crates are not followed. A router that is mounted
   through one of them keeps its routes as they are written, without the prefix, and they are a
   *maybe*. So is the route of a function that builds a router and that nobody calls, in a program
@@ -312,6 +365,21 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   its name says that it makes the name of a table (`table`, `quote_ident`). A schema that a constant or
   a variable holds is put in front of the table. One that is known only when the program runs
   (`FROM {schema}.loans`) makes it a *maybe*.
+- In Python, a link is certain when the SQL goes to a method that is named as one of a database library
+  (`cur.execute`) and the file imports such a library or some file describes the table. A name that
+  many things have (`run`, `get`, `text`) needs the import, unless it is called on a connection
+  (`db.run`) or a method of the same class. Given to a function that is called like one that runs SQL
+  (`execute_with_retry(conn, "...")`) it is a *maybe*; one with another name (`parse_sql`, `load`) gives
+  no link, and neither does the text of a log line or an error.
+- In Python, a table name that goes through a call with one string (`f"UPDATE {table('books')} ..."`,
+  also with `.format`, `%` and `+`), a field, a loop over a written list, a value of an `Enum`,
+  `sql.Identifier(...)` of psycopg or a function of the same file that returns the query is a *maybe*,
+  and only when a file describes a table of that name. So is a table behind a schema that is put in
+  (`FROM {schema}.loans`). A name that a function is given as a parameter, or that is imported from
+  another file, is not followed.
+- `CREATE TABLE` in a string of Python, TypeScript or JavaScript makes a table, also when nothing in
+  the file runs it, because another file can. Only what is compared, printed or the message of an error
+  is left out. So a statement that is an example for a model is listed as a table.
 
 **The answers**
 
@@ -326,8 +394,8 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   differ; before the repairs it was 35. In 25 places the rows are too many to list and the answer
   says so. This shows that an answer agrees with itself, not that the graph is right.
 - Not found: a table whose name a helper function puts together (it is listed as *unknown*), but for
-  the cases in Rust named above; an endpoint behind two missing links; a package that is only started
-  as a command.
+  the cases in Rust and Python named above; an endpoint behind two missing links; a package that is
+  only started as a command.
 
 **The claims**
 

@@ -61,7 +61,7 @@ fn table_uses(sql: &str) -> Vec<TableUse> {
 }
 
 /// Cheap test that keeps ordinary strings away from the tokenizer.
-fn may_be_sql(text: &str) -> bool {
+pub(crate) fn may_be_sql(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let words = ["from", "into", "update", "delete", "insert", "truncate", "merge"];
     words.iter().any(|k| lower.contains(k))
@@ -1550,6 +1550,29 @@ pub(crate) struct SqlRef {
 const HOLE_PREFIX: &str = "__argus_hole_";
 
 /// True for the word that stands for an interpolation, alone or with text around it.
+/// Whether a hole has a `.` and a name behind it: `{schema}.books`.
+pub(crate) fn is_in_front(pieces: &[Piece], hole: usize) -> bool {
+    let Some(Piece::Text(after)) = pieces.get(hole + 1) else {
+        return false;
+    };
+    let after = after.strip_prefix(['"', '`', ']']).unwrap_or(after);
+    match after.strip_prefix('.').map(|rest| rest.chars().next()) {
+        Some(Some(first)) => first.is_alphabetic() || matches!(first, '_' | '"' | '`' | '['),
+        Some(None) => matches!(pieces.get(hole + 2), Some(Piece::Hole(_))),
+        None => false,
+    }
+}
+
+/// Whether the first word of a text is in capital letters: `SELECT`.
+pub(crate) fn is_shouted(pieces: &[Piece]) -> bool {
+    let Some(Piece::Text(text)) = pieces.first() else {
+        return false;
+    };
+    let text = text.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    let mut letters = text.chars().take_while(|c| c.is_alphabetic()).peekable();
+    letters.peek().is_some() && letters.all(char::is_uppercase)
+}
+
 fn is_hole(word: &str) -> bool {
     word.contains(HOLE_PREFIX)
 }

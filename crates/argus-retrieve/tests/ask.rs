@@ -412,7 +412,7 @@ def base(cart_: cart.Cart):
         ),
         (
             "shop/sql.py",
-            "def names(fq_table):\n    return f\"SELECT 1 FROM {fq_table('carts')}\"\n\n\ndef direct(cur):\n    cur.execute(\"SELECT id FROM carts\")\n",
+            "import sqlite3\n\n\ndef names(fq_table):\n    return f\"SELECT 1 FROM {fq_table('carts')}\"\n\n\ndef direct(cur):\n    cur.execute(\"SELECT id FROM carts\")\n",
         ),
     ])
 }
@@ -600,7 +600,7 @@ fn a_table_named_by_a_helper_is_said_to_have_no_link() {
     );
     assert_eq!(
         rows(&a, UNKNOWN),
-        ["return f\"SELECT 1 FROM {fq_table('carts')}\" shop/sql.py:2"]
+        ["return f\"SELECT 1 FROM {fq_table('carts')}\" shop/sql.py:5"]
     );
     let a = r.ask("which tables does names use");
     assert_eq!(
@@ -934,7 +934,7 @@ fn twins() -> Repo {
     repo(&[
         (
             "app/store.py",
-            "def insert_order(cur):\n    cur.execute(\"INSERT INTO orders VALUES (1)\")\n\n\ndef save(cur):\n    \
+            "import sqlite3\n\n\ndef insert_order(cur):\n    cur.execute(\"INSERT INTO orders VALUES (1)\")\n\n\ndef save(cur):\n    \
              cur.execute(\"INSERT INTO orders VALUES (2)\")\n",
         ),
         ("twin/a.py", save),
@@ -987,11 +987,11 @@ fn two_services(reader: (&'static str, &'static str)) -> Repo {
     repo(&[
         (
             "app/write.py",
-            "def put(cur):\n    cur.execute(\"INSERT INTO orders VALUES (1)\")\n",
+            "import sqlite3\n\n\ndef put(cur):\n    cur.execute(\"INSERT INTO orders VALUES (1)\")\n",
         ),
         (
             "app/read.py",
-            "def own(cur):\n    cur.execute(\"SELECT id FROM orders\")\n",
+            "import sqlite3\n\n\ndef own(cur):\n    cur.execute(\"SELECT id FROM orders\")\n",
         ),
         (
             "app/tests/fill.py",
@@ -1174,6 +1174,112 @@ fn a_request_to_an_address_that_fits_several_endpoints_is_counted_as_not_followe
 }
 
 #[test]
+fn two_programs_with_the_same_route_are_two_endpoints_to_ask_about() {
+    let package = r#"{ "dependencies": { "next": "16.0.0" } }"#;
+    let route = "export async function GET() {}\n";
+    let client = "export const show = (id) => fetch(`/api/books/${id}`);\n";
+    let r = repo(&[
+        ("web/package.json", package),
+        ("web/app/api/books/[id]/route.ts", route),
+        ("web/app/api/shelves/[id]/route.ts", route),
+        ("web/lib/client.ts", client),
+        ("staff/package.json", package),
+        ("staff/app/api/books/[id]/route.ts", route),
+    ]);
+    // Asked as the folders have it, and not as the graph writes it.
+    for (question, headline) in [
+        (
+            "who calls GET /api/books/[id]",
+            "`GET /api/books/[id]` names 2 things. Choose the one you mean.",
+        ),
+        (
+            "who calls GET /api/shelves/[id]",
+            "`GET /api/shelves/{}` is handled by `GET`. The graph knows no caller of `GET /api/shelves/{}`.",
+        ),
+        (
+            "what does show call",
+            "The graph knows no call from `show` to code of this repository. It may also use `GET /api/books/{}`, \
+             matched by name only.",
+        ),
+    ] {
+        assert_eq!(r.ask(question).headline, headline, "{question}");
+    }
+}
+
+#[test]
+fn an_endpoint_for_any_method_is_found_by_the_method_that_is_asked() {
+    let r = repo(&[
+        ("package.json", r#"{ "dependencies": { "next": "16.0.0" } }"#),
+        (
+            "pages/api/cart.js",
+            "export default function handler(req, res) { res.end(); }\n",
+        ),
+        ("app/api/books/route.ts", "export async function GET() {}\n"),
+        (
+            "lib/client.js",
+            "export const add = () => fetch(\"/api/cart\", { method: \"POST\" });\n\
+             export const away = () => fetch(\"https://shop.example.com/api/cart\");\n",
+        ),
+    ]);
+    let a = r.ask("who calls POST /api/cart");
+    assert_eq!(
+        a.headline,
+        "`ANY /api/cart` is handled by `handler`. The graph knows no certain caller of `ANY /api/cart`. 1 caller may \
+         be, matched by name only: `add`. 1 more request goes to an address that could be this endpoint."
+    );
+    // A path with another method is not what was asked about.
+    let no = r.refused("who calls POST /api/books");
+    assert!(
+        no.reason
+            .starts_with("Nothing in the graph is called `POST /api/books`."),
+        "{}",
+        no.reason
+    );
+}
+
+#[test]
+fn an_answer_about_the_callers_of_an_endpoint_says_which_requests_are_not_read() {
+    let r = repo(&[
+        ("package.json", r#"{ "devDependencies": { "@sveltejs/kit": "2" } }"#),
+        ("src/routes/api/books/+server.ts", "export async function GET() {}\n"),
+        (
+            "src/routes/+page.svelte",
+            "<script>\n  async function load() { return fetch(\"/api/books\"); }\n</script>\n",
+        ),
+    ]);
+    let a = r.ask("who calls GET /api/books");
+    assert_eq!(
+        a.headline,
+        "`GET /api/books` is handled by `GET`. The graph knows no caller of `GET /api/books`."
+    );
+    assert!(
+        a.notes
+            .iter()
+            .any(|n| n.starts_with("A request is read where") && n.contains("`.svelte`")),
+        "{:?}",
+        a.notes
+    );
+}
+
+#[test]
+fn the_function_handles_the_endpoint_and_not_the_other_way_round() {
+    let r = repo(&[(
+        "main.py",
+        "import requests\nfrom fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/api/books\")\ndef books():\n    \
+         return find()\n\n\ndef find():\n    return []\n\n\n@app.get(\"/api/shelf\")\ndef shelf():\n    return \
+         requests.get(\"http://localhost/api/books\")\n",
+    )]);
+    let a = r.ask("which endpoints use books");
+    assert_eq!(rows(&a, CERTAIN), ["books handles GET /api/books main.py:7"]);
+    assert_eq!(
+        rows(&a, MAYBE),
+        ["GET /api/shelf: books handles GET /api/books main.py:16"]
+    );
+    let a = r.ask("which endpoints use find");
+    assert_eq!(rows(&a, CERTAIN), ["GET /api/books: books calls find main.py:7"]);
+}
+
+#[test]
 fn a_use_in_a_file_that_is_gone_is_not_listed() {
     let caller = |name: &str| format!("from app.base import f\n\n\ndef {name}():\n    return f()\n");
     let r = repo(&[
@@ -1250,7 +1356,7 @@ fn a_service_is_no_place_where_a_class_of_its_name_is_defined() {
 fn a_query_that_gets_its_table_at_run_time_leaves_the_count_open() {
     let r = repo(&[(
         "app/db.py",
-        "TABLE = \"orders\"\n\n\ndef known(cur):\n    cur.execute(f\"SELECT id FROM {TABLE}\")\n\n\ndef any_table(cur, \
+        "import sqlite3\n\nTABLE = \"orders\"\n\n\ndef known(cur):\n    cur.execute(f\"SELECT id FROM {TABLE}\")\n\n\ndef any_table(cur, \
          name):\n    cur.execute(\"SELECT id FROM customers\")\n    cur.execute(f\"SELECT * FROM {name}\")\n\n\ndef \
          clear(cur, name):\n    cur.execute(f\"DELETE FROM {name}\")\n",
     )]);
@@ -1262,7 +1368,7 @@ fn a_query_that_gets_its_table_at_run_time_leaves_the_count_open() {
     );
     assert_eq!(
         rows(&a, UNKNOWN),
-        ["any_table: cur.execute(f\"SELECT * FROM {name}\") app/db.py:10"]
+        ["any_table: cur.execute(f\"SELECT * FROM {name}\") app/db.py:12"]
     );
     let a = r.ask("who reads table customers");
     assert_eq!(
@@ -1273,7 +1379,7 @@ fn a_query_that_gets_its_table_at_run_time_leaves_the_count_open() {
     let a = r.ask("who writes table customers");
     assert_eq!(
         rows(&a, UNKNOWN),
-        ["cur.execute(f\"DELETE FROM {name}\") app/db.py:14"],
+        ["cur.execute(f\"DELETE FROM {name}\") app/db.py:16"],
         "the query that deletes, not the one that reads"
     );
     let a = r.ask("which tables does known use");

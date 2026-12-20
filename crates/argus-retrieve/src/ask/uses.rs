@@ -4,7 +4,7 @@ use super::answers::*;
 use super::forms::Form;
 use super::links::is_open;
 use super::{count_of, edge_row, first_of, holds_members, steps, Answer, Asking, Row, Subject};
-use crate::names::display_name;
+use crate::names::{display_name, ANY};
 use crate::ontology::{relation, Bounds, Certainty, Derived, Given, Rule};
 use anyhow::Result;
 use argus_core::{kind, Direction, EdgeRec, EdgeType, NodeLabel, NodeRec};
@@ -309,6 +309,13 @@ pub(super) fn callers(a: &mut Asking, x: &Subject) -> Result<Answer> {
     )
 }
 
+/// Where the graph's requests come from, and where a caller can be that it lacks.
+const REQUESTS_KNOWN: &str =
+    "A request is read where its address is written in the call of a client the readers know (`fetch`, axios, \
+     `useSWR`, requests and the usual ones of the other languages). One whose address comes from another file \
+     or a function, one that a function of the project sends (`api(\"/orders\")`), and all in `.svelte`, `.vue` and \
+     `.astro` files are not in the graph.";
+
 /// Who handles an endpoint and who sends requests to it.
 pub(super) fn requests(a: &mut Asking, x: &Subject) -> Result<Answer> {
     let edges = a
@@ -357,6 +364,7 @@ pub(super) fn requests(a: &mut Asking, x: &Subject) -> Result<Answer> {
     groups.extend(a.groups("Sends requests to it", senders));
     groups.extend(a.groups("In tests", tests));
     groups.push(a.group("Requests whose endpoint is not known", Certainty::Unknown, open));
+    a.note(REQUESTS_KNOWN);
     a.note("Callers outside this repository are not in the graph.");
     a.finish(
         Form::Callers,
@@ -391,9 +399,11 @@ impl Asking<'_> {
             .filter(|n| {
                 let (verb, route) = n.name.split_once(' ').unwrap_or(("", &n.name));
                 let end = last(route);
-                wanted
-                    .iter()
-                    .any(|(name, part)| end.as_ref() == Some(part) && (verb.is_empty() || name.starts_with(verb)))
+                wanted.iter().any(|(name, part)| {
+                    let of = name.split_once(' ').map_or("", |(of, _)| of);
+                    let agree = verb.is_empty() || verb == ANY || of == ANY || name.starts_with(verb);
+                    end.as_ref() == Some(part) && agree
+                })
             })
             .map(|n| n.id)
             .collect();

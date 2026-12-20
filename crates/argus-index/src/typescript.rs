@@ -4,6 +4,7 @@ mod blocks;
 mod calls;
 mod comments;
 mod data;
+mod folders;
 mod http;
 mod imports;
 mod objects;
@@ -19,6 +20,7 @@ use anyhow::{Context, Result};
 use argus_core::{fact, file_id, kind, lang, symbol_id, FactSite, FileRec, ParsedFile, SymbolRec};
 use blocks::{sanitise, test_block, test_callee, TestKind};
 use comments::module_doc;
+pub(crate) use folders::dependencies;
 pub(crate) use imports::loads_module;
 use scope::{is_builtin, Bindings};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -73,6 +75,8 @@ struct Ctx<'a> {
     running: HashSet<usize>,
     /// `export default name;` statements, settled when every symbol is known.
     default_exports: Vec<DefaultExport>,
+    /// The methods this file answers because of the folder it is in, settled with them.
+    answers: Vec<folders::Answer>,
     /// Names whose meaning depends on where they are written.
     asks: Vec<Ask>,
     /// Definitions by node id -> the symbol recorded for each.
@@ -196,7 +200,7 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
         src,
         path,
         service,
-        file_is_test: is_test_file(path),
+        file_is_test: is_test_file(path) && folders::way_of(path).is_none(),
         module_qn: module.clone(),
         module: Bindings::of(root, src, None),
         import_sources: HashMap::new(),
@@ -214,6 +218,7 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
         sql_seen: HashSet::new(),
         running: crate::run::texts_that_run(root, src),
         default_exports: Vec::new(),
+        answers: Vec::new(),
         asks: Vec::new(),
         defined: HashMap::new(),
         depth: 0,
@@ -222,6 +227,7 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
     imports::prescan(root, &mut ctx);
     ctx.uses_drizzle = schema::drizzle::is_imported(&ctx);
     ctx.uses_messages = ctx.imports_from(data::MESSAGE_PACKAGE);
+    ctx.answers = folders::answers(root, &ctx);
     ctx.tables = schema::drizzle::table_objects(root, &ctx);
     ctx.out.file = Some(FileRec {
         id: file_id(path),
@@ -254,6 +260,8 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
     };
     visit_children(root, &mut ctx, &scope);
     ctx.settle_exports();
+    folders::settle(&mut ctx);
+    folders::settings(root, &mut ctx);
     ctx.out.schema = schema::read(root, &ctx);
     let meanings = names::script::meanings(root, src, ctx.asks.iter().map(|a| a.at));
     names::tell(path, ctx.asks, &meanings, &ctx.defined, &mut ctx.out);

@@ -52,6 +52,17 @@ pub fn endpoint_id(http_method: &str, route: &str) -> String {
     stable_id(&["endpoint", &http_method.to_uppercase(), &normalize_route(route)])
 }
 
+/// The endpoint of one project (its folder), where several projects of the
+/// repository answer the same method and route: those are several endpoints.
+pub fn endpoint_id_in(project: &str, http_method: &str, route: &str) -> String {
+    stable_id(&[
+        "endpoint",
+        project,
+        &http_method.to_uppercase(),
+        &normalize_route(route),
+    ])
+}
+
 /// A table that only code names: no migration, snapshot or model class says what
 /// it has, so nothing tells whose it is.
 pub fn table_id(name: &str) -> String {
@@ -73,6 +84,9 @@ pub fn unresolved_id(name: &str) -> String {
     format!("unresolved:{name}")
 }
 
+/// What [`normalize_route`] makes of a part that stands for one segment or more.
+pub const REST: &str = "{...}";
+
 /// Canonical form of an HTTP route or URL path, so that a route declaration and a
 /// client call can be compared:
 ///
@@ -81,6 +95,7 @@ pub fn unresolved_id(name: &str) -> String {
 /// * the query string and fragment are dropped,
 /// * parameter segments `{id}`, `:id`, `<int:id>`, `[id]` and template holes
 ///   (`${...}`, `{}` , `%s`) become `{}`,
+/// * the rest of a path, one segment or more (`[...path]`), becomes [`REST`],
 /// * a trailing slash is dropped and a leading slash is added.
 pub fn normalize_route(route: &str) -> String {
     let mut r = route.trim();
@@ -106,6 +121,10 @@ pub fn normalize_route(route: &str) -> String {
     let mut out = String::new();
     for seg in r.split('/').filter(|s| !s.is_empty()) {
         out.push('/');
+        if seg == REST || (seg.trim_start_matches('[').starts_with("...") && seg.ends_with(']')) {
+            out.push_str(REST);
+            continue;
+        }
         let is_param = seg.starts_with(':')
             || (seg.starts_with('{') && seg.ends_with('}'))
             || (seg.starts_with('<') && seg.ends_with('>'))
@@ -218,12 +237,47 @@ pub mod fact {
     /// The symbol puts the routes another symbol registers or returns under a
     /// prefix (`orders.Register(v1.Group("/orders"))`, `.nest("/orders", orders::router())`).
     /// key = the whole prefix known here ("" for none), target = that symbol as written.
+    /// detail = "", [`GIVEN`] or [`REPLACES`].
     pub const API_MOUNT: &str = "api_mount";
+    /// Detail of an [`API_MOUNT`]: the target is a function that is given a router
+    /// (`add_routes(app)`). The prefix is for what it registers on that one, not for
+    /// the routes of a router that it makes itself.
+    pub const GIVEN: &str = "given";
+    /// Detail of an [`API_MOUNT`]: the prefix takes the place of the one that the
+    /// router has itself (`register_blueprint(books, url_prefix="/v2")`).
+    pub const REPLACES: &str = "replaces";
+    /// The router on which the symbol registers what other facts of the same
+    /// lines say, where the file leaves a doubt. key = the variable that holds it,
+    /// `create()` for one that this function makes, `add_routes(app)` for one that
+    /// it is given as a parameter, `Books().router` for one that a class holds.
+    /// `literal` is false when the router serves nothing until somebody puts it into
+    /// an application: the route is a guess then as long as nobody is seen to.
+    /// detail = the key of the fact that is meant, when the router is put into
+    /// several others and the lines have a fact for each.
+    /// With a target it says what the router is, for the routes that other files
+    /// register on it: detail = the prefix that it has in its file
+    /// (`Blueprint(url_prefix="/x")`), target = what other files can mount, written
+    /// as a key is: itself, when nothing in its file puts it into another one, or
+    /// the one it is put into, `()` when that has no name. An application that
+    /// stands alone is not told.
+    pub const API_ROUTER: &str = "api_router";
     /// The symbol has its route written above it, and a router that names the symbol
     /// takes it from there (`#[utoipa::path(get, path = "/orders")]` with `routes!(list)`).
     /// key and detail as for [`API_EXPOSE`]. It is a route only when an
-    /// [`API_MOUNT`] names the symbol, under the prefix of that.
+    /// [`API_MOUNT`] names the symbol, under the prefix of that. With a target it is
+    /// one on a router of the file which the file puts into another one: the same
+    /// when an [`API_MOUNT`] of another file names the variable in target.
     pub const API_DOCUMENTED: &str = "api_documented";
+    /// The symbol answers requests because of the folder its file is in, when that
+    /// folder is in a project of a framework that goes by folders (`app/api/orders/route.ts`
+    /// of Next.js exports `GET`). key = how the framework goes by them, one of
+    /// [`super::folders`], detail = HTTP method, target = the function as the file
+    /// names it when it is imported. Which path that is, and whether there is such a
+    /// project, stands in other files ([`WEB_PROJECT`]).
+    pub const API_BY_FOLDER: &str = "api_by_folder";
+    /// The file says something about the project in its folder. key = the framework
+    /// (`next`, `sveltekit`), detail = one of [`super::project`].
+    pub const WEB_PROJECT: &str = "web_project";
     /// The symbol reads a database table. key = table name. When the code names the
     /// model class and not the table (`JpaRepository<Owner, Integer>`,
     /// `db.Find(&users)`), key is empty and target = the class as written.
@@ -275,9 +329,39 @@ pub mod fact {
     pub const BOUND: &str = "bound";
 }
 
+/// The folders that make routes (see [`fact::API_BY_FOLDER`]).
+pub mod folders {
+    /// Next.js, `app/**/route.ts`.
+    pub const NEXT_APP: &str = "next_app";
+    /// Next.js, `pages/api/**`.
+    pub const NEXT_PAGES: &str = "next_pages";
+    /// SvelteKit, `src/routes/**/+server.ts`.
+    pub const SVELTEKIT: &str = "sveltekit";
+}
+
+/// What a file says about a project (see [`fact::WEB_PROJECT`]).
+pub mod project {
+    pub const NEXT: &str = "next";
+    pub const SVELTEKIT: &str = "sveltekit";
+
+    /// `package.json` has the framework among its dependencies.
+    pub const DEPENDS: &str = "depends";
+    /// The settings of the framework stand in this folder. target = the path in
+    /// front of every route, "" for none. Not `literal` when it is worked out when
+    /// the program runs, or is not found.
+    pub const SETTINGS: &str = "settings";
+    /// target = the endings that make a file a page or a route, with spaces
+    /// between. Not `literal` when they are not written out.
+    pub const ENDINGS: &str = "endings";
+}
+
 /// What a reader that sees one file leaves to the resolver, which knows the
 /// tables that the files describe (see [`fact::DB_READ`]).
 pub mod described {
+    /// The statement is given to a call that has the name of one of a database
+    /// library (`cur.execute`), in a file that uses none. When the table is
+    /// described, `literal` says how sure the use is; otherwise it is a guess.
+    pub const SURE: &str = "sure_if_described";
     /// Nothing in the file says that this is the name of a table: `"orders"` in
     /// `FROM {}` with `self.table("orders")`, or `index.query("select one from
     /// orders")`, which can be English. A guess when the table is described, and
@@ -1047,11 +1131,22 @@ mod tests {
         ] {
             assert_eq!(normalize_route(r), "/orders/{}", "{r}");
         }
+        for r in ["/files/[...path]", "/files/[[...path]]", "/files/{...}"] {
+            assert_eq!(normalize_route(r), "/files/{...}", "{r}");
+        }
         assert_eq!(normalize_route("http://orders-api/orders"), "/orders");
         assert_eq!(normalize_route("https://host"), "/");
         assert_eq!(normalize_route(""), "/");
         assert_eq!(endpoint_id("get", "/orders/:id"), endpoint_id("GET", "/orders/{x}"));
         assert_ne!(endpoint_id("GET", "/orders"), endpoint_id("POST", "/orders"));
+        assert_eq!(
+            endpoint_id_in("apps/web", "get", "/orders/[id]"),
+            endpoint_id_in("apps/web", "GET", "/orders/{}")
+        );
+        assert_ne!(
+            endpoint_id_in("apps/web", "GET", "/orders"),
+            endpoint_id_in("apps/staff", "GET", "/orders")
+        );
     }
 
     #[test]

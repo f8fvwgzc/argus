@@ -180,7 +180,7 @@ const BESIDE_RUNNING: &[&str] = &[
 /// `execute_sql`, `query_one`, `run`. Every word of the name must say so, because
 /// `query_hash` and `run_parser` do something else with it. `with_query` tells
 /// somebody what to expect.
-fn is_called_to_run(name: &str) -> bool {
+pub(crate) fn is_called_to_run(name: &str) -> bool {
     has_only_words(name, RUNNING, BESIDE_RUNNING) && !name.starts_with("with_")
 }
 
@@ -649,7 +649,7 @@ impl<'a> Sql<'_, 'a> {
         let pieces = self.with_schemas(&text.pieces, at);
         // `index.query("select a book")`: English and SQL are told apart by what
         // the files describe, where nobody is seen to run it.
-        let is_plain = run == Run::Named && !is_shouted(&pieces);
+        let is_plain = run == Run::Named && !facts::is_shouted(&pieces);
         for found in facts::sql_refs(&pieces) {
             self.read.extend(&text.literals);
             let kind = if found.write { fact::DB_WRITE } else { fact::DB_READ };
@@ -686,7 +686,7 @@ impl<'a> Sql<'_, 'a> {
     fn with_schemas(&self, pieces: &[Piece], at: At) -> Vec<Piece> {
         let written = pieces.iter().enumerate().map(|(i, piece)| {
             let schema = match piece {
-                Piece::Hole(expression) if is_in_front(pieces, i) => self.file.strings.schema(expression, at),
+                Piece::Hole(expression) if facts::is_in_front(pieces, i) => self.file.strings.schema(expression, at),
                 _ => None,
             };
             schema.map_or_else(|| piece.clone(), Piece::Text)
@@ -768,19 +768,6 @@ impl<'a> Sql<'_, 'a> {
     }
 }
 
-/// Whether a hole has a `.` and a name behind it: `{schema}.books`.
-fn is_in_front(pieces: &[Piece], hole: usize) -> bool {
-    let Some(Piece::Text(after)) = pieces.get(hole + 1) else {
-        return false;
-    };
-    let after = after.strip_prefix(['"', '`', ']']).unwrap_or(after);
-    match after.strip_prefix('.').map(|rest| rest.chars().next()) {
-        Some(Some(first)) => first.is_alphabetic() || matches!(first, '_' | '"' | '`' | '['),
-        Some(None) => matches!(pieces.get(hole + 2), Some(Piece::Hole(_))),
-        None => false,
-    }
-}
-
 /// The schema that is written at the end of a text, in front of the name of a
 /// table that is not: `SELECT id FROM "auth".`
 fn schema_before(pieces: &[Piece]) -> Option<String> {
@@ -795,16 +782,6 @@ fn schema_before(pieces: &[Piece]) -> Option<String> {
     let before = before.trim_end_matches(['"', '`', '[']).strip_suffix('.')?;
     let is_between = |c: char| c.is_whitespace() || matches!(c, '(' | ',');
     facts::table_name(before.rsplit(is_between).next()?)
-}
-
-/// Whether the first word of a text is in capital letters: `SELECT`.
-fn is_shouted(pieces: &[Piece]) -> bool {
-    let Some(Piece::Text(text)) = pieces.first() else {
-        return false;
-    };
-    let text = text.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
-    let mut letters = text.chars().take_while(|c| c.is_alphabetic()).peekable();
-    letters.peek().is_some() && letters.all(char::is_uppercase)
 }
 
 /// A part of a statement as a statement, so that the tables it names are read.

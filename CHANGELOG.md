@@ -102,6 +102,23 @@ answers; it is no promise of fewer tokens. Guide: `docs/ONTOLOGY.md`.
   a file describes. SQL that a macro of the file writes is read. A schema that the file spells out is put
   in front of the table (`auth.users`), and one that is put in when the program runs no longer hides
   the table behind it.
+- **The same in Python projects.** Table names that go through a helper (`f"UPDATE {table('books')}
+  ..."`, also with `.format` and `%`), a variable, a field, a constant of a class or a loop over a
+  written list are read, as a *maybe* and only for a table that a file describes. SQL that a function of
+  another file gets (`execute_with_retry(conn, "...")`) is read as a *maybe*. In a file that imports no
+  database library, `cur.execute("...")` is certain only when a file describes the table. The text of a log line or an error message is no use of a table.
+- **Classes and migrations in two folders are one database**, when Alembic's `env.py` imports the classes;
+  when only the names of the tables agree, it is a *maybe*. Before, each table was there twice and every
+  use was a *maybe*. Two services whose tables have other columns, or that make their tables themselves,
+  stay two.
+- **Routes of FastAPI, Starlette and Flask have their whole path**: with the prefix of `include_router`,
+  `register_blueprint`, `app.mount` and `Mount`, through several files. Before, only the prefix that
+  a router has itself was read, and a path without the other ones was called certain. The path of an
+  `APIRouter` or a `Blueprint` that nothing is seen to put into an application is a *maybe* now. Routes
+  in `Route(...)` and `add_api_route(...)` are new. A route that only a test registers no longer counts
+  as the one that the program calls.
+- `CREATE TABLE` in a Python or TypeScript string that is only compared, printed or the message of an
+  error no longer makes a table.
 - **Tables behind the fields of a model.** In Go, a query of GORM that loads related rows
   (`Preload("Author.Person")`, `Joins("Author")`, `Association("Tags")`) uses their tables too, with
   the table between them, also when the models are in another package. In C#, so does a query of
@@ -111,6 +128,17 @@ answers; it is no promise of fewer tokens. Guide: `docs/ONTOLOGY.md`.
   `UserManager<AppUser>`, `SignInManager<AppUser>` and `RoleManager<AppRole>` read and write them.
 - **Repositories of a project that lies in the packages of Spring itself**
   (`org.springframework.samples`) are no longer taken for classes of the library.
+- **Routes of Next.js and SvelteKit** are found: `app/**/route.ts`, `pages/api/**` and
+  `+server.ts`, with the path the folders make, in every project of a monorepo, and the requests
+  that go to them. A folder `app` of another program gives none. When two projects have the same
+  route, a request goes to the one it is written in. `docs/ONTOLOGY.md` says what is not read
+  (rewrites, middleware, server actions, pages).
+- **Requests to another host** are no longer shown as requests to the repository's own endpoint. A
+  request to `https://api.example.com/v1/models` is listed as open when a route has the same path,
+  in every language. The address in `useSWR("/api/books", fetcher)` counts as a request, as a
+  *maybe*. An answer about the callers of an endpoint says which requests are not read.
+- `argus ask "who calls POST /orders"` also finds an endpoint for any method, and "which endpoints
+  use X" says that X handles the endpoint, not the other way round.
 - **Routes of utoipa-axum** are found when the handlers are in other files than the router, with all
   prefixes. A documented handler that no router names is no longer listed as a route. Paths of Rust
   modules (`api::books::router`) are followed to their file, so more routes of axum, actix-web and

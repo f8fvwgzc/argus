@@ -2,18 +2,21 @@
 //! endpoints, database tables, queues, base classes and referenced symbols.
 
 use crate::edges::{edge, Evidence, Output, Prov};
+use crate::folders::Projects;
 use crate::lookup::{At, Found, Resolver};
 use crate::model_classes::{ModelClasses, TableOf};
 use crate::mounts::{Mounts, Prefix};
-use crate::routes::{has_hole, http_method, join_route, methods_agree, routes_match};
+use crate::routes::{
+    closer, has_hole, has_rest, http_method, is_open_at_a_hole, methods_agree, routes_match, Front, ANY,
+};
 use crate::symbols::{Index, Want};
 use crate::tables::Tables;
 use crate::targets::{Named, Targets};
 use argus_core::{
-    described, endpoint_id, fact, kind, method, normalize_route, queue_id, CallSite, EdgeType, FactSite, NodeLabel,
-    NodeRec, ResolveInput, SymbolRec,
+    described, endpoint_id, endpoint_id_in, fact, kind, method, normalize_route, queue_id, CallSite, EdgeType,
+    FactSite, NodeLabel, NodeRec, ResolveInput, SymbolRec,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Counted next to the stored edges of a type, for what has none: a call to a
 /// URL no service of the repository exposes, a query for a class that stands for
@@ -23,7 +26,7 @@ pub(crate) const EXTERNAL: &str = "external";
 pub(crate) const AMBIGUOUS: &str = "ambiguous";
 
 /// A route some symbol of the repository handles.
-struct Endpoint {
+struct Endpoint<'a> {
     id: String,
     method: String,
     route: String,
@@ -31,6 +34,24 @@ struct Endpoint {
     /// and the route, so two services exposing `GET /health` share one node;
     /// a URL path cannot say which of them a client calls.
     services: BTreeSet<String>,
+    /// Those that have one in a test, which is a stand-in for the real one.
+    in_tests: BTreeSet<String>,
+    /// The folders of the programs that serve it, `None` for one that is not known.
+    programs: BTreeSet<Option<&'a str>>,
+    /// Whether the folder of a file makes the route, and no code declares it.
+    is_by_folder: bool,
+}
+
+/// One handler of one route.
+struct Registered<'a> {
+    fact: &'a FactSite,
+    registers: &'a SymbolRec,
+    handler: &'a SymbolRec,
+    prov: Prov,
+    method: String,
+    /// Normalized, with all that is in front.
+    route: String,
+    project: Option<&'a str>,
 }
 
 /// Adds the edges of all facts. Returns the classes that stand for tables.
@@ -43,8 +64,9 @@ pub(crate) fn resolve<'a>(
     let facts = in_fixed_order(&input.facts);
     let targets = Targets::new(resolver, &input.facts, &input.schema);
     let models = ModelClasses::new(&targets, tables, &facts, &input.schema);
+    let projects = Projects::new(input, &facts);
     // Every exposed route must be known before the first client call is matched.
-    let endpoints = expose(&targets, &facts, &input.calls, out);
+    let endpoints = expose(&targets, &projects, &facts, &input.calls, out);
     for f in facts {
         let Some(owner) = owner(resolver.ix, f) else {
             continue;
@@ -53,13 +75,14 @@ pub(crate) fn resolve<'a>(
             fact::DB_READ => table(&targets, tables, &models, owner, f, EdgeType::ReadsFrom, out),
             fact::DB_WRITE => table(&targets, tables, &models, owner, f, EdgeType::WritesTo, out),
             _ if f.key.trim().is_empty() => {}
-            fact::API_CALL => api_call(owner, f, &endpoints, out),
+            fact::API_CALL => api_call(owner, f, &endpoints, &projects, out),
             fact::QUEUE_PUBLISH => queue(owner, f, EdgeType::Publishes, out),
             fact::QUEUE_CONSUME => queue(owner, f, EdgeType::Consumes, out),
             fact::INHERITS => named(resolver, owner, f, EdgeType::Inherits, out),
             fact::IMPLEMENTS => named(resolver, owner, f, EdgeType::Implements, out),
             fact::REFERENCE => named(resolver, owner, f, EdgeType::References, out),
-            // `api_expose` and `api_mount` are handled above, `table_model` below;
+            // `api_expose`, `api_mount`, `api_by_folder` and `web_project` are handled
+            // above, `table_model` below;
             // `default_export` is read by import resolution.
             _ => {}
         }
@@ -140,12 +163,16 @@ fn evidence<'e>(owner: &'e SymbolRec, f: &'e FactSite) -> Evidence<'e> {
 /// `api_documented`: the same for a route that is written above its handler and
 /// that a router takes from there. When routers are seen to name such handlers and
 /// none names this one, it is not served, and nothing is said about it.
+///
+/// `api_by_folder`: the same for a file whose folders are the route. Two projects of
+/// the repository that both have it are two programs, and have an endpoint each.
 fn expose<'a>(
     targets: &Targets<'_, 'a>,
+    projects: &Projects<'a>,
     facts: &[&'a FactSite],
     calls: &[CallSite],
     out: &mut Output,
-) -> Vec<Endpoint> {
+) -> Vec<Endpoint<'a>> {
     let ix = targets.resolver.ix;
     let mut mounts = Mounts::new(targets, facts, calls);
     for (count, what) in [(mounts.external, EXTERNAL), (mounts.ambiguous, AMBIGUOUS)] {
@@ -153,46 +180,21 @@ fn expose<'a>(
             out.stats.add(EdgeType::ExposesApi, what);
         }
     }
-    let mut endpoints: BTreeMap<String, Endpoint> = BTreeMap::new();
-    let mut add = |f: &FactSite, registers: &SymbolRec, handler: &SymbolRec, found: Prov, prefixes: &[Prefix]| {
-        let method = http_method(&f.detail);
+    let mut registered: Vec<Registered<'a>> = Vec::new();
+    let mut add = |f: &'a FactSite, registers, handler, found: Prov, prefixes: &[Prefix]| {
         for prefix in prefixes {
-            let route = normalize_route(&join_route(&prefix.text, &f.key));
+            let (whole, under) = prefix.of(&f.key);
             // A hole in a route that has no prefix is the reader's to judge.
             let is_written = f.literal && (prefix.text.is_empty() || !has_hole(&f.key));
-            let prov = Prov::written(is_written).weaker(found).weaker(prefix.prov);
-            let id = endpoint_id(&method, &route);
-            let mut node = NodeRec::bare(
-                &id,
-                NodeLabel::ApiEndpoint,
-                &format!("{method} {route}"),
-                &route,
-                &method,
-            );
-            // The lines are those of the registration, also when the handler
-            // is in another file.
-            node.file_path = evidence(registers, f).file.to_string();
-            node.service = handler.service.clone();
-            node.start_line = f.line;
-            node.end_line = f.end_line.max(f.line);
-            out.add_node(node);
-            out.add_edge(edge(
-                &handler.id,
-                &id,
-                EdgeType::ExposesApi,
-                prov,
-                evidence(registers, f),
-            ));
-            endpoints
-                .entry(id.clone())
-                .or_insert_with(|| Endpoint {
-                    id,
-                    method: method.clone(),
-                    route,
-                    services: BTreeSet::new(),
-                })
-                .services
-                .insert(handler.service.clone());
+            registered.push(Registered {
+                fact: f,
+                registers,
+                handler,
+                prov: Prov::written(is_written).weaker(found).weaker(under),
+                method: http_method(&f.detail),
+                route: normalize_route(&whole),
+                project: None,
+            });
         }
     };
     let mut served: HashSet<&str> = HashSet::new();
@@ -206,7 +208,12 @@ fn expose<'a>(
         add(f, registers, handler, found, &mounts.prefixes(ix, f));
     }
     let documented = facts.iter().filter(|f| f.kind == fact::API_DOCUMENTED);
-    let documented: Vec<_> = documented.filter_map(|f| Some((*f, ix.sym(&f.symbol_id)?))).collect();
+    let documented = documented.filter_map(|f| Some((*f, ix.sym(&f.symbol_id)?)));
+    // One with a target is on a router that other files can mount too.
+    let (in_others, documented): (Vec<_>, Vec<_>) = documented.partition(|(f, _)| !f.target.is_empty());
+    for (f, handler) in in_others {
+        add(f, handler, handler, Prov::SAME_FILE, &mounts.prefixes_in_others(ix, f));
+    }
     // The services where a router is seen to name one of these handlers.
     let is_named = |s: &SymbolRec| mounts.names(s) || mounts.may_name(ix, s) || served.contains(s.id.as_str());
     let named = documented.iter().filter(|(_, s)| is_named(s));
@@ -219,14 +226,100 @@ fn expose<'a>(
             continue;
         } else if mounts.may_name(ix, handler) || !seen.contains(handler.service.as_str()) {
             // A router there is, but not one that could be followed.
-            vec![Prefix {
-                text: String::new(),
-                prov: Prov::INFERRED_BARE,
-            }]
+            vec![Prefix::none(Prov::INFERRED_BARE)]
         } else {
             continue;
         };
         add(f, handler, handler, Prov::SAME_FILE, &prefixes);
+    }
+    // What is given to the wrapper of one export, when it is a function.
+    let mut given: BTreeMap<(&str, i64, i64, &str), Vec<Registered<'a>>> = BTreeMap::new();
+    for f in facts.iter().filter(|f| f.kind == fact::API_BY_FOLDER) {
+        let (Some(registers), Some(served)) = (owner(ix, f), projects.served(f)) else {
+            continue;
+        };
+        let named = match f.target.as_str() {
+            "" => None,
+            _ => projects.imported(targets.resolver, f, served.project),
+        };
+        let (handler, found) = match named {
+            Some(named) => named,
+            // The export itself is there, whatever it stands for. A name that was
+            // only given to a wrapper can be anything.
+            None if f.literal || f.target.is_empty() => (registers, Prov::SAME_FILE),
+            None => continue,
+        };
+        let routes = served.routes.into_iter().map(|route| Registered {
+            fact: f,
+            registers,
+            handler,
+            prov: Prov::written(f.literal && served.is_sure).weaker(found),
+            method: http_method(&f.detail),
+            route,
+            project: Some(served.project),
+        });
+        match f.literal {
+            true => registered.extend(routes),
+            false => {
+                let export = (f.file_path.as_str(), f.line, f.end_line, f.detail.as_str());
+                given.entry(export).or_default().extend(routes);
+            }
+        }
+    }
+    // Of two functions nobody says which one answers.
+    given.retain(|_, all| all.iter().all(|r| r.handler.id == all[0].handler.id));
+    registered.extend(given.into_values().flatten());
+    endpoints_of(&registered, projects, out)
+}
+
+/// The endpoints of all handlers, with their nodes and edges.
+fn endpoints_of<'a>(registered: &[Registered<'a>], projects: &Projects<'a>, out: &mut Output) -> Vec<Endpoint<'a>> {
+    let mut programs: HashMap<(&str, &str), BTreeSet<Option<&str>>> = HashMap::new();
+    for r in registered {
+        programs.entry((&r.method, &r.route)).or_default().insert(r.project);
+    }
+    let mut endpoints: BTreeMap<String, Endpoint<'a>> = BTreeMap::new();
+    for r in registered {
+        let (method, route, f) = (&r.method, &r.route, r.fact);
+        // A folder is served by the project it is in, wherever the handler is.
+        let serves = if r.project.is_some() { r.registers } else { r.handler };
+        let id = match r.project {
+            Some(project) if programs[&(method.as_str(), route.as_str())].len() > 1 => {
+                endpoint_id_in(project, method, route)
+            }
+            _ => endpoint_id(method, route),
+        };
+        let mut node = NodeRec::bare(&id, NodeLabel::ApiEndpoint, &format!("{method} {route}"), route, method);
+        // The lines are those of the registration, also when the handler
+        // is in another file.
+        node.file_path = evidence(r.registers, f).file.to_string();
+        node.service = serves.service.clone();
+        node.start_line = f.line;
+        node.end_line = f.end_line.max(f.line);
+        out.add_node(node);
+        out.add_edge(edge(
+            &r.handler.id,
+            &id,
+            EdgeType::ExposesApi,
+            r.prov,
+            evidence(r.registers, f),
+        ));
+        let endpoint = endpoints.entry(id.clone()).or_insert_with(|| Endpoint {
+            id,
+            method: method.clone(),
+            route: route.clone(),
+            services: BTreeSet::new(),
+            in_tests: BTreeSet::new(),
+            programs: BTreeSet::new(),
+            is_by_folder: r.project.is_some(),
+        });
+        let services = match r.registers.is_test || r.handler.is_test {
+            true => &mut endpoint.in_tests,
+            false => &mut endpoint.services,
+        };
+        services.insert(serves.service.clone());
+        let program = r.project.or_else(|| projects.program(evidence(r.registers, f).file));
+        endpoint.programs.insert(program);
     }
     endpoints.into_values().collect()
 }
@@ -235,20 +328,67 @@ fn expose<'a>(
 /// so the edge is inferred even when the URL is a literal. Several fitting
 /// routes, or one route that several services expose, are several candidates:
 /// an unresolved edge to a placeholder endpoint.
-fn api_call(owner: &SymbolRec, f: &FactSite, endpoints: &[Endpoint], out: &mut Output) {
+///
+/// A path without a host goes to the program that sent the page: the one the
+/// request is written in, when that has a fitting route. A host of the internet is
+/// seldom this program (`https://api.example.com/v1/models` and a proxy with the same
+/// path), and nothing says when it is: such a request stays open, and a route for all
+/// the rest of a path (`/api/{...}`) does not count for it at all.
+///
+/// What a test registers is nothing that the program calls.
+fn api_call(owner: &SymbolRec, f: &FactSite, endpoints: &[Endpoint], projects: &Projects, out: &mut Output) {
     let method = http_method(&f.detail);
-    let route = normalize_route(&f.key);
-    let mut fitting: Vec<&Endpoint> = endpoints
-        .iter()
-        .filter(|e| methods_agree(&e.method, &method) && routes_match(&e.route, &route))
-        .collect();
-    // The same path written out beats one that only fits through a parameter.
-    if fitting.iter().any(|e| e.route == route) {
-        fitting.retain(|e| e.route == route);
+    let mut route = normalize_route(&f.key);
+    let front = Front::of(&f.key);
+    let own = projects.program(evidence(owner, f).file);
+    let app = own.filter(|folder| projects.is_app(folder));
+    let services = |e: &Endpoint| match owner.is_test {
+        true => e.services.union(&e.in_tests).count(),
+        false => e.services.len(),
+    };
+    let is_own = |e: &&Endpoint| own.is_some() && e.programs.contains(&own);
+    let fits = |route: &str| -> Vec<&Endpoint> {
+        let fitting = endpoints
+            .iter()
+            .filter(|e| methods_agree(&e.method, &method) && routes_match(&e.route, route));
+        fitting
+            .filter(|e| front != Front::Public || !has_rest(&e.route))
+            .filter(|e| owner.is_test || !e.services.is_empty())
+            .collect()
+    };
+    let mut fitting = fits(&route);
+    let mut is_open = front == Front::Public;
+    let is_base = matches!((front, app), (Front::Hole(hole), Some(app)) if projects.is_base_path(app, hole));
+    if let (Front::Hole(_), Some(app)) = (front, app) {
+        // `${basePath}/api/cars` asks for `/staff/api/cars`.
+        let behind = normalize_route(&format!("{}{route}", projects.base_path(app)));
+        let here: Vec<&Endpoint> = fits(&behind).into_iter().filter(is_own).collect();
+        if behind != route && !here.is_empty() {
+            // Any other hole can be the address of another program too.
+            is_open = !is_base && !fitting.is_empty();
+            if !is_open {
+                (fitting, route) = (here, behind);
+            }
+        }
     }
+    if front == Front::Nothing || is_base {
+        if fitting.iter().any(is_own) {
+            fitting.retain(is_own);
+        } else if app.is_some() {
+            // The program has no such route. One of another program that goes by folders
+            // is at another address, unless the path begins with the base path of that.
+            let has_no_base = |p: &Option<&str>| p.is_none_or(|p| projects.base_path(p).is_empty());
+            let is_apart = |e: &&Endpoint| e.is_by_folder && e.programs.iter().all(has_no_base);
+            is_open = fitting.iter().all(is_apart);
+            if !is_open {
+                fitting.retain(|e| !is_apart(e));
+            }
+        }
+    }
+    closest(&mut fitting, &method, &route, projects);
     match fitting.as_slice() {
         [] => out.stats.add(EdgeType::CallsApi, EXTERNAL),
-        [only] if only.services.len() < 2 => {
+        [only] if services(only) < 2 && !is_open => {
             let prov = if f.literal {
                 Prov::INFERRED_HIGH
             } else {
@@ -277,6 +417,34 @@ fn api_call(owner: &SymbolRec, f: &FactSite, endpoints: &[Endpoint], out: &mut O
     }
 }
 
+/// Of several endpoints that fit a request, the ones that it can go to.
+fn closest(fitting: &mut Vec<&Endpoint>, method: &str, route: &str, projects: &Projects) {
+    // SvelteKit asks `fallback` only for a method that has no function of its own.
+    let of_method = fitting.iter().filter(|e| e.is_by_folder && e.method == method);
+    let of_method: Vec<(&str, &BTreeSet<Option<&str>>)> = of_method.map(|e| (e.route.as_str(), &e.programs)).collect();
+    fitting.retain(|e| {
+        let is_passed_over = e.is_by_folder && e.method == ANY && method != ANY;
+        !(is_passed_over && of_method.contains(&(e.route.as_str(), &e.programs)))
+    });
+    // The same path written out beats one that only fits through a parameter.
+    if fitting.iter().any(|e| e.route == route) {
+        fitting.retain(|e| e.route == route);
+    } else if fitting.len() > 1 && !fitting.iter().any(|e| is_open_at_a_hole(&e.route, route)) {
+        // A route that names the path beats one for all the rest, also that of another
+        // program.
+        if fitting.iter().any(|e| !has_rest(&e.route)) {
+            fitting.retain(|e| !has_rest(&e.route));
+        }
+        // Where folders make the routes, the closest one is asked.
+        let programs: BTreeSet<Option<&str>> = fitting.iter().flat_map(|e| e.programs.iter().copied()).collect();
+        if programs.len() == 1 && programs.iter().flatten().any(|p| projects.is_app(p)) {
+            fitting.sort_by(|a, b| closer(&a.route, &b.route));
+            let first = fitting[0].route.clone();
+            fitting.retain(|e| e.route == first);
+        }
+    }
+}
+
 /// `db_read`, `db_write`: an edge to the table the fact names, to the one of the
 /// property it names (`context.Orders`), or to the one of the model class it
 /// names. Without a class of that name, or with several, there is no edge, and it
@@ -293,13 +461,18 @@ fn table<'a>(
     let resolver = targets.resolver;
     let ev = evidence(owner, f);
     let written = Prov::written(f.literal);
-    if f.detail == described::COUNTS {
+    if f.detail == described::COUNTS || f.detail == described::SURE {
         let service = resolver.ix.file(ev.file).map_or(owner.service.as_str(), |f| &f.service);
         let meant = tables.meant(&f.key, service, ev.file);
-        if !meant.is_described() {
+        let is_sure = f.detail == described::SURE;
+        if !meant.is_described() && !is_sure {
             return out.stats.add(edge_type, EXTERNAL);
         }
-        return tables.touch(&owner.id, &meant, edge_type, Prov::INFERRED_BARE, ev, out);
+        let found = match is_sure && meant.is_described() {
+            true => written,
+            false => Prov::INFERRED_BARE,
+        };
+        return tables.touch(&owner.id, &meant, edge_type, found, ev, out);
     }
     if let Some(names) = f.detail.strip_prefix(fact::BY_FIELDS) {
         return through_fields(targets, tables, models, owner, f, (names, edge_type), out);

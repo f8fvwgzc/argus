@@ -453,6 +453,7 @@ fn polyglot_fixture_extracts_every_service() {
         fx.facts(fact::REFERENCE),
         vec![
             ("notifier.src.consumer.start", "handleOrderCreated", "", true),
+            ("orders_api", "router", "", true),
             // Column types, imported from SQLAlchemy.
             ("orders_api.models.Customer", "Integer", "", true),
             ("orders_api.models.Customer", "String", "", true),
@@ -480,7 +481,9 @@ fn polyglot_fixture_extracts_every_service() {
         for f in &file.facts {
             assert!(owns(&f.symbol_id), "{path}: {f:?}");
             assert_eq!(&f.file_path, path);
-            assert!(f.line >= 1 && f.end_line >= f.line && !f.key.is_empty(), "{f:?}");
+            // A router can be mounted without a prefix.
+            let has_key = !f.key.is_empty() || f.kind == fact::API_MOUNT;
+            assert!(f.line >= 1 && f.end_line >= f.line && has_key, "{f:?}");
         }
         for i in &file.imports {
             assert_eq!(&i.file_path, path);

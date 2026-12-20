@@ -203,6 +203,13 @@ impl Repo {
         self.target(router);
     }
 
+    /// What the router in a variable of `module` is for other files: its prefix,
+    /// and the variable that they mount.
+    pub fn router(&mut self, module: &str, variable: &str, prefix: &str, on: &str) {
+        self.fact(module, fact::API_ROUTER, variable, prefix, 1, true);
+        self.target(on);
+    }
+
     /// Reads the table of a model class that is named as `class`.
     pub fn reads(&mut self, by: &str, class: &str, line: i64) {
         self.fact(by, fact::DB_READ, "", "", line, true);
@@ -457,11 +464,12 @@ fn is_only_a_database(input: &ResolveInput, service: &str) -> bool {
             fact::TABLE_MODEL,
             fact::API_EXPOSE,
             fact::API_MOUNT,
+            fact::API_DOCUMENTED,
             fact::QUEUE_PUBLISH,
             fact::QUEUE_CONSUME,
         ];
         let mut facts = input.facts.iter();
-        facts.any(|f| f.file_path == path && kinds.contains(&f.kind.as_str()))
+        facts.any(|f| f.file_path == path && kinds.contains(&f.kind.as_str()) && f.detail != fact::GIVEN)
     };
     let has_code = |path: &str| {
         let mut symbols = input.symbols.iter();
@@ -534,9 +542,16 @@ fn tables_by_name(input: &ResolveInput, res: &Resolved, name: &str, wanted: &str
         };
         is_unclear |= found.len() > 1;
         let [table] = found.as_slice() else { continue };
+        let of_file = service_of(input, &table.place.file);
+        // The migrations of another service make the tables of its classes.
+        let mut classes = database.tables.iter().flat_map(|t| &t.models);
+        let is_joined = classes.any(|class| service_of(input, &class.file) == service);
         candidates.push((
             table_id_in(&database.id(), &table.name),
-            service_of(input, &table.place.file),
+            match is_joined && !is_only_a_database(input, of_file) {
+                true => service,
+                false => of_file,
+            },
             shared_way(path, &table.place.file),
             table.certain && is_exact,
         ));
@@ -818,14 +833,18 @@ fn tables_of(input: &ResolveInput, res: &Resolved, f: &FactSite) -> BTreeSet<Str
     tables
 }
 
-/// True when `rest` is made of the prefixes of mounts, all of them written out
-/// when `literal` is asked for.
+/// True when `rest` is made of the prefixes of mounts and routers, all of them
+/// written out when `literal` is asked for.
 fn is_mounted_at(input: &ResolveInput, rest: &str, literal: bool) -> bool {
     let keys: Vec<String> = input
         .facts
         .iter()
-        .filter(|f| f.kind == fact::API_MOUNT && (f.literal || !literal))
-        .map(|f| normalize_route(&f.key))
+        .filter(|f| f.literal || !literal)
+        .filter_map(|f| match f.kind.as_str() {
+            fact::API_MOUNT => Some(normalize_route(&f.key)),
+            fact::API_ROUTER => Some(normalize_route(&f.detail)),
+            _ => None,
+        })
         .filter(|key| key != "/")
         .collect();
     let mut open = vec![rest];
@@ -850,8 +869,16 @@ pub fn exposes(input: &ResolveInput, res: &Resolved, f: &FactSite, endpoint: &st
         bare(&normalize_route(&f.key)),
         bare(&normalize_route(&format!("/{}", f.key))),
     ];
-    let fits = |route: &String| {
-        let rest = whole.strip_suffix(route.as_str());
+    // But for the own prefix of a router that a mount replaces.
+    let is_replaced = |f: &FactSite| f.kind == fact::API_MOUNT && f.detail == fact::REPLACES;
+    let own = input.facts.iter().filter(|own| {
+        let is_own = own.kind == fact::API_ROUTER && !own.detail.is_empty() && !own.target.is_empty();
+        is_own && own.file_path == f.file_path && input.facts.iter().any(is_replaced)
+    });
+    let cut = own.filter_map(|own| routes[0].strip_prefix(normalize_route(&own.detail).as_str()));
+    let routes: Vec<&str> = routes.iter().map(String::as_str).chain(cut).collect();
+    let fits = |route: &&str| {
+        let rest = whole.strip_suffix(route);
         rest.is_some_and(|rest| is_mounted_at(input, rest, literal))
     };
     let is_route = f.kind == fact::API_EXPOSE || f.kind == fact::API_DOCUMENTED;
@@ -871,6 +898,11 @@ fn is_rust_path_to(written: &str, qualified_name: &str) -> bool {
 fn justifies(input: &ResolveInput, res: &Resolved, f: &FactSite, edge_type: EdgeType, to: &str) -> bool {
     match (f.kind.as_str(), edge_type) {
         (fact::API_EXPOSE | fact::API_DOCUMENTED, EdgeType::ExposesApi) => exposes(input, res, f, to, true),
+        // The way from the folders to the route has its own tests.
+        (fact::API_BY_FOLDER, EdgeType::ExposesApi) => {
+            let endpoint = node(res, NodeLabel::ApiEndpoint, to);
+            endpoint.kind == f.detail && endpoint.file_path == f.file_path && endpoint.start_line == f.line
+        }
         (fact::DB_READ, EdgeType::ReadsFrom)
         | (fact::DB_WRITE, EdgeType::WritesTo)
         | (fact::TABLE_MODEL, EdgeType::ReadsFrom | EdgeType::WritesTo) => tables_of(input, res, f).contains(to),

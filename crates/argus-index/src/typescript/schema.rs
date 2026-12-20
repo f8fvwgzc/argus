@@ -12,6 +12,7 @@ mod typeorm_migration;
 use super::strings::{dotted, text_of};
 use super::{arguments, children_of_kind, collapse, is_function_value, lines, member_name, text, unwrap, Ctx};
 use crate::facts::{plain_text, push_text, template_key, Piece};
+use crate::run::is_only_data;
 use crate::sites::{may_be_ddl, statements, takes_away, unread, with_characters, Sites};
 use argus_core::schema::{Key, SchemaOp, SchemaSite, SchemaSource};
 use std::cell::{Cell, RefCell};
@@ -847,7 +848,7 @@ impl<'t, 'a> Reader<'t, 'a> {
             .pieces
             .iter()
             .any(|p| matches!(p, Piece::Text(t) if may_be_ddl(t)));
-        if !is_ddl {
+        if !is_ddl || (!self.in_migration && is_only_data(node, self.src)) {
             return true;
         }
         let Some((pieces, at)) = self.pieces(node) else {

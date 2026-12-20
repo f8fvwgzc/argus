@@ -142,7 +142,7 @@ fn two_pieces_of_code_that_meet_at_a_table_name_are_a_guess_from_either_end() {
         std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
         std::fs::write(
             root.join(path),
-            format!("def {name}(cur):\n    cur.execute(\"{sql}\")\n"),
+            format!("import sqlite3\n\n\ndef {name}(cur):\n    cur.execute(\"{sql}\")\n"),
         )
         .unwrap();
     }

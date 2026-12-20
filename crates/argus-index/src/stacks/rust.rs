@@ -22,6 +22,8 @@ use crate::facts::{fact_about, fact_site};
 use argus_core::schema::{SchemaOp, SchemaSource};
 use argus_core::{kind, FactSite};
 use names::Names;
+// The same in Python.
+pub(crate) use sql::is_called_to_run;
 use text::Strings;
 use tree::{At, Chain, Tree};
 

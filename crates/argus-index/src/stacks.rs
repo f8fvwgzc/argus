@@ -20,6 +20,7 @@ mod rust;
 
 use argus_core::schema::{SchemaOp, SchemaSite, SchemaSource};
 use argus_core::{lang, stable_id, FactSite, ParsedFile, SymbolRec};
+pub(crate) use rust::is_called_to_run;
 use tree_sitter::{Language, Node, Parser};
 
 /// One file, as a reader sees it.

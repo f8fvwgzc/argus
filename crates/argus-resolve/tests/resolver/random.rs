@@ -168,11 +168,26 @@ const WRITTEN: &[&str] = &[
     "Repo.save_all",
     "<T>",
 ];
+/// Routers as the reader of Python tells them.
+const ROUTERS: &[&str] = &[
+    "router",
+    "api",
+    "util.router",
+    "helper()",
+    "save()",
+    "save(app)",
+    "Repo().router",
+    "()",
+];
 const FACT_KINDS: &[&str] = &[
     fact::API_EXPOSE,
     fact::API_EXPOSE,
     fact::API_MOUNT,
     fact::API_MOUNT,
+    fact::API_MOUNT,
+    fact::API_ROUTER,
+    fact::API_ROUTER,
+    fact::API_DOCUMENTED,
     fact::API_CALL,
     fact::API_CALL,
     fact::DB_READ,
@@ -316,8 +331,9 @@ fn random_repo(seed: u64) -> Repo {
     for line in 1..=rng.below(24) as i64 {
         let fact_kind = rng.pick(FACT_KINDS);
         let (key, detail) = match fact_kind {
-            fact::API_EXPOSE | fact::API_CALL => (rng.pick(ROUTES), rng.pick(METHODS)),
-            fact::API_MOUNT => (rng.pick(PREFIXES), ""),
+            fact::API_EXPOSE | fact::API_DOCUMENTED | fact::API_CALL => (rng.pick(ROUTES), rng.pick(METHODS)),
+            fact::API_MOUNT => (rng.pick(PREFIXES), rng.pick(&["", "", "", fact::GIVEN, fact::REPLACES])),
+            fact::API_ROUTER => (rng.pick(ROUTERS), rng.pick(PREFIXES)),
             fact::DB_READ | fact::DB_WRITE if rng.chance(50) => ("", ""),
             fact::DB_READ | fact::DB_WRITE => (rng.pick(TABLES), ""),
             fact::TABLE_MODEL => (rng.pick(TABLES), of_schema.pick(PROPERTIES)),
@@ -342,11 +358,16 @@ fn random_repo(seed: u64) -> Repo {
         let names_another = match fact_kind {
             fact::API_MOUNT => true,
             fact::DB_READ | fact::DB_WRITE => key.is_empty(),
-            fact::API_EXPOSE | fact::TABLE_MODEL => rng.chance(40),
+            fact::API_EXPOSE | fact::API_DOCUMENTED | fact::TABLE_MODEL => rng.chance(40),
+            fact::API_ROUTER => rng.chance(50),
             _ => false,
         };
         if names_another {
-            r.target(rng.pick(TARGETS));
+            r.target(rng.pick(if fact_kind == fact::API_ROUTER {
+                ROUTERS
+            } else {
+                TARGETS
+            }));
         }
     }
     for _ in 0..rng.below(4) {
@@ -478,6 +499,9 @@ fn check_depends_on(input: &ResolveInput, res: &Resolved) {
     ] {
         for u in resolved.iter().filter(|e| e.edge_type == uses) {
             for p in resolved.iter().filter(|e| e.edge_type == provides && e.to == u.to) {
+                if uses == EdgeType::CallsApi && !is_test(input, &u.from) && is_of_test(input, p) {
+                    continue;
+                }
                 propose(
                     service_of(u, &u.from),
                     service_of(p, &p.from),
@@ -496,8 +520,19 @@ fn check_depends_on(input: &ResolveInput, res: &Resolved) {
     assert_eq!(found, wanted, "DEPENDS_ON pairs and whether each is static");
 }
 
+fn is_test(input: &ResolveInput, symbol: &str) -> bool {
+    input.symbols.iter().any(|s| s.id == symbol && s.is_test)
+}
+
+/// Whether a test says what the edge says.
+fn is_of_test(input: &ResolveInput, e: &EdgeRec) -> bool {
+    let is_in = |s: &argus_core::SymbolRec| s.kind == kind::MODULE && s.file_path == e.evidence_file;
+    is_test(input, &e.from) || input.symbols.iter().any(|s| is_in(s) && s.is_test)
+}
+
 /// A stored `CALLS_API` edge is a guess at one endpoint of one service, and the
-/// caller wrote at least one path segment of it.
+/// caller wrote at least one path segment of it. What tests expose counts for
+/// tests only.
 fn check_api_calls(input: &ResolveInput, res: &Resolved) {
     let symbol_service: HashMap<&str, &str> = input
         .symbols
@@ -513,7 +548,7 @@ fn check_api_calls(input: &ResolveInput, res: &Resolved) {
     for e in of_type(res, EdgeType::CallsApi).filter(|e| e.method != "unresolved") {
         assert_eq!(e.method, "inferred", "{e:?}");
         let exposing: BTreeSet<&str> = of_type(res, EdgeType::ExposesApi)
-            .filter(|x| x.to == e.to)
+            .filter(|x| x.to == e.to && (is_test(input, &e.from) || !is_of_test(input, x)))
             .map(|x| symbol_service.get(x.from.as_str()).copied().unwrap_or(""))
             .collect();
         assert_eq!(exposing.len(), 1, "endpoint of several services: {e:?}");
@@ -761,7 +796,7 @@ fn check_static_bindings(input: &ResolveInput, res: &Resolved) {
 fn random_repositories_keep_every_invariant() {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut reasons: BTreeSet<&str> = BTreeSet::new();
-    for seed in 0..1200 {
+    for seed in 0..1600 {
         let repo = random_repo(seed);
         let res = run(&repo);
         check_calls(&repo.input, &res);

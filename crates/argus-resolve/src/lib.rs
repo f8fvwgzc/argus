@@ -21,6 +21,7 @@ mod derive;
 mod dropped;
 mod edges;
 mod facts;
+mod folders;
 mod imports;
 mod lookup;
 mod model_classes;
@@ -45,7 +46,7 @@ use argus_core::{ResolveInput, Resolved};
 /// Counts the changes of the rules that make edges. Raise it with every one:
 /// edges are only made again when a file changed, so a graph stored by an older
 /// Argus keeps its old edges until somebody sees that this number is another.
-pub const RULES: u32 = 10;
+pub const RULES: u32 = 11;
 
 /// Resolve a whole repository. Nodes are sorted by label and id, edges by type,
 /// `from` and `to`, with at most one edge per (from, to, type).
@@ -71,9 +72,18 @@ pub fn resolve(input: &ResolveInput) -> Resolved {
     };
     calls::resolve(&resolver, &input.calls, &mut out);
     // Before the edges to tables: they end at the tables that are described.
-    let shared = shared::database_folders(input);
-    let schema = schema::schema_of(&input.files, &input.schema, &shared);
-    let tables = tables::Tables::new(&ix, &schema, &shared);
+    let working = shared::working_files(input);
+    let shared = shared::database_folders(input, &working);
+    let known = schema::Known {
+        files: &input.files,
+        sites: &input.schema,
+        calls: &input.calls,
+        shared: &shared,
+        working: &working,
+    };
+    let apart = schema::Apart::new(&known, out.edges());
+    let schema = schema::schema_of(&input.files, &input.schema, &shared, &apart);
+    let tables = tables::Tables::new(&ix, &schema, &shared, &apart);
     tables.add_nodes(&schema, &mut out);
     tables.add_keys(&schema, &mut out);
     tables.add_views(&ix, &input.schema, &mut out);

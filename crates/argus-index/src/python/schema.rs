@@ -8,6 +8,7 @@ mod values;
 
 use super::strings::{dotted, text_of};
 use super::{lines, text, Args, Ctx};
+use crate::run::is_only_data;
 use crate::sites::{may_be_ddl, takes_away, Sites};
 use argus_core::schema::{SchemaOp, SchemaSite, SchemaSource};
 use std::collections::{HashMap, HashSet};
@@ -477,7 +478,7 @@ impl<'t, 'a> Reader<'t, 'a> {
             crate::facts::Piece::Text(t) => may_be_ddl(t),
             crate::facts::Piece::Hole(_) => false,
         });
-        if is_ddl {
+        if is_ddl && !is_only_data(node, self.src) {
             if let values::Value::Text(pieces, at) = self.value(node, &values::Names::default()) {
                 self.add_code_sql(&pieces, at, !place.conditional);
             }

@@ -10,6 +10,7 @@
 //!   orders`, `the orders table`),
 //! * `{n}` is one of the things that can be counted or listed.
 
+use crate::names::METHODS;
 use argus_core::NodeLabel;
 use serde::{Deserialize, Serialize};
 
@@ -365,9 +366,9 @@ fn words(question: &str) -> Vec<Word> {
     // An HTTP method and a path are one name.
     let mut joined: Vec<Word> = Vec::new();
     for w in out {
-        let verb = joined.last().is_some_and(|p| {
-            !p.quoted && ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "ANY"].contains(&p.text.as_str())
-        });
+        let verb = joined
+            .last()
+            .is_some_and(|p| !p.quoted && METHODS.contains(&p.text.as_str()));
         if verb && !w.quoted && w.text.starts_with('/') {
             if let Some(p) = joined.last_mut() {
                 p.text = format!("{} {}", p.text, w.text);

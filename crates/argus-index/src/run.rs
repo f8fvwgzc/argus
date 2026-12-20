@@ -19,6 +19,8 @@ enum Goes<'a> {
     Nowhere,
     /// To a call that runs SQL.
     ToDatabase,
+    /// To a call that can run SQL, and as well something else.
+    ToWord,
     /// To the function of this name.
     ToFunction(&'a str),
     /// To a name that is used in these bytes.
@@ -54,35 +56,61 @@ struct Around<'t, 'a> {
     function: Option<usize>,
 }
 
+/// What says that a text runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum By {
+    /// It gets to a call that is named like one of a library.
+    Library,
+    /// The same, but the name is a word that many things have, and what it is
+    /// called on does not say that it is a database: `parser.run("...")`.
+    Word,
+    /// It gets to a function of the project that is not in this file, and only
+    /// the name of that function says it: `execute_with_retry(conn, "...")`.
+    Project,
+}
+
 /// The nodes of the texts that run.
 pub(crate) fn texts_that_run(root: Node, src: &[u8]) -> HashSet<usize> {
+    let texts = who_runs(root, src, &|_| false).into_iter();
+    texts
+        .filter(|(_, by)| *by != By::Project)
+        .map(|(node, _)| node)
+        .collect()
+}
+
+/// The nodes of the texts that run. `is_called_to_run` tells whether a function
+/// has the name of one that runs the statement it is given.
+pub(crate) fn who_runs(root: Node, src: &[u8], is_called_to_run: &dyn Fn(&str) -> bool) -> HashMap<usize, By> {
     let (mut leaves, functions) = read(root, src);
     let mut names: HashMap<&str, BTreeSet<usize>> = HashMap::new();
     let mut helpers: HashSet<&str> = HashSet::new();
-    let mut texts = HashSet::new();
-    for _ in 0..MOST_STEPS {
-        let before = leaves.len();
-        leaves.retain(|leaf| {
-            let runs = match &leaf.goes {
-                Goes::Nowhere => false,
-                Goes::ToDatabase => true,
-                Goes::ToFunction(name) => helpers.contains(name),
-                Goes::ToName(name, bytes) => is_used(&names, name, bytes),
-            };
-            if runs {
-                match leaf.what {
-                    What::Name(name) => drop(names.entry(name).or_default().insert(leaf.at)),
-                    What::Text(node) => drop(texts.insert(node)),
+    let mut texts = HashMap::new();
+    for by in [By::Library, By::Word, By::Project] {
+        for _ in 0..MOST_STEPS {
+            let before = leaves.len();
+            leaves.retain(|leaf| {
+                let runs = match &leaf.goes {
+                    Goes::Nowhere => false,
+                    Goes::ToDatabase => true,
+                    Goes::ToWord => by != By::Library,
+                    Goes::ToFunction(name) => helpers.contains(name) || (by == By::Project && is_called_to_run(name)),
+                    Goes::ToName(name, bytes) => is_used(&names, name, bytes),
+                };
+                if runs {
+                    match leaf.what {
+                        What::Name(name) => drop(names.entry(name).or_default().insert(leaf.at)),
+                        What::Text(node) => drop(texts.insert(node, by)),
+                    }
                 }
+                !runs
+            });
+            if leaves.len() == before {
+                break;
             }
-            !runs
-        });
-        if leaves.len() == before {
-            break;
-        }
-        for f in &functions {
-            if f.parameters.iter().any(|name| is_used(&names, name, &f.bytes)) {
-                helpers.insert(f.name);
+            for f in &functions {
+                if f.parameters.iter().any(|name| is_used(&names, name, &f.bytes)) {
+                    helpers.insert(f.name);
+                }
             }
         }
     }
@@ -200,7 +228,10 @@ fn goes_to<'a>(
             } else if !statements.contains(&node.id()) {
                 Goes::Nowhere
             } else if runs_sql(name) {
-                Goes::ToDatabase
+                match is_word(name) && !is_on_database(call.node, src) {
+                    true => Goes::ToWord,
+                    false => Goes::ToDatabase,
+                }
             } else {
                 Goes::ToFunction(name)
             }
@@ -347,9 +378,60 @@ const RUNS_SQL: &[&str] = &[
     "unsafe",
 ];
 
+/// Those of them that say nothing about a database by themselves.
+const WORDS: &[&str] = &[
+    "all",
+    "any",
+    "batch",
+    "copy",
+    "declare",
+    "each",
+    "explain",
+    "get",
+    "iterate",
+    "literal",
+    "none",
+    "one",
+    "pluck",
+    "prepare",
+    "raw",
+    "run",
+    "statement",
+    "stream",
+    "text",
+    "unsafe",
+];
+
+/// In small letters, without `_` and `$`.
+fn plain(name: &str) -> String {
+    let letters = name.chars().filter(|c| !matches!(c, '_' | '$'));
+    letters.collect::<String>().to_ascii_lowercase()
+}
+
 fn runs_sql(name: &str) -> bool {
-    let plain: String = name.chars().filter(|c| !matches!(c, '_' | '$')).collect();
-    RUNS_SQL.binary_search(&plain.to_ascii_lowercase().as_str()).is_ok()
+    RUNS_SQL.binary_search(&plain(name).as_str()).is_ok()
+}
+
+fn is_word(name: &str) -> bool {
+    WORDS.binary_search(&plain(name).as_str()).is_ok()
+}
+
+/// Whether a call is one on a connection, or of something that the class around
+/// it has for itself: `self.db.run(...)`, `self._run(...)`.
+fn is_on_database(call: Node, src: &[u8]) -> bool {
+    let callee = call.child_by_field_name("function");
+    let Some(object) = callee.and_then(|c| c.child_by_field_name("object")) else {
+        return false;
+    };
+    let name = match object.kind() {
+        // `get_connection().run(...)`
+        "call" | "call_expression" => object.child_by_field_name("function").map_or("", |f| last_name(f, src)),
+        "this" => return true,
+        _ => last_name(object, src),
+    };
+    let name = name.to_ascii_lowercase();
+    let mut words = name.split('_');
+    matches!(name.as_str(), "self" | "cls") || words.any(|word| CONNECTIONS.contains(&word))
 }
 
 fn text<'a>(node: Node, src: &'a [u8]) -> &'a str {
@@ -366,6 +448,77 @@ fn last_name<'a>(node: Node, src: &'a [u8]) -> &'a str {
     };
     last.map_or("", |last| text(last, src))
 }
+
+/// Calls that show a text or look for it, and never run it.
+const SHOWS: &[&str] = &[
+    "assertEqual",
+    "assertIn",
+    "critical",
+    "debug",
+    "endsWith",
+    "endswith",
+    "error",
+    "exception",
+    "includes",
+    "info",
+    "log",
+    "print",
+    "startsWith",
+    "startswith",
+    "toBe",
+    "toContain",
+    "toEqual",
+    "warn",
+    "warning",
+];
+
+/// Whether a text is compared, shown or the message of an error right where it
+/// stands, so that it says nothing about a database. Of any other text that
+/// nothing in the file runs this is not known: another file can run it.
+pub(crate) fn is_only_data(text_node: Node, src: &[u8]) -> bool {
+    let is_error = |node: Node| matches!(node.kind(), "raise_statement" | "throw_statement");
+    let mut node = text_node;
+    while let Some(outer) = node.parent() {
+        match outer.kind() {
+            "concatenated_string" | "parenthesized_expression" | "binary_operator" => {}
+            "binary_expression" => {
+                let sign = outer.child_by_field_name("operator").map_or("", |o| text(o, src));
+                if sign != "+" {
+                    return matches!(sign, "==" | "===" | "!=" | "!==");
+                }
+            }
+            "comparison_operator" | "assert_statement" => return true,
+            "argument_list" | "arguments" => {
+                let Some(call) = outer.parent() else { return false };
+                let called = ["function", "constructor"];
+                let called = called.iter().find_map(|field| call.child_by_field_name(field));
+                let called = called.map_or("", |c| last_name(c, src));
+                // `return NotFound(...)` can be anything, `return LookupError(...)` not.
+                let is_message = SHOWS.contains(&called) || called.ends_with("Error") || called.ends_with("Exception");
+                return is_message || call.parent().is_some_and(is_error);
+            }
+            _ => return is_error(outer),
+        }
+        node = outer;
+    }
+    false
+}
+
+/// Names of a connection, in front of the statement: `self.execute(conn, "...")`.
+const CONNECTIONS: &[&str] = &[
+    "client",
+    "conn",
+    "connection",
+    "cur",
+    "cursor",
+    "database",
+    "db",
+    "engine",
+    "pool",
+    "session",
+    "transaction",
+    "tx",
+];
 
 /// What a call calls, and its arguments that can be a statement: the first, or the
 /// second when the first is the connection (`execute_values(cur, "...", rows)`).
@@ -389,9 +542,14 @@ fn called<'a>(node: Node, src: &'a [u8]) -> Option<(&'a str, Vec<usize>)> {
     if let Some(arguments) = node.child_by_field_name("arguments") {
         let mut cursor = arguments.walk();
         let given = arguments.named_children(&mut cursor);
+        let mut is_behind = is_bare;
         for (place, argument) in given.filter(|a| a.kind() != "comment").take(8).enumerate() {
-            if place == 0 || (place == 1 && is_bare) || argument.kind() == "keyword_argument" {
+            if place == 0 || (place == 1 && is_behind) || argument.kind() == "keyword_argument" {
                 statements.push(argument.id());
+            }
+            if place == 0 {
+                let name = last_name(argument, src).trim_start_matches('_');
+                is_behind |= CONNECTIONS.contains(&name);
             }
         }
     }
@@ -586,7 +744,9 @@ db.query('INSERT INTO audit VALUES (?)', ['DELETE FROM users']);
         let deep = format!("cur.execute({}'SELECT 1 FROM a')", "'x' + ".repeat(3_000));
         assert_eq!(python(&deep), "a");
         assert!(
-            RUNS_SQL.windows(2).all(|pair| pair[0] < pair[1]),
+            [RUNS_SQL, WORDS]
+                .iter()
+                .all(|list| list.windows(2).all(|pair| pair[0] < pair[1])),
             "a search needs the order"
         );
     }

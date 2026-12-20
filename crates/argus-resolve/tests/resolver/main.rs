@@ -6,8 +6,10 @@
 //! (confidence bands, justified static edges, sorted output, same output for
 //! shuffled input) on that test's input.
 
+mod apart;
 mod derived;
 mod facts;
+mod folders;
 mod guesses;
 mod invariants;
 mod mounts;

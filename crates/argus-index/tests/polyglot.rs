@@ -227,7 +227,8 @@ fn every_fact_points_at_a_symbol_of_its_file() {
             assert_eq!(&f.file_path, path);
             assert!(file.symbols.iter().any(|s| s.id == f.symbol_id), "{path}: {f:?}");
             assert!(f.line >= 1 && f.end_line >= f.line, "{f:?}");
-            assert!(!f.key.is_empty(), "{f:?}");
+            // A router can be mounted without a prefix.
+            assert!(!f.key.is_empty() || f.kind == fact::API_MOUNT, "{f:?}");
         }
     }
 }

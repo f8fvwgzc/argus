@@ -49,6 +49,8 @@ impl Lang {
 /// (`export default { ... }`): a reference to that import mentions the module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Want {
+    /// A function that is no member, and nothing else.
+    Function,
     /// What a bare call `f()` can reach: a function or a class (its constructor).
     Callable,
     /// What `x.f()` can reach by name alone: a method or a function.
@@ -69,6 +71,7 @@ pub(crate) enum Want {
 impl Want {
     pub fn admits(self, k: &str) -> bool {
         match self {
+            Want::Function => k == kind::FUNCTION,
             Want::Callable => k == kind::FUNCTION || k == kind::CLASS,
             Want::Member => k == kind::METHOD || k == kind::FUNCTION,
             Want::CallTarget => k == kind::FUNCTION || k == kind::METHOD || k == kind::CLASS,
@@ -82,7 +85,7 @@ impl Want {
 
     /// True for the lookups that look for something to call.
     fn is_call(self) -> bool {
-        matches!(self, Want::Callable | Want::Member | Want::CallTarget)
+        matches!(self, Want::Function | Want::Callable | Want::Member | Want::CallTarget)
     }
 }
 

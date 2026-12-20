@@ -3,7 +3,7 @@
 use super::answers::*;
 use super::forms::{Access, Asked, Form};
 use super::links::{is_common, is_open, Loose};
-use super::{candidate, chain_row, count_of, edge_row, first_of, named, steps, Answer, Asking, Row, Subject};
+use super::{candidate, chain_row, count_of, edge_row, first_of, named, said, steps, Answer, Asking, Row, Subject};
 use crate::names::display_name;
 use crate::ontology::{relation, Bounds, Certainty, Derived, Given, Rule};
 use anyhow::Result;
@@ -454,8 +454,9 @@ pub(super) const TABLES_KNOWN: &str =
 /// Where the graph's endpoints come from: what the readers of the languages take for a route.
 pub(super) const ROUTES_KNOWN: &str =
     "A route is read where code declares it in the way of a framework the readers know: a decorator in Python (as \
-     FastAPI and Flask have them), Express and NestJS in TypeScript and JavaScript, and the usual web frameworks of \
-     Rust, Go, Java, Kotlin and C#. One that is declared in another way is not in the graph.";
+     FastAPI and Flask have them), Express and NestJS in TypeScript and JavaScript, the folders of Next.js and \
+     SvelteKit, and the usual web frameworks of Rust, Go, Java, Kotlin and C#. One that is declared in another way is \
+     not in the graph.";
 
 impl Asking<'_> {
     /// Says which of `code` is started by a message: the endpoints that lead to
@@ -573,22 +574,21 @@ impl Asking<'_> {
     }
 }
 
+/// The row of an endpoint with the last link on the way. A function handles an
+/// endpoint, also where the way goes from the endpoint to the function.
 pub(super) fn endpoint_row(f: &Derived, from: &NodeRec, nodes: &HashMap<String, NodeRec>) -> Row {
-    let last = f.premises.last();
-    let how = last.map_or("reaches", |e| relation(e.edge_type).verb);
-    let to = nodes.get(&f.to).map(display_name).unwrap_or_default();
-    let via = f
-        .nodes()
-        .unwrap_or_default()
-        .iter()
-        .rev()
-        .nth(1)
-        .and_then(|id| nodes.get(*id))
-        .map(display_name)
-        .unwrap_or_default();
+    let last = f.premises.last().map(|e| said(e, nodes)).unwrap_or_default();
+    let text = match f.premises.len() {
+        1 => last,
+        _ => format!("{}: {last}", from.name),
+    };
     Row {
-        via: how.to_string(),
-        ..chain_row(format!("{}: {via} {how} {to}", from.name), from, f, nodes)
+        via: f
+            .premises
+            .last()
+            .map_or("reaches", |e| relation(e.edge_type).verb)
+            .to_string(),
+        ..chain_row(text, from, f, nodes)
     }
 }
 
