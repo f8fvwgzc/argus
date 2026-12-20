@@ -235,6 +235,7 @@ pub fn mixin(type_name: &str, written: &[&str], includes: &[&str]) -> SchemaOp {
         columns: columns(written),
         keys: Vec::new(),
         includes: includes.iter().map(|i| i.to_string()).collect(),
+        relations: Vec::new(),
     }
 }
 

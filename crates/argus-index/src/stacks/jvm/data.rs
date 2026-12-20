@@ -3,7 +3,7 @@
 //! the table as text, and Exposed's table objects.
 
 use super::jpql;
-use super::scope::{is_of_library, is_stringlike, Value};
+use super::scope::{is_stringlike, Value};
 use super::syntax::{self, Class, ClassKind, Method, Type};
 use super::{exposed, Call, Ctx, Place, Reader};
 use crate::ddl::Statement;
@@ -508,7 +508,7 @@ impl<'a> Reader<'a> {
         let Some(class) = self.receiver_type(call, ctx) else {
             return;
         };
-        let is_library = self.imports.path(&class).is_some_and(is_of_library) || self.is_manager(&class);
+        let is_library = self.imports.is_of_library(&class) || self.is_manager(&class);
         if class.starts_with(char::is_uppercase) && !is_library {
             let kind = if write { fact::DB_WRITE } else { fact::DB_READ };
             self.fact((ctx.owner, link.lines), kind, "", fact::BY_OBJECT, true, &class);

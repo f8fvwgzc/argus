@@ -301,12 +301,12 @@ fn table<'a>(
         }
         return tables.touch(&owner.id, &meant, edge_type, Prov::INFERRED_BARE, ev, out);
     }
+    if let Some(names) = f.detail.strip_prefix(fact::BY_FIELDS) {
+        return through_fields(targets, tables, models, owner, f, (names, edge_type), out);
+    }
     let found = if f.key.trim().is_empty() {
         if f.target.trim().is_empty() {
             return;
-        }
-        if let Some(names) = f.detail.strip_prefix(fact::BY_FIELDS) {
-            return through_fields(targets, tables, models, owner, f, (names, edge_type), out);
         }
         if f.detail == fact::BY_OBJECT {
             return through_object(targets, tables, models, owner, f, edge_type, out);
@@ -403,12 +403,16 @@ fn through_fields<'a>(
 ) {
     let (resolver, ev) = (targets.resolver, evidence(owner, f));
     let mut prov = Prov::written(f.literal);
-    let (mut user, mut at, mut target) = (owner, At::fact(owner, f), f.target.as_str());
+    let mut found = match f.key.trim() {
+        "" => targets.class(owner, At::fact(owner, f), &f.target),
+        // `context.Orders`: the class is the one whose rows it holds.
+        set => models.class_of_property(resolver.ix, ev.file, set),
+    };
     let mut names = names.split('.').peekable();
     while let Some(name) = names.next() {
-        let class = match targets.class(user, at, target) {
-            Named::One(class, found) => {
-                prov = prov.weaker(found);
+        let class = match found {
+            Named::One(class, by) => {
+                prov = prov.weaker(by);
                 class
             }
             Named::Several => return out.stats.add(edge_type, AMBIGUOUS),
@@ -442,16 +446,12 @@ fn through_fields<'a>(
         let Some(next) = next else {
             return out.stats.add(edge_type, EXTERNAL);
         };
-        let line = class.start_line;
-        (user, at, target) = (
-            class,
-            At {
-                user: &class.id,
-                file,
-                line,
-            },
-            next,
-        );
+        let at = At {
+            user: &class.id,
+            file,
+            line: class.start_line,
+        };
+        found = targets.class(class, at, next);
     }
 }
 

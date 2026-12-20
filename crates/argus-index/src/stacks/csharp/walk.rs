@@ -276,6 +276,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             | "preproc_if" => self.branch(),
             "variable_declaration" if !self.frame().in_class => self.declare(node),
             "assignment_expression" => self.assign(node),
+            "query_expression" => self.query_with_clauses(node),
             "from_clause" | "join_clause" => {
                 // `from line in context.Lines`, `join part in context.Parts on ...`
                 let sources = children(node).into_iter();
@@ -603,6 +604,14 @@ impl<'s, 'a> Reader<'s, 'a> {
                         break;
                     };
                     cur = inner;
+                }
+                // `found ? throw new Taken() : new Order()`
+                "conditional_expression" => {
+                    let sides = ["consequence", "alternative"];
+                    let mut sides = sides.iter().filter_map(|side| cur.child_by_field_name(side));
+                    let says_type = |n: &Node| !matches!(n.kind(), "throw_expression" | "null_literal");
+                    let Some(side) = sides.find(says_type) else { break };
+                    cur = side;
                 }
                 "invocation_expression" => {
                     let chain = Chain::of(src, cur);

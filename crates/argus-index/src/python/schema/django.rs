@@ -471,6 +471,7 @@ impl<'t, 'a> Reader<'t, 'a> {
                 columns,
                 keys,
                 includes,
+                relations: Vec::new(),
             }
         } else {
             let comment = word("db_table_comment").map(|w| w.0).unwrap_or_default();

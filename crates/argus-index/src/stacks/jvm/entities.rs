@@ -107,6 +107,7 @@ impl<'a> Reader<'a> {
                 columns: parts.columns,
                 keys,
                 includes,
+                relations: Vec::new(),
             };
             self.site(at.id, lines, source, true, op);
             for (why, lines) in parts.unread {

@@ -250,6 +250,7 @@ impl<'t, 'a> Reader<'t, 'a> {
                 columns: read.columns,
                 keys,
                 includes,
+                relations: Vec::new(),
             };
             self.sites.add(at, SchemaSource::Model, certain && base_known, op);
             return;

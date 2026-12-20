@@ -1029,6 +1029,7 @@ impl<'t, 'a> Reader<'t, 'a> {
             columns: definitions,
             keys,
             includes: columns.includes,
+            relations: Vec::new(),
         };
         self.sites.add(lines(value), SchemaSource::Model, columns.complete, op);
     }

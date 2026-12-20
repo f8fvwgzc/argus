@@ -10,7 +10,7 @@ use super::names::{is_interface_name, Class};
 use super::syntax::{attributes, child_of_kind, children, modifiers, number, one_line, Args, Attribute, Type};
 use super::walk::Reader;
 use argus_core::fact;
-use argus_core::schema::{ColumnDef, Key, KeyKind, Reference, SchemaOp, SchemaSource, TableDef};
+use argus_core::schema::{ColumnDef, Key, KeyKind, Reference, Relation, SchemaOp, SchemaSource, TableDef};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -158,6 +158,7 @@ impl<'a> Reader<'_, 'a> {
             return;
         }
         let shape = self.shape(class);
+        let relations = self.relations(class);
         let lines = self.src.lines(class.node);
         let type_name = class.name.to_string();
         let base = class.base_class().filter(|b| !b.name.is_empty());
@@ -181,7 +182,7 @@ impl<'a> Reader<'_, 'a> {
                 includes,
                 if_missing: false,
                 comment,
-                relations: Vec::new(),
+                relations,
             };
             self.site(lines, SchemaSource::Model, certain, SchemaOp::CreateTable(table));
         } else if !shape.columns.is_empty() {
@@ -190,10 +191,45 @@ impl<'a> Reader<'_, 'a> {
                 columns: shape.columns,
                 keys: shape.keys,
                 includes,
+                relations,
             };
             // Whether it is kept in a database is for the one to say who names it.
             self.site(lines, SchemaSource::Model, true, mixin);
         }
+    }
+
+    /// The properties that lead to other classes: `Buyer Buyer`,
+    /// `IReadOnlyCollection<Line> Lines => lines`. Whether such a class has a table
+    /// stands in its own file.
+    fn relations(&self, class: &Class<'a>) -> Vec<Relation> {
+        let properties = class.members.iter().filter(|m| m.kind() == "property_declaration");
+        properties.filter_map(|p| self.leads_to(*p)).collect()
+    }
+
+    fn leads_to(&self, property: Node<'a>) -> Option<Relation> {
+        let src = self.src;
+        let is_left_out = modifiers(src, property).contains(&"static")
+            || attributes(src, property).iter().any(|a| a.name == "NotMapped");
+        let ty = Type::of(src, property.child_by_field_name("type")?).unwrapped(src);
+        let many = COLLECTIONS.contains(&ty.name);
+        let class = if many { Type::of(src, *ty.args.first()?) } else { ty };
+        let name = class.name;
+        let is_class = !name.is_empty()
+            && !class.keyword
+            && !is_value_type(name)
+            && name != "String"
+            && class.args.is_empty()
+            && !self.names.enums.contains(name)
+            && !NEVER_COLUMNS.contains(&name)
+            && !is_interface_name(name);
+        (is_class && !is_left_out).then(|| Relation {
+            field: src
+                .text(property.child_by_field_name("name").unwrap_or(property))
+                .to_string(),
+            class: name.to_string(),
+            holds_key: !many && !class.array,
+            ..Relation::default()
+        })
     }
 
     /// The columns and keys of a class.
@@ -492,9 +528,11 @@ impl<'a> Reader<'_, 'a> {
             }
         }
         let owner = self.frame().symbol;
+        let of_library = self.identity_sets(class);
         self.drafts.extend(
             sets.into_iter()
-                .map(|(name, entity, node)| Draft::of_set(owner, name, entity, node)),
+                .map(|(name, entity, node)| Draft::of_set(owner, name, entity, node))
+                .chain(of_library),
         );
     }
 }

@@ -21,6 +21,7 @@ fn in_three_files(files: [&str; 3]) -> Files {
                 ..primary(&["Id"])
             }],
             includes: vec![],
+            relations: vec![],
         },
     );
     f.model(context, class("Book", "Books", &[], &["Book"])).certain = false;
@@ -198,6 +199,7 @@ fn a_relation_whose_class_is_a_guess_gives_way() {
                 columns: vec![by_rule("Id int"), by_rule("WriterId int")],
                 keys: vec![at_class],
                 includes: vec![],
+                relations: vec![],
             },
         );
         f.model("a/Map.cs", class("Book", "book", &[], &["Book"]));

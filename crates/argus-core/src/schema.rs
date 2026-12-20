@@ -119,6 +119,9 @@ pub enum SchemaOp {
         columns: Vec<ColumnDef>,
         keys: Vec<Key>,
         includes: Vec<String>,
+        /// As [`TableDef::relations`], for a class whose table is named elsewhere.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        relations: Vec<Relation>,
     },
     /// What one class says about the table of another, or of the class it
     /// extends: the join column of a one-to-many relation, the fields of a

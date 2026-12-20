@@ -113,6 +113,7 @@ impl<'a> Reader<'a> {
                 columns: def.columns,
                 keys: def.keys,
                 includes,
+                relations: Vec::new(),
             };
             return self.site(at.id, lines, SchemaSource::Model, sure, op);
         }

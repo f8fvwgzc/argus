@@ -119,6 +119,7 @@ fn schema_of(path: &str, src: &str) -> Vec<String> {
                 columns,
                 keys,
                 includes,
+                ..
             } => {
                 let with = if includes.is_empty() {
                     String::new()

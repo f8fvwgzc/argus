@@ -54,6 +54,9 @@ pub(super) struct Draft<'a> {
     depth: usize,
     /// It only counts when a table is named for it (`OwnsMany`, `UsingEntity`).
     needs_name: bool,
+    /// The name of its table is the one a library gives it. What is written for
+    /// the class counts before that.
+    is_by_rule: bool,
 }
 
 #[derive(Debug, Default)]
@@ -98,6 +101,15 @@ impl<'a> Draft<'a> {
             type_name: entity,
             set: Some(name),
             ..Draft::default()
+        }
+    }
+
+    /// A set that a class has from a library, which says how its table is called.
+    pub fn by_rule(owner: &'a str, set: &'a str, entity: &'a str, table: &str, node: Node) -> Draft<'a> {
+        Draft {
+            name: Some((table.to_string(), false)),
+            is_by_rule: true,
+            ..Draft::of_set(owner, set, entity, node)
         }
     }
 }
@@ -706,6 +718,16 @@ impl<'a> Reader<'_, 'a> {
             if let Some((owner, property)) = drafts[i].inside.take() {
                 let inner = std::mem::take(&mut drafts[i].columns);
                 drafts[owner].take_in(&property, inner);
+            }
+        }
+        let named: HashSet<&str> = drafts
+            .iter()
+            .filter(|d| d.name.is_some() && !d.is_by_rule)
+            .map(|d| d.type_name)
+            .collect();
+        for draft in drafts.iter_mut().filter(|d| d.is_by_rule) {
+            if named.contains(draft.type_name) {
+                draft.name = None;
             }
         }
         // The names written for the classes of this file, from `[Table]` too.

@@ -1,8 +1,11 @@
 //! What the Go reader takes out of one file: routes, tables, reads and writes,
 //! HTTP calls, queues. Every name here is invented.
 
+mod used;
+
 use argus_core::schema::{ColumnDef, Key, KeyKind, SchemaOp, SchemaSite, SchemaSource, TableDef};
-use argus_core::{fact, EdgeType, FactSite, ParsedFile, ResolveInput};
+use argus_core::{fact, FactSite, ParsedFile};
+use used::used;
 
 fn parse_as(path: &str, src: &str) -> ParsedFile {
     argus_index::parse_file(path, "shop", src.as_bytes(), "h")
@@ -2088,37 +2091,6 @@ func Reset(db *sql.DB) {
     // Of a migration it is known that all of it runs.
     assert_eq!(certain(parse(&src.replace("Reset", "MigrateTo2"))), [true, true, true]);
     assert_eq!(certain(parse_as("shop/migrations/m2.go", src)), [true, true, true]);
-}
-
-/// `r table symbol` for every table a function uses, `?` in front of a guess.
-fn used(files: &[(&str, &str)]) -> Vec<String> {
-    let mut input = ResolveInput::default();
-    for (path, src) in files {
-        let parsed = parse_as(path, src);
-        input.files.extend(parsed.file);
-        input.symbols.extend(parsed.symbols);
-        input.calls.extend(parsed.calls);
-        input.imports.extend(parsed.imports);
-        input.facts.extend(parsed.facts);
-        input.schema.extend(parsed.schema);
-    }
-    let found = argus_resolve::resolve(&input);
-    let mut out = Vec::new();
-    for e in &found.edges {
-        let how = match e.edge_type {
-            EdgeType::ReadsFrom => "r",
-            EdgeType::WritesTo => "w",
-            _ => continue,
-        };
-        let by = input.symbols.iter().find(|s| s.id == e.from).expect("a symbol");
-        let table = found.nodes.iter().find(|n| n.id == e.to).expect("a table");
-        if by.kind == "function" || by.kind == "method" {
-            let guess = if e.method == "static" { "" } else { "?" };
-            out.push(format!("{guess}{how} {} {}", table.name, by.name));
-        }
-    }
-    out.sort();
-    out
 }
 
 const MODELS: &str = r#"package models

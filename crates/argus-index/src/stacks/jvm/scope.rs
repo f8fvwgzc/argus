@@ -110,25 +110,31 @@ impl<'a> Imports<'a> {
     pub fn path(&self, name: &str) -> Option<&str> {
         self.named.get(name).map(String::as_str)
     }
+
+    /// True for a class that is imported by name from a library. What lies in the
+    /// same family of packages as the file itself is of its own project: the
+    /// samples of Spring are in `org.springframework.samples`.
+    pub fn is_of_library(&self, name: &str) -> bool {
+        let Some(path) = self.path(name) else { return false };
+        let mut families = LIBRARIES.iter().filter(|family| in_family(path, family));
+        families.any(|family| !in_family(&self.package, family))
+    }
 }
 
-/// True for a class that no repository of an application declares.
-pub(super) fn is_of_library(path: &str) -> bool {
-    const LIBRARIES: &[&str] = &[
-        "java",
-        "javax",
-        "jakarta",
-        "kotlin",
-        "io.ktor",
-        "io.vertx",
-        "org.apache",
-        "org.hibernate",
-        "org.jdbi",
-        "org.jooq",
-        "org.springframework",
-    ];
-    LIBRARIES.iter().any(|family| in_family(path, family))
-}
+/// Packages whose classes no repository of an application declares.
+const LIBRARIES: &[&str] = &[
+    "java",
+    "javax",
+    "jakarta",
+    "kotlin",
+    "io.ktor",
+    "io.vertx",
+    "org.apache",
+    "org.hibernate",
+    "org.jdbi",
+    "org.jooq",
+    "org.springframework",
+];
 
 fn in_family(path: &str, family: &str) -> bool {
     path.strip_prefix(family)

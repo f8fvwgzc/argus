@@ -284,6 +284,16 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   apart from a column (it says so in "could not be read") leads nowhere, and so does a name that is
   put in when the program runs. Adding to an association is a change of the table that says which rows
   belong together. That GORM also saves new rows of the other table then is not in the graph.
+- In C#, the properties that a query of Entity Framework names lead to their tables: in `Include` and
+  `ThenInclude`, in the lambdas of the query up to the call that ends it or makes other rows of it
+  (`Where(o => o.Buyer.Name == name)`), in the clauses of a query
+  (`from o in context.Orders where o.Buyer.Name == name select o`), and in
+  `Entry(order).Collection(...)` and `.Reference(...)` when they are loaded. These links are guesses:
+  the name of a class can be there more than once. A property that is read later, from a row that is
+  already in memory, has no link.
+- `IdentityDbContext<AppUser>` gives the tables that ASP.NET Core Identity names by itself
+  (`AspNetUsers`), until `ToTable` names another one. A call of `UserManager` that only looks at the
+  user it gets has no link.
 - A query whose table name is put in when the program runs (`SELECT * FROM {name}`) has no link.
   Answers about tables count such queries and say "at least".
 - In Rust, a link is certain when the SQL goes to one of the database crates the reader knows (sqlx,

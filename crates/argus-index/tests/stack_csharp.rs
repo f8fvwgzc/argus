@@ -111,6 +111,7 @@ fn mixin<'p>(parsed: &'p ParsedFile, name: &str) -> (&'p [ColumnDef], &'p [Key],
             columns,
             keys,
             includes,
+            ..
         } if type_name == name => Some((columns.as_slice(), keys.as_slice(), includes.as_slice())),
         _ => None,
     });

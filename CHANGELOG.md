@@ -104,7 +104,13 @@ answers; it is no promise of fewer tokens. Guide: `docs/ONTOLOGY.md`.
   the table behind it.
 - **Tables behind the fields of a model.** In Go, a query of GORM that loads related rows
   (`Preload("Author.Person")`, `Joins("Author")`, `Association("Tags")`) uses their tables too, with
-  the table between them, also when the models are in another package.
+  the table between them, also when the models are in another package. In C#, so does a query of
+  Entity Framework (`Include(o => o.Lines).ThenInclude(l => l.Product)`,
+  `Where(o => o.Buyer.Name == name)`, `Entry(order).Collection(o => o.Lines).Load()`).
+- **Users and roles of ASP.NET Core Identity.** `IdentityDbContext<AppUser>` has their tables, and
+  `UserManager<AppUser>`, `SignInManager<AppUser>` and `RoleManager<AppRole>` read and write them.
+- **Repositories of a project that lies in the packages of Spring itself**
+  (`org.springframework.samples`) are no longer taken for classes of the library.
 - **Routes of utoipa-axum** are found when the handlers are in other files than the router, with all
   prefixes. A documented handler that no router names is no longer listed as a route. Paths of Rust
   modules (`api::books::router`) are followed to their file, so more routes of axum, actix-web and

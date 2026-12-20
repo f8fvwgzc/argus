@@ -148,6 +148,7 @@ fn a_mixin_brings_its_keys() {
             columns: columns(&["id", "owner_id"]),
             keys: vec![primary(&["id"]), foreign_to_class(&["owner_id"], "User")],
             includes: vec![],
+            relations: Vec::new(),
         },
     );
     f.model("m/user.py", class("User", "users", &["id"], &[]));

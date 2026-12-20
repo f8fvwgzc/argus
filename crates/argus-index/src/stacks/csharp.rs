@@ -14,7 +14,9 @@ mod clients;
 mod controllers;
 mod endpoints;
 mod entities;
+mod fields;
 mod fluent;
+mod identity;
 mod messages;
 mod migrations;
 mod names;
@@ -38,6 +40,9 @@ const WORDS: &[&str] = &[
     "MigrationBuilder",
     "Context",
     "DbSet",
+    "UserManager",
+    "SignInManager",
+    "RoleManager",
     "HttpClient",
     "HttpRequestMessage",
     "Refit",

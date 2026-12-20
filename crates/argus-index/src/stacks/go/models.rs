@@ -198,6 +198,7 @@ impl<'a> Reader<'a> {
                     columns: body.columns.clone(),
                     keys: body.keys.clone(),
                     includes: body.includes.clone(),
+                    relations: Vec::new(),
                 };
                 sites.push(site(true, mixin));
             }
@@ -1157,6 +1158,7 @@ fn gorm_model() -> SchemaOp {
             one_column(KeyKind::Index, "deleted_at"),
         ],
         includes: Vec::new(),
+        relations: Vec::new(),
     }
 }
 

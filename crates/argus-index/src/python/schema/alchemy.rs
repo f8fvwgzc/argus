@@ -838,6 +838,7 @@ impl<'t, 'a> Reader<'t, 'a> {
                 columns,
                 keys,
                 includes: table.includes,
+                relations: Vec::new(),
             };
             self.add_model(class, certain, op);
             return Some(known);
@@ -950,6 +951,7 @@ impl<'t, 'a> Reader<'t, 'a> {
                 columns,
                 keys,
                 includes: table.includes,
+                relations: Vec::new(),
             };
             self.add_model(class, certain, op);
         }

@@ -185,17 +185,22 @@ pub(super) struct Use<'a> {
     set: Option<&'a str>,
     /// `Order` of `context.Set<Order>()`.
     entity: Option<&'a str>,
+    /// The path of properties that leads to the table: `Lines.Product`.
+    fields: String,
     /// What is done with it is known.
     certain: bool,
     node: Node<'a>,
 }
 
-fn without_async(name: &str) -> &str {
+pub(super) fn without_async(name: &str) -> &str {
     name.strip_suffix("Async").unwrap_or(name)
 }
 
 impl<'a> Reader<'_, 'a> {
     pub(super) fn query_chain(&mut self, chain: &Chain<'a>) {
+        if self.identity_chain(chain) {
+            return;
+        }
         let (root, first) = self.start(chain);
         let links = &chain.links;
         let Some(call) = (first..links.len()).find(|i| links[*i].is_call()) else {
@@ -217,6 +222,24 @@ impl<'a> Reader<'_, 'a> {
         if known || source.entity.is_some() && source.set.is_none() {
             self.used(write, source.set, source.entity, known, chain_node(chain));
             self.sets_given(chain, source.call);
+            let row = Row {
+                set: source.set,
+                entity: source.entity,
+            };
+            for fields in self.fields_of_query(chain, source.call) {
+                self.fields_read(row, fields, chain_node(chain));
+            }
+        }
+    }
+
+    /// `from o in context.Orders where o.Buyer.Name == name select o`.
+    pub(super) fn query_with_clauses(&mut self, query: Node<'a>) {
+        let from = children(query).first().copied();
+        let source = from.and_then(|f| children(f).last().copied());
+        if let Some(row) = source.and_then(|s| self.row_of_each(s)) {
+            for fields in self.fields_of_clauses(query) {
+                self.fields_read(row, fields, query);
+            }
         }
     }
 
@@ -275,8 +298,41 @@ impl<'a> Reader<'_, 'a> {
                 let row = link.arg("entity", 0).and_then(|e| simple_name(self.src, e));
                 self.row_changed(row, chain_node(chain));
             }
+            [] if name == "Entry" => self.loaded_later(chain, call),
             _ => {}
         }
+    }
+
+    /// `context.Entry(order).Collection(o => o.Lines).LoadAsync()`.
+    fn loaded_later(&mut self, chain: &Chain<'a>, entry: usize) {
+        let links = &chain.links;
+        let Some(to) = links
+            .get(entry + 1)
+            .filter(|l| matches!(l.name, "Collection" | "Reference"))
+        else {
+            return;
+        };
+        let is_read = links[entry + 2..]
+            .iter()
+            .any(|l| matches!(without_async(l.name), "Load" | "Query"));
+        let fields = to.args.as_ref().and_then(|a| self.field_path(a.0.first()?.1));
+        let row = links[entry].arg("entity", 0).and_then(|e| self.row_in_hand(e));
+        if let (true, Some(fields), Some(row)) = (is_read, fields, row) {
+            self.fields_read(row, fields, chain_node(chain));
+        }
+    }
+
+    /// The row a value is: by its type, or by the query it came from.
+    fn row_in_hand(&self, value: Node<'a>) -> Option<Row<'a>> {
+        let ty = self.type_of(value);
+        let is_entity = !ty.name.is_empty() && !ty.keyword && !ty.array && ty.args.is_empty();
+        if is_entity && !self.names.type_parameters.contains(ty.name) {
+            return Some(Row {
+                set: None,
+                entity: Some(ty.name),
+            });
+        }
+        self.variable(simple_name(self.src, value)?)?.row
     }
 
     /// The row an expression finds, which is written when it is changed and the
@@ -377,11 +433,7 @@ impl<'a> Reader<'_, 'a> {
     fn entities_written(&mut self, chain: &Chain<'a>, call: usize) {
         let Some(args) = &chain.links[call].args else { return };
         for value in args.unnamed() {
-            let ty = self.type_of(value);
-            let is_entity = !ty.name.is_empty() && !ty.keyword && !ty.array && ty.args.is_empty();
-            if is_entity && !self.names.type_parameters.contains(ty.name) {
-                self.used(true, None, Some(ty.name), true, chain_node(chain));
-            } else if let Some(row) = simple_name(self.src, value).and_then(|v| self.variable(v)?.row) {
+            if let Some(row) = self.row_in_hand(value) {
                 self.used(true, row.set, row.entity, true, chain_node(chain));
             }
         }
@@ -487,7 +539,27 @@ impl<'a> Reader<'_, 'a> {
             write,
             set,
             entity,
+            fields: String::new(),
             certain,
+            node,
+        });
+    }
+
+    /// A row of `entity` is read or written by something else than a context.
+    pub(super) fn used_row(&mut self, write: bool, entity: &'a str, node: Node<'a>) {
+        self.used(write, None, Some(entity), true, node);
+    }
+
+    /// The tables behind properties of the rows of a set are read.
+    fn fields_read(&mut self, row: Row<'a>, fields: String, node: Node<'a>) {
+        let owner = self.frame().symbol;
+        self.uses.push(Use {
+            owner,
+            write: false,
+            set: row.set,
+            entity: row.entity,
+            fields,
+            certain: true,
             node,
         });
     }
@@ -499,6 +571,13 @@ impl<'a> Reader<'_, 'a> {
             let entity = u.entity.or_else(|| sets.get(u.set?).copied());
             let table = entity.and_then(|e| tables.get(e));
             let kind = if u.write { fact::DB_WRITE } else { fact::DB_READ };
+            if !u.fields.is_empty() {
+                // The class whose properties they are, or the set that has its rows.
+                let set = u.set.filter(|_| entity.is_none()).unwrap_or("");
+                let detail = format!("{}{}", fact::BY_FIELDS, u.fields);
+                self.fact_of(u.owner, kind, set, &detail, u.node, u.certain, entity.unwrap_or(""));
+                continue;
+            }
             match (table, u.set) {
                 (Some((table, certain)), _) => {
                     self.fact_of(u.owner, kind, table, "", u.node, *certain && u.certain, "");

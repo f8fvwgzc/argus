@@ -46,13 +46,13 @@ pub(crate) struct Targets<'r, 'a> {
 
 impl<'r, 'a> Targets<'r, 'a> {
     pub fn new(resolver: &'r Resolver<'r, 'a>, facts: &'a [FactSite], sites: &'a [SchemaSite]) -> Targets<'r, 'a> {
-        let modeled = sites.iter().flat_map(|site| match &site.op {
-            SchemaOp::CreateTable(def) => {
-                let related = def.relations.iter().map(|r| r.class.as_str());
-                let names: Vec<&str> = related.chain([def.type_name.as_str()]).collect();
-                names
-            }
-            _ => Vec::new(),
+        let modeled = sites.iter().flat_map(|site| {
+            let (class, relations) = match &site.op {
+                SchemaOp::CreateTable(def) => (Some(def.type_name.as_str()), &def.relations[..]),
+                SchemaOp::Mixin { relations, .. } => (None, &relations[..]),
+                _ => (None, &[][..]),
+            };
+            class.into_iter().chain(relations.iter().map(|r| r.class.as_str()))
         });
         let named = |kinds: &'static [&'static str]| {
             let asked = facts.iter().filter(move |f| kinds.contains(&f.kind.as_str()));

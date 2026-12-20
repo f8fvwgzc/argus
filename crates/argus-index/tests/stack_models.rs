@@ -84,6 +84,7 @@ fn op(op: &SchemaOp) -> String {
             columns,
             keys,
             includes,
+            ..
         } => {
             let mut parts = vec![type_name.clone()];
             parts.extend(columns.iter().map(column));

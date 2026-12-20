@@ -51,6 +51,8 @@ pub(crate) struct SaidOf<'a> {
 struct Property<'a> {
     file: &'a str,
     table: Fitting<TableOf<'a>>,
+    /// `Order`, when a file of the repository has it.
+    class: Option<&'a SymbolRec>,
 }
 
 pub(crate) struct ModelClasses<'a> {
@@ -108,6 +110,7 @@ impl<'a> ModelClasses<'a> {
         }
         // The properties, each with what its fact says and the place of its class.
         let mut holding: Vec<(&FactSite, TableOf, (&str, &str))> = Vec::new();
+        let mut class_at: HashMap<(&str, &str), &SymbolRec> = HashMap::new();
         for f in facts {
             if f.kind != fact::TABLE_MODEL || f.key.trim().is_empty() {
                 continue;
@@ -135,6 +138,9 @@ impl<'a> ModelClasses<'a> {
                 });
             }
             if !f.detail.is_empty() {
+                if let Named::One(class, _) = class {
+                    class_at.insert(at, class);
+                }
                 holding.push((f, of, at));
             }
             tables.entry(at).or_default().push(of);
@@ -152,6 +158,21 @@ impl<'a> ModelClasses<'a> {
         let mut classes: Vec<(Order, SchemaSource, &str, &str, TableOf)> = Vec::new();
         let mut relations: HashMap<&str, Vec<&Relation>> = HashMap::new();
         for site in sites {
+            if let SchemaOp::Mixin {
+                type_name,
+                relations: own,
+                ..
+            } = &site.op
+            {
+                // Its table is named in another file, or it has none.
+                let class = match own.is_empty() {
+                    true => None,
+                    false => ix.one_in_file(&site.file_path, type_name, Want::Base),
+                };
+                if let Some(class) = class {
+                    relations.entry(&class.id).or_default().extend(own);
+                }
+            }
             let SchemaOp::CreateTable(def) = &site.op else { continue };
             let Some(written) = Written::of(&def.type_name) else {
                 continue;
@@ -247,7 +268,8 @@ impl<'a> ModelClasses<'a> {
             };
             let file = f.file_path.as_str();
             let name = in_family(ix.family(file), &f.detail);
-            properties.add(&name, service_of(ix, file), file, Property { file, table });
+            let class = class_at.get(&at).copied();
+            properties.add(&name, service_of(ix, file), file, Property { file, table, class });
         }
         let mut said_by: HashMap<&str, Vec<&FactSite>> = HashMap::new();
         for f in facts {
@@ -320,6 +342,23 @@ impl<'a> ModelClasses<'a> {
             return Named::Several;
         }
         Named::One(found, Prov::INFERRED_BARE)
+    }
+
+    /// The class whose rows the property `name` holds, as [`ModelClasses::of_property`]
+    /// finds its table.
+    pub fn class_of_property(&self, ix: &Index<'a>, file: &str, name: &str) -> Named<&'a SymbolRec> {
+        let name = in_family(ix.family(file), name);
+        let Some(hit) = self.properties.find(&name, service_of(ix, file), file) else {
+            return Named::Nothing;
+        };
+        let mut classes = hit.things.iter().map(|p| p.class);
+        match classes.next().flatten() {
+            Some(class) if classes.all(|c| c.is_some_and(|c| c.id == class.id)) => {
+                Named::One(class, Prov::INFERRED_BARE)
+            }
+            Some(_) => Named::Several,
+            None => Named::Nothing,
+        }
     }
 
     /// The table of the class that `user` writes as `target` in `file`.
