@@ -536,15 +536,20 @@ impl<'m, 'a> Build<'m, 'a> {
             // one again, and the `go.mod` of each version that it requires
             // (`readModGraph`).
             let mut loads: BTreeSet<(&'a str, &'a str)> = BTreeSet::new();
-            let older = |build: &Self, path: &'a str, version: &str| {
-                let selected = build.built_version(path)?;
+            // Nothing changes the versions in this pass: each is worked out once.
+            let paths = self.required.keys().chain(self.raised.keys()).copied();
+            let built: HashMap<&'a str, &'a str> = paths
+                .filter_map(|path| Some((path, self.built_version(path)?)))
+                .collect();
+            let older = |path: &'a str, version: &str| {
+                let selected = *built.get(path)?;
                 (go::compare_versions(version, selected) == Some(Ordering::Less)).then_some((path, selected))
             };
             for (&path, versions) in &self.required {
-                loads.extend(versions.iter().filter_map(|v| older(self, path, v)));
+                loads.extend(versions.iter().filter_map(|v| older(path, v)));
             }
             for &path in &in_all {
-                let Some(selected) = self.built_version(path) else {
+                let Some(&selected) = built.get(path) else {
                     continue;
                 };
                 if !again.contains(&(path, selected)) {
@@ -558,7 +563,7 @@ impl<'m, 'a> Build<'m, 'a> {
                 let folders = lines.filter_map(|r| r.new.as_deref());
                 for module in folders.filter_map(|folder| modules.get(folder)) {
                     let required = module.required.iter().filter(|r| !self.excluded.contains(r));
-                    loads.extend(required.filter_map(|&(wants, v)| older(self, wants, v)));
+                    loads.extend(required.filter_map(|&(wants, v)| older(wants, v)));
                 }
             }
             loads.retain(|load| !self.mains.contains_key(load.0) && !again.contains(load));
@@ -670,11 +675,11 @@ impl<'m, 'a> Build<'m, 'a> {
                 return Some(r.written.to_string());
             }
         }
-        // The last module with a line wins.
+        // The last module with a line wins. The lines are in the order of their
+        // modules, so those of one module are next to each other.
         let lines = self.replaced.get(path)?;
-        let places: BTreeSet<usize> = lines.iter().map(|(at, _)| *at).collect();
-        let r = places.into_iter().rev().find_map(|place| {
-            let of = || lines.iter().filter(move |(at, _)| *at == place).map(|(_, r)| *r);
+        let r = lines.chunk_by(|a, b| a.0 == b.0).rev().find_map(|of_one| {
+            let of = || of_one.iter().map(|(_, r)| *r);
             of().find(|r| fits(r)).or_else(|| of().find(|r| r.version.is_none()))
         })?;
         Some(
@@ -711,9 +716,9 @@ impl<'m, 'a> Build<'m, 'a> {
         }
         let lines = self.replaced.get(path)?;
         let mut found: Option<&'m Replace<'a>> = None;
-        let places: BTreeSet<usize> = lines.iter().map(|(at, _)| *at).collect();
-        for place in places {
-            let of = || lines.iter().filter(move |(at, _)| *at == place).map(|(_, r)| *r);
+        // The lines are in the order of their modules.
+        for of_one in lines.chunk_by(|a, b| a.0 == b.0) {
+            let of = || of_one.iter().map(|(_, r)| *r);
             let Some(r) = of().find(|r| fits(r)).or_else(|| of().find(|r| r.version.is_none())) else {
                 continue;
             };
