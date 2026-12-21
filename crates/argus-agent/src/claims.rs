@@ -65,6 +65,9 @@ pub(crate) struct Claims {
     pub not_found: Vec<NotFound>,
     /// Claims about which the files cannot tell. They are not in `checked`.
     pub unknown: usize,
+    /// Claims beyond the first [`MAX_CLAIMS`] of a text: nobody looked them up.
+    /// None in a result from before they were counted.
+    pub not_looked_at: usize,
 }
 
 /// The same as numbers, over many texts.
@@ -75,6 +78,7 @@ pub(crate) struct Tally {
     pub confirmed: usize,
     pub not_found: usize,
     pub unknown: usize,
+    pub not_looked_at: usize,
 }
 
 impl Tally {
@@ -84,6 +88,7 @@ impl Tally {
             confirmed: claims.confirmed,
             not_found: claims.not_found.len(),
             unknown: claims.unknown,
+            not_looked_at: claims.not_looked_at,
         });
     }
 
@@ -92,6 +97,7 @@ impl Tally {
         self.confirmed += other.confirmed;
         self.not_found += other.not_found;
         self.unknown += other.unknown;
+        self.not_looked_at += other.not_looked_at;
     }
 }
 
@@ -154,6 +160,8 @@ fn check(version: Version, groups: &[Vec<Text>], proposed: &[&str]) -> Vec<Claim
 /// The claims of some texts that belong together, with what they propose.
 struct Group {
     claims: Vec<Claim>,
+    /// How many more there are, each once.
+    not_looked_at: usize,
     proposes: Proposal,
 }
 
@@ -186,7 +194,7 @@ fn check_for(version: Version, groups: &[Vec<Text>], proposed: &[&str], limit: D
 
     let looks: Vec<Vec<Look>> = groups
         .iter()
-        .map(|Group { claims, proposes }| claims.iter().map(|c| facts.look(c, &[&proposed, proposes])).collect())
+        .map(|Group { claims, proposes, .. }| claims.iter().map(|c| facts.look(c, &[&proposed, proposes])).collect())
         .collect();
     let missing = looks.iter().flatten().filter_map(|look| match look {
         Look::Missing(what, _) => Some(what.as_str()),
@@ -197,7 +205,10 @@ fn check_for(version: Version, groups: &[Vec<Text>], proposed: &[&str], limit: D
     let sure = facts.whole && (loose.all_found() || facts.read_loosely(&mut loose, until).is_ok());
     let groups = groups.into_iter().zip(looks);
     groups
-        .map(|(group, looks)| sum_up(group.claims, looks, sure, &loose))
+        .map(|(group, looks)| Claims {
+            not_looked_at: group.not_looked_at,
+            ..sum_up(group.claims, looks, sure, &loose)
+        })
         .collect()
 }
 
@@ -205,6 +216,7 @@ fn check_for(version: Version, groups: &[Vec<Text>], proposed: &[&str], limit: D
 /// them that only proposes.
 fn read(texts: &[Text], until: Instant) -> Group {
     let mut found: Vec<Claim> = Vec::new();
+    let mut beyond: HashSet<What> = HashSet::new();
     let mut proposes = String::new();
     for text in texts {
         match text.part {
@@ -212,15 +224,20 @@ fn read(texts: &[Text], until: Instant) -> Group {
             _ => proposes.push_str(&code_blocks(text.text)),
         }
         proposes.push('\n');
-        for claim in claims(text, MAX_CLAIMS, until) {
+        let (first, more) = claims(text, MAX_CLAIMS, until);
+        beyond.extend(more);
+        for claim in first {
             match found.iter_mut().find(|c| c.what == claim.what) {
                 Some(same) => same.open |= claim.open,
                 None => found.push(claim),
             }
         }
     }
+    // What is beyond the bound of one text can be among the first of another.
+    beyond.retain(|what| !found.iter().any(|c| c.what == *what));
     Group {
         claims: found,
+        not_looked_at: beyond.len(),
         proposes: Proposal::new(proposes),
     }
 }

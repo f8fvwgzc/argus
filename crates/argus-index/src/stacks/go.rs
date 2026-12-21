@@ -27,6 +27,8 @@ mod texts;
 mod types;
 mod walk;
 
+pub(crate) use imports::name_in_code;
+
 use super::{schema_site, Found, Source};
 use argus_core::kind;
 use argus_core::schema::{SchemaOp, SchemaSource};

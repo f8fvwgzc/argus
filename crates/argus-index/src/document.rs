@@ -1,5 +1,5 @@
 //! Files that are not code but that tasks touch: HTML pages, stylesheets,
-//! Markdown, SQL and Prisma schemas and configuration. Each becomes a `document` symbol
+//! Markdown, SQL and Prisma schemas, `go.mod` and configuration. Each becomes a `document` symbol
 //! with a short outline as its signature, plus one `section` symbol per
 //! heading, element id, selector, table or top-level key, with its line range.
 //! A task such as "make the checkout button blue" then finds `#checkout` in
@@ -12,7 +12,7 @@
 //! [`crate::prisma`]) and given as schema sites.
 
 use crate::stacks::schema_site;
-use crate::{cap_body, ddl, prisma, unique_ids};
+use crate::{cap_body, ddl, go, prisma, unique_ids};
 use anyhow::Result;
 use argus_core::schema::{SchemaOp, SchemaSite, SchemaSource};
 use argus_core::{file_id, kind, symbol_id, FileRec, ParsedFile, SymbolRec};
@@ -27,6 +27,7 @@ pub const PRISMA: &str = "prisma";
 pub const YAML: &str = "yaml";
 pub const TOML: &str = "toml";
 pub const JSON: &str = "json";
+pub const GO_MOD: &str = "go.mod";
 
 /// Larger documents keep only their file symbol: they are data, not text a
 /// task edits by hand.
@@ -50,7 +51,7 @@ pub fn lang_of_extension(ext: &str) -> Option<&'static str> {
 }
 
 pub fn is_document(lang: &str) -> bool {
-    matches!(lang, HTML | CSS | MARKDOWN | SQL | PRISMA | YAML | TOML | JSON)
+    matches!(lang, HTML | CSS | MARKDOWN | SQL | PRISMA | YAML | TOML | JSON | GO_MOD)
 }
 
 /// Lock files and minified files are generated: never indexed.
@@ -74,7 +75,7 @@ pub fn comment_token(lang: &str) -> Option<&'static str> {
         CSS => "/*",
         SQL => "--",
         YAML | TOML => "#",
-        JSON | PRISMA => "//",
+        JSON | PRISMA | GO_MOD => "//",
         _ => return None,
     })
 }
@@ -532,6 +533,7 @@ pub fn parse_document(rel_path: &str, service: &str, src: &[u8], hash: &str, lan
                 };
                 (blocks.iter().map(of).collect(), String::new(), Vec::new())
             }
+            GO_MOD => Default::default(),
             _ => (keys(&lines, lang), String::new(), Vec::new()),
         }
     };
@@ -588,6 +590,9 @@ pub fn parse_document(rel_path: &str, service: &str, src: &[u8], hash: &str, lan
         PRISMA => prisma_sites(rel_path, blocks, &document, &out.symbols[2..]),
         _ => Vec::new(),
     };
+    if lang == GO_MOD {
+        out.imports = go::module_sites(rel_path, &text);
+    }
     if file_name == "package.json" {
         out.facts = crate::typescript::dependencies(rel_path, &out.symbols[0].id, &text);
     }

@@ -280,7 +280,8 @@ fn child_of(rel: &str) -> Option<String> {
 
 /// True when [`crate::scan`] would index the file at `rel`: no hidden or
 /// skipped folder on the way, a known language, not generated, not a
-/// dependency of another language.
+/// dependency of another language. A checkout inside the root counts here too,
+/// though it has a graph of its own: its files are source, and not output.
 fn indexed(rel: &str, bytes: u64) -> bool {
     let mut parts: Vec<&str> = rel.split('/').collect();
     let Some(file) = parts.pop() else { return false };

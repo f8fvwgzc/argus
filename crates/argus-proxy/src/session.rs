@@ -10,6 +10,8 @@
 //! first time.
 
 use crate::command::{normalise, purpose, Normalised, Purpose};
+use crate::notes::behind::{BehindCounts, SameCode, Told};
+use crate::notes::beside::Beside;
 use crate::notes::{self, Asked, StoredNote, Trial, Window};
 use crate::profiles::{Measured, Shelf};
 use crate::rules::{cohort_key, CohortStats, Mode, RuleId, RuleModes, RuleStats};
@@ -83,7 +85,25 @@ pub struct Options {
     pub profile_notes: Trial,
     /// The profiles of the folder.
     pub profiles: Shelf,
+    /// The old tables closest to one that an edit just added, and the names
+    /// of all tables when a file of the database is first read; and functions
+    /// written a second time (see [`crate::notes::behind`]). Both stand behind
+    /// a tool output, under the conditions of a pack.
+    pub table_notes: Trial,
+    pub duplicate_notes: Trial,
+    /// How long the request may wait for them. One whose notes are not sent
+    /// does not wait at all when they are worked out beside it.
+    pub note_time: std::time::Duration,
+    pub same_code: SameCode,
+    /// How the schema is read for them. A test gives its own.
+    pub read_schema: ReadSchemaFn,
+    /// Where their slow part is worked out: beside the requests, as the daemon
+    /// does it for each graph, or without one on the request's own thread.
+    pub beside: Option<Arc<Beside>>,
 }
+
+/// How the schema of a graph is read.
+pub type ReadSchemaFn = fn(&dyn GraphStore) -> anyhow::Result<argus_core::schema::Schema>;
 
 impl Default for Options {
     fn default() -> Self {
@@ -105,6 +125,12 @@ impl Default for Options {
             map_time: notes::MAP_TIME,
             profile_notes: Trial::Shadow,
             profiles: Shelf::default(),
+            table_notes: Trial::Shadow,
+            duplicate_notes: Trial::Shadow,
+            note_time: notes::behind::NOTE_TIME,
+            same_code: SameCode::default(),
+            read_schema: |store| store.schema(),
+            beside: None,
         }
     }
 }
@@ -217,6 +243,8 @@ pub struct Saved {
     pub maps_would_add: usize,
     /// What the profiles of the folder had to say.
     pub profile_notes: ProfileNotes,
+    /// The notes behind tool outputs.
+    pub behind: BehindCounts,
     /// Messages the person typed in this conversation, a text typed twice
     /// counted twice; those a copy brings with its history are not its own.
     pub typed_messages: usize,
@@ -1923,7 +1951,7 @@ impl Session {
         earlier: &[serde_json::Value],
         graph: Option<&Graph>,
         opts: &Options,
-    ) -> Option<String> {
+    ) -> Option<StoredNote> {
         if self.ledger.notes.is_empty() && !request.is_anchor(at) {
             return None;
         }
@@ -1931,26 +1959,28 @@ impl Session {
         if !self.retrying && self.ledger.notes.iter().any(|n| n.key == key) {
             request.known_before(at);
         }
-        let mut around = notes::Around {
+        // The provider refused the request before this one, and this is it
+        // again: nothing new is sent now, only counted.
+        let refused = self.retrying && request.is_anchor(at);
+        let shadow = refused.then(|| Options {
+            holdout: true,
+            ..opts.clone()
+        });
+        let around = notes::Around {
             memory: &self.notes,
             graph,
             marker: self.marker(),
-            opts,
+            opts: shadow.as_ref().unwrap_or(opts),
+            stored: &self.ledger.notes,
         };
-        let text = match self.ledger.notes.iter().find(|n| n.key == key) {
+        let note = match self.ledger.notes.iter().find(|n| n.key == key) {
             Some(known) => {
-                // The provider refused the request that decided it: nothing
-                // is sent now, but the compaction is counted like any other.
-                if self.retrying && request.is_anchor(at) {
-                    let shadow = Options {
-                        holdout: true,
-                        ..opts.clone()
-                    };
-                    around.opts = &shadow;
+                // The compaction is counted like any other.
+                if refused {
                     let map = request.decide(at, &key, earlier, &around).and_then(|note| note.map);
                     self.saved.maps_would_add += usize::from(map.is_some());
                 }
-                known.text.clone()
+                known.clone()
             }
             None if !request.is_anchor(at) => return None,
             None => {
@@ -1962,20 +1992,23 @@ impl Session {
                     self.saved.note_tokens += count(&note.text);
                     self.request.notes_added.push(key.clone());
                 }
-                self.ledger.notes.push(StoredNote {
+                let stored = StoredNote {
                     key: key.clone(),
-                    text: note.text.clone(),
-                });
-                note.text
+                    text: note.text,
+                    role: if note.about.is_empty() { "" } else { "developer" }.to_string(),
+                    about: note.about,
+                };
+                self.ledger.notes.push(stored.clone());
+                stored
             }
         };
         self.mark_used(&note_id(&key));
         self.request.notes_used.insert(key);
-        if text.is_empty() {
+        if note.text.is_empty() {
             return None;
         }
-        self.request.notes_present += count(&text) as i64;
-        Some(text)
+        self.request.notes_present += count(&note.text) as i64;
+        Some(note)
     }
 
     /// What the notes of the next request are decided from.
@@ -1984,7 +2017,18 @@ impl Session {
     }
 
     /// The request is read to its end.
-    pub(crate) fn finish_notes(&mut self, request: notes::Request, graph: Option<&Graph>, opts: &Options) {
+    pub(crate) fn finish_notes(&mut self, mut request: notes::Request, graph: Option<&Graph>, opts: &Options) {
+        // A request without a place for one still says what is new in the graph.
+        request.only_look(&notes::Around {
+            memory: &self.notes,
+            graph,
+            marker: self.marker(),
+            opts,
+            stored: &self.ledger.notes,
+        });
+        if let Some(counts) = request.counted_behind() {
+            self.saved.behind.add(counts);
+        }
         self.request.window = request.finish(&mut self.notes, graph, opts);
         self.retrying = false;
         // Only a request of the work says which notes are still sent: one of
@@ -1996,17 +2040,28 @@ impl Session {
 
     /// Keep at most [`notes::MAX_NOTES`] notes, and every one this request
     /// carries: the next request carries it again, and must find its bytes.
-    /// What says "nothing here" goes first, then the oldest.
+    /// What says "nothing here" goes first, then the oldest. One that says
+    /// what was told already goes last: it would be told again.
     fn make_room_for_notes(&mut self) {
         while self.ledger.notes.len() > notes::MAX_NOTES {
             let free = self.ledger.notes.iter().enumerate();
             let free = free.filter(|(_, n)| !self.request.notes_used.contains(&n.key));
-            let Some((at, _)) = free.min_by_key(|(at, n)| (!n.text.is_empty(), *at)) else {
+            let Some((at, _)) = free.min_by_key(|(at, n)| (!n.about.is_empty(), !n.text.is_empty(), *at)) else {
                 break;
             };
             let note = self.ledger.notes.remove(at);
             self.request.notes_evicted.push((at, note));
         }
+    }
+
+    /// The notes behind tool outputs, sent or not, of the whole conversation.
+    pub fn told(&self) -> &[Told] {
+        self.notes.told()
+    }
+
+    /// Those of the time before the daemon restarted: none of it is told again.
+    pub fn restore_told(&mut self, told: Vec<Told>) {
+        self.notes.restore_told(told);
     }
 
     /// The windows after the compactions seen since the daemon started.
@@ -2111,6 +2166,12 @@ impl Session {
             + self.request.notes_added.len()
     }
 
+    /// The current request added a note that no earlier one had: a decision
+    /// that a restart before its usage must keep.
+    pub fn added_a_note(&self) -> bool {
+        !self.request.notes_added.is_empty()
+    }
+
     /// The cause of the current request's first cache break, if it had one.
     pub fn break_cause(&self) -> Option<&str> {
         self.request.cause.as_deref()
@@ -2195,6 +2256,7 @@ impl Session {
         for note in &mut self.ledger.notes {
             if log.notes_added.contains(&note.key) {
                 note.text.clear();
+                note.about.clear();
             }
         }
         for symbol in &log.symbols_added {

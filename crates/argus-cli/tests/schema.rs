@@ -77,7 +77,7 @@ fn the_own_graph_tells_the_tables() {
     let f = folder();
     let none = refused(&f.argus(&["schema"]));
     assert!(
-        none.contains("has no code graph yet. Run `argus index` in it"),
+        none.contains("has no code graph of its own, and no Argus daemon answers at http://127.0.0.1:9. Open the Argus app or run `argus serve`, or run `argus index` in the folder."),
         "{none}"
     );
     assert!(!f.repo.join(".argus").exists(), "asking makes no graph");
@@ -205,6 +205,61 @@ fn a_daemon_that_knows_the_folder_is_asked_first() {
     assert!(answer.starts_with("books: a table of library/migrations"), "{answer}");
     assert!(answer.contains("\nWritten by\n  add_book"), "{answer}");
     assert!(!f.repo.join(".argus").exists(), "the folder has no graph of its own");
+}
+
+/// Codex runs commands in a sandbox that keeps them off the network: the
+/// daemon that has the folder is not reached, and that is said, not that there
+/// is no graph.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_daemon_that_a_sandbox_keeps_out_of_reach_is_said_to_be_that() {
+    let f = folder();
+    let mut cfg = Config::new(f.root.join("data"));
+    cfg.port = 0;
+    let daemon = Daemon::open(cfg).unwrap();
+    let (server, addr) = bind(&daemon).unwrap();
+    let url = format!("http://{addr}");
+    let served = daemon.clone();
+    // Ends with the test's process.
+    std::thread::spawn(move || run(served, server));
+    daemon.add_repo(&f.repo).unwrap();
+    let sandboxed = |args: &[&str]| {
+        Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                "(version 1)(allow default)(deny network-outbound (remote ip \"localhost:*\"))",
+            ])
+            .arg(env!("CARGO_BIN_EXE_argus"))
+            .args(args)
+            .current_dir(&f.repo)
+            .env("HOME", f.root.join("home"))
+            .env("ARGUS_DAEMON", &url)
+            .output()
+            .unwrap()
+    };
+    for command in [&["schema"][..], &["same", "--all"], &["ask", "who calls add_book"]] {
+        let out = sandboxed(command);
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            said.contains(&format!(
+                "has no code graph of its own, and this command may not connect to the Argus daemon at {url}"
+            )),
+            "{command:?}: {said}"
+        );
+        assert!(said.contains("Run it outside the sandbox"), "{said}");
+    }
+    // Where nothing listens, nothing is said of a sandbox.
+    let out = refused(&f.argus(&["schema"]));
+    assert!(
+        out.contains(&format!(
+            "has no code graph of its own, and no Argus daemon answers at {NOBODY}."
+        )),
+        "{out}"
+    );
 }
 
 /// The head of a request, after its body is read too: a connection that is

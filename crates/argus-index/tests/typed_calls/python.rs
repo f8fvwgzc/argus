@@ -132,6 +132,31 @@ fn a_protocol_leads_to_the_one_class_that_has_it() {
 }
 
 #[test]
+fn a_class_that_can_be_made_runs_what_it_has_from_its_base() {
+    let writers = (
+        "shop/writers.py",
+        "from abc import ABC\n\n\nclass Writer(ABC):\n    def export(self): ...\n\n\nclass Plain(Writer):\n    pass\n\n\nclass Fancy(Writer):\n    def export(self): ...\n",
+    );
+    let app = |ty: &str| {
+        format!("from shop.writers import Writer, Plain\n\n\nclass Shop:\n    def run(self, writer: {ty}):\n        writer.export()\n")
+    };
+    let named = "static Writer.export";
+    let (of_base, of_plain) = (app("Writer"), app("Plain"));
+    // A `Writer` can be a `Plain` too, which runs the method of the base.
+    assert_eq!(calls(&[writers, ("shop/app.py", &of_base)], "Shop.run"), [named]);
+    let without_plain = (writers.0, writers.1.replace("class Plain(Writer):", "class Plain:"));
+    assert_eq!(
+        calls(
+            &[(without_plain.0, &without_plain.1), ("shop/app.py", &of_base)],
+            "Shop.run"
+        ),
+        ["inferred Fancy.export", named]
+    );
+    // A `Plain` runs the method of the base, not the one of the other class.
+    assert_eq!(calls(&[writers, ("shop/app.py", &of_plain)], "Shop.run"), [named]);
+}
+
+#[test]
 fn what_has_another_type_is_not_called() {
     // `keep_all` would be a guess between two, and `rows` one class alone has.
     assert_eq!(python("client.keep_all()"), [""; 0]);

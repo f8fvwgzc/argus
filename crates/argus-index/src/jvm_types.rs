@@ -422,6 +422,11 @@ struct Found<'a> {
     /// What each function returns, and what that is in. Overloads are one symbol,
     /// so that nothing is known when they return different things.
     returns: HashMap<&'a str, (Type, i64)>,
+    /// The names and lines where a lambda's own `this` may have the name: what
+    /// `data` of `holder.apply { data.load() }` is, is not the property of the class.
+    hidden: HashSet<(&'a str, i64)>,
+    /// The lines where `this` is the value a lambda is run on.
+    other_this: HashSet<i64>,
 }
 
 /// What both languages keep during the walk.
@@ -454,7 +459,10 @@ impl<'a> Reader<'a> {
         let name = self.src.text(name);
         let ty = match self.scopes.find(name) {
             Known::Type(ty) => ty.noted(),
-            Known::Hidden => "",
+            Known::Hidden => {
+                self.found.hidden.insert((name, line));
+                ""
+            }
             Known::No => return,
         };
         let known = self.found.typed.entry((name, line)).or_insert_with(|| ty.to_string());
@@ -571,6 +579,16 @@ fn first_name(receiver: &str) -> Option<&str> {
     (is_name && is_used).then_some(name)
 }
 
+/// `this.data` and `self`, as a call has its receiver.
+fn is_this(receiver: &str) -> bool {
+    let first = receiver.split(['.', '?', '!']).next().unwrap_or(receiver);
+    matches!(first, "this" | "self")
+}
+
+fn is_capital(name: &str) -> bool {
+    name.starts_with(char::is_uppercase)
+}
+
 /// Adds the types that the file writes to what was read from it.
 pub(crate) fn add(parsed: &mut ParsedFile, path: &str, lang: &str, language: Language, src: &[u8]) {
     if !matches!(lang, lang::JAVA | lang::KOTLIN) {
@@ -601,6 +619,18 @@ pub(crate) fn add(parsed: &mut ParsedFile, path: &str, lang: &str, language: Lan
     let mut facts = found.fields;
     let has_bases = parsed.facts.iter().any(|f| f.kind == fact::INHERITS);
     for call in &parsed.calls {
+        if found.other_this.contains(&call.line) && is_this(&call.receiver) {
+            let lines = (call.line, call.line);
+            facts.push(fact_site(
+                path,
+                &call.caller_id,
+                fact::BOUND,
+                "this",
+                bound::VALUE,
+                lines,
+                true,
+            ));
+        }
         let Some(name) = first_name(&call.receiver) else {
             continue;
         };
@@ -608,8 +638,12 @@ pub(crate) fn add(parsed: &mut ParsedFile, path: &str, lang: &str, language: Lan
             continue;
         };
         let (kind, detail) = match ty.as_str() {
-            // It is not the field of a base class that is called so.
-            "" if has_bases => (fact::BOUND, bound::VALUE),
+            // It is not the field of a base class that is called so, nor one of the
+            // class when the `this` of a lambda may have it. A class or an object is
+            // called by a name that starts with a capital.
+            "" if has_bases || (found.hidden.contains(&(name, call.line)) && !is_capital(name)) => {
+                (fact::BOUND, bound::VALUE)
+            }
             "" => continue,
             ty => (fact::TYPED, ty),
         };

@@ -375,6 +375,29 @@ fn go_the_files_of_a_folder_are_one_package() {
 }
 
 #[test]
+fn go_a_go_mod_says_which_folder_a_type_is_in() {
+    let mut r = Repo::new();
+    r.file("app/go.mod", "shop");
+    r.import("app/go.mod", "example.com/app", "module", "");
+    r.import("app/go.mod", "example.com/lib", "replace", "../vendor2/lib");
+    for path in ["lib/store/store.go", "vendor2/lib/store/store.go", "app/web/server.go"] {
+        r.file(path, "shop");
+    }
+    // Both end in `lib/store`: the imports alone would not tell them apart.
+    for path in ["lib/store/store.go", "vendor2/lib/store/store.go"] {
+        r.class(path, "Store");
+        r.method(path, "Store", "LoadAll");
+    }
+    let serve = r.function("app/web/server.go", "Serve");
+    r.import("app/web/server.go", "example.com/lib/store", "", "store");
+    r.typed(&serve, "s", "store.Store", 9);
+    assert_eq!(
+        r.meaning(&serve, "s", "LoadAll"),
+        ["static vendor2.lib.store.store.Store.LoadAll"]
+    );
+}
+
+#[test]
 fn go_packages_fields_results_and_embedded_types() {
     let mut r = Repo::new();
     for path in ["shop/store/store.go", "shop/web/server.go", "shop/web/log.go"] {

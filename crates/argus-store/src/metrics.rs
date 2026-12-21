@@ -34,16 +34,22 @@ fn metrics_row_type() -> LogicalType {
     }
 }
 
-/// Store rank, community and degree on the listed symbols. Must run inside a
+/// Store rank, community and degree of one ranking run. Must run inside a
 /// transaction, so the metrics of one ranking run are stored together.
 ///
-/// Unknown ids and placeholders are skipped. Symbols that are not listed are
-/// left as they are; one that never was listed still has rank 0, community -1
-/// and degree 0. Of two rows for the same id the later one counts.
+/// Unknown ids and placeholders are skipped. Symbols that are not listed go
+/// back to rank 0, community -1 and degree 0: the run left them out because no
+/// edge touches them any more, and what an earlier run gave them is no longer
+/// so. Of two rows for the same id the later one counts.
 pub(crate) fn set_metrics(conn: &Connection, metrics: &[SymbolMetrics]) -> Result<()> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut last: Vec<&SymbolMetrics> = metrics.iter().rev().filter(|m| seen.insert(m.id.as_str())).collect();
     last.reverse();
+    // Only the symbols that have something are written twice.
+    conn.query(
+        "MATCH (s:Symbol) WHERE s.kind <> 'unresolved' AND (s.rank <> 0.0 OR s.community <> -1 OR s.degree <> 0) \
+         SET s.rank = 0.0, s.community = -1, s.degree = 0;",
+    )?;
     if last.is_empty() {
         return Ok(());
     }

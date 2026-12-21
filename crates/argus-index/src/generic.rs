@@ -5,9 +5,11 @@
 //! A tags query names definitions (`@definition.function`, `@definition.class`,
 //! ...) and call sites (`@reference.call`), each with its `@name`. That is
 //! enough for symbols with line ranges, qualified names from how definitions
-//! nest, and call sites with their receiver. No import sites are extracted but
-//! the dot imports of Go: Argus does not resolve these languages' module systems,
-//! so a call into another file is matched by name and is at most `inferred`.
+//! nest, and call sites with their receiver. Import sites are extracted for Go
+//! ([`crate::go`]), and for Java, Kotlin and C# ([`crate::packages`]), where they
+//! say which package or namespace a name is of. Argus does not resolve the module
+//! systems of the others, so a call into another file is matched by name and is
+//! at most `inferred` there.
 
 mod grammars;
 mod hidden;
@@ -16,17 +18,18 @@ mod text;
 
 use crate::facts::fact_site;
 use crate::names::{blocks, rust};
-use crate::{cap_body, unique_ids};
+use crate::{cap_body, go, unique_ids};
 use anyhow::{anyhow, Context, Result};
 use argus_core::{fact, file_id, kind, lang, stable_id, symbol_id, CallSite, FactSite, FileRec, ParsedFile, SymbolRec};
 use grammars::{by_extension, position, Grammar, Qualifier, Query, GRAMMARS};
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::OnceLock;
 use tags::{Tag, TagsQuery};
 use text::{Lines, SourceLines};
-use tree_sitter::Tree;
+use tree_sitter::{Language, Tree};
 
 /// The language of a file extension (without the dot), when a grammar reads it.
 pub(crate) fn lang_of_extension(ext: &str) -> Option<&'static str> {
@@ -41,6 +44,22 @@ pub(crate) fn comment_token(lang: &str) -> Option<&'static str> {
 /// A second line comment token of a language read here (PHP's `#`).
 pub(crate) fn alt_comment_token(lang: &str) -> Option<&'static str> {
     position(lang).and_then(|i| GRAMMARS[i].alt_comment)
+}
+
+/// The grammar that reads a file of a language read here, and the text it reads:
+/// the file itself, or the file with the `;` written out that the grammar needs.
+/// Its lines are those of the file.
+pub(crate) fn grammar_and_text<'s>(
+    path: &str,
+    src: &'s [u8],
+    lang: &str,
+) -> Option<(&'static str, Language, Cow<'s, [u8]>)> {
+    let grammar = &GRAMMARS[position(grammar_lang(path, src, lang))?];
+    let text = match grammar.semicolons {
+        true => Cow::Owned(text::with_semicolons(src).0),
+        false => Cow::Borrowed(src),
+    };
+    Some((grammar.lang, grammar.language.into(), text))
 }
 
 /// Compiled tags queries, built the first time a language is parsed.
@@ -213,15 +232,25 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
     // A very large file is almost always generated (a parser table, a bundle):
     // its definitions are kept, its calls would flood the graph.
     let calls = call_tags(&tags, src, file.grammar.lang);
+    let mut packages = go::PackageUses::default();
+    if file.grammar.lang == lang::GO {
+        let (imports, code) = go::imports(rel_path, &text);
+        let names: Vec<&str> = imports.iter().map(|i| i.alias.as_str()).collect();
+        if !large {
+            packages = go::PackageUses::of(&text, code, &names);
+        }
+        out.imports = imports;
+    } else {
+        out.imports = crate::packages::imports(rel_path, file.grammar.lang, &text);
+    }
     if !large {
         out.calls = call_sites(&file, &calls, &defs, &ids, &module_id);
         let bare = calls.iter().filter(|t| t.syntax == "call");
-        out.facts = local_calls(&file, bare, &defs, &ids, &module_id);
+        out.facts = local_calls(&file, bare, &packages, &defs, &ids, &module_id);
     }
     if file.grammar.case_insensitive {
         same_case_as_definitions(&mut out);
     }
-    out.imports = crate::packages::imports(rel_path, file.grammar.lang, &text);
     let bases = tags.iter().filter(|t| !t.is_definition && t.syntax == "base");
     out.facts.extend(base_facts(&file, bases, &defs, &ids));
     if !large && file.grammar.lang == lang::RUST {
@@ -459,12 +488,14 @@ fn call_site(file: &File, t: &Tag, owner: Option<&Definition>, caller_id: &str) 
 }
 
 /// A `bound` fact for each bare call of a local value (a closure, a parameter),
-/// or of a name a Rust `use` inside a function or a module brings in. The tags
+/// or of a name a Rust `use` inside a function or a module brings in. One too
+/// where a variable has the name of one of the `packages` of a Go file. The tags
 /// do not say it, so the file is walked a second time, but only when a called name
 /// is also written somewhere as no call.
 fn local_calls<'t, 'q: 't>(
     file: &File,
     calls: impl Iterator<Item = &'t &'t Tag<'q>>,
+    packages: &go::PackageUses,
     defs: &[Definition],
     ids: &[String],
     module_id: &str,
@@ -479,15 +510,15 @@ fn local_calls<'t, 'q: 't>(
         let before = src[..r.start].trim_end();
         !before.ends_with(['.', ':']) && !(arrow && before.ends_with("->"))
     };
+    let bare = calls
+        .map(|t| &t.name_range)
+        .filter(|r| is_bare(r))
+        .filter_map(|r| Some((r.start, src.get(r.clone())?)));
     let calls = blocks::Calls {
-        at: calls
-            .map(|t| &t.name_range)
-            .filter(|r| is_bare(r))
-            .filter_map(|r| Some((r.start, src.get(r.clone())?)))
-            .collect(),
+        at: bare.chain(packages.at.iter().copied()).collect(),
         defined: defs.iter().map(|d| d.name_start).collect(),
     };
-    if !calls.may_be_local(src) {
+    if !calls.may_be_local(src, packages.code) {
         return Vec::new();
     }
     let mut local: Vec<(usize, &str)> = blocks::local_calls(lang, file.tree.root_node(), file.src, &calls)

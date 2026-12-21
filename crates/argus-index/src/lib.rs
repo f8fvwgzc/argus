@@ -8,11 +8,14 @@
 //! returns is what is written in one file, and `argus-resolve` turns that into edges.
 
 mod bulky;
+mod checkout;
 mod ddl;
+mod definitions;
 mod document;
 pub mod facts;
 mod generic;
 pub mod git;
+mod go;
 mod jvm_types;
 mod names;
 mod packages;
@@ -23,8 +26,10 @@ mod run;
 mod sites;
 mod stacks;
 mod typescript;
+pub mod wording;
 
 pub use bulky::{bulky_dirs, bulky_dirs_with, ignore_file, BulkyDir, BulkyLimits, BULKY_NAMES};
+pub use checkout::{is_checkout, is_in_other_checkout, is_submodule, main_checkout};
 pub use document::is_document;
 pub use generic::parse_generic;
 pub use python::parse_python;
@@ -39,7 +44,7 @@ use std::path::{Path, PathBuf};
 /// Counts the changes of what this crate takes out of a file. Raise it with every
 /// one: an unchanged file is not read again, so a graph stored by an older Argus
 /// keeps its old calls and facts until somebody sees that this number is another.
-pub const RULES: u32 = 21;
+pub const RULES: u32 = 22;
 
 /// A source file found by [`scan`].
 #[derive(Debug, Clone, PartialEq)]
@@ -52,9 +57,13 @@ pub struct ScannedFile {
     pub lang: &'static str,
 }
 
-/// Language of a file, decided by its extension. `None` means the file is not indexed.
+/// Language of a file, decided by its extension, or by its name for `go.mod`.
+/// `None` means the file is not indexed.
 pub fn lang_of(path: &str) -> Option<&'static str> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if name == "go.mod" {
+        return Some(document::GO_MOD);
+    }
     let (stem, ext) = name.rsplit_once('.')?;
     if stem.is_empty() {
         return None;
@@ -125,9 +134,16 @@ fn is_dependency_or_generated(rel: &str, lang: &str, bytes: u64) -> bool {
 ///
 /// `service_depth` 0 treats the whole root as one service; 1 uses the first
 /// path component (a directory of sibling service repos).
+///
+/// When the root is a checkout, a worktree or a clone inside of it is left out:
+/// it has files of another branch, and a graph of its own. A submodule is a part
+/// of the root, and a root that only holds repositories is all of them.
+///
+/// The service of the root is called as the main checkout is: a worktree holds
+/// the same service in a folder of any name.
 pub fn scan(root: &Path, service_depth: usize) -> Result<Vec<ScannedFile>> {
     let root = root.canonicalize().context("root path")?;
-    let root_name = root
+    let root_name = main_checkout(&root)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -135,10 +151,18 @@ pub fn scan(root: &Path, service_depth: usize) -> Result<Vec<ScannedFile>> {
     let mut walk = ignore::WalkBuilder::new(&root);
     // .gitignore counts even when the root is not inside a git repository.
     walk.require_git(false);
-    walk.filter_entry(|e| {
+    if checkout::is_inside_another(&root) {
+        // What the checkout around this one ignores (often the folder of its
+        // worktrees, with all that is in it) is not said of this one.
+        walk.parents(false);
+    }
+    let of_one_checkout = is_checkout(&root);
+    walk.filter_entry(move |e| {
         // The root is scanned whatever it is called.
         let is_dir = e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir());
-        !(is_dir && e.file_name().to_str().is_some_and(|n| SKIP_DIRS.contains(&n)))
+        let skipped = || e.file_name().to_str().is_some_and(|n| SKIP_DIRS.contains(&n));
+        let of_another = || of_one_checkout && is_checkout(e.path()) && !is_submodule(e.path());
+        !(is_dir && (skipped() || of_another()))
     });
     for entry in walk.build() {
         let entry = entry?;
@@ -165,6 +189,30 @@ pub fn scan(root: &Path, service_depth: usize) -> Result<Vec<ScannedFile>> {
     }
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     Ok(out)
+}
+
+/// True for a file that [`scan`] would not give for `root` whatever is in it:
+/// one in another checkout inside of it, one in a hidden or skipped folder, and
+/// one that a `.gitignore` from the root down to it leaves out. For a file that
+/// is not in the graph yet, as one that was just written.
+pub fn is_left_out(root: &Path, rel_path: &str) -> bool {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    let (file, folders) = parts.split_last().unwrap_or((&"", &[]));
+    if file.starts_with('.') || folders.iter().any(|f| f.starts_with('.') || SKIP_DIRS.contains(f)) {
+        return true;
+    }
+    if is_in_other_checkout(root, &root.join(rel_path)) {
+        return true;
+    }
+    (0..=folders.len()).any(|depth| {
+        let rules = root.join(folders[..depth].join("/")).join(".gitignore");
+        rules.is_file() && {
+            let (ignored, _) = ignore::gitignore::Gitignore::new(&rules);
+            ignored
+                .matched_path_or_any_parents(root.join(rel_path), false)
+                .is_ignore()
+        }
+    })
 }
 
 pub fn hash_file(path: &Path) -> Result<(Vec<u8>, String)> {
@@ -389,6 +437,7 @@ pub(crate) fn unique_ids(parsed: &mut ParsedFile) {
         let mut seen = HashSet::new();
         items.retain(|item| seen.insert(id(item).to_string()));
     }
+    definitions::add(parsed);
     keep_first(&mut parsed.symbols, |s| &s.id);
     keep_first(&mut parsed.calls, |c| &c.id);
     keep_first(&mut parsed.imports, |i| &i.id);
@@ -616,6 +665,39 @@ mod tests {
         .map(|(p, l)| (p.to_string(), l))
         .collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn scan_leaves_out_a_checkout_inside_a_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = |root: &Path| -> Vec<String> { scan(root, 0).unwrap().into_iter().map(|f| f.rel_path).collect() };
+        for file in [
+            "shop.py",
+            "trees/fast/shop.py",
+            "clones/lib/lib.py",
+            "modules/pay/pay.py",
+        ] {
+            write(root, file, "x = 1\n");
+        }
+        write(root, "trees/fast/.git", "gitdir: ../../.git/worktrees/fast\n");
+        fs::create_dir(root.join("clones/lib/.git")).unwrap();
+        write(root, "modules/pay/.git", "gitdir: ../../.git/modules/pay\n");
+        let all = [
+            "clones/lib/lib.py",
+            "modules/pay/pay.py",
+            "shop.py",
+            "trees/fast/shop.py",
+        ];
+        assert_eq!(paths(root), all, "a folder that only holds repositories");
+
+        fs::create_dir(root.join(".git")).unwrap();
+        assert_eq!(paths(root), ["modules/pay/pay.py", "shop.py"]);
+        // Each of them alone is whole, whatever the one around it ignores.
+        write(root, ".gitignore", "trees/**\nlib.py\n");
+        assert_eq!(paths(&root.join("trees/fast")), ["shop.py"]);
+        assert_eq!(paths(&root.join("clones/lib")), ["lib.py"]);
+        assert_eq!(paths(root), ["modules/pay/pay.py", "shop.py"]);
     }
 
     #[test]

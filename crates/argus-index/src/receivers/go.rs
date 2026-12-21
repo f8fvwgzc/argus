@@ -153,6 +153,33 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// `Cache` of `func (b *Box[Cache]) Value() Cache`: the receiver of a method of a
+    /// generic type names its type parameters, whatever the type calls them.
+    /// Nothing is known of them here.
+    fn of_receiver(&self, method: Node<'a>) -> HashMap<&'a str, Type> {
+        let mut found = HashMap::new();
+        let receiver = field(method, "receiver").filter(|l| l.kind() == "parameter_list");
+        for parameter in receiver.map_or_else(Vec::new, children) {
+            let mut ty = field(parameter, "type");
+            while let Some(around) = ty.filter(|t| matches!(t.kind(), "pointer_type" | "parenthesized_type")) {
+                ty = children(around).first().copied();
+            }
+            let arguments = ty
+                .filter(|t| t.kind() == "generic_type")
+                .and_then(|t| field(t, "type_arguments"));
+            for argument in arguments.map_or_else(Vec::new, children) {
+                let name = children(argument)
+                    .first()
+                    .copied()
+                    .filter(|n| n.kind() == "type_identifier");
+                if let Some(name) = name {
+                    found.insert(self.src.text(name), Type::default());
+                }
+            }
+        }
+        found
+    }
+
     fn type_parameters(&self, node: Node<'a>) -> HashMap<&'a str, Type> {
         let mut found = HashMap::new();
         for parameter in field(node, "type_parameters").map_or_else(Vec::new, children) {
@@ -424,7 +451,9 @@ impl<'a> Walk<'a> {
     }
 
     fn function(&mut self, node: Node<'a>) {
-        self.parameters.push(self.type_parameters(node));
+        let mut parameters = self.type_parameters(node);
+        parameters.extend(self.of_receiver(node));
+        self.parameters.push(parameters);
         if let (Some(result), Some(symbol)) = (field(node, "result"), self.src.declared(node)) {
             self.gives(symbol, result);
         }

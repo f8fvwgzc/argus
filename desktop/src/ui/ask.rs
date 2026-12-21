@@ -6,7 +6,6 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::path::Path;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -23,7 +22,7 @@ use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use super::chat::busy_dots;
 use super::projects::style;
 use super::prompts::rich_text;
-use super::widgets::{self, Tone, wide_tip};
+use super::widgets::{self, wide_tip};
 use super::{icons, parts};
 use crate::api::ask::{self, Answer, Candidate, Certainty, Forms};
 use crate::api::models::Repo;
@@ -434,19 +433,12 @@ impl AskView {
         cx.notify();
     }
 
-    /// Shows a file of the answer's folder in the Finder, as everywhere in the app. It is not opened:
-    /// a script of a repository would run.
+    /// Shows a file of the answer's folder in the Finder.
     fn reveal(&self, path: &str, cx: &mut Context<Self>) {
         let Some(found) = self.found.as_ref().filter(|_| !path.is_empty()) else {
             return;
         };
-        let file = Path::new(found.repo.as_ref()).join(path);
-        if file.exists() {
-            cx.reveal_path(&file);
-        } else {
-            let text = format!("{path} is not in the folder any more");
-            self.state.update(cx, |s, cx| s.say(text, Tone::Warn, cx));
-        }
+        widgets::reveal(&self.state, &found.repo, path, cx);
     }
 
     // ---------------------------------------------------------------- drawing

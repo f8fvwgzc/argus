@@ -538,12 +538,22 @@ impl<'s> Types<'s> {
     }
 
     fn of_field(&self, field: &Field<'s>, settling: &mut Settling) -> Type<'s> {
-        let types = if field.written.is_empty() {
-            &field.given
-        } else {
-            &field.written
-        };
-        self.one(types, settling)
+        if field.written.is_empty() {
+            return self.one(&field.given, settling);
+        }
+        let written = self.one(&field.written, settling);
+        if self.checked {
+            return written;
+        }
+        // Where no compiler holds a field to its declaration, an object of another
+        // class that is put in it is what it holds.
+        for given in &field.given {
+            let given = self.settle(given, settling);
+            if matches!(given, Type::Own(..) | Type::Named(_)) && given.text() != written.text() {
+                return Type::Unknown;
+            }
+        }
+        written
     }
 
     /// What all of it comes to.

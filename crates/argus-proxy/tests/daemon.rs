@@ -237,6 +237,7 @@ fn config(dir: &Path, repo: &Path, provider_port: u16) -> Config {
     // They share the machine: a slow read must not change a working map.
     cfg.map_time = Duration::from_secs(60);
     cfg.profile_time = Duration::from_secs(60);
+    cfg.note_time = Duration::from_secs(60);
     cfg
 }
 
@@ -4315,6 +4316,82 @@ fn a_folder_of_repositories_gets_one_graph_of_its_checkouts() {
     assert_eq!(names, vec!["task-1".to_string()], "{}", status["repos"]);
 }
 
+/// A worktree in a folder of its checkout is indexed for the session that works in
+/// it, from a copy of the graph of the checkout, which has nothing of it. Its
+/// first request does not wait for that: it goes without context, and the
+/// requests after the graph is there have it.
+#[test]
+fn a_worktree_inside_its_checkout_gets_a_graph_of_its_own() {
+    let r = start();
+    git(&r.repo, &["init", "-q"]);
+    std::fs::write(r.repo.join(".gitignore"), "/.worktrees/\n").unwrap();
+    git(&r.repo, &["add", "."]);
+    git(&r.repo, &["commit", "-q", "-m", "first"]);
+    let tree = r.repo.join(".worktrees/fast");
+    git(&r.repo, &["worktree", "add", "-q", ".worktrees/fast"]);
+    let add = "def add_discount(total):\n    return total - 1\n";
+    std::fs::write(tree.join("orders_api/discount.py"), add).unwrap();
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "-q", "-m", "second"]);
+    let head = |dir: &Path| argus_index::git::head_commit(dir).unwrap();
+    let (first, second) = (head(&r.repo), head(&tree));
+
+    r.add_repo();
+    let ask = |conversation: &str| {
+        let body = request_body(
+            &tree.join("orders_api"),
+            conversation,
+            "add_discount should take a rate",
+        );
+        r.send_with(&body, &[]).to_string()
+    };
+    let at_once = ask("in-tree");
+    assert!(!at_once.contains("orders_api/discount.py"), "{at_once}");
+    assert!(!at_once.contains("# Context for the message above"), "{at_once}");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        let status = r.json("/argus/api/status");
+        let repos = status["repos"].as_array().unwrap();
+        if repos.len() == 2 && repos.iter().all(|repo| repo["state"] == "ready") {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let repos = status["repos"].as_array().unwrap();
+    let mut roots: Vec<&str> = repos.iter().map(|repo| repo["root"].as_str().unwrap()).collect();
+    roots.sort();
+    assert_eq!(roots, [&r.repo, &tree].map(|p| p.to_str().unwrap()), "{status}");
+    let later = ask("in-tree-again");
+    assert!(later.contains("orders_api/discount.py"), "{later}");
+
+    let Running { serving, dir, .. } = r;
+    drop(serving);
+    let graph = |root: &Path| {
+        let folder = argus_proxy::graphs::dir_name(root);
+        Store::open(&dir.path().join("data/graphs").join(folder).join("graph.lbug")).unwrap()
+    };
+    let (main, own) = (graph(tree.ancestors().nth(2).unwrap()), graph(&tree));
+    assert!(main.file_info("orders_api/discount.py").unwrap().is_none());
+    assert!(!main
+        .file_hashes()
+        .unwrap()
+        .keys()
+        .any(|path| path.contains("worktrees")));
+    let read_at = |path: &str| own.file_info(path).unwrap().unwrap().indexed_commit;
+    assert_eq!(read_at("orders_api/discount.py"), second);
+    assert_eq!(read_at("orders_api/repo.py"), first, "copied, not read again");
+    // Its own commits, and its own path.
+    assert!(!own
+        .memories_by_key(&format!("commit:{}", &second[..12]))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        own.repository().unwrap().unwrap(),
+        (tree.to_string_lossy().into_owned(), second)
+    );
+}
+
 #[test]
 fn folders_inside_codex_home_are_codexs_own_except_its_worktrees() {
     let (port, _received) = provider();
@@ -5822,7 +5899,21 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
     let (r, cfg) = with_notes(provider(), &json!({}));
     let shown = |r: &Running| {
         let s = &r.json("/argus/api/status")["settings"];
+        assert_eq!(
+            json!([s["table_notes"], s["duplicate_notes"]]),
+            json!([s["profile_notes"], s["profile_notes"]]),
+            "set together below"
+        );
         json!([s["working_map"], s["batch_reads"], s["profile_notes"]])
+    };
+    // The settings of the notes behind tool outputs follow the same rules.
+    let alike = |patch: &Value| {
+        let mut patch = patch.clone();
+        if let Some(word) = patch.get("profile_notes").cloned() {
+            patch["table_notes"] = word.clone();
+            patch["duplicate_notes"] = word;
+        }
+        patch
     };
     assert_eq!(shown(&r), json!(["shadow", "off", "shadow"]), "as installed");
     for (patch, then) in [
@@ -5840,10 +5931,12 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
         ),
         (json!({ "holdout_share": 0.2 }), json!(["on", "on", "off"])),
     ] {
-        r.api("/argus/api/settings", &patch);
+        r.api("/argus/api/settings", &alike(&patch));
         assert_eq!(shown(&r), then, "{patch}");
     }
     for patch in [
+        json!({ "table_notes": "yes" }),
+        json!({ "duplicate_notes": 1 }),
         json!({ "working_map": "sometimes" }),
         json!({ "batch_reads": true }),
         json!({ "holdout_share": 0.5, "batch_reads": "" }),
@@ -5858,6 +5951,10 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
         let answer = String::from_utf8(answer).unwrap();
         let takes = if !patch["batch_reads"].is_null() {
             r#"batch_reads: expected \"off\", \"trial\" or \"on\", got"#
+        } else if !patch["table_notes"].is_null() {
+            r#"table_notes: expected \"off\", \"shadow\", \"trial\" or \"on\", got"#
+        } else if !patch["duplicate_notes"].is_null() {
+            r#"duplicate_notes: expected \"off\", \"shadow\", \"trial\" or \"on\", got"#
         } else if !patch["profile_notes"].is_null() {
             r#"profile_notes: expected \"off\", \"shadow\", \"trial\" or \"on\", got"#
         } else {
@@ -5880,6 +5977,8 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
     saved["settings"]["working_map"] = json!("half");
     saved["settings"]["batch_reads"] = json!(7);
     saved["settings"]["profile_notes"] = json!("always");
+    saved["settings"]["table_notes"] = json!("always");
+    saved["settings"]["duplicate_notes"] = json!(1);
     let r = r.restarted(&cfg, |_| std::fs::write(&file, saved.to_string()).unwrap());
     let status = r.json("/argus/api/status");
     assert_eq!(shown(&r), json!(["shadow", "off", "shadow"]));
@@ -5892,6 +5991,8 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
     settings.remove("working_map");
     settings.remove("batch_reads");
     settings.remove("profile_notes");
+    settings.remove("table_notes");
+    settings.remove("duplicate_notes");
     let r = r.restarted(&cfg, |_| std::fs::write(&file, saved.to_string()).unwrap());
     assert_eq!(shown(&r), json!(["shadow", "off", "shadow"]));
     assert_eq!(r.json("/argus/api/status")["settings_error"], Value::Null);
@@ -6531,6 +6632,13 @@ fn a_profile_is_imported_listed_drawn_shown_and_deleted() {
         (state("insert_order"), state("create_order")),
         (json!("changed"), json!("same"))
     );
+    // The same functions with every call, for a page that draws the tree itself.
+    let calls = r.json(&format!("/argus/api/profiles/{id}/calls"));
+    assert_eq!(calls["calls"], json!([[0, 0, 0.0], [1, 0, 60.0], [2, 1, 240.0]]));
+    for same in ["profile", "functions", "symbols", "compared"] {
+        assert_eq!(calls[same], drawn[same], "{same}");
+    }
+    assert_eq!(calls["compared"], true);
     let hot = r.profiles(&format!("/{id}/hot"));
     assert_eq!((&hot["text"], &hot["reason_key"]), (&Value::Null, &json!("changed")));
     std::fs::write(&file, code).unwrap();
@@ -6676,6 +6784,316 @@ fn in_shadow_a_profile_is_counted_and_the_request_goes_out_byte_for_byte() {
     }
 }
 
+const ACCOUNTS: &str =
+    "CREATE TABLE shop_accounts (\n  id uuid,\n  email text\n);\nCREATE TABLE shop_events (\n  id uuid,\n  account_id uuid,\n  action text\n);\n";
+const LOGINS: &str = "CREATE TABLE login_events (\n  id uuid,\n  account_id uuid,\n  action text\n);\n";
+
+/// A file that a patch of Codex adds, and the call and its output.
+fn adds(r: &Running, id: &str, path: &str, text: &str) -> [Value; 2] {
+    let file = r.repo.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+    let lines: String = text.lines().map(|l| format!("+{l}\n")).collect();
+    [
+        json!({ "type": "custom_tool_call", "name": "apply_patch", "call_id": id, "input": format!("*** Begin Patch\n*** Add File: {path}\n{lines}*** End Patch") }),
+        json!({ "type": "custom_tool_call_output", "call_id": id, "output": "Done!" }),
+    ]
+}
+
+/// Waits until the notes worked out beside the requests are done.
+fn settled(r: &Running) {
+    assert!(r.serving.daemon.notes_settled(Duration::from_secs(120)));
+}
+
+/// Waits until the graph has read the file that was just written. The daemon looks
+/// at the folder again only a moment after its last look, and these requests come
+/// faster than those of Codex.
+fn wait_for_schema(r: &Running, is_read: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let schema = r.api("/argus/api/schema", &json!({ "repo": r.repo })).to_string();
+        if is_read(&schema) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never read: {schema}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// As installed, and with every reason not to send one, what goes out is what
+/// Codex sent, as before there were notes about tables and code.
+#[test]
+fn in_shadow_a_new_table_is_counted_and_the_request_goes_out_byte_for_byte() {
+    let on = json!({ "table_notes": "on", "duplicate_notes": "on" });
+    let with = |more: Value| {
+        let mut all = on.clone();
+        all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        all
+    };
+    for (settings, notes) in [
+        (json!({}), json!([1, 0, 1])),
+        (
+            json!({ "table_notes": "off", "duplicate_notes": "off" }),
+            json!([0, 0, 0]),
+        ),
+        (with(json!({ "holdout_share": 1.0 })), json!([1, 0, 1])),
+        (with(json!({ "inject_context": false })), json!([1, 0, 1])),
+        // The arm of an `argus ab` run with the features off.
+        (
+            with(
+                json!({ "inject_context": false, "shorten_outputs": false, "enhance_prompts": false, "ab_arm": "off" }),
+            ),
+            json!([1, 0, 1]),
+        ),
+    ] {
+        let (r, cfg) = with_notes(provider(), &settings);
+        std::fs::create_dir_all(r.repo.join("db")).unwrap();
+        std::fs::write(r.repo.join("db/0001_accounts.sql"), ACCOUNTS).unwrap();
+        r.add_repo();
+        let mut items = vec![at(&r.repo), user("hello there")];
+        for step in 0..3 {
+            match step {
+                1 => {
+                    items.extend(adds(&r, "t1", "db/0002_logins.sql", LOGINS));
+                    wait_for_schema(&r, |schema| schema.contains("login_events"));
+                }
+                2 => items.extend(shell("t2", "ls", "a")),
+                _ => {}
+            }
+            let raw = serde_json::to_vec(&asking("conv-t", &items)).unwrap();
+            assert_eq!(r.post("/v1/responses", &raw, &CODEX).0, 200);
+            assert!(
+                r.last().3 == raw,
+                "{settings}: {}",
+                String::from_utf8_lossy(&r.last().3)
+            );
+            // What a request does not wait for is counted with a later one.
+            settled(&r);
+        }
+        let counted = |n: &Value| json!([n["found"], n["added"], n["would_add"]]);
+        let status = r.json("/argus/api/status");
+        let shown = &status["table_notes"];
+        // A run of `argus ab` is no session of a person.
+        let live = settings["ab_arm"].is_null();
+        assert_eq!(
+            counted(&shown["closest"]),
+            if live { notes.clone() } else { json!([0, 0, 0]) },
+            "{settings}"
+        );
+        let head = match &settings {
+            s if s["table_notes"] == "off" => "Off: nothing is worked out.",
+            s if s["inject_context"] == false => "Not sent: \"Add graph context\" is off.",
+            _ => "1 new table; 1 note of ",
+        };
+        let said = shown["headline"].as_str().unwrap();
+        assert!(said.starts_with(head), "{settings}: {said}");
+        assert!(status["duplicate_notes"]["headline"].is_string());
+        r.restarted(&cfg, |store| {
+            let m = monitor_of(store, "conv-t");
+            assert_eq!(counted(&m["behind"]["tables"]), notes, "{settings}");
+            assert_eq!(m["told"].as_array().unwrap().len() as u64, notes[2].as_u64().unwrap());
+        });
+    }
+}
+
+/// The note goes out right behind the edit, with the same bytes after a
+/// restart, and what came of it is counted on.
+#[test]
+fn a_note_about_a_table_keeps_its_bytes_and_its_outcome_after_a_restart() {
+    let (r, cfg) = with_notes(provider(), &json!({ "table_notes": "on" }));
+    std::fs::create_dir_all(r.repo.join("db")).unwrap();
+    std::fs::write(r.repo.join("db/0001_accounts.sql"), ACCOUNTS).unwrap();
+    r.add_repo();
+    let mut items = vec![at(&r.repo), user("hello there")];
+    r.forwarded(&asking("conv-t", &items), &[]);
+    items.extend(adds(&r, "t1", "db/0002_logins.sql", LOGINS));
+    wait_for_schema(&r, |schema| schema.contains("login_events"));
+    let first = r.forwarded(&asking("conv-t", &items), &[]);
+    assert_eq!(first.len(), items.len() + 1);
+    let note = first.last().unwrap();
+    assert_eq!(note["role"], "developer");
+    let text = note["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(
+            "The edit of db/0002_logins.sql adds the table login_events. The existing table closest to it, by name and columns:\n- shop_events(id, account_id, action) db/0001_accounts.sql:5\n"
+        ),
+        "{text}"
+    );
+
+    let r = r.restarted(&cfg, |_| {});
+    r.wait_ready();
+    items.extend(shell("t2", "ls", "a"));
+    let second = r.forwarded(&asking("conv-t", &items), &[]);
+    assert_extends(&second, &first);
+    assert_eq!((second.len(), breaks(&r).0), (items.len() + 1, 0));
+    // Codex takes the table out and extends the old one.
+    items.extend(adds(
+        &r,
+        "t3",
+        "db/0002_logins.sql",
+        "ALTER TABLE shop_events ADD COLUMN ip text;\n",
+    ));
+    wait_for_schema(&r, |schema| !schema.contains("login_events"));
+    let third = r.forwarded(&asking("conv-t", &items), &[]);
+    assert_extends(&third, &second);
+    let shown = r.json("/argus/api/status")["table_notes"].clone();
+    assert_eq!(
+        shown["outcomes"]["sent"],
+        json!({ "things": 1, "had_read": 0, "new_gone": 1, "calls_old": 0, "old_changed": 1 }),
+        "{shown}"
+    );
+    assert_eq!(shown["closest"]["added"], 1, "counted once");
+}
+
+/// The daemon ends while the answer to the request with a new note still
+/// streams: no usage came, and the note goes out again all the same.
+#[test]
+fn a_note_whose_answer_never_ended_keeps_its_bytes_after_a_restart() {
+    // The answer to the request with the note stops before its usage.
+    let cut = STREAM.split("event: response.completed").next().unwrap().to_string();
+    let answer: Answer = Box::new(move |_, _, n| (200, if n == 1 { cut.clone() } else { STREAM.to_string() }));
+    let (r, cfg) = with_notes(provider_with(answer), &json!({ "table_notes": "on" }));
+    std::fs::create_dir_all(r.repo.join("db")).unwrap();
+    std::fs::write(r.repo.join("db/0001_accounts.sql"), ACCOUNTS).unwrap();
+    r.add_repo();
+    let mut items = vec![at(&r.repo), user("hello there")];
+    r.forwarded(&asking("conv-c", &items), &[]);
+    items.extend(adds(&r, "t1", "db/0002_logins.sql", LOGINS));
+    wait_for_schema(&r, |schema| schema.contains("login_events"));
+    let first = r.forwarded(&asking("conv-c", &items), &[]);
+    assert_eq!(first.len(), items.len() + 1, "a note");
+
+    let r = r.restarted(&cfg, |_| {});
+    r.wait_ready();
+    items.extend(shell("t2", "ls", "a"));
+    let second = r.forwarded(&asking("conv-c", &items), &[]);
+    assert_extends(&second, &first);
+    assert_eq!(second.len(), items.len() + 1);
+}
+
+const SLUG: &str = "(text: string): string {
+  const lower = text.trim().toLowerCase();
+  const words = lower.split(/[^a-z0-9]+/).filter((word) => word.length > 1);
+  const short = words.slice(0, 8).join(\"-\");
+  return short.padEnd(3, \"x\");
+}
+";
+const TABLE_NOTE: &str = "<argus_context>
+From Argus, not the user. The edit of db/0002_logins.sql adds the table login_events. The existing table closest to it, by name and columns:
+- shop_events(id, account_id, action) db/0001_accounts.sql:5
+If it already holds this, extend it (a column, a kind) and take the new table out. If not, go on.
+</argus_context>";
+const SAME_NOTE: &str = "<argus_context>
+From Argus, not the user. The tree as it is now has the same code twice:
+- slugify (pages/billing/export.ts:1-6, new) is the same code as toSlug (pages/lib/strings.ts:1-6, used by 1 file).
+Use the old one and take the new one out, unless the two must be able to change separately. If so, say it in one line.
+</argus_context>";
+
+/// The whole way: a project with code and tables, and a conversation in which
+/// Codex copies a function and adds a table. `on` puts both notes where the thing
+/// was just done, with the same bytes from then on, also after a restart. `shadow`
+/// sends what Codex sent, and counts the same.
+#[test]
+fn a_copied_function_and_a_new_table_are_told_or_only_counted() {
+    let mut counted = Vec::new();
+    for mode in ["on", "shadow"] {
+        let (r, mut cfg) = with_notes(provider(), &json!({ "table_notes": mode, "duplicate_notes": mode }));
+        // The daemon this test asks is one that has the time, whatever else the computer does.
+        cfg.note_time = Duration::from_secs(60);
+        let r = r.restarted(&cfg, |_| {});
+        for (path, text) in [
+            ("db/0001_accounts.sql", ACCOUNTS.to_string()),
+            ("pages/lib/strings.ts", format!("export function toSlug{SLUG}")),
+            (
+                "pages/home.ts",
+                "import { toSlug } from \"./lib/strings\";\n\nexport const home = toSlug(\"Home\");\n".to_string(),
+            ),
+        ] {
+            let file = r.repo.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        r.add_repo();
+
+        let note = |text: &str| json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": text }] });
+        // What Codex has, and what is to reach the provider.
+        let mut items = vec![at(&r.repo), user("hello there")];
+        let mut expected = items.clone();
+        let ask = |r: &Running, items: &[Value], expected: &[Value]| {
+            let raw = serde_json::to_vec(&asking("conv-w", items)).unwrap();
+            assert_eq!(r.post("/v1/responses", &raw, &CODEX).0, 200);
+            assert_eq!(
+                String::from_utf8(r.last().3).unwrap(),
+                asking("conv-w", expected).to_string(),
+                "{mode}"
+            );
+            settled(r);
+        };
+        ask(&r, &items, &expected);
+
+        // The copy. Nothing yet: Codex is still writing.
+        let copy = adds(
+            &r,
+            "w1",
+            "pages/billing/export.ts",
+            &format!("export function slugify{SLUG}"),
+        );
+        items.extend(copy.clone());
+        expected.extend(copy);
+        ask(&r, &items, &expected);
+        // The table is told behind its own edit.
+        let table = adds(&r, "w2", "db/0002_logins.sql", LOGINS);
+        wait_for_schema(&r, |schema| schema.contains("login_events"));
+        items.extend(table.clone());
+        expected.extend(table);
+        if mode == "on" {
+            expected.push(note(TABLE_NOTE));
+        }
+        ask(&r, &items, &expected);
+        // The copy when Codex looks at something.
+        items.extend(shell("w3", "ls", "a"));
+        expected.extend(shell("w3", "ls", "a"));
+        if mode == "on" {
+            expected.push(note(SAME_NOTE));
+        }
+        ask(&r, &items, &expected);
+
+        items.extend(shell("w4", "git status", "clean"));
+        expected.extend(shell("w4", "git status", "clean"));
+        ask(&r, &items, &expected);
+        let r = r.restarted(&cfg, |_| {});
+        r.wait_ready();
+        items.extend(shell("w5", "ls", "b"));
+        expected.extend(shell("w5", "ls", "b"));
+        ask(&r, &items, &expected);
+        assert_eq!(breaks(&r).0, 0);
+
+        let status = r.json("/argus/api/status");
+        let (sent, other) = match mode {
+            "on" => (["added", "tokens"], ["would_add", "tokens_would_add"]),
+            _ => (["would_add", "tokens_would_add"], ["added", "tokens"]),
+        };
+        for (shown, text) in [
+            (&status["table_notes"]["closest"], TABLE_NOTE),
+            (&status["duplicate_notes"]["same"], SAME_NOTE),
+        ] {
+            let tokens = argus_retrieve::budget::count(text);
+            assert_eq!(json!([shown[sent[0]], shown[sent[1]]]), json!([1, tokens]), "{shown}");
+            assert_eq!(json!([shown[other[0]], shown[other[1]]]), json!([0, 0]), "{shown}");
+        }
+        let told = if mode == "on" { "sent" } else { "not_sent" };
+        counted.push(["table_notes", "duplicate_notes"].map(|setting| {
+            let shown = &status[setting];
+            let counts = if setting == "table_notes" { "closest" } else { "same" };
+            json!([shown[counts]["found"], shown[counts]["silent"], shown["outcomes"][told]])
+        }));
+    }
+    assert_eq!(
+        counted[0], counted[1],
+        "found, the reasons for silence, and what came of it"
+    );
+}
+
 #[test]
 fn a_text_of_a_profile_keeps_its_bytes_after_a_restart_a_deletion_and_a_change() {
     let (r, cfg) = with_notes(provider(), &json!({ "profile_notes": "on" }));
@@ -6717,6 +7135,24 @@ fn a_text_of_a_profile_keeps_its_bytes_after_a_restart_a_deletion_and_a_change()
         json!([shown["asked"], shown["added"], shown["silent"]]),
         json!([2, 1, { "no_profile": 1 }])
     );
+}
+
+/// Of two profiles that hold, a message about speed hears of the newer one:
+/// the text of the older one says so, and the newer one is not said to be
+/// told instead of itself.
+#[test]
+fn the_text_of_an_older_profile_names_the_newer_one_that_is_told() {
+    let (r, _) = with_notes(provider(), &json!({ "profile_notes": "on" }));
+    r.add_repo();
+    let older = r.import_profile("before the cache", 240)["profile"]["id"].clone();
+    r.serving.daemon.advance_clock(60);
+    let newer = r.import_profile("after the cache", 200)["profile"]["id"].clone();
+    let hot = |id: &Value| r.profiles(&format!("/{}/hot", id.as_str().unwrap()));
+    let (of_older, of_newer) = (hot(&older), hot(&newer));
+    assert!(of_older["text"].is_string(), "{of_older}");
+    assert_eq!(of_older["told_instead"], "after the cache", "{of_older}");
+    assert_eq!(of_newer["told_instead"], Value::Null, "{of_newer}");
+    assert_eq!(r.profiles("/hot")["id"], newer);
 }
 
 #[test]

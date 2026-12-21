@@ -407,6 +407,115 @@ The text says so, and asks to measure again with the same command after a change
 short calls, and waiting (a database, the network) is in the recording only when the profiler
 records waiting.
 
+## What the project has already
+
+Codex sometimes adds a table that is nearly one the database has, or writes a function that is in the
+project already. Argus can say so right after it happened, when the next step is still open. These are
+facts with their places. Whether the new thing is needed is left to Codex, and no saving is claimed.
+
+**Nothing of this is sent as installed.** Both settings are `shadow`: every text is worked out and
+counted, and the request goes out byte for byte as without it.
+
+| Setting | What is said | When |
+|---|---|---|
+| `table_notes` | The old tables closest to a new one: up to three, each with its columns, file and line | In the request that brings the output of the edit that added the table, or the first one after it that finds the graph up to date |
+| `table_notes` | The names of all tables of the database, at most 60 | The first time Codex reads a file the database is read from: a migration, a schema file or a model class. Once in a conversation, and not when it has read all tables |
+| `duplicate_notes` | Two functions with the same code, with both places and how many files use the old one | Behind the first output after the edit that is not another edit, when both are still there. So a function that is moved in two patches is not told |
+
+```text
+<argus_context>
+From Argus, not the user. The edit of db/migrations/0004_logins.sql adds the table login_events. The existing table closest to it, by name and columns:
+- door_events(id, account_id, actor, action, payload, created_at) db/migrations/0002_doors.sql:1
+If it already holds this, extend it (a column, a kind) and take the new table out. If not, go on.
+</argus_context>
+```
+
+**How close a table is.** By the words of its name and of its columns, and nothing else: no model is
+asked and no row is read. A word counts more the fewer tables have it. Columns that nearly every table
+has (`id`, `created_at`, ...) do not count. An old table is only named when it has a word of the new
+name, or a whole column of the new table that is not a key of another table (`account_id`). A shared
+key alone, or a word that is only part of a column, names no table. In 24 notes of the migrations of
+real projects this left out 20 of the 55 tables they named, and 7 notes named no table any more. In
+each of those 20 the two tables held different things; that is a reading, not a measure. The list
+is an order and no verdict, and it says no more than that. In 49 cases of the study behind it, where
+a table was written a second time under another name, the right old table was the first in 35 and
+among the first three in 46. That was measured before the bound above and not again. The cases were
+written for that study, so this is no measure of how often Codex does it.
+
+**What is the same code.** The pairs that `argus same` calls "has the same code as": word for word, but
+for the names of variables, with the same literals, and without the pairs it leaves out (tests, copied
+folders, a comment that says it is a copy; see `docs/ONTOLOGY.md`). Pairs that are nearly the same are
+counted as `only_alike` and never sent. In a project of a handful of functions a copy of under 30 words
+is not found, because no word in it is rare there.
+
+**What is a new table.** One that the schema has after the edit and that no file described before in
+this conversation. It does not matter how it is written: SQL, a Prisma model, an SQLAlchemy or JPA
+class (see `docs/ONTOLOGY.md` for what is read). It is compared with the tables of its own database. A
+class that no migration has yet is compared with the tables of the classes around it. A table that
+somebody else added, a new name for an old table, and a class whose migration came first are not told.
+
+**What is not seen.** A second table with other words for the same thing. A function that does the same
+in another way: the code has to be the same apart from the names of local variables. Functions that a
+command wrote into a file and not a patch, because nothing says which of them were there before. And
+the first request after Argus was restarted: there is nothing to compare with yet.
+
+**Limits.** At most 220 tokens a note with two tables or functions in it, three notes of these in a
+conversation, and 50 ms for a request that may send one. A table that does not fit or is not ready by
+then is not said later. Functions are compared after the new table was told, as that can take all of
+the time: a pair that is found too late is told with the next request, and a comparison that was not
+done in 20 seconds, as the first one in a big project can be, is asked for again with the next
+requests, five times in all.
+
+**Beside the requests.** The daemon reads the schema of a project and compares the functions on
+threads of its own, one piece after the other for each project, and the requests of all
+conversations in the project share what was read. A request only takes what is ready. One whose note
+may be sent waits for it at most 50 ms. For the functions that is only a request whose last output
+is no edit, as a pair is told only there: a request that brings an edit, or one that ends with a
+message of the user, does not wait for them. One whose note is not sent (`shadow`, a held-out
+conversation, "Add graph context" off) does not wait at all. Whether a table came in time
+is decided the same way in both: when the schema was there more than 50 ms after the conversation
+first asked for it, the table is `slow`. What was worked out while
+the project was indexed again is thrown away and worked out again. The detail of each count says how
+long a request waited at most. Without the daemon (a test, a program that uses the library) the work
+is done on the request's own thread, within the same 50 ms.
+
+So in `shadow` a new table or function is counted once the work for the newest index is done, and
+every edit starts that work again. In a small made-up project, with 0.6 seconds between requests,
+that was the request after the one that brought the edit. In a project of 1,004 files, where each
+edit was followed by an index of about 7 seconds, a new table was counted 5 requests after its edit
+and a copied function 12 requests after it; in another conversation of 14 requests the function was
+not counted at all. So for a conversation that edits often, or ends soon after an edit, the
+`shadow` counts are lower than what `on` would send.
+
+**What it costs also in `shadow`.** Nothing at the provider, and no time of a request. On this
+computer: after the first patch in a project Argus reads its code files once, beside the conversation
+and with half of the cores, and keeps their functions in memory until it has read four other projects
+or stops. On a busy Mac that took 13 seconds and about 21 MB for 7,000 code files. `off` stops all of
+it.
+
+**The place.** The note is a message of its own behind the tool output, with the role `developer`: in the
+middle of a turn a message of the user would open the next one. Like every note it is decided once and
+then goes out with the same bytes, after a restart, another setting or another graph too, until Codex
+rewrites its history. Held-out conversations, Codex's background requests and a conversation with "Add
+graph context" off never get one. When the provider refuses a request with a new note, the request goes
+out as Codex sent it, and the note is gone for good.
+
+**What is counted**, also when nothing is sent (Tests pane, `argus report`, `table_notes` and
+`duplicate_notes` of the status): what was found, the notes with their tokens, the reasons for saying
+nothing, the time it took and the longest a request waited for it. And, as of the last request that
+took a new state of the graph (in the daemon a request takes the look at the functions told before
+from the work beside it, so that can be the state one request earlier): whether
+the new table or function is gone again, whether the new function calls the old one, whether one of
+the old tables has other columns, and whether Codex had read one of the old places before. That says
+what the code looked like, not why. Only two groups can show whether a note changes anything: `trial`
+sends it to half of the conversations, by a coin that copies and sub-agents share, and counts the
+outcomes of both sides apart (`outcomes.sent`, `outcomes.not_sent`).
+
+The reasons: `nothing_near` (no old table has a word in common), `no_table_before`, `renamed`,
+`not_in_an_edit` (no patch or command of Codex wrote it), `unread` (its file could not be read whole),
+`only_alike` (functions that are alike and not the same: counted, never sent), `gone_before_told`, `all_read`, `too_many` (more than two at once),
+`too_long`, `limit`, `no_place` (no tool output to stand behind), `slow`, `failed`.
+
 ## Codex's background requests
 
 Codex makes requests that no one works in: the approval reviewer, `/review`, task titles
@@ -998,9 +1107,11 @@ In the usage log (`usage.lbug` in the data directory), one record per conversati
   pack a hash of the client's items up to its message, and the text of each pack Argus
   added that is still inserted: Argus's own text built from the graph, which in a
   conversation of v0.0.4 or older opens with the typed message; no tool output);
-- in the same ledger, the text of each note Argus added (the map after a compaction and the
-  batch line). A map names files, symbols and lines, and up to two check commands you or Codex
-  ran, each cut to 100 characters;
+- in the same ledger, the text of each note Argus added (the map after a compaction, the
+  batch line, and what stands behind a tool output). A map names files, symbols and lines, and up to
+  two check commands you or Codex ran, each cut to 100 characters;
+- for `table_notes` and `duplicate_notes`: the counts, and for each note, sent or not, the names of the
+  tables or the ids of the functions it was about and what became of them;
 - for "Does Argus save?": which conversation a copy or a sub-agent belongs to, the number of
   messages you typed (0 for a sub-agent), the share held out when it started, the tokens the
   templates added to your messages, the coin of the batch line, and for each of the last 100
@@ -1053,6 +1164,7 @@ never stored or logged. `argus ab` writes its own files in its work dir; see `do
 | `GET /argus/api/browse` | Folders under a path, for the folder picker |
 | `GET /argus/api/profiles?repo=<folder>` | The profiles of a folder, the newest recording first; without `repo` those of every folder. Each with its `id`, `repo`, title, format, times, samples, the share of the time in the folder's own code (`own_share`), how much of that is tied to functions (`tied_share`), and notes |
 | `GET /argus/api/profiles/<id>?width=1200` | The flame graph: `boxes` (at most 4,000, the widest; each with the index of its function, `depth`, `x`, `width` in the units of `width`, own and total weight and the box it stands on), `functions` (name, where the code is from, path and line), and `symbols`, the measured functions compared with the code of now (`change`: `same`, `maybe`, `changed`, `gone` or `unknown`). `repo` names another checkout of the same project to compare with |
+| `GET /argus/api/profiles/<id>/calls` | Every kept call, for a page that lays them out itself and zooms: `calls`, each `[function, caller, own weight]` with the callers first and the root as its own caller, and `functions` and `symbols` as above |
 | `GET /argus/api/profiles/<id>/hot`, `GET /argus/api/profiles/hot?repo=<folder>` | `text`, the very text Codex gets, and its `tokens`; or `reason`, one sentence, and `reason_key`. Without an id: what a message about speed would get in this folder now |
 | `POST /argus/api/profiles/import` | `{"path", "repo", "title"}`: reads the file at the absolute `path` on this computer. `repo` must be a git repository or a folder Argus has a graph of. Only from this computer |
 | `DELETE /argus/api/profiles/<id>` | Deletes a profile. Only from this computer |
@@ -1119,6 +1231,12 @@ answered from another checkout of the same project, and the answer says so; with
 graph it says that the folder is still being indexed. A graph of another project is never
 used, and a fact to remember always waits for the folder's own graph.
 
+A request of Codex in a git repository that `auto_index` adds waits for its first index up
+to 10 seconds, so that a small repository has its graph from the first message on. A request
+in a checkout of its own inside a folder on the list (a worktree in a folder of the main
+checkout) does not wait: it goes without a graph, and the requests after its index is ready
+have it. Notes about tables and code start from then on.
+
 ## Settings
 
 On the page, or `daemon.json` in the data directory. Every key may be missing: it then
@@ -1136,6 +1254,8 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
 | `holdout_share` | Does Argus save?, Share held out | `0` | The share of new conversations that go out without Argus's shortened outputs, packs and notes, from 0 to 1; any other value is 0. See "Holdout" |
 | `working_map` | Tests, Map after a compaction | `"shadow"` | `"off"`, `"shadow"` (Measure: counted, not sent), `"trial"` (Test: sent after half of the compactions) or `"on"`; any other value is refused. See "The two tests" |
 | `profile_notes` | Tests, Where the time goes | `"shadow"` | `"off"`, `"shadow"` (Measure: counted, not sent), `"trial"` (Test: sent to half of the messages about speed) or `"on"`; any other value is refused. See "Recorded profiles" |
+| `table_notes` | Tests, Tables that exist already | `"shadow"` | `"off"`, `"shadow"` (Measure: counted, not sent), `"trial"` (Test: sent in half of the conversations) or `"on"`; any other value is refused. See "What the project has already" |
+| `duplicate_notes` | Tests, Code that exists already | `"shadow"` | As `table_notes`, for functions with the same code |
 | `batch_reads` | Tests, Read several things in one step | `"off"` | `"off"`, `"trial"` (Test: sent in half of the new conversations) or `"on"`; any other value is refused, except `"shadow"`, which is `"off"`: there is nothing to count without sending the line. See "The two tests" |
 | `router_apply` | Lower the reasoning effort when the router recommends it | `"off"` | `"off"`, `"low-only"` or `"low-and-medium"`; any other value is refused. See "Lowering the reasoning effort" |
 | `ab_arm` | - | `""` | The arm of a running `argus ab` (`"on"` or `"off"`); set by `argus ab` and never read from the file. See "Holdout" |

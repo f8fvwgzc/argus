@@ -12,6 +12,7 @@ use argus_core::{
 };
 use argus_store::GraphStore;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 /// A graph that is only read, and keeps quiet about what stood in `gone`.
 pub(super) struct Present<'a> {
@@ -166,6 +167,9 @@ impl GraphStore for Present<'_> {
 
     // What a question does not need.
     fn checkpoint(&self) -> Result<bool> {
+        bail!(READ_ONLY)
+    }
+    fn copy_code(&self, _: &Path, _: &str, _: i64) -> Result<bool> {
         bail!(READ_ONLY)
     }
     fn delete_file(&self, _: &str) -> Result<()> {

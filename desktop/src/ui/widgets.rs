@@ -9,10 +9,11 @@
 //! keep building on); give each an id that is unique among its siblings when it is built in a
 //! loop.
 
+use std::path::Path;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, AnyView, App, Div, ElementId, FontWeight, Hsla, IntoElement,
+    Animation, AnimationExt as _, AnyElement, AnyView, App, Div, ElementId, Entity, FontWeight, Hsla, IntoElement,
     ParentElement, SharedString, Styled, Window, div, px,
 };
 use gpui_component::tooltip::Tooltip;
@@ -20,6 +21,7 @@ use gpui_component::{Icon, IconName, h_flex, v_flex};
 
 use crate::api::models::SessionRow;
 use crate::api::projects::ProjectState;
+use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::parts;
 
@@ -754,6 +756,18 @@ pub fn folded(text: &str) -> String {
         }
     }
     lines.join("\n")
+}
+
+/// Shows a file of a project in the Finder, as everywhere in the app. It is not opened: a script of a
+/// repository would run.
+pub fn reveal(state: &Entity<AppState>, root: &str, path: &str, cx: &mut App) {
+    let file = Path::new(root).join(path);
+    if file.exists() {
+        cx.reveal_path(&file);
+    } else {
+        let text = format!("{path} is not in the folder any more");
+        state.update(cx, |s, cx| s.say(text, Tone::Warn, cx));
+    }
 }
 
 /// A monospace run of text (paths, ids, code).

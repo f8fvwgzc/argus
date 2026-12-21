@@ -1,7 +1,7 @@
 //! `POST ask` and `GET ask/forms` of the daemon (desktop/DESIGN.md section 4),
 //! through a real socket.
 
-use argus_proxy::server::{bind, Config, Daemon, ASK_UNKNOWN_FOLDER};
+use argus_proxy::server::{bind, Config, Daemon, ASK_GONE_FOLDER, ASK_UNKNOWN_FOLDER};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -179,6 +179,30 @@ fn a_question_that_is_not_answered_says_why() {
         let (status, v) = s.post(&body);
         assert_eq!(status, 400, "{body}: {v}");
         assert!(v["error"].as_str().unwrap().contains("is required"), "{v}");
+    }
+}
+
+/// A listed folder that was deleted is said to be gone, and not to hold no
+/// repeated code or the tables it had.
+#[test]
+fn a_folder_that_is_gone_is_said_to_be_gone() {
+    let s = serve();
+    s.add();
+    std::fs::remove_dir_all(&s.repo).unwrap();
+    for (path, body) in [
+        ("ask", json!({ "repo": s.repo, "question": "who calls insert_order" })),
+        ("schema", json!({ "repo": s.repo })),
+        ("same", json!({ "repo": s.repo, "asked": "all" })),
+    ] {
+        let response = s
+            .agent
+            .post(format!("{}{path}", s.base))
+            .header("content-type", "application/json")
+            .send(body.to_string().as_bytes())
+            .unwrap();
+        let (status, v) = Served::read(response);
+        assert_eq!((status, &v["why"]), (200, &json!(ASK_GONE_FOLDER)), "{path}: {v}");
+        assert!(v["reason"].as_str().unwrap().contains("is gone"), "{v}");
     }
 }
 

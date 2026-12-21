@@ -942,9 +942,37 @@ fn names_the_type(input: &ResolveInput, e: &EdgeRec) -> bool {
         || facts.any(|f| is_owner(&f.key) || is_owner(&f.detail))
 }
 
+/// True when the Go file `a` imports the folder of `b`: the path a `go.mod` gives
+/// its own folder, or the one it replaces with another, and the way from there.
+fn is_go_import(input: &ResolveInput, a: &str, b: &str) -> bool {
+    let folder = |path: &str| path.rsplit_once('/').map_or("", |(folder, _)| folder).to_string();
+    let paths = input.imports.iter().filter(|i| i.file_path.ends_with("go.mod"));
+    let mut names = paths.filter_map(|i| {
+        let mut start = folder(&i.file_path);
+        let mut rest = i.alias.as_str();
+        while let Some(up) = rest.strip_prefix("../") {
+            (start, rest) = (folder(&start), up);
+        }
+        let start = [start.as_str(), rest]
+            .iter()
+            .filter(|p| !p.is_empty())
+            .copied()
+            .collect::<Vec<_>>();
+        let to = folder(b);
+        let below = to.strip_prefix(start.join("/").as_str())?;
+        Some(format!("{}/{}", i.module, below.trim_start_matches('/')))
+    });
+    names.any(|name| {
+        input
+            .imports
+            .iter()
+            .any(|i| i.file_path == a && name.trim_end_matches('/') == i.module)
+    })
+}
+
 /// A static edge must follow from the source: the two symbols share a file, the
 /// file of one imports the file of the other (directly or through one
-/// re-exporting file), or a literal fact names the target. Worked out here
+/// re-exporting file) or its package of Go, or a literal fact names the target. Worked out here
 /// from the input, without the resolver's own rules.
 pub fn assert_static_is_justified(input: &ResolveInput, res: &Resolved) {
     let file_of: HashMap<&str, &str> = input
@@ -961,6 +989,7 @@ pub fn assert_static_is_justified(input: &ResolveInput, res: &Resolved) {
         .collect();
     let reaches = |a: &str, b: &str| {
         imports.contains(&(a, b))
+            || is_go_import(input, a, b)
             || imports
                 .iter()
                 .any(|(from, mid)| *from == a && imports.contains(&(*mid, b)))

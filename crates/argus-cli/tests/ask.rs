@@ -52,7 +52,7 @@ fn without_a_daemon_the_own_graph_answers() {
     let f = folder();
     let none = text(&f.argus(NOBODY, &["ask", "who calls save"]));
     assert!(
-        none.contains("has no code graph yet. Run `argus index` in it"),
+        none.contains("has no code graph of its own, and no Argus daemon answers at http://127.0.0.1:9. Open the Argus app or run `argus serve`, or run `argus index` in the folder."),
         "{none}"
     );
 

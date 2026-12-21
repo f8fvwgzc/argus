@@ -200,6 +200,28 @@
               <div class="dim">When your message is about speed and you have imported a profile of the folder (<span class="mono">argus profile import FILE</span>), Argus adds the functions that held the time: at most 400 tokens, taken from the room of the graph context.</div>
               <div><b id="profile_head"></b> <span id="profile_detail"></span></div>
             </div>
+            <div class="idea">
+              <div class="row"><b>Tables that exist already</b>
+                <select id="table_notes">
+                  <option value="off">Off</option>
+                  <option value="shadow">Measure (nothing is sent)</option>
+                  <option value="trial">Test (half of the conversations)</option>
+                  <option value="on">On (every conversation)</option>
+                </select></div>
+              <div class="dim">When Codex has just added a table, Argus names the old tables closest to it, by name and columns. When Codex first reads a file of the database, Argus names all its tables. At most 220 tokens a note.</div>
+              <div><b id="tables_head"></b> <span id="tables_detail"></span></div>
+            </div>
+            <div class="idea">
+              <div class="row"><b>Code that exists already</b>
+                <select id="duplicate_notes">
+                  <option value="off">Off</option>
+                  <option value="shadow">Measure (nothing is sent)</option>
+                  <option value="trial">Test (half of the conversations)</option>
+                  <option value="on">On (every conversation)</option>
+                </select></div>
+              <div class="dim">When a patch of Codex added a function that the project has already, Argus names both places, once the edit is done. At most 220 tokens a note, and three notes of this and the one above in a conversation.</div>
+              <div><b id="same_head"></b> <span id="same_detail"></span></div>
+            </div>
           </div>
         </div>
       </div>
@@ -510,8 +532,8 @@ function render(s, seq) {
     'No first read of an indexed file of 16 KB or more yet.');
 
   const pf = s.proof || {}, pa = pf.argus || {}, pb = pf.batch_reads || {}, pm = pf.working_map || {}, w = pf.weights || {};
-  for (const id of ['holdout_share', 'working_map', 'batch_reads', 'profile_notes']) if (document.activeElement !== $(id)) $(id).value = s.settings[id];
-  for (const [id, p] of [['proof', pa], ['map', pm], ['batch', pb], ['profile', s.profile_notes || {}]]) { $(id + '_head').textContent = p.headline || ''; $(id + '_detail').textContent = p.detail || ''; }
+  for (const id of ['holdout_share', 'working_map', 'batch_reads', 'profile_notes', 'table_notes', 'duplicate_notes']) if (document.activeElement !== $(id)) $(id).value = s.settings[id];
+  for (const [id, p] of [['proof', pa], ['map', pm], ['batch', pb], ['profile', s.profile_notes || {}], ['tables', s.table_notes || {}], ['same', s.duplicate_notes || {}]]) { $(id + '_head').textContent = p.headline || ''; $(id + '_detail').textContent = p.detail || ''; }
   const rowsA = proof_rows(pa);
   // With nobody held out, the daemon's detail says what the share is.
   $('proof_about').hidden = pa.verdict === 'off';
@@ -687,7 +709,7 @@ $('router_apply').onchange = async e => {
   }
   refresh();
 };
-for (const id of ['working_map', 'batch_reads', 'profile_notes']) $(id).onchange = async e => {
+for (const id of ['working_map', 'batch_reads', 'profile_notes', 'table_notes', 'duplicate_notes']) $(id).onchange = async e => {
   try { await api('settings', 'POST', { [id]: e.target.value }); }
   catch (err) { pending = null; say(err.message, 'bad'); e.target.value = (state && state.settings && state.settings[id]) || 'off'; }
   refresh();

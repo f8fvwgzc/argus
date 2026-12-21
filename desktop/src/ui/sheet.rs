@@ -235,7 +235,7 @@ pub struct Fit {
 impl Fit {
     /// Rows shown of `len`: the delegate's `rows_count`.
     pub fn rows(&self, len: usize) -> usize {
-        if self.all || self.most == 0 || len <= self.most + SLACK {
+        if self.all || self.most == 0 || len <= self.most.saturating_add(SLACK) {
             len
         } else {
             self.most
@@ -481,5 +481,10 @@ mod tests {
         fit.all = true;
         assert_eq!(fit.rows(50), 50);
         assert_eq!(Fit::default().rows(50), 50, "before the first layout");
+        let no_limit = Fit {
+            most: usize::MAX,
+            ..Fit::default()
+        };
+        assert_eq!(no_limit.rows(50), 50);
     }
 }

@@ -29,7 +29,7 @@ wire! {
         pub reason: String,
         pub forms: Vec<String>,
         /// Why the graph could not be asked at all:
-        /// `"unknown_folder" | "indexing" | "busy" | "failed"`.
+        /// `"unknown_folder" | "gone" | "indexing" | "busy" | "failed"`.
         pub why: Option<String>,
     }
 

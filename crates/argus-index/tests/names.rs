@@ -695,7 +695,74 @@ fn go_a_dot_import_brings_in_the_names_of_one_package() {
         ("shop/tax/tax.go", "package tax\n\nfunc Pick(n int) int { return n }\n"),
         ("shop/rest/rest.go", "package rest\n\nfunc Skip(n int) int { return n }\n"),
     ]);
-    assert_eq!(g.calls("shop.cart.cart.Total"), ["inferred shop.tax.tax.Pick"]);
+    // No `go.mod`: the folder is guessed, and two parts of the path that fit it are
+    // as sure as a call through the package.
+    assert_eq!(g.calls("shop.cart.cart.Total"), ["static shop.tax.tax.Pick"]);
+}
+
+/// A module with a package `tax`, and what `body` calls in another package of it.
+fn go_calls(imports: &str, body: &str) -> Vec<String> {
+    let cart = format!("package cart\n\nimport (\n{imports})\n\nfunc Total() {{\n{body}}}\n");
+    let g = graph(&[
+        (
+            "shop/go.mod",
+            "module example.com/shop\n\ngo 1.22\n\nreplace example.com/clock => ./third/clock\n",
+        ),
+        ("shop/cart/cart.go", &cart),
+        (
+            "shop/tax/tax.go",
+            "package tax\n\ntype Table struct{}\n\nfunc (t Table) Lookup() int { return 1 }\n\nfunc Rate() Table { return Table{} }\n\nfunc NewServer() {}\n\nfunc Now() {}\n",
+        ),
+        ("shop/third/clock/clock.go", "package clock\n\nfunc Tick() {}\n"),
+        ("shop/go-money/round.go", "package money\n\nfunc Round() {}\n"),
+    ]);
+    g.calls("shop.cart.cart.Total")
+}
+
+#[test]
+fn go_a_call_through_a_package_goes_where_the_import_says() {
+    let rate = ["static shop.tax.tax.Rate"];
+    assert_eq!(go_calls("\t\"example.com/shop/tax\"\n", "\ttax.Rate()\n"), rate);
+    assert_eq!(
+        go_calls("\tt \"example.com/shop/tax\" // rates\n", "\tt.Rate()\n"),
+        rate
+    );
+    assert_eq!(go_calls("\t. \"example.com/shop/tax\"\n", "\tRate()\n"), rate);
+    assert_eq!(
+        go_calls("\t\"example.com/clock\"\n", "\tclock.Tick()\n"),
+        ["static shop.third.clock.clock.Tick"]
+    );
+    assert_eq!(
+        go_calls("\t\"example.com/shop/go-money\"\n", "\tmoney.Round()\n"),
+        ["static shop.go-money.round.Round"]
+    );
+    // A test server, a clock of somebody else, and the package under another name.
+    let elsewhere = "\t\"net/http/httptest\"\n\t\"example.org/clock\"\n\ttax \"example.org/rates\"\n";
+    let body = "\thttptest.NewServer()\n\tclock.Now()\n\ttax.Rate()\n";
+    assert_eq!(go_calls(elsewhere, body), [""; 0]);
+    // Only run, not named.
+    let blank = go_calls("\t_ \"example.com/shop/tax\"\n", "\tRate()\n");
+    assert_eq!(blank, [""; 0]);
+}
+
+#[test]
+fn go_a_variable_hides_the_package_it_is_called_like() {
+    let import = "\t\"example.com/shop/tax\"\n";
+    let both = ["static shop.tax.tax.Rate", "static shop.tax.tax.Table.Lookup"];
+    // The package on the right of its own name, then the variable, of the type that
+    // `tax.Rate` returns.
+    assert_eq!(go_calls(import, "\ttax := tax.Rate()\n\ttax.Lookup()\n"), both);
+    for hidden in [
+        "\ttax := pick()\n\ttax.Rate()\n",
+        "\tfor _, tax := range all {\n\t\ttax.Rate()\n\t}\n",
+        "\tuse(func(tax Rates) {\n\t\ttax.Rate()\n\t})\n",
+        "\tvar tax Rates\n\tdefer tax.Rate()\n",
+    ] {
+        let found = go_calls(import, hidden);
+        assert!(!found.iter().any(|c| c.starts_with("static")), "{hidden}: {found:?}");
+    }
+    let after = "\tif tax := pick(); tax != nil {\n\t}\n\ttax.Rate()\n";
+    assert_eq!(go_calls(import, after), ["static shop.tax.tax.Rate"]);
 }
 
 #[test]

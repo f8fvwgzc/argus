@@ -2,10 +2,10 @@
 //! that calls both the indexer and the resolver.
 
 use anyhow::{Context, Result};
-use argus_core::{AppRecord, EdgeStats, ParsedFile};
+use argus_core::{AppRecord, EdgeStats, IndexRun, NodeLabel, ParsedFile};
 use argus_index::ScannedFile;
 use argus_store::GraphStore;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::Metadata;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -94,8 +94,54 @@ pub fn index_repo_with(
     Ok(report)
 }
 
+/// A copied graph pays when fewer than one in this many files differ: each of
+/// those is taken out of it and read again.
+const COPIED_WHEN_ONE_IN: usize = 4;
+
+/// Let the graph of `root`, which has none yet, start at `db` from the one of
+/// another checkout of the same code. [`index_repo`] brings it in line with the
+/// files under `root` then, and leaves the graph it would have made from nothing.
+/// False when too many files differ, or when the other graph cannot be used, and
+/// nothing was written.
+pub fn start_from_copy(other: &dyn GraphStore, db: &Path, root: &Path, opts: &IndexOptions) -> Result<bool> {
+    if !made_with_these_rules(other) {
+        return Ok(false);
+    }
+    let files = argus_index::scan(root, opts.service_depth)?;
+    let stored = other.file_hashes()?;
+    let nodes = other.nodes_by_label(NodeLabel::File, stored.len())?;
+    let services: HashMap<String, String> = nodes.into_iter().map(|n| (n.file_path, n.service)).collect();
+    let (mut held, mut differ) = (0, 0);
+    for f in &files {
+        let Some((_, hash)) = stored.get(&f.rel_path) else {
+            differ += 1;
+            continue;
+        };
+        held += 1;
+        if !argus_index::hash_file(&f.abs_path).is_ok_and(|(_, now)| now == *hash) {
+            differ += 1;
+        } else if services.get(&f.rel_path) != Some(&f.service) {
+            // A file that is the same is not read again, and its service would
+            // stay that of the other checkout.
+            return Ok(false);
+        }
+    }
+    differ += stored.len() - held;
+    if differ * COPIED_WHEN_ONE_IN >= files.len() {
+        return Ok(false);
+    }
+    other.copy_code(db, GRAPH_RECORDS, unix_now())
+}
+
 /// The status of a run that stored everything it found.
 const FINISHED: &str = "ok";
+
+/// The last run, when it stored everything it found: what the graph holds then
+/// is what the files said when it started. Its id tells a graph that was
+/// written again from one that was not.
+pub fn finished_run(store: &dyn GraphStore) -> Result<Option<IndexRun>> {
+    Ok(store.last_run()?.filter(|r| r.status == FINISHED))
+}
 
 /// `whole` is false when the run before this one was stopped or failed: all files
 /// can be stored then, and the edges of some of them not.
@@ -191,8 +237,11 @@ fn index_inner(
     Ok(report)
 }
 
+/// The kind of the records that say how the stored graph was made.
+const GRAPH_RECORDS: &str = "graph";
+
 /// The record that says which rules the stored graph was made with.
-const RULES_RECORD: (&str, &str) = ("graph", "rules");
+const RULES_RECORD: (&str, &str) = (GRAPH_RECORDS, "rules");
 
 fn rules() -> String {
     format!(
@@ -213,7 +262,7 @@ fn made_with_these_rules(store: &dyn GraphStore) -> bool {
 /// The record of the files the last run found and took nothing out of (no
 /// permission, a language that is not read): path -> hash, "" for one that could
 /// not be opened.
-const UNREAD_RECORD: (&str, &str) = ("graph", "unread");
+const UNREAD_RECORD: (&str, &str) = (GRAPH_RECORDS, "unread");
 
 fn files_not_read(store: &dyn GraphStore) -> BTreeMap<String, String> {
     let (kind, id) = UNREAD_RECORD;
@@ -373,8 +422,7 @@ pub fn index_repo_fresh(store: &dyn GraphStore, root: &Path, opts: &IndexOptions
 /// same files, and none that was changed since that run started and has other
 /// bytes than then. A file that was not touched since is not opened.
 pub fn is_current(store: &dyn GraphStore, root: &Path) -> Result<bool> {
-    let run = store.last_run()?.filter(|r| r.status == FINISHED);
-    let Some(run) = run.filter(|_| made_with_these_rules(store)) else {
+    let Some(run) = finished_run(store)?.filter(|_| made_with_these_rules(store)) else {
         return Ok(false);
     };
     let started = run.started_at.max(0) as u64;

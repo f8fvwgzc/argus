@@ -418,6 +418,33 @@ def base(cart_: cart.Cart):
 }
 
 #[test]
+fn a_go_call_of_another_repository_is_no_call_of_the_name_here() {
+    let cart = "package cart\n\nimport (\n\t\"net/http/httptest\"\n\n\t\"example.com/shop/server\"\n\t\"example.org/clock\"\n)\n\n\
+                func Real() { server.NewServer() }\n\nfunc Other() { httptest.NewServer(nil) }\n\nfunc Third() { clock.NewServer() }\n\n\
+                func Open(c Maker) { c.NewServer() }\n";
+    let server = "package server\n\nfunc NewServer() {}\n\ntype Maker struct{}\n\nfunc (m Maker) NewServer() {}\n";
+    let with_module = [
+        ("go.mod", "module example.com/shop\n"),
+        ("cart/cart.go", cart),
+        ("server/server.go", server),
+    ];
+    let a = repo(&with_module).ask("who calls `server.NewServer`");
+    assert_eq!(rows(&a, CERTAIN), ["Real calls NewServer cart/cart.go:10"], "{a:#?}");
+    let unknown = rows(&a, UNKNOWN).join("\n");
+    assert!(unknown.contains("Open calls NewServer"), "{unknown}");
+    assert!(
+        !unknown.contains("Other calls") && !unknown.contains("Third calls"),
+        "{unknown}"
+    );
+
+    // Without a `go.mod` nobody knows whose `example.org/clock` is.
+    let a = repo(&with_module[1..]).ask("who calls `server.NewServer`");
+    let unknown = rows(&a, UNKNOWN).join("\n");
+    assert!(!unknown.contains("Other calls"), "{unknown}");
+    assert!(unknown.contains("Third calls"), "{unknown}");
+}
+
+#[test]
 fn a_use_without_a_link_is_shown_as_unknown_and_never_as_nothing() {
     let r = blind_spots();
     let a = r.ask("who calls Cart.weight");
@@ -1546,6 +1573,14 @@ fn a_table_with_a_schema_for_each_product_is_asked_about_once() {
         only.notes.iter().all(|n| !n.contains("databases have")),
         "{:?}",
         only.notes
+    );
+    // A list of tables names the database of each.
+    let mut used = rows(&r.ask("which tables does save use"), MAYBE);
+    used.sort();
+    assert_eq!(
+        used,
+        ["mysql", "postgres"]
+            .map(|product| format!("writes owners (app/db/{product}/schema.sql), nearest in save app/repo.py:6"))
     );
     // Which of the two tables is a guess, that the first one only reads is not.
     let writers = r.ask("who writes table owners");

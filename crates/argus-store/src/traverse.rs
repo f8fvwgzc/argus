@@ -119,6 +119,15 @@ pub(crate) fn edges(conn: &Connection, ids: &[String], types: &[EdgeType], dir: 
 /// while [`edges`] reads the whole table for any list of ids (measured: 1 to
 /// 2 ms here, 120 ms there, in a graph of 640,000 calls).
 pub(crate) fn users_of(conn: &Connection, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
+    users_by(conn, id, method::STATIC, most)
+}
+
+/// As [`users_of`], for the edges that were found by name only (`inferred`).
+pub(crate) fn guessed_users_of(conn: &Connection, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
+    users_by(conn, id, method::INFERRED, most)
+}
+
+fn users_by(conn: &Connection, id: &str, how: &str, most: usize) -> Result<Vec<(String, bool)>> {
     let types: Vec<&str> = [
         EdgeType::Calls,
         EdgeType::Inherits,
@@ -133,8 +142,21 @@ pub(crate) fn users_of(conn: &Connection, id: &str, most: usize) -> Result<Vec<(
          RETURN r.evidence_file, a.is_test LIMIT {most};",
         types.join("|")
     );
-    let found = rows(conn, &q, vec![("id", st(id)), ("method", st(method::STATIC))])?;
+    let found = rows(conn, &q, vec![("id", st(id)), ("method", st(how))])?;
     Ok(found.iter().map(|r| (col_s(r, 0), col_b(r, 1))).collect())
+}
+
+/// What one symbol calls or names by an edge written in the source, as (name,
+/// file it is defined in), at most `most`. One symbol per query, as in [`users_of`].
+pub(crate) fn used_by(conn: &Connection, id: &str, most: usize) -> Result<Vec<(String, String)>> {
+    let q = format!(
+        "MATCH (a:Symbol {{id:$id}})-[r:{}|{}]->(b:Symbol) WHERE r.method = $method \
+         RETURN b.name, b.file_path LIMIT {most};",
+        EdgeType::Calls,
+        EdgeType::References,
+    );
+    let found = rows(conn, &q, vec![("id", st(id)), ("method", st(method::STATIC))])?;
+    Ok(found.iter().map(|r| (col_s(r, 0), col_s(r, 1))).collect())
 }
 
 /// Reverse CALLS traversal: every symbol that reaches `id` within `depth` hops

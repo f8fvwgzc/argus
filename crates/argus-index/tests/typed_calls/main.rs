@@ -7,6 +7,7 @@ mod jvm;
 mod python;
 mod rust;
 mod script;
+mod what_runs;
 
 use argus_core::{kind, EdgeType, ResolveInput, SymbolRec};
 
@@ -38,9 +39,11 @@ fn calls(files: &[(&str, &str)], caller: &str) -> Vec<String> {
     found
 }
 
-/// The store gives the resolver the bodies of interfaces and of names for types only.
+/// The store gives the resolver the bodies of interfaces, of names for types and of
+/// what names a crate only.
 fn as_stored(mut s: SymbolRec) -> SymbolRec {
-    if s.kind != kind::INTERFACE && s.kind != kind::TYPE {
+    let names_a_crate = s.file_path.ends_with("Cargo.toml") && matches!(s.name.as_str(), "package" | "lib");
+    if s.kind != kind::INTERFACE && s.kind != kind::TYPE && !names_a_crate {
         s.body.clear();
     }
     s

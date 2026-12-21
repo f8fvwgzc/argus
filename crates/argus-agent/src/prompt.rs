@@ -2,6 +2,7 @@
 //! version, and a first message with the facts of this one.
 
 use crate::git::Commit;
+use crate::repeats;
 use crate::review::Stage;
 use crate::text::{cut, one_line, plural, PAGE_BYTES};
 use crate::tools::{changes_text, fenced, Bench};
@@ -116,6 +117,8 @@ pub(crate) struct First<'a> {
     pub note: &'a str,
     /// Earlier findings and facts.
     pub memory: &'a str,
+    /// What the change adds, beside what comes closest to it ([`repeats`]).
+    pub candidates: &'a str,
 }
 
 /// The first message of a review.
@@ -174,6 +177,10 @@ pub(crate) fn first_message(bench: &Bench, first: &First) -> Result<String> {
         "notes of earlier reviews and sessions, which may be out of date",
         &cut(first.memory, PAGE_BYTES / 2),
     );
+    add(repeats::ABOUT, first.candidates);
+    if !first.candidates.is_empty() {
+        text.push_str(&format!("\n[Argus] {}", repeats::NOTE));
+    }
     text.push_str(&format!("\n[Argus] {note}\n"));
     if !first.note.is_empty() {
         text.push_str(&format!("\nThe user adds: {}\n", first.note));

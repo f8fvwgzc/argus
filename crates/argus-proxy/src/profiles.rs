@@ -463,14 +463,7 @@ impl Profiles {
     /// The flame graph of a profile for a page `width` wide. With the graph and
     /// the folder of the code the functions are compared with what they are now.
     pub fn picture(&self, store: &Store, kept: &Kept, width: f64, code: Option<&Graph>) -> Result<Value> {
-        let record = store
-            .get_record(TREE, &kept.id)?
-            .ok_or_else(|| anyhow!("the calls of this profile are not stored"))?;
-        let tree: Tree = serde_json::from_str(&record.data).context("the calls of this profile cannot be read")?;
-        let mapped = match code {
-            Some(graph) => kept.today(graph.store, graph.root)?,
-            None => kept.mapped.clone(),
-        };
+        let (tree, mapped) = stored(store, kept, code)?;
         let boxes = boxes(&tree.profile(kept), width);
         // Only the functions that are drawn.
         let mut place: HashMap<u32, usize> = HashMap::new();
@@ -506,6 +499,35 @@ impl Profiles {
             "symbols": mapped.symbols,
         }))
     }
+
+    /// Every kept call, for a page that lays them out itself: who zooms into a
+    /// call sees what [`MOST_BOXES`] leaves out of the whole. A call is its
+    /// function, its caller and its own weight; callers stand first, and the
+    /// first one is the root and its own caller.
+    pub fn calls(&self, store: &Store, kept: &Kept, code: Option<&Graph>) -> Result<Value> {
+        let (tree, mapped) = stored(store, kept, code)?;
+        Ok(json!({
+            "profile": kept.head(),
+            "compared": code.is_some(),
+            "functions": tree.functions,
+            "calls": tree.calls,
+            "symbols": mapped.symbols,
+        }))
+    }
+}
+
+/// The calls of a profile, and its functions: compared with the code of today
+/// when that is given, else as they were recorded.
+fn stored(store: &Store, kept: &Kept, code: Option<&Graph>) -> Result<(Tree, Mapped)> {
+    let record = store
+        .get_record(TREE, &kept.id)?
+        .ok_or_else(|| anyhow!("the calls of this profile are not stored"))?;
+    let tree = serde_json::from_str(&record.data).context("the calls of this profile cannot be read")?;
+    let mapped = match code {
+        Some(graph) => kept.today(graph.store, graph.root)?,
+        None => kept.mapped.clone(),
+    };
+    Ok((tree, mapped))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -530,26 +552,8 @@ fn delete_records(store: &Store, id: &str) -> Result<()> {
 /// `folder` is in, or outside of git the folder itself. The same as the `root` of
 /// the projects, without a call of git: a request may ask for it.
 pub fn project_folder(folder: &Path) -> PathBuf {
-    for dir in folder.ancestors() {
-        let git = dir.join(".git");
-        if git.is_dir() {
-            return dir.to_path_buf();
-        }
-        // In a worktree `.git` is a file that names its own folder in the
-        // repository, where `commondir` leads to the one all worktrees share.
-        let Ok(text) = std::fs::read_to_string(&git) else {
-            continue;
-        };
-        let shared = || {
-            let own = dir.join(text.trim().strip_prefix("gitdir:")?.trim());
-            let common = std::fs::read_to_string(own.join("commondir")).ok()?;
-            let common = own.join(common.trim()).canonicalize().ok()?;
-            let main = common.parent()?.to_path_buf();
-            (common.file_name()? == ".git").then_some(main)
-        };
-        return shared().unwrap_or_else(|| dir.to_path_buf());
-    }
-    folder.to_path_buf()
+    let checkout = folder.ancestors().find(|dir| argus_index::is_checkout(dir));
+    checkout.map_or_else(|| folder.to_path_buf(), argus_index::main_checkout)
 }
 
 /// At most [`MAX_BYTES`] of a regular file.
@@ -1236,6 +1240,28 @@ def total(rows):
         }
         // Few enough are drawn as wide as was asked.
         assert_eq!(boxes(&profile, 100.0), layout(&profile, 100.0));
+    }
+
+    /// Callers first, each call once with its own weight: what adds up to the
+    /// whole, also for a profile of more calls than a page gets as boxes.
+    #[test]
+    fn a_page_that_draws_itself_gets_every_call() {
+        let shop = Shop::new();
+        let many: String = (0..5_000).map(|i| format!("main;step_{i} 1\n")).collect();
+        let (kept, _) = shop.import("many.folded", &many, NOW).unwrap();
+        let answer = shop.profiles.calls(&shop.store, &kept, None).unwrap();
+        let calls = answer["calls"].as_array().unwrap();
+        assert_eq!((calls.len(), &answer["compared"]), (5_002, &json!(false)));
+        assert_eq!(
+            (&calls[0][1], &calls[1][1], &calls[2][1]),
+            (&json!(0), &json!(0), &json!(1))
+        );
+        let own: f64 = calls.iter().map(|c| c[2].as_f64().unwrap()).sum();
+        assert_eq!(own, 5_000.0);
+        let functions = answer["functions"].as_array().unwrap();
+        let name = |call: usize| &functions[calls[call][0].as_u64().unwrap() as usize]["name"];
+        assert_eq!((name(0), name(1)), (&json!("(all)"), &json!("main")));
+        assert_eq!(answer["profile"], kept.head());
     }
 
     #[test]

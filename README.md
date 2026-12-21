@@ -45,7 +45,20 @@ off and on, and a share of conversations can be held out: they go out without Ar
 outputs, packs and notes. "Does Argus save?" on the page says what your own conversations prove
 so far, with the range the answer may lie in, or that they do not prove anything yet.
 
-What 0.2.0 adds (every version is in [CHANGELOG.md](CHANGELOG.md)):
+What 0.3.0 adds (every version is in [CHANGELOG.md](CHANGELOG.md)):
+
+- **Tables and code that exist already**: when Codex adds a table or writes a function a second
+  time, Argus works out the closest ones the project has. As installed this is only counted; with
+  "Test" or "On" in the app, Codex is told right behind the edit.
+- **Find repeated code**: `argus same` lists functions that are, word for word or nearly, one the
+  repository has already, with file and line. No model is asked.
+- **Tables and a flame graph in the app**: the databases a project's files describe, with a diagram
+  of the foreign keys, and a recorded profile as a flame graph.
+- **A graph per worktree**: a git worktree inside a checkout has a graph of its own.
+- **Go calls follow `go.mod`**, and fewer links are called certain where other code may run
+  (overloads, Kotlin's `apply`/`with`/`run`, Python decorators).
+
+What 0.2.0 added:
 
 - **Answers about your code without a model.** `argus ask "who calls create_order"`, or the ⌘K
   panel in the app: questions of 14 fixed forms are answered from the graph, with file and line.
@@ -476,6 +489,18 @@ Worked out from migrations, schema files and model classes, in the order they ru
 opened. What may be different in the real one is marked as not certain. Guide:
 [docs/ONTOLOGY.md](docs/ONTOLOGY.md), "The tables of the database".
 
+### Code that exists already
+
+```bash
+argus same                                  # what the changed files repeat
+argus same src/export.ts                    # a file or a folder
+argus same --all                            # the whole repository
+```
+
+Lists functions that are, word for word or nearly, a function you have already, with file, line and
+what differs. Found by comparing words, without a model. A function that does the same in other words
+is not found. Guide: [docs/ONTOLOGY.md](docs/ONTOLOGY.md), "Code that exists already".
+
 ### Where the time goes
 
 ```bash
@@ -652,6 +677,7 @@ Argus reads the request Codex sends, changes only what it understands, and forwa
 | A message you typed about the code | That, followed by the graph's context for it (600 tokens for a one-file question, up to 1,500 when the change spans files; the packs in one request share 3,000, and a later pack is at most 600 and only for a file nothing before it named) | "Add graph context", on. When it names a symbol or clearly matches one; never for Codex's background requests |
 | The summary of a compaction | That, followed by a map of the files Codex worked on before it: at most 10 files with the lines it read, who uses them, their tests and the last two check commands; at most 500 tokens, no file contents | `working_map`, measured only: the map is built and counted, not sent. Test sends it after half of the compactions |
 | Your first message in a conversation | That, followed by a line of at most 80 tokens that asks Codex to read several things in one step | `batch_reads`, off. Test sends it in half of the new conversations |
+| The output of an edit that added a table, a first look at a file of the database, or the first other output after an edit that wrote a function a second time | That, followed by a note of at most 220 tokens: the old tables closest to the new one, the names of all tables, or both places of the function. At most three in a conversation | `table_notes` and `duplicate_notes`, measured only: worked out and counted, not sent |
 | Anything else | Exactly the same bytes | Always |
 
 Never touched: the system prompt, tool definitions, reasoning, tool calls, patches, diffs,
@@ -820,6 +846,8 @@ each, and what was left out on purpose, is in `docs/PRIOR_ART.md`.
 | Map after a compaction | `working_map` | shadow | `off`; `shadow` counts what Codex looks up again after a compaction and sends nothing; `trial` sends a small map of the files it worked on after half of the compactions, by a coin; `on` after every one. Needs "Add graph context" on |
 | Read several things in one step | `batch_reads` | off | `off`; `trial` sends one line that asks for it in half of the new conversations, by a coin; `on` in every new one. Not in a conversation whose `AGENTS.md` asks for it already (`argus init --batch`). Needs "Add graph context" and the prompt enhancer on |
 | Where the time goes | `profile_notes` | shadow | What a recorded profile of the folder says to a message about speed. `off`; `shadow` works it out, counts it and sends nothing; `trial` sends it to half of these messages, by a coin; `on` to every one. Needs "Add graph context" on and a profile (`argus profile import`) |
+| Tables that exist already | `table_notes` | shadow | After Codex added a table: the old tables closest to it, by name and columns. At its first look at a file of the database: the names of all tables. `off`; `shadow` works it out, counts it and sends nothing; `trial` sends it in half of the conversations, by a coin; `on` in every one. Needs "Add graph context" on |
+| Code that exists already | `duplicate_notes` | shadow | After Codex added a function whose code is in the project already: both places. The modes are those of `table_notes` |
 | Lower the reasoning effort when the router recommends it | `router_apply` | off | `off` logs the recommendation; `low-only` sends a one-file task at `low` effort; `low-and-medium` also sends a one-service task at `medium`. Only ever lowers, decided on a conversation's first request (when Argus sees it from its start) and kept for all of it |
 | Index on first use | `auto_index` | on | A git repository is indexed the first time Codex works in it in a conversation someone works in (never for one of Codex's background requests, and never a folder Codex keeps for itself, such as its memory folder) |
 | - | `context_budget` | 1,500 | Tokens of one pack (at most 600 for a question about one file) |

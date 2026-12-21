@@ -4,6 +4,7 @@
 //! - [`models`]: tolerant serde types for every existing endpoint (`.notes/map_api.md`).
 //! - [`projects`]: tolerant serde types and paths for the phase-2 endpoints (DESIGN.md section 4).
 //! - [`ask`]: questions about the code (section 4, `POST ask`).
+//! - [`schema`], [`profiles`]: the databases of a project and its recorded profiles (section 13).
 //! - [`board`], [`reviewer`], [`providers`]: the same for the issue board, the Reviewer agent and the
 //!   AI providers (sections 8, 9 and 10).
 //!
@@ -14,9 +15,11 @@ pub mod ask;
 pub mod board;
 pub mod client;
 pub mod models;
+pub mod profiles;
 pub mod projects;
 pub mod providers;
 pub mod reviewer;
+pub mod schema;
 
 pub use client::{ApiError, Client, DEFAULT_DAEMON, OLDER_ENGINE, encode_component};
 

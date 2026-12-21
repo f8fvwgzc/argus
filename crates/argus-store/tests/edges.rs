@@ -37,25 +37,61 @@ fn the_users_of_one_symbol_are_its_static_edges_and_never_more_than_asked_for() 
         EdgeType::References,
     ];
     let mut tests = 0;
+    let mut guessed = 0;
     for s in fx.files.iter().flat_map(|f| &f.symbols) {
-        let mut expected: Vec<(String, bool)> = resolved
-            .edges
-            .iter()
-            .filter(|e| e.to == s.id && e.method == method::STATIC && used.contains(&e.edge_type))
-            .map(|e| {
-                let from = fx.files.iter().flat_map(|f| &f.symbols).find(|s| s.id == e.from);
-                (e.evidence_file.clone(), from.unwrap().is_test)
-            })
-            .collect();
-        expected.sort();
+        let by = |how: &str| {
+            let mut expected: Vec<(String, bool)> = resolved
+                .edges
+                .iter()
+                .filter(|e| e.to == s.id && e.method == how && used.contains(&e.edge_type))
+                .map(|e| {
+                    let from = fx.files.iter().flat_map(|f| &f.symbols).find(|s| s.id == e.from);
+                    (e.evidence_file.clone(), from.unwrap().is_test)
+                })
+                .collect();
+            expected.sort();
+            expected
+        };
+        let expected = by(method::STATIC);
         tests += expected.iter().filter(|(_, test)| *test).count();
         let mut found = store.users_of(&s.id, 100).unwrap();
         found.sort();
         assert_eq!(found, expected, "{}", s.qualified_name);
         assert_eq!(store.users_of(&s.id, 1).unwrap().len(), expected.len().min(1));
+        // Uses found by the name alone are apart from those.
+        let expected = by(method::INFERRED);
+        guessed += expected.len();
+        let mut found = store.guessed_users_of(&s.id, 100).unwrap();
+        found.sort();
+        assert_eq!(found, expected, "{}", s.qualified_name);
     }
     assert!(tests > 0, "the fixture has a test that calls something");
+    assert!(guessed > 0, "the fixture has a use found by its name");
     assert!(store.users_of("no such symbol", 100).unwrap().is_empty());
+}
+
+#[test]
+fn what_one_symbol_uses_are_its_static_calls_and_references() {
+    let (_dir, store, fx, resolved) = indexed();
+    let symbols = || fx.files.iter().flat_map(|f| &f.symbols);
+    let mut seen = 0;
+    for s in symbols() {
+        let mut expected: Vec<(String, String)> = resolved
+            .edges
+            .iter()
+            .filter(|e| e.from == s.id && e.method == method::STATIC)
+            .filter(|e| matches!(e.edge_type, EdgeType::Calls | EdgeType::References))
+            .filter_map(|e| symbols().find(|s| s.id == e.to))
+            .map(|to| (to.name.clone(), to.file_path.clone()))
+            .collect();
+        expected.sort();
+        seen += expected.len();
+        let mut found = store.used_by(&s.id, 100).unwrap();
+        found.sort();
+        assert_eq!(found, expected, "{}", s.qualified_name);
+        assert_eq!(store.used_by(&s.id, 1).unwrap().len(), expected.len().min(1));
+    }
+    assert!(seen > 0, "the fixture has a call with a known target");
 }
 
 #[test]

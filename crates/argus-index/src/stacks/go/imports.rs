@@ -80,56 +80,6 @@ const KNOWN: &[(&str, &str, Library)] = &[
 /// Their types and functions are not those of the framework.
 const OWN_PACKAGES: &[&str] = &["pgxpool", "jetstream"];
 
-/// The first parts of the paths of the standard library. A project may have a
-/// module name without a dot too (`shop/users`), so the dot does not tell.
-const STANDARD: &[&str] = &[
-    "archive",
-    "bufio",
-    "bytes",
-    "cmp",
-    "compress",
-    "container",
-    "context",
-    "crypto",
-    "database",
-    "debug",
-    "embed",
-    "encoding",
-    "errors",
-    "expvar",
-    "flag",
-    "fmt",
-    "go",
-    "hash",
-    "html",
-    "image",
-    "io",
-    "iter",
-    "log",
-    "maps",
-    "math",
-    "mime",
-    "net",
-    "os",
-    "path",
-    "plugin",
-    "reflect",
-    "regexp",
-    "runtime",
-    "slices",
-    "sort",
-    "strconv",
-    "strings",
-    "sync",
-    "syscall",
-    "testing",
-    "text",
-    "time",
-    "unicode",
-    "unique",
-    "unsafe",
-];
-
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Import<'a> {
     pub library: Library,
@@ -217,12 +167,16 @@ fn known(path: &str) -> (Library, &str) {
 }
 
 fn below_known(path: &str) -> Library {
-    let first = path.split('/').next().unwrap_or(path);
-    if STANDARD.contains(&first) {
+    if argus_core::go::is_standard(path) {
         Library::Standard
     } else {
         Library::Other
     }
+}
+
+/// The name a package has in code, as far as its path tells.
+pub(crate) fn name_in_code(path: &str) -> &str {
+    known(path).1
 }
 
 /// `v5`, `v1.2`.

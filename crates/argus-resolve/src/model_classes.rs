@@ -374,6 +374,12 @@ impl<'a> ModelClasses<'a> {
         };
         let Written { prefix, name } = written;
         let (ix, imports) = (resolver.ix, resolver.imports);
+        // The line is not known here: a variable called like a package is taken for it.
+        let at = At {
+            user: &user.id,
+            file,
+            line: 0,
+        };
         let here = if prefix.is_empty() {
             self.at(file, name, Prov::SAME_FILE)
         } else {
@@ -408,7 +414,7 @@ impl<'a> ModelClasses<'a> {
             Some(found) => found,
             // A class of the file that is no model, or of a library.
             None if prefix.is_empty() && !ix.in_file(file, name, Want::Base).is_empty() => Named::Nothing,
-            None if resolver.leaves_repository(file, prefix, name) => Named::Nothing,
+            None if resolver.leaves_repository(at, prefix, name) => Named::Nothing,
             None => self.by_its_name(resolver, user, file, &written),
         })
     }

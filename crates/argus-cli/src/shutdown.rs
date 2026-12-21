@@ -50,7 +50,7 @@ fn is_ignored(signal: i32) -> bool {
 
 /// End this process by `signal`, as if it had no handler, so that launchd and a shell see why.
 #[cfg(unix)]
-fn die_of(signal: i32) -> ! {
+pub fn die_of(signal: i32) -> ! {
     // SAFETY: the default action is no code of this process, and neither call touches its
     // memory. `_exit` is reached where the signal does not end it: as process 1 of a container.
     unsafe {

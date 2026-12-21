@@ -544,6 +544,15 @@ fn write_proof(o: &mut String, s: &Value) -> bool {
         let name = named("Where the time goes", mode("/settings/profile_notes"));
         write_verdict(o, &name, s, "/profile_notes");
     }
+    for (key, what) in [
+        ("/table_notes", "Tables that exist already"),
+        ("/duplicate_notes", "Code that exists already"),
+    ] {
+        if at(s, key).is_some() {
+            let name = named(what, mode(&format!("/settings{key}")));
+            write_verdict(o, &name, s, key);
+        }
+    }
     let remarks = join(
         [
             (shown.contains(&Shown::Values) || shown.contains(&Shown::Differences)).then(|| {
@@ -1838,6 +1847,8 @@ fn write_settings(o: &mut String, s: &Value) {
         ("Map after a compaction", mode("/working_map")),
         ("Read several things in one step", mode("/batch_reads")),
         ("Where the time goes", mode("/profile_notes")),
+        ("Tables that exist already", mode("/table_notes")),
+        ("Code that exists already", mode("/duplicate_notes")),
     ] {
         if let Some(v) = value {
             t.row(vec![format!("{label}:"), v]);
@@ -2610,6 +2621,30 @@ mod tests {
         let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("`{s}` missing:\n{out}"));
         let line = at("\nWhere the time goes (measured, not sent): 1 of 3 messages about speed would have got a text of 310 tokens on average. Nothing was sent.\nNothing to say to the others: no profile of the folder 2.");
         assert!(at("Map after a compaction") < line && line < at("## Cards"), "{out}");
+    }
+
+    #[test]
+    fn what_was_there_already_stands_with_the_tests_and_older_daemons_have_none() {
+        let mut status = proven();
+        let without = render(&status, None, &opts(25, false), &header());
+        assert!(
+            !without.contains("already (") && !without.contains("already:"),
+            "{without}"
+        );
+        status["settings"]["table_notes"] = json!("shadow");
+        status["settings"]["duplicate_notes"] = json!("trial");
+        status["table_notes"] = json!({ "headline": "1 new table; 1 note of 118 tokens would have gone out. Nothing was sent.", "detail": "Looking took 2.0 ms on average, 2.0 ms at most." });
+        status["duplicate_notes"] = json!({ "headline": "No function like an old one yet.", "detail": "" });
+        let out = render(&status, None, &opts(25, false), &header());
+        for line in [
+            "\nTables that exist already (measured, not sent): 1 new table; 1 note of 118 tokens would have gone out. Nothing was sent.\nLooking took 2.0 ms on average, 2.0 ms at most.",
+            "\nCode that exists already (test: half get it, by a coin): No function like an old one yet.",
+        ] {
+            let at = out.find(line).unwrap_or_else(|| panic!("`{line}` missing:\n{out}"));
+            assert!(at < out.find("## Cards").unwrap(), "{out}");
+        }
+        let settings = &out[out.find("## Settings").unwrap()..];
+        assert!(settings.contains("Tables that exist already") && settings.contains("Code that exists already"));
     }
 
     #[test]

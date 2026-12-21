@@ -81,7 +81,7 @@ impl<'r, 'a> Targets<'r, 'a> {
             // A member that the class or the module does not have.
             let module = resolver.imports.module(file, written.prefix);
             let known = ITSELF.contains(&written.prefix) || matches!(module, Some(Slot::One(_)));
-            if known || resolver.leaves_repository(file, written.prefix, written.name) {
+            if known || resolver.leaves_repository(at, written.prefix, written.name) {
                 return Named::Nothing;
             }
             self.callable_by_name(user, at, &written, false)
@@ -180,7 +180,7 @@ impl<'r, 'a> Targets<'r, 'a> {
         if let Some((class, prov)) = near {
             return Named::One(class, prov);
         }
-        if resolver.leaves_repository(file, prefix, name) {
+        if resolver.leaves_repository(at, prefix, name) {
             return Named::Nothing;
         }
         let (family, is_test) = (resolver.ix.family(file), user.is_test);

@@ -46,18 +46,22 @@ pub fn run(args: &AskArgs, repo: &Path, db: &Path, own: bool) -> Result<()> {
         }
         return Ok(());
     }
+    let mut told = Told::Nothing;
     let served = if own {
         None
     } else {
         let body = json!({ "repo": repo.to_string_lossy(), "question": question, "target": args.target });
         match from_daemon(&args.daemon, "ask", &body)? {
             Told::Answer(value) => serde_json::from_value(value).ok(),
-            Told::NoSuchQuestion | Told::Nothing => None,
+            other => {
+                told = other;
+                None
+            }
         }
     };
     let answer = match served {
         Some(answer) => answer,
-        None => ask_graph(repo, db, &question, args.target.clone())?,
+        None => ask_graph(repo, db, &question, args.target.clone(), &told)?,
     };
     if args.json {
         let mut value = serde_json::to_value(&answer)?;
@@ -76,9 +80,12 @@ pub enum Told {
     Answer(Value),
     /// It is a daemon from before this question.
     NoSuchQuestion,
-    /// No daemon of this version answers, or it has no graph of the folder: the
-    /// repository's own graph may know.
+    /// The daemon has no graph of the folder, or it does not answer as one of
+    /// this version: the repository's own graph may know.
     Nothing,
+    /// No daemon was reached, for the reason said: the repository's own graph
+    /// may know, and when it does not, the reason is the one to give.
+    NoDaemon(String),
 }
 
 /// A client for the daemon. It is local: an HTTP_PROXY in the environment must
@@ -105,32 +112,47 @@ pub(crate) fn read(response: ureq::http::Response<ureq::Body>) -> Option<(u16, V
     Some((status, serde_json::from_slice(&bytes).ok()?))
 }
 
-/// Where the daemon at `url` has its API; `None` when none answers there.
-/// Anything else may listen at the address: only a daemon that names itself is
-/// sent something, and only at the address it gives for its API.
-pub(crate) fn api_of(url: &str) -> Result<Option<String>> {
+/// Where the daemon at `url` has its API, or why none was reached there, as a
+/// sentence. Anything else may listen at the address: only a daemon that names
+/// itself is sent something, and only at the address it gives for its API.
+pub(crate) fn api_of(url: &str) -> Result<std::result::Result<String, String>> {
     let base = url.trim().trim_end_matches('/');
     if !base.starts_with("http://") {
         bail!("the daemon address must start with http:// (got `{base}`)");
     }
-    let health = agent(Duration::from_secs(3))
-        .get(format!("{base}/health"))
-        .call()
-        .ok()
-        .and_then(read);
+    let health = agent(Duration::from_secs(3)).get(format!("{base}/health")).call();
+    let health = match health {
+        Ok(response) => read(response),
+        Err(error) => return Ok(Err(unreached(base, &error))),
+    };
     Ok(match &health {
         Some((200, h)) if h["name"] == "argus" => h["api"]
             .as_str()
             .filter(|api| api.starts_with('/'))
-            .map(|api| format!("{base}{}", api.trim_end_matches('/'))),
-        _ => None,
+            .map(|api| format!("{base}{}", api.trim_end_matches('/')))
+            .ok_or_else(|| format!("the Argus at {base} has no API this command knows")),
+        _ => Err(format!("what answers at {base} is not an Argus daemon")),
     })
+}
+
+/// Why no daemon was reached at `base`. A daemon that runs is not reached from a
+/// sandbox that keeps commands off the network, as Codex keeps those it runs:
+/// that is no reason to say that there is none.
+fn unreached(base: &str, error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => format!(
+            "this command may not connect to the Argus daemon at {base} ({e}): it runs in a sandbox that keeps \
+             it off the network, such as the one Codex runs commands in. Run it outside the sandbox"
+        ),
+        _ => format!("no Argus daemon answers at {base}"),
+    }
 }
 
 /// Sends `body` to the daemon's `endpoint`.
 pub fn from_daemon(url: &str, endpoint: &str, body: &Value) -> Result<Told> {
-    let Some(api) = api_of(url)? else {
-        return Ok(Told::Nothing);
+    let api = match api_of(url)? {
+        Ok(api) => api,
+        Err(why) => return Ok(Told::NoDaemon(why)),
     };
     // As long as a graph tool may take: it waits for a folder that is being indexed.
     let sent = agent(Duration::from_secs(60))
@@ -147,13 +169,30 @@ pub fn from_daemon(url: &str, endpoint: &str, body: &Value) -> Result<Told> {
     })
 }
 
+/// Why a folder without a graph of its own has no answer, after the daemon
+/// told `told`.
+pub(crate) fn no_graph(repo: &Path, told: &Told) -> anyhow::Error {
+    let repo = repo.display();
+    match told {
+        Told::NoSuchQuestion => anyhow::anyhow!(
+            "{repo} has no code graph of its own, and the Argus that is running is older than this command. \
+             Update Argus, or run `argus index` in the folder."
+        ),
+        // The daemon may well have a graph of it.
+        Told::NoDaemon(why) => anyhow::anyhow!(
+            "{repo} has no code graph of its own, and {why}. Open the Argus app or run `argus serve`, \
+             or run `argus index` in the folder."
+        ),
+        Told::Answer(_) | Told::Nothing => {
+            anyhow::anyhow!("{repo} has no code graph yet. Run `argus index` in it, or add the folder in Argus.")
+        }
+    }
+}
+
 /// The answer of the repository's own graph.
-fn ask_graph(repo: &Path, db: &Path, question: &str, target: Option<String>) -> Result<Answer> {
+fn ask_graph(repo: &Path, db: &Path, question: &str, target: Option<String>, told: &Told) -> Result<Answer> {
     if !db.exists() {
-        return Ok(argus_retrieve::ask::refused(format!(
-            "{} has no code graph yet. Run `argus index` in it, or add the folder in Argus.",
-            repo.display()
-        )));
+        return Ok(argus_retrieve::ask::refused(no_graph(repo, told).to_string()));
     }
     let store: Store = crate::open(db)?;
     let root: PathBuf = repo.to_path_buf();

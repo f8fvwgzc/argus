@@ -253,6 +253,10 @@ fn counted_only_the_request_is_the_one_without_the_feature() {
         assert_eq!(std::mem::take(&mut ledger.shadow_profiles).len(), 1);
         assert_eq!(&ledger, off.ledger());
         shadow.saved.profile_notes = off.saved.profile_notes.clone();
+        // Both look at the tables as often; how long that takes is never the same.
+        let looks = |s: &Session| (s.saved.behind.tables.looks, s.saved.behind.tables.found);
+        assert_eq!(looks(&shadow), looks(&off));
+        shadow.saved.behind = off.saved.behind.clone();
         assert_eq!(shadow.saved, off.saved);
     }
 }

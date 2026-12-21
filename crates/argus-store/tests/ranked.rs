@@ -454,7 +454,8 @@ fn metrics_are_stored_on_symbols_and_read_back() {
     );
 
     // Stored again: the listed symbol is replaced (the later row of a repeated
-    // id counts), every other one keeps what it had.
+    // id counts), and one that the run left out, as a symbol that lost all its
+    // edges, has nothing any more.
     store
         .set_metrics(&[metrics(&a, 0.5, 2, 9), metrics(&a, 0.75, 4, 10)])
         .unwrap();
@@ -462,7 +463,7 @@ fn metrics_are_stored_on_symbols_and_read_back() {
         store.metrics(&ids(&[&a, &b, &c])).unwrap(),
         vec![
             metrics(&a, 0.75, 4, 10),
-            metrics(&b, 0.125, 1, 1),
+            metrics(&b, 0.0, -1, 0),
             metrics(&c, 0.0, -1, 0)
         ]
     );

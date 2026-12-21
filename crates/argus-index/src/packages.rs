@@ -1,4 +1,5 @@
-//! The package a file is in and what it names of others: Java, Kotlin, C# and Go.
+//! The package a file is in and what it names of others: Java, Kotlin and C#. Those
+//! of Go are read in [`crate::go`], with what `go.mod` says.
 //!
 //! An import of these languages loads nothing. It says which `Order` is meant, so
 //! it is kept for the names of types; [`ImportSite`] says how it is written down.
@@ -13,7 +14,6 @@ pub(crate) fn imports(path: &str, lang: &str, text: &str) -> Vec<ImportSite> {
     let found = match lang {
         lang::JAVA | lang::KOTLIN => of_jvm(text),
         lang::CSHARP => of_csharp(text),
-        lang::GO => of_go(text),
         _ => return Vec::new(),
     };
     let site = |(module, name, alias): (&str, &str, &str)| ImportSite {
@@ -120,57 +120,6 @@ fn of_csharp(text: &str) -> Vec<(&str, &str, &str)> {
     found
 }
 
-/// `import "shop/store"`, also in brackets and under another name. A dot takes in
-/// everything the package has.
-fn of_go(text: &str) -> Vec<(&str, &str, &str)> {
-    let mut found = Vec::new();
-    let mut in_brackets = false;
-    for line in code(text) {
-        let written =
-            match behind(line, "import").or_else(|| line.strip_prefix("import").filter(|r| r.starts_with('('))) {
-                Some(rest) if rest.starts_with('(') => {
-                    in_brackets = true;
-                    rest[1..].trim()
-                }
-                Some(rest) => rest,
-                None if in_brackets => line,
-                None if line.starts_with("func ") || line.starts_with("type ") => break,
-                None => continue,
-            };
-        if written.starts_with(')') {
-            in_brackets = false;
-            continue;
-        }
-        let mut parts = written.split(['"', '`']);
-        let (Some(alias), Some(module)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        in_brackets &= !written.ends_with(')');
-        match alias.trim() {
-            "_" => {}
-            "." => found.push((module, "*", ".")),
-            "" => found.push((module, "", package_of(module))),
-            alias => found.push((module, "", alias)),
-        }
-    }
-    found
-}
-
-/// The name a package of Go most often has: the last part of its path that is no
-/// version.
-fn package_of(module: &str) -> &str {
-    let is_version = |part: &str| {
-        part.strip_prefix('v')
-            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-    };
-    let last = module.rsplit('/').find(|part| !is_version(part)).unwrap_or(module);
-    // `gopkg.in/yaml.v3`
-    match last.rsplit_once('.') {
-        Some((name, version)) if is_version(version) => name,
-        _ => last,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,21 +179,5 @@ mod tests {
     fn a_byte_order_mark_hides_no_first_line() {
         let found = read(lang::CSHARP, "\u{feff}using Shop.Models;\nclass A {}");
         assert_eq!(found, rows(&[("Shop.Models", "*", "*")]));
-    }
-
-    #[test]
-    fn go_names_packages() {
-        let text = "package web\n\nimport \"fmt\"\nimport (\n\t\"shop/store\"\n\t// \"shop/old\"\n\tdb \"shop/database\"\n\t. \"shop/dsl\"\n\t_ \"shop/driver\"\n\t\"gopkg.in/yaml.v3\"\n\t\"github.com/a/router/v5\"\n)\n\nvar a = \"import\"\n";
-        assert_eq!(
-            read(lang::GO, text),
-            rows(&[
-                ("fmt", "", "fmt"),
-                ("shop/store", "", "store"),
-                ("shop/database", "", "db"),
-                ("shop/dsl", "*", "."),
-                ("gopkg.in/yaml.v3", "", "yaml"),
-                ("github.com/a/router/v5", "", "router"),
-            ])
-        );
     }
 }

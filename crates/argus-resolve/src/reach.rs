@@ -7,7 +7,7 @@
 //! not the function `relative`. Every rule here follows from how the language
 //! finds a name; none looks at how likely a target is.
 
-use crate::lookup::Resolver;
+use crate::lookup::{At, Resolver};
 use crate::symbols::{Lang, Want};
 use argus_core::{kind, lang, SymbolRec};
 
@@ -58,22 +58,28 @@ const SCRIPT_GLOBALS: &[&str] = &[
 ];
 
 impl<'a> Resolver<'_, 'a> {
-    /// True when `name`, written in `file` behind `receiver` ("" for a bare
+    /// True when `name`, written at `at` behind `receiver` ("" for a bare
     /// name), is no symbol of the repository.
     ///
     /// * It comes from a module outside the repository (`os.getenv`, and `which`
     ///   after `from shutil import which`).
     /// * It is a built-in object of JavaScript, or a member of one.
     /// * It is a member of the standard library of Rust, by its path.
+    /// * It is behind a package of Go that is none of the repository ([`crate::go`]).
     ///
     /// A bare name that a file neither defines nor imports is not one of them.
     /// It is a local variable, but as often as not one that holds the function
     /// it is named like (`helper = util.helper` in Python, `const { readFlag } =
     /// load("lib")` in JavaScript, a callback passed as `on_save=on_save`).
-    pub fn leaves_repository(&self, file: &str, receiver: &str, name: &str) -> bool {
+    pub fn leaves_repository(&self, at: At, receiver: &str, name: &str) -> bool {
+        let file = at.file;
         let written = if receiver.is_empty() { name } else { receiver };
         match self.ix.lang(file) {
-            Lang::Other => self.ix.lang_name(file) == lang::RUST && self.is_rust_std(receiver),
+            Lang::Other => match self.ix.lang_name(file) {
+                lang::RUST => self.is_rust_std(receiver),
+                lang::GO => self.leaves_by_go_package(at, receiver, name),
+                _ => false,
+            },
             _ if self.imports.is_outside(file, written) => true,
             Lang::Python => false,
             Lang::Script => {

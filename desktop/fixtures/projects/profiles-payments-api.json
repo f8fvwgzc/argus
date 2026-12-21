@@ -1,0 +1,26 @@
+{
+ "repo": "/Users/dev/src/payments-api",
+ "kept": 20,
+ "profiles": [
+  {
+   "id": "88e2545f77f5e4f7",
+   "title": "Nightly batch",
+   "file": "nightly-batch.folded",
+   "format": "folded stacks",
+   "recorded_at": 1797776584330,
+   "time_of_file": true,
+   "imported_at": 1797776603000,
+   "samples": 4003,
+   "sampled": true,
+   "unit": "samples",
+   "measure": "",
+   "total": 4003.0,
+   "own_share": 0.9825131151636273,
+   "tied_share": 1.0,
+   "notes": [
+    "The profile does not say when it was recorded; the time its file was last written is taken."
+   ],
+   "repo": "/Users/dev/src/payments-api"
+  }
+ ]
+}

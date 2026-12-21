@@ -185,9 +185,10 @@ fn a_variable_hides_the_package_of_its_name() {
     };
     let is = |call: &str, fact: &[&str]| (vec![call.to_string()], fact.iter().map(|f| f.to_string()).collect());
     assert_eq!(go("\tstore.Open()"), is("static store.Open", &[]));
+    // Also where it is handed on without a call, in the line below.
     assert_eq!(
         go("\tstore := all[0]\n\tstore.Open()"),
-        is("inferred store.Open", &["10 store value"])
+        is("inferred store.Open", &["10 store value", "11 store value"])
     );
     assert_eq!(
         go("\tfor _, store := range all {\n\t\tstore.Open()\n\t}"),

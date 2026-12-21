@@ -242,7 +242,9 @@ pub(crate) fn bare_call<'a>(
             return Some((callee, Prov::INFERRED_BARE));
         }
     }
-    let callee = resolver.visible(caller, at.file, name, Want::Callable)?;
+    let Some(callee) = resolver.visible(caller, at.file, name, Want::Callable) else {
+        return resolver.in_go_dot_import(at, name, Want::Callable);
+    };
     // A base the source does not resolve may define `name`, and its member
     // comes before a function of the file (C++ looks in the class first).
     if implicit && callee.kind == kind::FUNCTION && resolver.has_unknown_base(caller) {

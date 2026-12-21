@@ -306,7 +306,8 @@ pub(crate) fn reads(lang: &str) -> bool {
     LANGS.iter().any(|s| s.langs.contains(&lang))
 }
 
-/// The bare calls of a file: the byte offsets of their names, and the names.
+/// The bare calls of a file, and the packages of Go it uses: the byte offsets of
+/// their names, and the names.
 /// `defined` holds the offsets at which definitions are named.
 pub(crate) struct Calls<'s> {
     pub at: HashMap<usize, &'s str>,
@@ -315,10 +316,11 @@ pub(crate) struct Calls<'s> {
 
 impl Calls<'_> {
     /// Whether the file needs a closer look: a name that is called bare is also
-    /// written where it is neither called nor defined, which a binding is.
-    pub fn may_be_local(&self, src: &str) -> bool {
+    /// written where it is neither called nor defined, which a binding is. What
+    /// stands before byte `code` binds nothing.
+    pub fn may_be_local(&self, src: &str, code: usize) -> bool {
         let called: HashSet<&str> = self.at.values().copied().collect();
-        let mut rest = src;
+        let mut rest = &src[code..];
         while let Some(start) = rest.find(|c: char| c.is_alphabetic() || c == '_') {
             let word = &rest[start..];
             let len = word

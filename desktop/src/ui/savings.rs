@@ -12,9 +12,10 @@
 //!   Enter; the field follows the daemon's value unless it has the focus). A daemon without
 //!   `proof` has the seven medians of both arms and their notes instead. While no number is
 //!   known, the card has only the words.
-//! - **Tests**: the map after a compaction and reading several things in one step, each with its
-//!   modes (`POST settings {"working_map": …}` or `{"batch_reads": …}`) and its verdict. A daemon
-//!   without these settings has no such card.
+//! - **Tests**: the map after a compaction, reading several things in one step, and the notes about where the
+//!   time goes and about tables and code that exist already, each with its modes (`POST settings
+//!   {"working_map": …}` and the like) and what the daemon says of it. A setting the daemon does not send
+//!   has no row, and without any of them there is no such card.
 //! - **Prompt cache breaks**: the help note and what changed at each break. Next to it, or where
 //!   there is room, the first requests of sessions that started with a history.
 //! - **Sessions with a break or a cold restart**, over the whole width: their names are long.
@@ -43,8 +44,8 @@ use gpui_component::{Disableable as _, IconName, Sizable as _, WindowExt as _, h
 
 use crate::api;
 use crate::api::models::{
-    CompactWhatIf, CopyTotals, CostWeights, Difference, Effect, Holdout, Monitor, Prefix, Proof, Proofs, SessionRow,
-    Settings, SettingsPatch, Status,
+    CompactWhatIf, CopyTotals, CostWeights, Difference, Effect, Holdout, Monitor, NoteCounts, Prefix, Proof, Proofs,
+    SessionRow, Settings, SettingsPatch, Status,
 };
 use crate::log::info;
 use crate::state::AppState;
@@ -80,8 +81,8 @@ pub const HOLDOUT_NOTE: &str = "Share held out: this part of the new conversatio
                                 outputs, packs and notes. The templates for your requests are used in both groups.";
 
 /// Note of the "Tests" card.
-pub const TESTS_NOTE: &str = "Two ideas that may save more. Measure only counts and sends nothing. Test gives the idea \
-                              to half of the cases, by a coin. Both need \"Add graph context\" in Settings.";
+pub const TESTS_NOTE: &str = "Ideas that may help, all unproven. Measure only counts and sends nothing. Test gives the \
+                              idea to half of the cases, by a coin. All need \"Add graph context\" in Settings.";
 
 /// Note of the "Prompt cache breaks" card.
 pub const BREAKS_NOTE: &str = "A break caused by Argus is a bug: the bytes Argus sent for an earlier item changed. A \
@@ -324,20 +325,33 @@ pub fn holdout_lines(h: &Holdout) -> HoldoutLines {
     }
 }
 
-/// An idea that may save more, and is tested on the user's own work.
+/// An idea that may save more or give better answers, and is tested on the user's own work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Idea {
     WorkingMap,
     BatchReads,
+    /// The notes: for right answers, no saving is claimed for them.
+    Profiles,
+    Tables,
+    Duplicates,
 }
 
 impl Idea {
-    pub const ALL: [Self; 2] = [Self::WorkingMap, Self::BatchReads];
+    pub const ALL: [Self; 5] = [
+        Self::WorkingMap,
+        Self::BatchReads,
+        Self::Profiles,
+        Self::Tables,
+        Self::Duplicates,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::WorkingMap => "Map after a compaction",
             Self::BatchReads => "Read several things in one step",
+            Self::Profiles => "Where the time goes",
+            Self::Tables => "Tables that exist already",
+            Self::Duplicates => "Code that exists already",
         }
     }
 
@@ -348,21 +362,30 @@ impl Idea {
                 "After Codex shortens a conversation, Argus adds a small map of the files it worked on."
             }
             Self::BatchReads => "Argus asks Codex to read several things in one step, not one after the other.",
+            Self::Profiles => {
+                "With a message about speed, Argus adds the functions that held the time in a profile you imported \
+                 under Flame graph."
+            }
+            Self::Tables => {
+                "When Codex adds a table, Argus names the old tables closest to it, and all tables when Codex first \
+                 reads a file of the database."
+            }
+            Self::Duplicates => "When Codex adds a function the project has already, Argus names both places.",
         }
     }
 
     /// The daemon's words for its modes. [`Idea::labels`] has the user's.
     pub fn modes(self) -> &'static [&'static str] {
         match self {
-            Self::WorkingMap => &["off", "shadow", "trial", "on"],
             Self::BatchReads => &["off", "trial", "on"],
+            _ => &["off", "shadow", "trial", "on"],
         }
     }
 
     pub fn labels(self) -> &'static [&'static str] {
         match self {
-            Self::WorkingMap => &["Off", "Measure", "Test", "On"],
             Self::BatchReads => &["Off", "Test", "On"],
+            _ => &["Off", "Measure", "Test", "On"],
         }
     }
 
@@ -371,10 +394,28 @@ impl Idea {
         match self {
             Self::WorkingMap => &settings.working_map,
             Self::BatchReads => &settings.batch_reads,
+            Self::Profiles => &settings.profile_notes,
+            Self::Tables => &settings.table_notes,
+            Self::Duplicates => &settings.duplicate_notes,
         }
     }
 
-    /// `{"working_map": mode}` or `{"batch_reads": mode}`.
+    /// What the daemon says of it: one short sentence, and the numbers behind it.
+    fn words(self, status: &Status) -> Option<(&str, &str)> {
+        let proof = status.proof.as_ref();
+        fn note(counts: &NoteCounts) -> (&str, &str) {
+            (&counts.headline, &counts.detail)
+        }
+        Some(match self {
+            Self::WorkingMap => proof.map(|p| (p.working_map.headline.as_str(), p.working_map.detail.as_str()))?,
+            Self::BatchReads => proof.map(|p| (p.batch_reads.headline.as_str(), p.batch_reads.detail.as_str()))?,
+            Self::Profiles => note(&status.profile_notes),
+            Self::Tables => note(&status.table_notes),
+            Self::Duplicates => note(&status.duplicate_notes),
+        })
+    }
+
+    /// `{"working_map": mode}` and the like.
     pub fn patch(self, mode: &str) -> SettingsPatch {
         let mode = Some(mode.to_string());
         match self {
@@ -384,6 +425,18 @@ impl Idea {
             },
             Self::BatchReads => SettingsPatch {
                 batch_reads: mode,
+                ..Default::default()
+            },
+            Self::Profiles => SettingsPatch {
+                profile_notes: mode,
+                ..Default::default()
+            },
+            Self::Tables => SettingsPatch {
+                table_notes: mode,
+                ..Default::default()
+            },
+            Self::Duplicates => SettingsPatch {
+                duplicate_notes: mode,
                 ..Default::default()
             },
         }
@@ -408,18 +461,12 @@ pub fn idea_lines(status: &Status) -> Vec<IdeaLine> {
         .filter(|idea| !idea.mode(&status.settings).is_empty())
         .map(|idea| {
             let mode = idea.mode(&status.settings);
-            let words = status.proof.as_ref().map(|proof| match idea {
-                Idea::WorkingMap => (&proof.working_map.headline, &proof.working_map.detail),
-                Idea::BatchReads => (&proof.batch_reads.headline, &proof.batch_reads.detail),
-            });
-            let (headline, detail) = words.map_or_else(Default::default, |(headline, detail)| {
-                (headline.clone().into(), detail.clone().into())
-            });
+            let (headline, detail) = idea.words(status).unwrap_or_default();
             IdeaLine {
                 idea,
                 mode: idea.modes().iter().copied().find(|known| *known == mode),
-                headline,
-                detail,
+                headline: headline.to_string().into(),
+                detail: detail.to_string().into(),
             }
         })
         .collect()
@@ -1154,7 +1201,7 @@ impl SavingsView {
         self.saving || self.pending.values().any(PendingMode::in_flight)
     }
 
-    /// `POST settings {"working_map": mode}` or `{"batch_reads": mode}`. The new mode shows at once;
+    /// `POST settings {"working_map": mode}` and the like. The new mode shows at once;
     /// when the daemon did not take it, its own shows again.
     fn set_idea(&mut self, line: &IdeaLine, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let idea = line.idea;
@@ -1831,6 +1878,35 @@ mod tests {
         assert!(ideas[0].detail.contains("not about cost as a whole"));
     }
 
+    /// A daemon sends the settings it knows; one before the notes has no row for them.
+    #[test]
+    fn a_note_has_a_row_only_when_the_daemon_sends_its_setting() {
+        let older = idea_lines(&status!("map-trial"));
+        assert_eq!(older.len(), 2);
+        let status: Status = crate::api::models::from_value(&serde_json::json!({
+            "settings": { "profile_notes": "shadow", "duplicate_notes": "trial" },
+            "profile_notes": { "asked": 3, "headline": "3 messages about speed; 2 would have got a text.",
+                               "detail": "Looking took 1.2 ms on average." },
+            "duplicate_notes": { "headline": "No function like an old one yet.", "detail": "" }
+        }));
+        let lines = idea_lines(&status);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| (l.idea, l.mode, l.headline.as_ref(), l.detail.as_ref()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    Idea::Profiles,
+                    Some("shadow"),
+                    "3 messages about speed; 2 would have got a text.",
+                    "Looking took 1.2 ms on average."
+                ),
+                (Idea::Duplicates, Some("trial"), "No function like an old one yet.", ""),
+            ]
+        );
+    }
+
     #[test]
     fn a_mode_is_sent_alone_and_in_the_daemon_s_words() {
         for idea in Idea::ALL {
@@ -1843,6 +1919,9 @@ mod tests {
         assert_eq!(sent(Idea::WorkingMap, "Measure"), r#"{"working_map":"shadow"}"#);
         assert_eq!(sent(Idea::WorkingMap, "Test"), r#"{"working_map":"trial"}"#);
         assert_eq!(sent(Idea::BatchReads, "Test"), r#"{"batch_reads":"trial"}"#);
+        assert_eq!(sent(Idea::Profiles, "Off"), r#"{"profile_notes":"off"}"#);
+        assert_eq!(sent(Idea::Tables, "On"), r#"{"table_notes":"on"}"#);
+        assert_eq!(sent(Idea::Duplicates, "Measure"), r#"{"duplicate_notes":"shadow"}"#);
         // A word of a newer daemon selects nothing, and is not shown as "Off".
         let mut status = status!("map-trial");
         status.settings.working_map = "half".into();

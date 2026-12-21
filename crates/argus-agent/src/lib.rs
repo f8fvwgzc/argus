@@ -12,6 +12,7 @@
 //! | `claims` | which files, lines and names the model wrote are not in the version; for the person only |
 //! | `llm`, `input` | one request with its retries, and the conversation, whichever API answers |
 //! | `openai`, `claude` | the two APIs: how each writes a conversation and streams an answer |
+//! | `repeats` | what a change adds, beside the closest things there were, for the model to judge |
 //! | `git`, `snapshot`, `github`, `process` | the repository, its files as they are now, the `gh` CLI |
 //! | `memory`, `session`, `settings` | past work and facts, one review's state, the token limit |
 //!
@@ -32,6 +33,7 @@ mod post;
 mod prepare;
 mod process;
 mod prompt;
+mod repeats;
 mod review;
 mod runtime;
 mod scope;
@@ -50,6 +52,7 @@ pub use argus_projects::{Call, ProjectInfo};
 pub use argus_providers::NoAnswer;
 use argus_providers::{Answer, ApiAsk, Heard, Providers};
 use argus_store::GraphStore;
+pub use repeats::{ChangedFile, Existing, Nearby};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,6 +72,12 @@ pub trait Host: Send + Sync + 'static {
     fn graph(&self, root: &Path, tool: &str, args: &Value) -> Result<String>;
     /// Every folder that has a graph.
     fn graph_roots(&self) -> Vec<PathBuf>;
+    /// What the folder `root` had already that comes closest to the functions and
+    /// tables that `files` add. Nothing for a folder without a graph.
+    fn nearby(&self, root: &Path, files: &[ChangedFile]) -> Result<Vec<Nearby>> {
+        let _ = (root, files);
+        Ok(Vec::new())
+    }
     /// The GitHub CLI; `None` when it is not installed.
     fn gh(&self) -> Option<PathBuf> {
         argus_core::programs::find_program("gh")

@@ -2,7 +2,7 @@
 //! understanding the text: a file, a line of a file, and the name of something
 //! in the code. Everything that could mean something else is left out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 /// The texts of one finding, or a summary, or an answer.
@@ -324,14 +324,19 @@ struct Found {
     claims: Vec<Claim>,
     at: HashMap<What, usize>,
     most: usize,
+    beyond: HashSet<What>,
 }
 
 impl Found {
     /// Where this claim belongs: its place, or that of the same one before it.
-    fn place(&self, claim: &Claim) -> Option<usize> {
+    fn place(&mut self, claim: &Claim) -> Option<usize> {
         match self.at.get(&claim.what) {
             Some(same) => Some(*same),
-            None => (self.claims.len() < self.most).then_some(self.claims.len()),
+            None if self.claims.len() < self.most => Some(self.claims.len()),
+            None => {
+                self.beyond.insert(claim.what.clone());
+                None
+            }
         }
     }
 
@@ -355,19 +360,21 @@ fn sentence_end(text: &str) -> Option<usize> {
     })
 }
 
-/// The first `most` clear claims of a text, each once, in its order. The rest
-/// of the text is still read for what it says about those, until `until`.
-pub(super) fn claims(text: &Text, most: usize, until: Instant) -> Vec<Claim> {
+/// The first `most` clear claims of a text, each once, in its order, and what the
+/// text claims beyond those. The rest of the text is still read for what it says
+/// about the first ones, until `until`; what comes after that is in neither.
+pub(super) fn claims(text: &Text, most: usize, until: Instant) -> (Vec<Claim>, HashSet<What>) {
     let mut found = Found {
         claims: Vec::new(),
         at: HashMap::new(),
         most,
+        beyond: HashSet::new(),
     };
     for block in blocks(text.text).0 {
         let mut now = Sentence::default();
         for (code, piece) in pieces(&block) {
             if Instant::now() >= until {
-                return found.claims;
+                return (found.claims, found.beyond);
             }
             if code {
                 let what = place(piece, true).or_else(|| name(piece));
@@ -392,7 +399,7 @@ pub(super) fn claims(text: &Text, most: usize, until: Instant) -> Vec<Claim> {
         }
         now.close(&mut found);
     }
-    found.claims
+    (found.claims, found.beyond)
 }
 
 fn claim(text: &Text, as_written: &str, what: What) -> Claim {
@@ -587,7 +594,7 @@ mod tests {
 
     fn found(text: &str) -> Vec<Claim> {
         let soon = Instant::now() + std::time::Duration::from_secs(60);
-        claims(&Text { part: "body", text }, 40, soon)
+        claims(&Text { part: "body", text }, 40, soon).0
     }
 
     fn texts(text: &str) -> Vec<String> {

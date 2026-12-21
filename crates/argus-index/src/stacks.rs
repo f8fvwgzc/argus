@@ -18,6 +18,8 @@ mod go;
 mod jvm;
 mod rust;
 
+pub(crate) use go::name_in_code as go_package_name;
+
 use argus_core::schema::{SchemaOp, SchemaSite, SchemaSource};
 use argus_core::{lang, stable_id, FactSite, ParsedFile, SymbolRec};
 pub(crate) use rust::is_called_to_run;

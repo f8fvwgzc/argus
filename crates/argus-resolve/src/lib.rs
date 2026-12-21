@@ -23,6 +23,7 @@ mod dropped;
 mod edges;
 mod facts;
 mod folders;
+mod go;
 mod go_modules;
 mod implied;
 mod imports;
@@ -52,7 +53,7 @@ use argus_core::{ResolveInput, Resolved};
 /// Counts the changes of the rules that make edges. Raise it with every one:
 /// edges are only made again when a file changed, so a graph stored by an older
 /// Argus keeps its old edges until somebody sees that this number is another.
-pub const RULES: u32 = 21;
+pub const RULES: u32 = 22;
 
 /// Resolve a whole repository. Nodes are sorted by label and id, edges by type,
 /// `from` and `to`, with at most one edge per (from, to, type).
@@ -70,13 +71,15 @@ pub fn resolve(input: &ResolveInput) -> Resolved {
             .push((f.key.as_str(), f.line));
     }
     let meanings = lookup::Meanings::new(&input.facts);
-    let types = types::Types::new(&ix, &imports, input);
+    let packages = go::Packages::new(&ix, input);
+    let types = types::Types::new(&ix, &imports, &packages, input);
     let resolver = lookup::Resolver {
         ix: &ix,
         imports: &imports,
         bases: &bases,
         meanings: &meanings,
         types: &types,
+        packages: &packages,
     };
     let typed = typed::Typed::new(&resolver, &input.facts);
     calls::resolve(&typed, &input.calls, &mut out);

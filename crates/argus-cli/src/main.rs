@@ -18,8 +18,10 @@ mod control;
 mod discover;
 mod init;
 mod migrate;
+mod output;
 mod profile;
 mod report;
+mod same;
 mod schema;
 mod shutdown;
 
@@ -106,6 +108,9 @@ enum Cmd {
     /// `argus ask "who calls create_order"`. Without a question, the questions
     /// that can be asked are printed.
     Ask(ask::AskArgs),
+    /// List functions that repeat another function of the repository: those of the
+    /// changed files, of a path, or all of them. Found without a model.
+    Same(same::SameArgs),
     /// The database tables the files describe, or one of them with its columns, keys and users.
     Schema(schema::SchemaArgs),
     /// Recorded profiles (flame graphs): where a program really spends its time, tied to the code.
@@ -455,6 +460,18 @@ fn discover_repo(start: &Path) -> PathBuf {
     }
 }
 
+/// The repository that a folder named on the command line is in. One without git
+/// and without a graph of its own is a part of where the command runs.
+fn repo_of(folder: &Path, cwd: &Path) -> PathBuf {
+    let (repo, here) = (discover_repo(folder), discover_repo(cwd));
+    let stands_alone = repo.join(".git").exists() || argus_core::names::repo_dir(&repo).path.exists();
+    if !stands_alone && repo.starts_with(&here) {
+        here
+    } else {
+        repo
+    }
+}
+
 /// The folders the daemon lists, from its `daemon.json`.
 fn listed_graph_dirs(data: &Path) -> std::collections::HashSet<String> {
     let text = std::fs::read_to_string(data.join("daemon.json")).unwrap_or_default();
@@ -693,6 +710,10 @@ fn migrate_command(cwd: &Path, dry_run: bool, json: bool, host: &str, port: u16)
 fn main() -> Result<()> {
     legacy_names();
     let cli = Cli::parse();
+    output::until_nobody_reads(|| command(cli))
+}
+
+fn command(cli: Cli) -> Result<()> {
     // The control commands the desktop app runs (launchd, Codex's config, releases) need no repository.
     match &cli.cmd {
         Cmd::Daemon(args) => return control::daemon::run(args),
@@ -711,6 +732,7 @@ fn main() -> Result<()> {
                 &dir.canonicalize()
                     .with_context(|| format!("cannot open {}", dir.display()))?,
             ),
+            Cmd::Same(same::SameArgs { path: Some(path), .. }) => repo_of(&same::folder_of(path)?, &cwd),
             _ => discover_repo(&cwd),
         },
     };
@@ -844,6 +866,9 @@ fn main() -> Result<()> {
     if let Cmd::Schema(args) = &cli.cmd {
         return schema::run(args, &repo, &db, cli.db.is_some());
     }
+    if let Cmd::Same(args) = &cli.cmd {
+        return same::run(args, &repo, &db, cli.db.is_some());
+    }
     // The A/B runner works in copies through the daemon; it never opens the repository's graph.
     if let Cmd::Ab(args) = &cli.cmd {
         return ab(&repo, args);
@@ -913,6 +938,7 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Init { .. }
         | Cmd::Ask(_)
+        | Cmd::Same(_)
         | Cmd::Schema(_)
         | Cmd::Serve { .. }
         | Cmd::Migrate { .. }

@@ -54,10 +54,7 @@ pub(super) enum Why {
 
 /// Files whose names and calls are read: not HTML, Markdown or configuration.
 pub(super) fn is_code(path: &str) -> bool {
-    !matches!(
-        argus_index::lang_of(path),
-        None | Some("html" | "css" | "markdown" | "sql" | "prisma" | "yaml" | "toml" | "json")
-    )
+    argus_index::lang_of(path).is_some_and(|lang| !argus_index::is_document(lang))
 }
 
 /// Languages for which uses other than calls are read: a function passed on, a
@@ -240,12 +237,13 @@ impl Asking<'_> {
         let mut bound: HashMap<(String, String), bool> = HashMap::new(); // (file, local name) -> outside
         let here: HashSet<&str> = self.files.iter().flat_map(|f| segments(f)).collect();
         let files: HashSet<&str> = self.files.iter().map(String::as_str).collect();
+        let modules = self.go_modules(&paths)?;
         for i in self.store.imports_of(&paths)? {
             let local = local_name_of(&i);
             if local.is_empty() {
                 continue;
             }
-            let outside = is_outside(&i, &here) || is_of_python(&i, &files);
+            let outside = is_outside(&i, &here, &modules) || is_of_python(&i, &files);
             // Bound twice (a fallback in `try`): outside only when both are.
             let before = bound.entry((i.file_path, local)).or_insert(outside);
             *before = *before && outside;
@@ -254,6 +252,21 @@ impl Asking<'_> {
             .into_iter()
             .filter_map(|(name, outside)| outside.then_some(name))
             .collect())
+    }
+
+    /// The paths the modules of Go start with here, when one of `paths` is in Go.
+    fn go_modules(&self, paths: &[String]) -> Result<Vec<String>> {
+        if !paths.iter().any(|p| argus_index::lang_of(p) == Some(lang::GO)) {
+            return Ok(Vec::new());
+        }
+        let files: Vec<String> = self
+            .files
+            .iter()
+            .filter(|f| f.rsplit('/').next() == Some("go.mod"))
+            .cloned()
+            .collect();
+        let said = self.store.imports_of(&files)?.into_iter().filter(|i| i.name != "*");
+        Ok(said.map(|i| i.module).collect())
     }
 
     /// The call sites whose name, or whose object, comes from outside.
@@ -748,11 +761,22 @@ fn segments(path: &str) -> impl Iterator<Item = &str> {
 
 /// True when an import is surely of something that is not in the repository: a
 /// relative path never is, and a package that shares its first word with a
-/// folder or a file here may be it.
-fn is_outside(i: &ImportSite, here: &HashSet<&str>) -> bool {
+/// folder or a file here may be it. A package of Go is told by the `modules` of
+/// the repository; without one, only the standard library is known.
+fn is_outside(i: &ImportSite, here: &HashSet<&str>, modules: &[String]) -> bool {
     let m = i.module.as_str();
     if m.is_empty() || m.starts_with(['.', '/', '~', '#']) {
         return false;
+    }
+    if argus_index::lang_of(&i.file_path) == Some(lang::GO) {
+        let is_below = |start: &String| {
+            m.strip_prefix(start.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        return match modules {
+            [] => argus_core::go::is_standard(m),
+            modules => !modules.iter().any(is_below),
+        };
     }
     let script = matches!(
         argus_index::lang_of(&i.file_path),
@@ -911,7 +935,20 @@ mod tests {
             ("a.ts", "@tanstack/react-query", true),
             ("a.rs", "serde", false),
         ] {
-            assert_eq!(is_outside(&import(file, module), &here), outside, "{module}");
+            assert_eq!(is_outside(&import(file, module), &here, &[]), outside, "{module}");
+        }
+        // Of Go only the standard library is known, until a `go.mod` says what is here.
+        let modules = ["example.com/shop".to_string()];
+        for (module, without, with) in [
+            ("net/http", true, true),
+            ("example.org/clock", false, true),
+            ("example.com/shopping", false, true),
+            ("example.com/shop", false, false),
+            ("example.com/shop/tax", false, false),
+        ] {
+            let import = import("a.go", module);
+            assert_eq!(is_outside(&import, &here, &[]), without, "{module}");
+            assert_eq!(is_outside(&import, &here, &modules), with, "{module}");
         }
         let files = HashSet::from(["worker/queue.py", "worker/types/__init__.py", "worker/orders.py"]);
         for (file, module, outside) in [

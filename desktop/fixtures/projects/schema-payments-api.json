@@ -1,0 +1,1468 @@
+{
+ "databases": [
+  {
+   "name": "db/migrations",
+   "source": "migration",
+   "tables": [
+    {
+     "name": "accounts",
+     "columns": [
+      {
+       "name": "id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": "gen_random_uuid()",
+       "generated": false,
+       "certain": true,
+       "line": 16,
+       "comment": ""
+      },
+      {
+       "name": "customer_id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 17,
+       "comment": ""
+      },
+      {
+       "name": "currency",
+       "field": "",
+       "data_type": "char(3)",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 18,
+       "comment": ""
+      },
+      {
+       "name": "state",
+       "field": "",
+       "data_type": "account_state",
+       "nullable": false,
+       "default": "'open'",
+       "generated": false,
+       "certain": true,
+       "line": 19,
+       "comment": ""
+      },
+      {
+       "name": "opened_at",
+       "field": "",
+       "data_type": "timestamptz",
+       "nullable": false,
+       "default": "now()",
+       "generated": false,
+       "certain": true,
+       "line": 20,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "id"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 16
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "customer_id"
+       ],
+       "to": {
+        "table": "customers",
+        "by_type": false,
+        "columns": [
+         "id"
+        ],
+        "on_delete": "cascade"
+       },
+       "condition": "",
+       "line": 17
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "currency"
+       ],
+       "to": {
+        "table": "currencies",
+        "by_type": false,
+        "columns": [
+         "code"
+        ],
+        "on_delete": ""
+       },
+       "condition": "",
+       "line": 18
+      }
+     ],
+     "comment": "One account for each customer and currency.",
+     "place": {
+      "file": "db/migrations/001_accounts.sql",
+      "line": 15,
+      "what": ""
+     },
+     "changes": [],
+     "models": [],
+     "certain": true
+    },
+    {
+     "name": "currencies",
+     "columns": [
+      {
+       "name": "code",
+       "field": "",
+       "data_type": "char(3)",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 4,
+       "comment": ""
+      },
+      {
+       "name": "digits",
+       "field": "",
+       "data_type": "smallint",
+       "nullable": false,
+       "default": "2",
+       "generated": false,
+       "certain": true,
+       "line": 5,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "code"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 4
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "db/migrations/001_accounts.sql",
+      "line": 3,
+      "what": ""
+     },
+     "changes": [],
+     "models": [],
+     "certain": true
+    },
+    {
+     "name": "customers",
+     "columns": [
+      {
+       "name": "id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": "gen_random_uuid()",
+       "generated": false,
+       "certain": true,
+       "line": 9,
+       "comment": ""
+      },
+      {
+       "name": "email",
+       "field": "",
+       "data_type": "text",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 10,
+       "comment": ""
+      },
+      {
+       "name": "name",
+       "field": "",
+       "data_type": "text",
+       "nullable": true,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 11,
+       "comment": ""
+      },
+      {
+       "name": "created_at",
+       "field": "",
+       "data_type": "timestamptz",
+       "nullable": false,
+       "default": "now()",
+       "generated": false,
+       "certain": true,
+       "line": 12,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "id"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 9
+      },
+      {
+       "kind": "unique",
+       "name": "",
+       "columns": [
+        "email"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 10
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "db/migrations/001_accounts.sql",
+      "line": 8,
+      "what": ""
+     },
+     "changes": [],
+     "models": [],
+     "certain": true
+    },
+    {
+     "name": "disputes",
+     "columns": [
+      {
+       "name": "id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 28,
+       "comment": ""
+      },
+      {
+       "name": "payment_id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 29,
+       "comment": ""
+      },
+      {
+       "name": "opened_at",
+       "field": "",
+       "data_type": "timestamptz",
+       "nullable": true,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 30,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "id"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 28
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "payment_id"
+       ],
+       "to": {
+        "table": "payments",
+        "by_type": false,
+        "columns": [
+         "id"
+        ],
+        "on_delete": ""
+       },
+       "condition": "",
+       "line": 29
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "db/migrations/003_webhooks.sql",
+      "line": 27,
+      "what": ""
+     },
+     "changes": [],
+     "models": [],
+     "certain": false
+    },
+    {
+     "name": "feature_flags",
+     "columns": [
+      {
+       "name": "name",
+       "field": "",
+       "data_type": "text",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 20,
+       "comment": ""
+      },
+      {
+       "name": "enabled",
+       "field": "",
+       "data_type": "boolean",
+       "nullable": false,
+       "default": "false",
+       "generated": false,
+       "certain": true,
+       "line": 21,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "name"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 20
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "db/migrations/003_webhooks.sql",
+      "line": 19,
+      "what": ""
+     },
+     "changes": [],
+     "models": [],
+     "certain": true
+    },
+    {
+     "name": "ledger_entries",
+     "columns": [
+      {
+       "name": "id",
+       "field": "",
+       "data_type": "bigserial",
+       "nullable": false,
+       "default": null,
+       "generated": true,
+       "certain": true,
+       "line": 20,
+       "comment": ""
+      },
+      {
+       "name": "account_id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 21,
+       "comment": ""
+      },
+      {
+       "name": "payment_id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": true,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 22,
+       "comment": ""
+      },
+      {
+       "name": "amount",
+       "field": "",
+       "data_type": "bigint",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 23,
+       "comment": ""
+      },
+      {
+       "name": "booked_at",
+       "field": "",
+       "data_type": "timestamptz",
+       "nullable": false,
+       "default": "now()",
+       "generated": false,
+       "certain": true,
+       "line": 24,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "id"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 20
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "account_id"
+       ],
+       "to": {
+        "table": "accounts",
+        "by_type": false,
+        "columns": [
+         "id"
+        ],
+        "on_delete": ""
+       },
+       "condition": "",
+       "line": 21
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "payment_id"
+       ],
+       "to": {
+        "table": "payments",
+        "by_type": false,
+        "columns": [
+         "id"
+        ],
+        "on_delete": ""
+       },
+       "condition": "",
+       "line": 22
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "db/migrations/002_payments.sql",
+      "line": 19,
+      "what": ""
+     },
+     "changes": [],
+     "models": [],
+     "certain": true
+    },
+    {
+     "name": "payments",
+     "columns": [
+      {
+       "name": "id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": "gen_random_uuid()",
+       "generated": false,
+       "certain": true,
+       "line": 2,
+       "comment": ""
+      },
+      {
+       "name": "account_id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 3,
+       "comment": ""
+      },
+      {
+       "name": "amount",
+       "field": "",
+       "data_type": "bigint",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 4,
+       "comment": ""
+      },
+      {
+       "name": "currency",
+       "field": "",
+       "data_type": "char(3)",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 5,
+       "comment": ""
+      },
+      {
+       "name": "reference",
+       "field": "",
+       "data_type": "text",
+       "nullable": true,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 6,
+       "comment": ""
+      },
+      {
+       "name": "settled_at",
+       "field": "",
+       "data_type": "timestamptz",
+       "nullable": true,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 7,
+       "comment": ""
+      },
+      {
+       "name": "created_at",
+       "field": "",
+       "data_type": "timestamptz",
+       "nullable": false,
+       "default": "now()",
+       "generated": false,
+       "certain": true,
+       "line": 8,
+       "comment": ""
+      },
+      {
+       "name": "idempotency_key",
+       "field": "",
+       "data_type": "text",
+       "nullable": true,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 16,
+       "file": "db/migrations/003_webhooks.sql",
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "id"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 2
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "account_id"
+       ],
+       "to": {
+        "table": "accounts",
+        "by_type": false,
+        "columns": [
+         "id"
+        ],
+        "on_delete": ""
+       },
+       "condition": "",
+       "line": 3
+      },
+      {
+       "kind": "check",
+       "name": "",
+       "columns": [
+        "amount"
+       ],
+       "to": null,
+       "condition": "amount > 0",
+       "line": 4
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "currency"
+       ],
+       "to": {
+        "table": "currencies",
+        "by_type": false,
+        "columns": [
+         "code"
+        ],
+        "on_delete": ""
+       },
+       "condition": "",
+       "line": 5
+      },
+      {
+       "kind": "index",
+       "name": "payments_by_account",
+       "columns": [
+        "account_id",
+        "created_at"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 10
+      },
+      {
+       "kind": "unique",
+       "name": "payments_once",
+       "columns": [
+        "account_id",
+        "idempotency_key"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 17,
+       "file": "db/migrations/003_webhooks.sql"
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "db/migrations/002_payments.sql",
+      "line": 1,
+      "what": ""
+     },
+     "changes": [
+      {
+       "file": "db/migrations/002_payments.sql",
+       "line": 10,
+       "what": ""
+      },
+      {
+       "file": "db/migrations/003_webhooks.sql",
+       "line": 16,
+       "what": ""
+      },
+      {
+       "file": "db/migrations/003_webhooks.sql",
+       "line": 17,
+       "what": ""
+      }
+     ],
+     "models": [],
+     "certain": true
+    },
+    {
+     "name": "refunds",
+     "columns": [
+      {
+       "name": "id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": "gen_random_uuid()",
+       "generated": false,
+       "certain": true,
+       "line": 13,
+       "comment": ""
+      },
+      {
+       "name": "payment_id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 14,
+       "comment": ""
+      },
+      {
+       "name": "amount",
+       "field": "",
+       "data_type": "bigint",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 15,
+       "comment": ""
+      },
+      {
+       "name": "reason",
+       "field": "",
+       "data_type": "text",
+       "nullable": true,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 16,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "id"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 13
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "payment_id"
+       ],
+       "to": {
+        "table": "payments",
+        "by_type": false,
+        "columns": [
+         "id"
+        ],
+        "on_delete": ""
+       },
+       "condition": "",
+       "line": 14
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "db/migrations/002_payments.sql",
+      "line": 12,
+      "what": ""
+     },
+     "changes": [],
+     "models": [],
+     "certain": true
+    },
+    {
+     "name": "webhook_deliveries",
+     "columns": [
+      {
+       "name": "id",
+       "field": "",
+       "data_type": "bigserial",
+       "nullable": false,
+       "default": null,
+       "generated": true,
+       "certain": true,
+       "line": 9,
+       "comment": ""
+      },
+      {
+       "name": "webhook_id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 10,
+       "comment": ""
+      },
+      {
+       "name": "payment_id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": true,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 11,
+       "comment": ""
+      },
+      {
+       "name": "status",
+       "field": "",
+       "data_type": "smallint",
+       "nullable": true,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 12,
+       "comment": ""
+      },
+      {
+       "name": "sent_at",
+       "field": "",
+       "data_type": "timestamptz",
+       "nullable": false,
+       "default": "now()",
+       "generated": false,
+       "certain": true,
+       "line": 13,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "id"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 9
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "webhook_id"
+       ],
+       "to": {
+        "table": "webhooks",
+        "by_type": false,
+        "columns": [
+         "id"
+        ],
+        "on_delete": "cascade"
+       },
+       "condition": "",
+       "line": 10
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "payment_id"
+       ],
+       "to": {
+        "table": "payments",
+        "by_type": false,
+        "columns": [
+         "id"
+        ],
+        "on_delete": ""
+       },
+       "condition": "",
+       "line": 11
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "db/migrations/003_webhooks.sql",
+      "line": 8,
+      "what": ""
+     },
+     "changes": [],
+     "models": [],
+     "certain": true
+    },
+    {
+     "name": "webhooks",
+     "columns": [
+      {
+       "name": "id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": "gen_random_uuid()",
+       "generated": false,
+       "certain": true,
+       "line": 2,
+       "comment": ""
+      },
+      {
+       "name": "customer_id",
+       "field": "",
+       "data_type": "uuid",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 3,
+       "comment": ""
+      },
+      {
+       "name": "url",
+       "field": "",
+       "data_type": "text",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 4,
+       "comment": ""
+      },
+      {
+       "name": "secret",
+       "field": "",
+       "data_type": "text",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 5,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "id"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 2
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "customer_id"
+       ],
+       "to": {
+        "table": "customers",
+        "by_type": false,
+        "columns": [
+         "id"
+        ],
+        "on_delete": ""
+       },
+       "condition": "",
+       "line": 3
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "db/migrations/003_webhooks.sql",
+      "line": 1,
+      "what": ""
+     },
+     "changes": [],
+     "models": [],
+     "certain": true
+    }
+   ],
+   "enums": [
+    {
+     "name": "account_state",
+     "values": [
+      "open",
+      "frozen",
+      "closed"
+     ],
+     "place": {
+      "file": "db/migrations/001_accounts.sql",
+      "line": 1,
+      "what": ""
+     }
+    }
+   ],
+   "unread": []
+  },
+  {
+   "name": "reporting",
+   "source": "snapshot",
+   "tables": [
+    {
+     "name": "daily_totals",
+     "columns": [
+      {
+       "name": "day",
+       "field": "",
+       "data_type": "date",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 2,
+       "comment": ""
+      },
+      {
+       "name": "currency",
+       "field": "",
+       "data_type": "char(3)",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 3,
+       "comment": ""
+      },
+      {
+       "name": "amount",
+       "field": "",
+       "data_type": "bigint",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 4,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "day",
+        "currency"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 5
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "reporting/schema.sql",
+      "line": 1,
+      "what": ""
+     },
+     "changes": [],
+     "models": [],
+     "certain": true
+    },
+    {
+     "name": "export_runs",
+     "columns": [
+      {
+       "name": "id",
+       "field": "",
+       "data_type": "integer",
+       "nullable": null,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 9,
+       "comment": ""
+      },
+      {
+       "name": "day",
+       "field": "",
+       "data_type": "date",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 10,
+       "comment": ""
+      },
+      {
+       "name": "finished_at",
+       "field": "",
+       "data_type": "timestamp",
+       "nullable": true,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 11,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "id"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 9
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "day"
+       ],
+       "to": {
+        "table": "daily_totals",
+        "by_type": false,
+        "columns": [
+         "day"
+        ],
+        "on_delete": ""
+       },
+       "condition": "",
+       "guessed": true,
+       "line": 10
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "reporting/schema.sql",
+      "line": 8,
+      "what": ""
+     },
+     "changes": [],
+     "models": [],
+     "certain": true
+    }
+   ],
+   "enums": [],
+   "unread": []
+  },
+  {
+   "name": "risk",
+   "source": "model",
+   "tables": [
+    {
+     "name": "scores",
+     "columns": [
+      {
+       "name": "id",
+       "field": "",
+       "data_type": "Integer",
+       "nullable": false,
+       "default": null,
+       "generated": true,
+       "certain": true,
+       "line": 10,
+       "comment": ""
+      },
+      {
+       "name": "customer",
+       "field": "",
+       "data_type": "String(36)",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 11,
+       "comment": ""
+      },
+      {
+       "name": "value",
+       "field": "",
+       "data_type": "Integer",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 12,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "id"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 7
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "risk/models.py",
+      "line": 7,
+      "what": "Score"
+     },
+     "changes": [],
+     "models": [
+      {
+       "file": "risk/models.py",
+       "line": 7,
+       "what": "Score"
+      }
+     ],
+     "certain": true
+    },
+    {
+     "name": "signals",
+     "columns": [
+      {
+       "name": "id",
+       "field": "",
+       "data_type": "Integer",
+       "nullable": false,
+       "default": null,
+       "generated": true,
+       "certain": true,
+       "line": 18,
+       "comment": ""
+      },
+      {
+       "name": "score_id",
+       "field": "",
+       "data_type": "Integer",
+       "nullable": false,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 19,
+       "comment": ""
+      },
+      {
+       "name": "kind",
+       "field": "",
+       "data_type": "String(40)",
+       "nullable": true,
+       "default": null,
+       "generated": false,
+       "certain": true,
+       "line": 20,
+       "comment": ""
+      }
+     ],
+     "keys": [
+      {
+       "kind": "primary",
+       "name": "",
+       "columns": [
+        "id"
+       ],
+       "to": null,
+       "condition": "",
+       "line": 15
+      },
+      {
+       "kind": "foreign",
+       "name": "",
+       "columns": [
+        "score_id"
+       ],
+       "to": {
+        "table": "scores",
+        "by_type": false,
+        "columns": [
+         "id"
+        ],
+        "on_delete": ""
+       },
+       "condition": "",
+       "line": 15
+      }
+     ],
+     "comment": "",
+     "place": {
+      "file": "risk/models.py",
+      "line": 15,
+      "what": "Signal"
+     },
+     "changes": [],
+     "models": [
+      {
+       "file": "risk/models.py",
+       "line": 15,
+       "what": "Signal"
+      }
+     ],
+     "certain": true
+    }
+   ],
+   "enums": [],
+   "unread": []
+  }
+ ],
+ "uses": [
+  {
+   "table": "accounts",
+   "database": "migrations:db/migrations",
+   "writes": false,
+   "test": false,
+   "guessed": false,
+   "file": "payments/accounts.py",
+   "line": 3,
+   "by": "find_account"
+  },
+  {
+   "table": "accounts",
+   "database": "migrations:db/migrations",
+   "writes": true,
+   "test": false,
+   "guessed": false,
+   "file": "payments/accounts.py",
+   "line": 11,
+   "by": "open_account"
+  },
+  {
+   "table": "currencies",
+   "database": "migrations:db/migrations",
+   "writes": false,
+   "test": false,
+   "guessed": false,
+   "file": "payments/accounts.py",
+   "line": 18,
+   "by": "digits"
+  },
+  {
+   "table": "daily_totals",
+   "database": "snapshot:reporting",
+   "writes": false,
+   "test": false,
+   "guessed": false,
+   "file": "payments/statement.py",
+   "line": 25,
+   "by": "monthly"
+  },
+  {
+   "table": "ledger_entries",
+   "database": "migrations:db/migrations",
+   "writes": false,
+   "test": false,
+   "guessed": false,
+   "file": "payments/statement.py",
+   "line": 6,
+   "by": "statement"
+  },
+  {
+   "table": "ledger_entries",
+   "database": "migrations:db/migrations",
+   "writes": true,
+   "test": false,
+   "guessed": false,
+   "file": "payments/book.py",
+   "line": 19,
+   "by": "write_ledger"
+  },
+  {
+   "table": "payments",
+   "database": "migrations:db/migrations",
+   "writes": false,
+   "test": false,
+   "guessed": false,
+   "file": "payments/book.py",
+   "line": 25,
+   "by": "refund"
+  },
+  {
+   "table": "payments",
+   "database": "migrations:db/migrations",
+   "writes": false,
+   "test": false,
+   "guessed": false,
+   "file": "payments/statement.py",
+   "line": 6,
+   "by": "statement"
+  },
+  {
+   "table": "payments",
+   "database": "migrations:db/migrations",
+   "writes": false,
+   "test": true,
+   "guessed": false,
+   "file": "tests/test_book.py",
+   "line": 6,
+   "by": "test_a_payment_is_booked"
+  },
+  {
+   "table": "payments",
+   "database": "migrations:db/migrations",
+   "writes": true,
+   "test": false,
+   "guessed": false,
+   "file": "payments/book.py",
+   "line": 9,
+   "by": "book_payment"
+  },
+  {
+   "table": "refunds",
+   "database": "migrations:db/migrations",
+   "writes": true,
+   "test": false,
+   "guessed": false,
+   "file": "payments/book.py",
+   "line": 30,
+   "by": "refund"
+  },
+  {
+   "table": "scores",
+   "database": "models:risk",
+   "writes": false,
+   "test": false,
+   "guessed": false,
+   "file": "risk/models.py",
+   "line": 8,
+   "by": "Score"
+  },
+  {
+   "table": "scores",
+   "database": "models:risk",
+   "writes": true,
+   "test": false,
+   "guessed": false,
+   "file": "risk/models.py",
+   "line": 8,
+   "by": "Score"
+  },
+  {
+   "table": "signals",
+   "database": "models:risk",
+   "writes": false,
+   "test": false,
+   "guessed": false,
+   "file": "risk/models.py",
+   "line": 16,
+   "by": "Signal"
+  },
+  {
+   "table": "signals",
+   "database": "models:risk",
+   "writes": true,
+   "test": false,
+   "guessed": false,
+   "file": "risk/models.py",
+   "line": 16,
+   "by": "Signal"
+  },
+  {
+   "table": "webhook_deliveries",
+   "database": "migrations:db/migrations",
+   "writes": true,
+   "test": false,
+   "guessed": false,
+   "file": "payments/hooks.py",
+   "line": 10,
+   "by": "deliver"
+  },
+  {
+   "table": "webhooks",
+   "database": "migrations:db/migrations",
+   "writes": false,
+   "test": false,
+   "guessed": false,
+   "file": "payments/hooks.py",
+   "line": 6,
+   "by": "deliver"
+  }
+ ],
+ "fresh": true
+}

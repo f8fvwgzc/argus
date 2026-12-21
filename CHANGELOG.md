@@ -1,5 +1,128 @@
 # Changelog
 
+## v0.3.0 (2026-12-21)
+
+Argus can now notice when Codex adds a table or writes a function that the project has already,
+and the app shows the tables and a flame graph of a project. These notes are only counted as
+installed (`shadow`): nothing new is sent to the model unless you turn them on. The Reviewer
+agent does get the closest tables and functions there were for what a change adds. No saving of
+tokens is claimed for this version. On the 22 projects that were held back while the rules were
+written, the numbers are those of 0.2.0 with one call more found as certain: 881 of 1,138 calls
+are found, 696 of them as certain, and 2 lead to a wrong function.
+
+- **Fewer certain links where other code may run.** A function written more than once under one
+  name (Java and C# overloads, several `impl From` in Rust, `cfg` variants) is now a *maybe*, since
+  which one runs is not worked out. Inside Kotlin's `apply`, `with` and `run`, a bare name or `this`
+  is no longer taken for the enclosing class. In Python a function's `->` type is used only when its
+  decorators are known to keep the result, an assignment in `__init__` of another class wins over
+  the class's annotation, and a class with its own `__new__` gives no link. A type parameter of a Go
+  method's receiver hides a package type of the same name. A class that keeps an interface's default
+  method counts as an implementation, so a call behind an interface with two implementations is not
+  said to run one of them. A value of a class that can be made runs what that class has: a second
+  link to a subclass comes only from an interface or an abstract type, and a `super` call gets none.
+- **Rust calls through `super::`, a renamed re-export and `Deref` are linked again.** `super::` is a
+  module, not a base class. A name that a crate re-exports under another name (`pub use X as Y`)
+  and a method missing on a type with `Deref` are a *maybe* by name, as before 0.2.0, instead of
+  being counted as a call into a library.
+- **The calls of a large repository are worked out faster.** The resolver asks once what a type has
+  under a name. On the largest repository checked (Rust) it takes about 4 s instead of 11 s; the
+  links are the same byte for byte.
+- **Notes do not hold up a request.** The schema of a project and the comparison of functions, for
+  the notes about tables and code, are worked out beside the requests. A request takes what is
+  ready. One whose note may be sent waits for it at most 50 ms, as before. A request that brings an
+  edit, or ends with a message of the user, does not wait for the functions at all, as a copied
+  function is told only behind a later output. In a small made-up project, with `duplicate_notes`
+  on, the request that brought such an edit took a median of 57.7 ms longer than with it off; now
+  2.9 ms (8 runs each), and the note still goes out with the next request. A request whose note is
+  not sent (`shadow`, as installed) does not wait at all. So in `shadow` a new table or function is
+  counted when the work for the newest index is done: in a small project with the request after
+  the edit; in a project of 1,004 files whose index takes about 7 seconds after each edit, 5 to 12
+  requests later, or not before the conversation ends. The `shadow` counts are lower there than
+  what `on` would send. The detail of the counts says how long a request waited at most. A note
+  that is sent keeps its bytes as before.
+- **A note about tables names fewer of them.** An old table is only named when it has a word of the
+  new table's name, or a whole column of it that is not a key (`account_id`). A shared key alone
+  named tables that hold quite different things. In the migrations of a few real projects this
+  left out 20 of 55 tables, and 7 of 24 notes named none. The note stays in `shadow`.
+- **A new worktree inside a checkout does not hold up the first request.** That request goes
+  without a graph, and the requests after the worktree's first index have it. Before, it waited
+  for that index up to 10 seconds. A graph tool call still waits.
+- **Notes about code written twice say only what is so.** A function that an edit only exports,
+  renames or retypes is not new. When one change writes both functions, the note says that both are
+  new and does not tell Codex to keep either. Files of a worktree inside the checkout and files that
+  git ignores are not compared. Python services with their own `requirements.txt`, helpers for
+  tests, files whose first comment says they are generated or a copy, and functions of a Rust
+  program in `src/bin/` are left out or said to be apart. Code that differs only in nesting, in
+  which quote it uses or in its decorators is no longer "the same code". "Used by" also counts the
+  files that perhaps use it, and a type named with its package is the same type as without it.
+- **Notes stay as they were sent.** A note whose answer never ended, because the daemon stopped,
+  goes out again with the same bytes after the restart. A table whose name holds line breaks is
+  still one line of the note, also when the break is Unicode's line or paragraph separator, and a
+  file or function whose name holds such a break is left out of the map after a compaction. A
+  table of a second database is new even when the first one has a table of that name.
+- **Answers say why there is none.** `argus schema`, `argus same` and `argus ask` say when the
+  daemon cannot be reached from a sandbox (as when Codex runs them), and not that the folder has no
+  graph. A listed folder that was deleted or moved is said to be gone, in the app too. The text of
+  an older profile names the newer one that a message about speed gets instead. Rank and community
+  of a function that lost all its links go back to none.
+- **Find repeated code**: `argus same` lists functions of the changed files that are, word for word
+  or nearly, a function the repository has, with file, line and what differs. `argus same PATH` does it for
+  a file or a folder, `argus same --all` for the whole repository, and programs use
+  `POST /argus/api/same`. The answer says what was compared and how many pairs were left out for which
+  reason. No model is asked, and the command sends nothing to Codex. It finds copies; a function that
+  does the same in other words is not found, and neither is a short one in a project of a few functions.
+- **The Reviewer gets candidates for repeated code**: for each function and table that a change adds, the
+  three closest ones there were, with file and line. They are given to be judged and not as findings.
+  This makes the first message of a review longer, by at most 14 KB. Whether it leads to better
+  findings is not measured.
+- **Tables that exist already** (`table_notes`, "shadow" by default). When Codex has just added a
+  table, in a migration, a schema file or a model class of any stack Argus reads, Argus works out
+  which old tables are closest to it by the words of names and columns. With "Test" or "On" it names
+  them, with their columns and places, right behind the edit. At the first look at a file of the
+  database it names all tables. By default this is only counted and nothing is sent. The list is an
+  order and no verdict: it does not say that two tables hold the same.
+- **Code that exists already** (`duplicate_notes`, "shadow" by default). The same for a function that a
+  patch wrote a second time: both places, once the edit is done. A function that is moved in two
+  patches is not told, one that is only alike is counted and never sent. For this Argus reads the code
+  files of a project once after Codex's first patch there, beside the conversation, also while nothing
+  is sent: 13 seconds for 7,000 files on a busy Mac. "Off" stops that.
+- Both count what became of it, sent or not: whether the new table or function is gone by the last
+  request, whether it calls the old one, whether an old table was changed. That says what happened and
+  not why, and no effect is claimed yet. At most 220 tokens a note and three notes in a conversation.
+- **Tables and a flame graph in the app.** A project has two more tabs. **Tables** shows the databases
+  its files describe: the tables, one table with its columns, keys, classes and the code that reads and
+  writes it, and a diagram of the foreign keys, solid where declared and dashed where guessed. It shows what
+  the files say; it opens no database and changes nothing. **Flame graph** imports a profile you recorded
+  and shows where the time went, with zoom, search and the functions with the most own time. It does not
+  start a profiler, and it does not compare two runs. Both need an Argus of this version; with an older one
+  the page says so. New endpoint: `GET /argus/api/profiles/<id>/calls`.
+- The app's Savings page has the switches for "Where the time goes", "Tables that exist already" and "Code that
+  exists already" under Tests, each as soon as Argus sends its setting, with what was counted so far.
+- When a review is checked, the line about names that are not in the version under review now also
+  says how many names were not looked at, when a text has more than the 40 that are checked: under
+  the finding, under the verdict and in the total.
+- **A worktree has a graph of its own.** The files of a git worktree or a clone inside an indexed
+  checkout are no longer in the graph of that checkout, where every name was there twice. A Codex
+  session in it gets its own graph, as in any other repository. A submodule still belongs to the
+  checkout around it. In the proxy, the graph of a new worktree starts from a copy of the main
+  checkout's when fewer than a quarter of the files differ, and is the same as a first index. On the
+  source of Codex (7,903 files, 60 of them different) that took 12 to 14 seconds in place of 47 to
+  54, each measured three times on a Mac that was building other programs meanwhile. `argus index` in a
+  worktree reads every file the first time, as before.
+- **Go calls follow the imports.** With a `go.mod`, a call through a package of the same repository
+  is certain, and a call through a package of the standard library or of another repository
+  (`httptest.NewServer`) is no longer linked to a function of that name in your code. `replace`
+  with a folder, renamed, dot and blank imports are read; `go.work` is not, so a call into another
+  module of a Go workspace is a *maybe* (0.2.0 guessed it as certain). In one repository of 666
+  Go files 1,173 calls became certain and 253 wrong guesses went away; that was measured before
+  this work was joined with 0.2.0.
+- The type of a value that Go code names after a package (`store.Store`), and so a call on that
+  value, is looked up in the folder that `go.mod` gives the import, also through a `replace` line.
+  0.2.0 guessed that folder from the imports; it still does where no `go.mod` covers the file.
+  Every graph is read again once, because the rules changed.
+- `argus ask ... | head -1` ends quietly. Before, a command whose output was closed early ended with
+  an error message of Rust.
+
 ## v0.2.0 (2026-12-21)
 
 Argus can now say whether it saves on your own conversations, and can test two ideas that may

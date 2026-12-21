@@ -1,12 +1,14 @@
-//! Project view: what the project is, and its worktrees, branches and changes as text tabs. The
-//! three views share one [`ProjectData`] (the project's detail and commits); they are created
-//! lazily and kept, like the shell keeps sections.
+//! Project view: what the project is, and its worktrees, branches, changes, tables and flame graphs as text
+//! tabs. The views are created lazily and kept, like the shell keeps sections. The first three share one
+//! [`ProjectData`] (the project's detail and commits); the other two ask for their own data and take the
+//! whole width ([`ProjectTab::is_wide`]).
 
 use std::path::PathBuf;
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AnyView, AppContext as _, ClipboardItem, Context, Entity, IntoElement, ParentElement as _, Render,
+    AnyElement, AnyView, App, AppContext as _, ClipboardItem, Context, Entity, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -14,7 +16,7 @@ use gpui_component::{h_flex, v_flex};
 
 use super::data::ProjectData;
 use super::style;
-use super::{BranchesView, ReviewView, WorktreesView, selftest};
+use super::{BranchesView, ProfilesView, ReviewView, TablesView, WorktreesView, selftest};
 use crate::api::OLDER_ENGINE;
 use crate::api::projects::{Project, session_status};
 use crate::log::info;
@@ -29,6 +31,10 @@ pub struct ProjectView {
     worktrees: Option<Entity<WorktreesView>>,
     branches: Option<Entity<BranchesView>>,
     review: Option<Entity<ReviewView>>,
+    tables: Option<Entity<TablesView>>,
+    profiles: Option<Entity<ProfilesView>>,
+    /// The tab that was drawn last.
+    shown: Option<ProjectTab>,
     _selftest: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -53,6 +59,9 @@ impl ProjectView {
             worktrees: None,
             branches: None,
             review: None,
+            tables: None,
+            profiles: None,
+            shown: None,
             _selftest: tour,
             _subscriptions: subscriptions,
         }
@@ -92,8 +101,20 @@ impl ProjectView {
         })
     }
 
-    fn tab_view(&mut self, tab: ProjectTab, cx: &mut Context<Self>) -> AnyView {
+    /// Reads a wide view's data again: it is shown after another one, or the user asks.
+    fn reload_wide(&self, tab: ProjectTab, cx: &mut App) {
+        match (tab, &self.tables, &self.profiles) {
+            (ProjectTab::Tables, Some(view), _) => view.update(cx, |v, cx| v.reload(cx)),
+            (ProjectTab::Flame, _, Some(view)) => view.update(cx, |v, cx| v.reload(cx)),
+            _ => {}
+        }
+    }
+
+    fn tab_view(&mut self, tab: ProjectTab, window: &mut Window, cx: &mut Context<Self>) -> AnyView {
         let (state, data) = (self.state.clone(), self.data.clone());
+        if self.shown.replace(tab) != Some(tab) {
+            self.reload_wide(tab, cx);
+        }
         match tab {
             ProjectTab::Worktrees => self
                 .worktrees
@@ -108,6 +129,16 @@ impl ProjectView {
             ProjectTab::Review => self
                 .review
                 .get_or_insert_with(|| cx.new(|cx| ReviewView::new(state, data, cx)))
+                .clone()
+                .into(),
+            ProjectTab::Tables => self
+                .tables
+                .get_or_insert_with(|| cx.new(|cx| TablesView::new(state, window, cx)))
+                .clone()
+                .into(),
+            ProjectTab::Flame => self
+                .profiles
+                .get_or_insert_with(|| cx.new(|cx| ProfilesView::new(state, window, cx)))
                 .clone()
                 .into(),
         }
@@ -126,11 +157,18 @@ impl ProjectView {
             lead.push(style::status_word("project-waiting", session_status::WAITING, &p));
         }
 
-        let refresh = self.data.clone();
+        let refresh = cx.weak_entity();
         let mut actions = vec![parts::refresh_button(
             "project-refresh",
             data.detail.loading,
-            move |_, _, cx| refresh.update(cx, |d, cx| d.reload(cx)),
+            move |_, _, cx| {
+                refresh
+                    .update(cx, |this, cx| {
+                        this.data.update(cx, |d, cx| d.reload(cx));
+                        this.reload_wide(this.state.read(cx).place.project_tab, cx);
+                    })
+                    .ok();
+            },
         )];
         if !project.missing {
             let root = project.root.clone();
@@ -228,7 +266,7 @@ fn missing_banner(project: &Project, p: &Palette) -> AnyElement {
 }
 
 impl Render for ProjectView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let (project, supported, tab, error) = {
             let state = self.state.read(cx);
@@ -250,7 +288,7 @@ impl Render for ProjectView {
             return parts::empty_card(icons::folder(), "Pick a project", detail, None, &p);
         };
         let header = self.header(&project, cx);
-        let body = self.tab_view(tab, cx);
+        let body = self.tab_view(tab, window, cx);
         v_flex()
             .size_full()
             .child(header)
@@ -259,7 +297,8 @@ impl Render for ProjectView {
                     .flex_1()
                     .min_h_0()
                     .bg(p.surface)
-                    .px(theme::XXL)
+                    // A wide view has its scroll bar in the margin, so it keeps the margin itself.
+                    .when(!tab.is_wide(), |s| s.px(theme::XXL))
                     .pt(theme::LG)
                     .child(body),
             )

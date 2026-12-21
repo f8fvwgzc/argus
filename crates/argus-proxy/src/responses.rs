@@ -14,6 +14,7 @@
 //! never change, so the same request always gives the same bytes.
 
 use crate::command::{is_read_only, normalise, patch_paths, purpose, script_edits, script_plan, Purpose, ScriptPlan};
+use crate::notes::behind::Edit;
 use crate::notes::{self, Did, NewOutput, Step};
 use crate::rules::{Mode, RuleId};
 use crate::session::{
@@ -678,9 +679,10 @@ fn rejoin(head: &str, lines: &[(String, Option<ExecLine>)], new: &[Option<String
     out
 }
 
-/// The extra item that carries graph context, right after the user's message.
-fn context_item(text: &str) -> Value {
-    json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] })
+/// The extra item that carries graph context, right after the user's message
+/// or, with the role `developer`, after a tool output.
+fn context_item(role: &str, text: &str) -> Value {
+    json!({ "type": "message", "role": role, "content": [{ "type": "input_text", "text": text }] })
 }
 
 /// The status part a code-mode script's result starts with
@@ -745,6 +747,14 @@ pub fn opening(body: &Value) -> (usize, usize) {
 fn history_notice(text: &str) -> bool {
     let lower = text.trim_start().to_ascii_lowercase();
     HISTORY_STARTS.iter().any(|start| lower.starts_with(start))
+}
+
+/// The output of a tool call.
+fn is_output(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("function_call_output" | "custom_tool_call_output" | "local_shell_call_output")
+    )
 }
 
 /// True for an item that only a turn the model already answered leaves in a
@@ -857,6 +867,12 @@ fn file_tool(name: &str) -> bool {
     FILE.is_match(name)
 }
 
+/// The patch among the arguments of an `apply_patch` call.
+fn patch_of(arguments: &Value) -> Option<&str> {
+    let patch = arguments.get("input").or_else(|| arguments.get("patch"));
+    patch.and_then(Value::as_str)
+}
+
 /// The tool calls of a request, in order.
 fn history(items: &[Value]) -> Vec<Call> {
     let mut calls = Vec::new();
@@ -885,11 +901,7 @@ fn history(items: &[Value]) -> Vec<Call> {
                         None => CallKind::Tool(name.to_string()),
                     }
                 } else if name == "apply_patch" {
-                    let patch = args
-                        .as_ref()
-                        .and_then(|a| a.get("input").or_else(|| a.get("patch")))
-                        .and_then(Value::as_str)
-                        .unwrap_or(raw);
+                    let patch = args.as_ref().and_then(patch_of).unwrap_or(raw);
                     CallKind::Patch(patch_paths(patch))
                 } else {
                     CallKind::Tool(name.to_string())
@@ -994,6 +1006,39 @@ fn steps(calls: &[Call], items: &[Value], from: usize) -> Vec<Step> {
                 CallKind::Tool(name) if is_own_tool(name) && name.ends_with("search_code_context") => Did::GraphSearch,
                 CallKind::Tool(_) => Did::Other,
             },
+        })
+        .collect()
+}
+
+/// Those of `calls` that may have changed files and whose output `is_new`: what
+/// they wrote, as the model wrote it.
+fn edits(calls: &[Call], items: &[Value], is_new: impl Fn(usize) -> bool) -> Vec<Edit> {
+    let outputs = items
+        .iter()
+        .enumerate()
+        .filter(|(at, item)| is_output(item) && is_new(*at));
+    let new: HashSet<&str> = outputs
+        .filter_map(|(_, item)| item.get("call_id").and_then(Value::as_str))
+        .collect();
+    let text = |call: &Call, key: &str| {
+        items[call.at]
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    calls
+        .iter()
+        .filter(|call| call.edit && new.contains(call.call_id.as_str()))
+        .map(|call| match &call.kind {
+            CallKind::Shell(ran) => Edit::new(&ran.command, ran.workdir.as_deref()),
+            CallKind::Script { .. } => Edit::new(&text(call, "input"), None),
+            CallKind::Patch(_) | CallKind::Tool(_) => {
+                let arguments = text(call, "arguments");
+                let patch = serde_json::from_str::<Value>(&arguments).ok();
+                let patch = patch.as_ref().and_then(patch_of).map(str::to_string);
+                Edit::new(&patch.unwrap_or(arguments + &text(call, "input")), None)
+            }
         })
         .collect()
 }
@@ -1789,6 +1834,12 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
     let unanswered = items.iter().rposition(of_an_earlier_turn).map_or(0, |last| last + 1);
     let previous = session.previous_client_hashes();
     let previous_len = session.previous_len();
+    let is_new = |at: usize| !previous.contains(&client[at]);
+    noted.edits = edits(&calls, items, is_new);
+    noted.last_output = unanswered
+        .checked_sub(1)
+        .filter(|last| is_output(&items[*last]) && is_new(*last))
+        .filter(|last| !items[*last..].iter().any(|item| typed_text(item).is_some()));
     let mut new_outputs: Vec<OutputFact> = Vec::new();
     // Where the client rewrote its history since the previous request (a
     // compaction, an edit, a rollback): packs of messages at or after it are
@@ -1933,7 +1984,7 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                 }
                 match context {
                     Some(context) => {
-                        let added = context_item(&context);
+                        let added = context_item("user", &context);
                         forwarded.push(hash_of(&[&item, &added]));
                         out.push(item);
                         out.push(added);
@@ -1957,8 +2008,8 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
         // A note stands behind its item, and behind the item's pack.
         let at = forwarded.len() - 1;
         let place = (at, prefixes[at]);
-        if let Some(text) = known.session.note_behind(&mut noted, place, &out, graph, opts) {
-            let added = context_item(&text);
+        if let Some(note) = known.session.note_behind(&mut noted, place, &out, graph, opts) {
+            let added = context_item(note.role(), &note.text);
             forwarded[at] = hash_of(&[&Value::from(forwarded[at]), &added]);
             out.push(added);
             seen.contexts_present += 1;

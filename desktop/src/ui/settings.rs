@@ -39,7 +39,7 @@ use crate::api::models::{Settings, SettingsPatch, Status};
 use crate::api::{self, DEFAULT_DAEMON};
 use crate::cli::{self, CliError, CodexStatus, DaemonAction, DaemonLogs, DaemonStatus, UpdateApply, UpdateCheck};
 use crate::log::info;
-use crate::state::{AppState, Connection, SettingsPage};
+use crate::state::{AppState, Connection, Section, SettingsPage};
 use crate::theme::{self, Appearance, Palette};
 use crate::ui::icons;
 use crate::ui::parts::{self, SidebarRow};
@@ -66,6 +66,10 @@ pub const AUTO_INDEX_LABEL: &str = "Index a git repository the first time the ag
 /// Label of the budget row, verbatim.
 pub const BUDGET_LABEL: &str =
     "Tokens of graph context in one request at most (every pack is re-sent on every later request):";
+/// The row that leads to the tests and notes, which are set where their counts are.
+pub const TESTS_LABEL: &str = "Tests and notes";
+pub const TESTS_HELP: &str = "The map after a compaction, where the time goes, tables and code that exist already: each \
+                              is off, measured, tested or on.";
 /// Label of the router row, verbatim.
 pub const ROUTER_LABEL: &str = "Lower the reasoning effort when the router recommends it:";
 /// Lines of the proxy log shown.
@@ -1523,6 +1527,12 @@ impl SettingsView {
                     .on_click(cx.listener(|this, _, window, cx| this.save_budget(window, cx))),
             )
             .into_any_element();
+        let tests = Button::new("settings-tests")
+            .label("Open Savings")
+            .small()
+            .rounded(theme::RADIUS_BUTTON)
+            .on_click(|_, _, cx| crate::app::open_section(Section::Savings, cx))
+            .into_any_element();
         let router_select = RadioGroup::vertical("settings-router-apply")
             .selected_index(router)
             .disabled(disabled)
@@ -1533,6 +1543,7 @@ impl SettingsView {
             setting_row(SHORTEN_LABEL, None, shorten, &p),
             setting_row(AUTO_INDEX_LABEL, None, auto, &p),
             setting_row(BUDGET_LABEL, None, budget, &p),
+            setting_row(TESTS_LABEL, Some(TESTS_HELP.into()), tests, &p),
             v_flex()
                 .gap(theme::SM)
                 .child(div().child(ROUTER_LABEL))

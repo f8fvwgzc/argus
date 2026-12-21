@@ -1,19 +1,13 @@
-//! Which folder of the repository an import path of Go stands for.
+//! Which folder of the repository an import path of Go stands for, in files that no
+//! `go.mod` covers ([`crate::go`] reads it where there is one).
 //!
-//! `go.mod` is not read, so where a module starts is told by the imports: the path
-//! that most of them have in front of a folder that is there is the one of the
-//! module. A package of a library can be called like a folder (`redis`), and must
-//! not be taken for it.
+//! Where a module starts is then told by the imports: the path that most of them
+//! have in front of a folder that is there is the one of the module. A package of a
+//! library can be called like a folder (`redis`), and must not be taken for it.
 
-use crate::types::Package;
+use crate::go::Package;
+use argus_core::go::is_standard;
 use std::collections::{BTreeMap, BTreeSet};
-
-/// The first parts of the paths of the standard library, which has no host in front.
-const STANDARD: &str = "
-    archive bufio builtin bytes cmp compress container context crypto database debug embed encoding errors expvar
-    flag fmt go hash html image index internal io iter log maps math mime net os path plugin reflect regexp runtime
-    slices sort strconv strings structs sync syscall testing text time unicode unique unsafe weak
-";
 
 /// Imports that end in folders of the repository, of which each alone can be chance.
 const ENOUGH: usize = 2;
@@ -56,10 +50,6 @@ fn is_in(path: &str, folder: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-fn is_standard(path: &str) -> bool {
-    STANDARD.split_whitespace().any(|name| name == first(path))
-}
-
 impl<'a> Modules<'a> {
     pub fn new(all: &BTreeSet<&'a str>, imported: &BTreeSet<&'a str>) -> Modules<'a> {
         let mut folders: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
@@ -97,16 +87,8 @@ impl<'a> Modules<'a> {
         }
     }
 
-    /// The one folder that is called `name`, for a file whose imports are not read.
-    pub fn called(&self, name: &str) -> Package<'a> {
-        match self.folders.get(name).map(Vec::as_slice) {
-            Some([only]) => Package::In(only, false),
-            _ => Package::Unclear,
-        }
-    }
-
     /// The folder an import path stands for, and whether that is sure.
-    pub fn folder(&self, path: &str) -> Package<'a> {
+    pub fn folder(&self, path: &'a str) -> Package<'a> {
         if is_standard(path) {
             return Package::Outside;
         }
@@ -117,7 +99,10 @@ impl<'a> Modules<'a> {
             let folder = parts.collect::<Vec<_>>().join("/");
             let mut called = self.folders.get(last(&folder)).into_iter().flatten();
             return match called.find(|f| **f == folder) {
-                Some(folder) => Package::In(folder, true),
+                Some(folder) => Package::Folder {
+                    path: folder,
+                    sure: true,
+                },
                 None => Package::Outside,
             };
         }
@@ -130,11 +115,15 @@ impl<'a> Modules<'a> {
         near.retain(|(parts, _)| Some(*parts) == most);
         match near.as_slice() {
             // Files at the top of the repository: their package can have any name.
-            [] if self.paths.is_empty() && self.folders.contains_key("") => Package::Unclear,
+            [] if self.paths.is_empty() && self.folders.contains_key("") => Package::Unknown(path),
             [] => Package::Outside,
             // More than one part in common is hardly chance.
-            [(parts, folder)] => Package::In(folder, *parts >= ENOUGH),
-            _ => Package::Unclear,
+            [(parts, folder)] if *parts >= ENOUGH => Package::Folder {
+                path: folder,
+                sure: true,
+            },
+            [(_, folder)] => Package::Guessed(folder),
+            _ => Package::Unknown(path),
         }
     }
 }
@@ -157,9 +146,21 @@ mod tests {
             "net/http",
         ];
         let m = modules(&folders, &imported);
-        assert_eq!(m.folder("example.com/shop/store"), Package::In("store", true));
-        assert_eq!(m.folder("example.com/shop/web/api"), Package::In("web/api", true));
-        assert_eq!(m.folder("example.com/shop"), Package::In("", true));
+        assert_eq!(
+            m.folder("example.com/shop/store"),
+            Package::Folder {
+                path: "store",
+                sure: true
+            }
+        );
+        assert_eq!(
+            m.folder("example.com/shop/web/api"),
+            Package::Folder {
+                path: "web/api",
+                sure: true
+            }
+        );
+        assert_eq!(m.folder("example.com/shop"), Package::Folder { path: "", sure: true });
         // It is called like a folder, and is not one.
         assert_eq!(m.folder("github.com/go-redis/redis"), Package::Outside);
         assert_eq!(m.folder("example.com/shop/missing"), Package::Outside);
@@ -171,8 +172,20 @@ mod tests {
     fn a_module_can_be_in_a_folder_of_the_repository() {
         let folders = ["backend", "backend/store", "backend/web"];
         let m = modules(&folders, &["shop/store", "shop/web"]);
-        assert_eq!(m.folder("shop/web"), Package::In("backend/web", true));
-        assert_eq!(m.folder("shop"), Package::In("backend", true));
+        assert_eq!(
+            m.folder("shop/web"),
+            Package::Folder {
+                path: "backend/web",
+                sure: true
+            }
+        );
+        assert_eq!(
+            m.folder("shop"),
+            Package::Folder {
+                path: "backend",
+                sure: true
+            }
+        );
     }
 
     #[test]
@@ -186,11 +199,20 @@ mod tests {
     #[test]
     fn one_import_alone_is_a_guess() {
         let m = modules(&["pkg/redis"], &["github.com/go-redis/redis"]);
-        assert_eq!(m.folder("github.com/go-redis/redis"), Package::In("pkg/redis", false));
+        assert_eq!(m.folder("github.com/go-redis/redis"), Package::Guessed("pkg/redis"));
         let two = modules(&["a/redis", "b/redis"], &["github.com/go-redis/redis"]);
-        assert_eq!(two.folder("github.com/go-redis/redis"), Package::Unclear);
+        assert_eq!(
+            two.folder("github.com/go-redis/redis"),
+            Package::Unknown("github.com/go-redis/redis")
+        );
         // As with one folder of two parts, which is hardly chance.
         let m = modules(&["pkg/store"], &["example.com/shop/pkg/store"]);
-        assert_eq!(m.folder("example.com/shop/pkg/store"), Package::In("pkg/store", true));
+        assert_eq!(
+            m.folder("example.com/shop/pkg/store"),
+            Package::Folder {
+                path: "pkg/store",
+                sure: true
+            }
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! What the tests share: git repositories, a stand-in for the provider, a
 //! `gh` that answers from files, and a daemon's side of the agent.
 
-use crate::{Call, Host, ProjectInfo, Reviewer};
+use crate::{Call, ChangedFile, Host, Nearby, ProjectInfo, Reviewer};
 use anyhow::{bail, Result};
 use argus_providers::Providers;
 use argus_store::{GraphStore, Store};
@@ -381,6 +381,7 @@ impl Drop for Slot {
 }
 
 type Graph = Box<dyn Fn(&Path, &str, &Value) -> Result<String> + Send + Sync>;
+type Near = Box<dyn Fn(&[ChangedFile]) -> Result<Vec<Nearby>> + Send + Sync>;
 
 /// The daemon's side: a real database, projects and graphs from the test.
 pub(crate) struct Home {
@@ -392,6 +393,7 @@ pub(crate) struct Home {
     providers: Providers,
     projects: Vec<ProjectInfo>,
     graph: Graph,
+    nearby: Near,
     roots: Vec<PathBuf>,
     gh: Option<PathBuf>,
     /// Calls of graph tools, without those that only look something up.
@@ -437,6 +439,10 @@ impl Host for Home {
         self.roots.clone()
     }
 
+    fn nearby(&self, _: &Path, files: &[ChangedFile]) -> Result<Vec<Nearby>> {
+        (self.nearby)(files)
+    }
+
     fn gh(&self) -> Option<PathBuf> {
         self.gh.clone()
     }
@@ -467,6 +473,7 @@ pub(crate) struct Lab {
 pub(crate) struct Setup {
     pub projects: Vec<ProjectInfo>,
     pub graph: Graph,
+    pub nearby: Near,
     pub roots: Vec<PathBuf>,
     pub gh: Option<PathBuf>,
 }
@@ -477,6 +484,7 @@ impl Setup {
         Setup {
             projects: vec![project_at("p", root)],
             graph: Box::new(|_, _, _| bail!("no graph")),
+            nearby: Box::new(|_| Ok(Vec::new())),
             roots: Vec::new(),
             gh: None,
         }
@@ -493,6 +501,7 @@ impl Setup {
             data,
             projects: self.projects,
             graph: self.graph,
+            nearby: self.nearby,
             roots: self.roots,
             gh: self.gh,
             retained: Mutex::new(Vec::new()),

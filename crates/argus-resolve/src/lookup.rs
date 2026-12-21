@@ -7,6 +7,7 @@
 //! left unresolved, and none means the name lives outside the repository.
 
 use crate::edges::Prov;
+use crate::go::Packages;
 use crate::imports::{Imports, Slot};
 use crate::symbols::{one, Index, Lang, Want};
 use crate::types::{Meant, Types};
@@ -82,6 +83,7 @@ pub(crate) struct Resolver<'r, 'a> {
     pub bases: &'r HashMap<&'a str, Vec<(&'a str, i64)>>,
     pub meanings: &'r Meanings<'a>,
     pub types: &'r Types<'r, 'a>,
+    pub packages: &'r Packages<'a>,
 }
 
 impl<'a> Resolver<'_, 'a> {
@@ -272,8 +274,8 @@ impl<'a> Resolver<'_, 'a> {
         }
     }
 
-    /// `receiver.name` used in `file`, where the receiver is an imported module
-    /// (`util.slugify`) or names an imported or same-file class (`Repo().save`,
+    /// `receiver.name` used at `at`, where the receiver is an imported module
+    /// (`util.slugify`), a package of Go or names an imported or same-file class (`Repo().save`,
     /// `Repo.save`). A receiver that is bound by an import is resolved through
     /// that import or not at all.
     pub fn on_receiver(
@@ -308,6 +310,9 @@ impl<'a> Resolver<'_, 'a> {
                 .exported(self.ix, target, name, name, in_module)
                 .map(|s| (s, self.imports.prov(file, receiver)));
         }
+        if let Some(found) = self.in_go_package(at, receiver, name, in_module) {
+            return Some(found);
+        }
         let mut class_name = receiver.trim_end_matches("()");
         // PowerShell's `[Cart]::Round()` names the class `Cart`.
         if self.ix.lang(file) == Lang::Other {
@@ -325,6 +330,11 @@ impl<'a> Resolver<'_, 'a> {
             None if meant == bound::IMPORT => return None,
             None => self.ix.one_in_file(file, class_name, Want::Class)?,
         };
+        // What `Order()` makes in Python is what `__new__` gives, which can be another class.
+        let made_by = format!("{}.__new__", class.qualified_name);
+        if receiver.ends_with("()") && self.ix.member(&class.file_path, &made_by, Want::Member).is_some() {
+            return None;
+        }
         let member = format!("{}.{}", class.qualified_name, name);
         self.ix
             .member(&class.file_path, &member, in_class)
@@ -343,7 +353,8 @@ impl<'a> Resolver<'_, 'a> {
     ///   thing is the usual lone candidate when the real thing is a library.
     /// * a symbol of `file` itself, when the scopes around a bare name do not
     ///   reach it or bind the name to what an import brings in;
-    /// * in Go, a symbol of another package, when the name is a bare one.
+    /// * in Go, a symbol of another package than the one in front of the name; a
+    ///   bare name is one of the own package, or of one that is imported with a dot.
     pub fn anywhere(
         &self,
         user: &SymbolRec,
@@ -354,17 +365,21 @@ impl<'a> Resolver<'_, 'a> {
     ) -> Found<'a> {
         let file = at.file;
         let elsewhere = receiver.is_empty() && matches!(self.meanings.of(at, name), bound::IMPORT | bound::NONE);
-        if self.leaves_repository(file, receiver, name) {
+        if self.leaves_repository(at, receiver, name) {
             return Found::External;
         }
         let from = self.ix.family(file);
-        let go = receiver.is_empty() && self.ix.lang_name(file) == lang::GO;
+        let go = self.ix.lang_name(file) == lang::GO;
         let reachable = |s: &&'a SymbolRec| {
             let to = self.ix.family(&s.file_path);
             (from.is_empty() || to.is_empty() || from == to)
                 && (user.is_test || !s.is_test)
                 && !(elsewhere && s.file_path == file)
-                && (!go || self.imports.go_reaches(file, &s.file_path))
+                && (!go
+                    || match receiver {
+                        "" => self.packages.reaches(file, &s.file_path),
+                        _ => self.go_package_reaches(at, receiver, &s.file_path),
+                    })
         };
         let mut found = self.ix.named_iter(name, want).filter(reachable);
         match (found.next(), found.next()) {

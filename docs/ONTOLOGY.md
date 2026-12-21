@@ -59,11 +59,16 @@ answer says so. This is no promise for the whole answer: what was begun is finis
 that is being indexed or brought up to date is waited for first, for up to five seconds.
 
 A graph belongs to one checkout. A git worktree or a clone inside an indexed checkout is another
-one: Argus says that it has no graph of it, and does not answer from the folder around it. A
-submodule is a part of the checkout around it. An indexed folder that only holds repositories has
-one graph of all of them. Keep worktrees in a folder that git ignores or whose name starts with a
-dot: in any other folder their files are in the graph of the checkout around them too, and every
-name is then there twice.
+one: its files are not in the graph around it, wherever the folder is, and Argus does not answer
+for it from there. `argus ask` says that it has no graph of it until there is one. When Codex
+works in it, it gets a graph of its own, like any repository Codex works in (`auto_index`). A
+submodule is a part of the checkout around it. An indexed folder that is no checkout itself and
+only holds repositories has one graph of all of them.
+
+The graph of a new worktree starts from a copy of the main checkout's when that one is ready and
+fewer than a quarter of the files differ. Then only the files that differ are read, and the graph is
+the same as one that was made from nothing. Remembered facts, pages and commits are not copied. This
+is what the proxy does; `argus index` in a worktree always reads every file the first time.
 
 ## The tables of the database
 
@@ -131,6 +136,91 @@ it, and the code that reads and writes it.
 
 The command asks the running Argus first and else reads the repository's own graph, as `argus ask` does.
 For programs: `POST /argus/api/schema` with `{"repo": "/path/to/shop"}`.
+
+## Code that exists already
+
+`argus same` lists functions whose body is, word for word or nearly, that of another function of the
+repository. Somebody who does not know the code, person or model, writes such a function again:
+
+```bash
+argus same                     # the functions of the files that differ from the last commit
+argus same src/export.ts       # those of a file or a folder
+argus same --all               # all functions of the repository, each with every other
+argus same --json              # the same as JSON
+```
+
+```
+ticket_text (shop/tickets.py:2-7) is nearly the same as, likeness 0.85, shelf_label (shop/labels.py:2-7), used by 1 other file
+    they differ in: `" - "` / `" / "`
+
+1 pair found. Compared: 1 function in 1 file changed since the last commit, with 121 functions of the other files in the same language.
+Functions not compared: 2 too short to compare, 4 in tests.
+```
+
+There are two levels:
+
+| Level | What it means |
+|---|---|
+| **has the same code as** | Word for word the same, with the same literals, nested the same way and with the same decorators. Only the names of variables and parameters may differ |
+| **is nearly the same as** | A likeness of 0.60 to 0.94. What differs stands under it: the first three places, the number of the others, and the types that only one of the two signatures has |
+
+- **How it is measured.** A function is read as a row of words. What it calls its own variables does
+  not count. Two things are compared: runs of three words, and the names from outside and literals it
+  uses. What few functions of the repository have counts more than what many have. Both must reach
+  0.60, the shared names and literals must be rare enough together, and at under 60 words one of the two
+  may call nothing that the other does not. From 30 words on, 0.90 of the runs of words is enough. So in a
+  project of a few functions, where no word is rare, a copy of under 30 words is not found.
+- **What is not compared:** functions under 14 words, tests and helpers for tests (`testing/`,
+  `test-utils/`, `cypress/`, `*.mock.*`), generated files (also those whose first comment says so),
+  copied libraries, examples, build scripts, migrations, code in a `legacy` folder, functions inside another
+  one, code that is only there under a condition (`#[cfg]`), and functions whose name a framework, a trait or
+  a base class gives. Files that git ignores and the files of a worktree or a clone inside the checkout are no
+  part of it either.
+- **Which pairs are not listed although they look alike:** two in the same file; the same file in two copies of
+  a folder; the same method of two classes with one base; a pair where a comment says that it is a copy;
+  a pair where the first comment of a file says that it is a copy (a licence that speaks of copies does not count);
+  two packages of which the new one's does not depend on the other (a folder with its own `requirements.txt`,
+  `pyproject.toml` or `package.json` is a package); two methods that each use an object of their
+  own type; two that call different functions of one name; two that each have a type of their own in the
+  signature, or each render a component of their own. The answer gives the number for each reason.
+- When three or more functions of a file have the same code as those of one other file, they are one line.
+- "Used by 3 other files" counts uses that are certain; "perhaps by 2 more" counts files whose use was
+  found by the name alone. When the new place cannot use the old function as it is, the line says why:
+  it is private to its file or folder, a method that needs an object, in a program of its own
+  (`src/bin/`), or in another package. That a Rust module in between is private is not seen.
+- **This finds copies.** A function that does the same in other words is not found. And that two functions are
+  alike does not say that one of them is too many: they can be meant to change apart.
+- **How much it misses.** Most of it. Of 43 repeats in pairs that were not chosen by this rule it found 8. No
+  pair listed does not mean that there is none.
+- **How often it is right.** Pairs from fifteen repositories were read by hand:
+
+  | | Pairs | The same thing again | Should share a part | Only look alike |
+  |---|---|---|---|---|
+  | has the same code as | 89 | 73 | 9 | 7 |
+  | is nearly the same as | 101 | 49 | 38 | 14 |
+
+  The bars were set while reading a part of these pairs, so expect somewhat less on other code. All of them are
+  Rust, Python, TypeScript and JavaScript. Go, Java, Kotlin, C#, Ruby, PHP, Swift, C and Scala are tested with one
+  written example each, and the other languages are only read.
+
+The functions are read from the files as they are now; which files there are, and who uses what, comes
+from the graph. Nothing new is stored in it. The daemon keeps the functions of the last four repositories
+in memory, so the first question after a start reads all files and the next ones only what has changed.
+On a busy Mac the first one took 13 seconds for 7,000 code files and 4 for 2,200. After that one file takes about
+10 and 3 milliseconds, the slowest of 200 took 90. Reading a file that has changed comes on top: 3 milliseconds
+for most, over 100 for one of 150 KB. More than 30,000 files are refused.
+
+The command asks the running Argus first and else reads the repository's own graph. For programs:
+`POST /argus/api/same` with `{"repo": "/path/to/shop", "asked": "changed"}`, `"all"` or `{"under": "src/export.ts"}`.
+While the functions are read for the first time the answer has `"why": "reading"`: ask again.
+
+**While Codex works**, Argus can say so right after Codex wrote a function a second time: the setting
+`duplicate_notes`, which only counts as installed ([PROXY.md](PROXY.md#what-the-project-has-already)).
+
+**In a review**, the Reviewer gets candidates with its first message: for each function that the change adds the
+three closest ones there were, and for each new table the closest tables, with file and line. There is always
+a closest one, so the text says that these are no findings and that most of them do something else. Only what
+stands in the version under review too is named.
 
 ## How sure an answer is
 
@@ -237,7 +327,9 @@ reviews, so you can see how often it happens.
 
 This is **for you, not for the model**. Nothing is sent back to it, and no finding is dropped
 or changed. "Not found" can have a good reason: a finding may say that something is missing. At
-most 40 names are checked per text, and six seconds per turn are spent on it.
+most 40 names are checked per text, and six seconds per turn are spent on it. When a text has
+more than 40, the line says how many nobody looked at, and so do the numbers under the verdict and
+the total over all reviews. Reviews from before this version do not say it.
 
 ## Limits, with the numbers
 
@@ -271,13 +363,25 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   when a type was found only by its name. Behind an interface with one implementation, the call
   leads to the method of the interface, and as a *maybe* to the one that runs.
   On 22 projects that were not looked at while the rules were written (1,138 calls listed by reading
-  their code), 881 calls are found, 695 of them as certain; 2 lead to a wrong function, and 36 of 390
-  calls into a library are linked to a function of the repository all the same.
+  their code), 881 calls are found, 696 of them as certain; 2 lead to a wrong function, and 36 of 390
+  calls into a library are linked to a function of the repository all the same (0.3.0).
   Not followed: a type that only the compiler works out (the element of a list in a loop,
   `if let Some(found)`, a lambda's parameter), what a library's function returns, reflection,
   generated code (Lombok, macros), and a dependency container that picks one of two
-  implementations. In Rust a type that another module hands on (`pub use`) is a *maybe*; in Go
-  the module's path is worked out from the imports, since `go.mod` is not read.
+  implementations. In Python and TypeScript a call on an object whose class lacks the method
+  is left out, also where an attribute holds a function (a field `ops: Ops` set to functions):
+  the old guess by name was sometimes right there. In Rust a type that another module hands on
+  (`pub use X as Y`) and a method reached through `Deref` are a *maybe* by name. A function written
+  more than once under one name (overloads, several `impl From`, `cfg` variants) is a *maybe*,
+  since which one runs is not worked out. Inside Kotlin's `apply`, `with` and `run`, a bare name
+  or `this` gets no link.
+- Go: a call through a package is certain when the import and `go.mod` (`module`, `replace` with a
+  folder) lead to a folder of the repository that defines the name once. A package of the
+  standard library or of another repository is never a function here. A call into another module
+  of the repository without a `replace` stays a *maybe*, also when a `go.work` joins the two,
+  which is not read. The same folder is where a type named after a package (`store.Store`) is
+  looked up. Where no `go.mod` covers a file, where the module's path starts is guessed from the
+  imports, as in 0.2.0; a folder that only the last part of a path fits is then a *maybe*.
 - Calls to very common names (`get`, `run`) and to names of the standard library (`unwrap`,
   `forEach`) on an object of unknown type are not in the graph. The answer about such a name
   says so.
@@ -464,10 +568,14 @@ The study behind these choices is in [PRIOR_ART.md](PRIOR_ART.md#2026-12-20-onto
 | `argus-retrieve/src/ask.rs`, `ask/` | The question forms and one answer per form |
 | `argus-retrieve/src/names.rs` | What a name can stand for |
 | `argus-retrieve/src/schema.rs` | What is known about the tables, as text |
+| `argus-retrieve/src/same.rs`, `same/` | Code that exists already: the rule, what is left out, the text |
+| `argus-index/src/wording.rs`, `wording/` | A function as a row of words, in every language with functions |
+| `argus-agent/src/repeats.rs` | The candidates for the Reviewer |
 | `argus-store/src/databases.rs` | The databases and their tables, stored so that they read back exactly |
 | `argus-store/src/sites.rs` | Calls as the source has them, also those without a target |
 | `argus-resolve/src/dropped.rs`, `reach.rs` | Which calls are not matched by their name alone |
 | `argus-agent/src/claims.rs`, `claims/` | The check of what a review names |
 | `argus-cli/src/ask.rs` | `argus ask` |
 | `argus-cli/src/schema.rs` | `argus schema` |
+| `argus-cli/src/same.rs` | `argus same` |
 | `desktop/src/ui/ask.rs`, `ui/reviewer/claims.rs` | Both in the app |

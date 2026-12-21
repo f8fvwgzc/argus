@@ -174,6 +174,63 @@ fn last(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
+/// Decorators that give back the function, or one that returns what it returns.
+const KEEPS_RESULT: [&str; 11] = [
+    "abstractmethod",
+    "asynccontextmanager",
+    "cache",
+    "classmethod",
+    "contextmanager",
+    "final",
+    "lru_cache",
+    "overload",
+    "override",
+    "staticmethod",
+    "wraps",
+];
+
+/// Whether what a call of a function gives is what it is written to return. Any
+/// other decorator, of the repository or of a library, can give back something else.
+fn keeps_result(decorators: &[Node], scopes: &Scopes) -> bool {
+    decorators.iter().all(|d| {
+        let written = d.named_child(0);
+        let called = match written.filter(|w| w.kind() == "call") {
+            Some(call) => call.child_by_field_name("function"),
+            None => written,
+        };
+        KEEPS_RESULT.contains(&last(called.map_or("", |c| scopes.text(c))))
+    })
+}
+
+/// `__new__` of a class can give an object of another one.
+fn makes_another(class: Node, scopes: &Scopes) -> bool {
+    let class_name = class.child_by_field_name("name").map(|n| scopes.text(n));
+    let body = class.child_by_field_name("body");
+    let mut cursor = class.walk();
+    let members = body
+        .map(|b| b.named_children(&mut cursor).collect::<Vec<_>>())
+        .unwrap_or_default();
+    members.into_iter().any(|member| {
+        let function = match member.kind() {
+            "decorated_definition" => member.child_by_field_name("definition"),
+            _ => Some(member),
+        };
+        let Some(function) = function.filter(|f| f.kind() == "function_definition") else {
+            return false;
+        };
+        let is_new = function
+            .child_by_field_name("name")
+            .is_some_and(|n| scopes.text(n) == "__new__");
+        // A `__new__` that says it gives the class itself (one object kept for all)
+        // still makes an object of it.
+        let gives = function
+            .child_by_field_name("return_type")
+            .map(|t| scopes.text(t).trim_matches(['"', '\'']));
+        let gives_itself = gives.is_some_and(|t| t == "Self" || Some(t) == class_name);
+        is_new && !gives_itself
+    })
+}
+
 fn written<'s, 't>(scopes: &mut Scopes<'s, 't>, node: Node<'t>, frames: usize) -> Type<'s> {
     let expr = whole(scopes.text(node), 0);
     of_expr(scopes, expr, frames)
@@ -320,6 +377,7 @@ fn called<'s, 't>(scopes: &mut Scopes<'s, 't>, call: Node<'t>, function: Node<'t
     if function.kind() == "identifier" {
         let name = scopes.text(function);
         return match scopes.lookup(name, frames) {
+            Some((_, Bound::Class(class))) if makes_another(class, scopes) => Type::Unknown,
             Some((_, Bound::Class(class))) => Type::Own(class.id(), name),
             Some((_, Bound::Function(function))) => Type::Call(function.id()),
             Some((_, Bound::Import(..))) if name == "cast" => match first() {
@@ -477,7 +535,7 @@ pub(super) fn returns<'t>(
             if let Some(class) = class {
                 scopes.types.method(class, name, node.id());
             }
-            if of != Type::Unknown {
+            if of != Type::Unknown && keeps_result(decorators, scopes) {
                 let itself = written.is_some_and(|w| scopes.text(w).contains("Self"));
                 let is_context = ["contextmanager", "asynccontextmanager"]
                     .iter()

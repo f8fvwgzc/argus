@@ -17,6 +17,9 @@
 //! | `projects/<id>/review/diff?worktree=P&path=F` | `diff-<id>-<name of P>-<F with non-alphanumerics as _>.json`, else `diff-default.json` |
 //! | `sessions` | the sessions of every `project-<id>.json` |
 //! | `live`, `board`, `reviews`, `providers` | `<path>.json` |
+//! | `schema?repo=R` (a POST with the folder in its body) | `schema-<name of R>.json` (none: no database) |
+//! | `profiles?repo=R` | `profiles-<name of R>.json` (none: no profile) |
+//! | `profiles/<id>/calls`, `profiles/<id>/hot` | `profile-calls-<id>.json`, `profile-hot-<id>.json` |
 //! | `reviewer[?project=<id>]` | `reviewer-<id>.json` (a project with a rule of its own), else `reviewer.json` |
 //! | `board/issues/<id>/items[?after=S]` | `issue-items-<id>.json` (none: no conversation yet) with the issue of `board.json` |
 //! | `providers/<id>/models` | `provider-models-<id>.json` |
@@ -228,6 +231,17 @@ pub fn get_bytes_in(dir: &Path, path: &str) -> Result<Vec<u8>, ApiError> {
             let own = format!("reviewer-{}.json", slug(&project));
             encode(&read_or(dir, &own, "reviewer.json")?)
         }
+        ["schema"] => {
+            let folder = query_param(query, "repo").ok_or_else(|| bad_request("`repo` is required"))?;
+            let known = read(dir, &format!("schema-{}.json", base_name(&folder)));
+            encode(&known.unwrap_or_else(|_| serde_json::json!({ "databases": [], "uses": [], "fresh": true })))
+        }
+        ["profiles"] => {
+            let folder = query_param(query, "repo").ok_or_else(|| bad_request("`repo` is required"))?;
+            let list = read(dir, &format!("profiles-{}.json", base_name(&folder)));
+            encode(&list.unwrap_or_else(|_| serde_json::json!({ "kept": 20, "profiles": [] })))
+        }
+        ["profiles", id, what @ ("calls" | "hot")] => encode(&read(dir, &format!("profile-{what}-{}.json", slug(id)))?),
         ["reviewer", "targets"] => encode(&read(dir, "reviewer-targets.json")?),
         ["providers", id, "models"] => encode(&read(dir, &format!("provider-models-{}.json", slug(id)))?),
         ["board", "issues", id, "items"] => {
@@ -286,8 +300,8 @@ mod tests {
         SessionsResponse, UsageSeries, commits_path, diff_path, live_path, project_path, review_path, sessions_path,
         trace_path, usage_series_path,
     };
-    use crate::api::{board, providers, reviewer};
-    use crate::ui::projects::lanes;
+    use crate::api::{board, encode_component, profiles, providers, reviewer, schema};
+    use crate::ui::projects::{flame, lanes, tables_text};
 
     fn fixture_dir() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/projects")
@@ -406,6 +420,51 @@ mod tests {
         assert!(!targets.prs.is_empty() && targets.error.is_none());
         let draft: reviewer::GithubDraft = get(&reviewer::review_action_path("rev1", "github"));
         assert_eq!(draft.comments.len(), 2);
+    }
+
+    /// The answers of a daemon that read an invented project, with one guessed key added by hand.
+    #[test]
+    fn the_samples_of_the_tables_and_of_a_profile_fit_together() {
+        let root = "/Users/dev/src/payments-api";
+        let schema_of = |root: &str| format!("schema?repo={}", encode_component(root));
+        let known: schema::Known = get(&schema_of(root));
+        let ids: Vec<String> = known.databases.iter().map(schema::Database::id).collect();
+        assert_eq!(ids, ["migrations:db/migrations", "snapshot:reporting", "models:risk"]);
+        let uncertain: Vec<&str> = known.databases[0]
+            .tables
+            .iter()
+            .filter(|t| !t.certain)
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(uncertain, ["disputes"]);
+        for database in &known.databases {
+            let lines = tables_text::lines(database);
+            assert!(lines.iter().all(|l| l.to.is_some()), "{}", database.name);
+            assert_eq!(lines.iter().any(|l| l.guessed), database.name == "reporting");
+        }
+        assert!(get::<schema::Known>(&schema_of("/elsewhere")).databases.is_empty());
+
+        let list: profiles::ProfilesResponse = get(&profiles::profiles_path(root));
+        let id = &list.profiles[0].id;
+        let calls: profiles::Calls = get(&profiles::calls_path(id, root));
+        let tree = flame::Tree::new(&calls).expect("calls that fit together");
+        assert_eq!(
+            (tree.total(), &calls.profile.title),
+            (list.profiles[0].total, &list.profiles[0].title)
+        );
+        let hot: profiles::Hot = get(&profiles::hot_path(id, root));
+        // The list beside the graph starts with the function Codex reads first.
+        let first = &calls.symbols[0];
+        let line = format!(
+            "1. {}:{}-{} {}",
+            first.path, first.start_line, first.end_line, first.name
+        );
+        assert!(hot.text.unwrap().contains(&line), "{line}");
+        assert!(
+            get::<profiles::ProfilesResponse>(&profiles::profiles_path("/elsewhere"))
+                .profiles
+                .is_empty()
+        );
     }
 
     #[test]

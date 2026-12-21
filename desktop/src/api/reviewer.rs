@@ -108,6 +108,9 @@ wire! {
         pub not_found: Vec<NotFound>,
         /// Those the files say nothing about, like a name of a library.
         pub unknown: i64,
+        /// Those nobody looked up: a text can name more than are checked. An older daemon does not
+        /// say it.
+        pub not_looked_at: i64,
     }
 
     /// A name, a file or a line that is not in the version.
@@ -125,6 +128,7 @@ wire! {
         pub confirmed: i64,
         pub not_found: i64,
         pub unknown: i64,
+        pub not_looked_at: i64,
     }
 
     /// What is reviewed; which fields are set depends on `kind`
@@ -335,14 +339,17 @@ mod tests {
         let answer: ReviewsResponse = crate::api::models::from_value(&json!({
             "reviews": [
                 {"id": "new", "claims": null, "findings": [{"id": "f1", "claims": {"checked": 6, "confirmed": 5,
-                    "unknown": 2, "not_found": [{"text": "total()", "why": "no file has it", "where": "fix"}]}}]},
+                    "unknown": 2, "not_looked_at": 7, "not_found": [{"text": "total()", "why": "no file has it", "where": "fix"}]}}]},
                 {"id": "old", "findings": [{"id": "f1"}]}],
             "claim_totals": {"checked": 6, "confirmed": 5, "not_found": 1, "unknown": 2}}));
         let claims = answer.reviews[0].findings[0].claims.as_ref().unwrap();
-        assert_eq!((claims.checked, claims.unknown), (6, 2));
+        assert_eq!((claims.checked, claims.unknown, claims.not_looked_at), (6, 2, 7));
         assert_eq!(claims.not_found[0].part, "fix");
         assert_eq!(answer.reviews[0].claims, None);
         assert_eq!(answer.reviews[1].findings[0].claims, None);
-        assert_eq!(answer.claim_totals.not_found, 1);
+        assert_eq!(
+            (answer.claim_totals.not_found, answer.claim_totals.not_looked_at),
+            (1, 0)
+        );
     }
 }

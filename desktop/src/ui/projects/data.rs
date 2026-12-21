@@ -24,7 +24,7 @@ use crate::api::projects::{
     CodexSession, CommitsResponse, Project, ProjectDetail, ProjectsResponse, SessionsResponse, Worktree, commits_path,
     project_path, projects_path, sessions_path,
 };
-use crate::api::{ApiError, Client};
+use crate::api::{ApiError, Client, encode_component, schema};
 use crate::log::{debug, info};
 use crate::state::{AppState, Section, content_hash};
 
@@ -45,6 +45,15 @@ pub fn get<T: DeserializeOwned + Default>(client: &Client, path: &str) -> Result
     let value: Value =
         serde_json::from_slice(&fetch_bytes(client, path)?).map_err(|e| ApiError::Decode(e.to_string()))?;
     Ok(from_value(&value))
+}
+
+/// `POST schema` for a folder, as bytes: a question that changes nothing, so fixtures answer it too.
+pub fn ask_schema(client: &Client, folder: &str) -> Result<Vec<u8>, ApiError> {
+    if fixtures::enabled() {
+        fixtures::get_bytes(&format!("{}?repo={}", schema::SCHEMA, encode_component(folder)))
+    } else {
+        client.post_bytes(schema::SCHEMA, &schema::body(folder))
+    }
 }
 
 /// Like [`get`] for answers that wait for a program or a provider.
@@ -90,7 +99,10 @@ pub enum Fetch<T> {
 /// `GET path`, parsed leniently into `T` unless the bytes hash to `previous`. Blocking: call it
 /// on the background executor.
 pub fn fetch<T: DeserializeOwned + Default>(client: &Client, path: &str, previous: u64) -> Result<Fetch<T>, ApiError> {
-    let bytes = fetch_bytes(client, path)?;
+    parse(fetch_bytes(client, path)?, previous)
+}
+
+fn parse<T: DeserializeOwned + Default>(bytes: Vec<u8>, previous: u64) -> Result<Fetch<T>, ApiError> {
     let hash = content_hash(&bytes);
     if hash == previous {
         return Ok(Fetch::Unchanged);
@@ -186,11 +198,26 @@ pub fn load<V, T>(
     V: 'static,
     T: DeserializeOwned + Default + Send + Sync + 'static,
 {
-    let remote = field(this);
-    let previous = remote.begin(&path);
-    let first = remote.value.is_none();
     let key = path.clone();
-    let fetched = cx.background_spawn(async move { fetch::<T>(&client, &path, previous) });
+    load_bytes(this, cx, key, move || fetch_bytes(&client, &path), field, on_change);
+}
+
+/// Like [`load`] for a question that is asked with a body: `key` stands for the path and the body.
+pub fn load_bytes<V, T>(
+    this: &mut V,
+    cx: &mut Context<V>,
+    key: String,
+    ask: impl FnOnce() -> Result<Vec<u8>, ApiError> + Send + 'static,
+    field: fn(&mut V) -> &mut Remote<T>,
+    on_change: fn(&mut V, &mut Context<V>),
+) where
+    V: 'static,
+    T: DeserializeOwned + Default + Send + Sync + 'static,
+{
+    let remote = field(this);
+    let previous = remote.begin(&key);
+    let first = remote.value.is_none();
+    let fetched = cx.background_spawn(async move { parse::<T>(ask()?, previous) });
     field(this).task = Some(cx.spawn(async move |weak, cx| {
         let result = fetched.await;
         weak.update(cx, |this, cx| {

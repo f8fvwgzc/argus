@@ -122,6 +122,9 @@ wire! {
         pub holdout: Holdout,
         /// What Argus and its tests save. Missing from a daemon that only has `holdout`.
         pub proof: Option<Proofs>,
+        pub profile_notes: NoteCounts,
+        pub table_notes: NoteCounts,
+        pub duplicate_notes: NoteCounts,
         pub prefix: Prefix,
         pub ghost_tools: Vec<GhostTool>,
         pub monitor: Monitor,
@@ -160,6 +163,18 @@ wire! {
         /// Reading several things in one step: `"off" | "trial" | "on"`. Empty from a daemon
         /// without it.
         pub batch_reads: String,
+        /// Notes for right answers, each `"off" | "shadow" | "trial" | "on"` and empty from a daemon
+        /// without it: where the time goes, tables and code that exist already.
+        pub profile_notes: String,
+        pub table_notes: String,
+        pub duplicate_notes: String,
+    }
+
+    /// `status.profile_notes`, `status.table_notes`, `status.duplicate_notes`: what was counted, in the
+    /// daemon's words.
+    pub struct NoteCounts {
+        pub headline: String,
+        pub detail: String,
     }
 
     /// `status.repos[]`.
@@ -1039,6 +1054,13 @@ pub struct SettingsPatch {
     /// `"off" | "trial" | "on"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_reads: Option<String>,
+    /// `"off" | "shadow" | "trial" | "on"`, as the two below.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate_notes: Option<String>,
 }
 
 impl Status {

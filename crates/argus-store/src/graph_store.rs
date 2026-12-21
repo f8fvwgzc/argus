@@ -8,6 +8,7 @@ use argus_core::{
     NodeLabel, NodeRec, PageRec, ParsedFile, ResolveInput, Resolved, SymbolMetrics, UsageRecord, VectorTable,
 };
 use std::collections::HashMap;
+use std::path::Path;
 
 pub trait GraphStore: Send + Sync {
     // ---- indexing -------------------------------------------------------
@@ -24,6 +25,14 @@ pub trait GraphStore: Send + Sync {
     /// can checkpoint beside a reader, but keeps the log then, and a process
     /// killed at the wrong moment of it leaves a file that does not open.)
     fn checkpoint(&self) -> Result<bool>;
+
+    /// A new database at `to` with the files and symbols of this one, for another
+    /// checkout of the same code, also while this one is open. What belongs to
+    /// this checkout alone does not go along: its path, its runs, and all facts,
+    /// pages, counts and records but those of the kind `kept_records`. The edges
+    /// are those of this checkout until the next [`GraphStore::replace_edges`].
+    /// False when something used the store for too long, and nothing was done.
+    fn copy_code(&self, to: &Path, kept_records: &str, now: i64) -> Result<bool>;
 
     /// Remove a file and everything extracted from it (symbols, call sites,
     /// import sites, fact sites, schema sites and the edges that touch its symbols).
@@ -124,6 +133,21 @@ pub trait GraphStore: Send + Sync {
         bail!("users_of is not implemented by this store")
     }
 
+    /// As [`users_of`](Self::users_of), for the edges that were found by the
+    /// name alone (`inferred`): uses that are likely and not certain.
+    fn guessed_users_of(&self, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
+        let _ = (id, most);
+        Ok(Vec::new())
+    }
+
+    /// What symbol `id` calls or names by an edge written in the source, as (name,
+    /// file it is defined in), at most `most`, in no order. Like [`users_of`](Self::users_of) it
+    /// costs what one symbol costs, not what the graph does.
+    fn used_by(&self, id: &str, most: usize) -> Result<Vec<(String, String)>> {
+        let _ = (id, most);
+        bail!("used_by is not implemented by this store")
+    }
+
     /// Stored source text of a symbol.
     fn symbol_body(&self, id: &str) -> Result<Option<String>>;
 
@@ -203,8 +227,8 @@ pub trait GraphStore: Send + Sync {
         bail!("symbol_graph is not implemented by this store")
     }
 
-    /// Store rank, community and degree on symbols. Unknown ids are skipped;
-    /// symbols not listed keep rank 0, community -1, degree 0.
+    /// Store rank, community and degree of one ranking run. Unknown ids are
+    /// skipped; symbols not listed go back to rank 0, community -1, degree 0.
     fn set_metrics(&self, metrics: &[SymbolMetrics]) -> Result<()> {
         let _ = metrics;
         bail!("set_metrics is not implemented by this store")

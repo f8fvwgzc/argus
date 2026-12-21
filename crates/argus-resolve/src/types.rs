@@ -4,15 +4,16 @@
 //!
 //! What an import of Java, Kotlin, C#, Go or Rust says is told by its
 //! [`ImportSite`](argus_core::ImportSite); without any, the name alone is left,
-//! and one type of that name in the whole repository is a guess.
+//! and one type of that name in the whole repository is a guess. Which folder an
+//! import of Go stands for is asked of [`crate::go`].
 
 use crate::crates::{Crate, Crates, Place};
-use crate::go_modules::Modules;
+use crate::go::{Package, Packages};
 use crate::imports::{Imports, Slot};
 use crate::symbols::{Index, Lang, Want};
 use crate::written::folder_of;
-use argus_core::{kind, lang, ResolveInput, SymbolRec};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use argus_core::{kind, lang, ImportSite, ResolveInput, SymbolRec};
+use std::collections::{BTreeSet, HashMap};
 
 /// What a name of a type stands for.
 #[derive(Debug, Clone)]
@@ -43,15 +44,6 @@ impl<'a> Meant<'a> {
     }
 }
 
-/// The package a Go file calls by a name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Package<'a> {
-    In(&'a str, bool),
-    /// A library.
-    Outside,
-    Unclear,
-}
-
 pub(crate) struct Types<'r, 'a> {
     ix: &'r Index<'a>,
     imports: &'r Imports<'a>,
@@ -68,14 +60,18 @@ pub(crate) struct Types<'r, 'a> {
     /// The types, functions and methods of Go, whose files of one folder are one
     /// package: (folder, name of the type or "", name).
     by_folder: HashMap<(&'a str, &'a str, &'a str), Vec<&'a SymbolRec>>,
-    go_modules: Modules<'a>,
+    /// The folder each import of Go stands for.
+    go: &'r Packages<'a>,
     crates: Crates<'a>,
-    /// The files whose imports by name are read.
-    importing: HashSet<&'a str>,
 }
 
 impl<'r, 'a> Types<'r, 'a> {
-    pub fn new(ix: &'r Index<'a>, imports: &'r Imports<'a>, input: &'a ResolveInput) -> Types<'r, 'a> {
+    pub fn new(
+        ix: &'r Index<'a>,
+        imports: &'r Imports<'a>,
+        go: &'r Packages<'a>,
+        input: &'a ResolveInput,
+    ) -> Types<'r, 'a> {
         let mut types = Types {
             ix,
             imports,
@@ -85,14 +81,16 @@ impl<'r, 'a> Types<'r, 'a> {
             wild_below: Vec::new(),
             by_full_name: HashMap::new(),
             by_folder: HashMap::new(),
-            go_modules: Modules::default(),
+            go,
             crates: Crates::new(ix),
-            importing: HashSet::new(),
         };
         let mut sites: Vec<_> = input.imports.iter().collect();
         sites.sort_by_key(|s| (&s.file_path, &s.module, &s.name, &s.alias));
         sites.dedup_by_key(|s| (&s.file_path, &s.module, &s.name, &s.alias));
-        for site in sites.into_iter().filter(|s| ix.lang(&s.file_path) == Lang::Other) {
+        // Those of Go and of `go.mod` are read in [`crate::go`].
+        let is_go = |path: &str| matches!(ix.lang_name(path), lang::GO | "go.mod");
+        let of_types = |s: &&ImportSite| ix.lang(&s.file_path) == Lang::Other && !is_go(&s.file_path);
+        for site in sites.into_iter().filter(of_types) {
             let file = site.file_path.as_str();
             match (site.name.as_str(), site.alias.as_str()) {
                 ("", "") => {
@@ -101,16 +99,11 @@ impl<'r, 'a> Types<'r, 'a> {
                 ("*", "global") => types.wild_below.push((folder_of(file), &site.module)),
                 ("*", _) => types.wild.entry(file).or_default().push(&site.module),
                 (name, alias) => {
-                    types.importing.insert(file);
                     let of_name = types.named.entry((file, alias)).or_default();
                     of_name.push((&site.module, name));
                 }
             }
         }
-        let is_go = |path: &str| ix.lang_name(path) == lang::GO;
-        let folders = ix.files().filter(|f| is_go(&f.path)).map(|f| folder_of(&f.path));
-        let imported = input.imports.iter().filter(|s| is_go(&s.file_path));
-        types.go_modules = Modules::new(&folders.collect(), &imported.map(|s| s.module.as_str()).collect());
         let mut symbols: Vec<&'a SymbolRec> = ix.symbols().collect();
         symbols.sort_by(|a, b| a.id.cmp(&b.id));
         for s in symbols {
@@ -411,30 +404,32 @@ impl<'r, 'a> Types<'r, 'a> {
     }
 
     /// Go: the folder of the file is its package, and another package is named
-    /// in front of the type.
+    /// in front of the type. Which folder that is, [`crate::go`] says.
     fn in_go(&self, file: &str, written: &str) -> Meant<'a> {
-        let (folder, name, sure) = match written.rsplit_once('.') {
+        let in_package = |found, sure| Meant::of(self.one_of_each(found), sure);
+        match written.rsplit_once('.') {
             // `net/http.Client`: the path of a package of the standard library.
-            Some((package, _)) if package.contains('/') => return Meant::Outside,
+            Some((package, _)) if package.contains('/') => Meant::Outside,
             Some((package, name)) => match self.go_package(file, package) {
-                Package::In(folder, sure) => (folder, name, sure),
-                Package::Outside => return Meant::Outside,
-                Package::Unclear => return Meant::Unclear,
+                Some(Package::Outside) => Meant::Outside,
+                Some(package) => match package.folder() {
+                    Some((folder, sure)) => in_package(self.in_go_package(folder, name, Want::Type), sure),
+                    None => Meant::Unclear,
+                },
+                None => Meant::Unclear,
             },
-            None => (folder_of(file), written, true),
-        };
-        let in_package = |folder| Meant::of(self.one_of_each(self.of_go(folder, "", name, Want::Type)), sure);
-        in_package(folder).or_else(|| {
-            let dotted = self.wild.get(file).into_iter().flatten();
-            for path in dotted.filter(|_| !written.contains('.')) {
-                if let Package::In(folder, _) = self.go_modules.folder(path) {
-                    if let found @ (Meant::One(..) | Meant::Several(_)) = in_package(folder) {
+            None => in_package(self.of_go(folder_of(file), "", written, Want::Type), true).or_else(|| {
+                // A dot import brings the names of another package in.
+                for package in self.go.dotted(file) {
+                    let Some((folder, _)) = package.folder() else { continue };
+                    let found = in_package(self.in_go_package(folder, written, Want::Type), true);
+                    if let Meant::One(..) | Meant::Several(_) = found {
                         return found;
                     }
                 }
-            }
-            Meant::Outside
-        })
+                Meant::Outside
+            }),
+        }
     }
 
     /// What a package of Go has: a type or a function for the owner "", else the
@@ -444,19 +439,15 @@ impl<'r, 'a> Types<'r, 'a> {
         found.copied().filter(|s| want.admits(&s.kind)).collect()
     }
 
-    /// The folder of the package that a Go file calls `name`.
-    pub fn go_package(&self, file: &str, name: &str) -> Package<'a> {
-        if let Some(imported) = self.named.get(&(file, name)) {
-            return match imported.as_slice() {
-                [(path, _)] => self.go_modules.folder(path),
-                _ => Package::Unclear,
-            };
-        }
-        // The imports of the file are read, and this is none of them.
-        if self.importing.contains(file) {
-            return Package::Unclear;
-        }
-        self.go_modules.called(name)
+    /// The package that a Go file calls `name` ([`crate::go`]). None when the file
+    /// imports nothing under that name.
+    pub fn go_package(&self, file: &str, name: &str) -> Option<Package<'a>> {
+        self.go.named(file, name)
+    }
+
+    /// What the package of Go in `folder` has under `name` for other folders.
+    pub fn in_go_package(&self, folder: &str, name: &str, want: Want) -> Vec<&'a SymbolRec> {
+        self.go.defined(self.ix, folder, name, want).collect()
     }
 
     /// Rust: the modules around the code, what an import binds, and else the one
@@ -492,7 +483,8 @@ impl<'r, 'a> Types<'r, 'a> {
             Want::Type => match self.anywhere(user, file, name) {
                 Meant::One(only, _) => vec![only],
                 Meant::Several(found) => found,
-                none => return none,
+                Meant::Outside => Vec::new(),
+                Meant::Unclear => return Meant::Unclear,
             },
             _ => {
                 let all = self.ix.named_iter(name, want).filter(|s| s.kind == kind::FUNCTION);
@@ -501,7 +493,7 @@ impl<'r, 'a> Types<'r, 'a> {
             }
         };
         if found.is_empty() {
-            return Meant::Outside;
+            return self.not_found_at(&parts);
         }
         let mut own = self.rust_place(user);
         let mut parts = parts.into_iter().peekable();
@@ -548,6 +540,18 @@ impl<'r, 'a> Types<'r, 'a> {
         }
         // The crate hands on what another one has.
         Meant::of(found, false)
+    }
+
+    /// A path to no type or function of its name. In a crate of the repository the
+    /// name can be one that a module hands on under another (`pub use x::Real as
+    /// Shown`), or that a macro makes, and the `use` lines of Rust are not read
+    /// here: so it is not said to be a library's.
+    fn not_found_at(&self, modules: &[&str]) -> Meant<'a> {
+        match modules.first() {
+            Some(&("crate" | "self" | "super")) => Meant::Unclear,
+            Some(first) if self.crates.named(first, &[]) != Crate::Unknown => Meant::Unclear,
+            _ => Meant::Outside,
+        }
     }
 
     /// A path that starts with the name of no crate that is here: a library, or a

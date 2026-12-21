@@ -845,7 +845,7 @@ fn router<'a>(targets: &Targets<'_, 'a>, user: &SymbolRec, f: &'a FactSite) -> N
         Some(Slot::Ambiguous) => return Named::Several,
         None => {}
     }
-    if resolver.leaves_repository(file, written.prefix, written.name) {
+    if resolver.leaves_repository(At::fact(user, f), written.prefix, written.name) {
         return Named::Nothing;
     }
     let lang = ix.lang(file);

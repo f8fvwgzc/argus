@@ -73,6 +73,9 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
 - `scan` honours `.gitignore` and also skips `node_modules`, `dist`, `build`, `.venv`,
   `venv`, `__pycache__`, `*.d.ts` and `*.min.js`. Languages: `.py` is python; `.ts`,
   `.tsx` are typescript; `.js`, `.jsx`, `.mjs`, `.cjs` are javascript.
+- When the root is a checkout, another checkout inside it (a worktree, a clone) is left out; a
+  submodule stays (`checkout.rs`). The service of files at the top is called like the folder of the
+  main checkout, so a worktree has the ids of the checkout it belongs to.
 - Qualified names. Python: dotted module path (`work_svc.service.TaskService.create_task`).
   TypeScript/JavaScript: the file path without extension, with `/` replaced by `.`,
   then the symbol path (`web_gateway.src.routes.getOrderHandler`, `notifier.src.audit.AuditLog.recordDelivery`).
@@ -89,7 +92,8 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
 - Import sites: see the doc comment on `ImportSite`. `require("./x")` and
   `import x = require("./x")` are namespace imports (`name = "*"`).
   `export { a } from "./b"` is recorded as an import of `a` (re-exports are followed one
-  step by the resolver).
+  step by the resolver). Go: every import is a site, and so are the `module` and `replace` lines of a
+  `go.mod` (`go.rs`).
 - Fact sites (`argus_core::fact`). `literal` is true only when the key is a plain string
   literal with no interpolation.
   - `api_expose`: Flask `@app.route("/x", methods=[...])`, `@bp.get("/x")`; FastAPI
@@ -189,11 +193,24 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
   - `inferred` (0.50) when a type was found only because one class of the repository is called
     so, or through a step that is not read (a `pub use` of Rust).
   - The method of an interface or a trait gets the link, and a second one, `inferred`, goes to the
-    method that runs when exactly one class outside of the tests implements it.
+    method that runs when exactly one class outside of the tests implements it. Only for a value
+    whose type is the interface or an abstract class, and only from the classes below that type:
+    a value of a class that can be made runs what that class has, and `super` has no second link.
+    A Python `Protocol` and an interface of TypeScript need no class to name them, so when another
+    class outside the tests has a method of that name, there is no second link.
   - Two types fit -> `unresolved`. A type of a library -> external: such a call is no longer
     given to a function of the repository that has the same name.
+  - A known type without the member: in Kotlin, C# and Rust it can be added from outside (an
+    extension, a trait for any type), matched by name -> `inferred`. In Python, TypeScript and
+    JavaScript an attribute can hold a function: external, or `unresolved` when the repository
+    has two or more functions of that name.
+  - Rust: the method of the type itself comes before the one of a trait. `PathBuf::from(x)` and
+    the other conversions of a type the repository only gives traits to are the library's.
+  - The answers for a type and a name are kept for the run (`Typed::has`, `Typed::added`): many
+    calls ask the same, and a name such as `fmt` has thousands of members.
   - Which type a name means is the rule of each language: packages and imports (JVM),
-    namespaces and `global using` (C#), folders and the module path (`go_modules.rs`),
+    namespaces and `global using` (C#), folders and the module path of `go.mod` (`go.rs`;
+    guessed from the imports by `go_modules.rs` only where no `go.mod` covers the file),
     crates and modules (`crates.rs`, with the names in `Cargo.toml`), imports (Python,
     TypeScript, with the names in `package.json`).
 - **Other calls.** `self` receiver -> method of the same class (static 0.95); bare name -> the
@@ -207,8 +224,12 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
   (0.50 bare, 0.40 with a receiver); several -> `unresolved` to the placeholder
   `unresolved_id(name)`; none, or a too-common method name on a receiver -> external
   (counted, not stored). In Go a bare name is looked for in the same folder and in packages
-  imported with a dot only. A TS default import resolves to the target file's default
-  export when the indexer marked one, otherwise to the callable with the alias name.
+  imported with a dot only, and `tax.Rate()` in the one folder the import of `tax` leads to
+  (`go.rs`, static 0.90; into another module of the repository without a `replace` `inferred`
+  0.40). A package that is none of the repository is external. `go.rs` is the one place that
+  says which folder an import is; the calls on a value of a written type ask it too. A TS
+  default import resolves to the target file's default export when the indexer marked one,
+  otherwise to the callable with the alias name.
 - **Facts.**
   - `api_expose` -> ApiEndpoint node (`endpoint_id(method, route)`, name `"GET /orders/{}"`,
     service of the handler) and `EXPOSES_API`; `static` 0.90 if literal, else `inferred` 0.50.
@@ -321,6 +342,19 @@ that did not change keeps its row, because LadybugDB does not use the place of a
 again. `GraphStore::get_usage(id)` reads one record, which the proxy uses to
 continue a conversation's counters after a restart.
 
+`Store::open` refuses a database with a higher version than it knows. 0.1.0 does so too: it writes
+into no graph of version 4, and the graphs it makes itself have version 3, so each is made again
+as a whole when a later Argus opens it, whatever the record of the rules in it says.
+`Store::open_records` is for a database that never holds a graph, the usage log: it keeps version 3,
+so the daemon of 0.1.0 starts when an update is taken back.
+
+`GraphStore::copy_code` (`copy.rs`) writes the graph to a new file for another checkout of the same
+repository, also while it is open and being read. The write lock is held and the log written back
+while `/bin/cp` copies the file (a clone on macOS): a process that closes any handle of
+the file itself loses its lock. The copy has no usage, notes, facts, pages, commits and runs, and
+says that its last run did not finish, so the index run behind it makes every edge again.
+`argus_retrieve::start_from_copy` decides when that is worth it.
+
 ## argus-usage
 
 Parses Codex token usage (`codex exec --json` event stream and `rollout-*.jsonl` session
@@ -387,6 +421,9 @@ filtered sizes so the saving can be measured. Never drops a failing test.
   (tiktoken-rs, default 6,000).
 - `architecture(store, service) -> Architecture`: services, their dependencies, APIs,
   queues and tables.
+- `near_tables.rs`: pure functions over two states of the stored schema: the tables that are new
+  (`added`), the old ones each is compared with (`old_tables`), and those in the order of how much
+  of the rare words of name and columns they share (`closest`). An order and no verdict.
 - `ontology.rs`: the vocabulary (`RELATIONS`: what each edge type connects and how to say it)
   and the rules that derive facts (`RULES`). A `Derived` carries its premises and is certain
   only when every one is `static` and the code on both sides of a table surely means the same
@@ -397,6 +434,14 @@ filtered sizes so the saving can be measured. Never drops a failing test.
   and its chain. A question that fits no form is refused with the list of forms. Same graph,
   same question, same bytes. `names.rs` says what a name can stand for. Guide:
   [ONTOLOGY.md](ONTOLOGY.md).
+- `same::same_code(store, root, files, opts)` (`same.rs`, `same/`): functions of some files that
+  repeat one of another file. It reads the functions from disk with `argus_index::wording` (a
+  function as a row of words, with the variables told apart from names from outside) and keeps them
+  in the memory of the process, by the content hash the graph has for each file. Without
+  enough time it answers `None` and reads on, so that the next call is quick. No table was added
+  for it. `now` gives a found pair with the lines of today, or nothing when it is gone: the proxy asks
+  before it tells one. `nearest` gives the closest old functions for the Reviewer, however far they
+  are, and `nearest_tables` the closest old tables, in the order of `near_tables::closest`.
 
 ## argus-memory
 
@@ -481,7 +526,12 @@ done; `after=<seq>` gives the rows behind it and the earlier ones that changed s
 The Reviewer (`desktop/DESIGN.md` section 9). `claims.rs` looks up the files, lines and names
 that a finding, a summary or a chat answer mentions, in the version under review and its diff,
 without the graph and without a model. The result is stored with the review and shown to the
-person. The model never hears of it, and no finding is dropped for it.
+person. The model never hears of it, and no finding is dropped for it. Names past the first 40 of a
+text are counted as `not_looked_at`.
+
+`repeats.rs` asks the host for what a folder had already that comes closest to the functions and tables
+a change adds (`Host::nearby`), and puts those that stand in the version under review into the
+first message, as candidates to judge. Without a graph, or when it fails, the review starts without.
 
 ## argus-proxy
 
@@ -493,6 +543,7 @@ The daemon (`server.rs`) and the decisions it makes on each Responses request.
 | `responses.rs` | One request body: the history of tool calls (shell, code-mode script, patch, other tool; whether each may change files), the frames around an output (`Exit code:`, `Wall time ... Output:`, a JSON object, exec results as JSON lines), and `transform`, which rewrites tool outputs and adds packs in conversation order |
 | `session.rs` | What one conversation remembers: each item's decision, replayed first; the rule chain for a new item; follow-up judging (`judge`); the cache-break comparison (`compare_prefix`); the ledger of hash prefixes and rule ids, and the text of each pack still inserted, kept with the record; `begin_request` and `revert_new` for the retry; `shadow_decide` for replays |
 | `notes.rs` | The two notes Argus can add besides packs, with their settings (`working_map`, `batch_reads`): the map of the files worked on, right behind the summary of a compaction, and the line that asks to read several things in one step, behind the first message. Each is decided once, at its anchor, and replayed from the ledger. Also the windows: what Codex reads and searches again in the 20 requests after a compaction, with and without a map |
+| `notes/behind.rs` | The notes behind a tool output (`table_notes`, `duplicate_notes`): the old tables closest to one an edit just added, the names of all tables at the first look at a database, and functions written twice. What is new is told by comparing the schema after the last index run with the one before it; nothing is read while the run id of the graph stays the same. Also what became of it (`Told`), looked at again with every new state of the graph. |
 | `profiles.rs` | Recorded profiles a person imported: reading the file, what is taken out of it before it is stored (folders, arguments, the computer), the two records of a profile and their limits, the boxes of the flame graph, and what Codex is told about where the time goes, or why nothing (`Why`). The heads are in memory, so a request never waits for the usage store. `session.rs` decides whether a message hears of it (`profile_notes`) and puts it into the message's pack |
 | `brief.rs` | What a run on an issue is told first: evidence pack, remembered facts and earlier runs, in the frame of a pack, which nothing inside it can end; a message that holds that frame gets no pack, and the next one at most a follow-up |
 | `rules.rs` | The twelve rule ids, their kinds (lossy, lossless, measure-only), modes and defaults, per-rule and per-cohort counters, and the fixed thresholds (`FOLLOW_UP_CALLS` 3, `SKELETON_FOLLOW_UP_CALLS` 5, `MIN_JUDGED` 200, `DEMOTE_ABOVE` 0.15, `HEALTHY_BELOW` 0.05) |

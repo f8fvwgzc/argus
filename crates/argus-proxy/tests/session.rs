@@ -1305,6 +1305,9 @@ fn after_a_restart_a_pack_keeps_its_bytes_though_its_file_changed() {
     restarted.restore(session.ledger().clone());
     let (again, seen) = turn(&mut restarted, &graph, &items, &opts);
     assert_eq!(again, first);
+    // The daemon looks once which tables there are, and nothing is new in them.
+    let looked = std::mem::take(&mut restarted.saved.behind);
+    assert_eq!((looked.tables.looks, looked.tables.found), (1, 0));
     assert_eq!(restarted.saved, Default::default(), "counted once");
     assert_eq!(seen.proxy_break_item, None);
     // A retired pack's text is not kept.

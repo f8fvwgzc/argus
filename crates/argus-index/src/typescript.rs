@@ -153,7 +153,7 @@ fn collapse(text: &str) -> String {
 
 /// The grammar for a path: TSX for `.tsx`, JavaScript (which includes JSX) for
 /// `.js`, `.jsx`, `.mjs` and `.cjs`, TypeScript for everything else.
-fn grammar(path: &str) -> Language {
+pub(crate) fn grammar(path: &str) -> Language {
     match path.rsplit('.').next().unwrap_or("") {
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),

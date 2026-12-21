@@ -179,14 +179,14 @@ impl Client {
 
     /// `POST` with a JSON body (send `{}` when there is nothing to say).
     pub fn post<T: DeserializeOwned + Default>(&self, path: &str, body: &impl Serialize) -> Result<T, ApiError> {
+        Ok(coerce(&decode_value(&self.post_bytes(path, body)?)?))
+    }
+
+    /// The raw answer of [`Client::post`], for a question whose answer is compared with the last one.
+    pub fn post_bytes(&self, path: &str, body: &impl Serialize) -> Result<Vec<u8>, ApiError> {
         let url = self.api_url(path)?;
         let body = serde_json::to_vec(body).map_err(|e| ApiError::Decode(e.to_string()))?;
-        Ok(coerce(&decode_value(&self.request(
-            &self.agent,
-            "POST",
-            &url,
-            Some(&body),
-        )?)?))
+        self.request(&self.agent, "POST", &url, Some(&body))
     }
 
     /// `POST` with a long timeout, for `discover` and `import-history`.

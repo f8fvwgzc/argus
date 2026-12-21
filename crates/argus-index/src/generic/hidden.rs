@@ -1,6 +1,7 @@
 //! Receivers that are a variable of which no type is written, where their name is
-//! also that of something else: `store.Open()` calls the package `store`, but not
-//! behind `store := stores[0]`. The same for a field of a base class in C#.
+//! also that of a field of a base class in C#, which is elsewhere. A variable of Go
+//! that hides a package (`store.Open()` behind `store := stores[0]`) is found with
+//! the other uses of the package ([`crate::go::PackageUses`]).
 
 use super::{innermost, text, Definition, File, Tag};
 use crate::facts::fact_site;
@@ -18,13 +19,9 @@ pub(super) fn receivers(
     parsed: &ParsedFile,
 ) -> Vec<FactSite> {
     let lang = file.grammar.lang;
-    // In Go only the packages of the file, in C# every name: the base class is
-    // elsewhere.
-    let packages: Option<HashSet<&str>> = match lang {
-        lang::GO => Some(parsed.imports.iter().map(|i| i.alias.as_str()).collect()),
-        lang::CSHARP if parsed.facts.iter().any(|f| f.kind == fact::INHERITS) => None,
-        _ => return Vec::new(),
-    };
+    if lang != lang::CSHARP || !parsed.facts.iter().any(|f| f.kind == fact::INHERITS) {
+        return Vec::new();
+    }
     let Ok(src) = std::str::from_utf8(file.src) else {
         return Vec::new();
     };
@@ -32,13 +29,12 @@ pub(super) fn receivers(
         .iter()
         .filter_map(|t| text::first_name_before(file.src, t.name_range.start, file.grammar.calls))
         .filter_map(|r| Some((r.start, src.get(r)?)))
-        .filter(|(_, name)| packages.as_ref().is_none_or(|all| all.contains(name)))
         .collect();
     let names = blocks::Calls {
         at: asked,
         defined: defs.iter().map(|d| d.name_start).collect(),
     };
-    if !names.may_be_local(src) {
+    if !names.may_be_local(src, 0) {
         return Vec::new();
     }
     let found = blocks::local_calls(lang, file.tree.root_node(), file.src, &names);

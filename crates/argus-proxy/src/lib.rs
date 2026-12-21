@@ -11,6 +11,7 @@ pub mod fold;
 pub mod graphs;
 pub mod guardian;
 pub mod lockfile;
+mod nearby;
 pub mod noise;
 pub mod notes;
 pub mod profiles;

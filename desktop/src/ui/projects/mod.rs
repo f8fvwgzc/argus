@@ -5,6 +5,10 @@
 //! - `page.rs`: [`ProjectPage`], what is beside it: a session's conversation, or the project.
 //! - `project.rs`: [`ProjectView`], header + text tabs over `worktrees.rs`, `branches.rs` and
 //!   `review.rs`.
+//! - `tables.rs`: [`TablesView`], the databases the project's files describe, with `tables_text.rs` (what
+//!   it says), `diagram.rs` (the layout of its diagram) and `diagram_view.rs` (its canvas).
+//! - `profiles.rs`: [`ProfilesView`], the recorded profiles, with `flame.rs` (the layout of a flame graph)
+//!   and `flame_view.rs` (its canvas). `paint.rs`, `plain_table.rs` and `blank.rs` are shared by the two.
 //! - `lanes.rs`: the lane-graph algorithm (plain functions, no view).
 //! - `data.rs`: [`data::ProjectData`], the selected project's detail and commits, shared by the
 //!   views, the list and the sidebar; `fixtures.rs`: the debug-only `ARGUS_DESKTOP_FIXTURES=1` switch.
@@ -15,25 +19,38 @@
 //! these endpoints: `AppState::projects_supported` is then `Some(false)`.
 //!
 //! `ARGUS_DESKTOP_SELFTEST=projects` (with `ARGUS_DESKTOP_FIXTURES=1` or a daemon that has the
-//! endpoints) opens the first project, a session, the three views and a diff, and logs
+//! endpoints) opens the first project, a session, the Worktrees, Branches and Review views and a diff, and logs
 //! one line per view built.
 
+pub mod blank;
 pub mod branches;
 pub mod data;
+pub mod diagram;
+pub mod diagram_view;
 pub mod fixtures;
+pub mod flame;
+pub mod flame_view;
 pub mod lanes;
 pub mod page;
+pub mod paint;
+pub mod plain_table;
+pub mod profile_text;
+pub mod profiles;
 pub mod project;
 pub mod review;
 pub mod sessions;
 pub mod style;
+pub mod tables;
+pub mod tables_text;
 pub mod worktrees;
 
 pub use branches::BranchesView;
 pub use page::ProjectPage;
+pub use profiles::ProfilesView;
 pub use project::ProjectView;
 pub use review::ReviewView;
 pub use sessions::SessionListView;
+pub use tables::TablesView;
 pub use worktrees::WorktreesView;
 
 /// True when `ARGUS_DESKTOP_SELFTEST=projects` asks for the scripted walk through the views.

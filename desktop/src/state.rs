@@ -263,6 +263,16 @@ pub struct Place {
     pub review: Option<SharedString>,
 }
 
+impl Place {
+    /// The page has a list column, shown or not. A view of a project that takes the whole width has none.
+    fn has_list(&self) -> bool {
+        match self.section.rail() {
+            Rail::Projects => self.project.is_none() || self.session.is_some() || !self.project_tab.is_wide(),
+            rail => matches!(rail, Rail::Live | Rail::Reviews),
+        }
+    }
+}
+
 /// The rows of Live in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LiveFilter {
@@ -308,11 +318,20 @@ pub enum ProjectTab {
     Worktrees,
     Branches,
     Review,
+    /// The databases its files describe.
+    Tables,
+    /// Its recorded profiles.
+    Flame,
 }
 
 impl ProjectTab {
     /// Every tab, in order.
-    pub const ALL: [ProjectTab; 3] = [Self::Worktrees, Self::Branches, Self::Review];
+    pub const ALL: [ProjectTab; 5] = [Self::Worktrees, Self::Branches, Self::Review, Self::Tables, Self::Flame];
+
+    /// It takes the whole width: the list of sessions is not shown beside it.
+    pub fn is_wide(self) -> bool {
+        matches!(self, Self::Tables | Self::Flame)
+    }
 
     /// Stable key for prefs.
     pub fn key(self) -> &'static str {
@@ -320,6 +339,8 @@ impl ProjectTab {
             Self::Worktrees => "worktrees",
             Self::Branches => "branches",
             Self::Review => "review",
+            Self::Tables => "tables",
+            Self::Flame => "flame",
         }
     }
 
@@ -334,6 +355,8 @@ impl ProjectTab {
             Self::Worktrees => "Worktrees",
             Self::Branches => "Branches",
             Self::Review => "Review",
+            Self::Tables => "Tables",
+            Self::Flame => "Flame graph",
         }
     }
 }
@@ -487,6 +510,8 @@ pub struct AppState {
     pub prefs: Prefs,
     prefs_path: Option<PathBuf>,
     pub main_window_visible: bool,
+    /// How often the user, or a change, asked for everything anew.
+    pub refreshes: u32,
     /// The page of the Settings window, and whether that window is open.
     pub settings_page: SettingsPage,
     pub settings_open: bool,
@@ -566,6 +591,7 @@ impl AppState {
             prefs,
             prefs_path,
             main_window_visible: false,
+            refreshes: 0,
             settings_page: SettingsPage::default(),
             settings_open: false,
             message: None,
@@ -682,10 +708,13 @@ impl AppState {
 
     // ---------------------------------------------------------------- actions
 
-    /// Polls status (and projects, when visible) now instead of waiting for the timer.
-    pub fn refresh(&mut self, _cx: &mut Context<Self>) {
+    /// Polls status (and projects, when visible) now instead of waiting for the timer. A page that asks for
+    /// its own data sees it in [`AppState::refreshes`].
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let _ = self.status_kick.unbounded_send(());
         let _ = self.projects_kick.unbounded_send(());
+        self.refreshes += 1;
+        cx.notify();
     }
 
     /// Shows a message in the global status line. Ok and dim messages fade after a few seconds.
@@ -894,8 +923,7 @@ impl AppState {
 
     /// The page has a list column, and it is shown.
     pub fn shows_list(&self) -> bool {
-        let has_list = matches!(self.place.section.rail(), Rail::Projects | Rail::Live | Rail::Reviews);
-        has_list && !self.prefs.list_hidden
+        self.place.has_list() && !self.prefs.list_hidden
     }
 
     /// A column stands left of the page: its list, or the details of the open issue.
@@ -1316,6 +1344,33 @@ fn sort_projects(list: &mut [&Project]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_of_a_project_is_kept_by_its_key_and_two_take_the_whole_width() {
+        for tab in ProjectTab::ALL {
+            assert_eq!(ProjectTab::from_key(tab.key()), Some(tab));
+        }
+        let wide: Vec<&str> = ProjectTab::ALL
+            .into_iter()
+            .filter(|t| t.is_wide())
+            .map(ProjectTab::label)
+            .collect();
+        assert_eq!(wide, ["Tables", "Flame graph"]);
+        let place = |project: Option<&str>, session: Option<&str>, project_tab| Place {
+            section: Section::Projects,
+            project: project.map(|p| p.to_string().into()),
+            session: session.map(|s| s.to_string().into()),
+            project_tab,
+            ..Place::default()
+        };
+        assert!(place(Some("p"), None, ProjectTab::Review).has_list());
+        assert!(!place(Some("p"), None, ProjectTab::Tables).has_list());
+        // A session that is read, and the sessions of every project, need their list on any tab.
+        assert!(place(Some("p"), Some("s"), ProjectTab::Tables).has_list());
+        assert!(place(None, None, ProjectTab::Flame).has_list());
+        let overview = Place::default();
+        assert!(!overview.has_list());
+    }
 
     #[test]
     fn settings_open_on_the_first_page_unless_one_is_asked_for() {

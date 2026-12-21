@@ -683,6 +683,14 @@ pub(super) fn tables(a: &mut Asking, access: Access, x: &Subject) -> Result<Answ
             ));
         }
         a.note_common_calls(&code)?;
+        // The same line can mean the table of each of several databases.
+        let tables: Vec<&NodeRec> = found.facts.iter().filter_map(|f| nodes.get(&f.to)).collect();
+        let called: HashMap<String, String> = tables
+            .iter()
+            .map(|t| t.id.clone())
+            .zip(told_apart(&tables, &x.node))
+            .map(|(id, name)| (id, name.replace('`', "")))
+            .collect();
         for f in &found.facts {
             let Some(t) = nodes.get(&f.to).filter(|n| n.label == DbTable) else {
                 continue;
@@ -701,7 +709,7 @@ pub(super) fn tables(a: &mut Asking, access: Access, x: &Subject) -> Result<Answ
             rows.push((
                 f.certainty,
                 Row {
-                    text: format!("{verbs} {}, nearest in {by}", t.name),
+                    text: format!("{verbs} {}, nearest in {by}", called.get(&t.id).unwrap_or(&t.name)),
                     path: at.map(|e| e.evidence_file.clone()).unwrap_or_default(),
                     line: at.map_or(0, |e| e.start_line),
                     end_line: at.map_or(0, |e| e.end_line),

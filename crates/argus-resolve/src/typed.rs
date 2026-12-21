@@ -9,11 +9,12 @@
 
 use crate::calls::has_implicit_this;
 use crate::edges::Prov;
+use crate::go::Package;
 use crate::imports::Slot;
 use crate::lookup::{At, Found, Resolver};
 use crate::receiver::{Step, Written};
 use crate::symbols::{Lang, Want};
-use crate::types::{is_trait_impl, Meant, Package, Types};
+use crate::types::{is_trait_impl, Meant, Types};
 use crate::written::{folder_of, ITSELF};
 use argus_core::{bound, fact, kind, lang, CallSite, FactSite, SymbolRec};
 use std::cell::{OnceCell, RefCell};
@@ -125,6 +126,7 @@ struct Said<'a> {
 }
 
 /// What a type has under a name.
+#[derive(Clone, Copy)]
 enum Hit<'a> {
     One(&'a SymbolRec, bool),
     Several,
@@ -255,6 +257,12 @@ const FOLLOWED: u8 = 6;
 /// (symbol, name, line) of a use -> the type that is written for it. `None` when two are.
 type ByUse<'a> = HashMap<(&'a str, &'a str, i64), Option<Said<'a>>>;
 
+/// (language, type, its symbol, member, asked from a test) -> what is added to it.
+type Added<'a> = HashMap<(&'a str, String, Option<&'a str>, String, bool), Member<'a>>;
+
+/// (type, member) -> what the type has under that name.
+type Hits<'a> = HashMap<(&'a str, String), Hit<'a>>;
+
 pub(crate) struct Typed<'r, 'a> {
     pub resolver: &'r Resolver<'r, 'a>,
     types: &'r Types<'r, 'a>,
@@ -271,6 +279,14 @@ pub(crate) struct Typed<'r, 'a> {
     /// Base -> the types that name it, worked out when it is first asked for.
     below: OnceCell<HashMap<&'a str, Vec<&'a SymbolRec>>>,
     based_on: RefCell<HashMap<&'a str, Vec<Meant<'a>>>>,
+    /// Asked for a member that most types have from a trait (`clone`, `fmt`),
+    /// [`Self::added`] reads every member of that name: once for each type.
+    added: RefCell<Added<'a>>,
+    /// [`Self::has`]: a type is asked for one member by many calls.
+    hits: RefCell<Hits<'a>>,
+    /// Functions written more than once under one name: which of them runs is not
+    /// told by the type.
+    several: HashSet<&'a str>,
 }
 
 impl<'r, 'a> Typed<'r, 'a> {
@@ -285,6 +301,9 @@ impl<'r, 'a> Typed<'r, 'a> {
             embedded: HashMap::new(),
             below: OnceCell::new(),
             based_on: RefCell::default(),
+            added: RefCell::default(),
+            hits: RefCell::default(),
+            several: HashSet::new(),
         };
         for f in facts {
             let (symbol, key, detail) = (f.symbol_id.as_str(), f.key.as_str(), f.detail.as_str());
@@ -300,6 +319,9 @@ impl<'r, 'a> Typed<'r, 'a> {
                 fact::RETURNS => once(&mut typed.returns, symbol, (said(key), detail)),
                 fact::INHERITS | fact::IMPLEMENTS => {
                     typed.bases.entry(symbol).or_default().push(said(key));
+                }
+                fact::DEFINITIONS => {
+                    typed.several.insert(symbol);
                 }
                 _ => {}
             }
@@ -386,8 +408,8 @@ impl<'r, 'a> Typed<'r, 'a> {
         let here: Vec<&SymbolRec> = found.iter().copied().filter(|s| s.file_path == at.file).collect();
         match (found.as_slice(), here.as_slice()) {
             ([], _) => Member::Outside,
-            ([only], _) => self.is(at, only, ty.sure),
-            (_, [only]) => self.is(at, only, false),
+            ([only], _) => self.is(at, Some(ty.symbol), only, ty.sure),
+            (_, [only]) => self.is(at, Some(ty.symbol), only, false),
             _ => Member::Several,
         }
     }
@@ -395,8 +417,8 @@ impl<'r, 'a> Typed<'r, 'a> {
     /// The member `name` of the type the code is in, or of a base of it.
     pub fn of_own_type(&self, caller: &'a SymbolRec, at: At, name: &str) -> Member<'a> {
         match self.own_type(caller) {
-            Some(symbol) => match self.hit(symbol, name, BASES, &mut HashSet::new()) {
-                Hit::One(found, sure) => self.is(at, found, sure),
+            Some(symbol) => match self.has(symbol, name) {
+                Hit::One(found, sure) => self.is(at, Some(symbol), found, sure),
                 _ => Member::Unwritten,
             },
             None => Member::Unwritten,
@@ -439,10 +461,10 @@ impl<'r, 'a> Typed<'r, 'a> {
                 wrapped: Wrapped::In(_),
                 ..
             }) => Member::Outside,
-            Value::Of(ty) => match self.hit(ty.symbol, name, BASES, &mut HashSet::new()) {
+            Value::Of(ty) => match self.has(ty.symbol, name) {
                 Hit::One(found, sure) => {
                     let of_wrapper = ty.wrapped == Wrapped::Maybe && OF_WRAPPERS.contains(&name);
-                    self.is(at, found, sure && ty.sure && !of_wrapper)
+                    self.is(at, Some(ty.symbol), found, sure && ty.sure && !of_wrapper)
                 }
                 Hit::Several => Member::Several,
                 Hit::Unclear => Member::Unwritten,
@@ -460,19 +482,20 @@ impl<'r, 'a> Typed<'r, 'a> {
                 }
                 Hit::Nothing => self.added(caller, at, &ty.symbol.name, Some(ty.symbol), name),
             },
+            // `super().name()` runs the method of the base itself.
             Value::Bases(of) => match self.hit_of_bases(of, name, BASES, &mut HashSet::new()) {
-                Hit::One(found, sure) => self.is(at, found, sure),
+                Hit::One(found, sure) => self.is(at, None, found, sure),
                 Hit::Several => Member::Several,
                 Hit::Unclear => Member::Unwritten,
                 Hit::Nothing => Member::Outside,
             },
             Value::Module(file) => match self.resolver.imports.exported(ix, file, name, name, Want::Callable) {
-                Some(found) => self.is(at, found, true),
+                Some(found) => self.is(at, None, found, true),
                 None => Member::Unwritten,
             },
-            Value::Package(folder, sure) => match self.types.of_go(folder, "", name, Want::Callable).as_slice() {
-                [only] => self.is(at, only, sure),
-                [] if !self.types.of_go(folder, "", name, Want::Type).is_empty() => Member::Outside,
+            Value::Package(folder, sure) => match self.types.in_go_package(folder, name, Want::Callable).as_slice() {
+                [only] => self.is(at, None, only, sure),
+                [] if !self.types.in_go_package(folder, name, Want::Type).is_empty() => Member::Outside,
                 [] if sure => Member::Outside,
                 [] => Member::Unwritten,
                 _ => Member::Several,
@@ -480,7 +503,7 @@ impl<'r, 'a> Typed<'r, 'a> {
             Value::Several(types) => {
                 let mut found: Vec<&SymbolRec> = Vec::new();
                 for ty in types {
-                    match self.hit(ty, name, BASES, &mut HashSet::new()) {
+                    match self.has(ty, name) {
                         Hit::One(one, _) if found.iter().any(|f| f.id == one.id) => {}
                         Hit::One(one, _) => found.push(one),
                         Hit::Nothing => {}
@@ -489,7 +512,7 @@ impl<'r, 'a> Typed<'r, 'a> {
                     }
                 }
                 match found.as_slice() {
-                    [only] => self.is(at, only, false),
+                    [only] => self.is(at, None, only, false),
                     [] => Member::Outside,
                     _ => Member::Several,
                 }
@@ -500,14 +523,16 @@ impl<'r, 'a> Typed<'r, 'a> {
         }
     }
 
-    /// A member that was found, with the one that runs when it is of an interface.
-    fn is(&self, at: At, found: &'a SymbolRec, sure: bool) -> Member<'a> {
-        let prov = match sure {
+    /// A member that was found on a value of the type `of`, with the one that runs
+    /// when it is of an interface.
+    fn is(&self, at: At, of: Option<&'a SymbolRec>, found: &'a SymbolRec, sure: bool) -> Member<'a> {
+        let prov = match sure && !self.several.contains(found.id.as_str()) {
             true if found.file_path == at.file => Prov::SAME_FILE,
             true => Prov::IMPORTED,
             false => Prov::INFERRED_HIGH,
         };
-        Member::Is(found, prov, self.runs(found).map(|runs| (runs, Prov::INFERRED_HIGH)))
+        let runs = of.and_then(|of| self.runs(of, found));
+        Member::Is(found, prov, runs.map(|runs| (runs, Prov::INFERRED_HIGH)))
     }
 
     /// A member that is written outside the type: an extension of Kotlin or C#, a
@@ -520,6 +545,16 @@ impl<'r, 'a> Typed<'r, 'a> {
         if !matches!(lang, lang::KOTLIN | lang::CSHARP | lang::RUST) {
             return Member::Outside;
         }
+        let key = (
+            lang,
+            ty.to_string(),
+            symbol.map(|s| s.id.as_str()),
+            name.to_string(),
+            caller.is_test,
+        );
+        if let Some(known) = self.added.borrow().get(&key) {
+            return known.clone();
+        }
         let mut found: Vec<(&SymbolRec, &str)> = ix
             .named_iter(name, Want::Member)
             .filter(|s| ix.lang_name(&s.file_path) == lang && (caller.is_test || !s.is_test))
@@ -528,11 +563,13 @@ impl<'r, 'a> Typed<'r, 'a> {
         if found.iter().any(|(_, of)| *of == ty) {
             found.retain(|(_, of)| *of == ty);
         }
-        match found.as_slice() {
+        let member = match found.as_slice() {
             [] => Member::Outside,
             [(only, _)] => Member::Is(only, Prov::INFERRED_BARE, None),
             _ => Member::Several,
-        }
+        };
+        self.added.borrow_mut().insert(key, member.clone());
+        member
     }
 
     /// The type that `member` is added to, when a value of the type `ty` can be one:
@@ -584,14 +621,16 @@ impl<'r, 'a> Typed<'r, 'a> {
         found.into_iter().find(|s| Want::Type.admits(&s.kind))
     }
 
-    /// What runs when the method of an interface is called: the method of the one
-    /// class outside the tests that implements it.
-    fn runs(&self, member: &'a SymbolRec) -> Option<&'a SymbolRec> {
+    /// What runs when the method of an interface is called on a value of the type
+    /// `of`: the method of the one class below that type, outside the tests, that
+    /// has it. A value of a class that can be made can be of that class itself,
+    /// which runs the method it has from the interface.
+    fn runs(&self, of: &'a SymbolRec, member: &'a SymbolRec) -> Option<&'a SymbolRec> {
         let interface = self.owner_of(member).filter(|o| self.is_interface(o))?;
-        match self
-            .implementations(interface, &member.name, &HashSet::new())
-            .as_slice()
-        {
+        if !self.is_interface(of) && !is_abstract(of) {
+            return None;
+        }
+        match self.implementations(of, &member.name, &HashSet::new())?.as_slice() {
             [only] if !self.is_met_by_others(interface, only) => Some(only).copied().filter(|m| m.id != member.id),
             _ => None,
         }
@@ -630,15 +669,24 @@ impl<'r, 'a> Typed<'r, 'a> {
     }
 
     /// The methods `name` of the classes that implement an interface, one for
-    /// each class. An abstract class is none, and neither is one of the tests.
-    /// `above` are the types that led here: a struct can have an interface in it
-    /// that it implements itself.
-    fn implementations(&self, interface: &'a SymbolRec, name: &str, above: &HashSet<&'a str>) -> Vec<&'a SymbolRec> {
-        let is_one = |s: &SymbolRec| {
-            !self.is_interface(s) && !s.is_test && !s.signature.split_whitespace().any(|word| word == "abstract")
-        };
+    /// each class. An abstract class is none, and neither is one of the tests. A
+    /// class without one of its own runs the one of the interface: its body, or
+    /// what C# implements under another name (`void ILoader.Fetch()`). `None` when
+    /// it is not clear what a class has. `above` are the types that led here: a
+    /// struct can have an interface in it that it implements itself.
+    fn implementations(
+        &self,
+        interface: &'a SymbolRec,
+        name: &str,
+        above: &HashSet<&'a str>,
+    ) -> Option<Vec<&'a SymbolRec>> {
+        let is_one = |s: &SymbolRec| !self.is_interface(s) && !s.is_test && !is_abstract(s);
         let mut above = above.clone();
         above.insert(&interface.id);
+        let kept = match self.own(interface, name).as_slice() {
+            [(only, _)] => Some(*only),
+            _ => None,
+        };
         let mut found = Vec::new();
         let (mut left, mut seen) = (vec![interface], HashSet::from([interface.id.as_str()]));
         while let Some(of) = left.pop() {
@@ -647,17 +695,24 @@ impl<'r, 'a> Typed<'r, 'a> {
                     continue;
                 }
                 left.push(below);
-                if is_one(below) {
-                    if let Hit::One(member, _) = self.hit(below, name, BASES, &mut above.clone()) {
-                        // Two classes can have it from one base.
-                        if !found.iter().any(|f: &&SymbolRec| f.id == member.id) {
-                            found.push(member);
-                        }
-                    }
+                if !is_one(below) {
+                    continue;
+                }
+                let member = match self.hit(below, name, BASES, &mut above.clone()) {
+                    Hit::One(member, _) => member,
+                    Hit::Nothing => match kept {
+                        Some(kept) => kept,
+                        None => continue,
+                    },
+                    Hit::Several | Hit::Unclear => return None,
+                };
+                // Two classes can have it from one base.
+                if !found.iter().any(|f: &&SymbolRec| f.id == member.id) {
+                    found.push(member);
                 }
             }
         }
-        found
+        Some(found)
     }
 
     /// Base -> the types that name it.
@@ -682,37 +737,22 @@ impl<'r, 'a> Typed<'r, 'a> {
     // -----------------------------------------------------------------------
 
     /// The member `name` of a type: its own, or the one of the nearest base.
+    fn has(&self, of: &'a SymbolRec, name: &str) -> Hit<'a> {
+        let key = (of.id.as_str(), name.to_string());
+        if let Some(known) = self.hits.borrow().get(&key) {
+            return *known;
+        }
+        let hit = self.hit(of, name, BASES, &mut HashSet::new());
+        self.hits.borrow_mut().insert(key, hit);
+        hit
+    }
+
+    /// [`Self::has`] on the way: `seen` are the types that led here.
     fn hit(&self, of: &'a SymbolRec, name: &str, depth: u8, seen: &mut HashSet<&'a str>) -> Hit<'a> {
         if !seen.insert(&of.id) {
             return Hit::Nothing;
         }
-        let mut own: Vec<(&SymbolRec, bool)> = Vec::new();
-        if self.resolver.ix.lang_name(&of.file_path) == lang::GO {
-            let methods = self.types.of_go(folder_of(&of.file_path), &of.name, name, Want::Member);
-            own.extend(methods.into_iter().map(|m| (m, true)));
-        } else {
-            let mut parts = self.types.parts(of);
-            // Rust takes a method of the type itself before the one of a trait.
-            parts.sort_by_key(|(part, _)| is_trait_impl(part));
-            let mut of_trait = false;
-            for (part, sure) in parts {
-                if is_trait_impl(part) && !of_trait {
-                    of_trait = true;
-                    if !own.is_empty() {
-                        break;
-                    }
-                }
-                let member = format!("{}.{name}", part.qualified_name);
-                let found = self.resolver.ix.in_scope(&part.file_path, &member);
-                for m in found.into_iter().filter(|s| Want::Member.admits(&s.kind)) {
-                    // A class and an interface that are merged have one name.
-                    if !own.iter().any(|(o, _)| o.id == m.id) {
-                        own.push((m, sure));
-                    }
-                }
-            }
-        }
-        match own.as_slice() {
+        match self.own(of, name).as_slice() {
             [(only, sure)] => return Hit::One(only, *sure),
             [] => {}
             _ => return Hit::Several,
@@ -727,7 +767,49 @@ impl<'r, 'a> Typed<'r, 'a> {
         if let Some(found) = self.unlisted(of, name, seen) {
             return found;
         }
-        self.hit_of_bases(of, name, depth, seen)
+        match self.hit_of_bases(of, name, depth, seen) {
+            // What the type derefs to has methods too, and which type that is is
+            // not read. What every value has (`clone`) is still its own.
+            Hit::Nothing if self.derefs(of) && !SAME_VALUE.contains(&name) => Hit::Unclear,
+            hit => hit,
+        }
+    }
+
+    /// The members `name` that a type has itself, in all its parts.
+    fn own(&self, of: &'a SymbolRec, name: &str) -> Vec<(&'a SymbolRec, bool)> {
+        let mut own: Vec<(&SymbolRec, bool)> = Vec::new();
+        if self.resolver.ix.lang_name(&of.file_path) == lang::GO {
+            let methods = self.types.of_go(folder_of(&of.file_path), &of.name, name, Want::Member);
+            own.extend(methods.into_iter().map(|m| (m, true)));
+            return own;
+        }
+        let mut parts = self.types.parts(of);
+        // Rust takes a method of the type itself before the one of a trait.
+        parts.sort_by_key(|(part, _)| is_trait_impl(part));
+        let mut of_trait = false;
+        for (part, sure) in parts {
+            if is_trait_impl(part) && !of_trait {
+                of_trait = true;
+                if !own.is_empty() {
+                    break;
+                }
+            }
+            let member = format!("{}.{name}", part.qualified_name);
+            let found = self.resolver.ix.in_scope(&part.file_path, &member);
+            for m in found.into_iter().filter(|s| Want::Member.admits(&s.kind)) {
+                // A class and an interface that are merged have one name.
+                if !own.iter().any(|(o, _)| o.id == m.id) {
+                    own.push((m, sure));
+                }
+            }
+        }
+        own
+    }
+
+    /// Rust: `impl Deref for Wrapper` gives a `Wrapper` the methods of another type,
+    /// and its own `deref`.
+    fn derefs(&self, of: &'a SymbolRec) -> bool {
+        self.resolver.ix.lang_name(&of.file_path) == lang::RUST && !self.own(of, "deref").is_empty()
     }
 
     /// Go and Rust: an interface names its methods in its text alone, so that what is
@@ -743,7 +825,9 @@ impl<'r, 'a> Typed<'r, 'a> {
         if !methods.contains(&name) {
             return names_others(of, lang).then_some(Hit::Unclear);
         }
-        let mut found = self.implementations(of, name, seen);
+        let Some(mut found) = self.implementations(of, name, seen) else {
+            return Some(Hit::Unclear);
+        };
         if found.is_empty() && lang == lang::GO {
             let has_all = |owner: &'a SymbolRec| {
                 let folder = folder_of(&owner.file_path);
@@ -907,7 +991,7 @@ impl<'r, 'a> Typed<'r, 'a> {
         }
         if !said.ty.contains('(') {
             let written = if said.from.is_empty() { said.ty } else { said.from };
-            return self.of_type(user, at.file, written);
+            return self.not_made_by_another(self.of_type(user, at.file, written));
         }
         let Some(written) = Written::of(said.ty) else {
             return Value::Unwritten;
@@ -928,12 +1012,36 @@ impl<'r, 'a> Typed<'r, 'a> {
             }
             _ => self.value(user, at, &written, left - 1),
         };
-        match value {
+        match self.not_made_by_another(value) {
             Value::Of(ty) if ty.wrapped != Wrapped::No => Value::Of(Type {
                 wrapped: Wrapped::Maybe,
                 ..ty
             }),
             found => found,
+        }
+    }
+
+    /// A fact says `New` also for what `New()` gives.
+    fn not_made_by_another(&self, value: Value<'a>) -> Value<'a> {
+        match value {
+            Value::Of(ty) if self.makes_another(ty.symbol) => Value::Unwritten,
+            found => found,
+        }
+    }
+
+    /// Python: `__new__` of a class can give an object of another one, unless it
+    /// says that it gives the class itself.
+    fn makes_another(&self, class: &'a SymbolRec) -> bool {
+        if self.resolver.ix.lang_name(&class.file_path) != lang::PYTHON {
+            return false;
+        }
+        match self.has(class, "__new__") {
+            Hit::One(new, _) => {
+                let gives = self.returns.get(new.id.as_str()).copied().flatten();
+                !gives.is_some_and(|(said, _)| is_itself(said.ty) || said.ty == class.name)
+            }
+            Hit::Several => true,
+            Hit::Nothing | Hit::Unclear => false,
         }
     }
 
@@ -989,9 +1097,12 @@ impl<'r, 'a> Typed<'r, 'a> {
         }
         if lang == lang::GO {
             return match self.types.go_package(at.file, first.name) {
-                Package::In(folder, sure) => (Value::Package(folder, sure), 1),
-                Package::Outside => (Value::Outside(String::new()), 1),
-                Package::Unclear => (Value::Unwritten, 1),
+                Some(Package::Outside) => (Value::Outside(String::new()), 1),
+                Some(package) => match package.folder() {
+                    Some((folder, sure)) => (Value::Package(folder, sure), 1),
+                    None => (Value::Unwritten, 1),
+                },
+                None => (Value::Unwritten, 1),
             };
         }
         if lang == lang::RUST {
@@ -1047,7 +1158,7 @@ impl<'r, 'a> Typed<'r, 'a> {
             // The method of a class further out is called the same way.
             let mut around = self.own_type(user);
             while let Some(own) = around {
-                if let Hit::One(found, sure) = self.hit(own, step.name, BASES, &mut HashSet::new()) {
+                if let Hit::One(found, sure) = self.has(own, step.name) {
                     return self.returned(found, Some(own), sure, left);
                 }
                 around = self.owner_of(own);
@@ -1089,7 +1200,10 @@ impl<'r, 'a> Typed<'r, 'a> {
     /// the class itself when it is one.
     fn returned(&self, function: &'a SymbolRec, on: Option<&'a SymbolRec>, sure: bool, left: u8) -> Value<'a> {
         if Want::Type.admits(&function.kind) {
-            return Value::Of(Type::plain(function, sure));
+            return match self.makes_another(function) {
+                true => Value::Unwritten,
+                false => Value::Of(Type::plain(function, sure)),
+            };
         }
         let Some(Some((written, around))) = self.returns.get(function.id.as_str()).copied() else {
             return Value::Unwritten;
@@ -1163,7 +1277,7 @@ impl<'r, 'a> Typed<'r, 'a> {
             }
             Value::Package(folder, sure) => {
                 let want = if step.is_call { Want::Callable } else { Want::Type };
-                match self.types.of_go(folder, "", step.name, want).as_slice() {
+                match self.types.in_go_package(folder, step.name, want).as_slice() {
                     [only] => self.returned(only, None, sure, left),
                     _ => Value::Unwritten,
                 }
@@ -1204,7 +1318,7 @@ impl<'r, 'a> Typed<'r, 'a> {
                 return and_sure(self.of_field(owner, said, left), true);
             }
         }
-        match self.hit(ty.symbol, step.name, BASES, &mut HashSet::new()) {
+        match self.has(ty.symbol, step.name) {
             Hit::One(found, sure) => return and_sure(self.returned(found, Some(ty.symbol), sure, left), true),
             Hit::Several | Hit::Unclear => return Value::Unwritten,
             Hit::Nothing => {}
@@ -1221,7 +1335,7 @@ impl<'r, 'a> Typed<'r, 'a> {
                 if let Some((owner, said)) = self.field(ty.symbol, &field, BASES) {
                     return and_sure(self.of_field(owner, said, left), true);
                 }
-            } else if let Hit::One(found, sure) = self.hit(ty.symbol, &getter(step.name), BASES, &mut HashSet::new()) {
+            } else if let Hit::One(found, sure) = self.has(ty.symbol, &getter(step.name)) {
                 return and_sure(self.returned(found, Some(ty.symbol), sure, left), true);
             }
         }
@@ -1318,8 +1432,11 @@ fn is_itself(name: &str) -> bool {
     ITSELF.contains(&name) || name == "Self"
 }
 
+/// `super` of Rust is the module above, and no base.
 fn is_super(name: &str, lang: &str) -> bool {
-    name == "super" || (name == "base" && lang == lang::CSHARP) || (name == "parent" && lang == lang::PHP)
+    (name == "super" && lang != lang::RUST)
+        || (name == "base" && lang == lang::CSHARP)
+        || (name == "parent" && lang == lang::PHP)
 }
 
 /// A base without its type arguments.
@@ -1356,6 +1473,11 @@ fn extended<'a>(s: &'a SymbolRec, lang: &str) -> Option<&'a str> {
         .strip_prefix('<')
         .map_or(ty, |t| t.split_once("> ").map_or(t, |(_, t)| t));
     name_of(plain(ty))
+}
+
+/// A class that cannot be made itself: `abstract class Store`.
+fn is_abstract(class: &SymbolRec) -> bool {
+    class.signature.split_whitespace().any(|word| word == "abstract")
 }
 
 /// `impl<T: Display> Label for T`

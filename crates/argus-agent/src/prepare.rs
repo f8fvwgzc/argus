@@ -9,7 +9,7 @@ use crate::prompt::{first_message, First};
 use crate::review::{Scope, Stage, Target};
 use crate::runtime::Run;
 use crate::tools::{best_root, pull_text, Bench};
-use crate::{scope, Host, ProjectInfo};
+use crate::{repeats, scope, Host, ProjectInfo};
 use anyhow::{anyhow, bail, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -93,6 +93,7 @@ pub(crate) fn first<'a>(run: &Run<'a>) -> Result<(Bench<'a>, String)> {
         s.private.note.clone()
     });
     let memory = first_notes(&bench, &resolved.title);
+    let candidates = repeats::candidates(&bench);
     let message = first_message(
         &bench,
         &First {
@@ -101,6 +102,7 @@ pub(crate) fn first<'a>(run: &Run<'a>) -> Result<(Bench<'a>, String)> {
             pull: pull.as_ref().map(pull_text),
             note: &note,
             memory: &memory,
+            candidates: &candidates,
         },
     )?;
     run.cancel.check()?;

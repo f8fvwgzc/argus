@@ -30,7 +30,7 @@ const FILES: [(&str, &str); 4] = [
 ];
 
 fn is_for_the_resolver(kind: &str) -> bool {
-    [fact::TYPED, fact::FIELD, fact::RETURNS].contains(&kind)
+    [fact::TYPED, fact::FIELD, fact::RETURNS, fact::DEFINITIONS].contains(&kind)
 }
 
 /// The same graph with and without the facts about types.

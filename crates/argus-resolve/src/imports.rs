@@ -42,8 +42,6 @@ pub(crate) struct Imports<'a> {
     modules: HashMap<(&'a str, &'a str), Slot<&'a str>>,
     /// file -> the files it re-exports wholesale (`export * from "./x"`).
     stars: HashMap<&'a str, BTreeSet<&'a str>>,
-    /// Go file -> the packages it imports without a name (`import . "shop/tax"`).
-    dots: HashMap<&'a str, Vec<&'a str>>,
     /// file -> the symbol ids the indexer marked as its default export. An id
     /// that is no symbol of the input (an anonymous function, an object) stays
     /// in the set: the file has a default export, and it is not some other symbol.
@@ -78,7 +76,6 @@ impl<'a> Imports<'a> {
             names: HashMap::new(),
             modules: HashMap::new(),
             stars: HashMap::new(),
-            dots: HashMap::new(),
             defaults: HashMap::new(),
             bound: HashMap::new(),
             guessed: HashSet::new(),
@@ -102,13 +99,9 @@ impl<'a> Imports<'a> {
                     let file = imports.bind_script(ix, file, site);
                     file.map(|file| Module { file, is_sure: true })
                 }
-                // The others are for the names of types ([`crate::types`]).
-                Lang::Other => {
-                    if site.alias == "." {
-                        imports.dots.entry(&file.path).or_default().push(&site.module);
-                    }
-                    continue;
-                }
+                // Those of Go name a folder ([`crate::go`]), the others are for the
+                // names of types ([`crate::types`]).
+                Lang::Other => continue,
             };
             match target {
                 // The import site carries no line, so the evidence is the file alone.
@@ -249,21 +242,6 @@ impl<'a> Imports<'a> {
     /// What the local `alias` in `file` stands for when an import bound it to a name.
     pub fn name(&self, file: &str, alias: &str) -> Option<Slot<(&'a str, &'a str)>> {
         self.names.get(&(file, alias)).copied()
-    }
-
-    /// True when a bare name in the Go file `from` can be one that the Go file `to`
-    /// defines: both are in one package, which is a folder, or `from` imports the
-    /// package of `to` with a dot. Where a module starts is not read, so an import
-    /// path is told by its last part.
-    pub fn go_reaches(&self, from: &str, to: &str) -> bool {
-        let folder = |path: &str| path.rsplit_once('/').map_or("", |(folder, _)| folder).to_string();
-        let (from_folder, to_folder) = (folder(from), folder(to));
-        let last = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
-        let dotted = || {
-            let packages = self.dots.get(from).into_iter().flatten();
-            packages.into_iter().any(|p| last(p) == last(&to_folder))
-        };
-        from_folder == to_folder || dotted()
     }
 
     /// Every name an import binds to one name of one file: the file it is bound

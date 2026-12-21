@@ -87,30 +87,17 @@ fn unknown(name: &str, database: Option<&str>, closest: &[&str]) -> String {
 /// What is known, from the daemon when it has the folder, else from the
 /// repository's own graph.
 fn read(args: &SchemaArgs, repo: &Path, db: &Path, own: bool) -> Result<Known> {
-    let mut is_old = false;
+    let mut told = Told::Nothing;
     if !own {
-        match from_daemon(&args.daemon, "schema", &json!({ "repo": repo.to_string_lossy() }))? {
-            Told::Answer(value) => {
-                if let Some(reason) = value["reason"].as_str() {
-                    bail!("{reason}");
-                }
-                return Ok(serde_json::from_value(value)?);
+        told = from_daemon(&args.daemon, "schema", &json!({ "repo": repo.to_string_lossy() }))?;
+        if let Told::Answer(value) = told {
+            if let Some(reason) = value["reason"].as_str() {
+                bail!("{reason}");
             }
-            Told::NoSuchQuestion => is_old = true,
-            Told::Nothing => {}
+            return Ok(serde_json::from_value(value)?);
         }
     }
-    let nothing = || {
-        let repo = repo.display();
-        if is_old {
-            anyhow!(
-                "{repo} has no code graph of its own, and the Argus that is running is older than this command. \
-                 Update Argus, or run `argus index` in the folder."
-            )
-        } else {
-            anyhow!("{repo} has no code graph yet. Run `argus index` in it, or add the folder in Argus.")
-        }
-    };
+    let nothing = || crate::ask::no_graph(repo, &told);
     if !db.exists() {
         return Err(nothing());
     }

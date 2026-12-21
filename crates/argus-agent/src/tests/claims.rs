@@ -47,7 +47,7 @@ fn a_finding_and_the_summary_say_what_was_not_found() {
                 { "text": "first_item()", "why": nowhere, "where": "body" },
                 { "text": "show_all()", "why": nowhere, "where": "challenge" },
             ],
-            "unknown": 1,
+            "unknown": 1, "not_looked_at": 0,
         }),
         "{review:#}"
     );
@@ -56,15 +56,15 @@ fn a_finding_and_the_summary_say_what_was_not_found() {
         json!({
             "checked": 2, "confirmed": 1,
             "not_found": [{ "text": "EmptyBasket", "why": nowhere, "where": "summary" }],
-            "unknown": 1,
+            "unknown": 1, "not_looked_at": 0,
         })
     );
-    let totals = json!({ "checked": 9, "confirmed": 3, "not_found": 6, "unknown": 2 });
+    let totals = json!({ "checked": 9, "confirmed": 3, "not_found": 6, "unknown": 2, "not_looked_at": 0 });
     assert_eq!(seen["claim_totals"], totals);
     assert_eq!(lab.get("reviews")["claim_totals"], totals);
     assert_eq!(
         lab.get("reviews?project=other")["claim_totals"],
-        json!({ "checked": 0, "confirmed": 0, "not_found": 0, "unknown": 0 })
+        json!({ "checked": 0, "confirmed": 0, "not_found": 0, "unknown": 0, "not_looked_at": 0 })
     );
 
     // The finding is reported as always, and the model hears nothing of it.
@@ -112,13 +112,13 @@ fn a_changed_finding_is_looked_up_again_with_its_challenge() {
                 "text": "show_all()", "where": "challenge",
                 "why": "the name is in no file of this version and not in the diff",
             }],
-            "unknown": 0,
+            "unknown": 0, "not_looked_at": 0,
         }),
         "{seen:#}"
     );
     assert_eq!(
         seen["review"]["claims"],
-        json!({ "checked": 0, "confirmed": 0, "not_found": [], "unknown": 0 })
+        json!({ "checked": 0, "confirmed": 0, "not_found": [], "unknown": 0, "not_looked_at": 0 })
     );
 }
 

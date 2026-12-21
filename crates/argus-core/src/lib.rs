@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod go;
 pub mod names;
 pub mod process;
 pub mod programs;
@@ -355,6 +356,12 @@ pub mod fact {
     /// Not noted for types no symbol of a repository can have (numbers, text,
     /// lists). Produces no edge.
     pub const RETURNS: &str = "returns";
+    /// The function or method is written more than once under its qualified name:
+    /// overloads, the `from` of several `impl From<_>`, code for two systems. The
+    /// graph keeps one symbol for them, with the lines of the first. key = how
+    /// many times. Produces no edge; the resolver does not say that a call surely
+    /// runs those lines.
+    pub const DEFINITIONS: &str = "definitions";
 }
 
 /// The folders that make routes (see [`fact::API_BY_FOLDER`]).
@@ -466,12 +473,23 @@ pub struct CallSite {
 /// `../shared/util`, `express`); `name` is the exported name, `default` for a
 /// default import and `*` for a namespace import or `require`.
 ///
-/// Java, Kotlin, C# and Go load no file with an import, it only says what a name of
-/// a type means. `module` is the package, the namespace or the import path, `name`
-/// what is taken from it (`Owner` of `import shop.model.Owner;`), and `*` for all of
-/// it (`import shop.model.*;`, `using Shop.Models;`). The alias is `*` then, `global`
-/// for a `global using`, and `.` for a dot import of Go. The package a file of Java
-/// or Kotlin is in has neither name nor alias.
+/// Java, Kotlin and C# load no file with an import, it only says what a name of a
+/// type means. `module` is the package or the namespace, `name` what is taken from
+/// it (`Owner` of `import shop.model.Owner;`), and `*` for all of it
+/// (`import shop.model.*;`, `using Shop.Models;`). The alias is `*` then, and
+/// `global` for a `global using`. The package a file of Java or Kotlin is in has
+/// neither name nor alias.
+///
+/// Go loads no file with an import either: it names a package, which is a folder of
+/// the repository or something elsewhere. `module` is the path of the package and
+/// `alias` the name it has in the file, `.` for a dot import and `_` for one that
+/// binds no name. `name` is `*` when the import writes that name, and "" when it is
+/// only what the path suggests. The sites called as in [`go`] are no imports: one
+/// says what a file calls its own package, the others what a `go.mod` says about
+/// where the paths of its folders start. The folder of an import is found with
+/// them, and only where no `go.mod` covers the file is it guessed from the imports
+/// alone. That folder is where a call through the package and a type named after
+/// it (`store.Store`) are looked up.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImportSite {
     pub id: String,

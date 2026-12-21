@@ -2,8 +2,8 @@
 //! after each change, leave the same nodes, edges and tables.
 
 use argus_core::schema::Schema;
-use argus_core::{Direction, EdgeRec, EdgeType, NodeLabel, NodeRec};
-use argus_retrieve::{index_repo, IndexOptions};
+use argus_core::{AppRecord, Direction, EdgeRec, EdgeType, MemoryRec, NodeLabel, NodeRec, PageRec};
+use argus_retrieve::{index_repo, is_current, start_from_copy, IndexOptions};
 use argus_store::{GraphStore, Store};
 use std::path::{Path, PathBuf};
 
@@ -294,4 +294,159 @@ fn files_that_come_one_by_one_leave_the_graph_of_one_run() {
         let whole = whole.get_or_insert_with(|| folder.at_once());
         assert_eq!(found, *whole, "backwards: {backwards}");
     }
+}
+
+/// A main checkout with the files of [`FILES`] and one outside of every service,
+/// its graph, and a worktree of it in a folder with another name.
+fn with_worktree() -> (Folder, Store, Folder) {
+    let mut main = Folder::new();
+    let tree = Folder::new();
+    for folder in [&main, &tree] {
+        for (path, text) in FILES {
+            folder.write(path, text);
+        }
+        folder.write("setup.py", "def install():\n    return 1\n");
+    }
+    let own = main.root().join(".git/worktrees/fast");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("commondir"), "../..\n").unwrap();
+    tree.write(".git", &format!("gitdir: {}\n", own.display()));
+    let renamed = tree.dir.path().join("fast");
+    std::fs::rename(tree.root(), &renamed).unwrap();
+    std::os::unix::fs::symlink(&renamed, tree.root()).unwrap();
+    let store = main.store();
+    index(&store, &main.root());
+    (main, store, tree)
+}
+
+#[test]
+fn the_graph_of_a_worktree_that_starts_as_a_copy_is_that_of_a_first_run() {
+    let (_main, store, mut tree) = with_worktree();
+    // What was learned and counted in the main checkout.
+    let fact = MemoryRec {
+        id: "m1".into(),
+        kind: "fact".into(),
+        text: "Orders are saved by shop/repo.py".into(),
+        ..MemoryRec::default()
+    };
+    store.put_memory(&fact).unwrap();
+    let page = PageRec {
+        id: "p1".into(),
+        slug: "orders".into(),
+        title: "Orders".into(),
+        ..PageRec::default()
+    };
+    store.put_page(&page).unwrap();
+    let record = AppRecord {
+        kind: "note".into(),
+        id: "n1".into(),
+        ..AppRecord::default()
+    };
+    store.put_records(&[record]).unwrap();
+
+    // Two of eleven files differ.
+    tree.write(
+        "shop/repo.py",
+        "from shop.models import Order\n\n\ndef load(session, id):\n    return session.query(Order).filter(Order.id == id).one()\n\n\n\
+         def remove(db, id):\n    db.execute(\"DELETE FROM orders WHERE id = ?\", (id,))\n",
+    );
+    tree.remove("reports/report.py");
+    let at = tree.dir.path().join("copied.lbug");
+    let options = IndexOptions::default();
+    let before = graph(&store);
+    assert!(start_from_copy(&store, &at, &tree.root(), &options).unwrap());
+    assert_eq!(graph(&store), before, "the main checkout keeps its graph");
+
+    let copy = Store::open(&at).unwrap();
+    assert!(!is_current(&copy, &tree.root()).unwrap(), "not before its index");
+    let report = index_repo(&copy, &tree.root(), &options).unwrap();
+    assert_eq!((report.indexed, report.removed, report.unchanged), (1, 1, 9));
+    assert!(is_current(&copy, &tree.root()).unwrap());
+    let found = graph(&copy);
+    assert!(found != before);
+    assert_eq!(found, tree.at_once());
+    assert!(copy.recent_memories(None, &[], 10).unwrap().is_empty());
+    assert!(copy.get_page("orders").unwrap().is_none());
+    assert!(copy.get_record("note", "n1").unwrap().is_none());
+    // Only what is here is found by its words.
+    let names = |words: &str| -> Vec<String> { copy.search(words, 5).unwrap().into_iter().map(|h| h.name).collect() };
+    assert!(names("remove").contains(&"remove".to_string()));
+    assert!(!names("totals").contains(&"totals".to_string()));
+    assert!(!tree.dir.path().join("copied.lbug.copying").exists());
+}
+
+#[test]
+fn a_worktree_without_a_change_gets_the_graph_of_a_first_run_from_a_copy_too() {
+    let (_main, store, mut tree) = with_worktree();
+    let at = tree.dir.path().join("copied.lbug");
+    assert!(start_from_copy(&store, &at, &tree.root(), &IndexOptions::default()).unwrap());
+    let copy = Store::open(&at).unwrap();
+    index(&copy, &tree.root());
+    assert_eq!(graph(&copy), tree.at_once());
+}
+
+#[test]
+fn a_graph_is_copied_only_for_nearly_the_same_files() {
+    let (main, store, tree) = with_worktree();
+    let at = tree.dir.path().join("copied.lbug");
+    let copied = |root: &Path| {
+        let copied = start_from_copy(&store, &at, root, &IndexOptions::default()).unwrap();
+        assert_eq!(at.exists(), copied);
+        if copied {
+            std::fs::remove_file(&at).unwrap();
+        }
+        copied
+    };
+    // Two of twelve files: one is changed and one is new.
+    tree.write("setup.py", "def install():\n    return 2\n");
+    tree.write("extra/a.py", "A = 1\n");
+    assert!(copied(&tree.root()));
+    // A third one is gone: more than a quarter of the eleven that are left.
+    tree.remove("reports/report.py");
+    assert!(!copied(&tree.root()));
+    // The same files in a folder that is no worktree: another service.
+    let clone = Folder::new();
+    for (path, text) in FILES {
+        clone.write(path, text);
+    }
+    clone.write("setup.py", "def install():\n    return 1\n");
+    std::fs::rename(clone.root(), clone.dir.path().join("other")).unwrap();
+    assert!(!copied(&clone.dir.path().join("other")));
+    // Made with other rules: every file would be read again.
+    store.delete_records("graph", "").unwrap();
+    assert!(!copied(&main.root()));
+}
+
+/// Argus 0.1.0 follows its own rules, says nothing about them, and leaves the
+/// record of the rules as it finds it. Its graphs have version 3, so none of them
+/// is taken over, whatever that record says.
+#[test]
+fn a_graph_that_0_1_0_wrote_into_is_made_again_as_a_whole() {
+    let mut folder = Folder::new();
+    for (path, text) in FILES {
+        folder.write(path, text);
+    }
+    let whole = folder.at_once();
+    let store = folder.store();
+    let path = folder.dir.path().join(format!("{}.lbug", folder.stores));
+    index(&store, &folder.root());
+    assert!(is_current(&store, &folder.root()).unwrap());
+    for old in [
+        // Links and names of older rules, and a run of its own.
+        "MATCH ()-[r:READS_FROM]->() DELETE r;",
+        "MATCH (s:Symbol) WHERE s.name = 'load' SET s.name = 'load_old', s.qualified_name = 'shop.load_old';",
+        "CREATE (:IndexRun {id: 'old', seq: 99, started_at: 5, finished_at: 6, status: 'ok', files_changed: 1, schema_version: 3});",
+        "MATCH (m:Meta) WHERE m.key = 'schema_version' SET m.value = '3';",
+    ] {
+        store.raw(old).unwrap();
+    }
+    assert!(graph(&store) != whole);
+    assert!(store.get_record("graph", "rules").unwrap().is_some(), "0.1.0 leaves it");
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    assert!(!is_current(&store, &folder.root()).unwrap());
+    let report = index_repo(&store, &folder.root(), &IndexOptions::default()).unwrap();
+    assert_eq!((report.indexed, report.unchanged), (FILES.len(), 0));
+    assert_eq!(graph(&store), whole);
 }

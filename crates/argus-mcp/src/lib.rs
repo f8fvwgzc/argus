@@ -628,6 +628,12 @@ pub struct Reader {
     until: Instant,
 }
 
+/// What was there already and comes closest to what some files add.
+pub struct Nearest {
+    pub functions: Vec<argus_retrieve::same::Candidate>,
+    pub tables: Vec<argus_retrieve::same::TableCandidate>,
+}
+
 /// Why there is no answer while the graph is written.
 pub const BEING_WRITTEN: &str =
     "The graph is being brought up to date with files that have changed. Ask again in a few seconds.";
@@ -650,6 +656,29 @@ impl Reader {
     /// time.
     pub fn schema(&self) -> Result<Option<argus_retrieve::schema::Known>> {
         self.read(|fresh| argus_retrieve::schema::known(self.store.as_ref(), fresh))
+    }
+
+    /// The functions that repeat another one; `None` when the graph was not whole,
+    /// or the functions were not all read, in time.
+    pub fn same(&self, asked: &argus_retrieve::same::Asked) -> Result<Option<argus_retrieve::same::Report>> {
+        let found = self.read(|_| argus_retrieve::same::report(self.store.as_ref(), &self.root, asked, self.until))?;
+        Ok(found.flatten())
+    }
+
+    /// What was there already and comes closest to the functions and the tables
+    /// that `files` add, at most `most` for each; `None` as for [`same`](Self::same).
+    pub fn nearest(&self, files: &[argus_retrieve::same::NewFile], most: usize) -> Result<Option<Nearest>> {
+        let found = self.read(|_| {
+            let store = self.store.as_ref();
+            let functions = argus_retrieve::same::nearest(store, &self.root, files, most, self.until)?;
+            let tables = argus_retrieve::same::nearest_tables(store, files, most)?;
+            Ok(functions.map(|functions| Nearest { functions, tables }))
+        })?;
+        Ok(found.flatten())
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// What `read` gives, read from a whole graph; it is told whether the graph
@@ -716,6 +745,11 @@ impl Server {
     /// The store this server answers from.
     pub fn store(&self) -> &dyn GraphStore {
         self.store.as_ref()
+    }
+
+    /// The graph for a caller that goes on with it when this server is free again.
+    pub fn shared_store(&self) -> Arc<dyn GraphStore> {
+        self.store.clone()
     }
 
     pub fn root(&self) -> &Path {

@@ -1,0 +1,10 @@
+{
+ "id": "88e2545f77f5e4f7",
+ "title": "Nightly batch",
+ "text": "## Measured: where the time goes\nFrom the profile \"Nightly batch\", recorded 2026-12-20 or before (the time of its file; it does not say itself). A share is of all 4,003 samples and counts library code a function calls itself. One run; measure again with the same command after a change.\n1. payments/rounding.py:10-12 format_amount: 23%; of it in builtins.rjust 10%; hottest line 12: `return text[:-digits] + \".\" + text[-digits:]`; reached from render_row\n2. payments/book.py:5-14 book_payment: 12%; of it in psycopg.cursor.execute 5%; hottest line 7: `minor = to_minor_units(amount, digits(cur, currency))`\n3. payments/statement.py:4-10 statement: 11%; of it in psycopg.cursor.execute 4%; hottest line 5: `cur.execute(`\n4. payments/rounding.py:4-7 to_minor_units: 11%; most of it in _pydecimal.quantize 6%, _pydecimal.__mul__ 2%; hottest line 7: `return int(value.quantize(Decimal(1), rounding=ROUND_HALF_EVEN))`; reached from book_payment\n5. payments/hooks.py:5-12 deliver: 11%; of it in http.client.post 5%; hottest line 8: `status = http.post(url, body, sign(secret, body))`\nThe rest of the repository's own functions: 30% together. Outside of own code: 2%.",
+ "tokens": 336,
+ "reason": null,
+ "reason_key": null,
+ "profile_notes": "shadow",
+ "packs": true
+}

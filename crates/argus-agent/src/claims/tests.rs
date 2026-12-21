@@ -293,7 +293,13 @@ fn a_text_is_looked_up_to_a_bound() {
     let many: String = (0..90).map(|n| format!("`name_{n:04}` ")).collect();
     let found = body(&many);
     assert_eq!(found.checked + found.unknown, MAX_CLAIMS);
-    assert_eq!(numbers(&body("All is well.")), (0, 0, 0, 0));
+    assert_eq!(found.not_looked_at, 50, "and it says how many were left");
+    // Each name counts once, and not at all when another text has it among its first.
+    let again = format!("{many} and {many}");
+    let found = look(&[], &[], &[("body", &again), ("fix", "`name_0080` and `name_0081`")]);
+    assert_eq!(found.not_looked_at, 48);
+    let few = body("All is well.");
+    assert_eq!((numbers(&few), few.not_looked_at), ((0, 0, 0, 0), 0));
 }
 
 #[test]
@@ -325,15 +331,18 @@ fn the_json_is_that_of_the_api() {
             part: "body".into(),
         }],
         unknown: 3,
+        not_looked_at: 5,
     };
-    let text = r#"{"checked":2,"confirmed":1,"not_found":[{"text":"a_b","why":"gone","where":"body"}],"unknown":3}"#;
+    let text = r#"{"checked":2,"confirmed":1,"not_found":[{"text":"a_b","why":"gone","where":"body"}],"unknown":3,"not_looked_at":5}"#;
     assert_eq!(serde_json::to_string(&claims).unwrap(), text);
+    let older = text.replace(r#","not_looked_at":5"#, "");
+    assert_eq!(serde_json::from_str::<Claims>(&older).unwrap().not_looked_at, 0);
     let mut tally = Tally::default();
     tally.add(&claims);
     tally.add(&claims);
     assert_eq!(
         serde_json::to_string(&tally).unwrap(),
-        r#"{"checked":4,"confirmed":2,"not_found":2,"unknown":6}"#
+        r#"{"checked":4,"confirmed":2,"not_found":2,"unknown":6,"not_looked_at":10}"#
     );
 }
 

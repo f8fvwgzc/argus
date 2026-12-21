@@ -212,7 +212,7 @@ and actions, after a dashboard of the app's own:
 |---|---|
 | **Dashboard** | For the last 24 hours, 7 days or 30 days: tokens saved, cached input, input, output and requests. Under them, what the saved tokens come to in cost ("about 1.8% of cost in the last 30 days, calculated"): a calculation over 30 days, whatever range you chose, and not a measurement. As long as some conversations were recorded by an older version, the same line says how many of them do not count all templates for your requests, so that the real saving is smaller. Then a map of the last year day by day, tokens week by week and in the chosen range, the last 7 days against the 7 before, where the tokens went (cached input, fresh input, output, reasoning), your projects, the models, and what runs now. |
 | **Sessions** | Sessions through the proxy, Codex's background requests, and the before-and-after table. A click on a row opens the session panel with every field and the request trace. **Import past Codex sessions** reads Codex's own session files. |
-| **Savings** | The prompt-cache numbers. **Does Argus save?**: the setting **Share held out**, the answer in one sentence, what it rests on, and four measures per conversation with Argus and held out. **Tests**: two ideas that may save more, each with its switch and its answer so far: **Map after a compaction** (Off, Measure, Test, On) and **Read several things in one step** (Off, Test, On). Test gives the idea to half of the cases, by a coin; both need "Add graph context" in Settings. Then the conversations whose cache broke, and "What if Codex compacted sooner?" (computed when you open it). How to read the answers: "Does Argus save?" in [PROXY.md](PROXY.md). |
+| **Savings** | The prompt-cache numbers. **Does Argus save?**: the setting **Share held out**, the answer in one sentence, what it rests on, and four measures per conversation with Argus and held out. **Tests**: ideas that may help, each with its switch and its answer so far: **Map after a compaction**, **Read several things in one step**, **Where the time goes**, **Tables that exist already** and **Code that exists already**. Measure counts and sends nothing; Test gives the idea to half of the cases, by a coin; all need "Add graph context" in Settings. An idea your Argus does not have yet has no row. Then the conversations whose cache broke, and "What if Codex compacted sooner?" (computed when you open it). How to read the answers: "Does Argus save?" in [PROXY.md](PROXY.md). |
 | **Rules** | The twelve rules with their mode (`off`, `shadow`, `on`), what each removed and would remove, and its health. A rule the daemon moved to shadow by itself shows why, with a Re-enable button that asks first. |
 | **Cache** | The fixed prefix of every request (instructions and tool groups, with the config entry that turns each off) and the tools Codex never called since the daemon started. |
 | **Folders** | The folders in the graph with their state, Re-index and Remove; add a folder by path or with Browse; the graph folders on disk with their size, Delete for unlisted ones, and the automatic clean-up after N days. |
@@ -239,7 +239,8 @@ if it had a git remote it is joined to the project with the same remote. "All se
 the sessions of every project.
 
 Selecting a project lists its sessions and shows its page: name, folder, remote, default
-branch, graph size, last activity, and three tabs (Worktrees, Branches, Review).
+branch, graph size, last activity, and five tabs (Worktrees, Branches, Review, Tables, Flame
+graph). The last two use the width of the list too; it comes back with the other tabs.
 
 1. **Sessions**, in the list. The Codex sessions of the project, newest first: title, client
    (desktop, CLI, exec, IDE), branch, and the state or the day of the last update. The "…" menu
@@ -262,6 +263,21 @@ branch, graph size, last activity, and three tabs (Worktrees, Branches, Review).
    get the commits, the changed files with +/− counts (generated files folded), and a diff per
    file. Tick files as viewed; a file that changes again shows as unviewed. The marks are kept
    in `~/.argus/desktop.json`.
+5. **Tables.** The databases your project's files describe: migrations, schema files and classes
+   that stand for tables. Argus does not open a database, so the real one can be different; a
+   table or column that is not certain says so. The list shows each table with what it refers to
+   and how many functions read and write it. A click opens one: columns with type and default,
+   keys, where it was created and changed, its classes, and the code that uses it. **Diagram**
+   draws the foreign keys, first one table with its neighbours, with **All** every table. A solid line
+   is declared, a dashed one is guessed. Drag to move, scroll to zoom. A click on a file shows it in
+   the Finder.
+6. **Flame graph.** Where the time of a recorded run went. Argus starts no profiler: record a
+   run with one of your language (the empty page has the commands for Node, Go, Rust, C, C++ and
+   Python), then press **Import a file…**. Blue is the code of the project, grey is libraries
+   and the system. A click on a call gives it the whole width, and the names over the graph lead back.
+   Type a name to mark it. The list has the functions with the most own time and says
+   whether one changed since the recording. One recording is one run: measure again after a
+   change.
 
 Paths, prompts and diffs stay on this Mac: they travel only between the daemon and the app on
 `127.0.0.1`, and neither writes them to a log.
@@ -374,7 +390,7 @@ open stays on its page.
 | **Proxy** | Running or not, version, address and process; Start, Restart, Stop (asks first); "Start Argus when you log in" (installs or removes the LaunchAgent `io.github.f8fvwgzc.argus.daemon`; turning it off asks first); the program, log file and the last 200 lines of the log. |
 | **Codex** | Whether Codex sends its requests through Argus; Connect, or "Connect anyway" when `config.toml` points somewhere else (asks first); Disconnect (asks first); the config file, model address, graph tools and backup file; the exact lines Argus writes, with a copy button; and how to connect by hand. |
 | **Code review** | Which model reviews now and why, the token limit of the [review agent](#6-code-review), and whether the GitHub CLI is signed in. |
-| **Tokens** | The page's three switches (add graph context, shorten tool outputs, index a git repository the first time Codex works in it), the per-conversation pack budget, and when the router may lower the reasoning effort (`router_apply`, off by default). |
+| **Tokens** | The page's three switches (add graph context, shorten tool outputs, index a git repository the first time Codex works in it), the per-conversation pack budget, the way to the tests on the Savings page, and when the router may lower the reasoning effort (`router_apply`, off by default). |
 | **Appearance** | System, Light or Dark (light is the default). Also the app's own settings: the daemon address (local addresses only, used from the next start), the path of the `argus` command if it is not at `~/.local/bin/argus`, and what a left click on the menu-bar icon opens (panel or menu). |
 | **Updates** | Installed and latest version, Check now, Update now (asks first), the release page, and how an update would be installed. |
 
@@ -467,6 +483,8 @@ opens directly.
 | The numbers are not those of the browser page | The app talks to another daemon: check the address in Settings → Appearance (`ARGUS_DAEMON` overrides it when set in the app's environment). |
 | The app looks stuck on "Connecting…" | Nothing answers at the address. `curl -s http://127.0.0.1:8787/health` should print `{"ok":true,...}`. |
 | A provider says "Not installed on this Mac" | The daemon looks for `codex` and `claude` in its `PATH` and the usual install folders. Install the one you want, then press "Check again" in Settings → AI providers. |
+| Tables is empty | No file Argus could read describes a table. A database that is set up by hand or in another repository is not seen. |
+| A profile shows much "Library or system" and little of your code | It was recorded in another folder, or without names and lines. Record it in the project's folder; for Rust, C and C++ build with debug information. |
 | Code review lists no pull requests | `gh` is missing or signed out, or the project has no GitHub remote: the page says which. `gh auth login`, then refresh. Branches, commits and worktrees work without it. |
 | Set up Argus says "port 8787 is in use by another program" | Quit the program it names and press **Try again**. To keep both, give Argus another address in Settings → Appearance, start the app again and install: Argus then uses that port. |
 | Set up Argus says "another install or update of Argus is running" | One was started in Settings or in a terminal. Wait until it is done, then press **Try again**. |

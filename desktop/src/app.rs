@@ -291,6 +291,25 @@ fn run_self_test(cx: &mut App) {
     .detach();
 }
 
+/// What every window needs: the components, the colours and the shared state. It opens nothing and asks
+/// nothing, so a page can also be drawn into a picture after it.
+pub fn install(cx: &mut App) -> (Entity<AppState>, Entity<ReviewData>) {
+    gpui_component::init(cx);
+    let state = cx.new(AppState::new);
+    theme::init(state.read(cx).prefs.appearance, cx);
+    let reviews = cx.new(|cx| ReviewData::new(state.clone(), cx));
+    cx.set_global(Argus {
+        state: state.clone(),
+        reviews: reviews.clone(),
+        main_window: None,
+        shell: None,
+        settings_window: None,
+        opening: false,
+        opening_settings: false,
+    });
+    (state, reviews)
+}
+
 /// Runs the app until the user quits. Call from `main`.
 pub fn run() {
     log::init();
@@ -310,20 +329,7 @@ pub fn run() {
 
     application.run(|cx: &mut App| {
         info!("launched (argus-desktop {})", env!("CARGO_PKG_VERSION"));
-        gpui_component::init(cx);
-
-        let state = cx.new(AppState::new);
-        theme::init(state.read(cx).prefs.appearance, cx);
-        let reviews = cx.new(|cx| ReviewData::new(state.clone(), cx));
-        cx.set_global(Argus {
-            state: state.clone(),
-            reviews,
-            main_window: None,
-            shell: None,
-            settings_window: None,
-            opening: false,
-            opening_settings: false,
-        });
+        let (state, _) = install(cx);
 
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),

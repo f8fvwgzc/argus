@@ -119,13 +119,16 @@ and the window's frame.
     conversation: with Argus, held out, the difference in percent with its 95% interval as a quiet second line.
     "Share held out" is set in its header; the setting has this name everywhere. The note says what a held-out
     conversation still gets. The foot says what cost is, and that it is not money.
-  - **Tests** has a row for "Map after a compaction" (Off, Measure, Test, On) and one for "Read several things in
-    one step" (Off, Test, On): what it does in one line, the modes, and the answer so far. When a test is
-    `blocked` ("Add graph context" is off) its headline says so, and its modes can still be changed.
+  - **Tests** has a row for each idea the daemon sends a setting for: "Map after a compaction" (`working_map`), "Read
+    several things in one step" (`batch_reads`: Off, Test, On), "Where the time goes" (`profile_notes`), "Tables that
+    exist already" (`table_notes`) and "Code that exists already" (`duplicate_notes`), the others with Off, Measure,
+    Test, On. A row has what it does in one line, the modes, and the answer so far. When a test is
+    `blocked` ("Add graph context" is off) its headline says so, and its modes can still be changed. The last three
+    are for right answers; no row promises a saving. Settings > Tokens has a row that leads here.
   - The verdicts and the sentences behind them are the daemon's (`status.proof`), never the app's, so the CLI, the
     web page and the app say the same. The app adds no colour to them: an answer is not an alarm.
-  - A daemon without `proof` shows the medians of both arms as before; without the two settings there is no Tests
-    card.
+  - A daemon without `proof` shows the medians of both arms as before. A setting the daemon does not send has no row,
+    and without any of them there is no Tests card.
 - **Conversations** (a Codex session, an issue, a review; all drawn by `ui/chat.rs`): the first line over what
   is read says what it is and its state, then come the title (TITLE) and two lines of facts, each with its icon.
   Below, the text in a centred column:
@@ -140,12 +143,12 @@ and the window's frame.
   - `GET live` is asked every second while Live is shown (every three for the Dashboard), and
     `GET sessions/<id>/trace?after=<seq>` every second while the session can still change. Nothing is asked
     while the window is hidden.
-- **Project**: three tabs under its facts. **Worktrees**: a map drawn on a canvas (the main folder, one curve
+- **Project**: five tabs under its facts. **Worktrees**: a map drawn on a canvas (the main folder, one curve
   per worktree in its lane colour with folder, branch, ahead/behind, changes and the Codex session that owns
   it), then rows of two lines with Review, Reveal in Finder and Copy path. **Branches**: the lane graph (a port
   of ADAR's `computeGraph`), with commits made by Codex marked; date, author and SHA appear as the width allows.
   **Review**: a worktree against the merge base with the default branch, files left and diff right, one above
-  the other when the page is narrower than 600 px.
+  the other when the page is narrower than 600 px. **Tables** and **Flame graph** are full pages (section 13).
 - **Full pages** (everything under Overview but the Dashboard; `ui/sheet.rs`, `ui/cache.rs` is the pattern):
   - One row of three to five numbers over the whole width, then the cards.
   - Only the page scrolls, never a card in it. Scroll bars show while something scrolls, not at rest.
@@ -235,6 +238,7 @@ poll of the menu-bar panel runs.
 | `api/mod.rs`, `api/client.rs` | foundation | HTTP client: `/health` negotiation (`api` field, else `/lge/api`), GET/POST/DELETE, JSON with `preserve_order`, no `Origin`, `content-type: application/json` on every POST |
 | `api/models.rs` | foundation | serde types for every endpoint (all fields `#[serde(default)]`, tolerant of missing keys) |
 | `api/projects.rs`, `api/board.rs`, `api/reviewer.rs`, `api/providers.rs`, `api/ask.rs` | foundation | serde types for the endpoints in sections 4, 8, 9 and 10 |
+| `api/schema.rs`, `api/profiles.rs` | projects UI | serde types for the endpoints in section 13 |
 | `cli.rs` | foundation | finds the CLI (`~/.local/bin/argus`, then `~/.local/bin/lge`, then a path from settings) and runs subcommands with `--json` on the background executor |
 | `state.rs` | foundation | `AppState` entity: polling (status 3 s, projects 5 s while visible), last-good snapshot, errors, selection, seen-marks, prefs (`~/.argus/desktop.json`) |
 | `ui/shell.rs` | foundation | the window: sidebar, list column and page, section routing, the message card |
@@ -258,6 +262,9 @@ poll of the menu-bar panel runs.
 | `ui/replay.rs`, `ui/prompts.rs`, `ui/settings.rs` | tabs D | Replay, Prompts, Settings (incl. proxy, Codex, updates, appearance) |
 | `ui/projects/mod.rs`, `page.rs`, `project.rs`, `sessions.rs`, `worktrees.rs`, `lanes.rs`, `branches.rs`, `review.rs` | projects UI | phase-2 views |
 | `ui/projects/data.rs`, `style.rs`, `fixtures.rs` | projects UI | the selected project's detail and commits shared by its views (fetched off the main thread, notify on change); tokens and formats of these views; the debug-only `ARGUS_DESKTOP_FIXTURES=1` switch that answers from `desktop/fixtures/projects` (a constant `false` in release builds) |
+| `ui/projects/tables.rs`, `tables_text.rs`, `diagram.rs`, `diagram_view.rs` | projects UI | section 13, Tables: the page, its words and rows, the layout of the diagram, its canvas |
+| `ui/projects/profiles.rs`, `profile_text.rs`, `flame.rs`, `flame_view.rs` | projects UI | section 13, Flame graph: the page, its words, the layout of the graph, its canvas |
+| `ui/projects/paint.rs`, `plain_table.rs`, `blank.rs` | projects UI | what both use: text and cards on a canvas, a table of texts, a page without an answer |
 
 Each section is a view entity with a fixed entry point declared by the foundation,
 `pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self` plus `impl Render`
@@ -651,11 +658,12 @@ Item:    {"seq":7,"at":1734400000123,"kind":"user|assistant|reasoning|tool|findi
           "text":"…","tool":"read_diff"|null,"args":"src/a.rs"|null,"output":"…"|null,"ms":12,"ok":true,"running":false,
           "claims":Claims|null}
 Claims:  {"checked":6,"confirmed":5,"not_found":[{"text":"Basket::total","why":"…",
-          "where":"title|body|fix|challenge|summary|answer"}],"unknown":2}
-Totals:  {"checked":212,"confirmed":209,"not_found":3,"unknown":40}
+          "where":"title|body|fix|challenge|summary|answer"}],"unknown":2,"not_looked_at":0}
+Totals:  {"checked":212,"confirmed":209,"not_found":3,"unknown":40,"not_looked_at":0}
 ```
 **Claims** are the files, lines and names a text of the model mentions, looked up in the version under review and its
-diff (`argus-agent::claims`): `checked` is `confirmed` plus those not found, `unknown` could not be told. `null` is a
+diff (`argus-agent::claims`): `checked` is `confirmed` plus those not found, `unknown` could not be told, and
+`not_looked_at` are those beyond the first 40 of a text (missing in a review from before they were counted). `null` is a
 text that was not looked up (a review from before this check, or one still running). `claims` of a Review are those of its
 summary, of an Item those of a chat answer. `claim_totals` adds up all of them, chat answers included, for one review or for
 the reviews listed. They are for the person: the model does not get them and no finding is dropped for them.
@@ -845,3 +853,68 @@ the engine, connect Codex (shows the lines it writes), add AI providers. Nothing
 
 Signing: ad hoc by default, and then macOS asks for "Open Anyway" in System Settings on another Mac. With `ARGUS_SIGN_IDENTITY` (Developer ID) and
 `ARGUS_NOTARY_PROFILE` the script signs with the hardened runtime, notarizes and staples.
+
+---
+
+## 13. Tables and flame graph
+
+Two tabs of a project that take the whole width: a tab with `ProjectTab::is_wide` has no list column as long as
+no session is open. Both are built with `ui/sheet.rs`. The app works nothing out about the code: facts, names
+and whether something is certain are the daemon's; the app lays them out and says them in words.
+
+**Endpoints** (described in `docs/PROXY.md`; `R` is the project's folder):
+
+| Call | For |
+|---|---|
+| `POST schema {"repo": R}` | the databases, or `why` there are none yet (`unknown_folder`, `indexing`, `busy`) |
+| `GET profiles?repo=R` | the recorded profiles |
+| `GET profiles/<id>/calls?repo=R` | every call of one profile as `[function, caller, own]`, and the functions of the project |
+| `GET profiles/<id>/hot?repo=R` | the text Codex would get, or why it gets none |
+| `POST profiles/import`, `DELETE profiles/<id>` | import by path, and delete |
+
+`calls` was added for this page. `profiles/<id>` gives at most 4,000 boxes of one width, which is right for a
+picture and too little for one that is zoomed.
+
+### Tables
+
+- **List**: the database is chosen at the left when there are several. Then four numbers, one sentence that says
+  what the tables were read from and what can be different, and the tables: columns, tables it refers to, how
+  many functions read and write it, "Certain" or "Not certain", where it was created. Below stand the statements
+  that could not be read, and the names the code uses as tables that no file describes.
+- **One table**: its columns (type, NULL, default, key, certain, name in code, where), then cards for keys and
+  checks, what refers to it, who reads and writes it, the classes that stand for it, its value lists, and where
+  it was created and changed. An empty card is left out. The table names in them open that table.
+- **Diagram**: one table with its neighbours first (the one with the most ties, or the one that was open), the
+  tables that refer to it at its left and those it refers to at its right; "All N" shows every table, tied ones
+  together. A line starts at the row of its column. Drag moves, scroll zooms around the mouse. A click on a
+  table puts it in the middle. Where the columns would be smaller than 6 px, a table shows its name alone, at 9 px
+  if it is high enough for that.
+- **Certain and guessed**: a declared relation is a solid line, a guessed one a dashed line, and the legend has
+  both words. In lists and at the mouse it is always a word. Colour alone never says it.
+- A place is shown in the Finder by a click, as in "Ask the code": opening a file could run it.
+
+### Flame graph
+
+- The root is on top and the width is time. Code of the project is blue, libraries are grey, with both words in
+  the legend. A click on a call gives it the whole width; the way back stands over the graph as names that can
+  be clicked.
+- Calls narrower than 2 px are put together per caller into one "N more" box, and a line under the graph says
+  how many.
+- The search marks every function with that text in its name and says how much of the time is in them.
+- At the mouse: name, file and line, own time, and time with what it calls, both as a share of the whole
+  profile.
+- The functions with the most own time stand beside the graph when the page has 620 px for the graph and 400 px
+  for them, else below it. They are the daemon's, in the order of `argus profile show`. A click searches the
+  graph for its name.
+- **What Codex gets of it** is folded: the text of `hot`, and whether the setting sends it.
+- A file is imported through the macOS open dialog. The app gives the daemon its path; it does not read it
+  itself.
+
+### Both
+
+- **Layout is apart from drawing.** `flame.rs` and `diagram.rs` are pure functions with exact tests. A layout is
+  made once for a width and a zoom, and kept. A frame draws only the rows (the tables, the lines) that are on
+  the screen.
+- **Without an answer** (`blank.rs`): reading, Argus is not running, Argus is older than the app, or what failed
+  with "Try again". Without a table the page says which files Argus reads; without a profile it has the commands
+  that record one, each with a copy button. While a folder is being indexed the page asks again every 3 s.

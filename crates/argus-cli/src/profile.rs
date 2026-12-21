@@ -75,11 +75,9 @@ enum ProfileCmd {
 /// `argus profile`. `repo` is the repository of the current directory, or the
 /// one named with `--repo`.
 pub fn run(args: &ProfileArgs, repo: &Path) -> Result<()> {
-    let Some(api) = api_of(&args.daemon)? else {
-        bail!(
-            "no Argus daemon answers at {}. Open the Argus app or run `argus serve`, then try again.",
-            args.daemon
-        );
+    let api = match api_of(&args.daemon)? {
+        Ok(api) => api,
+        Err(why) => bail!("{why}. Open the Argus app or run `argus serve`, then try again."),
     };
     let daemon = Profiles { api };
     let folder = |path: &Option<PathBuf>| -> Result<String> {

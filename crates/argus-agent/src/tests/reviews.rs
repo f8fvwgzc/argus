@@ -2,6 +2,7 @@
 
 use super::support::*;
 use super::*;
+use crate::{ChangedFile, Existing, Nearby};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -626,4 +627,55 @@ fn the_settings_name_the_model_of_a_project() {
     assert_eq!(model("reviewer?project=p"), "by-rule");
     assert_eq!(model("reviewer?project=nobody"), "for-all");
     assert_eq!(model("reviewer?project="), "for-all");
+}
+
+#[test]
+fn candidates_for_repeated_code_are_given_to_be_judged() {
+    let repo = change();
+    // The new version of the changed file, with the old one beside it.
+    let near = |files: &[ChangedFile]| {
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            (files[0].path.as_str(), files[0].text.as_str()),
+            ("src/pay.rs", PAY_NEW)
+        );
+        assert_eq!(files[0].before.as_deref(), Some(PAY));
+        let old = |name: &str, source: &str| Existing {
+            name: name.to_string(),
+            file: "src/api.rs".to_string(),
+            source: source.to_string(),
+            why: "wording 0.71".to_string(),
+            likeness: 0.71,
+        };
+        Ok(vec![Nearby {
+            what: "function",
+            name: "pay.total".to_string(),
+            file: "src/pay.rs".to_string(),
+            line: 1,
+            near: vec![old("api.show", API.trim_end()), old("api.gone", "pub fn gone() {}")],
+        }])
+    };
+    let mut setup = Setup::of(repo.path());
+    setup.roots = vec![repo.path().canonicalize().unwrap()];
+    setup.nearby = Box::new(near);
+    let lab = setup.lab(vec![]);
+    lab.review(branches());
+    let first = lab.provider.got()[0].json()["input"][0]["content"].to_string();
+    let listed = "new function pay.total at src/pay.rs:1\\n  candidate: api.show at src/api.rs:1 (wording 0.71)\\n";
+    assert!(first.contains(listed), "{first}");
+    // One that is not in the version under review is not named.
+    assert!(!first.contains("api.gone"), "{first}");
+    assert!(first.contains("The candidates are no findings."), "{first}");
+}
+
+#[test]
+fn a_review_starts_without_candidates_when_they_cannot_be_had() {
+    let repo = change();
+    let mut setup = Setup::of(repo.path());
+    setup.roots = vec![repo.path().canonicalize().unwrap()];
+    setup.nearby = Box::new(|_| anyhow::bail!("the graph is broken"));
+    let lab = setup.lab(vec![]);
+    lab.review(branches());
+    let got = lab.provider.got();
+    assert!(!got.is_empty() && !got[0].body.contains("candidate"));
 }

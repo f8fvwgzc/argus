@@ -506,6 +506,32 @@ fn a_script_that_loops_over_its_commands_tells_the_map_what_it_read() {
     assert!(map.contains("- orders_api/repo.py") && !map.contains("pytest"), "{map}");
 }
 
+/// A Unicode line separator in a file name would end a line of the map
+/// early: such a file is left out, and the files around it are not.
+#[test]
+fn a_file_name_with_a_line_separator_is_not_in_the_map() {
+    for odd in ["orders_api/odd\u{2028}name.py", "orders_api/odd\u{2029}name.py"] {
+        let (_dir, root, store) = repo_with(|root| {
+            std::fs::write(root.join(odd), "def odd_one(x):\n    return x\n").unwrap();
+        });
+        let graph = Graph {
+            store: &store,
+            root: &root,
+        };
+        let commands = [
+            format!("sed -n '1,2p' '{odd}'"),
+            "sed -n '13,27p' orders_api/repo.py".to_string(),
+            "sed -n '1,40p' orders_api/routes.py".to_string(),
+        ];
+        let map = map_after(&graph, &commands);
+        assert!(map.contains("- orders_api/repo.py"), "{map:?}");
+        assert!(
+            !map.contains(['\u{2028}', '\u{2029}']) && !map.contains("odd_one"),
+            "{map:?}"
+        );
+    }
+}
+
 #[test]
 fn ten_files_fit_in_a_map_with_who_uses_them() {
     let name = "a_function_with_a_rather_long_name_";

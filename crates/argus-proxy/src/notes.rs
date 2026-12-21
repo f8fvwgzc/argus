@@ -1,7 +1,8 @@
 //! The notes Argus adds to a conversation besides its packs: the line that
-//! asks to read several things in one step, and the working map that stands
-//! right behind the summary of a compaction. And the windows: what the model
-//! looks for again in the requests after a compaction, with a map and without.
+//! asks to read several things in one step, the working map that stands right
+//! behind the summary of a compaction, and what stands behind a tool output
+//! (see [`behind`]). And the windows: what the model looks for again in the
+//! requests after a compaction, with a map and without.
 //!
 //! The rules are those of packs. A note is decided once, in the request that
 //! brings the item it stands behind (its anchor), and only there: the
@@ -29,6 +30,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
+
+pub mod behind;
+pub mod beside;
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -170,6 +174,24 @@ pub struct StoredNote {
     pub key: String,
     /// The note, or nothing: decided that there is none.
     pub text: String,
+    /// The role of its message; "" is `user`, the role of every note of a
+    /// ledger that does not know another one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    /// What a note behind a tool output is about (see
+    /// [`behind::Thing::about`]): told once in a conversation. Empty for the
+    /// other notes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub about: Vec<String>,
+}
+
+impl StoredNote {
+    pub fn role(&self) -> &str {
+        match self.role.as_str() {
+            "" => "user",
+            role => role,
+        }
+    }
 }
 
 /// Notes kept, besides those the latest request still carries. Most
@@ -299,6 +321,7 @@ pub(crate) struct Memory {
     pub windows: Vec<Window>,
     open: Option<Open>,
     serials: u64,
+    behind: behind::Kept,
 }
 
 impl Memory {
@@ -310,6 +333,16 @@ impl Memory {
             w.output += output;
         }
     }
+
+    /// The notes behind tool outputs so far, sent or not, and what came of them.
+    pub(crate) fn told(&self) -> &[behind::Told] {
+        &self.behind.told
+    }
+
+    /// Those of the time before the daemon restarted.
+    pub(crate) fn restore_told(&mut self, told: Vec<behind::Told>) {
+        self.behind.told = Arc::new(told);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -320,6 +353,7 @@ impl Memory {
 #[derive(Debug, Default)]
 pub(crate) struct Request {
     asked: Asked,
+    met: bool,
     /// Item of the first typed message, when this is the conversation's first request.
     first_typed: Option<usize>,
     /// Item of the last summary, when it is new in this request.
@@ -332,6 +366,13 @@ pub(crate) struct Request {
     cwd: Option<String>,
     pub steps: Vec<Step>,
     pub outputs: Vec<NewOutput>,
+    /// Of the calls whose outputs are new, those that may have changed files.
+    pub edits: Vec<behind::Edit>,
+    /// Item of the last output, when it is new and the request ends with it:
+    /// the model goes on from there.
+    pub last_output: Option<usize>,
+    /// What was found out for the place behind it, once that was done.
+    behind: Option<behind::Behind>,
     /// The map that was decided in this request, and the work it is about.
     map: Option<Decided>,
     work: Option<Work>,
@@ -366,6 +407,7 @@ impl Request {
         let anchored = new_summary.is_some() || first_typed.is_some();
         Request {
             asked: opts.asked,
+            met: memory.met,
             first_typed,
             new_summary,
             summaries: summaries.iter().map(|(_, hash)| *hash).collect(),
@@ -383,7 +425,13 @@ impl Request {
 
     /// True when item `at` is one a note is decided behind.
     pub(crate) fn is_anchor(&self, at: usize) -> bool {
-        self.first_typed == Some(at) || self.new_summary == Some(at)
+        self.first_typed == Some(at) || self.new_summary == Some(at) || self.ends_with(at)
+    }
+
+    /// Item `at` is the tool output the model goes on from. Not in the first
+    /// request this daemon sees of a conversation: every output is new to it.
+    fn ends_with(&self, at: usize) -> bool {
+        self.last_output == Some(at) && self.met && self.asked == Asked::Work
     }
 
     /// The summary at `at` was decided on in an earlier request, which only a
@@ -401,7 +449,11 @@ impl Request {
             graph,
             marker,
             opts,
+            ..
         } = *around;
+        if self.ends_with(at) {
+            return self.look_behind(true, around);
+        }
         let may_send = opts.inject_context && !opts.holdout;
         let line = (opts.batch_line
             && may_send
@@ -411,8 +463,8 @@ impl Request {
         if self.new_summary != Some(at) || opts.working_map == Trial::Off {
             return line.map(|line| Note {
                 text: framed(marker, None, Some(line)),
-                map: None,
                 line: true,
+                ..Note::default()
             });
         }
         let room = MAP_TOKENS.saturating_sub(line.map_or(0, count));
@@ -441,6 +493,7 @@ impl Request {
             text,
             map: built.then_some(sent),
             line: line.is_some(),
+            ..Note::default()
         })
     }
 
@@ -461,6 +514,9 @@ impl Request {
             memory.summaries.extend(&self.summaries);
             memory.steps = Arc::new(self.steps);
             memory.cwd = self.cwd.or(memory.cwd.take());
+        }
+        if let Some(behind) = self.behind {
+            memory.behind = behind.kept;
         }
         window
     }
@@ -541,15 +597,20 @@ pub(crate) struct Around<'a> {
     pub graph: Option<&'a Graph<'a>>,
     pub marker: Marker,
     pub opts: &'a Options,
+    /// The notes of the conversation's ledger.
+    pub stored: &'a [StoredNote],
 }
 
 /// A note decided in this request.
+#[derive(Default)]
 pub(crate) struct Note {
     /// "" when nothing is added.
     pub text: String,
     /// A map was built: whether it is in the text.
     pub map: Option<bool>,
     pub line: bool,
+    /// What it is about, for one behind a tool output.
+    pub about: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -615,7 +676,7 @@ impl Places {
                 return None;
             }
             let name = inside.to_str()?.replace('\\', "/");
-            (!name.chars().any(char::is_control)).then_some(name)
+            (!name.chars().any(breaks_line)).then_some(name)
         };
         let found = look();
         self.known.insert(asked, found.clone());
@@ -1159,7 +1220,7 @@ fn entries_of(graph: &Graph, files: &[Worked], until: Instant) -> Vec<Entry> {
                 continue;
             }
             for (file, test) in uses {
-                if !file.is_empty() && file != entry.path && !file.chars().any(char::is_control) {
+                if !file.is_empty() && file != entry.path && !file.chars().any(breaks_line) {
                     let (uses, only_tests) = users.entry(file).or_insert((0, true));
                     *uses += 1;
                     *only_tests &= test;
@@ -1229,7 +1290,7 @@ fn symbols_read<'a>(symbols: &'a [NodeRec], ranges: &[(i64, i64)], until: Instan
         for s in inner {
             let plain = !s.name.is_empty()
                 && s.name.chars().count() <= MAP_NAME_CHARS
-                && !s.name.chars().any(char::is_control)
+                && !s.name.chars().any(breaks_line)
                 && !named.iter().chain(&tests).any(|o| o.name == s.name);
             let list = if s.is_test { &mut tests } else { &mut named };
             if plain && list.len() < MAP_NAMES {
@@ -1747,7 +1808,7 @@ fn check_line(checks: &[(String, PathBuf)], root: &Path) -> Option<String> {
             inside => format!("`{command}` in {inside}"),
         };
         if text.chars().count() <= MAP_CHECK_CHARS
-            && !inside.chars().any(char::is_control)
+            && !inside.chars().any(breaks_line)
             && !shown.contains(&text)
             && harmless(command, &dir, &root)
         {
@@ -1758,6 +1819,12 @@ fn check_line(checks: &[(String, PathBuf)], root: &Path) -> Option<String> {
         }
     }
     (!shown.is_empty()).then(|| format!("Last checks run: {}", shown.join("; ")))
+}
+
+/// A character that would end a line of a note early: a control character,
+/// or a Unicode line or paragraph separator. A name that holds one is left out.
+fn breaks_line(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 #[cfg(test)]

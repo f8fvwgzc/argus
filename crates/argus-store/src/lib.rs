@@ -1,6 +1,7 @@
 //! Storage for the code graph: the [`GraphStore`] contract and its LadybugDB
 //! adapter. No other crate talks to `lbug` directly.
 
+mod copy;
 mod databases;
 mod graph_store;
 mod index;
@@ -35,7 +36,7 @@ use resolved::EdgeLoad;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 /// Database files that are open in this process.
@@ -143,7 +144,7 @@ pub struct LadybugStore {
     /// do not ask for it.
     in_use: RwLock<()>,
     /// Declared after `db`, so the file is released only once the database is closed.
-    _claim: FileClaim,
+    claim: FileClaim,
 }
 
 /// A connection, and the mark that the database is in use while it exists.
@@ -236,7 +237,7 @@ impl LadybugStore {
             skipped_edges: AtomicUsize::new(0),
             bulk_load_error: Mutex::new(None),
             frozen: Mutex::new(BTreeSet::new()),
-            _claim: claim,
+            claim,
         };
         {
             let conn = store.conn()?;
@@ -328,6 +329,29 @@ impl LadybugStore {
         self.write.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Nobody else reads or writes the database while this is held. `None` when
+    /// something still used it after [`CHECKPOINT_WAIT`].
+    fn alone(&self) -> Option<(MutexGuard<'_, ()>, RwLockWriteGuard<'_, ()>)> {
+        let writer = self.write_lock();
+        let deadline = Instant::now() + CHECKPOINT_WAIT;
+        // Tried, never queued for: a reader that asks for a second connection
+        // must not wait behind it.
+        loop {
+            match self.in_use.try_write() {
+                Ok(alone) => return Some((writer, alone)),
+                Err(TryLockError::Poisoned(poisoned)) => return Some((writer, poisoned.into_inner())),
+                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    /// For a caller that is [`alone`](Self::alone).
+    fn write_log_back(&self) -> Result<()> {
+        let conn = Connection::new(&self.db).context("cannot connect to the database")?;
+        values::run(&conn, "CHECKPOINT;")
+    }
+
     /// Run `f` as the only writer, on its own connection, without a transaction.
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let _writer = self.write_lock();
@@ -379,20 +403,25 @@ impl GraphStore for LadybugStore {
     }
 
     fn checkpoint(&self) -> Result<bool> {
-        let _writer = self.write_lock();
-        let deadline = Instant::now() + CHECKPOINT_WAIT;
-        // Tried, never queued for: a reader that asks for a second connection
-        // must not wait behind it.
-        let _alone = loop {
-            match self.in_use.try_write() {
-                Ok(alone) => break alone,
-                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return Ok(false),
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
-            }
+        let Some(_alone) = self.alone() else {
+            return Ok(false);
         };
-        let conn = Connection::new(&self.db).context("cannot connect to the database")?;
-        values::run(&conn, "CHECKPOINT;")?;
+        self.write_log_back()?;
+        Ok(true)
+    }
+
+    fn copy_code(&self, to: &Path, kept_records: &str, now: i64) -> Result<bool> {
+        let Some(from) = &self.claim.0 else {
+            bail!("a database in memory has no file to copy");
+        };
+        let draft = {
+            let Some(_alone) = self.alone() else {
+                return Ok(false);
+            };
+            self.write_log_back()?;
+            copy::copy_file(from, to)?
+        };
+        draft.finish(to, kept_records, now)?;
         Ok(true)
     }
 
@@ -535,6 +564,14 @@ impl GraphStore for LadybugStore {
 
     fn users_of(&self, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
         traverse::users_of(&*self.conn()?, id, most)
+    }
+
+    fn guessed_users_of(&self, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
+        traverse::guessed_users_of(&*self.conn()?, id, most)
+    }
+
+    fn used_by(&self, id: &str, most: usize) -> Result<Vec<(String, String)>> {
+        traverse::used_by(&*self.conn()?, id, most)
     }
 
     fn symbol_body(&self, id: &str) -> Result<Option<String>> {

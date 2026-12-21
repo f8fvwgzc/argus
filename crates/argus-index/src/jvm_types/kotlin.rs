@@ -518,6 +518,8 @@ fn call<'a>(r: &mut Reader<'a>, node: Node<'a>) {
         name = r.src.text(*member);
         if let Some(first) = first_of_chain(*object) {
             r.called_on(first, line_of(*member));
+        } else if r.scopes.is_in_own_this() && starts_with_this(*object) {
+            r.found.other_this.insert(line_of(*member));
         }
         given = match GIVES_ITSELF.contains(&name) {
             true => type_of_value(r, *object),
@@ -569,6 +571,23 @@ fn first_of_chain(node: Node) -> Option<Node> {
                 node = children(node).first().copied()?
             }
             _ => return None,
+        }
+    }
+}
+
+/// `this.data.load()`, without the label of a class (`this@Shop`).
+fn starts_with_this(node: Node) -> bool {
+    let mut node = node;
+    loop {
+        match node.kind() {
+            "this_expression" => return children(node).is_empty(),
+            "navigation_expression" | "call_expression" | "unary_expression" | "parenthesized_expression" => {
+                match children(node).first() {
+                    Some(first) => node = *first,
+                    None => return false,
+                }
+            }
+            _ => return false,
         }
     }
 }

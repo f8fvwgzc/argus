@@ -10,6 +10,7 @@ mod apart;
 mod derived;
 mod facts;
 mod folders;
+mod go;
 mod guesses;
 mod invariants;
 mod mounts;
