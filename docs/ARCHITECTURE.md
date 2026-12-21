@@ -477,6 +477,7 @@ model does what, and the API keys.
 | `cli.rs` | Finds `codex` and `claude` and asks each whether it is signed in. A Codex with `CODEX_API_KEY` or a model provider of its own needs no sign-in |
 | `model.rs`, `route.rs`, `talk.rs` | The words of the contract, which model does a piece of work and why, what a talk over an API is asked with and what is heard of it |
 | `catalog.rs`, `api.rs` | The models of a provider, the endpoints, and why a provider cannot be reached, in plain words |
+| `outbound.rs` | The one client for calls that leave this computer: the proxy's upstream, `argus update`, the providers. It trusts the system's certificates (the macOS keychain) and uses the proxy of `argus_core::outbound`: a variable, else the Mac's setting (`scutil --proxy`), never for a local address. A test checks that no other file makes a client for the internet |
 
 What a CLI said holds for 5 minutes when it can be used and for 10 seconds when it cannot,
 so a sign-in is seen soon.

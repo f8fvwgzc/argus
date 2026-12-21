@@ -122,8 +122,9 @@ pub struct Config {
     pub upstream_chatgpt: String,
     /// The agent's home (`~/.codex`), for importing the usage of past sessions.
     pub codex_home: Option<PathBuf>,
-    /// Rewrite every typed request with the prompt templates (always on in
-    /// the daemon; tests that compare the client's bytes turn it off).
+    /// Let the prompt enhancer run at all. On in the daemon, where the setting
+    /// [`Settings::enhance_prompts`] switches it; tests that compare the
+    /// client's bytes turn it off here.
     pub enhance_prompts: bool,
     /// Forward the history of a conversation first met with history in it
     /// unchanged (always on in the daemon; tests whose first request carries
@@ -205,10 +206,12 @@ pub struct Settings {
     /// from `daemon.json`, so a restart ends it. Such conversations are kept
     /// out of the cards, the holdout comparison and before and after.
     pub ab_arm: String,
-    /// False in the arm of an `argus ab` run that has Argus's features off: the
-    /// requests of its conversations are not enhanced either. Set by `argus ab`
-    /// with `ab_arm`, without effect outside a run, and never read from
-    /// `daemon.json`: outside of it every typed request is enhanced.
+    /// Rewrite each new typed request with the prompt templates (see
+    /// [`crate::enhance`]). On by default. Off, a new typed message is sent as
+    /// it was typed; one rewritten before keeps the bytes it went out with, so
+    /// the provider's cache still serves it. The batch line (`batch_reads`)
+    /// needs it on. `argus ab` sets it for its arms (off in the arm with
+    /// Argus's features off) and puts the value back when the run ends.
     pub enhance_prompts: bool,
     /// The working map behind the summary of a compaction (see
     /// [`crate::notes`]). Built and counted by default, not sent.
@@ -337,7 +340,7 @@ struct SettingsPatch {
     router_apply: Option<RouterApply>,
     /// Request only: the arm of an `argus ab` run, `on`, `off`, or "" to end it.
     ab_arm: Option<String>,
-    /// Request only, with `ab_arm`: false switches the enhancer off.
+    /// The prompt enhancer's switch; `argus ab` sets it with `ab_arm`.
     enhance_prompts: Option<bool>,
     /// Request only: lift the demotion of this rule.
     clear_demotion: Option<String>,
@@ -418,6 +421,7 @@ impl TryFrom<SettingsPatch> for Settings {
         }
         s.inject_context = p.inject_context.unwrap_or(s.inject_context);
         s.shorten_outputs = p.shorten_outputs.unwrap_or(s.shorten_outputs);
+        s.enhance_prompts = p.enhance_prompts.unwrap_or(s.enhance_prompts);
         s.context_budget = p.context_budget.unwrap_or(s.context_budget);
         s.pack_conversation_budget = p.pack_conversation_budget.unwrap_or(s.pack_conversation_budget);
         s.auto_index = p.auto_index.unwrap_or(s.auto_index);
@@ -516,7 +520,9 @@ impl Settings {
             }
             self.ab_arm = v;
         }
-        self.enhance_prompts = self.ab_arm.is_empty() || p.enhance_prompts.unwrap_or(self.enhance_prompts);
+        if let Some(v) = p.enhance_prompts {
+            self.enhance_prompts = v;
+        }
         if let Some(v) = counted_word("working_map", p.working_map.as_ref())? {
             self.working_map = v;
         }
@@ -550,12 +556,14 @@ impl Settings {
         }
     }
 
+    /// The options of a new request. In the arm of an `argus ab` run with
+    /// Argus's features off, the notes are worked out and counted, not sent.
     fn options(&self) -> Options {
         let mut rules = self.rules.clone();
         for rule in RuleId::ALL {
             rules.set(rule, self.effective_mode(rule));
         }
-        Options {
+        let mut options = Options {
             inject_context: self.inject_context,
             shorten_outputs: self.shorten_outputs,
             rules,
@@ -566,13 +574,36 @@ impl Settings {
             table_notes: self.table_notes,
             duplicate_notes: self.duplicate_notes,
             ..Options::default()
+        };
+        if self.features_off() {
+            let notes = [
+                &mut options.working_map,
+                &mut options.profile_notes,
+                &mut options.table_notes,
+                &mut options.duplicate_notes,
+            ];
+            for mode in notes.into_iter().filter(|m| **m != Trial::Off) {
+                *mode = Trial::Shadow;
+            }
         }
+        options
+    }
+
+    /// The arm of an `argus ab` run with Argus's features off (variant
+    /// `features`), which adds no note either: the arm has graph context, the
+    /// rules and the enhancer all off. The arms of a `terse` or `batch` run keep
+    /// the person's settings, so one who has only the enhancer off keeps the
+    /// notes as set in both. Outside a run the switch changes the enhancer only.
+    fn features_off(&self) -> bool {
+        !self.ab_arm.is_empty() && !self.inject_context && !self.shorten_outputs && !self.enhance_prompts
     }
 
     /// Whether a new conversation gets the batch line, and its arm when the
     /// setting is a test. `may`: one the line can be sent in at all, so every
     /// conversation of the test is in it from its first request. `key`: what
     /// its holdout arm was drawn with; its sub-agents share it and their arm.
+    /// The line needs graph context and the prompt enhancer on: with either
+    /// off, no new conversation is in the test.
     fn batch_arm(&self, may: bool, key: &str) -> (bool, Option<bool>) {
         match self.batch_reads {
             _ if !may || !self.inject_context || !self.enhance_prompts => (false, None),
@@ -1156,7 +1187,8 @@ pub struct Daemon {
     /// Itself, for a thread that outlives the call it was started in.
     me: Weak<Daemon>,
     pub cfg: Config,
-    agent: ureq::Agent,
+    /// The client towards the provider: the system's certificates and proxy.
+    agent: argus_providers::outbound::Client,
     usage: Store,
     repos: Mutex<BTreeMap<PathBuf, Arc<Repo>>>,
     convs: Mutex<HashMap<String, Arc<Mutex<Conv>>>>,
@@ -2040,13 +2072,11 @@ impl Daemon {
         if let Some(e) = &settings_error {
             eprintln!("argus: warning: {e}");
         }
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .http_status_as_error(false)
+        let agent = argus_providers::outbound::client(|c| {
+            c.http_status_as_error(false)
                 .max_redirects(0)
                 .timeout_connect(Some(Duration::from_secs(20)))
-                .build(),
-        );
+        });
         let daemon = Arc::new_cyclic(|me| Daemon {
             me: me.clone(),
             cfg,
@@ -2767,6 +2797,9 @@ impl Daemon {
         if self.cfg.untouched_copies && !again && seen.has_history && background.is_none() {
             self.start_as_copy(&conv, &value);
         }
+        // The arm of an `argus ab` run with Argus's features off adds nothing
+        // (see `Settings::options`). The enhancer switched off by itself leaves
+        // the notes alone.
         let (mut options, router_apply, enhance, batch) = {
             let settings = lock(&self.settings);
             (
@@ -2776,19 +2809,6 @@ impl Daemon {
                 settings.batch_reads != Trial::Off,
             )
         };
-        // The arm of an `argus ab` run with Argus's features off adds nothing.
-        if !enhance && options.working_map != Trial::Off {
-            options.working_map = Trial::Shadow;
-        }
-        if !enhance && options.profile_notes != Trial::Off {
-            options.profile_notes = Trial::Shadow;
-        }
-        if !enhance && options.table_notes != Trial::Off {
-            options.table_notes = Trial::Shadow;
-        }
-        if !enhance && options.duplicate_notes != Trial::Off {
-            options.duplicate_notes = Trial::Shadow;
-        }
         // One of Codex's background requests, or a request of a background
         // session (a compaction's summary is not: it belongs to the
         // conversation). It never adds a folder to the graph, refreshes an
@@ -2861,9 +2881,12 @@ impl Daemon {
                     Asked::Summary
                 };
             }
-            // Every request someone typed is enhanced; Codex's own background
-            // requests and a compaction's summary are sent as they are, and
-            // so is the arm of an `argus ab` run with Argus's features off.
+            // Every request someone typed is enhanced while the setting is on;
+            // Codex's own background requests and a compaction's summary are
+            // sent as they are, and so is the arm of an `argus ab` run with
+            // Argus's features off. Without templates a new typed message goes
+            // as typed, and one decided before is still replayed with its
+            // bytes ([`crate::session::Session::enhanced_request`]).
             if self.cfg.enhance_prompts && enhance && !is_background && background.is_none() {
                 options.enhance = Some(self.templates());
             }
@@ -2899,6 +2922,7 @@ impl Daemon {
                 c.carried.monitor.batch_reads = false;
                 c.carried.monitor.batch_arm = None;
             }
+            // The line goes only while the enhancer is on (`batch_reads` needs it).
             options.batch_line = batch && enhance && c.carried.monitor.batch_reads;
             options.first_request = c.requests == 1;
             options.family = c.carried.monitor.family.clone().unwrap_or_default();
@@ -3314,16 +3338,17 @@ impl Daemon {
             builder = builder.header(k.as_str(), v.as_str());
         }
         builder = builder.header("accept-encoding", "identity");
+        let agent = self.agent.to(target);
         if body.is_empty() && method != "POST" {
             builder
                 .body(())
                 .map_err(|e| anyhow!("{e}"))
-                .and_then(|r| self.agent.run(r).map_err(|e| anyhow!("{e}")))
+                .and_then(|r| agent.run(r).map_err(|e| anyhow!("{e}")))
         } else {
             builder
                 .body(body)
                 .map_err(|e| anyhow!("{e}"))
-                .and_then(|r| self.agent.run(r).map_err(|e| anyhow!("{e}")))
+                .and_then(|r| agent.run(r).map_err(|e| anyhow!("{e}")))
         }
     }
 
@@ -4289,9 +4314,10 @@ impl Daemon {
         let today = day_start(now);
         let (batch, map) = (trial_name(settings.batch_reads), trial_name(settings.working_map));
         let made_for = format!(
-            "{} {batch} {map} {} {today} {}",
+            "{} {batch} {map} {} {} {today} {}",
             settings.holdout_share,
             settings.inject_context,
+            settings.enhance_prompts,
             records.len()
         );
         // Held while it is made: a second caller waits for it instead of making it too.
@@ -4313,6 +4339,8 @@ impl Daemon {
             batch,
             map,
             !settings.inject_context,
+            // The batch line needs the enhancer; the map does not.
+            !settings.enhance_prompts,
             now,
         );
         let value = serde_json::to_value(proofs).unwrap_or(Value::Null);
@@ -4351,6 +4379,11 @@ impl Daemon {
         let bytes = crate::graphs::delete(&self.cfg.data_dir, &name, &listed)?;
         *lock(&self.graph_sizes) = None;
         Ok(json!({ "deleted": name, "bytes": bytes }))
+    }
+
+    /// The certificates and the proxy of the calls to the provider, for the log.
+    pub fn outbound(&self) -> &argus_core::outbound::Outbound {
+        self.agent.outbound()
     }
 
     fn status(&self) -> Value {
@@ -4715,6 +4748,8 @@ impl Daemon {
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_seconds": self.started.elapsed().as_secs(),
             "listen": format!("{}:{}", self.cfg.host, self.cfg.port),
+            // The certificates and the proxy of the calls to the provider.
+            "outbound": self.agent.outbound().summary(),
             "upstream_api": self.cfg.upstream_api,
             "upstream_chatgpt": self.cfg.upstream_chatgpt,
             "workspaces": self.cfg.workspaces.iter().map(|w| w.to_string_lossy().to_string()).collect::<Vec<_>>(),
@@ -5822,6 +5857,84 @@ mod tests {
         // Written and read back: the same.
         let round: Settings = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
         assert_eq!(round, old);
+        // The prompt enhancer is on unless the file says otherwise; the arm of
+        // a run is never read back, so a restart ends it.
+        assert!(old.enhance_prompts, "on by default");
+        let plain: Settings = serde_json::from_value(json!({ "enhance_prompts": false, "ab_arm": "off" })).unwrap();
+        assert!(!plain.enhance_prompts && plain.ab_arm.is_empty(), "{plain:?}");
+        assert!(!plain.features_off(), "off outside a run leaves the notes alone");
+        let round: Settings = serde_json::from_str(&serde_json::to_string(&plain).unwrap()).unwrap();
+        assert_eq!(round, plain);
+    }
+
+    #[test]
+    fn the_enhancer_is_a_setting_and_a_run_sets_it_for_its_arm() {
+        let mut s = Settings::default();
+        s.apply(patch(json!({ "enhance_prompts": false })), 100).unwrap();
+        assert!(!s.enhance_prompts && !s.features_off());
+        s.apply(patch(json!({ "inject_context": false })), 100).unwrap();
+        assert!(!s.enhance_prompts, "a request that does not name it keeps it");
+        // The batch line needs the enhancer: with it off, nobody is in the test.
+        s.apply(patch(json!({ "inject_context": true, "batch_reads": "on" })), 100)
+            .unwrap();
+        assert_eq!(s.batch_arm(true, "conversation-1"), (false, None));
+        s.apply(patch(json!({ "enhance_prompts": true })), 100).unwrap();
+        assert_eq!(s.batch_arm(true, "conversation-1"), (true, None));
+        // `argus ab --variant features` switches graph context, the rules and
+        // the enhancer with the arm, and puts back what it read when the run ends.
+        let arm = |on: bool, name: &str| json!({ "inject_context": on, "shorten_outputs": on, "enhance_prompts": on, "ab_arm": name });
+        let before = serde_json::to_value(&s).unwrap();
+        s.apply(patch(arm(false, "off")), 100).unwrap();
+        assert!(!s.enhance_prompts && s.features_off());
+        s.apply(patch(arm(true, "on")), 100).unwrap();
+        assert!(s.enhance_prompts && !s.features_off());
+        s.apply(patch(before), 100).unwrap();
+        assert!(s.enhance_prompts && s.ab_arm.is_empty());
+        // A person who has it off keeps it off after a run of another variant.
+        s.apply(patch(json!({ "enhance_prompts": false })), 100).unwrap();
+        let before = serde_json::to_value(&s).unwrap();
+        s.apply(patch(json!({ "ab_arm": "on" })), 100).unwrap();
+        s.apply(patch(before), 100).unwrap();
+        assert!(!s.enhance_prompts && !s.features_off());
+    }
+
+    #[test]
+    fn both_arms_of_a_terse_or_batch_run_keep_the_notes_with_the_enhancer_off() {
+        let mut s = Settings::default();
+        let mine = json!({
+            "enhance_prompts": false,
+            "working_map": "on",
+            "table_notes": "trial",
+            "profile_notes": "on",
+            "duplicate_notes": "off",
+        });
+        s.apply(patch(mine), 100).unwrap();
+        let notes = |s: &Settings| {
+            let o = s.options();
+            (o.working_map, o.table_notes, o.profile_notes, o.duplicate_notes)
+        };
+        let set = (Trial::On, Trial::Trial, Trial::On, Trial::Off);
+        assert_eq!(notes(&s), set);
+        // `terse` and `batch` name the arm and keep everything else.
+        let before = serde_json::to_value(&s).unwrap();
+        for name in ["off", "on"] {
+            s.apply(patch(json!({ "ab_arm": name })), 100).unwrap();
+            assert!(!s.enhance_prompts && !s.features_off(), "{name}");
+            assert_eq!(notes(&s), set, "{name}");
+        }
+        s.apply(patch(before.clone()), 100).unwrap();
+        assert_eq!(notes(&s), set);
+        // The arm of `features` with Argus off only counts its notes; one set
+        // to off stays off. The on arm sends them as set.
+        let features = |on: bool, name: &str| json!({ "inject_context": on, "shorten_outputs": on, "enhance_prompts": on, "ab_arm": name });
+        s.apply(patch(features(false, "off")), 100).unwrap();
+        assert!(s.features_off());
+        assert_eq!(notes(&s), (Trial::Shadow, Trial::Shadow, Trial::Shadow, Trial::Off));
+        s.apply(patch(features(true, "on")), 100).unwrap();
+        assert_eq!(notes(&s), set);
+        s.apply(patch(before), 100).unwrap();
+        assert!(!s.enhance_prompts && s.ab_arm.is_empty() && !s.features_off());
+        assert_eq!(notes(&s), set);
     }
 
     #[test]
@@ -6130,6 +6243,32 @@ mod tests {
         let h = health().to_string();
         assert!(h.starts_with(r#"{"ok":true,"name":"argus","version":""#), "{h}");
         assert!(h.ends_with(r#","api":"/argus/api"}"#), "{h}");
+    }
+
+    #[test]
+    fn the_status_says_which_certificates_and_proxy_the_calls_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon_in(dir.path());
+        let status = daemon.status();
+        let outbound = &status["outbound"];
+        assert_eq!(outbound["certificates"], argus_core::outbound::Outbound::certificates());
+        assert_eq!(outbound["text"], daemon.outbound().describe());
+        assert!(outbound["pac_ignored"].is_boolean(), "{outbound}");
+        assert_eq!(
+            outbound["proxy"].is_null(),
+            outbound["proxy_from"].is_null(),
+            "{outbound}"
+        );
+        // The fields from before stay.
+        assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+        assert!(status["listen"].is_string() && status["upstream_api"].is_string());
+        // The provider is never reached through a proxy at a local address.
+        assert!(daemon
+            .agent
+            .to("http://127.0.0.1:9/v1/responses")
+            .config()
+            .proxy()
+            .is_none());
     }
 
     /// A daemon of its own, over an empty Codex home.

@@ -157,7 +157,7 @@
           <h2>Does Argus save? <span class="row"><span class="dim">Share held out</span><input type="number" id="holdout_share" min="0" max="1" step="0.05"><button id="holdout_save">Save</button></span></h2>
           <div class="wide">
             <div class="idea"><b id="proof_head"></b><div id="proof_detail"></div>
-              <div class="dim" id="proof_about">Share held out: this part of the new conversations goes out without Argus's shortened outputs, packs and notes. The templates for your requests are used in both groups.</div></div>
+              <div class="dim" id="proof_about">Share held out: this part of the new conversations goes out without Argus's shortened outputs, packs and notes. The templates for your requests are used in both groups, or in neither when "Rewrite each request you type" is off.</div></div>
             <table id="proof"></table>
           </div>
           <div class="idea"><div class="dim" id="proof_note"></div><div id="proof_calculated"></div></div>
@@ -301,6 +301,8 @@
   <div class="dhead"><h2>Settings</h2><button data-close>Close</button></div>
   <div class="dbody">
     <label class="switch"><input type="checkbox" id="s_inject"> Add graph context after a message about the code</label>
+    <label class="switch"><input type="checkbox" id="s_enhance"> Rewrite each request you type with the prompt templates</label>
+    <div class="dim">Each new request you type loses its filler words and goes into the template of its kind; off, it is sent as you typed it, and messages already sent keep their text, so the cache is not broken.</div>
     <label class="switch"><input type="checkbox" id="s_shorten"> Apply the rules to tool output (each rule's own switch is on the Rules tab)</label>
     <label class="switch"><input type="checkbox" id="s_auto"> Index a git repository the first time the agent works in it</label>
     <div class="row"><span>Tokens of graph context in one request at most (every pack is re-sent on every later request):</span>
@@ -468,10 +470,10 @@ function render(s, seq) {
     ? ` · packs: ${n(x.packs_added)} added, ${n(x.packs_known)} already known, ${n(x.packs_over_budget)} no room, ${n(x.packs_too_large)} too large, ${n(x.packs_retired)} retired after a rewrite of the history` : '';
   const pr = s.prompts || { recent: [] };
   shownPrompts = pr.recent || [];
-  $('prompts_note').innerHTML = `Every request you type is cleaned of filler words and placed into the template of its kind (git, debug, review, refactor, test, docs, api, performance, security, sql, diagram, cloud, architecture, research, feature, explain, general) on this machine, before it is sent. Short replies (yes, go on) and pasted material over 6,000 characters are sent as typed. The templates are files you can edit: <span class="mono">${esc(pr.dir || '~/.argus/prompts')}</span> (<span class="mono">{request}</span> is where your text goes). The newest ${n(shownPrompts.length)} rewrites since Argus started:`;
+  $('prompts_note').innerHTML = (s.settings.enhance_prompts === false ? 'Rewriting is off in Settings: what you type now is sent as you typed it. ' : '') + `Every request you type is cleaned of filler words and placed into the template of its kind (git, debug, review, refactor, test, docs, api, performance, security, sql, diagram, cloud, architecture, research, feature, explain, general) on this machine, before it is sent. Short replies (yes, go on) and pasted material over 6,000 characters are sent as typed. The templates are files you can edit: <span class="mono">${esc(pr.dir || '~/.argus/prompts')}</span> (<span class="mono">{request}</span> is where your text goes). The newest ${n(shownPrompts.length)} rewrites since Argus started:`;
   table('prompts', ['When', 'Kind', 'You typed', 'Sent'], shownPrompts.map((p, i) =>
     `<tr class="click" data-p="${i}"><td class="n">${esc(when(p.at))}</td><td><span class="tag">${esc(p.kind)}</span></td><td class="clip" style="width:35%">${esc(p.original)}</td><td class="clip" style="width:45%">${esc((p.sent || '').replace(/\n+/g, ' · '))}</td></tr>`),
-    'No request rewritten since Argus started. Type one in Codex.');
+    s.settings.enhance_prompts === false ? 'No request rewritten since Argus started. Rewriting is off in Settings.' : 'No request rewritten since Argus started. Type one in Codex.');
   shownSessions = s.sessions;
   $('sessions').innerHTML = '<tr><th>Task</th><th class="n">Requests</th><th class="n">Input / request</th><th class="n">Input</th><th class="n">Cached</th><th class="n">Output</th><th class="n">Reasoning</th><th class="n">Kept out (all requests)</th><th class="n">Added</th><th class="n">Net</th><th class="n">Net share</th></tr>' +
     (s.sessions.length ? s.sessions.map((x, i) => `<tr class="click" data-i="${i}"><td>${x.background ? `<span class="tag">background: ${esc(x.background)}</span> ` : ''}${esc(clean_task(x.task) || '(no typed message)')}<div class="dim">${esc(x.model || '')}${x.repo ? ' · ' + esc(x.repo.split('/').pop()) : ''}${x.recommended_level ? ' · router: ' + esc(x.recommended_level) + (x.applied_level ? ' (applied)' : '') : ''}${x.mode === 'proxy-holdout' ? ' · held out' : ''}${x.ab_arm ? ' · Argus ab arm ' + esc(x.ab_arm) : ''}${packsOf(x)}</div></td>
@@ -590,6 +592,7 @@ function render(s, seq) {
 
   if (!settingsDirty) {
     $('s_inject').checked = s.settings.inject_context; $('s_shorten').checked = s.settings.shorten_outputs; $('s_auto').checked = s.settings.auto_index;
+    $('s_enhance').checked = s.settings.enhance_prompts !== false;
   }
   if (document.activeElement !== $('pack_conversation_budget')) $('pack_conversation_budget').value = s.settings.pack_conversation_budget;
   if (document.activeElement !== $('prune_graphs_days')) $('prune_graphs_days').value = s.settings.prune_graphs_days || 0;
@@ -679,9 +682,9 @@ $('import').onclick = async () => {
   catch (e) { say(e.message, 'bad'); }
   $('import').disabled = false;
 };
-for (const id of ['s_inject', 's_shorten', 's_auto']) $(id).onchange = async () => {
+for (const id of ['s_inject', 's_enhance', 's_shorten', 's_auto']) $(id).onchange = async () => {
   settingsDirty = true;
-  const body = { inject_context: $('s_inject').checked, shorten_outputs: $('s_shorten').checked, auto_index: $('s_auto').checked };
+  const body = { inject_context: $('s_inject').checked, enhance_prompts: $('s_enhance').checked, shorten_outputs: $('s_shorten').checked, auto_index: $('s_auto').checked };
   try { await api('settings', 'POST', body); } catch (e) { pending = null; say(e.message, 'bad'); }
   settingsDirty = false; refresh();
 };

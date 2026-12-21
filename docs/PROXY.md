@@ -76,13 +76,16 @@ Only two kinds of item in the conversation, and nothing else in the body:
   stays: "Packs: when they are added and how long they stay".
 
 A typed request is enhanced once, in the request that brings it: while it is the newest
-message and the model has answered nothing after it. Every later request of the
-conversation sends the same text, the request for a compaction's summary and the ones
-after a restart included. A request Argus first meets with an answer after it went out as it
+message and the model has answered nothing after it, and while the setting
+`enhance_prompts` ("Rewrite each request you type") is on, as it is by default. Every later
+request of the conversation sends the same text, the request for a compaction's summary and
+the ones after a restart included, whatever the setting says by then: switched off, it only
+stops new messages from being rewritten. A request Argus first meets with an answer after it went out as it
 was typed, and stays so. The short form of a template, which points back at the method and
 format given before, is used only while the message with the full template is still in the
 history; a request that went out in the short form and is typed again once that message is
-gone gets the full one.
+gone gets the full one while the setting is on. With it off, that request goes again in the
+short form it went out with.
 
 ### Copies of a conversation
 
@@ -777,7 +780,7 @@ page. The file's settings are left as written until settings are saved from the 
 new conversations. A held-out conversation goes out without Argus's shortened outputs, packs and
 notes: every rule runs in shadow, and packs and maps are decided and counted but not added. It
 still gets one thing from Argus: the requests you type are put into their templates, as in every
-other conversation. A conversation is assigned once, when it is first seen,
+other conversation, while "Rewrite each request you type" is on. A conversation is assigned once, when it is first seen,
 from the first 16 hex characters of the hash of its `prompt_cache_key` (which Codex
 shares between a parent and its sub-agents); a share of 1 holds out every conversation. A
 copy of a conversation goes into its parent's arm (see "Copies of a conversation").
@@ -797,8 +800,9 @@ or was stored before Argus recorded this, is left out. A held-out conversation g
 whatever the rules would have saved in it. The arms differ in the rules, the packs, the two
 notes below when they are sent and, with `router_apply` on, the effort, so the difference is
 that of all of it together. It does not include the templates for your requests, which both arms
-have, so no comparison on this page sees what they cost or bring. The calculated saving counts
-their tokens (see below), and `argus ab` measures them: its off arm goes without them.
+have (or neither, with "Rewrite each request you type" off), so no comparison on this page sees
+what they cost or bring. The calculated saving counts their tokens (see below), and `argus ab`
+measures them: its off arm goes without them.
 
 The status JSON still has `holdout` for apps from before that section: per-session medians
 of input, cached, uncached, output and reasoning tokens, model requests and tokens not
@@ -871,7 +875,7 @@ in both groups.
 | `verdict` | What it means |
 |---|---|
 | `off` | Nothing to compare: no conversation is held out, or the test is not running |
-| `blocked` | Only for the two tests: one is chosen, but nothing can be sent because "Add graph context" is off. Switch that on, and it starts. When there are numbers from before, the answer stays and the detail says that nothing is sent now |
+| `blocked` | Only for the two tests: one is chosen, but nothing can be sent because "Add graph context" is off, or, for the line of "Read several things in one step", because "Rewrite each request you type" is off. The headline names the switch. Switch it on, and it starts. When there are numbers from before, the answer stays and the detail says that nothing is sent now |
 | `not_enough` | Fewer than 10 conversations (or compactions) in a group with a partner on the same model. No difference is given. The table can show the typical values of both groups by then, but so few conversations prove nothing. Where it can be worked out, the sentence says about how many are needed to see a change of 10% in the cost per message and, while there are too few, how many more with at least 10 requests for the cost per request |
 | `saves`, `costs` | The whole 95% interval of the cost per message is on one side of 0. For the map: the whole interval of its net number is (see "The window after a compaction") |
 | `saves_per_request`, `costs_per_request` | Only for Argus as a whole: the cost per request is settled, and the number of requests for the same work is not, which can turn the result around. It needs a 99% interval on one side of 0, because it is the second look at the same data. When only the 95% interval is, the answer is `unclear` and says that it points that way but may be chance |
@@ -952,7 +956,7 @@ is left out.
 
 **Who never gets a note**, whatever the settings say: a held-out conversation, Codex's background
 requests, a run of the issue board (no line), and any conversation while "Add graph context" is
-off (so also the off arm of `argus ab`). The line also needs the prompt enhancer, and does not go
+off (so also the off arm of `argus ab`). The line also needs the prompt enhancer on (`enhance_prompts`), and does not go
 into a conversation whose instructions have it already, or that Argus did not see from its
 start. A folder without a graph gets no map. A map has 100 ms: what is not ready by then is left
 out, and when the rest says too little there is no map. When the daemon was restarted and the first
@@ -981,8 +985,9 @@ its history. If a note cannot be made, the request goes out without it.
 - **The limit of 10 requests** looks at something Argus itself can change: something that saves
   requests can push a conversation just below it. That is why only the numbers per request have it,
   and why they decide nothing when the two groups differ in it.
-- **The templates for your requests** are in both groups. If they make Codex work better or worse,
-  no number here shows it. Only `argus ab` does.
+- **The templates for your requests** are in both groups, or in neither when "Rewrite each request
+  you type" is off. If they make Codex work better or worse, no number here shows it. Only `argus ab`
+  does.
 - **Tests at the same time.** The coins are independent, so the two tests can run together; each
   is then measured with the other one in half of both groups. Both are part of "Argus" in the
   first comparison.
@@ -1256,6 +1261,7 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
 | `profile_notes` | Tests, Where the time goes | `"shadow"` | `"off"`, `"shadow"` (Measure: counted, not sent), `"trial"` (Test: sent to half of the messages about speed) or `"on"`; any other value is refused. See "Recorded profiles" |
 | `table_notes` | Tests, Tables that exist already | `"shadow"` | `"off"`, `"shadow"` (Measure: counted, not sent), `"trial"` (Test: sent in half of the conversations) or `"on"`; any other value is refused. See "What the project has already" |
 | `duplicate_notes` | Tests, Code that exists already | `"shadow"` | As `table_notes`, for functions with the same code |
+| `enhance_prompts` | Rewrite each request you type with the prompt templates | `true` | The prompt enhancer. Off, a new typed message is sent as it was typed; one rewritten before is sent again with the same bytes, so the cache is not broken, and a message sent as typed stays so when the switch is on again. The batch line needs it on. `argus ab` sets it for its arms (off in the arm with Argus off) and puts yours back at the end |
 | `batch_reads` | Tests, Read several things in one step | `"off"` | `"off"`, `"trial"` (Test: sent in half of the new conversations) or `"on"`; any other value is refused, except `"shadow"`, which is `"off"`: there is nothing to count without sending the line. See "The two tests" |
 | `router_apply` | Lower the reasoning effort when the router recommends it | `"off"` | `"off"`, `"low-only"` or `"low-and-medium"`; any other value is refused. See "Lowering the reasoning effort" |
 | `ab_arm` | - | `""` | The arm of a running `argus ab` (`"on"` or `"off"`); set by `argus ab` and never read from the file. See "Holdout" |

@@ -26,7 +26,7 @@ use crate::state::{AppState, SettingsPage};
 use crate::theme::{self, Palette};
 use crate::ui::parts;
 use crate::ui::prompts::pre_block;
-use crate::ui::settings::connect_args;
+use crate::ui::settings::{REPLACE_TITLE, ask, connect_args, replace_text};
 use crate::ui::widgets::{self, DotState, Tone};
 
 /// A daemon that just started looks at the CLIs first; ask again after this long, this often.
@@ -83,13 +83,14 @@ pub fn open(cx: &mut App) {
     crate::app::open_main_window(cx);
 }
 
-/// How a step stands: a dot with a word, what it is for now, and its button.
+/// How a step stands: a dot with a word, what it is for now, its button, and a warning below.
 #[derive(Debug, Clone, PartialEq)]
 struct Step {
     dot: DotState,
     word: &'static str,
     text: String,
     button: Option<&'static str>,
+    warning: Option<String>,
 }
 
 impl Step {
@@ -99,6 +100,7 @@ impl Step {
             word,
             text: text.into(),
             button,
+            warning: None,
         }
     }
 
@@ -158,18 +160,40 @@ fn engine_step(engine: &Engine, busy: bool, failed: bool) -> Step {
     }
 }
 
-/// `installed`: whether Codex is on this Mac, as far as it is known.
+/// The button of the step when another address is there: it asks first.
+const REPLACE: &str = "Replace and connect…";
+
+/// `installed`: whether Codex is on this Mac, as far as it is known. Whatever the step says,
+/// it warns when the company's list of MCP servers keeps Codex from the graph tools.
 fn codex_step(engine: bool, installed: Option<bool>, codex: Option<&CodexStatus>, busy: bool, failed: bool) -> Step {
     if !engine {
         return Step::later("Codex's model requests go through Argus then.");
     }
-    if codex.is_some_and(|c| c.connected) {
-        return Step::new(
-            DotState::Up,
-            "Connected",
-            "Codex's model requests go through Argus.",
-            None,
-        );
+    Step {
+        warning: codex.and_then(CodexStatus::mcp_blocked).map(str::to_string),
+        ..codex_stands(installed, codex, busy, failed)
+    }
+}
+
+/// The Connect Codex step once the engine is there.
+fn codex_stands(installed: Option<bool>, codex: Option<&CodexStatus>, busy: bool, failed: bool) -> Step {
+    if let Some(c) = codex {
+        // Another provider or a company setting decides: no button, as connecting changes nothing.
+        if let Some(why) = c.blocked() {
+            let then = match c.connected {
+                true => "Argus's line in Codex's config.toml has no effect. Settings > Codex can remove it.",
+                false => "Connecting would change nothing, so it is not offered.",
+            };
+            return Step::new(DotState::Idle, "Not through Argus", format!("{why} {then}"), None);
+        }
+        if c.through_argus() {
+            return Step::new(
+                DotState::Up,
+                "Connected",
+                "Codex's model requests go through Argus.",
+                None,
+            );
+        }
     }
     if installed == Some(false) {
         let text = "Codex is not installed on this Mac. Once it is, connect it in Settings > Codex.";
@@ -183,14 +207,26 @@ fn codex_step(engine: bool, installed: Option<bool>, codex: Option<&CodexStatus>
     match codex {
         None if failed => Step::new(dot, word, CODEX_TEXT, Some("Try again")),
         None => Step::new(DotState::Unknown, "Checking", CODEX_TEXT, None),
-        Some(c) => match c.other_url.as_deref().filter(|url| !url.is_empty()) {
+        Some(c) => match c.other_url() {
             None => Step::new(dot, word, CODEX_TEXT, Some("Connect")),
-            Some(other) => {
+            // Argus's own line for another port: nothing of the user's is replaced.
+            Some(other) if c.other_argus => {
                 let text = format!(
-                    "Codex sends its model requests to {other} now. Connecting replaces that address with these \
-                     lines in Codex's config.toml and keeps a backup:"
+                    "Codex's config.toml has Argus's line for another port ({other}). Connecting points it at this \
+                     port, with these lines:"
                 );
-                Step::new(dot, word, text, Some("Replace and connect"))
+                Step::new(dot, word, text, Some("Connect"))
+            }
+            Some(other) => {
+                let back = match c.other_kept {
+                    true => "Disconnecting puts it back:",
+                    false => "Only the backup keeps the old line:",
+                };
+                let text = format!(
+                    "Codex sends its model requests to {other} now. Connecting asks first, then replaces that \
+                     address with these lines in Codex's config.toml and keeps a backup. {back}"
+                );
+                Step::new(dot, word, text, Some(REPLACE))
             }
         },
     }
@@ -365,9 +401,28 @@ impl SetupView {
         .detach();
     }
 
-    /// Runs `argus codex connect`.
+    /// The Connect button: asks first when it replaces another address, as Settings does; not
+    /// for Argus's own line for another port.
+    fn press_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let codex = self.codex.as_ref().filter(|c| !c.other_argus);
+        match codex.and_then(|c| Some((c.other_url()?.to_string(), c.other_kept))) {
+            Some((other, kept)) => ask(
+                cx.entity().downgrade(),
+                window,
+                cx,
+                REPLACE_TITLE,
+                replace_text(&other, kept),
+                "Replace and connect",
+                |this, _, cx| this.connect(cx),
+            ),
+            None => self.connect(cx),
+        }
+    }
+
+    /// Runs `argus codex connect`; with `--force` when it replaces another address (asked first)
+    /// or Argus's line for another port.
     fn connect(&mut self, cx: &mut Context<Self>) {
-        let replace = self.codex.as_ref().is_some_and(|c| c.other_url.is_some());
+        let replace = self.codex.as_ref().and_then(CodexStatus::other_url).is_some();
         let args = {
             let status = self.state.read(cx).status.clone();
             connect_args(status.as_ref().and_then(|s| s.port()), replace)
@@ -483,7 +538,7 @@ impl Render for SetupView {
         });
         let connect = button("setup-codex", codex.button, true).map(|b| {
             b.loading(busy == Some(Busy::Connect))
-                .on_click(cx.listener(|this, _, _, cx| this.connect(cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.press_connect(window, cx)))
         });
         let state = self.state.clone();
         let add_ai = button("setup-ai", ai.button, false).map(|b| {
@@ -493,6 +548,7 @@ impl Render for SetupView {
         let lines = self.codex.as_ref().filter(|_| codex.button.is_some());
         let lines = lines.map(|c| pre_block(&c.lines.join("\n"), &p, cx).into_any_element());
         let codex_error = codex_error.map(|why| banner(Tone::Bad, why, &p));
+        let mcp_blocked = codex.warning.clone().map(|why| banner(Tone::Warn, why, &p));
         let installed = match (install_error, &self.note) {
             (Some(why), _) => Some(banner(Tone::Bad, why, &p)),
             (None, Some(note)) => Some(banner(Tone::Ok, note.clone(), &p)),
@@ -511,7 +567,7 @@ impl Render for SetupView {
                 2,
                 "Connect Codex",
                 &codex,
-                lines.into_iter().chain(codex_error).collect(),
+                lines.into_iter().chain(mcp_blocked).chain(codex_error).collect(),
                 connect,
                 &p,
             ),
@@ -636,11 +692,45 @@ mod tests {
 
         let other = CodexStatus {
             other_url: Some("https://example.com/v1".into()),
+            other_kept: true,
             ..status.clone()
         };
         let step = codex_step(true, Some(true), Some(&other), false, false);
-        assert_eq!(step.button, Some("Replace and connect"));
+        assert_eq!(step.button, Some("Replace and connect…"), "the button asks first");
         assert!(step.text.contains("https://example.com/v1"), "{}", step.text);
+        assert!(
+            step.text.contains("asks first") && step.text.contains("puts it back"),
+            "{}",
+            step.text
+        );
+        // A line the CLI cannot keep (a value over several lines, or an older CLI): no promise.
+        let lost = CodexStatus {
+            other_kept: false,
+            ..other.clone()
+        };
+        let step = codex_step(true, Some(true), Some(&lost), false, false);
+        assert_eq!(step.button, Some("Replace and connect…"));
+        assert!(!step.text.contains("puts it back"), "{}", step.text);
+        assert!(
+            step.text.contains("Only the backup keeps the old line"),
+            "{}",
+            step.text
+        );
+        // Argus's own line for another port: no question, and no word of a company address.
+        let old_port = CodexStatus {
+            other_url: Some("http://127.0.0.1:8787/v1".into()),
+            other_argus: true,
+            ..status.clone()
+        };
+        let step = codex_step(true, Some(true), Some(&old_port), false, false);
+        assert_eq!(step.button, Some("Connect"));
+        assert!(
+            step.text
+                .contains("Argus's line for another port (http://127.0.0.1:8787/v1)"),
+            "{}",
+            step.text
+        );
+        assert!(!step.text.contains("puts it back"), "{}", step.text);
 
         let connected = CodexStatus {
             connected: true,
@@ -648,6 +738,93 @@ mod tests {
         };
         let step = codex_step(true, Some(true), Some(&connected), false, false);
         assert_eq!((step.word, step.button), ("Connected", None));
+        // A CLI that says so.
+        let effective = CodexStatus {
+            effective: Some(true),
+            ..connected
+        };
+        let step = codex_step(true, Some(true), Some(&effective), false, false);
+        assert_eq!((step.word, step.button), ("Connected", None));
+    }
+
+    #[test]
+    fn a_company_provider_is_said_plainly_and_not_offered() {
+        let why = "Codex uses the provider 'acme-gateway' set by your company (/etc/codex/requirements.toml), so its \
+                   requests do not go through Argus.";
+        let blocked = CodexStatus {
+            effective: Some(false),
+            blocked: Some(why.into()),
+            other_url: Some("https://gateway.example.com/v1".into()),
+            lines: vec!["openai_base_url = \"http://127.0.0.1:8787/v1\"".into()],
+            ..Default::default()
+        };
+        let step = codex_step(true, Some(true), Some(&blocked), false, false);
+        assert_eq!((step.word, step.button), ("Not through Argus", None));
+        assert!(step.text.starts_with(why), "{}", step.text);
+        assert!(step.text.ends_with("so it is not offered."), "{}", step.text);
+
+        // Argus's line is there and does nothing: never "Connected".
+        let connected = CodexStatus {
+            connected: true,
+            other_url: None,
+            ..blocked
+        };
+        let step = codex_step(true, Some(true), Some(&connected), false, false);
+        assert_eq!((step.word, step.button), ("Not through Argus", None));
+        assert!(step.text.contains("has no effect"), "{}", step.text);
+    }
+
+    #[test]
+    fn the_graph_tools_warning_goes_with_every_state_of_the_step() {
+        let why = "Your company turns off every MCP server in Codex (/etc/codex/requirements.toml), so Codex does \
+                   not use Argus's graph tools (local_graph).";
+        let plain = CodexStatus {
+            mcp_blocked: Some(why.into()),
+            lines: vec!["openai_base_url = \"http://127.0.0.1:8787/v1\"".into()],
+            ..Default::default()
+        };
+        let connected = CodexStatus {
+            connected: true,
+            effective: Some(true),
+            ..plain.clone()
+        };
+        let blocked = CodexStatus {
+            blocked: Some(
+                "Codex uses the provider 'acme' (model_provider in config.toml), so its requests do not \
+                           go through Argus."
+                    .into(),
+            ),
+            ..plain.clone()
+        };
+        for (codex, word) in [
+            (&plain, "Optional"),
+            (&connected, "Connected"),
+            (&blocked, "Not through Argus"),
+        ] {
+            let step = codex_step(true, Some(true), Some(codex), false, false);
+            assert_eq!((step.word, step.warning.as_deref()), (word, Some(why)));
+        }
+        // Not before the engine, and not without the company's list.
+        assert_eq!(codex_step(false, Some(true), Some(&plain), false, false).warning, None);
+        let free = CodexStatus {
+            mcp_blocked: None,
+            ..connected
+        };
+        assert_eq!(codex_step(true, Some(true), Some(&free), false, false).warning, None);
+    }
+
+    #[test]
+    fn replacing_says_what_is_there_and_how_it_comes_back() {
+        let text = replace_text("https://gateway.example.com/v1", true);
+        for words in [
+            "sends its model requests to https://gateway.example.com/v1 now",
+            "replaces that address",
+            "keeps a backup",
+            "Disconnecting puts https://gateway.example.com/v1 back",
+            "the company routes Codex's requests itself",
+        ] {
+            assert!(text.contains(words), "{words}: {text}");
+        }
     }
 
     #[test]

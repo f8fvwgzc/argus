@@ -78,7 +78,8 @@ pub const METRICS: [(&str, &str); 7] = [
 
 /// Note of the "Does Argus save?" card: what the share over it is.
 pub const HOLDOUT_NOTE: &str = "Share held out: this part of the new conversations goes out without Argus's shortened \
-                                outputs, packs and notes. The templates for your requests are used in both groups.";
+                                outputs, packs and notes. The templates for your requests are used in both groups, or in \
+                                neither when \"Rewrite each request you type\" is off.";
 
 /// Note of the "Tests" card.
 pub const TESTS_NOTE: &str = "Ideas that may help, all unproven. Measure only counts and sends nothing. Test gives the \

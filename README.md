@@ -148,12 +148,15 @@ Run these steps in order. Stop and report if a step fails; do not work around it
      whether to stop that program or to use `--port 8788`.
    - If it reports that `openai_base_url` is already set to something else, ask the user
      before running again with `--force`.
+   - If it reports that Codex uses another provider or a setting of the user's company, it does
+     not connect Codex and goes on with the rest of the install. Do not use `--force`: the line
+     would have no effect. Tell the user what it said.
 5. **Verify.**
    ```bash
    curl -s http://127.0.0.1:8787/health
    ```
-   must print a line that starts with `{"ok":true`. `head -3 ~/.codex/config.toml` must show
-   `openai_base_url = "http://127.0.0.1:8787/v1"`.
+   must print a line that starts with `{"ok":true`. `~/.local/bin/argus codex status` must say
+   that Codex sends its model requests through Argus, unless step 4 said why it does not.
 6. **Report** to the user: the page URL `http://127.0.0.1:8787`, that the change is undone
    with `~/argus/scripts/install-macos.sh --uninstall`, and that Argus stops at logout
    unless `--autostart` was used.
@@ -266,6 +269,34 @@ key keep working. Remove the line to stop. Optional, the graph tools for the age
 ```bash
 codex mcp add local_graph --url http://127.0.0.1:8787/mcp
 ```
+
+**On a company Mac.** The line works only while Codex uses its own OpenAI connection. It has
+no effect when `config.toml` chooses another provider (`model_provider = "..."`, also in the
+`[profiles.<name>]` that `profile = "<name>"` picks), or when your company sets Codex up for you:
+files in `/etc/codex` (`managed_config.toml`, `requirements.toml`) or managed preferences for
+`com.openai.codex` from its device management. Those win over your own file. `argus codex
+status` reads them (it never changes them) and says so in plain words, for example "Codex uses
+the provider 'acme-gateway' set by your company (/etc/codex/requirements.toml), so its requests
+do not go through Argus." Then `argus codex connect` refuses and writes nothing, the install
+script says why and installs the rest, and the app says the same and offers no Connect button.
+When the company's list of approved MCP servers leaves out `local_graph`, or allows it only at
+another address, Codex does not start the graph tools; status says that too.
+
+**A gateway address that is already there.** When `config.toml` already sends Codex somewhere
+else, for example to your company's gateway, Argus leaves it alone. `argus codex connect --force`
+(in the app: "Replace and connect…", which asks first) puts Argus's lines where that line was and
+keeps the old line in a comment:
+
+```toml
+# Model requests go through the local Argus proxy. Remove this line to stop.
+# Argus replaced: openai_base_url = "https://gateway.example.com/v1"
+openai_base_url = "http://127.0.0.1:8787/v1"
+```
+
+`argus codex disconnect` puts that line back exactly as it was. A value over several lines
+does not fit in one comment: then only the backup keeps it, and `connect` says so before you use
+`--force`. A company address usually means the company routes Codex's requests itself, so ask
+your IT team before you replace it.
 
 ### The AGENTS.md rule and the terse-replies skill (`argus init`)
 
@@ -585,9 +616,9 @@ argus daemon install            # start at login (LaunchAgent io.github.f8fvwgzc
 argus daemon uninstall          # no longer at login; a running daemon runs until logout
 argus daemon logs --lines 50    # the end of serve.log
 
-argus codex status              # does Codex send its requests through Argus?
-argus codex connect [--force]   # the two lines at the top of config.toml, and the graph tools
-argus codex disconnect          # removes exactly those lines (and the graph tools' address entry)
+argus codex status              # does Codex send its requests through Argus? (also: another provider, company settings)
+argus codex connect [--force]   # Argus's lines in config.toml (at the top, or with --force where the replaced line was), and the graph tools
+argus codex disconnect          # removes exactly those lines, puts back a line --force replaced
 
 argus install                   # put this very binary in place and start it; never a downgrade
 
@@ -598,8 +629,19 @@ argus update apply              # install it, restart the daemon, roll back if i
 `argus codex` edits `$CODEX_HOME/config.toml` (default `~/.codex`) in one atomic write,
 keeps its mode, and copies it once to `config.toml.before-argus` before the first change
 (an existing `config.toml.before-lge` is kept and used instead). Another `openai_base_url`
-is replaced only with `--force`; when no backup holds the file as it is then, it is copied once
-more (`config.toml.before-argus-2`, and so on).
+is replaced only with `--force`, in its own place, with the old line kept in a comment that
+`disconnect` turns back into the line; when no backup holds the file as it is then, it is copied
+once more (`config.toml.before-argus-2`, and so on). When another provider or a company setting
+means the line would have no effect, `connect` refuses (exit code 1) and writes nothing; with
+`--force` it writes the line and says that it has no effect. `status --json` has `effective`
+(whether Codex's requests really go through Argus) and, when another provider or a company
+setting decides where they go, `blocked` (why, in plain words) and `provider` or `company_url`
+(the setting and the file that sets it). With another `openai_base_url` in `config.toml`,
+`other_kept` says that `--force` keeps it for `disconnect`, and `other_argus` that it is Argus's
+own line for another port. It reads
+`/etc/codex/config.toml`, `/etc/codex/managed_config.toml`, `/etc/codex/requirements.toml` and
+the managed preferences `com.openai.codex` (with `plutil`), skips any it cannot read, and never
+writes them.
 
 `argus update` asks GitHub for the latest release of `f8fvwgzc/argus` (the answer is
 cached with its ETag in `update.json` in the data folder). It installs the release's
@@ -684,7 +726,7 @@ Argus reads the request Codex sends, changes only what it understands, and forwa
 | Search matches of hundreds of characters (minified code) | 300 characters around the match, with the `sed -n` for the whole line | `line_clip`, measured in shadow |
 | Progress lines of installs, downloads and builds that exited 0 | The rest of the output, with lines about errors and warnings always kept | `noise`, measured in shadow |
 | A lock file read whole | Its package list | `lockfile`, measured in shadow |
-| A request you typed | The request in the template for its kind (`~/.argus/prompts`). Slash commands, requests over 6,000 characters and the board's own instructions go out as typed; a short reply only loses its filler words | Always; never for Codex's background requests |
+| A request you typed | The request in the template for its kind (`~/.argus/prompts`). Slash commands, requests over 6,000 characters and the board's own instructions go out as typed; a short reply only loses its filler words | "Rewrite each request you type", on. Never for Codex's background requests |
 | A message you typed about the code | That, followed by the graph's context for it (600 tokens for a one-file question, up to 1,500 when the change spans files; the packs in one request share 3,000, and a later pack is at most 600 and only for a file nothing before it named) | "Add graph context", on. When it names a symbol or clearly matches one; never for Codex's background requests |
 | The summary of a compaction | That, followed by a map of the files Codex worked on before it: at most 10 files with the lines it read, who uses them, their tests and the last two check commands; at most 500 tokens, no file contents | `working_map`, measured only: the map is built and counted, not sent. Test sends it after half of the compactions |
 | Your first message in a conversation | That, followed by a line of at most 80 tokens that asks Codex to read several things in one step | `batch_reads`, off. Test sends it in half of the new conversations |
@@ -703,7 +745,8 @@ for a recovery: a re-run, a read of a range a marker named, a search of a file a
 listed. A rule in `on` recovered more than 15% of the time over at least 200 items moves to
 shadow for new items by itself. With "Share held out" above 0, that share of new conversations
 goes out without Argus's shortened outputs, packs and notes, and the page compares the two
-groups. The templates for your requests are used in both. A held-out conversation gets neither
+groups. The templates for your requests are used in both, or in neither when "Rewrite each request
+you type" is off. A held-out conversation gets neither
 the map nor the line.
 
 **Prompt caching.** The agent resends the whole conversation every turn, and the provider
@@ -853,8 +896,9 @@ each, and what was left out on purpose, is in `docs/PRIOR_ART.md`.
 | Add graph context | `inject_context` | on | The evidence pack after a typed message about the code; never for Codex's background requests |
 | Apply the rules to tool output | `shorten_outputs` | on | The master switch of every rule below; off, new outputs get no rule, not even in shadow |
 | Rules | `rules` | `check`, `search_cap`, `repeat_pointer`, `inert`, `path_fold`, `json_minify` on; `skeleton`, `line_clip`, `noise`, `lockfile` shadow; `rerun_delta`, `read_delta` measured only | The mode of each rule: off, shadow or on |
-| Share held out | `holdout_share` | 0 | The share of new conversations (0 to 1) that go out without Argus's shortened outputs, packs and notes, for comparison. The templates for your requests are used in both groups |
+| Share held out | `holdout_share` | 0 | The share of new conversations (0 to 1) that go out without Argus's shortened outputs, packs and notes, for comparison. The templates for your requests are used in both groups, or in neither with `enhance_prompts` off |
 | Map after a compaction | `working_map` | shadow | `off`; `shadow` counts what Codex looks up again after a compaction and sends nothing; `trial` sends a small map of the files it worked on after half of the compactions, by a coin; `on` after every one. Needs "Add graph context" on |
+| Rewrite each request you type with the prompt templates | `enhance_prompts` | on | Each new message you type loses its filler words and goes into the template of its kind before it is sent. Off, what you type is sent as you typed it. Messages already sent keep their text, so the cache is not broken. `argus ab` sets it for its two arms and puts yours back at the end |
 | Read several things in one step | `batch_reads` | off | `off`; `trial` sends one line that asks for it in half of the new conversations, by a coin; `on` in every new one. Not in a conversation whose `AGENTS.md` asks for it already (`argus init --batch`). Needs "Add graph context" and the prompt enhancer on |
 | Where the time goes | `profile_notes` | shadow | What a recorded profile of the folder says to a message about speed. `off`; `shadow` works it out, counts it and sends nothing; `trial` sends it to half of these messages, by a coin; `on` to every one. Needs "Add graph context" on and a profile (`argus profile import`) |
 | Tables that exist already | `table_notes` | shadow | After Codex added a table: the old tables closest to it, by name and columns. At its first look at a file of the database: the names of all tables. `off`; `shadow` works it out, counts it and sends nothing; `trial` sends it in half of the conversations, by a coin; `on` in every one. Needs "Add graph context" on |
@@ -895,9 +939,11 @@ output_per_mtok = 0.0
 
 This stops Argus, removes the start-at-login entry, removes the Argus line and the
 `local_graph` tool from `~/.codex/config.toml`, and deletes `~/.local/bin/argus` and the
-`lge` link beside it. Your config from before Argus stays at
+`lge` link beside it. An address that Argus replaced (`--force`, for example a company gateway)
+is put back where it was. Your config from before Argus stays at
 `~/.codex/config.toml.before-argus` (or `config.toml.before-lge`, from an install before
-the rename).
+the rename). Settings that your company manages (`/etc/codex`, managed preferences) were never
+changed, so nothing there needs undoing.
 
 Installed from the `.dmg`, without a checkout, the same is:
 
@@ -921,6 +967,7 @@ Docker: `docker compose down` (add `-v` to delete the data volume).
 | `The '<model>' model is not supported when using Codex with a ChatGPT account` | This comes from OpenAI, not argus: the model in your config is not available to your account in this Codex version. Pick one from `~/.codex/models_cache.json`, e.g. `codex -m <model>` |
 | Log shows `failed to connect to websocket: 426` | Expected: Argus declines the WebSocket and Codex switches to HTTP, which Argus can read |
 | Requests go to another proxy | `HTTP_PROXY` or `ALL_PROXY` is set in your shell: add `127.0.0.1` to `NO_PROXY` |
+| Codex gets `502` from Argus on a company network | Argus could not reach OpenAI. Look for the line `argus: outbound: …` in `~/.argus/serve.log`: it says which certificates and which proxy Argus uses. See [On a company network](#on-a-company-network) below |
 | `port 8787 is in use` | Another proxy (for example Headroom) holds the port. Quit it and try again, or install with `--port 8788` and use that port in the config line |
 | Build error `fatal error: 'format' file not found` | The C++ compiler is too old for LadybugDB's headers: update the Xcode Command Line Tools (on Linux, GCC 13 or later) |
 | Build error `library 'ssl' not found` | OpenSSL 3 is missing or not found: `brew install openssl@3` and `export OPENSSL_DIR="$(brew --prefix openssl@3)"`, then `cargo clean -p lbug` and build again |
@@ -928,6 +975,50 @@ Docker: `docker compose down` (add `-v` to delete the data volume).
 | The page shows no session after a request | Check `~/.argus/serve.log`: each model request leaves one line with the usage it read |
 | Search is weak | `argus --db ~/.argus/setup/graph.lbug setup` installs the full-text extension (needs network once) |
 | Argus.app "cannot be opened" or "could not be verified" | The app of the disk image is signed ad hoc, not notarized: Control-click the app → Open (macOS 14 and earlier), or System Settings → Privacy & Security → Open Anyway (macOS 15 and later). More in [docs/DESKTOP.md](docs/DESKTOP.md#9-troubleshooting) |
+
+### On a company network
+
+Argus calls OpenAI and ChatGPT for Codex, GitHub for `argus update`, and the AI providers you
+set up. These calls follow the Mac's own settings, with the limits under "Not covered yet":
+
+- **Certificates.** Argus trusts the certificates in the macOS keychain. A company that looks
+  inside HTTPS traffic puts its own certificate there, so Argus trusts it too. There is nothing
+  to set up.
+- **Proxy.** When `HTTPS_PROXY`, `ALL_PROXY` or `HTTP_PROXY` is set, Argus uses it (and
+  `NO_PROXY`). Otherwise it uses the Mac's own setting: the secure web proxy (HTTPS) in System
+  Settings → Network → your network → Details → Proxies, with its list of hosts to bypass and
+  "Exclude simple hostnames". The Argus that starts at login does not see your shell's
+  variables, so it uses the Mac's setting. Addresses on your Mac (`127.0.0.1`, `localhost`)
+  never go through a proxy, and the Mac's HTTPS proxy is used for `https://` addresses only.
+  In the list of hosts to bypass, `example.com` is that host only; write `*.example.com` for
+  the hosts under it.
+- **A proxy variable Argus cannot read.** A password with `/`, `?`, `#` or `@` in it must be
+  written with `%2F`, `%3F`, `%23` or `%40` (for example `http://user:pa%2Fss@host:8080`).
+  Argus passes over a variable it cannot read, as if it were not set, and the log line names
+  it. It never shows the value: it can hold a password.
+- **Check it.** When Argus starts, `~/.argus/serve.log` gets one line such as
+  `argus: outbound: macOS trust store, proxy proxy.example.com:8080 from system settings`. The
+  same is under `outbound` in `http://127.0.0.1:8787/argus/api/status`.
+- **Restart it after a change.** Argus reads the proxy setting once, when it starts, and it
+  often starts at login, before a VPN is connected. Run `argus daemon restart` after you change
+  the setting, and after you connect to or leave a VPN or move to a network that turns a proxy
+  on or off. Until then, Codex can get `502` from Argus.
+
+Not covered yet:
+
+- **Automatic proxy configuration** (a PAC file, or "Auto proxy discovery"). Argus does not read
+  it and goes direct; the log line says so. If your Mac lets you change its network settings,
+  ask your IT team for the proxy's address and port, and enter them as the secure web proxy
+  (HTTPS) next to the automatic one.
+- **A proxy that asks for a password.** The Mac keeps that password in the keychain, and Argus
+  does not read it. From a terminal, `HTTPS_PROXY=http://user:password@host:port` works.
+- **LadybugDB's full-text extension.** The install downloads it once (`argus setup`) with its own
+  list of certificates, not the keychain, so this download can fail on a network that looks
+  inside HTTPS. Argus works without it; search is then weaker (see "Search is weak" above).
+- **Programs that Argus starts**, such as `gh` for the Reviewer and the `codex` and `claude`
+  CLIs. They get the environment of Argus, and the Argus that starts at login has no proxy
+  variables. Whether one of them reads the Mac's proxy setting is up to that program; `gh` does
+  not.
 
 ---
 

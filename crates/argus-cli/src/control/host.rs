@@ -1,5 +1,5 @@
 //! Everything the control commands do to the machine outside their own files: the programs
-//! they run (launchctl, lsof, ps, codex, codesign, tar, git, the install script), the
+//! they run (launchctl, lsof, ps, codex, codesign, tar, git, plutil, the install script), the
 //! background daemon they start, the signal that stops one, the daemon's `/health` and the
 //! clock. [`System`] is the real machine; tests use a stand-in, so they never call launchctl
 //! or Codex.
@@ -22,6 +22,8 @@ pub const CODESIGN: &str = "/usr/bin/codesign";
 pub const TAR: &str = "/usr/bin/tar";
 /// `bash`: runs the install script of a source checkout.
 pub const BASH: &str = "/bin/bash";
+/// `plutil`: reads a value of a property list, binary or not (Codex's managed preferences).
+pub const PLUTIL: &str = "/usr/bin/plutil";
 
 /// What a finished program printed, and how it ended.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

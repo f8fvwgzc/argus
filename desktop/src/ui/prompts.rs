@@ -38,6 +38,13 @@ use crate::ui::widgets::{self, n, pct};
 pub const DEFAULT_PROMPTS_DIR: &str = "~/.argus/prompts";
 /// Empty-table text, verbatim.
 pub const EMPTY_TEXT: &str = "No request rewritten since Argus started. Type one in Codex.";
+/// Empty-table text while the enhancer is switched off in Settings, verbatim.
+pub const EMPTY_OFF_TEXT: &str = "No request rewritten since Argus started. Rewriting is off in Settings.";
+
+/// The table's empty text: `on` is the enhancer's switch.
+pub fn empty_text(on: bool) -> &'static str {
+    if on { EMPTY_TEXT } else { EMPTY_OFF_TEXT }
+}
 /// The daemon keeps this many rewrites.
 const KEPT: usize = 100;
 /// What the page has over and under its table: the header, the numbers, the head of the card and
@@ -52,18 +59,25 @@ const TIP_CHARS: usize = 400;
 /// Text in pieces: `(text, monospace)`.
 type Segments = Vec<(String, bool)>;
 
-/// The three notes over the table: what happens, what does not, and where to change it.
-pub fn notes(dir: &str) -> [(&'static str, Segments); 3] {
+/// The first note while the enhancer is switched off in Settings.
+pub const OFF_TEXT: &str = "Rewriting is off in Settings: what you type now is sent as you typed it. The rewrites below \
+                            were made before and keep their text.";
+
+/// The three notes over the table: what happens, what does not, and where to change it. `on`:
+/// the enhancer's switch (`settings.enhance_prompts`).
+pub fn notes(dir: &str, on: bool) -> [(&'static str, Segments); 3] {
     let dir = tilde(if dir.is_empty() { DEFAULT_PROMPTS_DIR } else { dir });
     let plain = |text: &str| (text.to_string(), false);
     let mono = |text: &str| (text.to_string(), true);
     [
         (
             "What happens",
-            vec![plain(
+            vec![plain(if on {
                 "Every request you type is cleaned of filler words and placed into the template of its kind, on this \
-                 machine, before it is sent.",
-            )],
+                 machine, before it is sent."
+            } else {
+                OFF_TEXT
+            })],
         ),
         (
             "What is sent as typed",
@@ -217,6 +231,8 @@ pub fn rows(prompts: &Prompts) -> Vec<PromptRow> {
 pub struct PromptTable {
     rows: Vec<PromptRow>,
     fit: Fit,
+    /// The enhancer is switched off in Settings: the empty table says so.
+    off: bool,
 }
 
 impl Fitted for PromptTable {
@@ -319,7 +335,7 @@ impl TableDelegate for PromptTable {
     }
 
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
-        cache::empty_row(EMPTY_TEXT.into(), &theme::palette(cx))
+        cache::empty_row(empty_text(!self.off).into(), &theme::palette(cx))
     }
 }
 
@@ -503,12 +519,19 @@ impl PromptsView {
                 cx.notify();
             });
         }
+        let off = status.as_ref().is_some_and(|s| !s.settings.enhancer_on());
+        if self.table.read(cx).delegate().off != off {
+            self.table.update(cx, |table, cx| {
+                table.delegate_mut().off = off;
+                cx.notify();
+            });
+        }
         cx.notify();
     }
 
     /// The notes over the table, next to each other when there is room.
-    fn notes(&self, dir: &str, wide: bool, p: &Palette, cx: &App) -> AnyElement {
-        let notes = notes(dir).map(|(title, text)| {
+    fn notes(&self, dir: &str, on: bool, wide: bool, p: &Palette, cx: &App) -> AnyElement {
+        let notes = notes(dir, on).map(|(title, text)| {
             v_flex()
                 .when(wide, |el| el.flex_1().flex_basis(px(0.)))
                 .when(!wide, |el| el.w_full())
@@ -565,7 +588,7 @@ impl Render for PromptsView {
             .w_full()
             .flex_none()
             .child(widgets::section_header("Prompts as sent", hint, &p))
-            .child(self.notes(&status.prompts.dir, wide, &p, cx))
+            .child(self.notes(&status.prompts.dir, status.settings.enhancer_on(), wide, &p, cx))
             .child(sheet::table_box("prompts-all", &self.table, ROW, cx));
         sheet::sheet("prompts-page", [sheet::facts(facts, &p), card.into_any_element()])
     }
@@ -608,7 +631,7 @@ mod tests {
 
     #[test]
     fn notes_say_what_the_web_page_says() {
-        let [(_, happens), (_, as_typed), (_, templates)] = notes("");
+        let [(_, happens), (_, as_typed), (_, templates)] = notes("", true);
         assert!(joined(&happens).contains("cleaned of filler words and placed into the template of its kind"));
         assert!(joined(&as_typed).contains("pasted material over 6,000 characters"));
         assert_eq!(
@@ -619,8 +642,17 @@ mod tests {
         );
         let mono: Vec<&str> = templates.iter().filter(|(_, m)| *m).map(|(s, _)| s.as_str()).collect();
         assert_eq!(mono, ["~/.argus/prompts", "{request}"]);
-        let [_, _, (_, custom)] = notes("/data/prompts");
+        let [_, _, (_, custom)] = notes("/data/prompts", true);
         assert_eq!(custom[1], ("/data/prompts".to_string(), true));
+        // Switched off in Settings: the page says so, and the table keeps the rewrites made before.
+        let [(_, off), _, (_, same)] = notes("", false);
+        assert_eq!(joined(&off), OFF_TEXT);
+        assert!(OFF_TEXT.contains("sent as you typed it"));
+        assert_eq!(same, templates);
+        // The empty table says why nothing new is rewritten, like the web page.
+        assert_eq!(empty_text(true), EMPTY_TEXT);
+        assert_eq!(empty_text(false), EMPTY_OFF_TEXT);
+        assert!(EMPTY_OFF_TEXT.contains("Rewriting is off in Settings"));
     }
 
     #[test]

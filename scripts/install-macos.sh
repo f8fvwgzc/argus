@@ -62,6 +62,8 @@ OLD_PLIST="$HOME/Library/LaunchAgents/$OLD_LABEL.plist"
 URL="http://127.0.0.1:$PORT"
 MARK="# Model requests go through the local Argus proxy. Remove this line to stop."
 OLD_MARK="# Model requests go through the local lge proxy. Remove this line to stop."
+# Under the marker, the line `argus codex connect --force` replaced; disconnecting puts it back.
+REPLACED="# Argus replaced: "
 APPS="$HOME/Applications"
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
@@ -102,27 +104,42 @@ remove_old_agent() {
   fi
 }
 
-# For an installed argus from before 0.1.0, which has no `argus codex disconnect`.
+# For an installed argus from before 0.1.0, which has no `argus codex disconnect`, or when it
+# fails. Removes only the lines Argus writes (under either name): the marker, Argus's line and
+# the blank line after them; or the marker, the line `connect --force` replaced, kept in a
+# comment, and Argus's line, which give that line back. Everything else stays byte for byte.
 remove_codex_line() {
   [ -f "$CODEX_CONFIG" ] || return 0
-  # Remove only the two lines this script adds (under either name).
-  /usr/bin/python3 - "$CODEX_CONFIG" "$MARK" "$OLD_MARK" <<'PY'
-import sys, pathlib
-path, marks = pathlib.Path(sys.argv[1]), set(sys.argv[2:])
-lines = path.read_text().splitlines(keepends=True)
-out, skip_blank = [], False
-for i, line in enumerate(lines):
-    if line.rstrip("\n") in marks:
+  /usr/bin/python3 - "$CODEX_CONFIG" "$MARK" "$OLD_MARK" "$REPLACED" <<'PY'
+import sys
+path, marks, kept = sys.argv[1], set(sys.argv[2:4]), sys.argv[4]
+with open(path, encoding="utf-8", newline="") as f:
+    text = f.read()
+bom = "\ufeff" if text.startswith("\ufeff") else ""
+lines = text[len(bom):].splitlines(keepends=True)
+def bare(line):
+    return line.rstrip("\r\n")
+def argus(line):
+    return line.startswith("openai_base_url") and "127.0.0.1" in line
+out, i = [], 0
+while i < len(lines):
+    line = lines[i]
+    i += 1
+    if bare(line) not in marks:
+        out.append(line)
         continue
-    if line.startswith("openai_base_url") and "127.0.0.1" in line and i > 0 and lines[i - 1].rstrip("\n") in marks:
-        skip_blank = True
-        continue
-    if skip_blank and line.strip() == "":
-        skip_blank = False
-        continue
-    skip_blank = False
-    out.append(line)
-path.write_text("".join(out))
+    after = lines[i:i + 2]
+    if len(after) == 2 and bare(after[0]).startswith(kept) and argus(after[1]):
+        old = bare(after[0])[len(kept):]
+        if old.lstrip().lstrip("\"'").startswith("openai_base_url"):
+            out.append(old + after[1][len(bare(after[1])):])
+        i += 2
+    elif after and argus(after[0]):
+        i += 1
+        if i < len(lines) and lines[i].strip() == "":
+            i += 1
+with open(path, "w", encoding="utf-8", newline="") as f:
+    f.write(bom + "".join(out))
 PY
 }
 
@@ -150,7 +167,7 @@ if [ "$UNINSTALL" = 1 ]; then
     rm -rf "$DATA"
     rm -rf "$OLD_DATA"
   fi
-  say "Done. Codex talks to OpenAI directly again."
+  say "Done. Codex no longer sends its requests through Argus."
   KEPT="$(backup_in_use)"
   [ -f "$KEPT" ] && echo "    Your config from before Argus is still at $KEPT"
   [ -d "$APPS/Argus.app" ] && echo "    The desktop app stays at $APPS/Argus.app; move it to the Trash to remove it"
@@ -257,13 +274,21 @@ say "Argus is running: $URL"
 
 # ---- connect Codex --------------------------------------------------------------------
 if [ "$CONNECT" = 1 ]; then
-  # Writes the marker comment and openai_base_url at the top of the file (after a one-time
-  # backup; a backup from before the rename is kept and used), and registers the graph tools
-  # with `codex mcp add`. Refuses another address without --force.
+  # Writes the marker comment and openai_base_url at the top of the file (with --force, where
+  # the replaced line was, kept in a comment that disconnect turns back into the line), after a
+  # one-time backup (a backup from before the rename is kept and used), and registers the graph
+  # tools with `codex mcp add`. Refuses another address without --force. When another provider
+  # or a company setting decides where Codex's requests go, the line would have no effect: it
+  # refuses, says why, and the rest of the install goes on.
   CODEX_ARGS=(--port "$PORT")
   [ "$FORCE" = 1 ] && CODEX_ARGS+=(--force)
-  "$BIN" codex connect "${CODEX_ARGS[@]}" \
-    || fail "Codex was not connected. Remove that line, or run again with --force (it backs the file up first)"
+  if ! "$BIN" codex connect "${CODEX_ARGS[@]}"; then
+    CODEX_STATE="$("$BIN" codex status --port "$PORT" --json 2>/dev/null || true)"
+    case "$CODEX_STATE" in
+      *'"blocked":'*) say "Codex was not connected: its own settings send its requests elsewhere (see above). The rest of the install goes on." ;;
+      *) fail "Codex was not connected; the reason is above" ;;
+    esac
+  fi
 fi
 
 # ---- the desktop app --------------------------------------------------------------------

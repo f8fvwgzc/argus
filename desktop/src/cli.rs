@@ -100,13 +100,29 @@ wire! {
     pub struct CodexStatus {
         pub ok: bool,
         pub config: String,
+        /// Argus's line is in Codex's config.toml.
         pub connected: bool,
+        /// Codex's requests do go through Argus; `None` from a CLI before 0.3.2, which does not say.
+        pub effective: Option<bool>,
         pub base_url: Option<String>,
         pub other_url: Option<String>,
+        /// `other_url` is Argus's own line, written for another port: connecting points it at this one.
+        pub other_argus: bool,
+        /// Connecting keeps the line of `other_url` in a comment, and disconnecting puts it back.
+        /// False from a CLI before 0.3.2, which does not.
+        pub other_kept: bool,
         pub mcp: bool,
         pub backup: Option<String>,
         /// The exact lines Argus writes into Codex's config.toml.
         pub lines: Vec<String>,
+        /// The address `connect --force` replaced, which `disconnect` puts back.
+        pub replaced: Option<String>,
+        /// Why Codex's requests do not go through Argus whatever config.toml says (another
+        /// provider, or a company setting), in plain words.
+        pub blocked: Option<String>,
+        /// The company's list of approved MCP servers leaves out the graph tools, or approves
+        /// them only as another server, in plain words.
+        pub mcp_blocked: Option<String>,
         pub error: Option<String>,
     }
 
@@ -141,6 +157,28 @@ wire! {
         pub moved: bool,
         pub reason: String,
         pub error: Option<String>,
+    }
+}
+
+impl CodexStatus {
+    /// Codex's model requests go through Argus. A CLI that does not say: when its line is there.
+    pub fn through_argus(&self) -> bool {
+        self.effective.unwrap_or(self.connected) && self.blocked().is_none()
+    }
+
+    /// Why connecting has no effect: Codex uses another provider, or the company sets its address.
+    pub fn blocked(&self) -> Option<&str> {
+        self.blocked.as_deref().filter(|why| !why.is_empty())
+    }
+
+    /// The address in config.toml that is not Argus's.
+    pub fn other_url(&self) -> Option<&str> {
+        self.other_url.as_deref().filter(|url| !url.is_empty())
+    }
+
+    /// Why Codex does not use the graph tools, when the company's list leaves them out.
+    pub fn mcp_blocked(&self) -> Option<&str> {
+        self.mcp_blocked.as_deref().filter(|why| !why.is_empty())
     }
 }
 
@@ -416,5 +454,35 @@ mod tests {
 
         let noisy = parse_output("x", true, b"starting\n{\"ok\":true}\n", b"").unwrap();
         assert_eq!(noisy["ok"], true);
+    }
+
+    #[test]
+    fn codex_status_says_whether_requests_go_through_argus() {
+        let parse = |json: serde_json::Value| -> CodexStatus { coerce(&json) };
+        // A CLI from before 0.3.2 does not say: its line counts.
+        let old = parse(serde_json::json!({"ok": true, "connected": true, "lines": ["a"]}));
+        assert!(old.through_argus() && old.blocked().is_none());
+        assert!(!parse(serde_json::json!({"ok": true, "connected": false})).through_argus());
+
+        let why = "Codex uses the provider 'acme-gateway' set by your company (/etc/codex/requirements.toml), so its \
+                   requests do not go through Argus.";
+        let blocked = parse(serde_json::json!({
+            "ok": true, "connected": true, "effective": false, "blocked": why,
+            "provider": {"value": "acme-gateway", "source": "/etc/codex/requirements.toml", "company": true},
+            "mcp_blocked": "", "other_url": ""
+        }));
+        assert!(!blocked.through_argus());
+        assert_eq!(blocked.blocked(), Some(why));
+        assert_eq!((blocked.mcp_blocked(), blocked.other_url()), (None, None));
+
+        let own = parse(serde_json::json!({"ok": true, "connected": false, "effective": true}));
+        assert!(own.through_argus(), "another provider whose address is Argus");
+
+        // What connecting does with another address; a CLI before 0.3.2 does not say, and keeps nothing.
+        let kept = parse(serde_json::json!({"ok": true, "other_url": "https://gw.example/v1", "other_kept": true}));
+        assert!(kept.other_kept && !kept.other_argus);
+        let port = parse(serde_json::json!({"ok": true, "other_url": "http://127.0.0.1:8787/v1", "other_argus": true}));
+        assert!(port.other_argus && !port.other_kept);
+        assert!(!old.other_kept && !old.other_argus);
     }
 }

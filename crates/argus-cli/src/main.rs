@@ -929,6 +929,8 @@ fn command(cli: Cli) -> Result<()> {
             "argus: point Codex at it: add  openai_base_url = \"http://127.0.0.1:{}/v1\"  to ~/.codex/config.toml",
             addr.port()
         );
+        // Which certificates and which proxy the calls to OpenAI use (never a password).
+        eprintln!("argus: outbound: {}", daemon.outbound().describe());
         shutdown::end_runs_on_signal(&daemon)?;
         argus_proxy::server::run(daemon, server);
         return Ok(());

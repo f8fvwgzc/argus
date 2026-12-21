@@ -9,7 +9,7 @@
 //!   the web page's "Connect Codex" text for doing it by hand.
 //! - **Code review**: the Reviewer agent, in `reviewer/settings.rs`.
 //! - **Tokens**: the web page's Settings dialog, control for control (`POST settings` with the
-//!   same bodies: the three switches together, `pack_conversation_budget`, `router_apply`).
+//!   same bodies: the four switches together, `pack_conversation_budget`, `router_apply`).
 //! - **Updates** (`argus update check|apply`), **Appearance**, and the app's own preferences
 //!   (daemon address, path of the command-line tool, what the menu-bar icon opens).
 //!
@@ -22,9 +22,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
@@ -59,8 +59,13 @@ pub const ROUTER_OPTIONS: [(&str, &str); 3] = [
 pub const ROUTER_HELP: &str = "Never raises the effort. Decided on a conversation's first request (only when Argus \
                                sees it from its start) and kept for all of it, the request for a compaction's summary \
                                included. Held-out and background sessions are never changed.";
-/// Labels of the three switches, verbatim.
+/// Labels of the four switches, verbatim.
 pub const INJECT_LABEL: &str = "Add graph context after a message about the code";
+pub const ENHANCE_LABEL: &str = "Rewrite each request you type with the prompt templates";
+/// The dim line under the enhancer's switch, verbatim.
+pub const ENHANCE_HELP: &str = "Each new request you type loses its filler words and goes into the template of its kind; \
+                                 off, it is sent as you typed it, and messages already sent keep their text, so the \
+                                 cache is not broken.";
 pub const SHORTEN_LABEL: &str = "Apply the rules to tool output (each rule's own switch is on the Rules page)";
 pub const AUTO_INDEX_LABEL: &str = "Index a git repository the first time the agent works in it";
 /// Label of the budget row, verbatim.
@@ -77,18 +82,20 @@ const LOG_LINES: usize = 200;
 /// The daemon's default port: `--port` is passed to the CLI only for another one.
 const DEFAULT_PORT: &str = "8787";
 
-/// The three switches, sent together like the page does.
+/// The four switches, sent together like the page does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Flags {
     pub inject_context: bool,
+    pub enhance_prompts: bool,
     pub shorten_outputs: bool,
     pub auto_index: bool,
 }
 
-/// One of the three switches.
+/// One of the four switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flag {
     Inject,
+    Enhance,
     Shorten,
     AutoIndex,
 }
@@ -98,6 +105,7 @@ impl Flags {
     pub fn of(settings: &Settings) -> Self {
         Self {
             inject_context: settings.inject_context,
+            enhance_prompts: settings.enhancer_on(),
             shorten_outputs: settings.shorten_outputs,
             auto_index: settings.auto_index,
         }
@@ -107,16 +115,18 @@ impl Flags {
     pub fn with(mut self, flag: Flag, on: bool) -> Self {
         match flag {
             Flag::Inject => self.inject_context = on,
+            Flag::Enhance => self.enhance_prompts = on,
             Flag::Shorten => self.shorten_outputs = on,
             Flag::AutoIndex => self.auto_index = on,
         }
         self
     }
 
-    /// `{inject_context, shorten_outputs, auto_index}`, all three, like the page.
+    /// `{inject_context, enhance_prompts, shorten_outputs, auto_index}`, all four, like the page.
     pub fn patch(self) -> SettingsPatch {
         SettingsPatch {
             inject_context: Some(self.inject_context),
+            enhance_prompts: Some(self.enhance_prompts),
             shorten_outputs: Some(self.shorten_outputs),
             auto_index: Some(self.auto_index),
             ..Default::default()
@@ -197,6 +207,160 @@ pub fn connect_args(port: Option<&str>, force: bool) -> Vec<String> {
         args.push("--force".to_string());
     }
     args
+}
+
+/// The question before Argus replaces another model address in Codex's config.toml.
+pub const REPLACE_TITLE: &str = "Replace Codex's model address?";
+
+/// What the user agrees to before Argus replaces `other` in Codex's config.toml. `kept`: the CLI
+/// keeps the line in a comment, and disconnecting puts it back (not for a value over several
+/// lines, nor with a CLI before 0.3.2).
+pub fn replace_text(other: &str, kept: bool) -> String {
+    let back = match kept {
+        true => format!("Disconnecting puts {other} back."),
+        false => "Disconnecting does not put it back: only the backup has it.".to_string(),
+    };
+    format!(
+        "Codex's config.toml sends its model requests to {other} now. Connecting replaces that address with Argus's \
+         and keeps a backup of the file. {back} An address of your company usually means the company routes \
+         Codex's requests itself: ask your IT team before you replace it."
+    )
+}
+
+/// What a notice says after `argus codex disconnect`: `before` and `after` are the status then.
+/// When another provider or a company setting decides where Codex's requests go (or a provider
+/// whose own address is Argus), Argus's line had no effect, and the notice says no more.
+pub fn disconnected_text(before: Option<&CodexStatus>, after: &CodexStatus) -> String {
+    let back = before.and_then(|c| c.replaced.as_deref()).filter(|url| !url.is_empty());
+    let elsewhere = after.blocked().is_some() || after.through_argus();
+    match (elsewhere, back.filter(|url| after.other_url() == Some(*url))) {
+        (true, _) => "Argus's line is out of Codex's config.toml. It had no effect, so nothing else changes.".into(),
+        (false, Some(url)) => format!("Codex is disconnected: its model requests go to {url} again."),
+        (false, None) => "Codex is disconnected: its model requests no longer go through Argus.".into(),
+    }
+}
+
+/// What the user agrees to before Argus's lines come out of Codex's config.toml.
+pub fn disconnect_text(codex: &CodexStatus) -> String {
+    match (codex.blocked(), codex.replaced.as_deref().filter(|url| !url.is_empty())) {
+        (Some(_), Some(url)) => format!(
+            "Argus removes its lines from Codex's config.toml and puts {url} back. They have no effect now, so \
+             nothing else changes."
+        ),
+        (Some(_), None) => {
+            "Argus removes its lines from Codex's config.toml. They have no effect now, so nothing else changes."
+                .to_string()
+        }
+        (None, Some(url)) => format!(
+            "Argus removes its lines from Codex's config.toml and puts {url} back. Codex's model requests then go \
+             to {url} again, and Argus no longer shortens them or adds graph context."
+        ),
+        (None, None) => "Argus removes its lines from Codex's config.toml. Codex's model requests then go straight to \
+                         OpenAI and Argus no longer shortens them or adds graph context."
+            .to_string(),
+    }
+}
+
+/// Asks before an action that changes what the user set (AlertDialog with a danger OK button),
+/// and runs `action` on the view on OK. Settings asks so before every destructive action, and
+/// Set up Argus before it replaces an address.
+pub fn ask<V: 'static>(
+    view: WeakEntity<V>,
+    window: &mut Window,
+    cx: &mut App,
+    title: &'static str,
+    description: impl Into<SharedString>,
+    ok: &'static str,
+    action: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) {
+    let description: SharedString = description.into();
+    let action = Rc::new(action);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let view = view.clone();
+        let action = action.clone();
+        alert
+            .title(title)
+            .description(description.clone())
+            .show_cancel(true)
+            .ok_text(ok)
+            .ok_variant(ButtonVariant::Danger)
+            .on_ok(move |_, window, cx| {
+                view.update(cx, |this, cx| action(this, window, cx)).ok();
+                true
+            })
+    });
+}
+
+/// How Codex stands on its Settings page: the dot, the word, and one line after it.
+pub fn codex_state(codex: Option<&CodexStatus>, loading: bool) -> (DotState, &'static str, &'static str) {
+    match codex {
+        Some(c) if c.blocked().is_some() && c.connected => (
+            DotState::Idle,
+            "Not through Argus",
+            "Argus's line in config.toml has no effect.",
+        ),
+        Some(c) if c.blocked().is_some() => (DotState::Idle, "Not through Argus", "Connecting would change nothing."),
+        Some(c) if c.through_argus() => (DotState::Up, "Connected", "Codex's model requests go through Argus."),
+        Some(c) if c.other_argus && c.other_url().is_some() => {
+            (DotState::Idle, "Not connected", "Argus's line is for another port.")
+        }
+        Some(c) if c.other_url().is_some() => (
+            DotState::Idle,
+            "Not connected",
+            "Codex sends its model requests to another address.",
+        ),
+        Some(_) => (
+            DotState::Idle,
+            "Not connected",
+            "Codex sends its model requests straight to OpenAI.",
+        ),
+        None if loading => (DotState::Unknown, "Checking…", ""),
+        None => (DotState::Unknown, "Unknown", ""),
+    }
+}
+
+/// What the Codex page offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexOffer {
+    /// Argus's line is there: Disconnect, asked first with this text.
+    Disconnect(String),
+    /// Another address is there: replace it, asked first with this text.
+    Replace(String),
+    /// Argus's own line for another port: Connect points it at this port, without a question.
+    Move,
+    Connect,
+    /// Connecting would change nothing: another provider or a company setting decides, or Codex
+    /// goes through Argus already without Argus's line (a provider whose address is Argus).
+    Nothing,
+}
+
+pub fn codex_offer(codex: Option<&CodexStatus>) -> CodexOffer {
+    match codex {
+        Some(c) if c.connected => CodexOffer::Disconnect(disconnect_text(c)),
+        Some(c) if c.blocked().is_some() || c.through_argus() => CodexOffer::Nothing,
+        Some(c) => match c.other_url() {
+            Some(_) if c.other_argus => CodexOffer::Move,
+            Some(other) => CodexOffer::Replace(replace_text(other, c.other_kept)),
+            None => CodexOffer::Connect,
+        },
+        None => CodexOffer::Connect,
+    }
+}
+
+/// The warnings on the Codex page, in this order: why Codex's requests do not go through Argus
+/// or where they go instead, then why Codex does not use the graph tools.
+pub fn codex_warnings(c: &CodexStatus) -> Vec<String> {
+    let first = match (c.blocked(), c.other_url()) {
+        (Some(why), _) => Some(why.to_string()),
+        (None, Some(other)) if c.other_argus => Some(format!(
+            "Codex's config has Argus's line for another port: {other}. Connect points it at this port."
+        )),
+        (None, Some(other)) => Some(format!(
+            "Codex's config sends model requests to another address: {other}"
+        )),
+        (None, None) => None,
+    };
+    first.into_iter().chain(c.mcp_blocked().map(str::to_string)).collect()
 }
 
 /// Safe to log: which kind of CLI failure (the message can hold paths).
@@ -744,9 +908,13 @@ impl SettingsView {
         let args = connect_args(self.port(cx).as_deref(), force);
         self.run_action::<CodexStatus>(Busy::Connect, args, window, cx, |this, result, _| match result {
             Ok(answer) => {
+                let note = match answer.blocked() {
+                    Some(why) => Notification::warning(format!("Argus's line has no effect: {why}")),
+                    None => Notification::success("Codex is connected: its model requests go through Argus."),
+                };
                 this.codex.value = Some(answer);
                 this.codex.error = None;
-                Notification::success("Codex is connected: its model requests go through Argus.")
+                note
             }
             Err(error) => Notification::error(error.to_string()),
         });
@@ -756,9 +924,10 @@ impl SettingsView {
         let args = vec!["codex".to_string(), "disconnect".to_string()];
         self.run_action::<CodexStatus>(Busy::Disconnect, args, window, cx, |this, result, _| match result {
             Ok(answer) => {
+                let text = disconnected_text(this.codex.value.as_ref(), &answer);
                 this.codex.value = Some(answer);
                 this.codex.error = None;
-                Notification::success("Codex is disconnected: its model requests no longer go through Argus.")
+                Notification::success(text)
             }
             Err(error) => Notification::error(error.to_string()),
         });
@@ -844,23 +1013,7 @@ impl SettingsView {
         ok: &'static str,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let view = cx.entity().downgrade();
-        let description: SharedString = description.into();
-        let action = Rc::new(action);
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let view = view.clone();
-            let action = action.clone();
-            alert
-                .title(title)
-                .description(description.clone())
-                .show_cancel(true)
-                .ok_text(ok)
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, window, cx| {
-                    view.update(cx, |this, cx| action(this, window, cx)).ok();
-                    true
-                })
-        });
+        ask(cx.entity().downgrade(), window, cx, title, description, ok, action);
     }
 
     // ------------------------------------------------------------------ POST settings
@@ -870,7 +1023,7 @@ impl SettingsView {
         self.seq
     }
 
-    /// A switch changed: `POST settings {inject_context, shorten_outputs, auto_index}`.
+    /// A switch changed: `POST settings {inject_context, enhance_prompts, shorten_outputs, auto_index}`.
     fn set_flag(&mut self, flag: Flag, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(status) = self.state.read(cx).status.clone() else {
             return;
@@ -1290,19 +1443,10 @@ impl SettingsView {
         let any_busy = busy.is_some();
         let mut body: Vec<AnyElement> = Vec::new();
 
-        let (dot, word, detail) = match &c {
-            Some(c) if c.connected => (DotState::Up, "Connected", "Codex's model requests go through Argus."),
-            Some(_) => (
-                DotState::Idle,
-                "Not connected",
-                "Codex sends its model requests straight to OpenAI.",
-            ),
-            None if self.codex.loading => (DotState::Unknown, "Checking…", ""),
-            None => (DotState::Unknown, "Unknown", ""),
-        };
+        let (dot, word, detail) = codex_state(c.as_ref(), self.codex.loading);
         let mut buttons = h_flex().gap(theme::SM);
-        match &c {
-            Some(c) if c.connected => {
+        match codex_offer(c.as_ref()) {
+            CodexOffer::Disconnect(text) => {
                 buttons = buttons.child(
                     Button::new("codex-disconnect")
                         .label("Disconnect")
@@ -1310,21 +1454,19 @@ impl SettingsView {
                         .rounded(theme::RADIUS_BUTTON)
                         .loading(busy == Some(Busy::Disconnect))
                         .disabled(any_busy || unusable)
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.confirm(
                                 window,
                                 cx,
                                 "Disconnect Codex?",
-                                "Argus removes its lines from Codex's config.toml. Codex's model requests then go \
-                                 straight to OpenAI and Argus no longer shortens them or adds graph context.",
+                                text.clone(),
                                 "Disconnect",
                                 |this, window, cx| this.disconnect_codex(window, cx),
                             )
                         })),
                 );
             }
-            Some(c) if c.other_url.as_deref().is_some_and(|u| !u.is_empty()) => {
-                let other = c.other_url.clone().unwrap_or_default();
+            CodexOffer::Replace(question) => {
                 buttons = buttons.child(
                     Button::new("codex-connect-force")
                         .label("Connect anyway")
@@ -1337,18 +1479,29 @@ impl SettingsView {
                             this.confirm(
                                 window,
                                 cx,
-                                "Replace Codex's model address?",
-                                format!(
-                                    "Codex's config.toml sends model requests to {other}. Connecting replaces that \
-                                     address with Argus (a backup of the file is kept)."
-                                ),
-                                "Connect",
+                                REPLACE_TITLE,
+                                question.clone(),
+                                "Replace and connect",
                                 |this, window, cx| this.connect_codex(true, window, cx),
                             )
                         })),
                 );
             }
-            _ => {
+            // Argus's own line: nothing of the user's is replaced, so no question.
+            CodexOffer::Move => {
+                buttons = buttons.child(
+                    Button::new("codex-connect-port")
+                        .label("Connect")
+                        .primary()
+                        .small()
+                        .rounded(theme::RADIUS_BUTTON)
+                        .loading(busy == Some(Busy::Connect))
+                        .disabled(any_busy || unusable)
+                        .on_click(cx.listener(|this, _, window, cx| this.connect_codex(true, window, cx))),
+                );
+            }
+            CodexOffer::Nothing => {}
+            CodexOffer::Connect => {
                 buttons = buttons.child(
                     Button::new("codex-connect")
                         .label("Connect")
@@ -1391,12 +1544,10 @@ impl SettingsView {
             body.push(cli_banner(error, &p));
         }
         if let Some(c) = &c {
-            if let Some(other) = c.other_url.clone().filter(|u| !u.is_empty()) {
+            for text in codex_warnings(c) {
                 body.push(
                     widgets::banner(Tone::Warn, &p)
-                        .child(div().flex_1().child(format!(
-                            "Codex's config sends model requests to another address: {other}"
-                        )))
+                        .child(div().flex_1().child(text))
                         .into_any_element(),
                 );
             }
@@ -1410,6 +1561,9 @@ impl SettingsView {
                 c.base_url.clone().filter(|u| !u.is_empty()).map_or_else(dash, mono),
                 &p,
             ));
+            if let Some(replaced) = c.replaced.clone().filter(|u| !u.is_empty()) {
+                body.push(widgets::kv_row("Disconnect puts back", mono(replaced), &p));
+            }
             body.push(widgets::kv_row(
                 "Graph tools",
                 div()
@@ -1442,7 +1596,10 @@ impl SettingsView {
                 );
             }
         }
-        body.push(self.connect_by_hand(&base, cx));
+        // By hand the line would have no effect either, or change nothing.
+        if codex_offer(c.as_ref()) != CodexOffer::Nothing {
+            body.push(self.connect_by_hand(&base, cx));
+        }
         group(None, body, &p)
     }
 
@@ -1512,6 +1669,7 @@ impl SettingsView {
                 .into_any_element()
         };
         let inject = switch("settings-inject", Flag::Inject, flags.inject_context, cx);
+        let enhance = switch("settings-enhance", Flag::Enhance, flags.enhance_prompts, cx);
         let shorten = switch("settings-shorten", Flag::Shorten, flags.shorten_outputs, cx);
         let auto = switch("settings-auto-index", Flag::AutoIndex, flags.auto_index, cx);
         let budget = h_flex()
@@ -1540,6 +1698,7 @@ impl SettingsView {
             .on_click(cx.listener(|this, ix: &usize, window, cx| this.set_router(*ix, window, cx)));
         let body = vec![
             setting_row(INJECT_LABEL, None, inject, &p),
+            setting_row(ENHANCE_LABEL, Some(ENHANCE_HELP.into()), enhance, &p),
             setting_row(SHORTEN_LABEL, None, shorten, &p),
             setting_row(AUTO_INDEX_LABEL, None, auto, &p),
             setting_row(BUDGET_LABEL, None, budget, &p),
@@ -2023,16 +2182,34 @@ mod tests {
     }
 
     #[test]
-    fn switch_bodies_send_all_three_like_the_page() {
+    fn switch_bodies_send_all_four_like_the_page() {
         let flags = Flags {
             inject_context: true,
+            enhance_prompts: true,
             shorten_outputs: true,
             auto_index: true,
         }
         .with(Flag::Shorten, false);
         assert_eq!(
             serde_json::to_string(&flags.patch()).unwrap(),
-            r#"{"inject_context":true,"shorten_outputs":false,"auto_index":true}"#
+            r#"{"inject_context":true,"enhance_prompts":true,"shorten_outputs":false,"auto_index":true}"#
+        );
+        // The enhancer's switch, read from the daemon and sent back with the others.
+        let settings: Settings =
+            serde_json::from_str(r#"{"inject_context":true,"enhance_prompts":false,"auto_index":true}"#).unwrap();
+        let read = Flags::of(&settings);
+        assert!(!read.enhance_prompts && read.inject_context);
+        // A daemon without the key always rewrote: the switch reads on, as on the web page.
+        let older: Settings = serde_json::from_str(r#"{"inject_context":true}"#).unwrap();
+        assert!(Flags::of(&older).enhance_prompts);
+        assert_eq!(
+            serde_json::to_string(&read.with(Flag::Enhance, true).patch()).unwrap(),
+            r#"{"inject_context":true,"enhance_prompts":true,"shorten_outputs":false,"auto_index":true}"#
+        );
+        assert!(ENHANCE_HELP.contains("sent as you typed it") && ENHANCE_HELP.contains("keep their text"));
+        assert!(
+            ENHANCE_HELP.starts_with("Each new request you type loses its filler words"),
+            "says what it does"
         );
         assert_eq!(
             serde_json::to_string(&budget_patch(3000)).unwrap(),
@@ -2089,6 +2266,216 @@ mod tests {
             connect_args(Some("8894"), false),
             ["codex", "connect", "--port", "8894"]
         );
+    }
+
+    #[test]
+    fn codex_is_connected_only_when_its_requests_go_through_argus() {
+        let plain = CodexStatus {
+            lines: vec!["openai_base_url = \"http://127.0.0.1:8787/v1\"".into()],
+            ..Default::default()
+        };
+        assert_eq!(codex_state(Some(&plain), false).1, "Not connected");
+        assert_eq!(codex_offer(Some(&plain)), CodexOffer::Connect);
+        assert_eq!(codex_state(None, true).1, "Checking…");
+
+        let connected = CodexStatus {
+            connected: true,
+            effective: Some(true),
+            ..plain.clone()
+        };
+        assert_eq!(codex_state(Some(&connected), false).1, "Connected");
+        let CodexOffer::Disconnect(text) = codex_offer(Some(&connected)) else {
+            panic!("Disconnect is offered");
+        };
+        assert!(text.contains("straight to OpenAI"), "{text}");
+
+        // connect --force replaced an address: Disconnect says it comes back.
+        let replaced = CodexStatus {
+            replaced: Some("https://gateway.example.com/v1".into()),
+            ..connected.clone()
+        };
+        let CodexOffer::Disconnect(text) = codex_offer(Some(&replaced)) else {
+            panic!("Disconnect is offered");
+        };
+        assert!(text.contains("puts https://gateway.example.com/v1 back"), "{text}");
+
+        let other = CodexStatus {
+            other_url: Some("https://gateway.example.com/v1".into()),
+            other_kept: true,
+            ..plain.clone()
+        };
+        assert_eq!(
+            codex_offer(Some(&other)),
+            CodexOffer::Replace(replace_text("https://gateway.example.com/v1", true))
+        );
+        assert_eq!(
+            codex_state(Some(&other), false).2,
+            "Codex sends its model requests to another address."
+        );
+
+        // Another provider or a company setting: never "Connected", and nothing to connect.
+        let why = "Your company sets Codex's model address to https://gateway.example.com/v1 \
+                   (/etc/codex/managed_config.toml), which wins over config.toml, so its requests do not go \
+                   through Argus.";
+        let blocked = CodexStatus {
+            blocked: Some(why.into()),
+            effective: Some(false),
+            ..other
+        };
+        assert_eq!(
+            codex_state(Some(&blocked), false),
+            (DotState::Idle, "Not through Argus", "Connecting would change nothing.")
+        );
+        assert_eq!(codex_offer(Some(&blocked)), CodexOffer::Nothing);
+        let useless = CodexStatus {
+            connected: true,
+            other_url: None,
+            ..blocked
+        };
+        assert_eq!(codex_state(Some(&useless), false).1, "Not through Argus");
+        let CodexOffer::Disconnect(text) = codex_offer(Some(&useless)) else {
+            panic!("its line can still be removed");
+        };
+        assert!(text.contains("no effect now"), "{text}");
+
+        // Another provider whose own address is Argus: connected without Argus's line, and a
+        // Connect would only write a line that changes nothing.
+        let own = CodexStatus {
+            effective: Some(true),
+            ..plain.clone()
+        };
+        assert_eq!(codex_state(Some(&own), false).1, "Connected");
+        assert_eq!(codex_offer(Some(&own)), CodexOffer::Nothing);
+    }
+
+    #[test]
+    fn replacing_promises_the_address_back_only_when_the_cli_keeps_it() {
+        let kept = replace_text("https://gateway.example.com/v1", true);
+        assert!(
+            kept.contains("Disconnecting puts https://gateway.example.com/v1 back."),
+            "{kept}"
+        );
+        // A value over several lines, or a CLI before 0.3.2: only the backup has it.
+        let lost = replace_text("https://gateway.example.com/v1", false);
+        assert!(!lost.contains("puts"), "{lost}");
+        assert!(
+            lost.contains("Disconnecting does not put it back: only the backup has it."),
+            "{lost}"
+        );
+        for text in [kept, lost] {
+            assert!(text.contains("the company routes Codex's requests itself"), "{text}");
+        }
+        let gateway = CodexStatus {
+            other_url: Some("https://gateway.example.com/v1".into()),
+            ..Default::default()
+        };
+        let CodexOffer::Replace(question) = codex_offer(Some(&gateway)) else {
+            panic!("replacing is offered");
+        };
+        assert!(question.contains("only the backup has it"), "{question}");
+    }
+
+    #[test]
+    fn argus_line_for_another_port_is_moved_without_a_question() {
+        let old_port = CodexStatus {
+            other_url: Some("http://127.0.0.1:8787/v1".into()),
+            other_argus: true,
+            lines: vec!["openai_base_url = \"http://127.0.0.1:8788/v1\"".into()],
+            ..Default::default()
+        };
+        assert_eq!(codex_offer(Some(&old_port)), CodexOffer::Move);
+        assert_eq!(
+            codex_state(Some(&old_port), false).2,
+            "Argus's line is for another port."
+        );
+        let warnings = codex_warnings(&old_port);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Argus's line for another port: http://127.0.0.1:8787/v1"));
+        assert!(!warnings[0].contains("another address"), "{warnings:?}");
+    }
+
+    #[test]
+    fn the_codex_page_warns_about_the_graph_tools_in_every_state() {
+        let mcp = "Your company allows only the MCP servers it lists (/etc/codex/requirements.toml), and local_graph \
+                   is not one of them, so Codex does not use Argus's graph tools.";
+        let why = "Codex uses the provider 'acme-gateway' set by your company (/etc/codex/requirements.toml), so its \
+                   requests do not go through Argus.";
+        let connected = CodexStatus {
+            connected: true,
+            effective: Some(true),
+            mcp_blocked: Some(mcp.into()),
+            ..Default::default()
+        };
+        assert_eq!(codex_warnings(&connected), [mcp]);
+        let other = CodexStatus {
+            connected: false,
+            other_url: Some("https://gateway.example.com/v1".into()),
+            ..connected.clone()
+        };
+        assert_eq!(
+            codex_warnings(&other),
+            [
+                "Codex's config sends model requests to another address: https://gateway.example.com/v1",
+                mcp
+            ]
+        );
+        // The reason Codex's requests do not go through Argus comes first, and once.
+        let blocked = CodexStatus {
+            blocked: Some(why.into()),
+            effective: Some(false),
+            ..other
+        };
+        assert_eq!(codex_warnings(&blocked), [why, mcp]);
+        let quiet = CodexStatus {
+            mcp_blocked: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(codex_warnings(&quiet).is_empty());
+    }
+
+    #[test]
+    fn the_disconnect_notice_does_not_claim_a_change_that_did_not_happen() {
+        let gateway = "https://gateway.example.com/v1";
+        let before = CodexStatus {
+            connected: true,
+            effective: Some(true),
+            replaced: Some(gateway.into()),
+            ..Default::default()
+        };
+        let back = CodexStatus {
+            other_url: Some(gateway.into()),
+            effective: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            disconnected_text(Some(&before), &back),
+            "Codex is disconnected: its model requests go to https://gateway.example.com/v1 again."
+        );
+        assert_eq!(
+            disconnected_text(None, &CodexStatus::default()),
+            "Codex is disconnected: its model requests no longer go through Argus."
+        );
+        // Another provider or a company setting: the line had no effect, and nothing else changes.
+        let blocked = CodexStatus {
+            blocked: Some(
+                "Codex uses the provider 'acme-gateway' (model_provider in config.toml), so its requests \
+                           do not go through Argus."
+                    .into(),
+            ),
+            ..back
+        };
+        let text = disconnected_text(Some(&before), &blocked);
+        assert!(text.contains("It had no effect"), "{text}");
+        assert!(
+            !text.contains("again") && !text.contains("no longer go through"),
+            "{text}"
+        );
+        // A provider whose own address is Argus: still through Argus after it.
+        let own = CodexStatus {
+            effective: Some(true),
+            ..Default::default()
+        };
+        assert!(disconnected_text(Some(&before), &own).contains("It had no effect"));
     }
 
     #[test]

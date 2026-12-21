@@ -246,7 +246,8 @@ pub fn arm_settings(original: &Value, arm: Arm, variant: Variant) -> Value {
             let on = arm == Arm::On;
             map.insert("inject_context".to_string(), Value::Bool(on));
             map.insert("shorten_outputs".to_string(), Value::Bool(on));
-            // The prompt enhancer, which is always on outside a run.
+            // The prompt enhancer: the person's own value comes back with
+            // the original settings when the run ends.
             map.insert("enhance_prompts".to_string(), Value::Bool(on));
         }
         map.insert("holdout_share".to_string(), Value::from(0.0));

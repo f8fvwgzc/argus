@@ -68,7 +68,17 @@ changed before you press it:
    and stops the work on issues and the reviews that run at that moment. When the new one does not
    answer, the old one comes back.
 2. **Connect Codex** (optional): shows the lines it writes into Codex's `config.toml`, and keeps
-   a backup of the file. It is not offered when Codex is not installed.
+   a backup of the file. It is not offered when Codex is not installed. When `config.toml`
+   already sends Codex to another address, such as a company gateway, the button reads **Replace
+   and connect…** and asks first: the question says what is there now, that it is replaced, that
+   disconnecting puts it back (or, for a value over several lines, that only the backup keeps
+   it), and that a company address usually means the company routes Codex itself. Argus's own
+   line for another port is not asked about: **Connect** points it at this port. When Codex uses
+   another provider, or your company manages its settings (`/etc/codex`, or managed preferences
+   from its device management), the step says so in plain words and offers no button: the line
+   would have no effect. When the company's list of approved MCP servers leaves out
+   `local_graph`, or allows it only at another address, the step says that Codex does not use the
+   graph tools.
 3. **Connect your AI** (optional): opens the AI providers in Settings.
 
 **Not now** closes the page; **Argus > Set Up Argus…** in the menu bar opens it again. If it says
@@ -217,7 +227,7 @@ and actions, after a dashboard of the app's own:
 | **Cache** | The fixed prefix of every request (instructions and tool groups, with the config entry that turns each off) and the tools Codex never called since the daemon started. |
 | **Folders** | The folders in the graph with their state, Re-index and Remove; add a folder by path or with Browse; the graph folders on disk with their size, Delete for unlisted ones, and the automatic clean-up after N days. |
 | **Replay** | Replays your past Codex sessions through every rule and shows what each rule would have removed, per command family. |
-| **Prompts** | Prompts as Argus sent them, next to what you typed; a click shows both in full with copy buttons. |
+| **Prompts** | Prompts as Argus sent them, next to what you typed; a click shows both in full with copy buttons. With rewriting off in Settings, the page says so and still lists the rewrites made before. |
 
 **Live** shows the Codex sessions that run, wait for you or just finished, in every project.
 The selected one reads like a chat while it works: your request, Codex's messages, and the
@@ -388,9 +398,9 @@ open stays on its page.
 |---|---|
 | **AI providers** | The connections, their models, and [which one does the work](#ai-providers). |
 | **Proxy** | Running or not, version, address and process; Start, Restart, Stop (asks first); "Start Argus when you log in" (installs or removes the LaunchAgent `io.github.f8fvwgzc.argus.daemon`; turning it off asks first); the program, log file and the last 200 lines of the log. |
-| **Codex** | Whether Codex sends its requests through Argus; Connect, or "Connect anyway" when `config.toml` points somewhere else (asks first); Disconnect (asks first); the config file, model address, graph tools and backup file; the exact lines Argus writes, with a copy button; and how to connect by hand. |
+| **Codex** | Whether Codex sends its requests through Argus; Connect, or "Connect anyway" when `config.toml` points somewhere else (asks first, and Disconnect puts that address back when it fits in one line); Connect without a question when it is Argus's own line for another port; Disconnect (asks first); the config file, model address, graph tools and backup file; the exact lines Argus writes, with a copy button; and how to connect by hand. When Codex uses another provider or your company's settings decide where its requests go, it says "Not through Argus" with the reason and offers no Connect (only Disconnect, when Argus's line is there and does nothing). A company list of MCP servers without `local_graph`, or with it only at another address, is shown too. |
 | **Code review** | Which model reviews now and why, the token limit of the [review agent](#6-code-review), and whether the GitHub CLI is signed in. |
-| **Tokens** | The page's three switches (add graph context, shorten tool outputs, index a git repository the first time Codex works in it), the per-conversation pack budget, the way to the tests on the Savings page, and when the router may lower the reasoning effort (`router_apply`, off by default). |
+| **Tokens** | The page's four switches (add graph context, rewrite each request you type with the prompt templates, shorten tool outputs, index a git repository the first time Codex works in it), the per-conversation pack budget, the way to the tests on the Savings page, and when the router may lower the reasoning effort (`router_apply`, off by default). |
 | **Appearance** | System, Light or Dark (light is the default). Also the app's own settings: the daemon address (local addresses only, used from the next start), the path of the `argus` command if it is not at `~/.local/bin/argus`, and what a left click on the menu-bar icon opens (panel or menu). |
 | **Updates** | Installed and latest version, Check now, Update now (asks first), the release page, and how an update would be installed. |
 
@@ -482,6 +492,7 @@ opens directly.
 | Projects is empty | The daemon found no Codex sessions. It reads `~/.codex`, or the folder in `ARGUS_CODEX_HOME` / `CODEX_HOME` of the daemon's environment. |
 | The numbers are not those of the browser page | The app talks to another daemon: check the address in Settings → Appearance (`ARGUS_DAEMON` overrides it when set in the app's environment). |
 | The app looks stuck on "Connecting…" | Nothing answers at the address. `curl -s http://127.0.0.1:8787/health` should print `{"ok":true,...}`. |
+| On a company network, Codex or a provider gets errors through Argus | Argus trusts the certificates in the macOS keychain and uses the Mac's secure web proxy (HTTPS) from System Settings → Network. When Argus starts, its log (`~/.argus/serve.log`) gets a line `argus: outbound: …` that says which certificates and which proxy it uses. An automatic proxy configuration (a PAC file) is not read. Argus reads the proxy setting when it starts: restart it (`argus daemon restart`) after you connect to or leave a VPN. More in the README, [On a company network](../README.md#on-a-company-network). |
 | A provider says "Not installed on this Mac" | The daemon looks for `codex` and `claude` in its `PATH` and the usual install folders. Install the one you want, then press "Check again" in Settings → AI providers. |
 | Tables is empty | No file Argus could read describes a table. A database that is set up by hand or in another repository is not seen. |
 | A profile shows much "Library or system" and little of your code | It was recorded in another folder, or without names and lines. Record it in the project's folder; for Rust, C and C++ build with debug information. |

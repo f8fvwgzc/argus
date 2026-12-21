@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.3.3 (2026-12-22)
+
+Argus on a company Mac: its calls get through a company network, connecting Codex says plainly
+when it has no effect and gives back what it replaced, and rewriting what you type can be
+switched off.
+
+- **Company networks.** Every call Argus makes to the internet (Codex's requests to OpenAI, the
+  update check, the model lists, the board and the Reviewer) trusts the certificates in the
+  macOS keychain, also those a company adds for its own network, and goes through the Mac's
+  HTTPS proxy setting when no proxy variable is set. Calls to the Mac itself never go through a
+  proxy. `serve.log` and `argus status` say which certificates and which proxy are used; a
+  password in a proxy address is never shown. Not read yet: PAC files and a proxy password kept
+  in the Mac's settings. Restart Argus after the proxy setting changes, also after joining or
+  leaving a VPN.
+- **Codex says when Argus's line has no effect.** When Codex uses another provider than OpenAI's
+  own (`model_provider` in `config.toml`, a profile, or settings a company puts in `/etc/codex`
+  or in the Mac's managed preferences), its requests do not go through Argus. `argus codex
+  status`, Set up and Settings now say so, and name where it is set, instead of "Connected".
+  Connect then refuses unless you give `--force`. A company list of allowed MCP servers without
+  `local_graph` is named too.
+- **A replaced address comes back.** Set up asks before it replaces another `openai_base_url`,
+  such as a company gateway. Connect keeps the replaced line in Argus's own lines, and
+  disconnect puts it back as it was. The install script goes on when Codex's settings keep it
+  from connecting.
+- **Rewriting what you type is a switch.** Settings has "Rewrite each request you type", on as
+  before. Off, what you type is sent as you typed it; messages rewritten before keep their text,
+  so the prompt cache stays whole. The test of reading several things in one step needs it on
+  and says so.
+
 ## v0.3.2 (2026-12-21)
 
 Argus now reads graph databases the way it reads SQL ones, and keeps what pgvector adds to

@@ -351,7 +351,7 @@ fn records_of_older_versions_are_read_as_they_are() {
     };
     let p = argus([&bare], 0.2);
     assert_eq!((p.treated.families, p.left_out.old), (0, 1));
-    assert_eq!(batch_reads([&older, &bare], "off", false).verdict, "off");
+    assert_eq!(batch_reads([&older, &bare], "off", None).verdict, "off");
     assert_eq!(working_map([&older, &bare], "shadow", false, 0).compactions, 0);
     let c = calculated(&[older, bare]);
     assert_eq!((c.cost, c.net, c.share), (120_000.0, 0.0, Some(0.0)));
@@ -382,7 +382,7 @@ fn nothing_damaged_or_empty_gives_a_number_that_is_not_one() {
         argus(&[], 0.0),
         argus(&[], 0.2),
         argus(&[], f64::NAN),
-        batch_reads(&[], "trial", false),
+        batch_reads(&[], "trial", None),
     ] {
         assert!(
             p.effects.is_empty() && p.needed.is_none() && p.treated.typical.is_empty(),
@@ -664,7 +664,7 @@ fn the_one_step_test_compares_the_conversations_its_coin_placed() {
     // Never in the test: not there, not left out.
     records.extend((40..90).map(|i| of(i, Value::Null, 5_000_000, 1)));
     records.push(conversation("held", false, "m", 5_000_000, 20, 2));
-    let p = batch_reads(&records, "trial", false);
+    let p = batch_reads(&records, "trial", None);
     assert_eq!((p.treated.families, p.control.families), (20, 20));
     assert_eq!(p.left_out, LeftOut::default());
     assert_eq!(p.verdict, "saves", "{p:#?}");
@@ -685,11 +685,11 @@ fn the_one_step_test_compares_the_conversations_its_coin_placed() {
     let mut partly = records[40].clone();
     partly.monitor = json!({"requests": 5, "family": "f00"}).to_string();
     records.push(partly);
-    let p = batch_reads(&records, "trial", false);
+    let p = batch_reads(&records, "trial", None);
     assert_eq!((p.treated.families, p.left_out.not_random), (19, 1));
     // Words without data.
     let words = |mode: &str| {
-        let p = batch_reads(&records[40..90], mode, false);
+        let p = batch_reads(&records[40..90], mode, None);
         (p.verdict, p.headline)
     };
     assert_eq!(words("off"), ("off".into(), "Off: the test is not running.".into()));
@@ -1154,7 +1154,7 @@ fn records_without_a_family_are_left_out_and_said_to_be_older() {
         "{}",
         after.detail
     );
-    let b = batch_reads(&records, "trial", false);
+    let b = batch_reads(&records, "trial", None);
     assert_eq!((b.treated.families + b.control.families, b.left_out.old), (0, 60));
     assert_eq!(b.verdict, "not_enough");
 }
@@ -1240,7 +1240,7 @@ fn without_a_partner_the_share_held_out_is_told_from_the_model() {
         r.monitor = m.to_string();
         r.mode = PROXY_ARM.into();
     }
-    let p = batch_reads(&records, "trial", false);
+    let p = batch_reads(&records, "trial", None);
     assert_eq!((p.left_out.no_partner, p.left_out.no_partner_at_share), (3, 0));
 }
 
@@ -1256,7 +1256,7 @@ fn the_one_step_test_is_decided_by_the_cost_per_message_alone() {
             m["batch_arm"] = json!(i % 2 == 0);
             r.monitor = m.to_string();
         }
-        batch_reads(&records, "trial", false)
+        batch_reads(&records, "trial", None)
     };
     let p = tested(1.2, &wild);
     let request = p.effects.iter().find(|e| e.metric == "cost_per_request").unwrap();
@@ -1400,7 +1400,7 @@ fn the_words_say_what_a_held_out_conversation_still_gets() {
 fn notes_that_cannot_be_sent_are_said_not_to_be() {
     const BLOCKED: &str = "Not sent: \"Add graph context\" is off.";
     for mode in ["trial", "on"] {
-        let p = batch_reads(&[], mode, true);
+        let p = batch_reads(&[], mode, Some(Block::Context));
         assert_eq!((p.verdict.as_str(), p.headline.as_str()), ("blocked", BLOCKED));
         assert!(
             p.detail.starts_with("The line goes out only when that setting is on."),
@@ -1412,7 +1412,7 @@ fn notes_that_cannot_be_sent_are_said_not_to_be() {
         assert_eq!(m.compactions, 6, "what was counted stays");
     }
     // Nothing was to be sent: nothing is blocked.
-    assert_eq!(batch_reads(&[], "off", true).verdict, "off");
+    assert_eq!(batch_reads(&[], "off", Some(Block::Context)).verdict, "off");
     for mode in ["off", "shadow"] {
         assert_eq!(working_map(&[], mode, true, 0).verdict, "off");
     }
@@ -1423,6 +1423,67 @@ fn notes_that_cannot_be_sent_are_said_not_to_be() {
         m.detail.contains("Nothing is sent now: \"Add graph context\" is off."),
         "{}",
         m.detail
+    );
+}
+
+#[test]
+fn the_line_without_the_prompt_enhancer_is_said_not_to_be_sent_and_the_map_goes_on() {
+    const BLOCKED: &str = "Not sent: \"Rewrite each request you type\" is off.";
+    // The line needs the enhancer; the map does not.
+    let all_off = |context_off: bool, enhancer_off: bool| {
+        let maps = map_trial(3, 0);
+        let refs: Vec<&UsageRecord> = maps.iter().collect();
+        all(&refs, &[], 30, 0.0, "trial", "trial", context_off, enhancer_off, 0)
+    };
+    let p = all_off(false, true);
+    assert_eq!(
+        (p.batch_reads.verdict.as_str(), p.batch_reads.headline.as_str()),
+        ("blocked", BLOCKED)
+    );
+    assert!(
+        p.batch_reads
+            .detail
+            .starts_with("The line goes out only when that setting is on."),
+        "{}",
+        p.batch_reads.detail
+    );
+    assert_ne!(p.working_map.verdict, "blocked", "{}", p.working_map.headline);
+    assert!(
+        !p.working_map.detail.contains("Rewrite each request"),
+        "{}",
+        p.working_map.detail
+    );
+    // Graph context off as well: that is named first, as it keeps the map back too.
+    let p = all_off(true, true);
+    let context = "Not sent: \"Add graph context\" is off.";
+    assert_eq!(p.batch_reads.headline, context);
+    assert_eq!(p.working_map.headline, context);
+    // Both on: the test runs.
+    assert_ne!(all_off(false, false).batch_reads.verdict, "blocked");
+    // Nothing was to be sent: nothing is blocked.
+    assert_eq!(batch_reads(&[], "off", Block::of_line(false, true)).verdict, "off");
+    // What the test showed before the switch went off stays, and it is said that it ended.
+    let records: Vec<UsageRecord> = (0..40)
+        .map(|i| {
+            let with = i % 2 == 0;
+            let wobble = 1_000 * (i as i64 / 2 % 9);
+            let (cost, seen) = if with { (80_000, 30_000) } else { (100_000, 20_000) };
+            record(
+                &format!("c{i:02}"),
+                PROXY_ARM,
+                "m",
+                cost + wobble,
+                json!({"requests": 20, "randomized": false, "family": format!("f{i:02}"), "typed_messages": 2, "batch_arm": with, "output_tokens_seen": seen}),
+            )
+        })
+        .collect();
+    let p = batch_reads(&records, "trial", Block::of_line(false, true));
+    assert_eq!(p.verdict, "saves", "{p:#?}");
+    assert!(
+        p.detail
+            .contains("Nothing is sent now: \"Rewrite each request you type\" is off."),
+        "{}",
+        p.detail
     );
 }
 
@@ -1619,7 +1680,7 @@ fn the_json_has_the_shape_the_page_and_the_app_read() {
     }
     records.extend(map_trial(12, 2_000));
     let refs: Vec<&UsageRecord> = records.iter().collect();
-    let v = serde_json::to_value(all(&refs, &refs[..2], 30, 0.2, "off", "trial", false, 0)).unwrap();
+    let v = serde_json::to_value(all(&refs, &refs[..2], 30, 0.2, "off", "trial", false, false, 0)).unwrap();
     assert_eq!(
         keys(&v),
         [
@@ -1739,7 +1800,7 @@ fn the_json_has_the_shape_the_page_and_the_app_read() {
 #[test]
 fn the_fixtures_of_the_app_say_what_the_daemon_says() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop/fixtures/status");
-    let ours = serde_json::to_value(all(&[], &[], 30, 0.0, "off", "off", false, 0)).unwrap();
+    let ours = serde_json::to_value(all(&[], &[], 30, 0.0, "off", "off", false, false, 0)).unwrap();
     let mut seen = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
@@ -1755,6 +1816,8 @@ fn the_fixtures_of_the_app_say_what_the_daemon_says() {
             assert_eq!(keys(&proof[part]), keys(&ours[part]), "{name} {part}");
         }
         let blocked = settings["inject_context"] == false;
+        // A daemon without the key always rewrote.
+        let line_blocked = Block::of_line(blocked, settings["enhance_prompts"] == false);
         let mode = |key: &str| settings[key].as_str().unwrap();
         let running = if settings["holdout_share"].as_f64() > Some(0.0) {
             State::Running
@@ -1764,7 +1827,7 @@ fn the_fixtures_of_the_app_say_what_the_daemon_says() {
         let batch = mode("batch_reads");
         for (part, state, words) in [
             ("argus", running, argus_words()),
-            ("batch_reads", State::of(batch, blocked), batch_words(batch)),
+            ("batch_reads", State::of(batch, line_blocked), batch_words(batch)),
         ] {
             let given = &proof[part];
             assert_eq!(keys(&given["left_out"]), keys(&ours[part]["left_out"]), "{name} {part}");
@@ -1792,7 +1855,8 @@ fn the_fixtures_of_the_app_say_what_the_daemon_says() {
         };
         let map = mode("working_map");
         let added = m.map_tokens.unwrap_or_default();
-        let (verdict, headline, detail) = judge_map(&m, added, open, map, State::of(map, blocked));
+        let (verdict, headline, detail) =
+            judge_map(&m, added, open, map, State::of(map, blocked.then_some(Block::Context)));
         assert_eq!(
             (m.verdict.as_str(), m.headline, m.detail),
             (verdict, headline, detail),

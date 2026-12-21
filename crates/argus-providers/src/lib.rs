@@ -9,6 +9,7 @@
 //! | `route` | who does the work, and why: a pure function |
 //! | `cli`, `catalog` | asking the CLIs and the APIs: version, sign-in, models |
 //! | `api` | the HTTP calls |
+//! | `outbound` | the client of every call that leaves this computer: certificates and proxy |
 //! | `talk` | what a talk over an API is asked with and gives |
 //!
 //! Looking at a CLI or an API happens on a thread of its own: nothing here
@@ -19,6 +20,7 @@ mod catalog;
 mod cli;
 mod file;
 mod model;
+pub mod outbound;
 mod route;
 mod secrets;
 mod talk;

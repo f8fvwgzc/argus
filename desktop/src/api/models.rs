@@ -157,6 +157,10 @@ wire! {
         pub router_apply: String,
         /// `"on" | "off" | ""`.
         pub ab_arm: String,
+        /// The prompt enhancer: each new typed request goes into the template of its kind. Off, it
+        /// goes as typed; requests rewritten before keep their text. `None` from a daemon without
+        /// the key, which always rewrote: read it with [`Settings::enhancer_on`].
+        pub enhance_prompts: Option<bool>,
         /// The map after a compaction: `"off" | "shadow" | "trial" | "on"`. Empty from a daemon
         /// without it.
         pub working_map: String,
@@ -1024,6 +1028,8 @@ pub struct SettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inject_context: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub enhance_prompts: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shorten_outputs: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shorten_reads: Option<bool>,
@@ -1061,6 +1067,14 @@ pub struct SettingsPatch {
     pub table_notes: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duplicate_notes: Option<String>,
+}
+
+impl Settings {
+    /// The prompt enhancer's switch, on unless the daemon says it is off (like the web page's
+    /// `enhance_prompts !== false`).
+    pub fn enhancer_on(&self) -> bool {
+        self.enhance_prompts != Some(false)
+    }
 }
 
 impl Status {

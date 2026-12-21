@@ -6,7 +6,7 @@ use crate::input::{Body, Form, ToolCall};
 use crate::process::Cancel;
 use crate::review::ItemKind;
 use crate::{claude, openai};
-use argus_providers::{Api, Tokens};
+use argus_providers::{outbound, Api, Tokens};
 use serde_json::Value;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
@@ -93,21 +93,19 @@ pub(crate) enum Message {
 }
 
 pub(crate) struct Client {
-    agent: ureq::Agent,
+    agent: outbound::Client,
 }
 
 impl Client {
     pub(crate) fn new() -> Client {
-        let config = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            // The key must not follow a redirect to another address.
-            .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(20)))
-            .timeout_per_read(Some(SILENCE))
-            .build();
-        Client {
-            agent: ureq::Agent::new_with_config(config),
-        }
+        let agent = outbound::client(|c| {
+            c.http_status_as_error(false)
+                // The key must not follow a redirect to another address.
+                .max_redirects(0)
+                .timeout_connect(Some(Duration::from_secs(20)))
+                .timeout_per_read(Some(SILENCE))
+        });
+        Client { agent }
     }
 
     /// Send `body` and hear the answer. Returns at once when `cancel` is set,

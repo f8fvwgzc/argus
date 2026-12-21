@@ -101,15 +101,18 @@ nothing whatever the file says. The report says which note was used.
    |---|---|---|
    | Add graph context (`inject_context`) | off | on |
    | Apply the rules to tool output (`shorten_outputs`) | off: no rule runs, not even in shadow | on |
-   | Enhance typed requests (`enhance_prompts`) | off: sent as typed | on |
+   | Rewrite each request you type (`enhance_prompts`) | off: sent as typed | on |
    | Rule modes (`rules`, the skeleton's included) | as you set them, but switched off by the line above | as you set them on the page |
    | Share held out (`holdout_share`) | 0 | 0 |
    | Index on first use (`auto_index`) | off | off |
    | The run's arm (`ab_arm`) | `off` | `on` |
 
-   That is the default variant, `features`. For `--variant terse` and `--variant batch`
-   both arms keep your settings as they are, except a share held out of 0, indexing on first use off
-   and the arm's name; what differs is `AGENTS.md` (see "Variants"). Every other setting
+   That is the default variant, `features`. Outside a run, "Rewrite each request you type"
+   (`enhance_prompts`) is your own setting in Settings; a run sets it for each arm as above and
+   puts yours back at the end, with the rest. For `--variant terse` and `--variant batch`
+   both arms keep your settings as they are, the enhancer's switch included, except a share
+   held out of 0, indexing on first use off and the arm's name; what differs is `AGENTS.md`
+   (see "Variants"). Every other setting
    stays as it is, `router_apply` included, so with it on both arms of `features` differ
    in the effort too. So do the two tests of the page: with "Add graph context" off the off
    arm gets neither the map after a compaction (`working_map`) nor the line that asks for
@@ -119,7 +122,9 @@ nothing whatever the file says. The report says which note was used.
    run that measures Argus without them, set them to Measure and Off first. The sessions of a
    run are not counted in "Does Argus save?" or in the two tests. `ab_arm` tags the sessions of the run: the daemon lists them, and
    keeps them out of its cards, its long-session note and the proxy's row of "Before and
-   after"; a daemon that restarts forgets it.
+   after"; a daemon that restarts forgets it. The arm's switches are saved like any setting, so
+   when the run could not put yours back (see below), they stay as the arm set them, the
+   enhancer's included, until you set them back.
    For an arm whose settings use the graph (graph context or the rules on), the copy is
    added to the daemon and indexed before the session starts, so the first message already
    gets its context; it is removed from the daemon afterwards. The share held out is 0 in both

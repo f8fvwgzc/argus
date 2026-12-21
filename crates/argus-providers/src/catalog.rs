@@ -90,16 +90,16 @@ pub(crate) fn claude(api: Option<&Api>) -> Vec<Model> {
 
 /// The models of the Responses API that write text, newest names first.
 pub(crate) fn openai(api: &Api) -> Result<Vec<Model>> {
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
+    let client = crate::outbound::client(|c| {
+        c.http_status_as_error(false)
             // The key must not follow a redirect to another address.
             .max_redirects(0)
             .timeout_global(Some(LIMIT))
-            .build(),
-    );
-    let request = agent
-        .get(format!("{}/models", api.base_url))
+    });
+    let url = format!("{}/models", api.base_url);
+    let request = client
+        .to(&url)
+        .get(&url)
         .header("Authorization", api.key.bearer())
         .header("Accept-Encoding", "identity");
     let mut response = request.call().map_err(|e| anyhow!("{}", unreachable(&api.key, &e)))?;
@@ -159,15 +159,38 @@ pub(crate) fn anthropic(api: &Api) -> Result<Vec<Model>> {
         .collect())
 }
 
-/// The official client for an API of Anthropic's kind. It reads no variable of
-/// this process, and the key does not follow a redirect.
+/// The official client for an API of Anthropic's kind. It reads none of the
+/// SDK's variables, and the key does not follow a redirect. It trusts the
+/// system's certificates (reqwest does so already) and goes through the proxy
+/// of the other calls (see [`crate::outbound`]): none for a local address.
 pub fn anthropic_client(api: &Api) -> Result<anthropic::Client> {
-    let client = anthropic::Client::builder()
-        .api_key(api.key.expose())
-        .base_url(&api.base_url)
-        .max_redirects(0)
-        .build();
-    client.map_err(|e| anyhow!("{}", api.key.redact(&e.to_string())))
+    let proxy = argus_core::outbound::Outbound::current().proxy_for(&api.base_url);
+    let (client, proxied) = anthropic_through(api, proxy.map(|p| p.url()))?;
+    if let (Some(proxy), false) = (proxy, proxied) {
+        crate::outbound::cannot_use(proxy);
+    }
+    Ok(client)
+}
+
+/// That client through the proxy at `proxy`, or direct; and whether it goes
+/// through the proxy. A proxy the SDK cannot use means direct, as for the
+/// other clients: never no client at all.
+pub(crate) fn anthropic_through(api: &Api, proxy: Option<&str>) -> Result<(anthropic::Client, bool)> {
+    let builder = || {
+        anthropic::Client::builder()
+            .api_key(api.key.expose())
+            .base_url(&api.base_url)
+            .max_redirects(0)
+    };
+    let direct = || builder().no_proxy().build();
+    let built = match proxy {
+        Some(url) => match builder().proxy(url).build() {
+            Ok(client) => Ok((client, true)),
+            Err(e) => direct().map(|c| (c, false)).map_err(|_| e),
+        },
+        None => direct().map(|c| (c, false)),
+    };
+    built.map_err(|e| anyhow!("{}", api.key.redact(&e.to_string())))
 }
 
 /// A failed call of that client as a sentence, without the key.
@@ -181,7 +204,12 @@ pub fn anthropic_error(key: &Secret, error: &anthropic::CallError) -> String {
 
 /// How errors of the clients say why there was no connection, in lower case,
 /// and what it means.
-const NO_CONNECTION: [(&[&str], &str); 7] = [
+const NO_CONNECTION: [(&[&str], &str); 8] = [
+    (
+        &["connect proxy failed", "proxy server"],
+        "the proxy did not let the call through. Check the proxy in System Settings → Network, or \
+         HTTPS_PROXY",
+    ),
     (
         &["certificate"],
         "its certificate is not trusted. Check the address and the clock of this computer; a VPN or a company \
@@ -306,6 +334,10 @@ mod tests {
                 "does not answer over https",
             ),
             ("Peer disconnected", "the connection was lost"),
+            (
+                "CONNECT proxy failed: proxy server responded 407/407",
+                "the proxy did not let the call through",
+            ),
         ] {
             let one = unreachable(&key, &ureq::Error::Io(std::io::Error::other(error)));
             let chain = unreachable(&key, &Caused("connection error", std::io::Error::other(error)));

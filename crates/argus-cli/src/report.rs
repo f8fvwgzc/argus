@@ -512,7 +512,7 @@ fn write_proof(o: &mut String, s: &Value) -> bool {
     if let Some(share) = float(s, "/settings/holdout_share") {
         let _ = writeln!(
             o,
-            "Share held out: {share} (this part of the new conversations goes out without Argus's shortened outputs, packs and notes; the templates for your requests are used in both groups)."
+            "Share held out: {share} (this part of the new conversations goes out without Argus's shortened outputs, packs and notes; the templates for your requests are used in both groups, or in neither when the prompt enhancer is off)."
         );
     }
     let _ = writeln!(
@@ -1553,7 +1553,7 @@ fn write_holdout(o: &mut String, s: &Value) {
         [
             text(h, "/note").map(|x| format!("{x}: each arm needs 30 sessions of the last 30 days.")),
             text(h, "/left_out_note").map(|x| {
-                format!("{x}. The arms measure the rules, the packs and, with router_apply on, the effort together, not the prompt enhancer, which both have.")
+                format!("{x}. The arms measure the rules, the packs and, with router_apply on, the effort together, not the prompt enhancer, which both have or neither has.")
             }),
         ],
         " ",
@@ -1833,6 +1833,10 @@ fn write_settings(o: &mut String, s: &Value) {
         (
             "Add graph context after a message about the code",
             on_off("/inject_context"),
+        ),
+        (
+            "Rewrite each request you type with the prompt templates",
+            on_off("/enhance_prompts"),
         ),
         ("Apply the rules to tool output", on_off("/shorten_outputs")),
         (
@@ -2274,7 +2278,8 @@ mod tests {
                 "demoted": {"line_clip": "recovered 40% of 50 outputs"},
                 "rule_since": {},
                 "router_apply": "low-only",
-                "ab_arm": ""
+                "ab_arm": "",
+                "enhance_prompts": false
               },
               "settings_error": "cannot parse /Users/tester/.argus/daemon.json: expected value",
               "repos": [
@@ -2539,6 +2544,11 @@ mod tests {
         ] {
             assert!(out.contains(expected), "`{expected}` missing:\n{out}");
         }
+        let enhancer = out
+            .lines()
+            .find(|l| l.contains("Rewrite each request you type with the prompt templates:"))
+            .unwrap_or_else(|| panic!("the enhancer's switch missing:\n{out}"));
+        assert!(enhancer.trim_end().ends_with("off"), "{enhancer}");
         // The what-if's own session limit is not a candidate.
         assert!(!out.contains("At 200,000"), "{out}");
         assert!(!out.contains("null"), "{out}");
@@ -2557,7 +2567,7 @@ mod tests {
               "argus": {
                 "verdict": "saves",
                 "headline": "Argus saves 8.1% per message you type (between 3.0% and 13.0%).",
-                "detail": "214 conversations with Argus against 31 held out, placed by a coin and compared on the same model. Per request: 6.2% less (between 8.9% less and 3.2% less). Both groups get the templates for your requests, so this does not show what those cost. Left out: 18 recorded by an older version of Argus, 12 not placed by the coin, 4 partly in each group, 7 without a count of requests or tokens, 2 on a model without a conversation in the other group. 96 with fewer than 10 requests count in the cost per message, not in the numbers per request.",
+                "detail": "214 conversations with Argus against 31 held out, placed by a coin and compared on the same model. Per request: 6.2% less (between 8.9% less and 3.2% less). Both groups get the templates for your requests, or neither does, so this does not show what those cost. Left out: 18 recorded by an older version of Argus, 12 not placed by the coin, 4 partly in each group, 7 without a count of requests or tokens, 2 on a model without a conversation in the other group. 96 with fewer than 10 requests count in the cost per message, not in the numbers per request.",
                 "treated": {"families": 214, "requests": 12840, "messages": 1190, "typical": {"cost_per_message": 88120.4, "cost_per_request": 9012.8, "requests_per_message": 9.78}},
                 "control": {"families": 31, "requests": 1902, "messages": 171, "typical": {"cost_per_message": 95890.2, "cost_per_request": 9604.9, "requests_per_message": 9.98}},
                 "effects": [
@@ -2654,7 +2664,7 @@ mod tests {
         assert!(at("# Argus report") < at("## Does Argus save?") && at("## Does Argus save?") < at("## Cards"));
         assert!(!out.contains("## Holdout"), "{out}");
         for expected in [
-            "Share held out: 0.25 (this part of the new conversations goes out without Argus's shortened outputs, packs and notes; the templates for your requests are used in both groups).",
+            "Share held out: 0.25 (this part of the new conversations goes out without Argus's shortened outputs, packs and notes; the templates for your requests are used in both groups, or in neither when the prompt enhancer is off).",
             "an input token from the cache as 0.1, any other as 1 and an output token as 8; it is not money.",
             "Argus: Argus saves 8.1% per message you type (between 3.0% and 13.0%).",
             "With Argus (214)",

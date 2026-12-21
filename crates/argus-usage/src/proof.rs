@@ -272,7 +272,8 @@ pub struct Proofs {
 /// counts whole). `share`, `batch_mode` and `map_mode` are the settings
 /// `holdout_share`, `batch_reads` and `working_map`; `notes_blocked` means that "Add
 /// graph context" is off, so that no line and no map can be sent whatever these say;
-/// `now` is in unix seconds.
+/// `enhancer_off` means that the prompt enhancer ("Rewrite each request you type") is
+/// off, which the line needs and the map does not; `now` is in unix seconds.
 ///
 /// It reads the JSON of every record and draws a few thousand resamples for each
 /// metric: keep the result for a while instead of making it for every status call.
@@ -285,6 +286,7 @@ pub fn all(
     batch_mode: &str,
     map_mode: &str,
     notes_blocked: bool,
+    enhancer_off: bool,
     now: i64,
 ) -> Proofs {
     let over = |days: i64, records: &[&UsageRecord]| Calculated {
@@ -295,7 +297,11 @@ pub fn all(
         weights: serde_json::json!({"cached": CACHED_WEIGHT, "uncached": 1.0, "output": OUTPUT_WEIGHT}),
         window_days,
         argus: argus(records.iter().copied(), share),
-        batch_reads: batch_reads(records.iter().copied(), batch_mode, notes_blocked),
+        batch_reads: batch_reads(
+            records.iter().copied(),
+            batch_mode,
+            Block::of_line(notes_blocked, enhancer_off),
+        ),
         working_map: working_map(records.iter().copied(), map_mode, notes_blocked, now),
         calculated: over(window_days, records),
         calculated_today: over(1, today),
@@ -894,18 +900,56 @@ enum State {
     Running,
     Stopped,
     /// Wanted, but notes cannot be sent.
-    Blocked,
+    Blocked(Block),
 }
 
-const BLOCKED: &str = "Not sent: \"Add graph context\" is off.";
-const BLOCKED_NOW: &str = "Nothing is sent now: \"Add graph context\" is off.";
+/// The setting, switched off, that keeps a test that is wanted from sending anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Block {
+    /// "Add graph context": neither the line nor the map goes out without it.
+    Context,
+    /// "Rewrite each request you type" (the prompt enhancer): the line needs it, the
+    /// map does not.
+    Enhancer,
+}
+
+impl Block {
+    /// What keeps the line of "read several things in one step" from going out, if
+    /// anything: graph context first, as it also keeps the map back.
+    pub fn of_line(context_off: bool, enhancer_off: bool) -> Option<Block> {
+        if context_off {
+            Some(Block::Context)
+        } else if enhancer_off {
+            Some(Block::Enhancer)
+        } else {
+            None
+        }
+    }
+
+    /// The headline when nothing was compared.
+    fn headline(self) -> &'static str {
+        match self {
+            Block::Context => "Not sent: \"Add graph context\" is off.",
+            Block::Enhancer => "Not sent: \"Rewrite each request you type\" is off.",
+        }
+    }
+
+    /// Why the numbers so far do not grow.
+    fn now(self) -> &'static str {
+        match self {
+            Block::Context => "Nothing is sent now: \"Add graph context\" is off.",
+            Block::Enhancer => "Nothing is sent now: \"Rewrite each request you type\" is off.",
+        }
+    }
+}
 
 /// Argus against the held-out conversations (modes `proxy` and `proxy-holdout`).
 /// `records` is a slice or any iterator of references; `share` is the share held out
 /// now, which only chooses the words when there is nothing to compare.
 ///
-/// A held-out conversation still gets the prompt enhancer's templates, so this
-/// cannot see what those cost or spare; [`calculated`] counts their tokens.
+/// A held-out conversation still gets the prompt enhancer's templates while the
+/// enhancer is on (and neither group gets them while it is off), so this cannot see
+/// what those cost or spare; [`calculated`] counts their tokens.
 pub fn argus<'a>(records: impl IntoIterator<Item = &'a UsageRecord>, share: f64) -> Proof {
     let (families, left_out) = families(records, |rec, m| {
         if m.ab_run() || m.randomized.as_bool() != Some(true) {
@@ -925,11 +969,11 @@ fn argus_words() -> Words<'static> {
         without: "held out",
         off: (
             "Not measured: no conversation is held out.",
-            "With a share held out above 0, a coin leaves that part of the new conversations without Argus's shortened outputs, packs and notes, and the two groups are compared. The templates for your requests are used in both groups.",
+            "With a share held out above 0, a coin leaves that part of the new conversations without Argus's shortened outputs, packs and notes, and the two groups are compared. The templates for your requests are used in both groups, or in neither when \"Rewrite each request you type\" is off.",
         ),
         stopped: "No new conversation is held out now, so this does not get clearer.",
         blocked: "",
-        blind: "Both groups get the templates for your requests, so this does not show what those cost.",
+        blind: "Both groups get the templates for your requests, or neither does, so this does not show what those cost.",
         by_share: true,
         per_request_decides: true,
     }
@@ -938,18 +982,23 @@ fn argus_words() -> Words<'static> {
 /// The "read several things in one step" test: conversations that got the line
 /// against those that did not (`batch_arm`), among the ones with Argus. `mode` is
 /// the setting (`off`, `trial`, `on`), which only chooses the words when there is
-/// nothing to compare, and `notes_blocked` says that the line cannot be sent at all.
+/// nothing to compare, and `blocked` names the setting that keeps the line from being
+/// sent at all, if one does.
 /// A conversation that was never in the test is not counted as left out of it.
 ///
 /// Only the cost per message decides: the line asks for fewer and bigger steps, so a
 /// request is expected to cost more when it works.
-pub fn batch_reads<'a>(records: impl IntoIterator<Item = &'a UsageRecord>, mode: &str, notes_blocked: bool) -> Proof {
+pub fn batch_reads<'a>(
+    records: impl IntoIterator<Item = &'a UsageRecord>,
+    mode: &str,
+    blocked: Option<Block>,
+) -> Proof {
     let (families, left_out) = families(records, |rec, m| match m.batch_arm.as_bool() {
         Some(_) if m.ab_run() || rec.mode != PROXY_ARM => Place::NotRandom,
         Some(arm) => Place::Coin(arm),
         None => Place::Outside,
     });
-    prove(families, left_out, State::of(mode, notes_blocked), &batch_words(mode))
+    prove(families, left_out, State::of(mode, blocked), &batch_words(mode))
 }
 
 fn batch_words(mode: &str) -> Words<'static> {
@@ -974,11 +1023,12 @@ fn batch_words(mode: &str) -> Words<'static> {
 }
 
 impl State {
-    /// The state of a test whose setting is `mode`.
-    fn of(mode: &str, notes_blocked: bool) -> State {
-        match mode {
-            "trial" | "on" if notes_blocked => State::Blocked,
-            "trial" => State::Running,
+    /// The state of a test whose setting is `mode`; `blocked`: the setting that keeps
+    /// it from sending anything, if one does.
+    fn of(mode: &str, blocked: Option<Block>) -> State {
+        match (mode, blocked) {
+            ("trial" | "on", Some(why)) => State::Blocked(why),
+            ("trial", None) => State::Running,
             _ => State::Stopped,
         }
     }
@@ -1098,13 +1148,13 @@ fn judge(p: &Proof, seen: &Seen, state: State, w: &Words) -> (&'static str, Stri
     };
     let more = match state {
         State::Stopped => w.stopped.to_string(),
-        State::Blocked => BLOCKED_NOW.to_string(),
+        State::Blocked(why) => why.now().to_string(),
         State::Running => more_words(p, w),
     };
     let Some(message) = found(COST_PER_MESSAGE) else {
-        if state == State::Blocked {
+        if let State::Blocked(why) = state {
             let detail = [w.blocked.to_string(), w.off.1.to_string(), left_out];
-            return ("blocked", BLOCKED.to_string(), sentences(detail));
+            return ("blocked", why.headline().to_string(), sentences(detail));
         }
         if state == State::Stopped && (seen.all.0 == 0 || seen.all.1 == 0) {
             return ("off", w.off.0.to_string(), w.off.1.to_string());
@@ -1423,7 +1473,8 @@ pub fn working_map<'a>(
         ..MapProof::default()
     };
     let added = mean(&with, |w| w.added).unwrap_or_default();
-    let (verdict, headline, detail) = judge_map(&out, added, &open, mode, State::of(mode, notes_blocked));
+    let blocked = notes_blocked.then_some(Block::Context);
+    let (verdict, headline, detail) = judge_map(&out, added, &open, mode, State::of(mode, blocked));
     out.verdict = verdict.to_string();
     out.headline = headline;
     out.detail = detail;
@@ -1510,10 +1561,10 @@ fn judge_map(
         effects.iter().find(|e| e.metric == metric)
     };
     let (Some(find), Some(net)) = (effect(FIND_TOKENS), effect(NET_TOKENS)) else {
-        if state == State::Blocked {
+        if let State::Blocked(why) = state {
             let goes = "The map goes out only when that setting is on.".to_string();
             let detail = [goes, seen, tokens, names, waiting, COIN.to_string()];
-            return ("blocked", BLOCKED.to_string(), sentences(detail));
+            return ("blocked", why.headline().to_string(), sentences(detail));
         }
         if state == State::Stopped && (arms.0 == 0 || arms.1 == 0) {
             let headline = match (mode, p.per_compaction) {
@@ -1591,7 +1642,7 @@ fn ended(state: State) -> String {
     match state {
         State::Running => String::new(),
         State::Stopped => "The test is not running now, so this does not get clearer.".to_string(),
-        State::Blocked => BLOCKED_NOW.to_string(),
+        State::Blocked(why) => why.now().to_string(),
     }
 }
 

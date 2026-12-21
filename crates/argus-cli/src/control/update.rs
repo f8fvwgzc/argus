@@ -27,6 +27,7 @@ use super::binary::{check_runs, io_fail, lock, make_executable, reports_version,
 use super::daemon::{Daemon, Places};
 use super::host::{write_atomic, Host, System, BASH, CODESIGN, TAR};
 use super::{finish, Failure, Outcome};
+use argus_providers::outbound;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
@@ -333,21 +334,20 @@ pub trait Releases {
     fn download(&self, url: &str, to: &mut dyn Write) -> Result<u64, String>;
 }
 
-/// GitHub's REST API, with a generic user agent and redirects followed.
+/// GitHub's REST API, with a generic user agent and redirects followed, through the
+/// certificates and the proxy of every call that leaves this computer.
 pub struct GitHub {
-    agent: ureq::Agent,
+    agent: outbound::Client,
 }
 
 impl GitHub {
     pub fn new() -> GitHub {
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .http_status_as_error(false)
+        let agent = outbound::client(|c| {
+            c.http_status_as_error(false)
                 .user_agent(format!("argus/{VERSION}"))
                 .timeout_connect(Some(Duration::from_secs(15)))
                 .timeout_global(Some(Duration::from_secs(30 * 60)))
-                .build(),
-        );
+        });
         GitHub { agent }
     }
 }
@@ -362,6 +362,7 @@ impl Releases for GitHub {
     fn latest(&self, etag: Option<&str>) -> Result<Fetched, String> {
         let mut request = self
             .agent
+            .to(LATEST_URL)
             .get(LATEST_URL)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
@@ -394,6 +395,7 @@ impl Releases for GitHub {
     fn download(&self, url: &str, to: &mut dyn Write) -> Result<u64, String> {
         let mut response = self
             .agent
+            .to(url)
             .get(url)
             .header("Accept", "application/octet-stream")
             .call()

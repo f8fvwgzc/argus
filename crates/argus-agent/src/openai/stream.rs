@@ -4,7 +4,7 @@ use super::input::{calls, text_of};
 use crate::llm::{Attempt, Event, Failure, Lost, Message, Reply};
 use crate::review::ItemKind;
 use crate::text::one_line;
-use argus_providers::{http_error, read_text, unreachable, Api, Secret, Tokens};
+use argus_providers::{http_error, outbound, read_text, unreachable, Api, Secret, Tokens};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::mpsc::Sender;
@@ -53,9 +53,11 @@ fn wait_in_words(message: &str) -> Option<Duration> {
 }
 
 /// One request. Errors are without the key.
-pub(crate) fn one_attempt(agent: &ureq::Agent, provider: &Api, body: &str, send: &Sender<Message>) -> Attempt {
+pub(crate) fn one_attempt(agent: &outbound::Client, provider: &Api, body: &str, send: &Sender<Message>) -> Attempt {
+    let url = format!("{}/responses", provider.base_url);
     let sent = agent
-        .post(format!("{}/responses", provider.base_url))
+        .to(&url)
+        .post(&url)
         .header("Authorization", provider.key.bearer())
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream")
@@ -304,7 +306,7 @@ mod tests {
         };
         drop(nobody);
         let (send, _receive) = mpsc::channel();
-        let end = one_attempt(&ureq::Agent::new_with_defaults(), &provider, "{}", &send);
+        let end = one_attempt(&outbound::client(|c| c), &provider, "{}", &send);
         let Err(Lost::Retry(why, None, _)) = end else {
             panic!("another try is worth it")
         };

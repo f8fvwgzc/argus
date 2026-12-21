@@ -758,12 +758,112 @@ fn a_run_with_the_features_off_is_not_enhanced_either() {
     assert_eq!(r.last().3, serde_json::to_vec(&body).unwrap(), "byte-identical");
     arm("on", true);
     assert!(enhanced(&r.forwarded(&turn("conv-on", &[user(ASKED)]), &[])[1], ASKED));
-    // Outside of a run there is no switch.
-    arm("", false);
+    // The run ends with the settings it read before: the enhancer on again.
+    arm("", true);
     assert!(enhanced(
         &r.forwarded(&turn("conv-typed", &[user(ASKED)]), &[])[1],
         ASKED
     ));
+}
+
+const THIRD: &str = "review the refund rounding in the orders service for mistakes";
+
+/// The enhancer switched off from the page: a request typed from then on goes
+/// out as it was typed, and stays so when the switch is turned on again.
+#[test]
+fn with_the_enhancer_off_a_new_typed_request_is_sent_as_typed() {
+    let r = as_installed(provider());
+    let set = r.api("/argus/api/settings", &json!({ "enhance_prompts": false }));
+    assert_eq!(set["enhance_prompts"], false);
+    assert_eq!(r.json("/argus/api/status")["settings"]["enhance_prompts"], false);
+    let body = turn("conv-plain", &[user(ASKED)]);
+    r.forwarded(&body, &[]);
+    assert_eq!(r.last().3, serde_json::to_vec(&body).unwrap(), "byte-identical");
+    let body = turn("conv-plain", &[user(ASKED), answer("Done."), user(NEXT)]);
+    r.forwarded(&body, &[]);
+    assert_eq!(r.last().3, serde_json::to_vec(&body).unwrap(), "byte-identical");
+    let status = r.json("/argus/api/status");
+    assert_eq!(status["prompts"]["recent"], json!([]), "nothing rewritten");
+    // On again: what went as typed stays so; only the new message is rewritten.
+    r.api("/argus/api/settings", &json!({ "enhance_prompts": true }));
+    let items = [user(ASKED), answer("Done."), user(NEXT), answer("Done."), user(THIRD)];
+    let sent = r.forwarded(&turn("conv-plain", &items), &[]);
+    assert_eq!((&sent[1], &sent[3]), (&user(ASKED), &user(NEXT)));
+    assert!(enhanced(&sent[5], THIRD), "{}", sent[5]);
+}
+
+/// A request rewritten before the enhancer went off is sent again with the
+/// same bytes, so the provider's cache still serves it; the requests after it
+/// go as typed.
+#[test]
+fn a_request_enhanced_before_the_switch_went_off_keeps_its_bytes() {
+    let r = as_installed(provider());
+    let first = r.forwarded(&turn("conv-switch", &[user(ASKED)]), &[]);
+    assert!(enhanced(&first[1], ASKED));
+    r.api("/argus/api/settings", &json!({ "enhance_prompts": false }));
+    let items = [user(ASKED), answer("Done."), user(NEXT)];
+    let second = r.forwarded(&turn("conv-switch", &items), &[]);
+    assert_extends(&second, &first);
+    assert_eq!(second[3], user(NEXT), "a new request goes as typed");
+    let items = [user(ASKED), answer("Done."), user(NEXT), answer("Done."), user(THIRD)];
+    let third = r.forwarded(&turn("conv-switch", &items), &[]);
+    assert_extends(&third, &second);
+    assert_eq!(third[5], user(THIRD));
+    // The page still lists the rewrite made before.
+    let recent = r.json("/argus/api/status")["prompts"]["recent"].clone();
+    assert_eq!(recent.as_array().map(Vec::len), Some(1), "{recent}");
+    assert_eq!(recent[0]["original"], ASKED);
+}
+
+/// The switch is saved in `daemon.json` and read back by a new daemon, which
+/// still sends a request rewritten before with its bytes.
+#[test]
+fn the_enhancer_switch_is_saved_and_read_back() {
+    let mut cfg = None;
+    let r = start_tuned(
+        provider(),
+        |_| {},
+        |c| {
+            c.enhance_prompts = true;
+            c.untouched_copies = true;
+            cfg = Some(c.clone());
+        },
+    );
+    let cfg = cfg.unwrap();
+    assert_eq!(
+        r.json("/argus/api/status")["settings"]["enhance_prompts"],
+        true,
+        "on by default"
+    );
+    let first = r.forwarded(&turn("conv-saved", &[user(ASKED)]), &[]);
+    assert!(enhanced(&first[1], ASKED));
+    r.api(
+        "/argus/api/settings",
+        &json!({ "enhance_prompts": false, "pack_conversation_budget": 2500 }),
+    );
+    let file = cfg.data_dir.join("daemon.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["settings"]["enhance_prompts"], false, "{saved}");
+
+    let r = r.restarted(&cfg, |_| {});
+    let settings = r.json("/argus/api/status")["settings"].clone();
+    assert_eq!(
+        (
+            settings["enhance_prompts"].clone(),
+            settings["pack_conversation_budget"].clone()
+        ),
+        (json!(false), json!(2500)),
+        "{settings}"
+    );
+    let items = [user(ASKED), answer("Done."), user(NEXT)];
+    let sent = r.forwarded(&turn("conv-saved", &items), &[]);
+    assert_eq!(sent[1], first[1], "replayed after the restart with the same bytes");
+    assert_eq!(sent[3], user(NEXT), "a new request goes as typed");
+
+    // Switched on again, saved and read back the same way.
+    r.api("/argus/api/settings", &json!({ "enhance_prompts": true }));
+    let r = r.restarted(&cfg, |_| {});
+    assert_eq!(r.json("/argus/api/status")["settings"]["enhance_prompts"], true);
 }
 
 #[test]
@@ -6360,6 +6460,29 @@ fn the_proof_says_at_once_that_nothing_can_be_sent_without_context() {
     r.api("/argus/api/settings", &json!({ "inject_context": false }));
     assert_eq!(verdicts(), json!(["blocked", "blocked"]));
     r.api("/argus/api/settings", &json!({ "inject_context": true }));
+    assert_eq!(verdicts(), json!(["not_enough", "not_enough"]));
+}
+
+#[test]
+fn the_proof_says_at_once_that_the_line_cannot_be_sent_without_the_enhancer() {
+    let (r, _cfg) = with_notes(provider(), &json!({ "batch_reads": "trial", "working_map": "trial" }));
+    let proof = || r.json("/argus/api/status")["proof"].clone();
+    let verdicts = || {
+        let p = proof();
+        json!([p["batch_reads"]["verdict"], p["working_map"]["verdict"]])
+    };
+    assert_eq!(verdicts(), json!(["not_enough", "not_enough"]));
+    // The line needs the enhancer; the map does not.
+    r.api(
+        "/argus/api/settings",
+        &json!({ "enhance_prompts": false, "inject_context": true }),
+    );
+    assert_eq!(verdicts(), json!(["blocked", "not_enough"]));
+    assert_eq!(
+        proof()["batch_reads"]["headline"],
+        "Not sent: \"Rewrite each request you type\" is off."
+    );
+    r.api("/argus/api/settings", &json!({ "enhance_prompts": true }));
     assert_eq!(verdicts(), json!(["not_enough", "not_enough"]));
 }
 

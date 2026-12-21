@@ -20,10 +20,13 @@ argus-bench = { path = "../argus-bench" }
 argus-usage = { path = "../argus-usage" }
 argus-filter = { path = "../argus-filter" }
 argus-proxy = { path = "../argus-proxy" }
+# The client of every call that leaves this computer (`argus update`): src/outbound.rs there.
+argus-providers = { path = "../argus-providers" }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 serde.workspace = true
 toml_edit.workspace = true
-# `argus update`: GitHub's release API and the download (TLS), the local daemon's /health (plain HTTP).
+# The local daemon's /health and API (plain HTTP, no proxy). GitHub's release API and the
+# download (`argus update`) go through argus-providers' outbound client.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # SHA-256 of a downloaded release (already in the tree through rustls).
 ring = "0.17"

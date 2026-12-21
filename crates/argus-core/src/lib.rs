@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 pub mod go;
 pub mod names;
+pub mod outbound;
 pub mod process;
 pub mod programs;
 pub mod schema;
