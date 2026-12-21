@@ -109,8 +109,15 @@ impl System {
         path.to_path_buf()
     }
 
+    /// A program found by its full path runs with its own folder first on PATH: `codex`
+    /// installed with npm is a script for `node` beside it, and an app opened from Finder
+    /// has only the system's folders on PATH.
     fn command(program: &str, args: &[String], cwd: Option<&Path>) -> Command {
-        let mut command = Command::new(Self::program(program));
+        let program = Self::program(program);
+        let mut command = Command::new(&program);
+        if program.is_absolute() {
+            command.env("PATH", argus_core::programs::path_for(&program));
+        }
         command.args(args).stdin(Stdio::null());
         if let Some(dir) = cwd {
             command.current_dir(dir);
@@ -401,6 +408,37 @@ pub mod fake {
 mod tests {
     use super::*;
     use argus_core::programs::find_program_in;
+
+    /// `codex` from npm is `#!/usr/bin/env node` with `node` in the same folder; with only
+    /// the system's folders on PATH it starts when its folder comes first.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_found_by_its_path_finds_what_sits_beside_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        write("helper-beside", "#!/bin/sh\necho found\n");
+        let program = write("tool", "#!/bin/sh\nexec helper-beside\n");
+        let command = System::command(program.to_str().unwrap(), &[], None);
+        let path = command
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+            .expect("PATH is set");
+        assert_eq!(std::env::split_paths(&path).next().as_deref(), Some(bin.as_path()));
+        let out = System.run(program.to_str().unwrap(), &[], None);
+        assert_eq!((out.code, out.stdout.trim()), (Some(0), "found"), "{}", out.stderr);
+        // A program named without a path keeps the PATH as it is.
+        let plain = System::command("sh", &[], None);
+        assert!(plain.get_envs().all(|(k, _)| k != "PATH"));
+    }
 
     #[cfg(unix)]
     #[test]

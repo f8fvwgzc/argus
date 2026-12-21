@@ -23,7 +23,8 @@ switched off.
 - **A replaced address comes back.** Set up asks before it replaces another `openai_base_url`,
   such as a company gateway. Connect keeps the replaced line in Argus's own lines, and
   disconnect puts it back as it was. The install script goes on when Codex's settings keep it
-  from connecting.
+  from connecting. Connect from the app now registers the graph tools also when Codex was
+  installed with npm (Homebrew or nvm): Argus runs it with its own folder first on PATH.
 - **Rewriting what you type is a switch.** Settings has "Rewrite each request you type", on as
   before. Off, what you type is sent as you typed it; messages rewritten before keep their text,
   so the prompt cache stays whole. The test of reading several things in one step needs it on
