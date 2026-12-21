@@ -938,3 +938,208 @@ fn statements_in_code_are_called_that() {
     assert_eq!(one(SchemaSource::Snapshot, "store/schema.rs", ""), whole);
     assert_eq!(one(SchemaSource::Snapshot, "store/tables.sql", ""), whole);
 }
+
+/// A graph of users who rate movies, and a database of SQL with an extension
+/// and an index of vectors.
+fn graph_and_vectors() -> Known {
+    let user = table(
+        ":User",
+        1,
+        vec![
+            column("id", "INTEGER", Some(false), 1),
+            column("name", "STRING", None, 2),
+        ],
+        vec![Key {
+            name: "user_id".to_string(),
+            ..key(KeyKind::Unique, &["id"], 1)
+        }],
+    );
+    let movie = table(
+        ":Movie",
+        3,
+        vec![column("embedding", "", None, 3)],
+        vec![Key {
+            name: "moviePlots".to_string(),
+            method: "vector".to_string(),
+            options: "dimensions = 1536, similarity = cosine".to_string(),
+            ..key(KeyKind::Index, &["embedding"], 3)
+        }],
+    );
+    let rated = table(
+        "[:RATED]",
+        5,
+        vec![column("stars", "INTEGER", None, 5)],
+        vec![
+            Key {
+                line: 5,
+                ..relation_end(true, ":User")
+            },
+            Key {
+                line: 5,
+                ..relation_end(false, ":Movie")
+            },
+        ],
+    );
+    let graph = Database {
+        name: "graph".to_string(),
+        tables: vec![movie, user, rated],
+        ..Database::default()
+    };
+    let items = table(
+        "items",
+        1,
+        vec![column("embedding", "vector(1536)", Some(true), 2)],
+        vec![
+            Key {
+                name: "items_embedding_hnsw".to_string(),
+                method: "hnsw".to_string(),
+                ops: vec!["vector_cosine_ops".to_string()],
+                options: "m = 16, ef_construction = 64".to_string(),
+                ..key(KeyKind::Index, &["embedding"], 4)
+            },
+            Key {
+                method: "btree".to_string(),
+                ops: vec![String::new(), "text_pattern_ops".to_string()],
+                ..key(KeyKind::Index, &["id", "lower(name)"], 5)
+            },
+        ],
+    );
+    let sql = Database {
+        name: "db".to_string(),
+        tables: vec![items],
+        extensions: vec![
+            Extension {
+                name: "vector".to_string(),
+                file: "db/1.sql".to_string(),
+                line: 1,
+                ..Extension::default()
+            },
+            Extension {
+                name: "pg_trgm".to_string(),
+                schema: "extensions".to_string(),
+                file: "db/1.sql".to_string(),
+                line: 2,
+            },
+        ],
+        ..Database::default()
+    };
+    with(
+        vec![sql, graph],
+        vec![
+            using(":User", "migrations:graph", false, "find_user", 3),
+            using(":User", "", true, "add_user", 9),
+        ],
+    )
+}
+
+#[test]
+fn labels_relationship_types_and_extensions_read_naturally() {
+    let known = graph_and_vectors();
+    assert_eq!(
+        render_tables(&known),
+        "\
+db, read from migrations: 1 table
+  items: 1 column  db/1.sql:1
+  extension vector  db/1.sql:1
+  extension pg_trgm, in schema extensions  db/1.sql:2
+
+graph, read from migrations: 2 node labels, 1 relationship type
+  :Movie: 1 property  db/1.sql:3
+  :User: 2 properties  db/1.sql:1
+  [:RATED] from :User to :Movie: 1 property  db/1.sql:5
+"
+    );
+}
+
+#[test]
+fn a_label_and_a_relationship_type_are_told_whole() {
+    let known = graph_and_vectors();
+    let user = known.find(":User");
+    assert_eq!(user.len(), 1);
+    assert_eq!(
+        render_table(&user[0]),
+        "\
+:User: a node label of graph, read from migrations
+  created  db/1.sql:1
+
+Properties (2)
+  id INTEGER NOT NULL  db/1.sql:1
+  name STRING, not said whether it can be NULL  db/1.sql:2
+
+Keys and checks
+  unique (id), named user_id  db/1.sql:1
+
+Referred to by
+  [:RATED] from :User to :Movie  db/1.sql:5
+
+Read by
+  find_user  app/repo.py:3
+
+Written by
+  add_user (not certain: the code does not say in which database or schema)  app/repo.py:9
+"
+    );
+    let rated = known.find("[:RATED]");
+    assert_eq!(
+        render_table(&rated[0]),
+        "\
+[:RATED] from :User to :Movie: a relationship type of graph, read from migrations
+  created  db/1.sql:5
+
+Properties (1)
+  stars INTEGER, not said whether it can be NULL  db/1.sql:5
+
+Joins
+  starts at :User  db/1.sql:5
+  ends at :Movie  db/1.sql:5
+
+Nothing that was read uses it. A use can be missed: a statement that is put together while the program runs.
+"
+    );
+    let items = known.find("items");
+    assert_eq!(
+        render_table(&items[0]),
+        "\
+items: a table of db, read from migrations
+  created  db/1.sql:1
+
+Columns (1)
+  embedding vector(1536) NULL  db/1.sql:2
+
+Keys and checks
+  index (embedding) using hnsw (vector_cosine_ops) with m = 16, ef_construction = 64, named items_embedding_hnsw  db/1.sql:4
+  index (id, lower(name)) using btree (lower(name) text_pattern_ops)  db/1.sql:5
+
+Nothing that was read uses it. A use can be missed: a statement that is put together while the program runs.
+"
+    );
+    // The JSON has all of it.
+    let json = serde_json::to_string(&items[0]).unwrap();
+    for part in [
+        r#""method":"hnsw""#,
+        r#""ops":["vector_cosine_ops"]"#,
+        r#""options":"m = 16, ef_construction = 64""#,
+    ] {
+        assert!(json.contains(part), "{part} in {json}");
+    }
+    let json = serde_json::to_string(&known).unwrap();
+    assert!(
+        json.contains(r#""extensions":[{"name":"vector","file":"db/1.sql","line":1}"#),
+        "{json}"
+    );
+    let json = serde_json::to_string(&user[0]).unwrap();
+    assert!(json.contains(r#""joins":"from :User to :Movie""#), "{json}");
+}
+
+#[test]
+fn a_label_is_never_found_for_a_table_of_sql() {
+    let known = graph_and_vectors();
+    assert!(known.find("user").is_empty() && known.find("User").is_empty() && known.find("users").is_empty());
+    assert!(known.find(":user").is_empty());
+    assert_eq!(known.closest("users"), ["items"]);
+    assert_eq!(known.closest(":Users"), [":User", ":Movie", "[:RATED]"]);
+    // A name written without its `:` is offered the label, but never found.
+    assert_eq!(known.closest("User")[0], ":User");
+    assert_eq!(known.closest("rated")[0], "[:RATED]");
+    assert!(known.find("rated").is_empty());
+}

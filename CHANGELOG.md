@@ -1,5 +1,50 @@
 # Changelog
 
+## v0.3.2 (2026-12-21)
+
+Argus now reads graph databases the way it reads SQL ones, and keeps what pgvector adds to
+Postgres. A label of Neo4j, Memgraph, Kuzu or LadybugDB is the table `:Person`, a relationship
+type the table `[:ACTED_IN]`, so `argus schema` and `argus ask` tell which labels there are and
+which functions read and write them, before a coding agent makes one that is there already.
+
+- **Files of Cypher are read.** `.cypher`, `.cyp`, and `.cql` when its text is Cypher (a Cassandra
+  `.cql` stays as it was) are outlined, one section per statement, and are migrations or a whole
+  schema by their names, as files of SQL are. Constraints, indexes (range, text, point, full-text,
+  vector, with their settings), seed data in `CREATE` and `MERGE`, and Kuzu and LadybugDB
+  `CREATE NODE TABLE` and `CREATE REL TABLE` describe the labels, their properties and keys, and the
+  labels each relationship type joins. A data query with `$parameters` in such a file is no part of
+  the schema.
+- **Cypher in code links a function to the labels it reads and writes,** where the code gives it to
+  the driver of a graph database: Python (neo4j, neomodel, py2neo, gqlalchemy, mgclient, kuzu,
+  LadybugDB, FalkorDB, LangChain's `Neo4jGraph`), TypeScript and JavaScript (neo4j-driver,
+  nest-neo4j, kuzu, LadybugDB, falkordb), Go (neo4j-go-driver, go-kuzu, go-ladybug), Rust (neo4rs,
+  kuzu, lbug), Java and Kotlin (the Neo4j driver, also async and reactive, `Neo4jClient`,
+  `Neo4jTemplate`, OGM's `Session`, `@Query`) and C# (Neo4j.Driver, Neo4jClient). A label in
+  `CREATE` or `MERGE`, or on a variable that `SET`, `REMOVE` or `DELETE` changes, is written (also
+  one that `WHERE n:L` asks of it), and variables follow Cypher's scopes. SQL beside it stays SQL;
+  a sentence, a string no driver gets, and a label the program puts in give nothing.
+- **Graph model classes are labels.** neomodel (also `DjangoNode`) and gqlalchemy classes in Python,
+  Spring Data Neo4j (`@Node`, `@Relationship`, `@RelationshipProperties`) and Neo4j-OGM classes in
+  Java and Kotlin are read with their properties, keys and relationships. `Person.nodes.get(...)`
+  reads `:Person`, `Movie(...).save()` writes `:Movie`, and a Neo4j repository reads and writes the
+  label of its class (before, a `CrudRepository` of a `@Node` class named a table that did not
+  exist).
+- **pgvector and the details of an index.** `argus schema` lists the extensions a database installs
+  (`CREATE EXTENSION`, also in a string a migration runs, Prisma's `extensions`, Django's
+  `VectorExtension()` and `CreateExtension`, node-pg-migrate's `pgm.createExtension`) and, for each
+  index, its method, the operator class of each column and its settings
+  (`using hnsw (vector_cosine_ops) with m = 16, ef_construction = 64`), from SQL and from Prisma,
+  Drizzle, SQLAlchemy, Alembic, Django and sea-orm. Vector columns have their PostgreSQL types
+  (`vector(1536)`, `halfvec`, `sparsevec`, `bit`) in SQLAlchemy (also Alembic's `alter_column`),
+  SQLModel, Django, sea-orm and Hibernate (`@JdbcTypeCode(SqlTypes.VECTOR)` with
+  `@Array(length = n)`). Two indexes on the same columns with another method or operator class are
+  two.
+- A Neo4j index statement in a driver string (`CREATE INDEX ON :User(name)`) is no longer read as
+  SQL.
+- Not read yet: Gremlin, ArangoDB, Apache AGE's `cypher()` inside SQL, GraphQL schemas, Redis,
+  MongoDB and vector databases.
+- Every graph is read again once, because the rules changed.
+
 ## v0.3.1 (2026-12-21)
 
 Argus now reads `go.work`, so a call into another module of a Go workspace is certain again. The

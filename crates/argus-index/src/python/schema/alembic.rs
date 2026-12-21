@@ -716,6 +716,9 @@ impl<'t, 'a> Reader<'t, 'a> {
                 };
                 let mut k = key(kind, &name, columns);
                 k.condition = self.partial(&args.keyword, names);
+                if operation == "create_index" {
+                    self.index_details(&mut k, &args.keyword, names, &HashMap::new());
+                }
                 let mut sure = sure && named && known;
                 if operation == "create_foreign_key" {
                     let to = word(1 + after_table, "referent_table");

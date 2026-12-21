@@ -418,6 +418,11 @@ pub(crate) fn blocks(text: &str) -> Vec<Block> {
                     vec![(op, block.lines, true)]
                 }
                 "view" | "type" => Vec::new(),
+                // Only a datasource that names extensions says something.
+                "datasource" => match extensions(block) {
+                    ops if ops.is_empty() => return None,
+                    ops => ops,
+                },
                 _ => return None,
             };
             Some(Block {
@@ -427,6 +432,63 @@ pub(crate) fn blocks(text: &str) -> Vec<Block> {
             })
         })
         .collect()
+}
+
+/// `extensions = [vector, pg_trgm(map: "pg_trgm", schema: "extensions")]` in a
+/// datasource: the database has each of them. `map` is the extension's own name
+/// when the one in the list is another, `schema` the schema it goes in.
+fn extensions(block: &Raw) -> Vec<(SchemaOp, (i64, i64), bool)> {
+    let mut out = Vec::new();
+    for entry in &block.entries {
+        let [name, equals, open, list @ ..] = entry.words else {
+            continue;
+        };
+        if name.text != "extensions" || !equals.is("=") || !open.is("[") {
+            continue;
+        }
+        let Some((_, list)) = list.split_last().filter(|(close, _)| close.is("]")) else {
+            continue;
+        };
+        let line = name.line;
+        for part in split(list) {
+            let Some(first) = part.first().filter(|t| t.kind == Kind::Word) else {
+                continue;
+            };
+            let arguments: Vec<(&str, &[Token])> = match part.get(1) {
+                Some(paren) if paren.is("(") && part.last().is_some_and(|t| t.is(")")) => {
+                    split(&part[2..part.len() - 1])
+                        .into_iter()
+                        .filter_map(|arg| match arg {
+                            [name, colon, value] if colon.is(":") && value.kind == Kind::Text => Some((name.text, arg)),
+                            _ => None,
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
+                // Not the way Prisma writes one.
+                Some(_) => continue,
+            };
+            let text = |wanted: &str| {
+                let found = arguments.iter().find(|(n, _)| *n == wanted);
+                found.map(|(_, arg)| unquoted(arg[2].text)).unwrap_or_default()
+            };
+            let mapped = text("map");
+            let name = match mapped.is_empty() {
+                true => first.text.to_string(),
+                false => mapped,
+            };
+            // No extension has a space in its name.
+            if name.contains(char::is_whitespace) {
+                continue;
+            }
+            let op = SchemaOp::CreateExtension {
+                name,
+                schema: text("schema"),
+            };
+            out.push((op, (line, line), true));
+        }
+    }
+    out
 }
 
 /// A many-to-many relation that has no model of its own: Prisma keeps it in a
@@ -625,17 +687,79 @@ fn column(entry: &Entry, known: &Known) -> Field {
     Field::Column(column)
 }
 
-/// The fields in `[a, b(sort: Desc)]`.
-fn fields<'a>(value: &[Token<'a>]) -> Vec<&'a str> {
+/// What stands for each field in `[a, b(sort: Desc)]`.
+fn field_parts<'t, 'a>(value: &'t [Token<'a>]) -> Vec<&'t [Token<'a>]> {
     let inner = match value {
         [open, inner @ .., close] if open.is("[") && close.is("]") => inner,
         one => one,
     };
     split(inner)
+}
+
+/// The fields in `[a, b(sort: Desc)]`.
+fn fields<'a>(value: &[Token<'a>]) -> Vec<&'a str> {
+    field_parts(value)
         .iter()
         .map(|part| part[0].text)
         .filter(|name| !name.is_empty())
         .collect()
+}
+
+/// The operator class of each field in `[data(ops: JsonbPathOps), title]`, ""
+/// for a field without one; empty when no field has one.
+fn field_ops(value: &[Token]) -> Vec<String> {
+    let one = |part: &[Token]| {
+        let arguments = match part {
+            [_, open, arguments @ .., close] if open.is("(") && close.is(")") => split(arguments),
+            _ => return String::new(),
+        };
+        let ops = arguments.into_iter().find_map(|argument| match argument {
+            [name, colon, value @ ..] if name.text == "ops" && colon.is(":") => Some(value),
+            _ => None,
+        });
+        ops.map(operator_class).unwrap_or_default()
+    };
+    let ops: Vec<String> = field_parts(value).iter().map(|part| one(part)).collect();
+    match ops.iter().all(String::is_empty) {
+        true => Vec::new(),
+        false => ops,
+    }
+}
+
+/// The name PostgreSQL has for an operator class as Prisma writes it:
+/// `raw("vector_cosine_ops")` as it is, `JsonbPathOps` as `jsonb_path_ops` and
+/// `Int4MinMaxMultiOps` as `int4_minmax_multi_ops`. "" for anything else.
+fn operator_class(value: &[Token]) -> String {
+    match value {
+        [raw, open, text, close] if raw.text == "raw" && open.is("(") && close.is(")") && text.kind == Kind::Text => {
+            unquoted(text.text)
+        }
+        [word] if word.kind == Kind::Word && word.text.ends_with("Ops") => {
+            // The words of its name, each from a capital letter on.
+            let mut words: Vec<String> = Vec::new();
+            for c in word.text.chars() {
+                match words.last_mut() {
+                    Some(last) if !c.is_ascii_uppercase() => last.push(c),
+                    _ => words.push(c.to_string()),
+                }
+            }
+            // Words that PostgreSQL writes as one.
+            const ONE: [(&str, &str); 4] = [("Ts", "Vector"), ("Var", "Bit"), ("Min", "Max"), ("Mac", "Addr")];
+            let mut out: Vec<String> = Vec::new();
+            for word in words {
+                let joins = |last: &String| {
+                    ONE.iter().any(|(a, b)| last == a && word.starts_with(b))
+                        || word == "Tz" && (last == "Time" || last == "Timestamp")
+                };
+                match out.last_mut() {
+                    Some(last) if joins(last) => last.push_str(&word),
+                    _ => out.push(word),
+                }
+            }
+            out.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>().join("_")
+        }
+        _ => String::new(),
+    }
 }
 
 /// `@id`, `@unique`, `@@id`, `@@unique`, `@@index`.
@@ -650,10 +774,20 @@ fn key(entry: &Entry, attribute: &Attribute, column_of: &dyn Fn(&str) -> String)
         true => fields(attribute.get("fields")?).into_iter().map(column_of).collect(),
         false => vec![entry.mapped()],
     };
+    // `type: Gin`, which only PostgreSQL has.
+    let method = match kind {
+        KeyKind::Index => attribute.get("type").map(plain).unwrap_or_default().to_lowercase(),
+        _ => String::new(),
+    };
     Some(Key {
         kind,
         name: attribute.key_name(),
         columns,
+        method,
+        ops: match attribute.of_block {
+            true => field_ops(attribute.get("fields")?),
+            false => Vec::new(),
+        },
         ..Key::default()
     })
 }
@@ -963,6 +1097,100 @@ model Part {
             guessed(&kept),
             [(KeyKind::Primary, false, 6), (KeyKind::Foreign, false, 7)]
         );
+    }
+
+    #[test]
+    fn extensions_and_index_methods_of_postgresql() {
+        let text = r#"
+datasource db {
+  provider   = "postgresql"
+  extensions = [vector, pg_trgm(map: "pg_trgm", schema: "extensions"),
+    postgis(version: "3.4"), trgm(map: "pg_trgm2")]
+}
+model Item {
+  id        Int    @id
+  title     String
+  data      Json
+  range     Int
+  embedding Unsupported("vector(1536)")?
+
+  @@index([title(ops: raw("gin_trgm_ops")), data(ops: JsonbPathOps)], type: Gin)
+  @@index([range(ops: Int4MinMaxMultiOps)], type: Brin, map: "by_range")
+  @@index([title], type: Hash)
+  @@index([title, range])
+  @@map("items")
+}
+"#;
+        let read = blocks(text);
+        assert_eq!(read[0].title, "datasource db");
+        let extension = |name: &str, schema: &str| SchemaOp::CreateExtension {
+            name: name.into(),
+            schema: schema.into(),
+        };
+        let ops: Vec<&SchemaOp> = read[0].ops.iter().map(|(op, ..)| op).collect();
+        assert_eq!(
+            ops,
+            [
+                &extension("vector", ""),
+                &extension("pg_trgm", "extensions"),
+                &extension("postgis", ""),
+                &extension("pg_trgm2", ""),
+            ]
+        );
+        assert_eq!(read[0].ops[0].1, (4, 4));
+        let SchemaOp::CreateTable(table) = &read[1].ops[0].0 else {
+            panic!()
+        };
+        assert_eq!(column_line(&table.columns[4]), "embedding vector(1536)?");
+        let shown: Vec<String> = table
+            .keys
+            .iter()
+            .map(|k| format!("{} {} {:?}", key_line(k), k.method, k.ops))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "Primary (id)  []",
+                r#"Index (title,data) gin ["gin_trgm_ops", "jsonb_path_ops"]"#,
+                r#"Index by_range(range) brin ["int4_minmax_multi_ops"]"#,
+                "Index (title) hash []",
+                "Index (title,range)  []",
+            ]
+        );
+        let class = |name: &str| operator_class(&tokens(name));
+        assert_eq!(
+            [
+                "TsVectorOps",
+                "VarBitMinMaxOps",
+                "TimestampTzBloomOps",
+                "MacAddr8MinMaxOps",
+                "ArrayOps",
+                "Desc"
+            ]
+            .map(class),
+            [
+                "tsvector_ops",
+                "varbit_minmax_ops",
+                "timestamptz_bloom_ops",
+                "macaddr8_minmax_ops",
+                "array_ops",
+                ""
+            ]
+        );
+        // A datasource that names no extension says nothing.
+        assert!(blocks("datasource db {\n  provider = \"postgresql\"\n}\n").is_empty());
+        assert!(blocks("datasource db {\n  extensions = vector\n}\n").is_empty());
+        // Nor does a name with a space, or what Prisma would not take.
+        for odd in [
+            "trgm(map: \"pg trgm\")",
+            "vector(",
+            "(x)",
+            "\"vector\"",
+            "vector(map: pg_trgm)x",
+        ] {
+            let text = format!("datasource db {{\n  extensions = [{odd}]\n}}\n");
+            assert!(blocks(&text).is_empty(), "{odd}");
+        }
     }
 
     #[test]

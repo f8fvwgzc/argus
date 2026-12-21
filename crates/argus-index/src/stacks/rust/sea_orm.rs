@@ -841,7 +841,14 @@ impl<'a> Statement<'_, 'a> {
                 kind = if rest == "auto" { "integer" } else { rest };
             }
             let more: Vec<String> = arguments[1..].iter().map(|a| one_line(tree.text(*a))).collect();
-            column.data_type = if more.is_empty() {
+            // `custom(Items::Embedding, Alias::new("vector(3)"))`: the type is the name.
+            let custom = arguments
+                .get(1)
+                .filter(|_| kind == "custom")
+                .and_then(|a| self.custom_type(*a));
+            column.data_type = if let Some(custom) = custom {
+                custom
+            } else if more.is_empty() {
                 kind.to_string()
             } else {
                 format!("{kind}({})", more.join(", "))
@@ -870,6 +877,25 @@ impl<'a> Statement<'_, 'a> {
                         .map_or(String::new(), |k| k.0);
                 }
                 "to_owned" | "take" | "check" | "extra" | "generated" | "using" => {}
+                // `.custom(Alias::new("vector(3)"))`
+                "custom" if column.data_type.is_empty() => {
+                    let written = tree.arguments(step.call).first().and_then(|a| self.custom_type(*a));
+                    column.data_type = written.unwrap_or_else(|| format!("custom({})", inner.join(", ")));
+                }
+                // pgvector's `.vector(Some(1536))` is `vector(1536)`, `.vector(None)` `vector`.
+                "vector" if column.data_type.is_empty() => {
+                    let size = match inner.as_slice() {
+                        [] => Some(""),
+                        [one] if one == "None" => Some(""),
+                        [one] => one.strip_prefix("Some(").and_then(|s| s.strip_suffix(')')),
+                        _ => None,
+                    };
+                    column.data_type = match size {
+                        Some("") => "vector".to_string(),
+                        Some(n) if n.bytes().all(|b| b.is_ascii_digit()) => format!("vector({n})"),
+                        _ => format!("vector({})", inner.join(", ")),
+                    };
+                }
                 // The first other method is the type: `string_len(32)`.
                 name if column.data_type.is_empty() => {
                     column.data_type = if inner.is_empty() {
@@ -899,13 +925,63 @@ impl<'a> Statement<'_, 'a> {
         } else {
             KeyKind::Index
         };
+        let types = chain.steps.iter().filter(|s| s.name == "index_type");
+        let method = types.filter_map(|s| self.index_type(s.call)).next_back();
         let key = Key {
             kind,
             name: self.names(chain, "name").pop().unwrap_or_default(),
             columns: self.index_columns(chain),
+            method: method.unwrap_or_default(),
             ..Key::default()
         };
         (self.names(chain, "table").pop(), key)
+    }
+
+    /// The name of a type of the database that is written as a text:
+    /// `Alias::new("vector(3)")` or `"vector(3)"`. `None` for anything else.
+    fn custom_type(&mut self, at: At) -> Option<String> {
+        let tree = self.file.tree;
+        let at = tree.strip(at);
+        let is_text = self.file.strings.key(at).is_some();
+        (is_text || tree.kind(at) == "call_expression")
+            .then(|| self.name(at))
+            .flatten()
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    /// `.index_type(IndexType::Hash)`: how the index is kept, in small letters.
+    /// `IndexType::Custom(...)` names it with a text; `FullText` is left out, as
+    /// what it is depends on the database (`GIN` or a `FULLTEXT` index).
+    fn index_type(&mut self, call: At) -> Option<String> {
+        let tree = self.file.tree;
+        let argument = tree.strip(*tree.arguments(call).first()?);
+        let written = strip_type_arguments(&one_line(tree.text(argument)));
+        let variant = written.rsplit_once("IndexType::").map(|(_, v)| v)?;
+        match variant {
+            "Hash" => Some("hash".to_string()),
+            "BTree" => Some("btree".to_string()),
+            _ if variant.starts_with("Custom(") => {
+                // The one text inside: `Custom(SeaRc::new(Alias::new("hnsw")))`.
+                let mut stack = vec![argument];
+                let mut found = Vec::new();
+                while let Some(at) = stack.pop() {
+                    if tree.kind(at) == "call_expression" && tree.text(at).trim_start().starts_with("Alias::new") {
+                        found.extend(self.name(at));
+                        continue;
+                    }
+                    if let Some((text, _)) = self.file.strings.key(at) {
+                        found.push(text);
+                        continue;
+                    }
+                    stack.extend(tree.children(at));
+                }
+                match found.as_slice() {
+                    [one] if !one.is_empty() && !one.contains(char::is_whitespace) => Some(one.to_lowercase()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     /// The columns of an index; `(Cake::Name, IndexOrder::Desc)` is one.

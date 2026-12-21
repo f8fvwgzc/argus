@@ -13,8 +13,8 @@ use crate::names::display_name;
 use crate::ontology::Certainty;
 use anyhow::Result;
 use argus_core::schema::{
-    compared, last_part, ColumnDef, Database, EnumDef, Key, KeyKind, NoTable, Place, Schema, SchemaSource, Table,
-    WhyNoTable,
+    compared, is_graph_name, is_graph_relation, last_part, relation_end_of, ColumnDef, Database, EnumDef, Extension,
+    Key, KeyKind, NoTable, Place, Schema, SchemaSource, Table, WhyNoTable,
 };
 use argus_core::{kind, table_id_in, Direction, EdgeRec, EdgeType, NodeLabel, NodeRec};
 use argus_store::GraphStore;
@@ -110,6 +110,10 @@ pub struct Referring<'a> {
     /// It is in another database, and only the name says that this table is meant.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub found_by_name: bool,
+    /// For a relationship type that starts or ends at this label: the labels it
+    /// joins, `from :User to :User`. Each type is there once then.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub joins: String,
 }
 
 /// Reads what the graph knows. `fresh`: it is known to match the files.
@@ -253,11 +257,20 @@ impl Known {
                 for (key, to) in foreign(other) {
                     let is_meant = |(_, t): (&Database, &Table)| std::ptr::eq(t, table);
                     if compared(&to.table) == name && self.target(from, other, key).is_some_and(is_meant) {
+                        let joins = match relation_end_of(key) {
+                            Some(_) => joins(other),
+                            None => String::new(),
+                        };
+                        let said = |r: &Referring| r.table == other.name && !r.joins.is_empty();
+                        if !joins.is_empty() && referred_to_by.iter().any(said) {
+                            continue;
+                        }
                         referred_to_by.push(Referring {
                             table: &other.name,
                             key,
                             file: file_of(&key.file, key.line, other),
                             found_by_name: self.is_found_by_name(from, other, key),
+                            joins,
                         });
                     }
                 }
@@ -357,7 +370,9 @@ impl Known {
     pub fn closest(&self, name: &str) -> Vec<&str> {
         let wanted = compared(name);
         let tables = self.databases().flat_map(|d| &d.tables);
-        let names: BTreeSet<&str> = tables.map(|t| t.name.as_str()).chain(self.only_named()).collect();
+        let names = tables.map(|t| t.name.as_str()).chain(self.only_named());
+        // A label is never offered for a table of SQL, nor the other way round.
+        let names: BTreeSet<&str> = names.filter(|n| is_graph_name(n) == is_graph_name(name)).collect();
         // A name that holds the other is closer than one with other letters.
         let mut near: Vec<(bool, usize, &str)> = names
             .into_iter()
@@ -369,8 +384,23 @@ impl Known {
             })
             .collect();
         near.sort();
-        near.into_iter().take(NAMES_OFFERED).map(|(_, _, n)| n).collect()
+        // `User` asked for and only the label `:User` there: it is offered first,
+        // since a label is written without its `:` in many places.
+        let tables = self.databases().flat_map(|d| &d.tables);
+        let same: BTreeSet<&str> = tables
+            .map(|t| t.name.as_str())
+            .filter(|n| !is_graph_name(name) && bare_graph_name(n).is_some_and(|b| b.eq_ignore_ascii_case(name.trim())))
+            .collect();
+        let near = near.into_iter().map(|(_, _, n)| n);
+        same.into_iter().chain(near).take(NAMES_OFFERED).collect()
     }
+}
+
+/// A label or relationship type without its `:` and brackets: `User` for
+/// `:User`, `FOLLOWS` for `[:FOLLOWS]`.
+fn bare_graph_name(name: &str) -> Option<&str> {
+    let relation = name.strip_prefix("[:").and_then(|rest| rest.strip_suffix(']'));
+    relation.or_else(|| name.strip_prefix(':'))
 }
 
 /// All tables of the databases, one line each.
@@ -386,16 +416,21 @@ pub fn render_tables(known: &Known) -> String {
             "{}, {}: {}{}",
             one_line(shown(&d.name)),
             read_from(d.source, in_code),
-            count(d.tables.len(), "table"),
+            tables_count(&d.tables),
             as_far(d.source, in_code, &d.unread)
         );
         if d.source == SchemaSource::Model {
             let _ = writeln!(out, "  {SEEN_BY_CODE}");
         }
         for t in &d.tables {
-            let mut text = format!("{}: {}", one_line(&t.name), count(t.columns.len(), "column"));
+            let columns = count(
+                t.columns.len(),
+                if is_graph_name(&t.name) { "property" } else { "column" },
+            );
+            let mut text = format!("{}: {columns}", one_line(&title(t)));
             let mut refers: Vec<String> = Vec::new();
-            for (key, to) in foreign(t) {
+            // The labels a type joins are in its title.
+            for (key, to) in foreign(t).filter(|(key, _)| relation_end_of(key).is_none()) {
                 let class = if to.by_type { "the class " } else { "" };
                 let guess = if key.guessed { " (not certain)" } else { "" };
                 let one = format!("{class}{}{guess}", one_line(&to.table));
@@ -411,6 +446,9 @@ pub fn render_tables(known: &Known) -> String {
         }
         for e in &d.enums {
             line(&mut out, 1, &enum_text(e), &e.place.file, e.place.line);
+        }
+        for e in &d.extensions {
+            line(&mut out, 1, &extension_text(e), &e.file, e.line);
         }
         unread(&mut out, &d.unread);
     }
@@ -524,8 +562,9 @@ pub fn render_table(about: &About) -> String {
     let in_code = is_in_code(source, files_of(t));
     let _ = writeln!(
         out,
-        "{}: a table of {}, {}{}",
-        one_line(&t.name),
+        "{}: {} of {}, {}{}",
+        one_line(&title(t)),
+        what_it_is(&t.name),
         one_line(shown(database)),
         read_from(source, in_code),
         as_far(source, in_code, about.unread)
@@ -559,7 +598,12 @@ pub fn render_table(about: &About) -> String {
         let _ = writeln!(out, "  comment: {}", one_line(&t.comment));
     }
 
-    let _ = writeln!(out, "\nColumns ({})", t.columns.len());
+    let columns = if is_graph_name(&t.name) {
+        "Properties"
+    } else {
+        "Columns"
+    };
+    let _ = writeln!(out, "\n{columns} ({})", t.columns.len());
     for c in &t.columns {
         line(&mut out, 1, &column_text(c), file_of(&c.file, c.line, t), c.line);
     }
@@ -571,7 +615,8 @@ pub fn render_table(about: &About) -> String {
         line(&mut out, 1, &key_text(k), file_of(&k.file, k.line, t), k.line);
     }
     if foreign(t).next().is_some() {
-        out.push_str("\nRefers to\n");
+        let joins = foreign(t).all(|(k, _)| relation_end_of(k).is_some());
+        out.push_str(if joins { "\nJoins\n" } else { "\nRefers to\n" });
     }
     for (k, to) in foreign(t) {
         let found = match to.table.as_str() {
@@ -592,9 +637,12 @@ pub fn render_table(about: &About) -> String {
         out.push_str("\nReferred to by\n");
     }
     for r in &about.referred_to_by {
-        let from = format!("{}.", r.table);
         let found = if r.found_by_name { Found::ByName } else { Found::Sure };
-        line(&mut out, 1, &reference_text(r.key, &from, found), r.file, r.key.line);
+        let text = match r.joins.as_str() {
+            "" => reference_text(r.key, &format!("{}.", r.table), found),
+            joins => one_line(&format!("{} {joins}", r.table)),
+        };
+        line(&mut out, 1, &text, r.file, r.key.line);
     }
     if !about.enums.is_empty() {
         out.push_str("\nTypes\n");
@@ -703,7 +751,10 @@ fn shown(database: &str) -> &str {
 }
 
 fn count(n: usize, one: &str) -> String {
-    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+    match one.strip_suffix('y') {
+        Some(stem) if n != 1 => format!("{n} {stem}ies"),
+        _ => format!("{n} {one}{}", if n == 1 { "" } else { "s" }),
+    }
 }
 
 fn column_text(c: &ColumnDef) -> String {
@@ -746,6 +797,25 @@ fn key_text(k: &Key) -> String {
     if !k.columns.is_empty() {
         let _ = write!(text, " ({})", one_line(&k.columns.join(", ")));
     }
+    if !k.method.is_empty() {
+        let _ = write!(text, " using {}", one_line(&k.method));
+    }
+    // The operator class of each column, by its column when there are several.
+    let ops: Vec<String> = match k.columns.as_slice() {
+        [_] => k.ops.iter().filter(|o| !o.is_empty()).cloned().collect(),
+        columns => columns
+            .iter()
+            .zip(&k.ops)
+            .filter(|(_, o)| !o.is_empty())
+            .map(|(c, o)| format!("{c} {o}"))
+            .collect(),
+    };
+    if !ops.is_empty() {
+        let _ = write!(text, " ({})", one_line(&ops.join(", ")));
+    }
+    if !k.options.is_empty() {
+        let _ = write!(text, " with {}", one_line(&k.options));
+    }
     if !k.condition.is_empty() {
         let word = if k.kind == KeyKind::Check { ":" } else { " where" };
         let _ = write!(text, "{word} {}", one_line(&k.condition));
@@ -770,6 +840,18 @@ enum Found {
 /// the column.
 fn reference_text(k: &Key, from: &str, found: Found) -> String {
     let Some(to) = &k.to else { return key_text(k) };
+    if let Some(start) = relation_end_of(k) {
+        let word = if start { "starts at" } else { "ends at" };
+        let mut text = one_line(&format!("{word} {}", to.table));
+        unsure(&mut text, k.guessed);
+        match found {
+            Found::Sure => {}
+            Found::ByName => text.push_str(" (not certain: found by its name in another database)"),
+            Found::OfOthers => text.push_str(" (not certain: no file describes this label in its own database)"),
+            Found::Nowhere => text.push_str(" (not certain: no file that was read describes this label)"),
+        }
+        return text;
+    }
     let columns = match k.columns.as_slice() {
         [] => "(column not known)".to_string(),
         [one] => one.clone(),
@@ -808,6 +890,72 @@ fn unsure(text: &mut String, is_unsure: bool) {
     if is_unsure {
         let _ = write!(text, " ({NOT_CERTAIN})");
     }
+}
+
+/// `extension vector`, `extension pg_trgm, in schema extensions`.
+fn extension_text(e: &Extension) -> String {
+    match e.schema.as_str() {
+        "" => format!("extension {}", one_line(&e.name)),
+        schema => format!("extension {}, in schema {}", one_line(&e.name), one_line(schema)),
+    }
+}
+
+/// How many tables, node labels and relationship types there are.
+fn tables_count(tables: &[Table]) -> String {
+    let relations = tables.iter().filter(|t| is_graph_relation(&t.name)).count();
+    let labels = tables.iter().filter(|t| is_graph_name(&t.name)).count() - relations;
+    let sql = tables.len() - labels - relations;
+    let parts = [(sql, "table"), (labels, "node label"), (relations, "relationship type")];
+    let mut said: Vec<String> = parts
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, one)| count(*n, one))
+        .collect();
+    if said.is_empty() {
+        said.push(count(0, "table"));
+    }
+    said.join(", ")
+}
+
+/// What a table is: `a node label`, `a relationship type`, `a table`.
+fn what_it_is(name: &str) -> &'static str {
+    match (is_graph_name(name), is_graph_relation(name)) {
+        (_, true) => "a relationship type",
+        (true, false) => "a node label",
+        _ => "a table",
+    }
+}
+
+/// The name of a table, and for a relationship type the labels it joins:
+/// `[:FOLLOWS] from :User to :User`.
+fn title(t: &Table) -> String {
+    match joins(t).as_str() {
+        "" => t.name.clone(),
+        joins => format!("{} {joins}", t.name),
+    }
+}
+
+/// The labels a relationship type starts and ends at: `from :User to :Movie`,
+/// `from :User or :Admin to :Movie`; "" when neither is known.
+fn joins(t: &Table) -> String {
+    let mut ends: [Vec<&str>; 2] = [Vec::new(), Vec::new()];
+    for (key, to) in foreign(t) {
+        if let Some(start) = relation_end_of(key) {
+            let side = &mut ends[usize::from(!start)];
+            if !side.contains(&to.table.as_str()) {
+                side.push(&to.table);
+            }
+        }
+    }
+    let [from, to] = ends;
+    let mut text = Vec::new();
+    if !from.is_empty() {
+        text.push(format!("from {}", from.join(" or ")));
+    }
+    if !to.is_empty() {
+        text.push(format!("to {}", to.join(" or ")));
+    }
+    text.join(" ")
 }
 
 fn enum_text(e: &EnumDef) -> String {

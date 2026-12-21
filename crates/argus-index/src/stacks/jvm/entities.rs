@@ -77,7 +77,12 @@ impl<'a> Reader<'a> {
         self.imports.from(a.name, JPA)
     }
 
-    fn find<'s>(&self, annotations: &'s [Annotation<'a>], packages: &[&str], name: &str) -> Option<&'s Annotation<'a>> {
+    pub(super) fn find<'s>(
+        &self,
+        annotations: &'s [Annotation<'a>],
+        packages: &[&str],
+        name: &str,
+    ) -> Option<&'s Annotation<'a>> {
         annotations
             .iter()
             .find(|a| self.imports.from(a.name, packages) == Some(name))
@@ -127,7 +132,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn unread(&mut self, at: &Place<'a>, why: String, lines: (i64, i64)) {
+    pub(super) fn unread(&mut self, at: &Place<'a>, why: String, lines: (i64, i64)) {
         let op = SchemaOp::Unread {
             table: String::new(),
             why,
@@ -135,7 +140,7 @@ impl<'a> Reader<'a> {
         self.site(at.id, lines, SchemaSource::Model, false, op);
     }
 
-    fn table_model(&mut self, at: &Place<'a>, table: &(String, bool), lines: (i64, i64)) {
+    pub(super) fn table_model(&mut self, at: &Place<'a>, table: &(String, bool), lines: (i64, i64)) {
         self.fact(
             (at.id, (lines.0, lines.0)),
             fact::TABLE_MODEL,
@@ -147,7 +152,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The text of an argument, `None` when it is not written or empty.
-    fn text_of(&self, a: &Annotation<'a>, names: &[&str], at: &Place<'a>) -> Option<Path> {
+    pub(super) fn text_of(&self, a: &Annotation<'a>, names: &[&str], at: &Place<'a>) -> Option<Path> {
         let by_position = names.contains(&"value");
         let arg = names
             .iter()
@@ -319,7 +324,7 @@ impl<'a> Reader<'a> {
 
     /// The class it extends: if that one is marked to give its columns, the
     /// table has them too.
-    fn bases_with_columns(&self, class: &Class<'a>) -> Vec<String> {
+    pub(super) fn bases_with_columns(&self, class: &Class<'a>) -> Vec<String> {
         class
             .bases
             .iter()
@@ -465,7 +470,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The type of a field as it is written, or the one of its first value.
-    fn type_text(&self, f: &Field<'a>) -> String {
+    pub(super) fn type_text(&self, f: &Field<'a>) -> String {
         let Some(value) = f.value.filter(|_| f.ty.is_none()) else {
             return f.ty_text.clone();
         };
@@ -561,10 +566,11 @@ impl<'a> Reader<'a> {
             Some("String" | "CharSequence") => number("length").into_iter().collect(),
             _ => number("precision").into_iter().chain(number("scale")).collect(),
         };
-        let data_type = match (definition.data_type.is_empty(), sizes.as_slice()) {
-            (false, _) => definition.data_type,
-            (true, []) => plain_type(&m.ty_text),
-            (true, sizes) => format!("{}({})", plain_type(&m.ty_text), sizes.join(", ")),
+        let data_type = match (definition.data_type.is_empty(), self.vector_type(m), sizes.as_slice()) {
+            (false, _, _) => definition.data_type,
+            (true, Some(vector), _) => vector,
+            (true, None, []) => plain_type(&m.ty_text),
+            (true, None, sizes) => format!("{}({})", plain_type(&m.ty_text), sizes.join(", ")),
         };
         let is_id = self.find(&m.annotations, JPA, "Id").is_some();
         let basic = self.find(&m.annotations, JPA, "Basic");
@@ -600,15 +606,46 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// `@JdbcTypeCode(SqlTypes.VECTOR)` with `@Array(length = 1536)`: Hibernate
+    /// keeps the array in a column of type `vector(1536)`, which pgvector gives.
+    /// `SqlTypes.VECTOR_FLOAT32` is the same type. Without a length that is
+    /// written as a number the type is `vector`.
+    fn vector_type(&self, m: &Member<'a>) -> Option<String> {
+        let code = self.find(&m.annotations, HIBERNATE, "JdbcTypeCode")?.arg(&["value"])?;
+        let written = syntax::slice(code, self.text);
+        let name = match written.rsplit_once('.') {
+            // `SqlTypes.VECTOR`, also with the package in front.
+            Some((class, name)) if self.imports.from(class, &["org.hibernate.type"]) == Some("SqlTypes") => name,
+            Some(_) => return None,
+            // `import static org.hibernate.type.SqlTypes.VECTOR`
+            None => self.imports.from(written, &["org.hibernate.type.SqlTypes"])?,
+        };
+        if !matches!(name, "VECTOR" | "VECTOR_FLOAT32") {
+            return None;
+        }
+        let length = self
+            .find(&m.annotations, HIBERNATE, "Array")
+            .and_then(|a| a.arg(&["length"]))
+            // `1_536` is a number too.
+            .map(|l| syntax::slice(l, self.text).replace('_', ""))
+            .filter(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()));
+        Some(length.map_or("vector".to_string(), |l| format!("vector({l})")))
+    }
+
     /// A type that cannot hold null, which also stands as `NOT NULL` in the
     /// table Hibernate makes.
     fn is_primitive(&self, m: &Member<'a>) -> bool {
+        self.is_primitive_type(&m.ty_text)
+    }
+
+    /// [`Reader::is_primitive`] of a type as it is written.
+    pub(super) fn is_primitive_type(&self, ty_text: &str) -> bool {
         if self.scope.kotlin {
             let names = ["Int", "Long", "Short", "Byte", "Boolean", "Char", "Float", "Double"];
-            return names.contains(&m.ty_text.as_str());
+            return names.contains(&ty_text);
         }
         let names = ["int", "long", "short", "byte", "boolean", "char", "float", "double"];
-        names.contains(&m.ty_text.as_str())
+        names.contains(&ty_text)
     }
 
     /// `@JoinColumn`, written once, several times, or in `@JoinColumns`.
@@ -1145,7 +1182,7 @@ fn with_schema(table: (String, bool), schema: Option<Path>) -> (String, bool) {
 }
 
 /// The field, when the column has another name.
-fn field_of(field: &str, column: &str) -> String {
+pub(super) fn field_of(field: &str, column: &str) -> String {
     if field == column {
         String::new()
     } else {
@@ -1153,7 +1190,7 @@ fn field_of(field: &str, column: &str) -> String {
     }
 }
 
-fn primary_key(columns: &[String]) -> Vec<Key> {
+pub(super) fn primary_key(columns: &[String]) -> Vec<Key> {
     if columns.is_empty() {
         return Vec::new();
     }
@@ -1179,7 +1216,7 @@ fn foreign(columns: Vec<String>, class: &str, referenced: Vec<String>) -> Key {
 }
 
 /// The type without Kotlin's `?`.
-fn plain_type(written: &str) -> String {
+pub(super) fn plain_type(written: &str) -> String {
     written.trim_end_matches('?').to_string()
 }
 

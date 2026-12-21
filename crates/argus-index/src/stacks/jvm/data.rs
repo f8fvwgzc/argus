@@ -2,10 +2,10 @@
 //! strings (JDBC and its templates, `EntityManager`, MyBatis, Jdbi), jOOQ with
 //! the table as text, and Exposed's table objects.
 
-use super::jpql;
 use super::scope::{is_stringlike, Value};
 use super::syntax::{self, Class, ClassKind, Method, Type};
 use super::{exposed, Call, Ctx, Place, Reader};
+use super::{graph, jpql};
 use crate::ddl::Statement;
 use crate::facts::{sql_refs, table_name, Piece};
 use argus_core::fact;
@@ -118,6 +118,8 @@ const REPOSITORIES: &[(&str, Inherits)] = &[
     ("CoroutineCrudRepository", Inherits::ReadsAndWrites),
     ("CoroutineSortingRepository", Inherits::Reads),
     ("R2dbcRepository", Inherits::ReadsAndWrites),
+    ("Neo4jRepository", Inherits::ReadsAndWrites),
+    ("ReactiveNeo4jRepository", Inherits::ReadsAndWrites),
 ];
 
 /// What a repository of Spring Data, Micronaut Data or Quarkus can do without
@@ -166,18 +168,19 @@ const REPOSITORY_PACKAGES: &[&str] = &[
     "org.springframework.data.jpa.repository.support",
     "org.springframework.data.r2dbc.repository",
     "org.springframework.data.jdbc.repository",
+    "org.springframework.data.neo4j.repository",
     "io.micronaut.data.repository",
     "io.micronaut.data.repository.reactive",
     "io.micronaut.data.repository.kotlin",
     "io.micronaut.data.jpa.repository",
 ];
 
-/// Stores that keep no tables.
+/// Stores that keep no tables. Neo4j keeps its nodes under labels, which are
+/// tables here.
 const OTHER_STORES: &[&str] = &[
     "org.springframework.data.mongodb",
     "org.springframework.data.elasticsearch",
     "org.springframework.data.redis",
-    "org.springframework.data.neo4j",
     "org.springframework.data.keyvalue",
     "org.springframework.data.cassandra",
     "org.springframework.data.couchbase",
@@ -299,6 +302,16 @@ impl<'a> Reader<'a> {
         let owner = self.method_id(m, at);
         let mut sure = domain.sure;
         for a in &m.annotations {
+            // Spring Data Neo4j's `@Query("MATCH (p:Person) ...")`.
+            if self.imports.from(a.name, graph::QUERY) == Some("Query") {
+                let Some(text) = a.arg(&["value"]) else { break };
+                let query = self.annotation_text(text, at.frame);
+                let lines = self.src.lines(a.node);
+                if !self.cypher(&query, owner, lines) {
+                    self.fact((owner, lines), fact::DB_READ, "", "", false, &domain.class);
+                }
+                return;
+            }
             let jpa = self.imports.from(a.name, JPA_QUERY);
             let sql = self.imports.from(a.name, SQL_QUERY) == Some("Query") || jpa == Some("NativeQuery");
             if !sql && jpa != Some("Query") {
@@ -454,7 +467,8 @@ impl<'a> Reader<'a> {
                     .collect();
                 for node in texts {
                     for mut text in self.scope.texts(node, ctx.frame) {
-                        if !text.has_text() {
+                        // Cypher is never SQL; the file may work with both.
+                        if !text.has_text() || graph::is_cypher_value(&text) {
                             continue;
                         }
                         // A function of the class itself, or of the object a
@@ -486,6 +500,9 @@ impl<'a> Reader<'a> {
         if self.uses.exposed {
             self.exposed_call(call, ctx);
         }
+        if self.uses.graph {
+            self.graph_call(call, ctx);
+        }
     }
 
     /// A fact about a table whose name stands in a text of its own.
@@ -508,7 +525,8 @@ impl<'a> Reader<'a> {
         let Some(class) = self.receiver_type(call, ctx) else {
             return;
         };
-        let is_library = self.imports.is_of_library(&class) || self.is_manager(&class);
+        let is_library =
+            self.imports.is_of_library(&class) || self.is_manager(&class) || self.is_graph_template(&class);
         if class.starts_with(char::is_uppercase) && !is_library {
             let kind = if write { fact::DB_WRITE } else { fact::DB_READ };
             self.fact((ctx.owner, link.lines), kind, "", fact::BY_OBJECT, true, &class);
@@ -572,7 +590,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The class of an object: `new Owner()`, or a variable with its type.
-    fn type_of_object(&self, node: Node<'a>, ctx: &Ctx<'a>) -> Option<String> {
+    pub(super) fn type_of_object(&self, node: Node<'a>, ctx: &Ctx<'a>) -> Option<String> {
         let class = match node.kind() {
             "identifier" => self
                 .scope
@@ -654,18 +672,24 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// `new ProducerRecord<>(...)`: what else an object says when it is made.
+    /// `new ProducerRecord<>(...)`, `new Query("MATCH ...")`: what else an
+    /// object says when it is made.
     pub(super) fn creation(&mut self, node: Node<'a>, ctx: &Ctx<'a>) {
         let ty = node
             .child_by_field_name("type")
             .and_then(|t| syntax::type_of(t, self.text));
-        let Some(ty) = ty.filter(|t| t.simple() == "ProducerRecord") else {
+        let Some(ty) = ty.filter(|t| matches!(t.simple(), "ProducerRecord" | "Query")) else {
             return;
         };
         let args = node
             .child_by_field_name("arguments")
             .map_or(Vec::new(), syntax::children);
-        self.producer_record(&ty.name, args.first().copied(), self.src.lines(node), ctx);
+        let lines = self.src.lines(node);
+        match ty.simple() {
+            "Query" if self.uses.graph => self.driver_query(&ty.name, args.first().copied(), lines, ctx),
+            "Query" => {}
+            _ => self.producer_record(&ty.name, args.first().copied(), lines, ctx),
+        }
     }
 }
 

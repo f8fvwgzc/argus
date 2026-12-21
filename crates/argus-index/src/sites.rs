@@ -198,7 +198,7 @@ pub(crate) fn may_be_ddl(text: &str) -> bool {
     }
     let lower = text.to_ascii_lowercase();
     let verb = ["create", "alter", "drop", "comment", "rename"];
-    let object = ["table", "index", "type", "column", "schema", "view"];
+    let object = ["table", "index", "type", "column", "schema", "view", "extension"];
     verb.iter().any(|w| lower.contains(w)) && object.iter().any(|w| lower.contains(w))
 }
 
@@ -208,10 +208,11 @@ const HOLE: &str = "argus_hole_";
 
 /// The schema statements of a string with interpolations. A name that an
 /// interpolation is a part of keeps it as `${...}`, and its statement is not
-/// certain; an interpolated schema in front of a name is left away.
+/// certain; an interpolated schema in front of a name is left away. Cypher is
+/// no SQL: a string of it gives nothing here ([`cypher_statements`]).
 pub(crate) fn statements(pieces: &[Piece], lines: (i64, i64)) -> Vec<Statement> {
     let may_be = pieces.iter().any(|p| matches!(p, Piece::Text(t) if may_be_ddl(t)));
-    if !may_be {
+    if !may_be || as_cypher(pieces).is_some() {
         return Vec::new();
     }
     let mut sql = String::new();
@@ -233,6 +234,65 @@ pub(crate) fn statements(pieces: &[Piece], lines: (i64, i64)) -> Vec<Statement> 
             statement
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Cypher in strings
+// ---------------------------------------------------------------------------
+
+/// The text of a string as the reader of Cypher takes it, when it is Cypher
+/// ([`crate::cypher::is_cypher`]). An interpolation stands as `{hole}`, as in a
+/// format string, so that it is never taken for a label (`f"MATCH (n:{label})"`).
+pub(crate) fn as_cypher(pieces: &[Piece]) -> Option<String> {
+    let text: String = pieces
+        .iter()
+        .map(|p| match p {
+            Piece::Text(text) => text.as_str(),
+            Piece::Hole(_) => "{hole}",
+        })
+        .collect();
+    crate::cypher::is_cypher(&text).then_some(text)
+}
+
+/// The statements about the schema in a string of Cypher that code runs: the
+/// constraints and indexes of Neo4j and Memgraph (`CREATE CONSTRAINT ... FOR
+/// (u:User) REQUIRE u.email IS UNIQUE`) and the tables of Kuzu and LadybugDB
+/// (`CREATE NODE TABLE User(...)`). Data that a statement writes (`CREATE (u:User
+/// {...})`) is what the code does, not a description of the schema, as `INSERT`
+/// is none in SQL. `lines` are those of the string in the file.
+pub(crate) fn cypher_statements(cypher: &str, lines: (i64, i64)) -> Vec<Statement> {
+    let text: Vec<&str> = cypher.lines().collect();
+    let found = crate::cypher::cypher_schema(cypher).into_iter();
+    let about_schema = found.filter(|(_, line)| is_about_schema(text.get(*line).copied().unwrap_or("")));
+    let statements = about_schema.map(|(op, line)| {
+        let line = lines.0 + line as i64;
+        Statement {
+            op,
+            lines: (line, line),
+            certain: true,
+        }
+    });
+    statements.map(|s| s.within(lines)).collect()
+}
+
+/// Whether the statement of Cypher that starts on `line` says what the schema is:
+/// `CREATE CONSTRAINT`, `CREATE [RANGE] INDEX`, `DROP INDEX`, `CREATE NODE TABLE`,
+/// `ALTER TABLE` and the like.
+pub(crate) fn is_about_schema(line: &str) -> bool {
+    let mut rest = line.trim_start();
+    while let Some(after) = rest.strip_prefix("/*") {
+        rest = after.split_once("*/").map_or("", |(_, r)| r).trim_start();
+    }
+    let words: Vec<String> = rest
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .filter(|w| !w.is_empty())
+        .take(4)
+        .map(str::to_ascii_uppercase)
+        .collect();
+    let is = |at: usize, word: &str| words.get(at).is_some_and(|w| w == word);
+    let changes = is(0, "CREATE") || is(0, "DROP") || is(0, "ALTER");
+    let of_schema = (1..4).any(|at| is(at, "CONSTRAINT") || is(at, "INDEX") || is(at, "TABLE"));
+    changes && of_schema
 }
 
 /// Puts the interpolations back into what the SQL reader returned.
@@ -279,6 +339,11 @@ fn settle(statement: &mut Statement, holes: &[&str]) {
             holes.table(name)
         }
         SchemaOp::DropEnum { name } => holes.table(name),
+        SchemaOp::CreateExtension { name, schema } => {
+            holes.text(schema);
+            holes.name(name)
+        }
+        SchemaOp::DropExtension { name } => holes.name(name),
         SchemaOp::Comment { table, column, text } => {
             holes.text(column);
             holes.text(text);

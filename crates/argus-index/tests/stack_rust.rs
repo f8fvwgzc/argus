@@ -71,6 +71,7 @@ fn tables(src: &str) -> Vec<String> {
             let depends = match f.detail.as_str() {
                 "" => "",
                 described::COUNTS => ", counts if described",
+                described::SURE => ", sure if described",
                 other => panic!("{other}"),
             };
             format!("{guess}{how} {what} @{}{depends}", owner.name)
@@ -743,6 +744,129 @@ async fn from_file() { sqlx::query_file!("queries/orders.sql", 1).fetch_all(pool
             "r refunds @built",
         ]
     );
+}
+
+#[test]
+fn cypher_given_to_neo4rs_and_kuzu() {
+    let src = r##"
+use neo4rs::{query, Graph};
+use sqlx::PgPool;
+
+const FRIENDS: &str = "MATCH (p:Person)-[:KNOWS]->(f:Person) RETURN f.name";
+
+async fn friends(graph: &Graph) {
+    graph.execute(query(FRIENDS).param("name", "x")).await;
+}
+async fn add(graph: &Graph, label: &str) {
+    graph.run(neo4rs::query("MERGE (a:Account {id: $id})")).await;
+    let txn = graph.start_txn().await?;
+    txn.run_queries(["CREATE (d:Document)", "MATCH (a:Account), (d:Document) CREATE (a)-[:OWNS]->(d)"]).await;
+    graph.run(query(&format!("MATCH (n:{label}) RETURN n"))).await;
+}
+async fn others(graph: &Graph, pool: &PgPool) {
+    graph.run(query("Match the users to their accounts")).await;
+    sqlx::query("SELECT id FROM items").fetch_all(pool).await;
+    println!("MATCH (x:Logged) RETURN x");
+    let unused = "MATCH (y:Unused) RETURN y";
+}
+"##;
+    assert_eq!(
+        tables(src),
+        [
+            "r :Person @friends, sure if described",
+            "r [:KNOWS] @friends, sure if described",
+            "w :Account @add, sure if described",
+            "w :Document @add, sure if described",
+            "r :Account @add, sure if described",
+            "r :Document @add, sure if described",
+            "w [:OWNS] @add, sure if described",
+            "r items @others",
+        ]
+    );
+    let src = r#"
+use kuzu::{Connection, Database};
+
+const SCHEMA: &str = "CREATE NODE TABLE User(name STRING, age INT64, PRIMARY KEY (name));
+CREATE REL TABLE Follows(FROM User TO User, since INT64);";
+
+fn setup(conn: &Connection) {
+    conn.query(SCHEMA).unwrap();
+    conn.query("MATCH (a:User)-[:Follows]->(b:User) RETURN b.name").unwrap();
+}
+fn plain(conn: &Other) {
+    conn.run("MATCH (n:Note) RETURN n");
+}
+"#;
+    assert_eq!(
+        tables(src),
+        [
+            "r :User @setup, sure if described",
+            "r [:Follows] @setup, sure if described",
+        ]
+    );
+    let parsed = parse("src/store.rs", src);
+    let made: Vec<String> = parsed
+        .schema
+        .iter()
+        .map(|site| format!("{} {}", site.certain, table_of(&site.op).name))
+        .collect();
+    assert_eq!(made, ["true :User", "true [:Follows]"]);
+    // The label that a file describes is the one the query reads.
+    assert_eq!(
+        used(&[("src/store.rs", src)]),
+        ["r :User src.store.setup", "r [:Follows] src.store.setup"]
+    );
+}
+
+#[test]
+fn cypher_without_a_graph_crate_is_nothing() {
+    let src = r#"
+fn find(graph: &Graph) {
+    graph.run(query("MATCH (u:User) RETURN u"));
+    conn.query("MATCH (u:User) RETURN u");
+}
+"#;
+    assert_eq!(tables(src), Vec::<String>::new());
+}
+
+#[test]
+fn cypher_about_the_schema_is_certain_only_where_the_crate_is_given_it() {
+    let src = r#"
+use neo4rs::{query, Graph};
+
+fn run_query(q: &str) {}
+
+async fn setup(graph: &Graph, label: &str) {
+    run_query("CREATE CONSTRAINT FOR (h:Helper) REQUIRE h.id IS UNIQUE");
+    graph.run(query("CREATE CONSTRAINT FOR (u:User) REQUIRE u.id IS UNIQUE")).await;
+    let mut txn = graph.start_txn().await?;
+    txn.run_queries(["CREATE CONSTRAINT FOR (d:Document) REQUIRE d.id IS UNIQUE"]).await;
+    graph.run_on("movies", "MATCH (m:Movie) RETURN m").await;
+    graph.run(query(&format!("MATCH (n:`{}`)-[:TAGS]->(i:Item) RETURN i", label))).await;
+}
+"#;
+    // The query comes after the database; a label put in between backticks is
+    // none that is known.
+    assert_eq!(
+        tables(src),
+        [
+            "r :Movie @setup, sure if described",
+            "r [:TAGS] @setup, sure if described",
+            "r :Item @setup, sure if described",
+        ]
+    );
+    // A function of the project that is given a statement may run it anywhere.
+    let parsed = parse("src/store.rs", src);
+    let certain = |label: &str| -> Vec<bool> {
+        let about = |s: &&argus_core::schema::SchemaSite| format!("{:?}", s.op).contains(label);
+        parsed.schema.iter().filter(about).map(|s| s.certain).collect()
+    };
+    assert!(!certain(":Helper").is_empty());
+    assert!(certain(":Helper").iter().all(|c| !c));
+    assert!(!certain(":User").is_empty());
+    assert!(certain(":User").iter().all(|c| *c));
+    assert!(!certain(":Document").is_empty());
+    assert!(certain(":Document").iter().all(|c| *c));
 }
 
 #[test]
@@ -2313,6 +2437,120 @@ enum Cake { Table, Id, Old }
     assert_eq!(rest.len(), 4);
     let owner = parsed.symbols.iter().find(|s| s.id == sites[0].symbol_id).unwrap();
     assert_eq!(owner.name, "up");
+}
+
+#[test]
+fn sea_orm_custom_types_and_index_types() {
+    let src = r#"
+use sea_orm_migration::{prelude::*, schema::*};
+
+pub struct Migration;
+
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .create_table(
+                Table::create()
+                    .table(Items::Table)
+                    .col(ColumnDef::new(Items::Id).integer().not_null().primary_key())
+                    .col(ColumnDef::new(Items::Embedding).custom(Alias::new("vector(3)")).not_null())
+                    .col(custom(Items::Half, Alias::new("halfvec(8)")))
+                    .col(ColumnDef::new(Items::Other).custom(Items::Table))
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("ix_embedding")
+                    .table(Items::Table)
+                    .col(Items::Embedding)
+                    .index_type(IndexType::Custom(SeaRc::new(Alias::new("hnsw"))))
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .create_index(Index::create().name("ix_id").table(Items::Table).col(Items::Id).index_type(IndexType::Hash).to_owned())
+            .await?;
+        manager
+            .create_index(Index::create().name("ix_text").table(Items::Table).col(Items::Other).full_text().to_owned())
+            .await
+    }
+}
+
+#[derive(DeriveIden)]
+enum Items { Table, Id, Embedding, Half, Other }
+"#;
+    let parsed = parse("migration/src/m2.rs", src);
+    let sites = &parsed.schema;
+    let table = table_of(&sites[0].op);
+    assert_eq!(
+        columns(table),
+        [
+            "id integer",
+            "embedding vector(3)",
+            "half halfvec(8)",
+            "other custom(Items::Table) null",
+        ]
+    );
+    let methods: Vec<(String, String)> = sites[1..]
+        .iter()
+        .filter_map(|s| match &s.op {
+            SchemaOp::AddKey { key, .. } => Some((key.name.clone(), key.method.clone())),
+            _ => None,
+        })
+        .collect();
+    let expected = [("ix_embedding", "hnsw"), ("ix_id", "hash"), ("ix_text", "")];
+    assert_eq!(methods, expected.map(|(n, m)| (n.to_string(), m.to_string())));
+}
+
+/// sea-query's own `.vector(Some(1536))` is pgvector's `vector(1536)`, and
+/// `CREATE EXTENSION` run on the connection installs it.
+#[test]
+fn sea_orm_vector_columns_and_extensions() {
+    let src = r#"
+use sea_orm_migration::prelude::*;
+
+pub struct Migration;
+
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_unprepared("CREATE EXTENSION IF NOT EXISTS vector").await?;
+        manager
+            .create_table(
+                Table::create()
+                    .table(Items::Table)
+                    .col(ColumnDef::new(Items::Id).integer().not_null().primary_key())
+                    .col(ColumnDef::new(Items::Embedding).vector(Some(1536)).not_null())
+                    .col(ColumnDef::new(Items::Loose).vector(None))
+                    .col(ColumnDef::new(Items::Sized).vector(Some(SIZE)))
+                    .to_owned(),
+            )
+            .await
+    }
+}
+
+#[derive(DeriveIden)]
+enum Items { Table, Id, Embedding, Loose, Sized }
+"#;
+    let parsed = parse("migration/src/m3.rs", src);
+    let sites = &parsed.schema;
+    let extension = SchemaOp::CreateExtension {
+        name: "vector".to_string(),
+        schema: String::new(),
+    };
+    assert_eq!(sites[0].op, extension);
+    assert!(sites[0].certain);
+    assert_eq!(
+        columns(table_of(&sites[1].op)),
+        [
+            "id integer",
+            "embedding vector(1536)",
+            "loose vector null",
+            "sized vector(Some(SIZE)) null"
+        ]
+    );
 }
 
 #[test]

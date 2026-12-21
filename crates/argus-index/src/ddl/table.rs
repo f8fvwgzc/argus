@@ -167,6 +167,8 @@ pub(super) fn key_columns(c: &Cursor, toks: &[Token]) -> Vec<String> {
                     return name.text;
                 }
             }
+            // `lower(name) gin_trgm_ops`: the operator class is no part of it.
+            let part = &part[..ops_at(c, part).map_or(part.len(), |at| at.start)];
             let sorted = part
                 .iter()
                 .rposition(|t| !t.is_any(&["ASC", "DESC", "NULLS", "FIRST", "LAST"]))
@@ -175,6 +177,33 @@ pub(super) fn key_columns(c: &Cursor, toks: &[Token]) -> Vec<String> {
         })
         .filter(|column| !column.is_empty())
         .collect()
+}
+
+/// Where the operator class of one column of an index stands, behind the column
+/// or the expression: `d text_pattern_ops DESC`, `lower(c) gin_trgm_ops`,
+/// `v vector_ops (lists = 10)` of PostgreSQL 13. `None` without one.
+pub(super) fn ops_at(c: &Cursor, part: &[Token]) -> Option<std::ops::Range<usize>> {
+    let mut item = c.over(part);
+    if item.paren().is_none() {
+        // A name, perhaps with its table or schema, and the arguments of a function.
+        item.name();
+        item.paren();
+    }
+    while !item.done() {
+        if item.eat("COLLATE") {
+            item.name();
+        } else if item.is_any(&["ASC", "DESC", "NULLS", "FIRST", "LAST"]) {
+            item.at += 1;
+        } else if item.peek(0).is_some_and(|t| matches!(t.kind, Kind::Word | Kind::Name)) {
+            let from = item.at;
+            item.name();
+            item.paren();
+            return (item.at > from).then_some(from..item.at);
+        } else {
+            return None;
+        }
+    }
+    None
 }
 
 /// `REFERENCES table (columns) ON DELETE ...`, behind the first word.
@@ -581,7 +610,40 @@ impl Reader {
             self.create_index(c, certain, unique);
         } else if c.eat("TYPE") {
             self.create_type(c, certain);
+        } else if c.eat("EXTENSION") {
+            self.create_extension(c, certain);
         }
+    }
+
+    /// `CREATE EXTENSION [IF NOT EXISTS] vector [WITH] [SCHEMA s] [VERSION v]
+    /// [CASCADE]`, behind the word `EXTENSION`.
+    fn create_extension(&mut self, mut c: Cursor, certain: bool) {
+        let all = lines(c.sql, c.toks);
+        let sentence = !self.trusted && Style::of(&c) == Style::Sentence;
+        c.eat("IF NOT EXISTS");
+        let Some(name) = c.short_name().filter(|n| can_be_name(n) && !n.text.is_empty()) else {
+            return;
+        };
+        let mut schema = String::new();
+        loop {
+            if c.eat("SCHEMA") {
+                schema = c.short_name().map(|n| n.text).unwrap_or_default();
+            } else if c.eat("VERSION") || c.eat("FROM") {
+                c.at += 1;
+            } else if !(c.eat("WITH") || c.eat("CASCADE")) {
+                break;
+            }
+        }
+        // "Create extension points for plugins"
+        if sentence || !self.trusted && !(c.done() || c.is_any(&["END", "ELSE"])) {
+            return;
+        }
+        self.not_sqlite = true;
+        let op = SchemaOp::CreateExtension {
+            name: name.text,
+            schema,
+        };
+        self.add(op, all, certain && name.certain);
     }
 
     /// A view is no table, and neither is what is said about it later.

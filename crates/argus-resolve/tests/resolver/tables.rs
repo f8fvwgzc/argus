@@ -858,3 +858,55 @@ fn two_thousand_tables_and_twenty_thousand_facts_are_quick() {
     assert_eq!(res.stats.get(EdgeType::RefersTo, "static"), 2_000);
     assert!(took.as_secs() < 20, "{took:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Graph databases
+// ---------------------------------------------------------------------------
+
+/// One function in `path` whose Cypher reads the label or type `name`.
+fn cypher_reader(r: &mut Repo, path: &str, name: &str) -> String {
+    r.file(path, "shop");
+    let symbol = r.function(path, "find");
+    r.fact(&symbol, fact::DB_READ, name, described::SURE, 4, true);
+    symbol
+}
+
+#[test]
+fn a_label_that_nothing_describes_is_a_table_of_its_own() {
+    let mut r = Repo::new();
+    r.file("db/1.sql", "shop");
+    r.creates("db/1.sql", "users");
+    r.creates("db/1.sql", "user");
+    let find = cypher_reader(&mut r, "src/graph.py", ":User");
+    let res = run(&r);
+    // Never a table of SQL, whatever its name.
+    assert_eq!(read_by(&res, &find), [(table_id(":User"), "inferred")]);
+    let node = node(&res, NodeLabel::DbTable, &table_id(":User"));
+    assert_eq!((node.name.as_str(), node.kind.as_str()), (":User", ""));
+    assert_ne!(table_id(":User"), table_id("user"));
+}
+
+#[test]
+fn a_described_label_or_type_is_the_one_meant() {
+    let mut r = Repo::new();
+    r.file("db/1.sql", "shop");
+    r.creates("db/1.sql", "users");
+    r.file("graph/V1__init.cypher", "shop");
+    r.creates("graph/V1__init.cypher", ":User");
+    r.creates("graph/V1__init.cypher", "[:FOLLOWS]");
+    let find = cypher_reader(&mut r, "src/graph.py", ":User");
+    r.fact(&find, fact::DB_READ, "[:FOLLOWS]", described::SURE, 5, true);
+    // Labels are told apart by case, as the database does.
+    let other = cypher_reader(&mut r, "src/other.py", ":user");
+    let res = run(&r);
+    let graph = "migrations:graph";
+    assert_eq!(
+        read_by(&res, &find),
+        sorted(vec![
+            (table_id_in(graph, ":User"), "static"),
+            (table_id_in(graph, "[:FOLLOWS]"), "static"),
+        ])
+    );
+    assert_eq!(read_by(&res, &other), [(table_id(":user"), "inferred")]);
+    assert_ne!(table_id_in(graph, ":User"), table_id_in(graph, ":user"));
+}

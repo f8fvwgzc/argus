@@ -720,12 +720,16 @@ impl<'a> Sql<'_, 'a> {
         let file = self.file;
         let tree = &file.tree;
         let runs = self.runs;
+        // What the file gives a crate of a graph database to run.
+        let graph = file.names.mentions(super::graph::GRAPH_CRATES);
+        let given = if graph { super::graph::given(file) } else { Vec::new() };
         let mut found = Vec::new();
         for (root, place) in &file.roots {
             let constant = *place == Place::Constant;
+            let is_given = given.binary_search(root).is_ok();
             // Given to a function of the project: read, and never certain.
             let is_run = || called_with(file, *root).is_some_and(is_called_to_run);
-            if *place == Place::Message || !(runs || constant || is_run()) || goes_back(file, *root) {
+            if *place == Place::Message || !(runs || constant || is_given || is_run()) || goes_back(file, *root) {
                 continue;
             }
             let Some(text) = file.strings.of(*root, For::Key) else {
@@ -735,11 +739,22 @@ impl<'a> Sql<'_, 'a> {
             if !may_be_ddl(&marked) {
                 continue;
             }
-            let certain = runs && !tree.get(*root).conditional;
-            let statements: Vec<ddl::Statement> = statements(&marked, 0)
-                .into_iter()
-                .filter(|s| runs || !matches!(s.op, SchemaOp::Unread { .. }))
-                .collect();
+            // `CREATE NODE TABLE` of Kuzu, in a file that names a crate of it.
+            let cypher = match graph {
+                true => super::graph::statements(&marked),
+                false => Vec::new(),
+            };
+            // Cypher is certain where the crate is given it, or a constant holds
+            // it for one, as SQL is in a file that runs SQL.
+            let sure = if cypher.is_empty() { runs } else { constant || is_given };
+            let certain = sure && !tree.get(*root).conditional;
+            let statements: Vec<ddl::Statement> = match cypher.is_empty() {
+                true => statements(&marked, 0)
+                    .into_iter()
+                    .filter(|s| runs || !matches!(s.op, SchemaOp::Unread { .. }))
+                    .collect(),
+                false => cypher,
+            };
             found.push((*root, constant, certain, text, statements));
         }
         // A file that only ever creates holds the schema as it is; one that also
@@ -1069,6 +1084,11 @@ fn unmark(op: &mut SchemaOp, text: &Text) -> bool {
             key(added, &mut fix);
         }
         SchemaOp::DropTable { table } | SchemaOp::Unread { table, .. } => fix(table),
+        SchemaOp::CreateExtension { name, schema } => {
+            fix(name);
+            fix(schema);
+        }
+        SchemaOp::DropExtension { name } => fix(name),
         SchemaOp::View { name, reads } => {
             fix(name);
             reads.iter_mut().for_each(&mut fix);

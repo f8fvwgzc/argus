@@ -1,8 +1,8 @@
 //! Short ways to write sites, and the checks every schema must pass.
 
 use argus_core::schema::{
-    ColumnDef, Database, EnumDef, Key, KeyKind, NoTable, Reference, Schema, SchemaOp, SchemaSite, SchemaSource, Table,
-    TableDef,
+    is_graph_name, ColumnDef, Database, EnumDef, Key, KeyKind, NoTable, Reference, Schema, SchemaOp, SchemaSite,
+    SchemaSource, Table, TableDef,
 };
 use argus_core::{file_id, stable_id, FileRec};
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,11 +151,16 @@ pub fn check(schema: &Schema) {
             "two databases {:?}",
             db.name
         );
-        let empty = db.tables.is_empty() && db.enums.is_empty() && db.unread.is_empty();
+        let empty = db.tables.is_empty() && db.enums.is_empty() && db.unread.is_empty() && db.extensions.is_empty();
         assert!(!empty, "a database of nothing: {:?}", db.name);
         let mut tables = BTreeSet::new();
         for t in &db.tables {
-            assert!(tables.insert(t.name.to_lowercase()), "table twice: {}", t.name);
+            // Labels and relationship types are told apart by their case.
+            let name = match is_graph_name(&t.name) {
+                true => t.name.clone(),
+                false => t.name.to_lowercase(),
+            };
+            assert!(tables.insert(name), "table twice: {}", t.name);
             assert!(!t.name.is_empty());
             let mut columns = BTreeSet::new();
             for c in &t.columns {
@@ -167,7 +172,8 @@ pub fn check(schema: &Schema) {
                 );
             }
             let primary = t.keys.iter().filter(|k| k.kind == KeyKind::Primary).count();
-            assert!(primary < 2, "two primary keys: {}", t.name);
+            // A label of Neo4j can have several node keys.
+            assert!(primary < 2 || is_graph_name(&t.name), "two primary keys: {}", t.name);
             for k in &t.keys {
                 assert_eq!(k.to.is_some(), k.kind == KeyKind::Foreign, "{}: {k:?}", t.name);
             }
@@ -349,6 +355,7 @@ pub fn key(kind: KeyKind, name: &str, over: &[&str]) -> Key {
         columns: over.iter().map(|c| c.to_string()).collect(),
         to: None,
         condition: String::new(),
+        ..Key::default()
     }
 }
 

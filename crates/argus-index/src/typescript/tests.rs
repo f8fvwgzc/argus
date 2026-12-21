@@ -1506,6 +1506,150 @@ async function work(prisma) {
     );
 }
 
+/// Facts of one kind about labels and relationship types, as (owner, key, detail, literal).
+fn graph_facts_of(p: &ParsedFile, kind: &str) -> Vec<(String, String, String, bool)> {
+    let is_graph = |row: &(String, String, String, bool)| argus_core::schema::is_graph_name(&row.1);
+    facts_of(p, kind).into_iter().filter(is_graph).collect()
+}
+
+#[test]
+fn cypher_given_to_a_graph_driver_reads_and_writes_labels() {
+    let src = r#"
+import neo4j from "neo4j-driver";
+const FIND_FRIENDS = "MATCH (p:Person)-[:KNOWS]->(f:Person) RETURN f";
+
+export async function friends(driver, name) {
+  const session = driver.session();
+  await session.run(FIND_FRIENDS, { name });
+  await session.executeRead(tx => tx.run(`MATCH (m:Movie {title: $title}) RETURN m`, { title: name }));
+  await driver.executeQuery("MERGE (a:Account {id: $id})", { id: name });
+}
+
+export async function writes(session, label, id) {
+  await session.executeWrite(tx => tx.run(`CREATE (n:${label} {id: ${id}})-[:OWNS]->(:Document)`));
+  await session.run("SELECT id FROM items");
+  await session.run("Match the users to their accounts");
+  log("MATCH (x:Logged) RETURN x");
+  const unused = "MATCH (y:Unused) RETURN y";
+  await other.find("MATCH (z:Elsewhere) RETURN z");
+}
+"#;
+    let p = parse("svc/graph.ts", src);
+    let sure = argus_core::described::SURE;
+    assert_eq!(
+        graph_facts_of(&p, fact::DB_READ),
+        vec![
+            row("svc.graph.friends", ":Person", sure, true),
+            row("svc.graph.friends", "[:KNOWS]", sure, true),
+            row("svc.graph.friends", ":Movie", sure, true),
+        ]
+    );
+    assert_eq!(
+        graph_facts_of(&p, fact::DB_WRITE),
+        vec![
+            row("svc.graph.friends", ":Account", sure, true),
+            // The label the program puts in is none that is known.
+            row("svc.graph.writes", "[:OWNS]", sure, true),
+            row("svc.graph.writes", ":Document", sure, true),
+        ]
+    );
+    // SQL stays SQL, whoever runs it.
+    let sql: Vec<String> = facts_of(&p, fact::DB_READ).into_iter().map(|r| r.1).collect();
+    assert!(sql.contains(&"items".to_string()), "{sql:?}");
+}
+
+#[test]
+fn cypher_counts_only_in_a_file_that_uses_a_graph_driver() {
+    let src = r#"
+export async function find(session, conn) {
+  await session.run("MATCH (u:User) RETURN u");
+  await conn.query("MATCH (u:User) RETURN u");
+}
+"#;
+    let p = parse("svc/plain.ts", src);
+    assert_eq!(graph_facts_of(&p, fact::DB_READ), vec![]);
+    // Kuzu and FalkorDB, also through `require`: their own methods only.
+    let src = r#"
+const kuzu = require("kuzu");
+const { FalkorDB } = require("falkordb");
+async function load(conn, graph) {
+  await conn.query("MATCH (u:User)-[:LIKES]->(m:Movie) RETURN m.title");
+  await graph.roQuery("MATCH (a:Account) RETURN a");
+  await conn.run("MATCH (n:Note) RETURN n");
+}
+"#;
+    let p = parse("svc/kuzu.js", src);
+    let sure = argus_core::described::SURE;
+    assert_eq!(
+        graph_facts_of(&p, fact::DB_READ),
+        vec![
+            row("svc.kuzu.load", ":User", sure, true),
+            row("svc.kuzu.load", "[:LIKES]", sure, true),
+            row("svc.kuzu.load", ":Movie", sure, true),
+            row("svc.kuzu.load", ":Account", sure, true),
+        ]
+    );
+}
+
+#[test]
+fn a_label_put_in_between_backticks_is_none_and_wrappers_of_the_driver_count() {
+    // Programs keep a label they put in whole with backticks: no table is
+    // named after what stands for it.
+    let src = r#"
+import neo4j from "neo4j-driver";
+export async function tagged(session, label, kind) {
+  await session.run(`MATCH (n:\`${label}\`) RETURN n`);
+  await session.run(`MATCH (n:\`Tag ${kind}\`)-[:\`${kind}\`]->(i:Item) RETURN i`);
+  await session.run(`MATCH (n:Tag_${kind}) RETURN n`);
+}
+"#;
+    let p = parse("svc/tags.ts", src);
+    let sure = argus_core::described::SURE;
+    assert_eq!(
+        graph_facts_of(&p, fact::DB_READ),
+        vec![row("svc.tags.tagged", ":Item", sure, true)]
+    );
+    // The `Neo4jService` of NestJS, and LadybugDB, which takes Kuzu's methods.
+    let src = r#"
+import { Injectable } from "@nestjs/common";
+import { Neo4jService } from "nest-neo4j";
+@Injectable()
+export class People {
+  constructor(private readonly neo4j: Neo4jService) {}
+  async find(name: string) {
+    return this.neo4j.read("MATCH (p:Person {name: $name}) RETURN p", { name });
+  }
+  async add(name: string) {
+    await this.neo4j.write("CREATE (p:Person {name: $name})", { name });
+    await this.neo4j.read("Read the people of the account");
+  }
+}
+"#;
+    let p = parse("svc/people.ts", src);
+    assert_eq!(
+        graph_facts_of(&p, fact::DB_READ),
+        vec![row("svc.people.People.find", ":Person", sure, true)]
+    );
+    assert_eq!(
+        graph_facts_of(&p, fact::DB_WRITE),
+        vec![row("svc.people.People.add", ":Person", sure, true)]
+    );
+    let src = r#"
+import lbug from "@ladybugdb/core";
+export async function load(conn) {
+  await conn.query("MATCH (d:Document)-[:CITES]->(e:Document) RETURN e");
+}
+"#;
+    let p = parse("svc/docs.ts", src);
+    assert_eq!(
+        graph_facts_of(&p, fact::DB_READ),
+        vec![
+            row("svc.docs.load", ":Document", sure, true),
+            row("svc.docs.load", "[:CITES]", sure, true),
+        ]
+    );
+}
+
 #[test]
 fn orm_models_map_their_table() {
     let src = r#"

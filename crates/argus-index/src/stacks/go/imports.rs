@@ -29,6 +29,11 @@ pub(super) enum Library {
     Amqp,
     /// Runs migrations written in Go.
     Migrations,
+    /// The driver of Neo4j, which takes Cypher (also of Memgraph).
+    Neo4j,
+    /// Kuzu, a graph database in the program, which takes Cypher too; also
+    /// LadybugDB, which grew out of it.
+    Kuzu,
     Fmt,
     Strings,
     /// Any other package of the standard library.
@@ -72,6 +77,12 @@ const KNOWN: &[(&str, &str, Library)] = &[
     ("github.com/rabbitmq/amqp091-go", "amqp091", Library::Amqp),
     ("github.com/pressly/goose", "", Library::Migrations),
     ("github.com/go-gormigrate/gormigrate", "", Library::Migrations),
+    ("github.com/neo4j/neo4j-go-driver/v6/neo4j", "", Library::Neo4j),
+    ("github.com/neo4j/neo4j-go-driver/v5/neo4j", "", Library::Neo4j),
+    ("github.com/neo4j/neo4j-go-driver/v4/neo4j", "", Library::Neo4j),
+    ("github.com/neo4j/neo4j-go-driver/neo4j", "", Library::Neo4j),
+    ("github.com/kuzudb/go-kuzu", "kuzu", Library::Kuzu),
+    ("github.com/ladybugdb/go-ladybug", "lbug", Library::Kuzu),
     ("fmt", "", Library::Fmt),
     ("strings", "", Library::Strings),
 ];
@@ -209,6 +220,15 @@ mod tests {
     fn a_path_is_known_with_any_version_and_any_case() {
         for (path, library, name) in [
             ("github.com/go-chi/chi/v5", Library::Chi, "chi"),
+            ("github.com/neo4j/neo4j-go-driver/v5/neo4j", Library::Neo4j, "neo4j"),
+            (
+                "github.com/neo4j/neo4j-go-driver/v5/neo4j/dbtype",
+                Library::Other,
+                "dbtype",
+            ),
+            ("github.com/kuzudb/go-kuzu", Library::Kuzu, "kuzu"),
+            ("github.com/neo4j/neo4j-go-driver/v6/neo4j", Library::Neo4j, "neo4j"),
+            ("github.com/LadybugDB/go-ladybug", Library::Kuzu, "lbug"),
             ("github.com/go-chi/chi", Library::Chi, "chi"),
             ("github.com/go-chi/chi/v5/middleware", Library::Other, "middleware"),
             ("github.com/go-chi/chim", Library::Other, "chim"),

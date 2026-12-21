@@ -141,6 +141,10 @@ pub(super) struct Words {
     pub rest_ease: bool,
     /// Changes of rows are saved.
     pub saves: bool,
+    /// The driver of Neo4j.
+    pub neo4j: bool,
+    /// Neo4jClient, whose queries are made of clauses.
+    pub neo4j_client: bool,
 }
 
 impl Words {
@@ -155,6 +159,8 @@ impl Words {
             service_bus: any(&["ServiceBus"]),
             rest_ease: any(&["RestEase"]),
             saves: any(&["SaveChanges"]),
+            neo4j: any(&["Neo4j.Driver"]),
+            neo4j_client: any(&["Neo4jClient"]),
         }
     }
 }
@@ -320,7 +326,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         if chain.links.is_empty() {
             return;
         }
-        if self.builder_chain(&chain) {
+        if self.builder_chain(&chain) || self.graph_chain(&chain) {
             return;
         }
         let ran = self.sql_chain(&chain);

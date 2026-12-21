@@ -889,7 +889,10 @@ impl<'t, 'a> Reader<'t, 'a> {
         }
         let found = match self.typeorm_operation(link) {
             Some(found) => found,
-            None => match self.sequelize_operation(link) {
+            None => match self
+                .sequelize_operation(link)
+                .or_else(|| self.extension_operation(link))
+            {
                 Some(found) => found,
                 None => return false,
             },
@@ -903,6 +906,37 @@ impl<'t, 'a> Reader<'t, 'a> {
             );
         }
         true
+    }
+
+    /// node-pg-migrate's `pgm.createExtension("vector", { schema: "extensions" })`,
+    /// also with a list of names, and `pgm.dropExtension("vector")`, which neither
+    /// TypeORM nor Sequelize has. `None` for any other operation.
+    fn extension_operation(&self, link: &Link<'t, 'a>) -> Option<Vec<(SchemaOp, bool)>> {
+        let creates = match link.name {
+            "createExtension" | "addExtension" => true,
+            "dropExtension" => false,
+            _ => return None,
+        };
+        let names = match self.items(*link.args.first()?) {
+            Some((items, _)) => items,
+            None => vec![link.args[0]],
+        };
+        let schema = link.args.get(1).and_then(|o| self.prop(*o, "schema"));
+        let schema = schema.and_then(|s| self.plain(s)).unwrap_or_default();
+        let found = names.into_iter().map(|name| {
+            let name = self
+                .plain(name)
+                .filter(|n| !n.is_empty() && !n.contains(char::is_whitespace));
+            match name {
+                Some(name) if creates => {
+                    let schema = schema.clone();
+                    (SchemaOp::CreateExtension { name, schema }, true)
+                }
+                Some(name) => (SchemaOp::DropExtension { name }, true),
+                None => (not_read("", link.name), false),
+            }
+        });
+        Some(found.collect())
     }
 
     /// The table an argument names: a string, or what `getTable("orders")` gave.

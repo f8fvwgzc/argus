@@ -20,6 +20,7 @@ use argus_core::{
 use given::Given;
 use routers::Routers;
 use scope::{bindings_of, is_builtin, method_names, Bindings};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use strings::{dotted, text_of};
 use tree_sitter::{Node, Parser};
@@ -46,8 +47,13 @@ struct Ctx<'a> {
     sql_seen: HashSet<usize>,
     /// Strings that something in this file runs as SQL, by node id.
     running: HashMap<usize, By>,
+    /// Strings that something in this file runs as Cypher, by node id: found
+    /// once a string of Cypher needs it ([`sql::cypher_runner`]).
+    cypher_running: OnceCell<HashMap<usize, By>>,
     /// Whether the file imports a package that sends SQL to a database.
     imports_database: bool,
+    /// Whether the file imports a package that sends Cypher to a graph database.
+    imports_graph: bool,
     /// What the names of the file are given, once somebody has asked for one.
     given: Option<Given>,
     /// Nodes that may still be read to find the classes of objects.
@@ -122,7 +128,9 @@ pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Re
         decorator_calls: HashSet::new(),
         sql_seen: HashSet::new(),
         running: who_runs(root, src, &is_called_to_run),
+        cypher_running: OnceCell::new(),
         imports_database: false,
+        imports_graph: false,
         given: None,
         nodes_left: objects::MOST_NODES,
         changed_rows: HashSet::new(),
@@ -641,6 +649,7 @@ impl Ctx<'_> {
                 }
                 "import_statement" | "import_from_statement" => {
                     self.imports_database |= sql::is_of_database(n, self.src);
+                    self.imports_graph |= sql::imports_one_of(n, self.src, sql::GRAPH_LIBRARIES);
                     is_web |= routers::is_web(n, self.src);
                 }
                 "call" if routers::is_about_routers(n, self.src) => of_routers.push(n),
@@ -978,6 +987,8 @@ fn inherits(def: Node, ctx: &mut Ctx, class_id: &str) {
     }
 }
 
+#[cfg(test)]
+mod graph_tests;
 #[cfg(test)]
 mod router_tests;
 #[cfg(test)]

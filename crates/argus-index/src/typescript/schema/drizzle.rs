@@ -932,9 +932,20 @@ impl<'t, 'a> Reader<'t, 'a> {
         for link in &chain.links[1..] {
             let arg = link.args.first().copied();
             match link.name {
-                "on" | "onOnly" => k.columns = columns(&link.args),
+                "on" | "onOnly" => {
+                    k.columns = columns(&link.args);
+                    k.ops = self.index_ops(&link.args);
+                }
                 // `.using("gin", t.tags)`, and `.using(sql`...`)` of old versions
-                "using" if link.args.len() > 1 => k.columns = columns(&link.args[1..]),
+                "using" if link.args.len() > 1 => {
+                    k.columns = columns(&link.args[1..]);
+                    k.ops = self.index_ops(&link.args[1..]);
+                    k.method = self.index_method(link.args[0]);
+                }
+                // MySQL's `.on(t.name).using("hash")`
+                "using" => k.method = arg.map(|a| self.index_method(a)).unwrap_or_default(),
+                // `.with({ m: 16, ef_construction: 64 })`
+                "with" => k.options = arg.map(|a| self.index_options(a)).unwrap_or_default(),
                 "where" => {
                     let condition = arg.and_then(|c| self.drizzle_sql(c, Some(around)));
                     k.condition = condition.or_else(|| arg.map(|c| self.source(c))).unwrap_or_default();
@@ -948,6 +959,79 @@ impl<'t, 'a> Reader<'t, 'a> {
             }
         }
         Some(k)
+    }
+
+    /// How an index is kept, `"hnsw"` in small letters; "" for what is not one
+    /// plain word, such as the `sql` template of old versions.
+    fn index_method(&self, node: Node<'t>) -> String {
+        let method = self
+            .plain(node)
+            .filter(|m| !m.is_empty() && !m.contains(char::is_whitespace));
+        method.unwrap_or_default().to_lowercase()
+    }
+
+    /// The operator class of each column of an index, "" for one without:
+    /// `t.embedding.op("vector_cosine_ops")`. Empty when no column has one.
+    fn index_ops(&self, nodes: &[Node<'t>]) -> Vec<String> {
+        let one = |node: &Node<'t>| {
+            let chain = self.chain(*node);
+            let op = chain.and_then(|chain| {
+                let link = chain.links.into_iter().find(|link| link.name == "op")?;
+                self.plain(*link.args.first()?)
+            });
+            op.unwrap_or_default()
+        };
+        let ops: Vec<String> = nodes.iter().map(one).collect();
+        match ops.iter().all(String::is_empty) {
+            true => Vec::new(),
+            false => ops,
+        }
+    }
+
+    /// The settings of an index as `name = value` with ", " between, of the
+    /// object `{ m: 16, ef_construction: 64 }`. What is not written as such is
+    /// left out.
+    fn index_options(&self, node: Node<'t>) -> String {
+        let mut settings: Vec<(String, Option<String>)> = Vec::new();
+        self.settings(node, &mut settings, 0);
+        let written = settings
+            .into_iter()
+            .filter_map(|(name, value)| Some(format!("{name} = {}", value?)));
+        written.collect::<Vec<_>>().join(", ")
+    }
+
+    /// The entries of an object of settings in the order JavaScript keeps them,
+    /// with what `...base` spreads in; `None` for a value that is not written.
+    fn settings(&self, node: Node<'t>, out: &mut Vec<(String, Option<String>)>, depth: usize) {
+        let object = self.value(node);
+        if object.kind() != "object" || depth > 4 {
+            // What it spreads in may write over each setting before it.
+            out.iter_mut().for_each(|(_, value)| *value = None);
+            return;
+        }
+        let mut c = object.walk();
+        for member in object.named_children(&mut c) {
+            if member.kind() == "spread_element" {
+                if let Some(spread) = member.named_child(0) {
+                    self.settings(spread, out, depth + 1);
+                }
+                continue;
+            }
+            let name = member_name(member.child_by_field_name("key"), self.src);
+            let Some((name, value)) = name.zip(member.child_by_field_name("value")) else {
+                continue;
+            };
+            let value = self.value(value);
+            let written = match value.kind() {
+                "number" | "true" | "false" => Some(self.source(value)),
+                _ => self.plain(value),
+            };
+            // A name written again keeps its place and takes the new value.
+            match out.iter_mut().find(|(known, _)| *known == name) {
+                Some(entry) => entry.1 = written,
+                None => out.push((name, written)),
+            }
+        }
     }
 
     fn foreign_column(&self, node: Node<'t>, around: Around) -> Option<Reference> {

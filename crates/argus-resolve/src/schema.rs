@@ -78,7 +78,8 @@ pub(crate) fn schema_of(files: &[FileRec], sites: &[SchemaSite], shared: &HashSe
         // A class may have given a table its name after the replay sorted them.
         database.tables.sort_by_cached_key(|t| t.name.to_lowercase());
     }
-    databases.retain(|d| !(d.tables.is_empty() && d.enums.is_empty() && d.unread.is_empty()));
+    databases
+        .retain(|d| !(d.tables.is_empty() && d.enums.is_empty() && d.unread.is_empty() && d.extensions.is_empty()));
     databases.sort_by(|a, b| (a.source, &a.name).cmp(&(b.source, &b.name)));
     Schema { databases }
 }
@@ -324,7 +325,7 @@ fn databases_of<'a>(
 }
 
 fn included<'a>(classes: &Classes<'a>, def: &'a TableDef, site: &'a SchemaSite) -> Included {
-    classes.included(&def.type_name, &def.includes, &site.file_path)
+    classes.included(def, &site.file_path)
 }
 
 // ---------------------------------------------------------------------------

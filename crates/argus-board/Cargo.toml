@@ -16,8 +16,8 @@ libc = "0.2"
 argus-core = { path = "../argus-core" }
 argus-store = { path = "../argus-store" }
 argus-projects = { path = "../argus-projects" }
-argus-providers = { version = "0.3.1", path = "../argus-providers" }
-argus-memory = { version = "0.3.1", path = "../argus-memory" }
+argus-providers = { version = "0.3.2", path = "../argus-providers" }
+argus-memory = { version = "0.3.2", path = "../argus-memory" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

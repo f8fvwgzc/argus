@@ -1,13 +1,21 @@
 //! SQL in the strings of a Python file: which tables it names, also where the
 //! name is put in (`f"UPDATE {table('books')} SET ..."`), and how sure it is
 //! that the statement runs.
+//!
+//! A string of Cypher is no SQL: it names the labels and relationship types of
+//! a graph database ([`crate::cypher`]), and only where a call runs it.
 
 use super::given::{Given, Reader};
 use super::strings::{filled_text_of, filled_with, text_of, Text};
 use super::{lines, text, Ctx, Scope};
+use crate::cypher::cypher_uses;
 use crate::facts::{self, Piece};
-use crate::run::{is_only_data, By};
+use crate::run::{is_only_data, who_runs_cypher, By};
+use crate::sites::as_cypher;
+use crate::stacks::is_called_to_run;
 use argus_core::{described, fact};
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use tree_sitter::Node;
 
 /// Packages that send SQL to a database. In a file that imports one of them a
@@ -52,11 +60,48 @@ const LIBRARIES: &[&str] = &[
     "trino",
 ];
 
+/// Packages that send Cypher to a graph database (Neo4j, Memgraph, Kuzu,
+/// LadybugDB, FalkorDB). In a file that imports one of them a method called
+/// `run` is that of a session, a transaction or a graph.
+pub(super) const GRAPH_LIBRARIES: &[&str] = &[
+    "falkordb",
+    "gqlalchemy",
+    "kuzu",
+    "ladybug",
+    "langchain_community.graphs",
+    "langchain_neo4j",
+    "mgclient",
+    "neo4j",
+    "neo4j_graphrag",
+    "neomodel",
+    "py2neo",
+    "real_ladybug",
+];
+
+/// The methods that run the Cypher they are given first: `session.run`,
+/// `driver.execute_query`, `db.cypher_query` of neomodel, `execute_and_fetch`
+/// of gqlalchemy, `graph.query` and `ro_query` of FalkorDB and LangChain.
+const RUNS_CYPHER: &[&str] = &[
+    "cypher_query",
+    "execute",
+    "execute_and_fetch",
+    "execute_query",
+    "query",
+    "ro_query",
+    "run",
+];
+
 /// Whether an import brings in a package that sends SQL to a database.
 pub(super) fn is_of_database(import: Node, src: &[u8]) -> bool {
+    imports_one_of(import, src, LIBRARIES)
+}
+
+/// Whether an import brings in one of `libraries`, or something of one:
+/// [`GRAPH_LIBRARIES`] for the packages of graph databases.
+pub(super) fn imports_one_of(import: Node, src: &[u8], libraries: &[&str]) -> bool {
     let of = import.child_by_field_name("module_name").map_or("", |m| text(m, src));
     let is_library = |name: &str| {
-        let mut libraries = LIBRARIES.iter().filter_map(|l| name.strip_prefix(l));
+        let mut libraries = libraries.iter().filter_map(|l| name.strip_prefix(l));
         libraries.any(|rest| rest.is_empty() || rest.starts_with('.'))
     };
     let mut c = import.walk();
@@ -105,7 +150,9 @@ pub(super) fn text_facts(node: Node, ctx: &mut Ctx, scope: &Scope) {
         let name = text(constant, ctx.src);
         let held = ctx.reader(node).held(name, constant.start_byte());
         let filled = held.and_then(|held| filled_with(held, node, ctx.src));
-        if let Some(text) = filled.filter(|filled| may_be_sql(&filled.pieces)) {
+        if let (Some(held), Some(cypher)) = (held, filled.as_ref().and_then(|f| as_cypher(&f.pieces))) {
+            held_cypher_facts(&cypher, held, node, ctx, scope);
+        } else if let Some(text) = filled.filter(|filled| may_be_sql(&filled.pieces)) {
             add_tables(&text, node, None, ctx, scope);
         }
     }
@@ -114,13 +161,109 @@ pub(super) fn text_facts(node: Node, ctx: &mut Ctx, scope: &Scope) {
 /// Facts from SQL that a constant of the module holds and that `argument` hands
 /// on. Reached through a variable, so nothing of it is taken as written here.
 pub(super) fn constant_facts(argument: Node, name: &str, ctx: &mut Ctx, scope: &Scope) {
-    if !ctx.module.string(name).is_some_and(|p| may_be_sql(p)) {
+    let Some(pieces) = ctx.module.string(name) else {
+        return;
+    };
+    let cypher = as_cypher(pieces);
+    if !may_be_sql(pieces) && cypher.is_none() {
         return;
     }
-    let held = ctx.reader(argument).held(name, 0);
-    if let Some(text) = held.and_then(|held| filled_text_of(held, ctx.src)) {
+    let Some(held) = ctx.reader(argument).held(name, 0) else {
+        return;
+    };
+    if let Some(cypher) = cypher {
+        held_cypher_facts(&cypher, held, argument, ctx, scope);
+    } else if let Some(text) = filled_text_of(held, ctx.src) {
         add_tables(&text, argument, None, ctx, scope);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Cypher
+// ---------------------------------------------------------------------------
+
+/// Who runs a text of Cypher, made of the strings `nodes`, where `by` runs it as
+/// SQL: the same, except that of the methods named with a word that many things
+/// have only `run` runs Cypher (`session.run`, `tx.run`), and `cache.get(...)` or
+/// `st.text(...)` does not. Which texts run as Cypher is found out once, for the
+/// first text that needs it, in `found`.
+pub(super) fn cypher_runner(
+    found: &OnceCell<HashMap<usize, By>>,
+    root: Node,
+    src: &[u8],
+    nodes: &[usize],
+    by: Option<By>,
+) -> Option<By> {
+    if by != Some(By::Word) {
+        return by;
+    }
+    let running = found.get_or_init(|| who_runs_cypher(root, src, &is_called_to_run));
+    nodes.iter().filter_map(|n| running.get(n)).min().copied()
+}
+
+/// [`cypher_runner`] in the walk of the file, with any node of its tree.
+fn cypher_by(nodes: &[usize], by: Option<By>, node: Node, ctx: &Ctx) -> Option<By> {
+    let mut root = node;
+    while let Some(around) = root.parent() {
+        root = around;
+    }
+    cypher_runner(&ctx.cypher_running, root, ctx.src, nodes, by)
+}
+
+/// How sure the uses of Cypher that `by` runs are, as the detail and the
+/// `literal` of their facts. `None` when nothing is seen to run it: then it gives
+/// nothing.
+fn cypher_sureness(by: Option<By>, ctx: &Ctx) -> Option<(&'static str, bool)> {
+    match by? {
+        // `session.run(...)` in a file of a driver, `driver.execute_query(...)`.
+        By::Library => Some((described::SURE, true)),
+        By::Word if ctx.imports_graph => Some((described::SURE, true)),
+        // `self.graph.run(...)` where another file has the driver.
+        By::Word => Some((described::SURE, false)),
+        // A function of the project that is called like one that runs it.
+        By::Project => Some((described::COUNTS, false)),
+    }
+}
+
+/// A fact for each label and relationship type that the Cypher at `at` reads or
+/// writes, on `owner`.
+fn graph_facts(cypher: &str, owner: &str, at: (i64, i64), sureness: (&str, bool), ctx: &mut Ctx) {
+    let (detail, literal) = sureness;
+    for (name, write) in cypher_uses(cypher) {
+        let kind = if write { fact::DB_WRITE } else { fact::DB_READ };
+        ctx.fact(owner, kind, &name, detail, at, literal);
+    }
+}
+
+/// Facts from Cypher that a constant holds (`held`) and that `given` hands to a
+/// call: `session.run(FIND_USER)`, `session.run(QUERY.format(...))`. They count
+/// when the call is one that runs Cypher and the text of the constant runs.
+/// Reached through a name, so nothing of it is taken as written here.
+fn held_cypher_facts(cypher: &str, held: Node, given: Node, ctx: &mut Ctx, scope: &Scope) {
+    if !is_given_to_run(given, ctx.src) {
+        return;
+    }
+    let Some(held) = filled_text_of(held, ctx.src) else {
+        return;
+    };
+    let by = held.nodes.iter().filter_map(|n| ctx.running.get(n)).min().copied();
+    let by = cypher_by(&held.nodes, by, given, ctx);
+    if let Some((detail, _)) = cypher_sureness(by, ctx) {
+        graph_facts(cypher, scope.owner_id, lines(given), (detail, false), ctx);
+    }
+}
+
+/// Whether `argument` is given to a method that runs the Cypher it gets.
+fn is_given_to_run(argument: Node, src: &[u8]) -> bool {
+    let mut call = argument.parent();
+    while let Some(around) = call.filter(|c| matches!(c.kind(), "argument_list" | "keyword_argument")) {
+        call = around.parent();
+    }
+    let method = call
+        .filter(|c| c.kind() == "call")
+        .and_then(|c| c.child_by_field_name("function"))
+        .and_then(|f| f.child_by_field_name("attribute"));
+    method.is_some_and(|m| RUNS_CYPHER.contains(&text(m, src)))
 }
 
 fn may_be_sql(pieces: &[Piece]) -> bool {
@@ -153,6 +296,13 @@ pub(super) fn is_format(call: Node, src: &[u8]) -> bool {
 /// who runs it, as far as that is seen.
 fn add_tables(text: &Text, node: Node, by: Option<By>, ctx: &mut Ctx, scope: &Scope) {
     let at = lines(node);
+    if let Some(cypher) = as_cypher(&text.pieces) {
+        let by = cypher_by(&text.nodes, by, node, ctx);
+        if let Some(sureness) = cypher_sureness(by, ctx) {
+            graph_facts(&cypher, scope.owner_id, at, sureness, ctx);
+        }
+        return;
+    }
     let is_of_library = match by {
         Some(By::Library) => true,
         Some(By::Word) => ctx.imports_database,

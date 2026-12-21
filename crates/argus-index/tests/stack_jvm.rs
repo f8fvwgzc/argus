@@ -111,6 +111,9 @@ fn schema_of(path: &str, src: &str) -> Vec<String> {
                 if !t.includes.is_empty() {
                     line.push_str(&format!(" with {}", t.includes.join(", ")));
                 }
+                if !t.comment.is_empty() {
+                    line.push_str(&format!(" -- {}", t.comment));
+                }
                 out.push(line);
                 (t.columns.clone(), t.keys.clone())
             }
@@ -2260,6 +2263,870 @@ class A {
     ] {
         same!(java(src), NOTHING);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Neo4j
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nodes_of_spring_data_neo4j_are_labels() {
+    let src = r#"
+package shop;
+
+import org.springframework.data.annotation.Version;
+import org.springframework.data.neo4j.core.schema.*;
+import org.springframework.data.neo4j.core.support.UUIDStringGenerator;
+import java.util.*;
+
+@Node
+public class Person {
+    @Id @GeneratedValue private Long id;
+    @Property("full_name") private String name;
+    private Integer born;
+    private int rank;
+    @Version private Long version;
+    private static final String KIND = "x";
+    private transient String cache;
+    @Transient private String shown;
+    private Genre genre;
+    private Address address;
+    private List<String> nicknames;
+    private Map<String, Object> extra;
+    @DynamicLabels private List<String> labels;
+    @CompositeProperty private Map<String, String> settings;
+
+    @Relationship(type = "ACTED_IN", direction = Relationship.Direction.OUTGOING)
+    private List<Movie> movies = new ArrayList<>();
+
+    @Relationship("FOLLOWS")
+    private Set<Person> follows;
+
+    @Relationship(type = "REVIEWED", direction = Relationship.Direction.INCOMING)
+    private Critic critic;
+
+    @Relationship(type = "LIVES_IN")
+    private City city;
+
+    @Relationship
+    private Movie unnamed;
+
+    private Movie favourite;
+    private List<Movie> seen;
+}
+
+@Node("Film")
+class Movie {
+    @Id private String title;
+
+    @Relationship(type = "ACTED_IN", direction = Relationship.Direction.INCOMING)
+    private List<Roles> actors;
+}
+
+@RelationshipProperties
+class Roles {
+    @RelationshipId private Long id;
+    private List<String> roles;
+    @TargetNode private Person person;
+}
+
+@Node(labels = {"Critic", "Reviewer"})
+class Critic {
+    @Id @GeneratedValue(UUIDStringGenerator.class) private String id;
+}
+
+@Node(primaryLabel = "Studio", labels = {"Company"})
+class Studio { @Id String name; }
+
+enum Genre { DRAMA }
+"#;
+    same!(
+        java_schema(src),
+        "
+        table :Person of Person -- id is the id Neo4j gives each node (elementId or id), not a property
+          full_name String .name
+          born Integer
+          rank int not null
+          version Long
+          genre Genre
+          address? Address
+          nicknames List<String>
+        table [:ACTED_IN]
+          foreign () start :Person -> :Person()
+          foreign () end :Film -> :Film()
+        table [:FOLLOWS]
+          foreign () start :Person -> :Person()
+          foreign () end :Person -> :Person()
+        table [:REVIEWED]
+          foreign () start :Critic -> :Critic()
+          foreign () end :Person -> :Person()
+        table [:LIVES_IN] with City
+          foreign () start :Person -> :Person()
+          foreign? () end :City -> class City()
+        unread: the properties settings keeps are named when the program runs
+        table :Film of Movie
+          title String not null
+          primary (title)
+        table [:ACTED_IN]
+          roles List<String>
+          foreign () start :Person -> :Person()
+          foreign () end :Film -> :Film()
+        mixin Roles
+          roles List<String>
+          foreign () end :Person -> :Person()
+        table :Critic of Critic
+          id String not null generated
+          primary (id)
+        table :Reviewer
+          id String not null generated
+        table :Studio of Studio
+          name String not null
+          primary (name)
+        table :Company
+          name String not null
+        "
+    );
+    same!(
+        java(src),
+        "
+        Person table_model :Person
+        Movie table_model :Film
+        Critic table_model :Critic
+        Studio table_model :Studio
+        "
+    );
+}
+
+#[test]
+fn nodes_of_spring_data_neo4j_in_kotlin() {
+    let src = r#"
+package shop
+
+import org.springframework.data.neo4j.core.schema.GeneratedValue
+import org.springframework.data.neo4j.core.schema.Id
+import org.springframework.data.neo4j.core.schema.Node
+import org.springframework.data.neo4j.core.schema.Property
+import org.springframework.data.neo4j.core.schema.Relationship
+import org.springframework.data.neo4j.core.schema.Relationship.Direction.INCOMING
+
+@Node("Person")
+data class PersonEntity(
+    @Id @GeneratedValue val id: String? = null,
+    @Property("name") val fullName: String,
+    val born: Int,
+    val nickname: String?,
+    @Relationship(type = "DIRECTED", direction = INCOMING) val directed: List<Movie> = emptyList(),
+) {
+    @Transient var shown: String = ""
+    var note = ""
+}
+"#;
+    same!(
+        kotlin_schema(src),
+        "
+        table :Person of PersonEntity -- id is the id Neo4j gives each node (elementId or id), not a property
+          name String .fullName
+          born Int not null
+          nickname String
+          note String
+        table [:DIRECTED] with Movie
+          foreign? () start :Movie -> class Movie()
+          foreign () end :Person -> :Person()
+        "
+    );
+    same!(kotlin(src), "PersonEntity table_model :Person");
+}
+
+#[test]
+fn classes_of_neo4j_ogm() {
+    let src = r#"
+package shop;
+
+import org.neo4j.ogm.annotation.*;
+import org.neo4j.ogm.id.UuidStrategy;
+import java.util.Set;
+
+@NodeEntity(label = "Actor")
+public class Actor {
+    @Id @GeneratedValue private Long id;
+    @Property(name = "full_name") @Index(unique = true) private String name;
+    @Index @Required private String city;
+    @Relationship(type = "ACTED_IN") private Set<Role> roles;
+    @Relationship(type = "KNOWS", direction = Relationship.UNDIRECTED) private Set<Actor> friends;
+    @Labels private Set<String> labels;
+}
+
+@NodeEntity
+class Movie {
+    @Id @GeneratedValue(strategy = UuidStrategy.class) private String uuid;
+    private String title;
+}
+
+@RelationshipEntity(type = "ACTED_IN")
+class Role {
+    @Id @GeneratedValue private Long id;
+    private String part;
+    @StartNode private Actor actor;
+    @EndNode private Movie movie;
+}
+"#;
+    same!(
+        java_schema(src),
+        "
+        table :Actor of Actor -- id is the id Neo4j gives each node (elementId or id), not a property
+          full_name String .name
+          city String not null
+          unique (full_name)
+          index (city)
+        table [:KNOWS]
+        table :Movie of Movie
+          uuid String not null generated
+          title String
+          primary (uuid)
+        table [:ACTED_IN] of Role -- id is the id Neo4j gives each relationship (elementId or id), not a property
+          part String
+          foreign () start :Actor -> :Actor()
+          foreign () end :Movie -> :Movie()
+        "
+    );
+    same!(
+        java(src),
+        "
+        Actor table_model :Actor
+        Movie table_model :Movie
+        Role table_model [:ACTED_IN]
+        "
+    );
+}
+
+#[test]
+fn a_repository_of_neo4j_reads_and_writes_the_label_of_its_class() {
+    let src = r#"
+package shop;
+
+import org.springframework.data.neo4j.repository.Neo4jRepository;
+import org.springframework.data.neo4j.repository.query.Query;
+import org.springframework.data.repository.query.Param;
+
+public interface PersonRepository extends Neo4jRepository<Person, Long> {
+    List<Person> findByName(String name);
+    void deleteByBorn(int born);
+
+    @Query("MATCH (p:Person)-[:ACTED_IN]->(m:Movie {title: $title}) RETURN p")
+    List<Person> actorsOf(@Param("title") String title);
+
+    @Query("MATCH (p:Person {name: $name}) DETACH DELETE p")
+    void forget(String name);
+
+    @Query("MATCH (n:#{literal(#label)}) RETURN n")
+    List<Person> byLabel(String label);
+
+    @Query(Queries.BIG)
+    List<Person> big();
+}
+"#;
+    same!(
+        java(src),
+        "
+        PersonRepository db_read -> Person
+        PersonRepository db_write -> Person
+        findByName db_read -> Person
+        deleteByBorn db_write -> Person
+        actorsOf db_read sure_if_described :Person
+        actorsOf db_read sure_if_described [:ACTED_IN]
+        actorsOf db_read sure_if_described :Movie
+        forget db_write sure_if_described :Person
+        byLabel db_read -> Person ?
+        big db_read -> Person ?
+        "
+    );
+    // Spring Data's own interfaces, in a file that names Neo4j's query.
+    let src = r#"
+import org.springframework.data.repository.reactive.ReactiveCrudRepository
+import org.springframework.data.neo4j.repository.query.Query
+
+interface Movies : ReactiveCrudRepository<Movie, String> {
+    @Query("MATCH (m:Movie) WHERE m.title CONTAINS \$part RETURN m")
+    fun search(part: String): Flux<Movie>
+}
+"#;
+    same!(
+        kotlin(src),
+        "
+        Movies db_read -> Movie
+        Movies db_write -> Movie
+        search db_read sure_if_described :Movie
+        "
+    );
+}
+
+#[test]
+fn repositories_of_other_stores_and_jpa_stay_as_they_are() {
+    // MongoDB and Redis keep no tables.
+    for src in [
+        r#"
+import org.springframework.data.mongodb.repository.MongoRepository;
+import org.springframework.data.mongodb.repository.Query;
+interface A extends MongoRepository<Order, String> { @Query("{ 'name': ?0 }") Order findByName(String name); }"#,
+        r#"
+import org.springframework.data.repository.CrudRepository;
+import org.springframework.data.redis.core.RedisHash;
+interface A extends CrudRepository<Order, String> { Order findByName(String name); }"#,
+    ] {
+        same!(java(src), NOTHING);
+    }
+    // SQL of JPA is still SQL.
+    let src = r#"
+import org.springframework.data.jpa.repository.*;
+interface Orders extends JpaRepository<Order, Long> {
+    @Query(value = "SELECT * FROM orders WHERE state = 'x'", nativeQuery = true) List<Order> open();
+    @Query("MATCH (o:Order) RETURN o") List<Order> odd();
+}
+"#;
+    same!(
+        java(src),
+        "
+        Orders db_read -> Order
+        Orders db_write -> Order
+        open db_read orders
+        "
+    );
+}
+
+#[test]
+fn cypher_given_to_the_driver() {
+    let src = r#"
+package shop;
+
+import org.neo4j.driver.*;
+import java.util.Map;
+
+public class People {
+    private static final String FRIENDS = "MATCH (:Person {name: $name})-[:KNOWS]->(f:Person) RETURN f";
+    private final Driver driver;
+
+    People(Driver driver) { this.driver = driver; }
+
+    void add(String name) {
+        try (Session session = driver.session()) {
+            session.run("CREATE (p:Person {name: $name})", Map.of("name", name));
+        }
+    }
+
+    List<Record> friends(String name) {
+        try (var session = driver.session()) {
+            return session.executeRead(tx -> tx.run(FRIENDS, Map.of("name", name)).list());
+        }
+    }
+
+    void follow(String a, String b) {
+        try (var session = driver.session()) {
+            session.executeWrite(tx -> {
+                tx.run(new Query("MATCH (a:Person {name: $a}), (b:Person {name: $b}) MERGE (a)-[:FOLLOWS]->(b)"));
+                return null;
+            });
+        }
+    }
+
+    long count() {
+        return driver.executableQuery("MATCH (m:Movie) RETURN count(m) AS n").execute().records().size();
+    }
+
+    void byLabel(String label) {
+        driver.session().run("MATCH (n:" + label + ") RETURN n");
+        driver.session().run("MATCH (n:Person) WHERE n.name = '" + label + "' RETURN n");
+    }
+
+    void notCypher() {
+        String text = "Match the people";
+        new Thread(() -> {}).run();
+        log.info("MATCH (n:Person) RETURN n");
+    }
+}
+"#;
+    same!(
+        java(src),
+        "
+        add db_write sure_if_described :Person
+        friends db_read sure_if_described :Person
+        friends db_read sure_if_described [:KNOWS]
+        follow db_read sure_if_described :Person
+        follow db_write sure_if_described [:FOLLOWS]
+        count db_read sure_if_described :Movie
+        byLabel db_read sure_if_described :Person
+        "
+    );
+    let src = r#"
+package shop
+
+import org.neo4j.driver.Driver
+import org.neo4j.driver.Query
+
+private const val ALL = "MATCH (m:Movie) RETURN m"
+
+class Movies(private val driver: Driver) {
+    fun all() = driver.session().use { it.run(ALL).list() }
+    fun add(title: String) = driver.session().use { s ->
+        s.executeWrite { tx -> tx.run(Query("CREATE (:Movie {title: \$title})")).consume() }
+    }
+}
+"#;
+    same!(
+        kotlin(src),
+        "
+        all db_read sure_if_described :Movie
+        add db_write sure_if_described :Movie
+        "
+    );
+}
+
+#[test]
+fn neo4j_client_template_and_ogm_session() {
+    let src = r#"
+package shop;
+
+import org.springframework.data.neo4j.core.Neo4jClient;
+import org.springframework.data.neo4j.core.Neo4jTemplate;
+import org.neo4j.ogm.session.Session;
+
+class Store {
+    private final Neo4jClient client;
+    private final Neo4jTemplate template;
+    private final Session session;
+
+    Collection<String> names() {
+        return client.query("MATCH (p:Person) RETURN p.name").fetchAs(String.class).all();
+    }
+    List<Person> all() { return template.findAll(Person.class); }
+    Person one(Long id) { return template.findById(id, Person.class).orElseThrow(); }
+    void keep(Person person) { template.save(person); }
+    void drop(Long id) { template.deleteById(id, Movie.class); }
+    List<Person> query() { return template.findAll("MATCH (p:Person)-[:ACTED_IN]->(:Movie) RETURN p", Person.class); }
+    Actor load(Long id) { return session.load(Actor.class, id); }
+    void store(Actor actor) { session.save(actor); }
+    Iterable<Actor> cypher() { return session.query(Actor.class, "MATCH (a:Actor) RETURN a", Map.of()); }
+}
+"#;
+    same!(
+        java(src),
+        "
+        names db_read sure_if_described :Person
+        all db_read -> Person
+        one db_read -> Person
+        keep db_write -> Person
+        drop db_write -> Movie
+        query db_read sure_if_described :Person
+        query db_read sure_if_described [:ACTED_IN]
+        query db_read sure_if_described :Movie
+        load db_read -> Actor
+        store db_write -> Actor
+        cypher db_read sure_if_described :Actor
+        "
+    );
+}
+
+#[test]
+fn sql_and_cypher_in_one_file_stay_apart() {
+    let src = r#"
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.neo4j.driver.Session;
+
+class Both {
+    void copy(JdbcTemplate jdbc, Session session) {
+        jdbc.query("SELECT name FROM people", rows);
+        session.run("MERGE (p:Person {name: $name})");
+    }
+}
+"#;
+    same!(
+        java(src),
+        "
+        copy db_read people
+        copy db_write sure_if_described :Person
+        "
+    );
+    // Without a library of Neo4j a text is not given to a database.
+    let src = r#"class A { void a() { x.run("MATCH (p:Person) RETURN p"); } }"#;
+    same!(java(src), NOTHING);
+}
+
+#[test]
+fn vectors_of_hibernate() {
+    let src = r#"
+package shop;
+
+import jakarta.persistence.*;
+import org.hibernate.annotations.Array;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
+
+@Entity
+@Table(name = "documents")
+public class Document {
+    @Id private Long id;
+
+    @JdbcTypeCode(SqlTypes.VECTOR)
+    @Array(length = 1536)
+    private float[] embedding;
+
+    @JdbcTypeCode(org.hibernate.type.SqlTypes.VECTOR_FLOAT32)
+    private float[] other;
+
+    @JdbcTypeCode(SqlTypes.VECTOR)
+    @Array(length = 3_072)
+    private float[] large;
+
+    @Column(columnDefinition = "vector(3)")
+    @JdbcTypeCode(SqlTypes.VECTOR)
+    @Array(length = 1536)
+    private float[] written;
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    private Map<String, Object> data;
+
+    @JdbcTypeCode(SqlTypes.VECTOR_FLOAT16)
+    @Array(length = 8)
+    private float[] half;
+}
+"#;
+    same!(
+        java_schema(src),
+        "
+        table documents of Document
+          id? Long not null
+          embedding? vector(1536)
+          other? vector
+          large? vector(3072)
+          written? vector(3)
+          data? Map<String, Object>
+          half? float[]
+          primary (id)
+        "
+    );
+    let src = r#"
+import jakarta.persistence.*
+import org.hibernate.annotations.Array
+import org.hibernate.annotations.JdbcTypeCode
+import org.hibernate.type.SqlTypes.VECTOR
+
+@Entity
+class Item(
+    @Id val id: Long,
+    @JdbcTypeCode(VECTOR) @Array(length = 3) val embedding: FloatArray,
+)
+"#;
+    same!(
+        kotlin_schema(src),
+        "
+        table item? of Item
+          id? Long not null
+          embedding? vector(3)
+          primary (id)
+        "
+    );
+}
+
+#[test]
+fn ids_neo4j_gives_and_ids_the_program_gives() {
+    // Neo4j gives a number or a text; a `UUID` comes from a generator of Spring
+    // Data, so it is a property.
+    let src = r#"
+import org.springframework.data.neo4j.core.schema.*;
+import java.util.UUID;
+
+@Node class Person { @Id @GeneratedValue private UUID id; private String name; }
+@Node class Movie { @Id @GeneratedValue(generatorClass = GeneratedValue.InternalIdGenerator.class) private Long id; }
+@Node class Item { @Id @GeneratedValue private String id; }
+"#;
+    same!(
+        java_schema(src),
+        "
+        table :Person of Person
+          id UUID not null generated
+          name String
+          primary (id)
+        table :Movie of Movie -- id is the id Neo4j gives each node (elementId or id), not a property
+        table :Item of Item -- id is the id Neo4j gives each node (elementId or id), not a property
+        "
+    );
+    // OGM takes a field `Long id` for it, and `@GraphId` of its version 2.
+    let src = r#"
+import org.neo4j.ogm.annotation.*;
+
+@NodeEntity class Person { Long id; String name; }
+@NodeEntity class Old { @GraphId Long graphId; String name; }
+@NodeEntity class Coded { @Id String code; Long id; }
+@NodeEntity class Own { @Id @GeneratedValue Long key; Long id; }
+"#;
+    same!(
+        java_schema(src),
+        "
+        table :Person of Person -- id is the id Neo4j gives each node (elementId or id), not a property
+          name String
+        table :Old of Old -- graphId is the id Neo4j gives each node (elementId or id), not a property
+          name String
+        table :Coded of Coded -- id is the id Neo4j gives each node (elementId or id), not a property
+          code String not null
+          primary (code)
+        table :Own of Own -- key is the id Neo4j gives each node (elementId or id), not a property
+          id Long
+        "
+    );
+}
+
+#[test]
+fn records_arrays_and_odd_classes_of_neo4j() {
+    let src = r#"
+import org.springframework.data.neo4j.core.schema.*;
+import com.example.graph.Node;
+
+@org.springframework.data.neo4j.core.schema.Node("Person")
+public record Person(@Id String name, Integer born, @Relationship(type = "ACTED_IN") List<Movie> movies) {}
+
+@org.springframework.data.neo4j.core.schema.Node
+record Movie(@Id String title, @Relationship(type = "SEQUEL_OF") Movie[] sequels) {}
+
+@Node class Plain { String x; @Relationship(type = "R") List<Movie> movies; }
+class Dto { String name; }
+"#;
+    same!(
+        java_schema(src),
+        "
+        table :Person of Person
+          name String not null
+          born Integer
+          primary (name)
+        table [:ACTED_IN]
+          foreign () start :Person -> :Person()
+          foreign () end :Movie -> :Movie()
+        table :Movie of Movie
+          title String not null
+          primary (title)
+        table [:SEQUEL_OF]
+          foreign () start :Movie -> :Movie()
+          foreign () end :Movie -> :Movie()
+        "
+    );
+    // What is not written out gives nothing, and nothing breaks.
+    let src = r#"
+import org.springframework.data.neo4j.core.schema.*;
+
+@Node("") class A { @Relationship(type = "") List<B> b; @Relationship(type = Types.Y) List<B> c; }
+@Node() class B { @Id @GeneratedValue() Long id; @Relationship(type = "S") Map<String, List<B>> m; }
+@Node(labels = {}) class C { }
+"#;
+    same!(
+        java_schema(src),
+        "
+        unread: the label of A is not written out
+        table :B of B -- id is the id Neo4j gives each node (elementId or id), not a property
+        table :C of C
+        "
+    );
+    let src = r#"
+import org.springframework.data.neo4j.core.schema.*
+
+@Node(labels = ["Person", "Actor"])
+class Person(@Id val name: String)
+
+@Node(primaryLabel = "Movie")
+class Film(@Id val title: String)
+"#;
+    same!(
+        kotlin_schema(src),
+        "
+        table :Person of Person
+          name String not null
+          primary (name)
+        table :Actor
+          name String not null
+        table :Movie of Film
+          title String not null
+          primary (title)
+        "
+    );
+}
+
+#[test]
+fn queries_of_neo4j_repositories_as_people_write_them() {
+    let src = r#"
+import org.springframework.data.neo4j.repository.*;
+import org.springframework.data.neo4j.repository.query.*;
+
+interface Movies extends Neo4jRepository<Movie, String> {
+    @Query(value = "MATCH (m:Movie) RETURN m", countQuery = "MATCH (m:Movie) RETURN count(m)")
+    Page<Movie> page(Pageable p);
+
+    @Query("""
+        MATCH (m:Movie)<-[:ACTED_IN]-(p:Person)
+        RETURN m
+        """)
+    List<Movie> withActors();
+
+    @Query("MATCH (m:Movie) " + "WHERE m.title = $title " + "SET m.seen = true")
+    void see(String title);
+
+    @Query("Find all movies")
+    List<Movie> english();
+
+    @Query(countQuery = "MATCH (m:Movie) RETURN count(m)")
+    Page<Movie> findByTitle(String title, Pageable p);
+}
+"#;
+    same!(
+        java(src),
+        "
+        Movies db_read -> Movie
+        Movies db_write -> Movie
+        page db_read sure_if_described :Movie
+        withActors db_read sure_if_described :Movie
+        withActors db_read sure_if_described [:ACTED_IN]
+        withActors db_read sure_if_described :Person
+        see db_write sure_if_described :Movie
+        english db_read -> Movie ?
+        findByTitle db_read -> Movie
+        "
+    );
+    // Kotlin writes the `$` of a parameter as `\$` or `${'$'}`.
+    let src = r#"
+import org.springframework.data.neo4j.repository.Neo4jRepository
+import org.springframework.data.neo4j.repository.query.Query
+
+interface Movies : Neo4jRepository<Movie, String> {
+    @Query("MATCH (m:Movie) WHERE m.title = ${'$'}title RETURN m")
+    fun byTitle(title: String): Movie?
+
+    @Query("""MATCH (m:Movie {title: ${'$'}title})<-[:REVIEWED]-(u:User) RETURN u""")
+    fun reviewers(title: String): List<User>
+}
+"#;
+    same!(
+        kotlin(src),
+        "
+        Movies db_read -> Movie
+        Movies db_write -> Movie
+        byTitle db_read sure_if_described :Movie
+        reviewers db_read sure_if_described :Movie
+        reviewers db_read sure_if_described [:REVIEWED]
+        reviewers db_read sure_if_described :User
+        "
+    );
+}
+
+#[test]
+fn cypher_of_the_driver_as_people_write_it() {
+    let src = r#"
+package shop;
+
+import org.neo4j.driver.*;
+import org.neo4j.driver.async.*;
+import org.neo4j.driver.reactive.ReactiveSession;
+
+class People {
+    Driver driver;
+
+    void block() {
+        try (var s = driver.session()) {
+            s.run("""
+                MATCH (p:Person)-[:KNOWS]->(f:Person)
+                RETURN f
+                """);
+        }
+    }
+
+    void async() {
+        AsyncSession s = driver.session(AsyncSession.class);
+        s.runAsync("CREATE (p:Person {name: $name})", Map.of("name", "x"));
+        s.executeWriteAsync(tx -> tx.runAsync("MATCH (m:Movie) DETACH DELETE m"));
+    }
+
+    void old() {
+        try (Session s = driver.session()) {
+            s.writeTransaction(tx -> tx.run("MERGE (u:User {id: $id})"));
+            s.readTransaction(tx -> tx.run("MATCH (u:Account) RETURN u").list());
+        }
+    }
+
+    void reactive(ReactiveSession rs) { rs.run("MATCH (d:Document) RETURN d"); }
+
+    void notCypher(String label) {
+        driver.session().run("Match the people with their friends");
+        driver.session().run("SELECT * FROM people");
+        driver.session().run(String.format("MATCH (p:%s) RETURN p", label));
+        driver.session().run("MATCH (p:%s) RETURN p".formatted(label));
+        log.info("MATCH (p:Person) RETURN p");
+        cache.put("MATCH (p:Person) RETURN p", 1);
+        String kept = "MATCH (p:Item) RETURN p";
+    }
+}
+"#;
+    same!(
+        java(src),
+        "
+        block db_read sure_if_described :Person
+        block db_read sure_if_described [:KNOWS]
+        async db_write sure_if_described :Person
+        async db_write sure_if_described :Movie
+        old db_write sure_if_described :User
+        old db_read sure_if_described :Account
+        reactive db_read sure_if_described :Document
+        "
+    );
+}
+
+#[test]
+fn templates_of_neo4j_imported_with_a_wildcard() {
+    // `session.save(actor)` is no call of a repository named `Session`.
+    let src = r#"
+package shop;
+
+import org.neo4j.ogm.session.*;
+import org.springframework.data.neo4j.core.*;
+
+class Store {
+    private Session session;
+    private Neo4jTemplate template;
+
+    void store(Actor actor) { session.save(actor); }
+    Iterable<Actor> all() { return session.loadAll(Actor.class); }
+    void keep(Person p) { template.save(p); }
+    long n() { return template.count("MATCH (p:Person) RETURN count(p)"); }
+    List<Person> fluent() {
+        return template.find(Person.class).matching("MATCH (p:Person)-[:LIKES]->(:Movie) RETURN p").all();
+    }
+}
+"#;
+    same!(
+        java(src),
+        "
+        store db_write -> Actor
+        all db_read -> Actor
+        keep db_write -> Person
+        n db_read sure_if_described :Person
+        fluent db_read -> Person
+        fluent db_read sure_if_described :Person
+        fluent db_read sure_if_described [:LIKES]
+        fluent db_read sure_if_described :Movie
+        "
+    );
+    let src = r#"
+import org.springframework.data.neo4j.core.Neo4jTemplate
+import org.springframework.data.neo4j.core.Neo4jClient
+
+class Store(private val template: Neo4jTemplate, private val client: Neo4jClient) {
+    fun all() = template.findAll(Person::class.java)
+    fun keep(p: Person) = template.save(p)
+    fun names() = client.query("MATCH (p:Person) RETURN p.name").fetchAs(String::class.java).all()
+}
+"#;
+    same!(
+        kotlin(src),
+        "
+        all db_read -> Person
+        keep db_write -> Person
+        names db_read sure_if_described :Person
+        "
+    );
 }
 
 // ---------------------------------------------------------------------------

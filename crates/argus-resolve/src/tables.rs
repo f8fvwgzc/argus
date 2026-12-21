@@ -6,7 +6,7 @@ use crate::facts::{AMBIGUOUS, EXTERNAL};
 use crate::near::{Near, Whose, MOST_TIED};
 use crate::schema::{is_aside, Apart};
 use crate::symbols::Index;
-use argus_core::schema::{compared, last_part, Key, KeyKind, Schema, SchemaOp, SchemaSite, Table};
+use argus_core::schema::{compared, is_graph_name, last_part, Key, KeyKind, Schema, SchemaOp, SchemaSite, Table};
 use argus_core::{table_id, table_id_in, EdgeType, NodeLabel, NodeRec};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -28,8 +28,12 @@ fn without_schema(table: &str) -> String {
     format!("?.{table}")
 }
 
-/// The schema in a name that is written with one.
+/// The schema in a name that is written with one. A label or relationship type
+/// of a graph database has none, whatever is in its name.
 pub(crate) fn schema_of(name: &str) -> Option<&str> {
+    if is_graph_name(name) {
+        return None;
+    }
     name.rsplit_once('.').map(|(before, _)| last_part(before))
 }
 
@@ -155,6 +159,7 @@ impl<'a> Tables<'a> {
                 // `public.orders` is in no other schema; a bare `orders` is in the
                 // one the program connects to, whatever it is called.
                 match table.name.contains('.') {
+                    _ if is_graph_name(name) => {}
                     true => found.schemas.extend(schema_of(name).map(str::to_string)),
                     false => {
                         by_name.entry(without_schema(last)).or_insert(guess);

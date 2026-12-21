@@ -69,6 +69,9 @@ struct Ctx<'a> {
     uses_drizzle: bool,
     /// Imports the NestJS microservices package.
     uses_messages: bool,
+    /// The methods that take a query of a graph database: those of the drivers
+    /// the file imports.
+    graph_methods: Vec<&'static str>,
     /// Strings already searched for SQL as part of a larger expression, by node id.
     sql_seen: HashSet<usize>,
     /// Strings that something in this file runs as SQL, by node id.
@@ -215,6 +218,7 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
         table_aliases: HashMap::new(),
         uses_drizzle: false,
         uses_messages: false,
+        graph_methods: Vec::new(),
         sql_seen: HashSet::new(),
         running: crate::run::texts_that_run(root, src),
         default_exports: Vec::new(),
@@ -227,6 +231,7 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
     imports::prescan(root, &mut ctx);
     ctx.uses_drizzle = schema::drizzle::is_imported(&ctx);
     ctx.uses_messages = ctx.imports_from(data::MESSAGE_PACKAGE);
+    ctx.graph_methods = data::graph_methods(&ctx);
     ctx.answers = folders::answers(root, &ctx);
     ctx.tables = schema::drizzle::table_objects(root, &ctx);
     ctx.out.file = Some(FileRec {

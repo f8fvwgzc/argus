@@ -757,8 +757,8 @@ files ─► scan ─► parse (tree-sitter) ─► resolve ─► LadybugDB ─
    signature, doc line, body and line range, and every call with its receiver. Python,
    TypeScript and JavaScript go deeper: imports, HTTP routes and calls, SQL tables, ORM
    models, queue publish and consume, base classes. Rust, Go, Java, Kotlin and C# have the
-   same except imports, for the usual frameworks. Migrations, schema files (SQL, Prisma) and
-   model classes give every table with its columns and keys. `NOTE:` / `WHY:` / `HACK:` comments are
+   same except imports, for the usual frameworks. Migrations, schema files (SQL, Prisma, Cypher) and
+   model classes give every table with its columns and keys, and every label of a graph database. `NOTE:` / `WHY:` / `HACK:` comments are
    kept with their symbol in every language. Documents are outlined: page titles, element
    ids, headings, selectors, tables and top-level keys, each with its lines.
 
@@ -767,7 +767,7 @@ files ─► scan ─► parse (tree-sitter) ─► resolve ─► LadybugDB ─
    | Full (imports, routes, tables, queues) | Python, TypeScript, JavaScript |
    | Routes, tables, queues, calls | Rust, Go, Java, Kotlin, C# |
    | Definitions and calls | Scala, Groovy, C, C++, CUDA, Swift, Objective-C, Dart, Ruby, PHP, Perl, Lua, Luau, Bash, PowerShell, R, Julia, Elixir, Erlang, Gleam, Haskell, OCaml, F#, Elm, Clojure, Zig, Nix, Solidity |
-   | Outline | HTML (also Vue, Svelte), CSS, SCSS, Less, Markdown, SQL, Prisma, YAML, TOML, JSON |
+   | Outline | HTML (also Vue, Svelte), CSS, SCSS, Less, Markdown, SQL, Cypher, Prisma, YAML, TOML, JSON |
 
    In the languages without import resolution, a call to the same file or to the own class
    is verified; a call matched by name across files is marked inferred (one candidate) or

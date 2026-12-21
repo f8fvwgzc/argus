@@ -6,6 +6,7 @@ use super::texts::{Key, Text, Use};
 use super::types::{Home, Type};
 use super::walk::{Call, Reader, Value};
 use crate::facts::{fact_about, fact_site, push_text, sql_refs, table_name, Piece};
+use crate::graph_calls::{graph_facts, graph_uses};
 use argus_core::fact;
 use tree_sitter::Node;
 
@@ -335,6 +336,48 @@ impl<'a> Reader<'a> {
         let own =
             matches!(&call.receiver, Some(Value::Instance(of)) if self.methods.contains_key(&(of.name, call.method)));
         let found = self.run_first(call, !own);
+        found.then_some(Value::Unknown)
+    }
+
+    /// Cypher given to the driver of Neo4j or to Kuzu: `neo4j.ExecuteQuery(ctx,
+    /// driver, "MATCH ...", params, ...)`, `session.Run(ctx, "...", params)`,
+    /// `tx.Run(...)` in the function given to `ExecuteRead` or `ExecuteWrite`, and
+    /// `conn.Query("...")` of Kuzu. The first string among the arguments is the
+    /// query. Gives the value of the call when it was Cypher.
+    pub fn graph_call(&mut self, call: &Call<'a>) -> Option<Value<'a>> {
+        let takes = |library: &Library| match library {
+            Library::Neo4j => matches!(call.method, "Run" | "ExecuteQuery"),
+            Library::Kuzu => matches!(call.method, "Query" | "Prepare"),
+            _ => false,
+        };
+        let library = [Library::Neo4j, Library::Kuzu]
+            .into_iter()
+            .find(|l| self.has(*l) && takes(l))?;
+        // `t.Run("...", ...)` of a test, or a type of the project: no driver.
+        let is_driver = match &call.receiver {
+            Some(Value::Package(import)) => import.library == library,
+            Some(Value::Instance(of)) => of.home == Home::Package(library),
+            Some(Value::Unknown | Value::Name(_) | Value::Made(_)) | None => true,
+            Some(_) => false,
+        };
+        let text = call.values.iter().find_map(|value| match value {
+            Value::Text(text) => Some(text.clone()),
+            _ => None,
+        });
+        let text = text.filter(|_| is_driver)?;
+        let mut found = false;
+        for id in text.ids {
+            let written = &self.texts[id];
+            let Some(uses) = graph_uses(&written.pieces) else {
+                continue;
+            };
+            // One of several strings, or one that changes, is not certain.
+            let literal = text.certain && written.is_whole() && !written.may_change;
+            let facts = graph_facts(self.path, &self.owner().id, &uses, call.lines, literal);
+            self.facts.extend(facts);
+            self.texts[id].used = Use::Run;
+            found = true;
+        }
         found.then_some(Value::Unknown)
     }
 

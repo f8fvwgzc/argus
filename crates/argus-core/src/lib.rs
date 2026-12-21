@@ -67,13 +67,22 @@ pub fn endpoint_id_in(project: &str, http_method: &str, route: &str) -> String {
 /// A table that only code names: no migration, snapshot or model class says what
 /// it has, so nothing tells whose it is.
 pub fn table_id(name: &str) -> String {
-    stable_id(&["table", &name.to_lowercase()])
+    stable_id(&["table", &id_name(name)])
 }
 
 /// A table of one database ([`schema::Database::id`]). Two databases of a
 /// repository can each have an `orders`, and those are two tables.
 pub fn table_id_in(database: &str, name: &str) -> String {
-    stable_id(&["table", database, &name.to_lowercase()])
+    stable_id(&["table", database, &id_name(name)])
+}
+
+/// A table name in an id: without case, but a label or relationship type of a
+/// graph database keeps it ([`schema::compared`]).
+fn id_name(name: &str) -> String {
+    match schema::is_graph_name(name) {
+        true => schema::compared(name),
+        false => name.to_lowercase(),
+    }
 }
 
 pub fn queue_id(name: &str) -> String {

@@ -250,6 +250,40 @@ impl<'t, 'a> Reader<'t, 'a> {
         }
     }
 
+    /// A type of pgvector as PostgreSQL names it: `Vector(1536)` gives
+    /// `vector(1536)`, `HALFVEC(dim=3)` `halfvec(3)`, `SPARSEVEC` `sparsevec` and
+    /// `BIT(8)` `bit(8)`. `None` for any other type, and for a size that is not
+    /// written as a number.
+    fn vector_type(&self, part: Node<'t>) -> Option<String> {
+        let called = part.kind() == "call";
+        let callee = match called {
+            true => part.child_by_field_name("function")?,
+            false => part,
+        };
+        let full = self.full_name(callee)?;
+        if !full.starts_with("pgvector.") {
+            return None;
+        }
+        let name = match last(&full) {
+            "Vector" | "VECTOR" => "vector",
+            "HALFVEC" => "halfvec",
+            "SPARSEVEC" => "sparsevec",
+            "BIT" => "bit",
+            _ => return None,
+        };
+        let args = self.args(part);
+        let size = match called {
+            true => args.get(0, "dim").or_else(|| args.keyword("length")),
+            false => None,
+        };
+        match size {
+            None => Some(name.to_string()),
+            Some(size) if size.kind() == "integer" => Some(format!("{name}({})", text(size, self.src))),
+            Some(size) if size.kind() == "none" => Some(name.to_string()),
+            Some(_) => None,
+        }
+    }
+
     /// `"users.id"`, `User.id` or `users.c.id` as a reference, and whether all
     /// of it is known.
     fn reference(&self, target: &Value<'t>) -> Option<(Reference, bool)> {
@@ -287,8 +321,12 @@ impl<'t, 'a> Reader<'t, 'a> {
     }
 
     /// The type as it is written, without the modules in front of it and
-    /// without empty parentheses: `String(255)`, `ARRAY(Text)`.
-    pub(super) fn type_text(&self, node: Node) -> String {
+    /// without empty parentheses: `String(255)`, `ARRAY(Text)`. A type of
+    /// pgvector is the one PostgreSQL has: `vector(1536)`.
+    pub(super) fn type_text(&self, node: Node<'t>) -> String {
+        if let Some(vector) = self.vector_type(node) {
+            return vector;
+        }
         let mut cuts: Vec<(usize, usize)> = Vec::new();
         let mut stack = vec![node];
         while let Some(n) = stack.pop() {
@@ -421,6 +459,7 @@ impl<'t, 'a> Reader<'t, 'a> {
                 let mut k = key(kind, "", columns(positional.get(1..).unwrap_or(&[])));
                 k.name = self.name_of(&positional.first().cloned());
                 k.condition = self.partial(&args.keyword, names);
+                self.index_details(&mut k, &args.keyword, names, fields);
                 return Some(k);
             }
             _ => return None,
@@ -444,6 +483,78 @@ impl<'t, 'a> Reader<'t, 'a> {
                 .map(|n| self.source(n))
                 .unwrap_or_default()
         })
+    }
+
+    /// How an index of PostgreSQL is kept: `postgresql_using="hnsw"` (or MySQL's
+    /// `mysql_using="hash"`), `postgresql_ops={"embedding": "vector_cosine_ops"}`
+    /// for the operator classes of its columns, and `postgresql_with={"m": 16}`
+    /// for its settings. `fields` maps the fields of the class around it to
+    /// columns, as the names in `postgresql_ops` may be either.
+    pub(super) fn index_details(
+        &self,
+        k: &mut Key,
+        keywords: &[(&str, Node<'t>)],
+        names: &Names<'t>,
+        fields: &HashMap<String, String>,
+    ) {
+        let keyword = |name: &str| keywords.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+        let using = ["postgresql_using", "mysql_using", "mariadb_using"]
+            .into_iter()
+            .find_map(keyword);
+        let method = using.and_then(|n| self.value(n, names).plain());
+        if let Some(method) = method.filter(|m| !m.is_empty() && !m.contains(char::is_whitespace)) {
+            k.method = method.to_lowercase();
+        }
+        let ops = keyword("postgresql_ops")
+            .map(|n| self.dictionary(n, names))
+            .unwrap_or_default();
+        if !ops.is_empty() {
+            let of = |column: &String| {
+                let found = ops
+                    .iter()
+                    .find(|(name, _)| fields.get(name).unwrap_or(name) == column || name == column);
+                found.map(|(_, ops)| ops.clone()).unwrap_or_default()
+            };
+            let ops: Vec<String> = k.columns.iter().map(of).collect();
+            if ops.iter().any(|o| !o.is_empty()) {
+                k.ops = ops;
+            }
+        }
+        let settings = keyword("postgresql_with").map(|n| self.dictionary(n, names));
+        let settings = settings.unwrap_or_default();
+        k.options = settings
+            .iter()
+            .map(|(name, value)| format!("{name} = {value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+
+    /// The entries of a dictionary whose keys are strings, with each value as a
+    /// text: a string without its quotes, a number or a name as it is written.
+    /// An entry that is no such pair is left out.
+    fn dictionary(&self, node: Node<'t>, names: &Names<'t>) -> Vec<(String, String)> {
+        let Some(dict) = self.value(node, names).node().filter(|n| n.kind() == "dictionary") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut c = dict.walk();
+        for pair in dict.named_children(&mut c).filter(|n| n.kind() == "pair") {
+            let key = pair
+                .child_by_field_name("key")
+                .and_then(|k| self.value(k, names).plain());
+            let Some((key, value)) = key.zip(pair.child_by_field_name("value")) else {
+                continue;
+            };
+            let value = match self.value(value, names) {
+                Value::Text(..) => self.value(value, names).plain(),
+                Value::Node(n) if matches!(n.kind(), "integer" | "float" | "true" | "false") => {
+                    Some(text(n, self.src).to_string())
+                }
+                _ => None,
+            };
+            out.extend(value.map(|value| (key, value)));
+        }
+        out
     }
 
     /// The columns and constraints among the arguments of `Table(...)` or

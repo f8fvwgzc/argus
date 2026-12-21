@@ -3,7 +3,7 @@
 
 mod common;
 
-use argus_core::schema::{Database, Schema, SchemaSource, Table};
+use argus_core::schema::{relation_end, Database, Extension, Key, KeyKind, Schema, SchemaSource, Table};
 use argus_core::{file_id, method, table_id, table_id_in, Direction, EdgeType, NodeLabel, NodeRec, Resolved};
 use argus_store::{GraphStore, Store};
 use common::*;
@@ -62,6 +62,48 @@ fn a_schema_is_read_back_exactly_as_it_was_written() {
     // Also by another process, later.
     drop(store);
     let store = Store::open(&dir.path().join("graph.lbug")).unwrap();
+    assert_eq!(store.schema().unwrap(), resolved.schema);
+}
+
+#[test]
+fn extensions_index_methods_and_graph_tables_are_read_back_exactly() {
+    let (_dir, store) = open();
+    let mut items = described("items", 2);
+    items.keys.push(Key {
+        kind: KeyKind::Index,
+        name: "items_embedding_hnsw".to_string(),
+        columns: vec!["embedding".to_string()],
+        method: "hnsw".to_string(),
+        ops: vec!["vector_cosine_ops".to_string()],
+        options: "m = 16, ef_construction = 64".to_string(),
+        ..Key::default()
+    });
+    let mut follows = described("[:FOLLOWS]", 1);
+    follows.keys = vec![relation_end(true, ":User"), relation_end(false, ":User")];
+    let mut with_extensions = database("shop/db", SchemaSource::Migration, vec![items]);
+    with_extensions.extensions = vec![
+        Extension {
+            name: "vector".to_string(),
+            schema: "extensions".to_string(),
+            file: "db/1.sql".to_string(),
+            line: 3,
+        },
+        Extension {
+            name: "pg_trgm".to_string(),
+            file: "db/2.sql".to_string(),
+            line: 1,
+            ..Extension::default()
+        },
+    ];
+    let graph = database("graph", SchemaSource::Migration, vec![described(":User", 2), follows]);
+    // Only extensions, and no table.
+    let mut bare = database("bare", SchemaSource::Snapshot, vec![]);
+    bare.extensions = vec![Extension {
+        name: "postgis".to_string(),
+        ..Extension::default()
+    }];
+    let resolved = schema_of(vec![with_extensions, graph, bare]);
+    store.replace_edges(&resolved, COMMIT, NOW).unwrap();
     assert_eq!(store.schema().unwrap(), resolved.schema);
 }
 

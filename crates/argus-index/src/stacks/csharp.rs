@@ -1,5 +1,6 @@
 //! C#: ASP.NET Core routes, Entity Framework Core models and migrations, SQL
-//! text run through Dapper or ADO.NET, HTTP clients and message libraries.
+//! text run through Dapper or ADO.NET, Cypher run through the driver of Neo4j
+//! or Neo4jClient, HTTP clients and message libraries.
 //!
 //! C# files rarely import the framework they use: `global using` directives and
 //! the implicit usings of the SDK stand in another file. So a name counts as the
@@ -17,6 +18,7 @@ mod endpoints;
 mod entities;
 mod fields;
 mod fluent;
+mod graph;
 mod identity;
 mod messages;
 mod migrations;
@@ -63,6 +65,7 @@ const WORDS: &[&str] = &[
     "delete ",
     "Query",
     "Execute",
+    "Neo4j",
 ];
 
 /// Whether the text can have anything for [`read`].

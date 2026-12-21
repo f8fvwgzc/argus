@@ -137,6 +137,106 @@ it, and the code that reads and writes it.
 The command asks the running Argus first and else reads the repository's own graph, as `argus ask` does.
 For programs: `POST /argus/api/schema` with `{"repo": "/path/to/shop"}`.
 
+### Graph databases
+
+A graph database is read like a SQL one, so a label that is there already is found before a new
+one is made. A node label is the table `:Person` and a relationship type the table `[:ACTED_IN]`.
+Their properties are the columns. A relationship type has the keys `start :Person` and
+`end :Movie`, which say which labels it joins. The names keep their case and never meet a SQL
+table: `users` does not find `:User`, and `argus schema Person` offers `:Person`.
+
+```bash
+argus schema                 # the labels and relationship types with the tables
+argus schema '[:RATED]'      # one of them
+```
+
+```
+db/migrations, read from migrations: 2 node labels, 1 relationship type
+  :Movie: 3 properties  db/migrations/V001__people.cypher:2
+  :Person: 2 properties  db/migrations/V001__people.cypher:1
+  [:RATED] from :Person to :Movie: 1 property  db/migrations/V002__ratings.cypher:1
+```
+
+```
+[:RATED] from :Person to :Movie: a relationship type of db/migrations, read from migrations
+  created  db/migrations/V002__ratings.cypher:1
+  changed  db/migrations/V002__ratings.cypher:2
+
+Properties (1)
+  stars INTEGER NOT NULL  db/migrations/V002__ratings.cypher:1
+
+Joins
+  starts at :Person  db/migrations/V002__ratings.cypher:2
+  ends at :Movie  db/migrations/V002__ratings.cypher:2
+
+Read by
+  top_movies  app/ratings.py:16
+
+Written by
+  rate  app/ratings.py:8
+```
+
+- **Files of Cypher** (`.cypher`, `.cyp`, and a `.cql` file whose text is Cypher, since Cassandra
+  uses that name too) are migrations or a whole schema by their names and folders, as files of
+  SQL are: `V001__init.cypher` and the files in `migrations` run in order, `schema.cypher` is the
+  whole schema. Constraints (`UNIQUE`, `NODE KEY`, `IS NOT NULL`, `IS :: STRING`, also the older
+  `ON ... ASSERT` of Neo4j 3 and 4, and Memgraph's), indexes (range, text, point, full-text and
+  vector, with their settings) and the labels, relationship types and properties that `CREATE`
+  and `MERGE` write in seed data describe the labels. A property has the type its first value
+  has. Kuzu and LadybugDB tables (`CREATE NODE TABLE`, `CREATE REL TABLE ... FROM A TO B`) are
+  read with their columns, keys and ends, and `ALTER TABLE` of them. A statement that writes data
+  with parameters (`$email`) is a query a program runs, not part of the schema, unless the script
+  sets them with `:param`.
+- **Classes** stand for labels as JPA entities stand for tables: neomodel (also `DjangoNode`) and
+  gqlalchemy in Python, Spring Data Neo4j (`@Node`, `@Relationship`, `@RelationshipProperties`)
+  and Neo4j-OGM (`@NodeEntity`, `@RelationshipEntity`) in Java and Kotlin. The id Neo4j gives a
+  node is no property, and the label says so; an id the program makes (a `UUID`) is one.
+- **Schema statements a program runs itself** in Python and Rust (a constraint given to
+  `session.run`, a Kuzu `CREATE NODE TABLE` given to `conn.execute`) are "read from statements in
+  code".
+- **Which code reads and writes a label.** Cypher that code gives to the driver of a graph
+  database, in a file that uses that driver: neo4j, neomodel, py2neo, gqlalchemy, mgclient, kuzu,
+  LadybugDB, FalkorDB and LangChain's `Neo4jGraph` in Python; neo4j-driver, nest-neo4j, kuzu,
+  LadybugDB and falkordb in TypeScript and JavaScript; neo4j-go-driver, go-kuzu and go-ladybug in
+  Go; neo4rs, kuzu and lbug in Rust; the Neo4j Java driver (also its async and reactive sessions),
+  `Neo4jClient`, `Neo4jTemplate`, OGM's `Session`, `@Query` and the repositories of node classes in
+  Java and Kotlin; Neo4j.Driver and Neo4jClient in C#. Also `Person.nodes.get(...)` (reads
+  `:Person`) and `Movie(...).save()` (writes `:Movie`), also in a file of views that imports only
+  the models. A label in
+  `CREATE`, `MERGE` or `INSERT`, or on a variable that `SET`, `REMOVE` or `DELETE` changes, is
+  written; every other one is read. Variables are followed as Cypher scopes them (`WITH`,
+  `UNION`, `CALL { }`, lists), so a label is never written because another variable of that
+  name was changed. A label that the `WHERE` asks of a variable is one it can have: `MATCH (n)
+  WHERE n:Entity OR n:Community DETACH DELETE n` writes both, `WHERE NOT n:Admin` reads it.
+- **What gives nothing.** Each string is judged on its own: SQL beside Cypher stays SQL, a
+  sentence gives nothing, and so does a string that no driver gets (a query a page shows or a
+  cache keeps). A label the program puts in
+  (`(n:$(label))`, `` `:${label}` ``, `"(n:" + label + ")"`) is no label, the others in that
+  string still count. Kuzu's `COPY X FROM` names `X` only where the same text creates it. A
+  label that no file describes is listed among the tables only the code names.
+- **Not read:** Gremlin, ArangoDB's AQL, Apache AGE's `cypher()` inside SQL, GraphQL schemas,
+  Cypher-DSL and neogma, Cypher put together from pieces at run time, a relationship whose type
+  is not written (Spring Data then takes the field's name), labels a `@Node` class inherits, and
+  the labels of a database that is set up elsewhere.
+
+### pgvector and the details of an index
+
+- A database lists the extensions it installs: `CREATE EXTENSION` in SQL or in a string that a
+  migration runs (Alembic's `op.execute`, TypeORM's `queryRunner.query`), Prisma's
+  `extensions = [...]`, Django's `VectorExtension()` and `CreateExtension("pg_trgm")`, and
+  node-pg-migrate's `pgm.createExtension`.
+- A vector column has the type PostgreSQL gives it (`vector(1536)`, `halfvec(768)`,
+  `sparsevec(5)`, `bit(8)`), also when it is written `VectorField(dimensions=1536)`,
+  `Vector(1536)` (also in Alembic's `alter_column` and SQLModel's `sa_type`),
+  `vector("embedding", { dimensions: 1536 })`, sea-query's `.vector(Some(1536))` or Hibernate's
+  `@JdbcTypeCode(SqlTypes.VECTOR)` with `@Array(length = 1536)`.
+- An index says how it is kept, the operator class of each column and its settings:
+  `using hnsw (vector_cosine_ops) with m = 16, ef_construction = 64`. This is read from SQL and
+  as Prisma, Drizzle, SQLAlchemy, Alembic, Django and sea-orm write it. Two indexes on the same
+  columns with another method or operator class are two.
+- Nothing is guessed: a setting that is not written as a plain value is left out, and so is an
+  extension whose name is not one word.
+
 ## Code that exists already
 
 `argus same` lists functions whose body is, word for word or nearly, that of another function of the
@@ -646,6 +746,7 @@ The study behind these choices is in [PRIOR_ART.md](PRIOR_ART.md#2026-12-20-onto
 | `argus-retrieve/src/ask.rs`, `ask/` | The question forms and one answer per form |
 | `argus-retrieve/src/names.rs` | What a name can stand for |
 | `argus-retrieve/src/schema.rs` | What is known about the tables, as text |
+| `argus-index/src/cypher.rs` | Cypher and Kuzu: which labels a query reads and writes, and what its schema statements say |
 | `argus-retrieve/src/same.rs`, `same/` | Code that exists already: the rule, what is left out, the text |
 | `argus-index/src/wording.rs`, `wording/` | A function as a row of words, in every language with functions |
 | `argus-agent/src/repeats.rs` | The candidates for the Reviewer |

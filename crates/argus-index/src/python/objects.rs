@@ -12,6 +12,14 @@ use tree_sitter::Node;
 /// What Django calls the rows of a class.
 const MANAGERS: &[&str] = &["objects", "_default_manager", "_base_manager"];
 
+/// What neomodel calls the nodes of a class: `User.nodes.filter(...)`.
+const NEOMODEL_NODES: &str = "nodes";
+
+/// What the class of a node of neomodel does besides reading:
+/// `User.create(...)`, `User.get_or_create(...)`.
+const NEOMODEL_WRITES: &[&str] = &["create"];
+const NEOMODEL_READS_AND_WRITES: &[&str] = &["get_or_create", "create_or_update"];
+
 /// What a manager or a query of Django does besides reading. Each has a second
 /// form for `await` with an `a` in front.
 const DJANGO_WRITES: &[&str] = &["create", "bulk_create", "bulk_update", "update", "delete"];
@@ -97,6 +105,13 @@ fn is_class(node: Node, src: &[u8]) -> bool {
         _ => None,
     };
     name.is_some_and(|n| text(n, src).starts_with(char::is_uppercase))
+}
+
+/// The class that a call makes an object of right there: `User` in
+/// `User(name="Ann")` and `models.User` in `models.User()`.
+fn class_called<'t>(call: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
+    let class = call.child_by_field_name("function").filter(|_| call.kind() == "call")?;
+    is_class(class, src).then_some(class)
 }
 
 /// The only argument of a call, when that is a class.
@@ -311,6 +326,14 @@ impl Ctx<'_> {
     }
 }
 
+/// Whether the classes of neomodel and gqlalchemy can be used in the file: it
+/// imports a package of a graph database, or none of SQL, as a file of views does
+/// that imports only the models. A class that stands for no label gives nothing
+/// anyway.
+fn may_use_graph_classes(ctx: &Ctx) -> bool {
+    ctx.imports_graph || !ctx.imports_database
+}
+
 /// True for a variable named like a session of SQLAlchemy.
 fn is_session(object: Node, src: &[u8]) -> bool {
     let Some(name) = dotted(object, src) else { return false };
@@ -322,11 +345,15 @@ fn is_session(object: Node, src: &[u8]) -> bool {
 pub(super) fn call_facts(call: Node, object: Node, method: &str, args: &Args, ctx: &mut Ctx, scope: &Scope) {
     let src = ctx.src;
     let at = lines(call);
-    // `Order.objects.filter(...).delete()`, met at `filter`.
+    // `Order.objects.filter(...).delete()`, met at `filter`, and
+    // `User.nodes.get(...)` of neomodel.
     if object.kind() == "attribute" {
-        let is_manager = object
-            .child_by_field_name("attribute")
-            .is_some_and(|a| MANAGERS.contains(&text(a, src)));
+        let of_class = |o: Node| is_class(o, src) && text(o, src).contains(char::is_lowercase);
+        let is_manager = object.child_by_field_name("attribute").is_some_and(|a| {
+            let name = text(a, src);
+            let nodes = name == NEOMODEL_NODES && object.child_by_field_name("object").is_some_and(of_class);
+            MANAGERS.contains(&name) || nodes && may_use_graph_classes(ctx)
+        });
         if let Some(class) = object.child_by_field_name("object").filter(|_| is_manager) {
             let mut methods = vec![method];
             methods.extend(calls_after(call, src));
@@ -343,6 +370,28 @@ pub(super) fn call_facts(call: Node, object: Node, method: &str, args: &Args, ct
         }
     }
     match method {
+        // `User.create(name="Ann")`, `await User.get_or_create({...})` of neomodel.
+        _ if may_use_graph_classes(ctx)
+            && is_class(object, src)
+            && (NEOMODEL_WRITES.contains(&method) || NEOMODEL_READS_AND_WRITES.contains(&method)) =>
+        {
+            ctx.by_object(object, true, at, true, scope);
+            if NEOMODEL_READS_AND_WRITES.contains(&method) {
+                ctx.by_object(object, false, at, true, scope);
+            }
+        }
+        // `User(name="Ann").save()` of neomodel, `User(id=1).load(db)` of gqlalchemy.
+        "save" | "delete" | "load" if may_use_graph_classes(ctx) && object.kind() == "call" => {
+            if let Some(class) = class_called(object, src) {
+                ctx.by_object(class, method != "load", at, true, scope);
+            }
+        }
+        // `memgraph.save_node(User(...))`, `memgraph.load_node(User(...))` of gqlalchemy.
+        "save_node" | "load_node" | "save_relationship" | "load_relationship" if ctx.imports_graph => {
+            if let Some(class) = args.positional.first().and_then(|a| class_called(*a, src)) {
+                ctx.by_object(class, method.starts_with("save"), at, true, scope);
+            }
+        }
         "save" | "asave" | "delete" | "adelete" if !is_session(object, src) => {
             let object = Some(object).filter(|o| o.kind() == "identifier");
             if let Some(class) = object.and_then(|o| class_of(o, ctx)) {

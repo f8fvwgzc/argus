@@ -6,6 +6,7 @@ use super::schema::drizzle::aliased;
 use super::strings::{dotted, text_of};
 use super::{first_name, is_function_value, lines, object_prop, text, Ctx, Scope};
 use crate::facts as shared;
+use crate::graph_calls::{graph_facts, graph_uses};
 use argus_core::{fact, kind, FactSite};
 use tree_sitter::Node;
 
@@ -49,6 +50,25 @@ const MESSAGE_CLIENT_TYPES: &[&str] = &[
     "ClientMqtt",
     "ClientTCP",
 ];
+
+/// Packages of graph databases, and the methods of their objects that take a
+/// query: Neo4j (also Memgraph through it) and the `Neo4jService` of NestJS
+/// around it, Kuzu and LadybugDB, and FalkorDB.
+const GRAPH_DRIVERS: &[(&str, &[&str])] = &[
+    ("neo4j-driver", &["run", "executeQuery"]),
+    ("neo4j-driver-lite", &["run", "executeQuery"]),
+    ("nest-neo4j", &["read", "write"]),
+    ("kuzu", &["query", "querySync", "prepare", "prepareSync"]),
+    ("@ladybugdb/core", &["query", "querySync", "prepare", "prepareSync"]),
+    ("falkordb", &["query", "roQuery"]),
+];
+
+/// The methods that take a query of a graph database in a file: those of the
+/// drivers it imports.
+pub(super) fn graph_methods(ctx: &Ctx) -> Vec<&'static str> {
+    let imported = GRAPH_DRIVERS.iter().filter(|(package, _)| ctx.imports_from(package));
+    imported.flat_map(|(_, methods)| methods.iter().copied()).collect()
+}
 
 /// The last segment of a dotted name, lower-cased, without a leading `_` or `$`.
 fn last_segment(name: &str) -> String {
@@ -229,6 +249,9 @@ pub(super) fn call_facts(call: Node, args: &[Node], ctx: &mut Ctx, scope: &Scope
     let (Some(object), Some(property)) = (f.child_by_field_name("object"), f.child_by_field_name("property")) else {
         return;
     };
+    if ctx.graph_methods.contains(&text(property, ctx.src)) && graph_query(args, ctx, scope) {
+        return;
+    }
     match text(property, ctx.src) {
         "sendToQueue" => {
             if let Some((queue, literal)) = args.first().and_then(|n| ctx.key_of(*n, scope.locals)) {
@@ -277,6 +300,32 @@ pub(super) fn call_facts(call: Node, args: &[Node], ctx: &mut Ctx, scope: &Scope
             drizzle(object, operation, args, ctx, scope);
         }
     }
+}
+
+/// Cypher given to the driver of a graph database: `session.run("MATCH ...")`,
+/// `driver.executeQuery(...)`, `tx.run(...)` in `session.executeRead(tx => ...)`,
+/// `conn.query(...)` of Kuzu and `graph.query(...)` of FalkorDB. The query is the
+/// first argument, written there or held in a constant. True when it was Cypher.
+fn graph_query(args: &[Node], ctx: &mut Ctx, scope: &Scope) -> bool {
+    let Some(first) = args.first().copied() else {
+        return false;
+    };
+    let (pieces, nodes) = match text_of(first, ctx.src) {
+        Some(written) => (written.pieces, written.nodes),
+        None if first.kind() == "identifier" => match ctx.const_pieces(text(first, ctx.src), scope.locals) {
+            Some(held) => (held.clone(), Vec::new()),
+            None => return false,
+        },
+        None => return false,
+    };
+    let Some(uses) = graph_uses(&pieces) else {
+        return false;
+    };
+    // Cypher is no SQL.
+    ctx.sql_seen.extend(nodes);
+    let facts = graph_facts(ctx.path, scope.owner_id, &uses, lines(first), true);
+    ctx.out.facts.extend(facts);
+    true
 }
 
 /// amqplib `channel.publish(exchange, routingKey, content)`. On the default

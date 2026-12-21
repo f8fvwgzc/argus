@@ -1,16 +1,19 @@
 //! What a Python file says about a database: SQLAlchemy, SQLModel and Django
-//! models, Alembic and Django migrations, and SQL in strings.
+//! models, Alembic and Django migrations, the classes of neomodel and
+//! gqlalchemy, and SQL and Cypher in strings.
 
 mod alchemy;
 mod alembic;
 mod django;
+mod neomodel;
 mod values;
 
 use super::strings::{dotted, text_of};
 use super::{lines, text, Args, Ctx};
-use crate::run::is_only_data;
-use crate::sites::{may_be_ddl, takes_away, Sites};
+use crate::run::{is_only_data, By};
+use crate::sites::{as_cypher, cypher_statements, may_be_ddl, takes_away, Sites};
 use argus_core::schema::{SchemaOp, SchemaSite, SchemaSource};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -20,8 +23,17 @@ pub(super) fn read(root: Node, ctx: &Ctx) -> Vec<SchemaSite> {
         return Vec::new();
     }
     let written = text(root, ctx.src);
-    let framework = ["sqlalchemy", "sqlmodel", "alembic", "django", ".Model"];
-    if !framework.iter().any(|w| written.contains(w)) && !may_be_ddl(written) {
+    let framework = [
+        "sqlalchemy",
+        "sqlmodel",
+        "alembic",
+        "django",
+        ".Model",
+        "neomodel",
+        "gqlalchemy",
+    ];
+    let constraint = ctx.imports_graph && written.to_ascii_lowercase().contains("constraint");
+    if !framework.iter().any(|w| written.contains(w)) && !may_be_ddl(written) && !constraint {
         return Vec::new();
     }
     let mut reader = Reader::new(root, ctx);
@@ -55,6 +67,21 @@ struct Reader<'t, 'a> {
     /// What the classes read so far turned out to be, and the variables that
     /// hold a `Table(...)`.
     known: HashMap<&'a str, Known>,
+    /// The classes of a graph read so far, with what they give to the classes
+    /// that extend them.
+    graph_classes: HashMap<&'a str, neomodel::GraphClass>,
+    /// The label of each class of the file, should it be one of nodes.
+    graph_labels: HashMap<&'a str, String>,
+    /// The relationship types that fields named, with their ends and the class
+    /// of their properties.
+    graph_edges: HashSet<(String, Vec<String>, String)>,
+    /// Strings that something in this file runs as a statement, by node id, and
+    /// as Cypher once that is asked ([`super::sql::cypher_runner`]).
+    running: &'a HashMap<usize, By>,
+    cypher_running: &'a OnceCell<HashMap<usize, By>>,
+    /// Whether the file imports a package of a graph database, and one of SQL.
+    imports_graph: bool,
+    imports_database: bool,
     sites: Sites<'a>,
 }
 
@@ -63,6 +90,8 @@ enum Family {
     Alchemy,
     SqlModel,
     Django,
+    /// neomodel and gqlalchemy.
+    Graph,
 }
 
 /// A class that turned out to be a model or a part of one.
@@ -171,10 +200,18 @@ impl<'t, 'a> Reader<'t, 'a> {
             databases: HashSet::new(),
             extended: HashSet::new(),
             known: HashMap::new(),
+            graph_classes: HashMap::new(),
+            graph_labels: HashMap::new(),
+            graph_edges: HashSet::new(),
+            running: &ctx.running,
+            cypher_running: &ctx.cypher_running,
+            imports_graph: ctx.imports_graph,
+            imports_database: ctx.imports_database,
             sites: Sites::new(ctx.path, &ctx.out.symbols),
         };
         reader.bind_module();
         reader.find_classes();
+        reader.graph_labels = neomodel::labels(&reader);
         reader.find_databases();
         let bases = reader.classes.iter().flat_map(|c| c.bases.iter().cloned());
         reader.extended = bases.collect();
@@ -470,15 +507,29 @@ impl<'t, 'a> Reader<'t, 'a> {
         stack.extend(definitions.into_iter().rev().map(|d| (d, place)));
     }
 
-    /// SQL in a string outside of a migration. True when the node is a string:
-    /// nothing in it is looked at again.
+    /// SQL or Cypher in a string outside of a migration. True when the node is
+    /// a string: nothing in it is looked at again.
     fn sql(&mut self, node: Node<'t>, place: Place) -> bool {
         let Some(t) = text_of(node, self.src) else { return false };
+        if let Some(cypher) = as_cypher(&t.pieces) {
+            // The constraints, indexes and tables that a call runs.
+            let by = t.nodes.iter().filter_map(|n| self.running.get(n)).min().copied();
+            let by = super::sql::cypher_runner(self.cypher_running, self.root, self.src, &t.nodes, by);
+            let runs = by == Some(By::Library) || by == Some(By::Word) && self.imports_graph;
+            for s in cypher_statements(&cypher, lines(node)).into_iter().filter(|_| runs) {
+                let certain = !place.conditional && !takes_away(&s.op);
+                self.sites.add(s.lines, SchemaSource::Migration, certain, s.op);
+            }
+            return true;
+        }
         let is_ddl = t.pieces.iter().any(|p| match p {
             crate::facts::Piece::Text(t) => may_be_ddl(t),
             crate::facts::Piece::Hole(_) => false,
         });
-        if is_ddl && !is_only_data(node, self.src) {
+        // A file of a graph database that imports nothing of SQL sends it no SQL:
+        // `ALTER TABLE User ADD age INT64` there is Kuzu's.
+        let of_graph_only = self.imports_graph && !self.imports_database;
+        if is_ddl && !of_graph_only && !is_only_data(node, self.src) {
             if let values::Value::Text(pieces, at) = self.value(node, &values::Names::default()) {
                 self.add_code_sql(&pieces, at, !place.conditional);
             }
@@ -497,6 +548,7 @@ impl<'t, 'a> Reader<'t, 'a> {
     fn class(&mut self, class: &Class<'t, 'a>) -> bool {
         let known = self
             .sql_model(class)
+            .or_else(|| self.graph_model(class))
             .or_else(|| self.django_model(class))
             .or_else(|| self.alchemy_model(class));
         let is_model = known.is_some();

@@ -19,8 +19,8 @@ enum Goes<'a> {
     Nowhere,
     /// To a call that runs SQL.
     ToDatabase,
-    /// To a call that can run SQL, and as well something else.
-    ToWord,
+    /// To a call that can run SQL, and as well something else, of this name.
+    ToWord(&'a str),
     /// To the function of this name.
     ToFunction(&'a str),
     /// To a name that is used in these bytes.
@@ -81,6 +81,25 @@ pub(crate) fn texts_that_run(root: Node, src: &[u8]) -> HashSet<usize> {
 /// The nodes of the texts that run. `is_called_to_run` tells whether a function
 /// has the name of one that runs the statement it is given.
 pub(crate) fn who_runs(root: Node, src: &[u8], is_called_to_run: &dyn Fn(&str) -> bool) -> HashMap<usize, By> {
+    runs(root, src, is_called_to_run, &|_| true)
+}
+
+/// The nodes of the texts that run as Cypher. As [`who_runs`], except that of
+/// the methods named with a word that many things have only `run` runs a
+/// statement (`session.run`, `tx.run`, `graph.run`): `cache.get("MATCH ...")`
+/// and `st.text("MATCH ...")` do not.
+pub(crate) fn who_runs_cypher(root: Node, src: &[u8], is_called_to_run: &dyn Fn(&str) -> bool) -> HashMap<usize, By> {
+    runs(root, src, is_called_to_run, &|word| plain(word) == "run")
+}
+
+/// [`who_runs`], where `word_runs` tells which methods named with a word run
+/// what they are given.
+fn runs(
+    root: Node,
+    src: &[u8],
+    is_called_to_run: &dyn Fn(&str) -> bool,
+    word_runs: &dyn Fn(&str) -> bool,
+) -> HashMap<usize, By> {
     let (mut leaves, functions) = read(root, src);
     let mut names: HashMap<&str, BTreeSet<usize>> = HashMap::new();
     let mut helpers: HashSet<&str> = HashSet::new();
@@ -92,7 +111,7 @@ pub(crate) fn who_runs(root: Node, src: &[u8], is_called_to_run: &dyn Fn(&str) -
                 let runs = match &leaf.goes {
                     Goes::Nowhere => false,
                     Goes::ToDatabase => true,
-                    Goes::ToWord => by != By::Library,
+                    Goes::ToWord(word) => by != By::Library && word_runs(word),
                     Goes::ToFunction(name) => helpers.contains(name) || (by == By::Project && is_called_to_run(name)),
                     Goes::ToName(name, bytes) => is_used(&names, name, bytes),
                 };
@@ -229,7 +248,7 @@ fn goes_to<'a>(
                 Goes::Nowhere
             } else if runs_sql(name) {
                 match is_word(name) && !is_on_database(call.node, src) {
-                    true => Goes::ToWord,
+                    true => Goes::ToWord(name),
                     false => Goes::ToDatabase,
                 }
             } else {
@@ -304,7 +323,8 @@ const ONLY_REWRITES: &[&str] = &[
 
 /// Names of functions that send the statement they get to a database, or make a
 /// query of it, as the libraries of Python and JavaScript write them: in small
-/// letters, without `_` and `$`.
+/// letters, without `_` and `$`. The statement can be Cypher too (`cypher_query`
+/// of neomodel, `execute_and_fetch` of gqlalchemy, `ro_query` of FalkorDB).
 const RUNS_SQL: &[&str] = &[
     "all",
     "any",
@@ -312,6 +332,7 @@ const RUNS_SQL: &[&str] = &[
     "copy",
     "copyexpert",
     "cursor",
+    "cypherquery",
     "declare",
     "each",
     "exec",
@@ -319,6 +340,7 @@ const RUNS_SQL: &[&str] = &[
     "execquery",
     "execsql",
     "execute",
+    "executeandfetch",
     "executeasync",
     "executebatch",
     "executemany",
@@ -362,6 +384,7 @@ const RUNS_SQL: &[&str] = &[
     "rawsql",
     "readsql",
     "readsqlquery",
+    "roquery",
     "run",
     "runquery",
     "runsql",

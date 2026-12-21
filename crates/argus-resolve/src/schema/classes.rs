@@ -3,7 +3,7 @@
 use super::order::folder_of;
 use super::replay::{column_at, key_at};
 use crate::symbols::family;
-use argus_core::schema::{ColumnDef, Key, SchemaOp, SchemaSite, TableDef};
+use argus_core::schema::{is_graph_relation, relation_end, ColumnDef, Key, KeyKind, SchemaOp, SchemaSite, TableDef};
 use argus_core::FileRec;
 use std::collections::{HashMap, HashSet};
 
@@ -216,6 +216,74 @@ pub(super) struct Included {
     pub keys: Vec<Key>,
     /// False when one of the classes could not be told, or is not certain itself.
     pub open: bool,
+    /// Of a relationship type of a graph: what a key to the node of a class it
+    /// names ([`Ends::of`]) is instead, by the class as the type writes it. The
+    /// class of the properties of a relationship gives the node at its other
+    /// end; one that stands for a relationship type itself is no node.
+    pub ends: Ends,
+}
+
+/// What the keys of a relationship type to the nodes of some classes are
+/// instead: `Some` key to the node at the other end, or `None` for no key.
+#[derive(Default)]
+pub(super) struct Ends(Vec<(String, Option<Key>)>);
+
+impl Ends {
+    /// The keys of a relationship type with each key that names one of these
+    /// classes as its node replaced, or left out.
+    pub fn of(&self, keys: Vec<Key>) -> Vec<Key> {
+        if self.0.is_empty() {
+            return keys;
+        }
+        keys.into_iter()
+            .filter_map(|key| {
+                let Some(start) = end_of(&key) else {
+                    return Some(key);
+                };
+                let to = key.to.as_ref().filter(|to| to.by_type);
+                let Some((_, instead)) = to.and_then(|to| self.0.iter().find(|(class, _)| *class == to.table)) else {
+                    return Some(key);
+                };
+                let target = instead.as_ref()?;
+                let to = target.to.as_ref()?;
+                let mut new = relation_end(start, class_name(&to.table).1);
+                new.to = Some(to.clone());
+                // The class is known now; the node is as sure as the class says.
+                new.guessed = target.guessed;
+                new.line = key.line;
+                new.file.clone_from(&key.file);
+                Some(new)
+            })
+            .collect()
+    }
+}
+
+/// Leaves out of the keys of a relationship type each one to the node of a
+/// class when another key of the same name names the label itself: two classes
+/// say the same end, and the one in another file than the node knew only the
+/// class.
+pub(super) fn without_guessed_ends(keys: &mut Vec<Key>) {
+    let by_type = |k: &Key| k.to.as_ref().is_some_and(|to| to.by_type);
+    let by_label: HashSet<String> = keys
+        .iter()
+        .filter(|k| end_of(k).is_some() && !by_type(k))
+        .map(|k| k.name.clone())
+        .collect();
+    keys.retain(|k| end_of(k).is_none() || !by_type(k) || !by_label.contains(&k.name));
+}
+
+/// Which end of a relationship type a key that [`relation_end`] makes is
+/// about, `Some(true)` for the start, also when it names the class of the node.
+fn end_of(key: &Key) -> Option<bool> {
+    if key.kind != KeyKind::Foreign || !key.columns.is_empty() || key.to.is_none() {
+        return None;
+    }
+    let word = key.name.split(' ').next()?;
+    match word {
+        "start" => Some(true),
+        "end" => Some(false),
+        _ => None,
+    }
 }
 
 /// What tells one class from another.
@@ -309,18 +377,26 @@ impl<'a> Classes<'a> {
         }
     }
 
-    /// Everything the classes in `names`, written in the file at `path`, give,
-    /// through all the classes they name in turn. The farthest comes first, and
-    /// of two columns of one name the nearer counts. `own` is the class that
-    /// names them: one configured in another file than it is written in names
-    /// itself.
-    pub fn included(&self, own: &str, names: &'a [String], path: &'a str) -> Included {
+    /// Everything the classes that `def` includes, written in the file at `path`,
+    /// give, through all the classes they name in turn. The farthest comes
+    /// first, and of two columns of one name the nearer counts. The class of
+    /// `def` names them: one configured in another file than it is written in
+    /// names itself.
+    ///
+    /// A relationship type of a graph has properties from a class of them
+    /// alone (`@RelationshipProperties`); the class of the node at its end,
+    /// which the reader could not tell apart from one, gives it none.
+    pub fn included(&self, def: &'a TableDef, path: &'a str) -> Included {
+        let (own, names) = (def.type_name.as_str(), &def.includes);
+        let of_nodes = is_graph_relation(&def.name);
         let mut found = Included::default();
-        let mut mixins: Vec<&SchemaSite> = Vec::new();
+        // Each with whether its key to a node is the other end of `def`.
+        let mut mixins: Vec<(&SchemaSite, bool)> = Vec::new();
         let mut seen: HashSet<usize> = HashSet::new();
         // A stack of its own: a chain of classes can be longer than that of calls.
-        let mut open: Vec<(&str, &str)> = names.iter().rev().map(|n| (n.as_str(), path)).collect();
-        while let Some((name, path)) = open.pop() {
+        // The classes `def` names itself are the ones its keys may name.
+        let mut open: Vec<(&str, &str, bool)> = names.iter().rev().map(|n| (n.as_str(), path, of_nodes)).collect();
+        while let Some((name, path, direct)) = open.pop() {
             let family = self.families.of(path);
             let table = match class_name(name).1 == class_name(own).1 {
                 true => None,
@@ -328,7 +404,15 @@ impl<'a> Classes<'a> {
             };
             let Some((hit, fits)) = self.mixins.find(family, name, path) else {
                 // A table class gives its columns or not, by rules of its framework.
-                found.open |= table.is_some();
+                found.open |= table.is_some() && !of_nodes;
+                // OGM's `@RelationshipEntity`: the class of a relationship type.
+                let one = table.and_then(|(t, fits)| match (t.things, fits) {
+                    ([only], true) => Some(&self.sites[*only].op),
+                    _ => None,
+                });
+                if direct && matches!(one, Some(SchemaOp::CreateTable(t)) if is_graph_relation(&t.name)) {
+                    found.ends.0.push((name.to_string(), None));
+                }
                 continue;
             };
             let hidden = table.is_some_and(|(t, _)| t.is_nearer_than(&hit));
@@ -341,19 +425,30 @@ impl<'a> Classes<'a> {
                 continue;
             }
             found.open |= !site.certain;
-            mixins.push(site);
-            if let SchemaOp::Mixin { includes, .. } = &site.op {
-                open.extend(includes.iter().rev().map(|n| (n.as_str(), site.file_path.as_str())));
+            if let SchemaOp::Mixin { includes, keys, .. } = &site.op {
+                // `@RelationshipProperties`: its key to the node at the other end.
+                let target = keys.iter().find(|k| direct && end_of(k).is_some());
+                if let Some(target) = target {
+                    found.ends.0.push((name.to_string(), Some(key_at(site, target))));
+                }
+                mixins.push((site, target.is_some()));
+                open.extend(
+                    includes
+                        .iter()
+                        .rev()
+                        .map(|n| (n.as_str(), site.file_path.as_str(), false)),
+                );
             }
         }
         let mut columns = ColumnList::default();
-        for site in mixins.into_iter().rev() {
+        for (site, targets) in mixins.into_iter().rev() {
             if let SchemaOp::Mixin {
                 columns: given, keys, ..
             } = &site.op
             {
                 columns.extend(given.iter().map(|c| column_at(site, c)));
-                found.keys.extend(keys.iter().map(|k| key_at(site, k)));
+                let keys = keys.iter().filter(|k| !targets || end_of(k).is_none());
+                found.keys.extend(keys.map(|k| key_at(site, k)));
             }
         }
         found.columns = columns.list;

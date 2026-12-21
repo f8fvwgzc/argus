@@ -4,7 +4,7 @@
 //! Pure functions over the stored schema. The result is an order and not a
 //! verdict: nothing here says that two tables hold the same.
 
-use argus_core::schema::{compared, last_part, Database, Schema, SchemaSource, Table};
+use argus_core::schema::{compared, is_graph_name, last_part, Database, Schema, SchemaSource, Table};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Columns that nearly every table has. They say nothing about what is in it.
@@ -167,6 +167,7 @@ pub fn closest<'a>(new: &Table, old: &[&'a Table]) -> Vec<Near<'a>> {
     let whole = telling_columns(new);
     let mut found: Vec<Near> = old
         .iter()
+        .filter(|table| same_kind(new, table))
         .filter(|table| !name.is_disjoint(&name_words(table)) || !whole.is_disjoint(&telling_columns(table)))
         .map(|table| Near {
             table,
@@ -241,12 +242,18 @@ pub fn added<'a>(seen: &BTreeSet<String>, before: &Schema, after: &'a Schema) ->
                 table,
                 renamed_from: gone
                     .iter()
-                    .find(|old| same_columns(old, table))
+                    .find(|old| same_kind(old, table) && same_columns(old, table))
                     .map(|old| old.name.clone()),
             });
         }
     }
     found
+}
+
+/// Whether both are tables of SQL, or both labels or types of a graph: the label
+/// `:User` is never close to the table `users`, whatever their words.
+fn same_kind(a: &Table, b: &Table) -> bool {
+    is_graph_name(&a.name) == is_graph_name(&b.name)
 }
 
 fn same_columns(a: &Table, b: &Table) -> bool {
@@ -571,6 +578,41 @@ mod tests {
         after.databases[2].tables[0].place = at("tools/login_event.py");
         let found = added(&seen, &before, &after);
         assert!(old_tables(&seen, &after, &found[0]).is_empty());
+    }
+
+    #[test]
+    fn a_label_is_never_close_to_a_table_of_sql() {
+        let old = [
+            table("users", "id name email"),
+            table(":User", "id name email"),
+            table("user_logins", "user_id at"),
+        ];
+        let label = table(":Users", "name email");
+        assert_eq!(
+            order(&label, &old).into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            [":User"]
+        );
+        let sql = table("users_archive", "name email");
+        let names: Vec<String> = order(&sql, &old).into_iter().map(|(n, _)| n).collect();
+        assert!(!names.iter().any(|n| n.starts_with(':')), "{names:?}");
+        // A label that is new is not a table of SQL with another name.
+        let before = schema(vec![database(
+            "m",
+            SchemaSource::Migration,
+            vec![table("users", "id name email")],
+        )]);
+        let after = schema(vec![database(
+            "m",
+            SchemaSource::Migration,
+            vec![table(":User", "id name email")],
+        )]);
+        let found = added(&names_of(&before), &before, &after);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].renamed_from, None);
+    }
+
+    fn names_of(schema: &Schema) -> BTreeSet<String> {
+        names(schema)
     }
 
     #[test]

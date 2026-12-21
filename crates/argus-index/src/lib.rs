@@ -9,6 +9,7 @@
 
 mod bulky;
 mod checkout;
+mod cypher;
 mod ddl;
 mod definitions;
 mod document;
@@ -17,6 +18,7 @@ mod generic;
 pub mod git;
 mod go;
 mod go_head;
+mod graph_calls;
 mod jvm_types;
 mod names;
 mod packages;
@@ -31,6 +33,7 @@ pub mod wording;
 
 pub use bulky::{bulky_dirs, bulky_dirs_with, ignore_file, BulkyDir, BulkyLimits, BULKY_NAMES};
 pub use checkout::{is_checkout, is_in_other_checkout, is_submodule, main_checkout};
+pub use cypher::{cypher_schema, cypher_uses, is_cypher};
 pub use document::is_document;
 pub use generic::parse_generic;
 pub use python::parse_python;
@@ -45,7 +48,7 @@ use std::path::{Path, PathBuf};
 /// Counts the changes of what this crate takes out of a file. Raise it with every
 /// one: an unchanged file is not read again, so a graph stored by an older Argus
 /// keeps its old calls and facts until somebody sees that this number is another.
-pub const RULES: u32 = 23;
+pub const RULES: u32 = 24;
 
 /// A source file found by [`scan`].
 #[derive(Debug, Clone, PartialEq)]
@@ -271,6 +274,8 @@ pub fn parse_file(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Resu
     let mut parsed = match lang {
         lang::PYTHON => parse_python(rel_path, service, src, hash)?,
         lang::TYPESCRIPT | lang::JAVASCRIPT => parse_typescript(rel_path, service, src, hash)?,
+        // `.cql` is Cypher or Cassandra's language; Cassandra's is not read.
+        document::CYPHER if document::is_other_than_cypher(rel_path, src) => return Ok(None),
         doc if document::is_document(doc) => document::parse_document(rel_path, service, src, hash, doc)?,
         // `.m` is Objective-C or MATLAB; MATLAB read as Objective-C is garbage.
         lang::OBJC if rel_path.ends_with(".m") && !generic::is_objc_source(src) => return Ok(None),

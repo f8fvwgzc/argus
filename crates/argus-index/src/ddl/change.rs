@@ -3,7 +3,9 @@
 
 use super::cursor::{can_be_name, split, written, Cursor, Name};
 use super::lex::{Kind, Lexer, Place, Token};
-use super::table::{column, entry, key_columns, lines, starts_key, table_key, unread, Style, AT_RUN_TIME, NO_NAME};
+use super::table::{
+    column, entry, key_columns, lines, ops_at, starts_key, table_key, unread, Style, AT_RUN_TIME, NO_NAME,
+};
 use super::{Reader, Statement};
 use argus_core::schema::{Key, KeyKind, SchemaOp};
 
@@ -230,7 +232,8 @@ impl Reader {
             true => None,
             false => c.short_name(),
         };
-        using(&mut c);
+        // MySQL writes the method in front of the table, PostgreSQL behind it.
+        let mut method = using(&mut c);
         if !c.eat("ON") {
             return;
         }
@@ -238,7 +241,7 @@ impl Reader {
         let Some(table) = c.name().filter(can_be_name) else {
             return;
         };
-        using(&mut c);
+        method = using(&mut c).or(method);
         if !c.closes() {
             return;
         }
@@ -256,17 +259,33 @@ impl Reader {
             name: name.map(|n| n.text).unwrap_or_default(),
             columns: key_columns(&c, inner),
             line: all.0,
+            ops: key_ops(&c, inner),
             ..Key::default()
         };
         // A `WHERE` inside of a parenthesis is none of the index.
         while !c.done() && !c.is("WHERE") {
-            if c.paren().is_none() {
+            if c.is("WITH") && c.peek(1).is_some_and(|t| t.is_sign("(")) {
+                c.at += 1;
+                let inner = c.paren().unwrap_or_default();
+                key.options = index_options(&c, inner);
+            } else if c.is("USING") && c.peek(1).is_some_and(|t| t.kind == Kind::Word) {
+                // MySQL: `(a) USING BTREE`.
+                method = using(&mut c).or(method);
+            } else if c.paren().is_none() {
                 c.at += 1;
             }
         }
         if c.eat("WHERE") {
-            key.condition = written(c.sql, until_option(c.rest()));
+            let condition = until_option(c.rest());
+            key.condition = written(c.sql, condition);
+            // SQL Server: `WHERE ... WITH (ONLINE = ON)`.
+            let mut behind = c.over(&c.rest()[condition.len()..]);
+            if behind.eat("WITH") && key.options.is_empty() {
+                let inner = behind.paren().unwrap_or_default();
+                key.options = index_options(&c, inner);
+            }
         }
+        key.method = method.unwrap_or_default();
         if key.columns.is_empty() {
             return;
         }
@@ -278,6 +297,10 @@ impl Reader {
     pub(super) fn drop(&mut self, mut c: Cursor, certain: bool, ended: bool) {
         let sentence = !self.trusted && !ended && Style::of(&c) == Style::Sentence;
         let all = lines(c.sql, c.toks);
+        if c.eat("EXTENSION") {
+            self.drop_extension(c, certain, sentence);
+            return;
+        }
         c.eat_any(&["FOREIGN", "TEMPORARY"]);
         let (table, index, kind) = (c.eat("TABLE"), c.eat("INDEX"), c.eat("TYPE"));
         if !(table || index || kind) {
@@ -346,6 +369,31 @@ impl Reader {
                     None => self.add(SchemaOp::DropEnum { name: name.text }, all, certain),
                 }
             }
+        }
+    }
+
+    /// `DROP EXTENSION [IF EXISTS] a, b [CASCADE]`, behind the word `EXTENSION`.
+    fn drop_extension(&mut self, mut c: Cursor, certain: bool, sentence: bool) {
+        let all = lines(c.sql, c.toks);
+        c.eat("IF EXISTS");
+        let mut names: Vec<Name> = Vec::new();
+        loop {
+            let Some(name) = c.short_name().filter(|n| can_be_name(n) && !n.text.is_empty()) else {
+                return;
+            };
+            names.push(name);
+            if !c.eat_sign(",") {
+                break;
+            }
+        }
+        c.eat_any(&["CASCADE", "RESTRICT"]);
+        // "Drop extension packs from the list"
+        if sentence || !self.trusted && !(c.done() || c.is_any(&["END", "ELSE"])) {
+            return;
+        }
+        for name in names {
+            let certain = certain && name.certain;
+            self.add(SchemaOp::DropExtension { name: name.text }, all, certain);
         }
     }
 
@@ -488,11 +536,36 @@ fn has_hole(part: &[Token]) -> bool {
         && (part[0].kind == Kind::Hole || part[0].is_any(&["ADD", "DROP", "ALTER", "RENAME", "MODIFY", "CHANGE"]))
 }
 
-/// `USING btree`
-fn using(c: &mut Cursor) {
-    if c.eat("USING") {
-        c.at += 1;
+/// `USING btree`: the method in small letters, `None` when none stands here.
+fn using(c: &mut Cursor) -> Option<String> {
+    if !c.eat("USING") {
+        return None;
     }
+    let method = c.peek(0).filter(|t| matches!(t.kind, Kind::Word | Kind::Name));
+    c.at += 1;
+    method.map(|t| t.text.to_lowercase())
+}
+
+/// The operator class of each column of an index, "" for a column without one:
+/// `(embedding vector_cosine_ops, lower(name) text_pattern_ops, id)`. Empty when
+/// no column has one.
+pub(super) fn key_ops(c: &Cursor, toks: &[Token]) -> Vec<String> {
+    let one = |part: &[Token]| ops_at(c, part).map_or_else(String::new, |at| written(c.sql, &part[at]));
+    let ops: Vec<String> = split(toks).into_iter().map(one).collect();
+    match ops.iter().all(String::is_empty) {
+        true => Vec::new(),
+        false => ops,
+    }
+}
+
+/// The settings of an index in one spelling: `name = value` with ", " between.
+pub(super) fn index_options(c: &Cursor, toks: &[Token]) -> String {
+    let one = |part: &[Token]| match part.iter().position(|t| t.is_sign("=")) {
+        Some(at) => format!("{} = {}", written(c.sql, &part[..at]), written(c.sql, &part[at + 1..])),
+        None => written(c.sql, part),
+    };
+    let parts: Vec<String> = split(toks).into_iter().map(one).collect();
+    parts.join(", ")
 }
 
 /// The condition of an index ends at an option of SQL Server.

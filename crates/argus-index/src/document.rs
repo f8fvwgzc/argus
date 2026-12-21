@@ -1,5 +1,5 @@
 //! Files that are not code but that tasks touch: HTML pages, stylesheets,
-//! Markdown, SQL and Prisma schemas, `go.mod`, `go.work` and configuration. Each becomes a `document` symbol
+//! Markdown, SQL and Prisma schemas, scripts of Cypher, `go.mod`, `go.work` and configuration. Each becomes a `document` symbol
 //! with a short outline as its signature, plus one `section` symbol per
 //! heading, element id, selector, table or top-level key, with its line range.
 //! A task such as "make the checkout button blue" then finds `#checkout` in
@@ -8,11 +8,12 @@
 //!
 //! The outline is read from the text with simple line rules, not a parser: it
 //! only has to say where things are, and it never produces edges. What a SQL
-//! file or a Prisma schema says about tables is read beside it ([`crate::ddl`],
-//! [`crate::prisma`]) and given as schema sites.
+//! file, a Prisma schema or a script of Cypher says about tables is read beside
+//! it ([`crate::ddl`], [`crate::prisma`], [`crate::cypher`]) and given as schema
+//! sites.
 
 use crate::stacks::schema_site;
-use crate::{cap_body, ddl, go, prisma, unique_ids};
+use crate::{cap_body, cypher, ddl, go, prisma, sites, unique_ids};
 use anyhow::Result;
 use argus_core::schema::{SchemaOp, SchemaSite, SchemaSource};
 use argus_core::{file_id, kind, symbol_id, FileRec, ParsedFile, SymbolRec};
@@ -23,6 +24,9 @@ pub const HTML: &str = "html";
 pub const CSS: &str = "css";
 pub const MARKDOWN: &str = "markdown";
 pub const SQL: &str = "sql";
+/// A script of Cypher: the schema, the migrations or the seed data of a graph
+/// database (Neo4j, Memgraph, Kuzu, LadybugDB).
+pub const CYPHER: &str = "cypher";
 pub const PRISMA: &str = "prisma";
 pub const YAML: &str = "yaml";
 pub const TOML: &str = "toml";
@@ -43,6 +47,8 @@ pub fn lang_of_extension(ext: &str) -> Option<&'static str> {
         "css" | "scss" | "sass" | "less" => CSS,
         "md" | "markdown" | "mdx" => MARKDOWN,
         "sql" => SQL,
+        // `.cql` is Cassandra's too: [`is_other_than_cypher`] leaves such a file out.
+        "cypher" | "cyp" | "cql" => CYPHER,
         "prisma" => PRISMA,
         "yaml" | "yml" => YAML,
         "toml" => TOML,
@@ -54,8 +60,18 @@ pub fn lang_of_extension(ext: &str) -> Option<&'static str> {
 pub fn is_document(lang: &str) -> bool {
     matches!(
         lang,
-        HTML | CSS | MARKDOWN | SQL | PRISMA | YAML | TOML | JSON | GO_MOD | GO_WORK
+        HTML | CSS | MARKDOWN | SQL | CYPHER | PRISMA | YAML | TOML | JSON | GO_MOD | GO_WORK
     )
+}
+
+/// Whether a file that [`lang_of_extension`] takes for Cypher is something else:
+/// a `.cql` file is Cypher only when its text is ([`cypher::is_cypher`]), and
+/// otherwise most likely Cassandra's.
+pub fn is_other_than_cypher(path: &str, src: &[u8]) -> bool {
+    let is_cql = path
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("cql"));
+    is_cql && !cypher::is_cypher(&decode(src))
 }
 
 /// Lock files and minified files are generated: never indexed.
@@ -79,7 +95,7 @@ pub fn comment_token(lang: &str) -> Option<&'static str> {
         CSS => "/*",
         SQL => "--",
         YAML | TOML => "#",
-        JSON | PRISMA | GO_MOD | GO_WORK => "//",
+        JSON | PRISMA | CYPHER | GO_MOD | GO_WORK => "//",
         _ => return None,
     })
 }
@@ -117,9 +133,9 @@ fn is_test(path: &str) -> bool {
     folders.split('/').any(|f| FOLDERS.contains(&f)) || stem.starts_with("test_") || stem.ends_with("_test")
 }
 
-/// Whether a SQL file is the whole schema or one step of a chain, by its name
-/// and, where the name leaves it open, by what is in it.
-fn source_of(path: &str, text: &str, statements: &[ddl::Statement]) -> SchemaSource {
+/// Whether a file of SQL or Cypher is the whole schema or one step of a chain,
+/// by its name and, where the name leaves it open, by what its statements do.
+fn source_of(path: &str, text: &str, ops: &[&SchemaOp]) -> SchemaSource {
     let lower = path.to_ascii_lowercase();
     let (folders, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
@@ -154,18 +170,19 @@ fn source_of(path: &str, text: &str, statements: &[ddl::Statement]) -> SchemaSou
         *first,
         "init" | "initdb" | "initial" | "setup" | "bootstrap" | "install" | "tables" | "database" | "create"
     );
-    let creates = |s: &ddl::Statement| {
+    let creates = |op: &&SchemaOp| {
         matches!(
-            s.op,
+            op,
             SchemaOp::CreateTable(_)
                 | SchemaOp::AddKey { .. }
                 | SchemaOp::CreateEnum { .. }
                 | SchemaOp::Comment { .. }
                 | SchemaOp::View { .. }
+                | SchemaOp::CreateExtension { .. }
         )
     };
-    let has_table = statements.iter().any(|s| matches!(s.op, SchemaOp::CreateTable(_)));
-    match begins && words.len() <= 2 && has_table && statements.iter().all(creates) {
+    let has_table = ops.iter().any(|op| matches!(op, SchemaOp::CreateTable(_)));
+    match begins && words.len() <= 2 && has_table && ops.iter().all(creates) {
         true => SchemaSource::Snapshot,
         false => SchemaSource::Migration,
     }
@@ -190,7 +207,9 @@ fn table_of(op: &SchemaOp) -> &str {
         | SchemaOp::DropEnum { .. }
         | SchemaOp::Mixin { .. }
         | SchemaOp::OfType { .. }
-        | SchemaOp::View { .. } => "",
+        | SchemaOp::View { .. }
+        | SchemaOp::CreateExtension { .. }
+        | SchemaOp::DropExtension { .. } => "",
     }
 }
 
@@ -201,7 +220,8 @@ fn sql_sites(path: &str, text: &str, document: &str, sections: &[SymbolRec]) -> 
         return Vec::new();
     }
     let statements = ddl::file_statements(text);
-    let source = source_of(path, text, &statements);
+    let ops: Vec<&SchemaOp> = statements.iter().map(|s| &s.op).collect();
+    let source = source_of(path, text, &ops);
     let of_table = |s: &&SymbolRec| s.name.starts_with("table ") || s.name.starts_with("view ");
     let by_line: HashMap<i64, &str> = sections
         .iter()
@@ -225,6 +245,207 @@ fn sql_sites(path: &str, text: &str, document: &str, sections: &[SymbolRec]) -> 
             schema_site(path, owner, s.lines, seq as i64, source, s.certain, s.op)
         })
         .collect()
+}
+
+/// A statement of a script of Cypher that says something about the schema.
+struct Script {
+    /// Its first and last line, from 0.
+    first: usize,
+    last: usize,
+    ops: Vec<SchemaOp>,
+    /// A constraint, an index or a table, and not data that it writes.
+    about_schema: bool,
+}
+
+/// The statements of a script of Cypher that say something about the schema, in
+/// the order they run. A statement ends at its `;`, or else with the last line
+/// of text before the next one.
+///
+/// Data that a statement writes with parameters (`MERGE (u:User {id: $id})`) is
+/// a query that a program runs and gives the values of, not seed data, unless
+/// the script gives them itself (`:param id => 1`).
+fn scripts(text: &str, lines: &[&str]) -> Vec<Script> {
+    let mut out: Vec<Script> = Vec::new();
+    for (op, line) in cypher::cypher_schema(text) {
+        match out.last_mut() {
+            Some(last) if last.first == line => last.ops.push(op),
+            _ => out.push(Script {
+                first: line,
+                last: line,
+                ops: vec![op],
+                about_schema: lines.get(line).is_some_and(|l| sites::is_about_schema(l)),
+            }),
+        }
+    }
+    let starts: Vec<usize> = out.iter().map(|s| s.first).collect();
+    for (i, script) in out.iter_mut().enumerate() {
+        let next = starts.get(i + 1).copied().unwrap_or(lines.len());
+        script.last = statement_end(lines, script.first, next);
+    }
+    let sets_parameters = lines.iter().any(|l| {
+        l.trim_start()
+            .get(..6)
+            .is_some_and(|w| w.eq_ignore_ascii_case(":param"))
+    });
+    out.retain(|s| {
+        s.about_schema || sets_parameters || !has_parameter(lines.get(s.first..=s.last).unwrap_or_default())
+    });
+    out
+}
+
+/// Whether Cypher has a parameter (`$id`, `$0`), outside of strings and comments.
+fn has_parameter(lines: &[&str]) -> bool {
+    let mut quote: Option<char> = None;
+    let mut in_comment = false;
+    for line in lines {
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if in_comment {
+                in_comment = !(c == '*' && chars.next_if_eq(&'/').is_some());
+                continue;
+            }
+            match quote {
+                Some(_) if c == '\\' => {
+                    chars.next();
+                }
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None if c == '/' && chars.next_if_eq(&'/').is_some() => break,
+                None if c == '/' && chars.next_if_eq(&'*').is_some() => in_comment = true,
+                None if c == '$' => {
+                    if chars
+                        .peek()
+                        .is_some_and(|n| n.is_alphanumeric() || matches!(n, '_' | '`'))
+                    {
+                        return true;
+                    }
+                }
+                None if matches!(c, '\'' | '"' | '`') => quote = Some(c),
+                None => {}
+            }
+        }
+    }
+    false
+}
+
+/// The line, from 0, of the `;` that ends the statement of Cypher that starts on
+/// line `first`, outside of strings and comments. Without one, the last line
+/// before `next` that is not empty and no comment.
+fn statement_end(lines: &[&str], first: usize, next: usize) -> usize {
+    let mut quote: Option<char> = None;
+    let mut in_comment = false;
+    let mut last = first;
+    for (at, line) in lines.iter().enumerate().take(next.max(first + 1)).skip(first) {
+        let mut chars = line.chars().peekable();
+        let mut is_text = false;
+        while let Some(c) = chars.next() {
+            if in_comment {
+                in_comment = !(c == '*' && chars.next_if_eq(&'/').is_some());
+                continue;
+            }
+            match quote {
+                Some(_) if c == '\\' => {
+                    chars.next();
+                }
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None if c == '/' && chars.next_if_eq(&'/').is_some() => break,
+                None if c == '/' && chars.next_if_eq(&'*').is_some() => {
+                    in_comment = true;
+                    continue;
+                }
+                None if c == ';' => return at,
+                None if matches!(c, '\'' | '"' | '`') => quote = Some(c),
+                None => {}
+            }
+            is_text |= quote.is_some() || !c.is_whitespace();
+        }
+        if is_text {
+            last = at;
+        }
+    }
+    last
+}
+
+/// What the outline calls a statement of Cypher: `constraint user_email`,
+/// `index :User`, `node table :User`, `create :User, [:FOLLOWS]`.
+fn script_title(line: &str, ops: &[SchemaOp]) -> String {
+    let mut rest = line.trim_start();
+    while let Some(after) = rest.strip_prefix("/*") {
+        rest = after.split_once("*/").map_or("", |(_, r)| r).trim_start();
+    }
+    let words: Vec<&str> = rest
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ';' | ':'))
+        .filter(|w| !w.is_empty())
+        .take(8)
+        .collect();
+    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
+    let is = |at: usize, word: &str| upper.get(at).is_some_and(|w| w == word);
+    let mut tables: Vec<&str> = Vec::new();
+    for table in ops.iter().map(table_of).filter(|t| !t.is_empty()) {
+        if !tables.contains(&table) {
+            tables.push(table);
+        }
+    }
+    let about = tables.join(", ");
+    // `CREATE CONSTRAINT user_email FOR ...`, `CREATE RANGE INDEX IF NOT EXISTS FOR ...`.
+    let named = |at: usize| {
+        let is_name = upper
+            .get(at)
+            .is_some_and(|w| !matches!(w.as_str(), "FOR" | "ON" | "IF"));
+        words.get(at).filter(|_| is_name).copied()
+    };
+    let drop = if is(0, "DROP") { "drop " } else { "" };
+    let index = (1..4).find(|at| is(*at, "INDEX"));
+    let title = if is(1, "CONSTRAINT") {
+        format!("{drop}constraint {}", named(2).unwrap_or(&about))
+    } else if let Some(at) = index.filter(|_| is(0, "CREATE") || is(0, "DROP")) {
+        format!("{drop}index {}", named(at + 1).unwrap_or(&about))
+    } else if (is(1, "NODE") || is(1, "REL")) && is(2, "TABLE") {
+        format!("{} table {about}", upper[1].to_ascii_lowercase())
+    } else {
+        let first = words.first().map_or(String::new(), |w| w.to_ascii_lowercase());
+        format!("{first} {about}")
+    };
+    title.trim().chars().take(120).collect()
+}
+
+/// The sections of a script of Cypher: one for each statement that says
+/// something about the schema.
+fn script_sections(lines: &[&str], scripts: &[Script]) -> Vec<Section> {
+    let of = |s: &Script| Section {
+        name: script_title(lines.get(s.first).copied().unwrap_or(""), &s.ops),
+        line: s.first + 1,
+        level: 0,
+    };
+    scripts.iter().map(of).collect()
+}
+
+/// The schema sites of a script of Cypher, each owned by the section of its
+/// statement. Its file is the whole schema or a step, as a SQL file is.
+fn script_sites(
+    path: &str,
+    text: &str,
+    scripts: Vec<Script>,
+    document: &str,
+    sections: &[SymbolRec],
+) -> Vec<SchemaSite> {
+    if ddl::is_way_back(path) || is_test(path) {
+        return Vec::new();
+    }
+    let ops: Vec<&SchemaOp> = scripts.iter().flat_map(|s| &s.ops).collect();
+    let source = source_of(path, text, &ops);
+    let by_line: HashMap<i64, &str> = sections.iter().map(|s| (s.start_line, s.id.as_str())).collect();
+    let mut out: Vec<SchemaSite> = Vec::new();
+    for script in scripts {
+        let lines = (script.first as i64 + 1, script.last as i64 + 1);
+        let owner = by_line.get(&lines.0).copied().unwrap_or(document);
+        for op in script.ops {
+            let seq = out.len() as i64;
+            out.push(schema_site(path, owner, lines, seq, source, true, op));
+        }
+    }
+    out
 }
 
 /// The schema sites of a Prisma schema; every block has its own section.
@@ -518,6 +739,16 @@ pub fn parse_document(rel_path: &str, service: &str, src: &[u8], hash: &str, lan
         PRISMA => prisma::blocks(&text),
         _ => Vec::new(),
     };
+    let scripts = match lang {
+        CYPHER => scripts(&text, &lines),
+        _ => Vec::new(),
+    };
+    // Where each section ends, when that is not before the next one: a block at
+    // its brace, a statement at its `;`. From 1.
+    let ends: Vec<usize> = match lang {
+        PRISMA => blocks.iter().map(|b| b.lines.1 as usize).collect(),
+        _ => scripts.iter().map(|s| s.last + 1).collect(),
+    };
     let (mut sections, title, links) = if src.len() > MAX_OUTLINED_BYTES {
         (Vec::new(), String::new(), Vec::new())
     } else {
@@ -529,6 +760,7 @@ pub fn parse_document(rel_path: &str, service: &str, src: &[u8], hash: &str, lan
             }
             CSS => (css(&lines), String::new(), Vec::new()),
             SQL => (sql(&lines), String::new(), Vec::new()),
+            CYPHER => (script_sections(&lines, &scripts), String::new(), Vec::new()),
             PRISMA => {
                 let of = |b: &prisma::Block| Section {
                     name: b.title.clone(),
@@ -566,9 +798,8 @@ pub fn parse_document(rel_path: &str, service: &str, src: &[u8], hash: &str, lan
     // Each section runs to the line before the next section of the same or a
     // higher level (Markdown), or before the next section (everything else).
     for (i, s) in sections.iter().enumerate() {
-        let next = match blocks.get(i) {
-            // A block ends at its brace.
-            Some(block) => Some(block.lines.1 as usize),
+        let next = match ends.get(i) {
+            Some(end) => Some(*end),
             None => sections[i + 1..]
                 .iter()
                 .find(|n| s.level == 0 || n.level <= s.level)
@@ -591,6 +822,7 @@ pub fn parse_document(rel_path: &str, service: &str, src: &[u8], hash: &str, lan
     let document = symbol_id(rel_path, &document_qn, kind::DOCUMENT);
     out.schema = match lang {
         SQL => sql_sites(rel_path, &text, &document, &out.symbols),
+        CYPHER => script_sites(rel_path, &text, scripts, &document, &out.symbols[2..]),
         PRISMA => prisma_sites(rel_path, blocks, &document, &out.symbols[2..]),
         _ => Vec::new(),
     };
@@ -822,6 +1054,155 @@ mod tests {
             ]
         );
         assert!(is_document(PRISMA) && comment_token(PRISMA) == Some("//"));
+    }
+
+    const GRAPH_SCHEMA: &str = "// The people and what they watch.\n\
+CREATE CONSTRAINT person_email IF NOT EXISTS\n\
+FOR (p:Person) REQUIRE p.email IS UNIQUE;\n\
+\n\
+CREATE INDEX FOR (m:Movie) ON (m.title);\n\
+CREATE VECTOR INDEX movie_plots FOR (m:Movie) ON m.embedding\n\
+OPTIONS {indexConfig: {`vector.dimensions`: 1536}};\n\
+// Seed data\n\
+MERGE (p:Person {email: 'ann@example.com', name: 'Ann'})\n\
+MERGE (m:Movie {title: 'Up'})\n\
+MERGE (p)-[:WATCHED {stars: 5}]->(m);\n\
+MATCH (n) RETURN count(n);\n";
+
+    #[test]
+    fn a_cypher_script_has_a_section_for_each_statement_about_the_schema() {
+        assert_eq!(
+            outline("db/schema.cypher", GRAPH_SCHEMA),
+            [
+                ("module".to_string(), "schema.cypher".to_string(), 1, 12),
+                ("document".to_string(), "schema.cypher".to_string(), 1, 12),
+                ("section".to_string(), "constraint person_email".to_string(), 2, 3),
+                ("section".to_string(), "index :Movie".to_string(), 5, 5),
+                ("section".to_string(), "index movie_plots".to_string(), 6, 7),
+                (
+                    "section".to_string(),
+                    "merge :Person, :Movie, [:WATCHED]".to_string(),
+                    9,
+                    11
+                ),
+            ]
+        );
+        assert_eq!(
+            sites("db/schema.cypher", GRAPH_SCHEMA.as_bytes()),
+            [
+                "constraint person_email 2-3 Snapshot CreateTable :Person",
+                "index :Movie 5-5 Snapshot CreateTable :Movie",
+                "index movie_plots 6-7 Snapshot CreateTable :Movie",
+                "merge :Person, :Movie, [:WATCHED] 9-11 Snapshot CreateTable :Person",
+                "merge :Person, :Movie, [:WATCHED] 9-11 Snapshot CreateTable :Movie",
+                "merge :Person, :Movie, [:WATCHED] 9-11 Snapshot CreateTable [:WATCHED]",
+            ]
+        );
+        let p = parse_document("db/schema.cypher", "svc", GRAPH_SCHEMA.as_bytes(), "h", CYPHER).unwrap();
+        let SchemaOp::CreateTable(watched) = &p.schema[5].op else {
+            panic!("no relationship type")
+        };
+        assert_eq!(watched.columns[0].name, "stars");
+        assert!(is_document(CYPHER) && comment_token(CYPHER) == Some("//"));
+        for ext in ["cypher", "cyp", "CQL"] {
+            assert_eq!(lang_of_extension(ext), Some(CYPHER));
+        }
+    }
+
+    #[test]
+    fn cypher_migrations_are_steps_and_a_seed_script_says_its_labels_once() {
+        let step = "CREATE CONSTRAINT FOR (u:User) REQUIRE u.id IS UNIQUE;\n";
+        for path in [
+            "neo4j/migrations/V001__create_users.cypher",
+            "db/migrations/0002_users.cyp",
+            "graph/seed.cypher",
+        ] {
+            assert_eq!(
+                sites(path, step.as_bytes()),
+                ["constraint :User 1-1 Migration CreateTable :User"],
+                "{path}"
+            );
+        }
+        assert_eq!(
+            sites("graph/schema.cypher", step.as_bytes()),
+            ["constraint :User 1-1 Snapshot CreateTable :User"]
+        );
+        // An undo of neo4j-migrations and the data of a test describe nothing.
+        for path in [
+            "neo4j/migrations/U001__create_users.cypher",
+            "tests/fixtures/graph.cypher",
+        ] {
+            assert!(sites(path, step.as_bytes()).is_empty(), "{path}");
+        }
+        let seed =
+            "CREATE (:User {name: 'Ann'});\nCREATE (:User {name: 'Bob'});\nCREATE (:User {name: 'Cy', age: 3});\n";
+        assert_eq!(
+            sites("graph/seed.cypher", seed.as_bytes()),
+            [
+                "create :User 1-1 Migration CreateTable :User",
+                "create :User 3-3 Migration CreateTable :User",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_query_that_a_program_gives_parameters_is_no_schema() {
+        // `queries/buy.cypher`, which the program reads and runs with its values.
+        let query = "MATCH (u:User {email: $email}), (i:Item {id: $item})\n\
+                     MERGE (u)-[b:BOUGHT]->(i)\n\
+                     SET b.at = datetime()\n\
+                     RETURN b;\n\
+                     // A `$` in a string or a comment is no parameter.\n\
+                     CREATE (:Price {sign: '$', note: \"$5\"}); // $id\n\
+                     CREATE CONSTRAINT FOR (i:Item) REQUIRE i.id IS UNIQUE;\n";
+        assert_eq!(
+            outline("queries/buy.cypher", query)[2..],
+            [
+                ("section".to_string(), "create :Price".to_string(), 6, 6),
+                ("section".to_string(), "constraint :Item".to_string(), 7, 7),
+            ]
+        );
+        // A script of cypher-shell that gives its parameters itself is seed data.
+        let seed = ":param email => 'ann@example.com';\nMERGE (u:User {email: $email});\n";
+        assert_eq!(
+            sites("graph/seed.cypher", seed.as_bytes()),
+            ["merge :User 2-2 Migration CreateTable :User"]
+        );
+    }
+
+    #[test]
+    fn statements_of_kuzu_are_sections_and_tables() {
+        let src = "CREATE NODE TABLE User(name STRING, PRIMARY KEY (name));\n\
+                   CREATE REL TABLE Follows(FROM User TO User, since DATE);\n\
+                   COPY User FROM 'users.csv';\n";
+        assert_eq!(
+            sites("graph/schema.cypher", src.as_bytes()),
+            [
+                "node table :User 1-1 Snapshot CreateTable :User",
+                "rel table [:Follows] 2-2 Snapshot CreateTable [:Follows]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cql_file_is_read_only_when_it_is_cypher() {
+        let cypher = "// users\nMATCH (n) DETACH DELETE n;\nCREATE CONSTRAINT FOR (u:User) REQUIRE u.id IS UNIQUE;\n";
+        let read = crate::parse_file("graph/reset.cql", "svc", cypher.as_bytes(), "h").unwrap();
+        let read = read.expect("a script of Cypher");
+        assert_eq!(read.file.unwrap().lang, CYPHER);
+        assert_eq!(read.schema.len(), 1);
+        for cassandra in [
+            "CREATE KEYSPACE shop WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};\n",
+            "USE shop;\nCREATE TABLE users (id uuid PRIMARY KEY, name text);\n",
+            "-- the users\nCREATE TABLE IF NOT EXISTS shop.users (id uuid PRIMARY KEY);\nCREATE INDEX ON shop.users (name);\n",
+            "INSERT INTO users (id, name) VALUES (uuid(), 'Ann');\n",
+            "",
+        ] {
+            let parsed = crate::parse_file("db/schema.cql", "svc", cassandra.as_bytes(), "h").unwrap();
+            assert!(parsed.is_none(), "{cassandra}");
+        }
+        // The other extensions are Cypher whatever is in them.
+        assert!(crate::parse_file("db/empty.cypher", "svc", b"", "h").unwrap().is_some());
     }
 
     #[test]

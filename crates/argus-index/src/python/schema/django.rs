@@ -12,6 +12,43 @@ const FIELD_MODULES: &[&str] = &[
     "django.db.models.",
     "django.contrib.postgres.fields.",
     "django.contrib.gis.db.models.",
+    "pgvector.django.",
+];
+
+/// The types of pgvector's fields, and the argument that gives their size.
+const VECTOR_FIELDS: &[(&str, &str, &str)] = &[
+    ("VectorField", "vector", "dimensions"),
+    ("HalfVectorField", "halfvec", "dimensions"),
+    ("SparseVectorField", "sparsevec", "dimensions"),
+    ("BitField", "bit", "length"),
+];
+
+/// The classes of indexes that say how the index is kept, with the settings
+/// each of them writes into `WITH (...)`, in the order Django writes them.
+const INDEX_METHODS: &[(&str, &str, &[&str])] = &[
+    ("GinIndex", "gin", &["fastupdate", "gin_pending_list_limit"]),
+    ("GistIndex", "gist", &["buffering", "fillfactor"]),
+    ("BrinIndex", "brin", &["autosummarize", "pages_per_range"]),
+    ("HashIndex", "hash", &["fillfactor"]),
+    ("BTreeIndex", "btree", &["fillfactor", "deduplicate_items"]),
+    ("SpGistIndex", "spgist", &["fillfactor"]),
+    ("BloomIndex", "bloom", &["length"]),
+    ("HnswIndex", "hnsw", &["m", "ef_construction"]),
+    ("IvfflatIndex", "ivfflat", &["lists"]),
+];
+
+/// The operations of `django.contrib.postgres.operations` and pgvector that
+/// install one extension, with its name.
+const EXTENSIONS: &[(&str, &str)] = &[
+    ("BloomExtension", "bloom"),
+    ("BtreeGinExtension", "btree_gin"),
+    ("BtreeGistExtension", "btree_gist"),
+    ("CITextExtension", "citext"),
+    ("CryptoExtension", "pgcrypto"),
+    ("HStoreExtension", "hstore"),
+    ("TrigramExtension", "pg_trgm"),
+    ("UnaccentExtension", "unaccent"),
+    ("VectorExtension", "vector"),
 ];
 
 const MODEL_BASES: &[&str] = &["django.db.models.Model", "django.contrib.gis.db.models.Model"];
@@ -135,9 +172,20 @@ impl<'t, 'a> Reader<'t, 'a> {
         (known && (name.ends_with("Field") || name == "ForeignKey")).then(|| name.to_string())
     }
 
-    /// `CharField(255)`, `DecimalField(10, 2)`, `ArrayField(IntegerField)`.
+    /// `CharField(255)`, `DecimalField(10, 2)`, `ArrayField(IntegerField)`, and
+    /// pgvector's `VectorField(dimensions=1536)` as `vector(1536)`.
     fn django_type(&self, call: Node<'t>, name: &str) -> String {
         let args = self.args(call);
+        let vector = VECTOR_FIELDS.iter().find(|(field, ..)| *field == name);
+        let from_pgvector = || self.callee(call).is_some_and(|full| full.starts_with("pgvector."));
+        if let Some((_, data_type, size)) = vector.filter(|_| from_pgvector()) {
+            match args.keyword(size) {
+                None => return data_type.to_string(),
+                Some(n) if n.kind() == "integer" => return format!("{data_type}({})", text(n, self.src)),
+                // A size that is not written as a number stays as it is written.
+                Some(n) => return format!("{name}({})", self.source(n)),
+            }
+        }
         let mut inside: Vec<String> = ["max_length", "max_digits", "decimal_places"]
             .iter()
             .filter_map(|k| args.keyword(k))
@@ -267,18 +315,59 @@ impl<'t, 'a> Reader<'t, 'a> {
         let full = self.callee(call)?;
         let kind = last(&full);
         let args = self.args(call);
+        let of_index = full.starts_with("django.") || full.starts_with("pgvector.django.");
         let mut k = match kind {
             "UniqueConstraint" => key(KeyKind::Unique, "", Vec::new()),
             "CheckConstraint" => key(KeyKind::Check, "", Vec::new()),
-            _ if kind.ends_with("Index") && full.starts_with("django.") => key(KeyKind::Index, "", Vec::new()),
+            _ if kind.ends_with("Index") && of_index => key(KeyKind::Index, "", Vec::new()),
             _ => return None,
         };
         let named = args.keyword("fields").map(|n| self.value(n, &names));
+        let mut ops = Vec::new();
         k.columns = match named {
             Some(list) => self.field_names(&list, fields),
-            // `Index(Lower("title"), name="...")`
-            None => args.positional.iter().map(|n| self.source(*n)).collect(),
+            // `Index(Lower("title"), name="...")`, `OpClass(F("title"), name="...")`
+            None => args
+                .positional
+                .iter()
+                .map(|n| match self.op_class(*n, fields) {
+                    Some((column, class)) => {
+                        ops.push(class);
+                        column
+                    }
+                    None => {
+                        ops.push(String::new());
+                        self.source(*n)
+                    }
+                })
+                .collect(),
         };
+        let classes = args.keyword("opclasses").map(|n| self.value(n, &names));
+        if let Some(classes) = classes {
+            ops = classes.items().iter().map(|v| v.plain().unwrap_or_default()).collect();
+        }
+        if ops.iter().any(|o| !o.is_empty()) {
+            ops.resize(k.columns.len(), String::new());
+            k.ops = ops;
+        }
+        let method = INDEX_METHODS
+            .iter()
+            .find(|(class, ..)| *class == kind)
+            .filter(|_| of_index);
+        if let Some((_, method, settings)) = method {
+            k.method = method.to_string();
+            let written = settings.iter().filter_map(|name| {
+                let value = args.keyword(name)?;
+                let value = match value.kind() {
+                    "integer" => text(value, self.src),
+                    "true" => "on",
+                    "false" => "off",
+                    _ => return None,
+                };
+                Some(format!("{name} = {value}"))
+            });
+            k.options = written.collect::<Vec<_>>().join(", ");
+        }
         let condition = args.keyword("condition").or_else(|| args.keyword("check"));
         k.condition = condition.map(|n| self.source(n)).unwrap_or_default();
         k.name = args
@@ -287,6 +376,30 @@ impl<'t, 'a> Reader<'t, 'a> {
             .map(|w| w.0)
             .unwrap_or_default();
         Some(k)
+    }
+
+    /// `OpClass(F("title"), name="gin_trgm_ops")` or `OpClass("title", ...)`: the
+    /// column and its operator class. `None` for any other expression.
+    fn op_class(&self, node: Node<'t>, fields: &HashMap<String, String>) -> Option<(String, String)> {
+        let names = Names::default();
+        let full = self.callee(node)?;
+        if !full.starts_with("django.contrib.postgres.") || last(&full) != "OpClass" {
+            return None;
+        }
+        let args = self.args(node);
+        let class = args.get(1, "name").and_then(|n| self.value(n, &names).plain())?;
+        let expression = args.get(0, "expression")?;
+        let field = match self.value(expression, &names).plain() {
+            Some(field) => field,
+            None => {
+                let full = self.callee(expression)?;
+                let inner = self.args(expression);
+                let first = inner.positional.first().copied().filter(|_| last(&full) == "F");
+                first.and_then(|n| self.value(n, &names).plain())?
+            }
+        };
+        let column = fields.get(&field).cloned().unwrap_or(field);
+        Some((column, class))
     }
 
     fn field_names(&self, list: &Value<'t>, fields: &HashMap<String, String>) -> Vec<String> {
@@ -599,7 +712,15 @@ impl<'t, 'a> Reader<'t, 'a> {
         let mut found: Vec<(SchemaOp, bool)> = Vec::new();
         match operation {
             "RunPython" | "AlterModelOptions" | "AlterModelManagers" | "ValidateConstraint" => return,
-            _ if operation.ends_with("Extension") || operation.ends_with("Collation") => return,
+            _ if operation.ends_with("Extension") => {
+                let extension = self.django_extension(call, operation);
+                let op = extension.map(|name| SchemaOp::CreateExtension {
+                    name,
+                    schema: String::new(),
+                });
+                found.extend(op.map(|op| (op, true)));
+            }
+            _ if operation.ends_with("Collation") => return,
             "RunSQL" => {
                 let Some(sql) = args.get(0, "sql") else { return };
                 self.django_sql(&self.value(sql, &names), 0);
@@ -827,6 +948,23 @@ impl<'t, 'a> Reader<'t, 'a> {
             }
         }
         self.add_migration(call, found);
+    }
+
+    /// The extension an operation of `django.contrib.postgres.operations` or of
+    /// pgvector installs: `CreateExtension("vector")`, `TrigramExtension()`.
+    /// `None` for one of another package, and for a name that is not written.
+    fn django_extension(&self, call: Node<'t>, operation: &str) -> Option<String> {
+        let full = self.callee(call)?;
+        if !full.starts_with("django.contrib.postgres.") && !full.starts_with("pgvector.django.") {
+            return None;
+        }
+        if operation == "CreateExtension" {
+            let name = self.args(call).get(0, "name")?;
+            let name = self.value(name, &Names::default()).plain();
+            return name.filter(|n| !n.is_empty() && !n.contains(char::is_whitespace));
+        }
+        let known = EXTENSIONS.iter().find(|(class, _)| *class == operation);
+        known.map(|(_, name)| name.to_string())
     }
 
     fn add_migration(&mut self, call: Node<'t>, found: Vec<(SchemaOp, bool)>) {

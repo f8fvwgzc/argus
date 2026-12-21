@@ -1006,6 +1006,7 @@ pub fn database(name: &str, source: SchemaSource, tables: Vec<Table>) -> Databas
             place: place(""),
         }],
         unread: vec![place("a loop\nover 'names' 中 \u{1f980}"), place("")],
+        extensions: Vec::new(),
     }
 }
 

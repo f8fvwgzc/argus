@@ -7,7 +7,7 @@
 use crate::nodes::ID_CHUNK;
 use crate::values::{col_s, int, json_list, parse_json_list, rows, run, st, strings, Prepared, Row};
 use anyhow::{anyhow, Context, Result};
-use argus_core::schema::{Database, Schema, Table};
+use argus_core::schema::{Database, EnumDef, Extension, Schema, Table};
 use argus_core::{table_id_in, NodeLabel, Resolved};
 use lbug::{Connection, Value};
 use serde_json::to_string as json;
@@ -102,7 +102,7 @@ fn database_rows(schema: &Schema) -> Result<Vec<Row>> {
             st(&database.name),
             st(&json(&database.source)?),
             st(&json_list(&tables)),
-            st(&json(&database.enums)?),
+            st(&enums_column(database)?),
             st(&json(&database.unread)?),
         ]);
     }
@@ -169,15 +169,41 @@ fn read(conn: &Connection) -> Result<Schema> {
     )? {
         let of = || damaged(&col_s(&r, 0));
         let own = parse_json_list(&col_s(&r, 3)).into_iter().map(|id| tables.remove(&id));
+        let (enums, extensions) = read_enums_column(&col_s(&r, 4)).with_context(of)?;
         databases.push(Database {
             name: col_s(&r, 1),
             source: serde_json::from_str(&col_s(&r, 2)).with_context(of)?,
             tables: own.collect::<Option<_>>().ok_or_else(|| anyhow!(of()))?,
-            enums: serde_json::from_str(&col_s(&r, 4)).with_context(of)?,
+            enums,
             unread: serde_json::from_str(&col_s(&r, 5)).with_context(of)?,
+            extensions,
         });
     }
     Ok(Schema { databases })
+}
+
+/// What the column `enums` of a DbSchema row holds: the list of enums, and for a
+/// database with extensions (`CREATE EXTENSION vector`) an object with the enums
+/// and the extensions. So the node table keeps its columns, and what an older
+/// Argus stored reads as before.
+fn enums_column(database: &Database) -> Result<String> {
+    if database.extensions.is_empty() {
+        return Ok(json(&database.enums)?);
+    }
+    let both = serde_json::json!({ "enums": database.enums, "extensions": database.extensions });
+    Ok(json(&both)?)
+}
+
+/// The enums and extensions that [`enums_column`] wrote.
+fn read_enums_column(text: &str) -> serde_json::Result<(Vec<EnumDef>, Vec<Extension>)> {
+    match serde_json::from_str(text)? {
+        serde_json::Value::Object(mut both) => {
+            let mut take = |key: &str| both.remove(key).unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+            let enums = serde_json::from_value(take("enums"))?;
+            Ok((enums, serde_json::from_value(take("extensions"))?))
+        }
+        enums => Ok((serde_json::from_value(enums)?, Vec::new())),
+    }
 }
 
 /// What is stored and does not read is an error and not an empty value: the

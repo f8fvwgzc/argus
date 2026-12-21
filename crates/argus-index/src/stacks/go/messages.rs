@@ -31,6 +31,9 @@ impl<'a> Reader<'a> {
         if let Some(value) = self.router_package_call(call, import) {
             return value;
         }
+        if let Some(value) = self.graph_call(call) {
+            return value;
+        }
         if let Some(value) = self.data_package_call(call, import) {
             return value;
         }
@@ -123,6 +126,9 @@ impl<'a> Reader<'a> {
                 _ => return Value::Unknown,
             },
             _ => {}
+        }
+        if let Some(value) = self.graph_call(call) {
+            return value;
         }
         if let Some(value) = self.sql_call(call) {
             return value;

@@ -15,6 +15,7 @@ mod clients;
 mod data;
 mod entities;
 mod exposed;
+mod graph;
 mod jpql;
 mod ktor;
 mod queues;
@@ -56,6 +57,7 @@ const MARKS: &[&str] = &[
     "io.quarkus",
     "awspring",
     "feign",
+    "org.neo4j",
 ];
 
 /// Whether the text can have anything for [`read`]. A class that only calls a
@@ -161,6 +163,8 @@ struct Uses {
     jpa: bool,
     jooq: bool,
     exposed: bool,
+    /// Neo4j: its driver, Spring Data Neo4j or OGM.
+    graph: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -174,6 +178,7 @@ impl<'a> Reader<'a> {
             jpa: imports.uses_any(data::JPA_PACKAGES),
             jooq: imports.uses("org.jooq"),
             exposed: imports.uses(exposed::PACKAGE),
+            graph: imports.uses_any(graph::PACKAGES),
         };
         let mut named = HashMap::new();
         for s in src.symbols {
@@ -379,6 +384,7 @@ impl<'a> Reader<'a> {
             };
             self.annotation_routes(class, &at);
             self.entity(class, &at, &classes);
+            self.graph_class(class, &at, &classes);
             self.exposed_table(class, &at, &classes);
             self.repository(class, &at);
             self.mapper(class, &at);

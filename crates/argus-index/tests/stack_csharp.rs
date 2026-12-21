@@ -1515,6 +1515,113 @@ public class Store(IDbConnection connection, ShopContext context)
 }
 
 #[test]
+fn cypher_is_read_where_the_driver_of_neo4j_runs_it() {
+    let src = r#"
+using Neo4j.Driver;
+
+public class Graph(IDriver driver, IDbConnection connection)
+{
+    private const string Friends = "MATCH (p:Person)-[:KNOWS]->(f:Person) RETURN f.name";
+    public async Task Go(string id, string label)
+    {
+        await using var session = driver.AsyncSession();
+        await session.RunAsync(Friends);
+        await session.ExecuteReadAsync(tx => tx.RunAsync("MATCH (m:Movie) RETURN m"));
+        await driver.ExecutableQuery("MERGE (a:Account {id: $id})").WithParameters(new { id }).ExecuteAsync();
+        await session.RunAsync($"MATCH (n:{label})-[:OWNS]->(d:Document) RETURN d");
+        await session.RunAsync("Match the users to their accounts");
+        await connection.QueryAsync<Item>("SELECT id FROM items");
+        var unused = "MATCH (x:Unused) RETURN x";
+    }
+}
+"#;
+    assert_eq!(
+        data(src),
+        [
+            "read sure_if_described :Person [Graph.Go]",
+            "read sure_if_described [:KNOWS] [Graph.Go]",
+            "read sure_if_described :Movie [Graph.Go]",
+            "write sure_if_described :Account [Graph.Go]",
+            // The label the program puts in is none, and the text is not all known.
+            "read sure_if_described [:OWNS] [Graph.Go] ?",
+            "read sure_if_described :Document [Graph.Go] ?",
+            "read items [Graph.Go]",
+        ]
+    );
+    // Without the driver the same calls are someone else's.
+    let without = src.replace("using Neo4j.Driver;", "");
+    assert_eq!(data(&without), ["read items [Graph.Go]"]);
+}
+
+#[test]
+fn the_query_object_of_the_driver_and_labels_put_in_between_backticks() {
+    let src = r#"
+using Neo4j.Driver;
+
+public class Tags(IDriver driver)
+{
+    public async Task Go(IAsyncSession session, string label)
+    {
+        await session.RunAsync(new Query("MATCH (t:Tag)-[:ON]->(d:Document) RETURN d", new { label }));
+        await session.ExecuteWriteAsync(async tx =>
+        {
+            await tx.RunAsync(new Query(text: "MERGE (t:Tag {name: $name})"));
+            await tx.RunAsync($"MATCH (n:`{label}`)-[:`{label}`]->(i:Item) RETURN i");
+        });
+        await session.RunAsync(new Other("MATCH (x:Elsewhere) RETURN x"));
+        await Task.Run(() => Console.WriteLine("MATCH (y:Printed) RETURN y"));
+    }
+}
+"#;
+    assert_eq!(
+        data(src),
+        [
+            "read sure_if_described :Tag [Tags.Go]",
+            "read sure_if_described [:ON] [Tags.Go]",
+            "read sure_if_described :Document [Tags.Go]",
+            "write sure_if_described :Tag [Tags.Go]",
+            "read sure_if_described :Item [Tags.Go] ?",
+        ]
+    );
+}
+
+#[test]
+fn the_clauses_of_neo4jclient_are_one_query() {
+    let src = r#"
+using Neo4jClient;
+
+public class People(IGraphClient client)
+{
+    public async Task Rename(string id, string name)
+    {
+        await client.Cypher
+            .Match("(u:User)")
+            .Where((User u) => u.Id == id)
+            .Set("u.name = $name")
+            .WithParam("name", name)
+            .ExecuteWithoutResultsAsync();
+        await client.Cypher
+            .OptionalMatch("(u:User)-[:WROTE]->(p:Post)")
+            .Return(p => p.As<Post>())
+            .ResultsAsync;
+        await client.Cypher.Merge("(t:Tag {name: $name})").ExecuteWithoutResultsAsync();
+        await other.Match("(x:Elsewhere)").ResultsAsync;
+    }
+}
+"#;
+    assert_eq!(
+        data(src),
+        [
+            "write sure_if_described :User [People.Rename]",
+            "read sure_if_described :User [People.Rename]",
+            "read sure_if_described [:WROTE] [People.Rename]",
+            "read sure_if_described :Post [People.Rename]",
+            "write sure_if_described :Tag [People.Rename]",
+        ]
+    );
+}
+
+#[test]
 fn sentences_and_comments_are_no_sql() {
     let src = r#"
 public class Help

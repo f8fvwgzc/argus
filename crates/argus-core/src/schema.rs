@@ -51,6 +51,14 @@ pub struct SchemaSite {
 
 /// A table is named as it is written, without quotes, with its schema in front
 /// when one is written (`auth.users`). Names are compared without case.
+///
+/// A graph database has node labels and relationship types where SQL has
+/// tables, and they are tables here: the label `User` is the table `:User`
+/// ([`graph_label`]) and the type `FOLLOWS` the table `[:FOLLOWS]`
+/// ([`graph_relation`]). Their properties are columns. They keep their case, and
+/// no graph name is ever the same as the name of a SQL table ([`compared`]).
+/// A label or a type needs no statement that creates it, so every
+/// [`SchemaOp::CreateTable`] of one that is there already adds to it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SchemaOp {
@@ -138,6 +146,20 @@ pub enum SchemaOp {
         name: String,
         reads: Vec<String>,
     },
+    /// `CREATE EXTENSION vector WITH SCHEMA extensions`: the database has the
+    /// extension from here on. `name` is the extension's own name as written,
+    /// without quotes and without a schema: one database has an extension once,
+    /// whatever schema it puts its types and functions in. That schema is
+    /// `schema`, "" when none is written.
+    CreateExtension {
+        name: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        schema: String,
+    },
+    /// `DROP EXTENSION vector`.
+    DropExtension {
+        name: String,
+    },
     /// A statement about a table that was seen but not understood. `table` is
     /// empty when not even that is known.
     Unread {
@@ -160,18 +182,117 @@ const USUAL_SCHEMAS: [&str; 3] = ["public", "dbo", "main"];
 
 /// What the name of a table or an enum is compared by: without case, without
 /// quotes, and without a schema that means the same as none.
+///
+/// A graph name ([`is_graph_name`]) is compared as it is, without the space
+/// around it and without backticks: labels and types have a case, and no
+/// schema. A SQL name never compares like one: what would start with `:` gets
+/// a quote in front.
 pub fn compared(name: &str) -> String {
+    if is_graph_name(name) {
+        return without_backticks(name);
+    }
     let plain: String = name.chars().filter(|c| !"\"`'[]".contains(*c)).collect();
     let lower = plain.trim().to_lowercase();
+    let lower = match lower.starts_with(':') {
+        true => format!("\"{lower}"),
+        false => lower,
+    };
     match lower.rsplit_once('.') {
         Some((before, table)) if USUAL_SCHEMAS.contains(&last_part(before)) => table.to_string(),
         _ => lower,
     }
 }
 
-/// A name without what stands in front of it.
+/// A name without what stands in front of it. A graph name has nothing in front
+/// of it, also when it holds a dot (`` :`com.shop.Order` ``).
 pub fn last_part(name: &str) -> &str {
+    if is_graph_name(name) {
+        return name;
+    }
     name.rsplit('.').next().unwrap_or(name)
+}
+
+/// The table that stands for the node label `name` of a graph database (Neo4j,
+/// Memgraph, Kuzu, LadybugDB): `User` and `` `User` `` give `:User`, and
+/// `` `My Label` `` gives `:My Label`. The case stays as it is written, since
+/// labels are told apart by it. A name that has the colon already keeps it.
+pub fn graph_label(name: &str) -> String {
+    let bare = without_backticks(name);
+    format!(":{}", bare.strip_prefix(':').unwrap_or(&bare))
+}
+
+/// The table that stands for the relationship type `name` of a graph database:
+/// `FOLLOWS` gives `[:FOLLOWS]`. As [`graph_label`], and a name that is written
+/// as `:FOLLOWS` or `[:FOLLOWS]` already gives the same.
+pub fn graph_relation(name: &str) -> String {
+    let bare = without_backticks(name);
+    let inner = bare.strip_prefix("[:").and_then(|b| b.strip_suffix(']'));
+    let inner = inner.unwrap_or_else(|| bare.strip_prefix(':').unwrap_or(&bare));
+    format!("[:{inner}]")
+}
+
+/// Whether a name is that of a node label (`:User`) or a relationship type
+/// (`[:FOLLOWS]`), as [`graph_label`] and [`graph_relation`] make them.
+pub fn is_graph_name(name: &str) -> bool {
+    let mut chars = name.trim_start().chars().filter(|c| *c != '`');
+    let first = chars.next();
+    let second = chars.next();
+    let is_word = |c: Option<char>| c.is_some_and(|c| !matches!(c, ':' | '[' | ']') && !c.is_whitespace());
+    match (first, second) {
+        (Some(':'), second) => is_word(second),
+        (Some('['), Some(':')) => {
+            let bare = without_backticks(name);
+            bare.ends_with(']') && is_word(bare[2..].chars().next()) && bare.len() > 3
+        }
+        _ => false,
+    }
+}
+
+/// Whether a name is that of a relationship type (`[:FOLLOWS]`).
+pub fn is_graph_relation(name: &str) -> bool {
+    is_graph_name(name) && name.trim_start().trim_start_matches('`').starts_with('[')
+}
+
+fn without_backticks(name: &str) -> String {
+    let plain: String = name.chars().filter(|c| *c != '`').collect();
+    plain.trim().to_string()
+}
+
+/// The key of a relationship type that says at which label it starts (`start`
+/// true) or ends: `[:FOLLOWS]` from `:User` to `:User` has two. It is a foreign
+/// key over no column, named `start :User` or `end :User`, so that a type that
+/// joins several labels has one key for each, and the graph refers from the
+/// type to the label. `label` is a graph name, or a bare one that
+/// [`graph_label`] makes one of.
+pub fn relation_end(start: bool, label: &str) -> Key {
+    let label = match is_graph_name(label) {
+        true => compared(label),
+        false => graph_label(label),
+    };
+    let word = if start { "start" } else { "end" };
+    Key {
+        kind: KeyKind::Foreign,
+        name: format!("{word} {label}"),
+        to: Some(Reference {
+            table: label,
+            ..Reference::default()
+        }),
+        ..Key::default()
+    }
+}
+
+/// Whether a key is one that [`relation_end`] makes, and which end: `Some(true)`
+/// for the start.
+pub fn relation_end_of(key: &Key) -> Option<bool> {
+    let to = key.to.as_ref().filter(|to| !to.by_type && is_graph_name(&to.table))?;
+    let is = |word: &str| key.name.strip_prefix(word).and_then(|rest| rest.strip_prefix(' '));
+    let is_end = |rest: Option<&str>| rest.is_some_and(|rest| compared(rest) == compared(&to.table));
+    match () {
+        _ if key.kind != KeyKind::Foreign || !key.columns.is_empty() => None,
+        _ if is_end(is("start")) => Some(true),
+        _ if is_end(is("end")) => Some(false),
+        _ => None,
+    }
 }
 
 /// A table as one place defines it.
@@ -258,6 +379,20 @@ pub struct Key {
     /// Given by the resolver, as [`ColumnDef::file`] is.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub file: String,
+    /// How an index is kept, in small letters as written: `hnsw`, `ivfflat`,
+    /// `gin`, `gist`, `brin`, `hash`, `btree`, and of a graph database `vector`,
+    /// `fulltext`, `text`, `range`, `point`. "" when none is written.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub method: String,
+    /// The operator class of each column, in the order of `columns`, "" for a
+    /// column without one: `["vector_cosine_ops"]`. Empty when no column has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<String>,
+    /// The settings of an index (`WITH (...)`, `OPTIONS {...}`), as `name =
+    /// value` with ", " between: `m = 16, ef_construction = 64`, `dimensions =
+    /// 1536, similarity = cosine`. "" when none are written.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub options: String,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -309,6 +444,22 @@ pub struct Database {
     /// What could not be read. Not empty: the tables are "as far as it could
     /// be read".
     pub unread: Vec<Place>,
+    /// The extensions it has after all statements ran (`vector` of pgvector),
+    /// in the order they were created.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<Extension>,
+}
+
+/// An extension of a database, and where it is created.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extension {
+    /// As [`SchemaOp::CreateExtension`] has it.
+    pub name: String,
+    /// The schema of its types and functions, "" when none is written.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schema: String,
+    pub file: String,
+    pub line: i64,
 }
 
 impl Database {
@@ -389,5 +540,98 @@ mod tests {
         assert_eq!(compared("\"auth\".\"Users\""), "auth.users");
         assert_eq!(compared("public"), "public");
         assert_eq!(last_part("a.b.c"), "c");
+    }
+
+    #[test]
+    fn graph_names_keep_their_case_and_meet_no_sql_name() {
+        assert_eq!(graph_label("User"), ":User");
+        assert_eq!(graph_label(" `My Label` "), ":My Label");
+        assert_eq!(graph_label(":User"), ":User");
+        assert_eq!(graph_relation("FOLLOWS"), "[:FOLLOWS]");
+        assert_eq!(graph_relation("`ACTED IN`"), "[:ACTED IN]");
+        assert_eq!(graph_relation("[:FOLLOWS]"), "[:FOLLOWS]");
+        assert_eq!(graph_relation(":FOLLOWS"), "[:FOLLOWS]");
+
+        for name in [
+            ":User",
+            " :User ",
+            ":`My Label`",
+            "`:Person`",
+            "[:FOLLOWS]",
+            "[`:ACTED IN`]",
+            ":a.b",
+        ] {
+            assert!(is_graph_name(name), "{name}");
+        }
+        for name in [
+            "users",
+            "[dbo].[Orders]",
+            ":",
+            "[:]",
+            "[: x]",
+            ":`",
+            "",
+            "::x",
+            "\":User\"",
+            "a:b",
+        ] {
+            assert!(!is_graph_name(name), "{name}");
+        }
+        assert!(is_graph_relation("[:FOLLOWS]") && !is_graph_relation(":FOLLOWS"));
+
+        assert_eq!(compared(" :User "), ":User");
+        assert_eq!(compared(":`My Label`"), ":My Label");
+        assert_eq!(compared("[:FOLLOWS]"), "[:FOLLOWS]");
+        assert_ne!(compared(":User"), compared(":user"));
+        assert_ne!(compared("[:FOLLOWS]"), compared(":FOLLOWS"));
+        // A quoted SQL name that looks like one is no graph name.
+        assert_eq!(compared("\":user\""), "\":user");
+        assert_ne!(compared("\":user\""), compared(":user"));
+        assert_ne!(compared("[:follows]"), compared("\"[:follows]\""));
+        for sql in ["user", "users", "User", "public.user", "\"User\""] {
+            assert_ne!(compared(sql), compared(":User"), "{sql}");
+            assert_ne!(compared(sql), compared(":user"), "{sql}");
+        }
+        assert_eq!(last_part(":com.shop.Order"), ":com.shop.Order");
+        assert_eq!(last_part("[:a.B]"), "[:a.B]");
+    }
+
+    #[test]
+    fn the_ends_of_a_relationship_type_are_keys_to_labels() {
+        let start = relation_end(true, "User");
+        assert_eq!(start.kind, KeyKind::Foreign);
+        assert_eq!(start.name, "start :User");
+        assert!(start.columns.is_empty());
+        assert_eq!(start.to.as_ref().map(|to| to.table.as_str()), Some(":User"));
+        assert_eq!(relation_end_of(&start), Some(true));
+        assert_eq!(relation_end_of(&relation_end(false, ":`Movie`")), Some(false));
+        let other = Key {
+            columns: vec!["owner_id".into()],
+            ..relation_end(true, ":User")
+        };
+        assert_eq!(relation_end_of(&other), None);
+        assert_eq!(relation_end_of(&Key::default()), None);
+    }
+
+    /// What older versions stored reads back the same, and is written the same.
+    #[test]
+    fn new_fields_are_left_out_while_they_are_empty() {
+        let key = Key {
+            columns: vec!["a".into()],
+            ..Key::default()
+        };
+        let text = serde_json::to_string(&key).unwrap();
+        assert!(!text.contains("method") && !text.contains("ops") && !text.contains("options"));
+        assert_eq!(serde_json::from_str::<Key>(&text).unwrap(), key);
+        let database = Database::default();
+        let text = serde_json::to_string(&database).unwrap();
+        assert!(!text.contains("extensions"));
+        let op = SchemaOp::CreateExtension {
+            name: "vector".into(),
+            schema: String::new(),
+        };
+        let text = serde_json::to_string(&op).unwrap();
+        assert_eq!(text, r#"{"op":"create_extension","name":"vector"}"#);
+        assert_eq!(serde_json::from_str::<SchemaOp>(&text).unwrap(), op);
     }
 }

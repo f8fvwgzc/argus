@@ -6,14 +6,17 @@
 //! about one table.
 
 use super::classes::{
-    class_name, is_about_another, ClassId, Classes, ColumnList, FieldType, Included, Meant, Named, Nearest, MOST_TIED,
+    class_name, is_about_another, without_guessed_ends, ClassId, Classes, ColumnList, FieldType, Included, Meant,
+    Named, Nearest, MOST_TIED,
 };
 use super::order::folder_of;
 use super::replay::{is_marker, place_of, Doubt, NewTable, Replay};
 use super::Described;
 use crate::shared::SHARED;
 use crate::tables::{schema_of as schema_in, SCHEMAS_OF_PRODUCTS};
-use argus_core::schema::{compared, last_part, Database, Place, SchemaOp, SchemaSite, SchemaSource, Table, TableDef};
+use argus_core::schema::{
+    compared, is_graph_relation, last_part, Database, Place, SchemaOp, SchemaSite, SchemaSource, Table, TableDef,
+};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -559,8 +562,10 @@ fn own_table<'a>(first: Said<'a>, said: &[Said<'a>], classes: &Classes<'a>, plac
     let mut complete = true;
     let mut comment = first.def.comment.clone();
     for Said { site, def } in said {
-        let included = classes.included(&def.type_name, &def.includes, &site.file_path);
-        let one = NewTable::new(site, def, included);
+        let mut included = classes.included(def, &site.file_path);
+        let ends = std::mem::take(&mut included.ends);
+        let mut one = NewTable::new(site, def, included);
+        one.keys = ends.of(one.keys);
         let mut own = ColumnList::default();
         own.extend(one.columns);
         columns.fill(own.list);
@@ -616,6 +621,9 @@ fn create(replay: &mut Replay, mut of_table: Vec<Own>) {
         doubts.extend(other.doubts);
     }
     table.columns = columns.list;
+    if is_graph_relation(&table.name) {
+        without_guessed_ends(&mut table.keys);
+    }
     replay.create(site, table, &doubts);
 }
 
@@ -653,7 +661,9 @@ pub(super) fn table_of(op: &mut SchemaOp) -> Option<&mut String> {
         | SchemaOp::DropEnum { .. }
         | SchemaOp::Mixin { .. }
         | SchemaOp::OfType { .. }
-        | SchemaOp::View { .. } => None,
+        | SchemaOp::View { .. }
+        | SchemaOp::CreateExtension { .. }
+        | SchemaOp::DropExtension { .. } => None,
     }
 }
 

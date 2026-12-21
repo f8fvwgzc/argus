@@ -1,6 +1,7 @@
 //! Rust: the routes of axum, actix-web, rocket, warp and poem, the tables of
 //! diesel and sea-orm, SQL text (sqlx, rusqlite, tokio-postgres and others),
-//! HTTP calls (reqwest, ureq, hyper) and queues (rdkafka, lapin, async-nats).
+//! Cypher (neo4rs, kuzu, lbug), HTTP calls (reqwest, ureq, hyper) and queues
+//! (rdkafka, lapin, async-nats).
 //!
 //! A route belongs to the function that registers it and names its handler in
 //! `FactSite::target`, also when the handler is in the same file: only so does a
@@ -9,6 +10,7 @@
 
 mod calls;
 mod diesel;
+mod graph;
 mod macros;
 mod names;
 mod routes;
@@ -46,6 +48,9 @@ const WORDS: &[&str] = &[
     "sea_orm",
     "sea_query",
     "table!",
+    "neo4rs",
+    "kuzu",
+    "lbug",
     "reqwest",
     "ureq",
     "hyper",
@@ -103,6 +108,7 @@ fn read_with(src: &Source, statements: sql::Ddl) -> Found {
     let mut out = Out::default();
     routes::read(&file, &mut out);
     sql::read(&file, statements, &mut out);
+    graph::read(&file, &mut out);
     diesel::read(&file, &mut out);
     sea_orm::read(&file, &mut out);
     calls::read(&file, &mut out);

@@ -12,6 +12,7 @@ mod class_steps;
 mod classes;
 mod completed;
 mod django;
+mod graph;
 mod random;
 mod replay;
 mod support;

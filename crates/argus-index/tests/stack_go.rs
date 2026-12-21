@@ -1061,6 +1061,161 @@ func f(db *sql.DB) {
     );
 }
 
+/// `r key owner` or `w key owner` of the labels and relationship types, with
+/// `?` in front of what is not certain and `!` behind a fact that is sure where
+/// a file describes the label.
+fn graph_tables(p: &ParsedFile) -> Vec<String> {
+    let mut out: Vec<String> = p
+        .facts
+        .iter()
+        .filter(|f| f.kind == fact::DB_READ || f.kind == fact::DB_WRITE)
+        .filter(|f| argus_core::schema::is_graph_name(&f.key))
+        .map(|f| {
+            let sure = if f.literal { "" } else { "?" };
+            let access = if f.kind == fact::DB_READ { "r" } else { "w" };
+            let described = if f.detail == argus_core::described::SURE {
+                "!"
+            } else {
+                ""
+            };
+            format!("{sure}{access} {}{described} {}", f.key, owner(p, f))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn cypher_given_to_the_neo4j_driver() {
+    let p = parse(
+        r#"package shop
+
+import (
+	"context"
+	"database/sql"
+	"testing"
+
+	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
+)
+
+const friends = `MATCH (p:Person)-[:KNOWS]->(f:Person) RETURN f.name`
+
+func Friends(ctx context.Context, driver neo4j.DriverWithContext) {
+	neo4j.ExecuteQuery(ctx, driver, friends, nil, neo4j.EagerResultTransformer)
+	session := driver.NewSession(ctx, neo4j.SessionConfig{})
+	session.Run(ctx, "MERGE (a:Account {id: $id})", map[string]any{"id": 1})
+	session.ExecuteRead(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
+		return tx.Run(ctx, "MATCH (m:Movie) WHERE m.title = $title RETURN m", nil)
+	})
+}
+
+func Label(ctx context.Context, tx neo4j.ManagedTransaction, label string, open bool) {
+	tx.Run(ctx, "MATCH (n:"+label+")-[:OWNS]->(d:Document) RETURN d", nil)
+	q := "MATCH (u:User) RETURN u"
+	if open {
+		q = "MATCH (i:Item) RETURN i"
+	}
+	tx.Run(ctx, q, nil)
+}
+
+func Others(ctx context.Context, db *sql.DB, t *testing.T, tx neo4j.ManagedTransaction) {
+	db.Query("SELECT id FROM items")
+	tx.Run(ctx, "Match the users to their accounts", nil)
+	t.Run("MATCH (u:User) gives the users", nil)
+	unused := "MATCH (x:Unused) RETURN x"
+}
+"#,
+    );
+    assert_eq!(
+        graph_tables(&p),
+        [
+            // One of two strings.
+            "?r :Item! Label",
+            "?r :User! Label",
+            "r :Document! Label",
+            "r :Movie! Friends",
+            "r :Person! Friends",
+            "r [:KNOWS]! Friends",
+            "r [:OWNS]! Label",
+            "w :Account! Friends",
+        ]
+    );
+    // SQL stays SQL.
+    assert_eq!(tables(&p).iter().filter(|t| t.contains("items")).count(), 1);
+}
+
+#[test]
+fn cypher_without_a_graph_driver_is_nothing() {
+    nothing(
+        r#"package shop
+
+type Store struct{}
+
+func (Store) Run(q string) {}
+
+func f(s Store, session any) {
+	s.Run("MATCH (u:User) RETURN u")
+	session.Run(ctx, "MATCH (u:User) RETURN u")
+}
+"#,
+    );
+    let p = parse(
+        r#"package shop
+
+import "github.com/kuzudb/go-kuzu"
+
+func load(conn *kuzu.Connection) {
+	conn.Query("MATCH (u:User)-[:LIKES]->(m:Movie) RETURN m.title")
+	conn.Run("MATCH (n:Note) RETURN n")
+}
+"#,
+    );
+    assert_eq!(
+        graph_tables(&p),
+        ["r :Movie! load", "r :User! load", "r [:LIKES]! load"]
+    );
+}
+
+#[test]
+fn cypher_of_driver_6_and_ladybug_and_labels_put_in_between_backticks() {
+    // A label the program puts in between backticks, or glued to a name, is none
+    // that is known; a suite of the project that runs a case is no driver.
+    let p = parse(
+        r#"package shop
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/neo4j/neo4j-go-driver/v6/neo4j"
+)
+
+type Suite struct{}
+
+func (Suite) Run(name string, f func()) {}
+
+func Tagged(ctx context.Context, session neo4j.SessionWithContext, label string, s Suite) {
+	session.Run(ctx, "MATCH (n:`"+label+"`)-[:TAGS]->(i:Item) RETURN i", nil)
+	session.Run(ctx, fmt.Sprintf("MATCH (n:`Tag %s`) RETURN n", label), nil)
+	session.Run(ctx, "MATCH (n:Tag_"+label+") RETURN n", nil)
+	s.Run("MATCH (u:User) finds the user", func() {})
+}
+"#,
+    );
+    assert_eq!(graph_tables(&p), ["r :Item! Tagged", "r [:TAGS]! Tagged"]);
+    let p = parse(
+        r#"package shop
+
+import lbug "github.com/LadybugDB/go-ladybug"
+
+func load(conn *lbug.Connection) {
+	conn.Query("MATCH (d:Document)-[:CITES]->(e:Document) RETURN e")
+}
+"#,
+    );
+    assert_eq!(graph_tables(&p), ["r :Document! load", "r [:CITES]! load"]);
+}
+
 #[test]
 fn each_text_of_a_list_is_run() {
     let p = parse(

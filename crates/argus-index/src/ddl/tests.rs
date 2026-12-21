@@ -103,6 +103,9 @@ fn show(s: &Statement) -> String {
         SchemaOp::DropEnum { name } => format!("drop enum {name}"),
         SchemaOp::Comment { table, column, text } => format!("comment {table}.{column} '{text}'"),
         SchemaOp::View { name, reads } => format!("view {name} over {}", reads.join(", ")),
+        SchemaOp::CreateExtension { name, schema } if schema.is_empty() => format!("extension {name}"),
+        SchemaOp::CreateExtension { name, schema } => format!("extension {name} in {schema}"),
+        SchemaOp::DropExtension { name } => format!("drop extension {name}"),
         SchemaOp::Mixin { .. } | SchemaOp::OfType { .. } => unreachable!("SQL has no classes"),
         SchemaOp::Unread { table, why } => format!("unread {table}: {why}"),
     };
@@ -466,7 +469,7 @@ fn routines_views_and_temporary_tables_are_no_tables() {
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1; CREATE TABLE x (id int)';",
         "CREATE TRIGGER t AFTER INSERT ON a BEGIN UPDATE a SET b = 1; DELETE FROM c; END;",
         "CREATE TRIGGER t AFTER INSERT ON a REFERENCING NEW TABLE AS n FOR EACH ROW EXECUTE FUNCTION f();",
-        "CREATE SCHEMA s; CREATE SEQUENCE q; CREATE EXTENSION vector; DROP VIEW v; DROP FUNCTION f();",
+        "CREATE SCHEMA s; CREATE SEQUENCE q; DROP VIEW v; DROP FUNCTION f();",
         "CREATE TYPE pair AS (a int, b int); CREATE DOMAIN d AS text; DROP TYPE pair;",
         "ALTER TABLE a ENABLE ROW LEVEL SECURITY, OWNER TO me; ALTER TABLE a VALIDATE CONSTRAINT c;",
         "ALTER TABLE a ALTER COLUMN b SET STATISTICS 100, ALTER COLUMN b SET STORAGE external;",
@@ -637,6 +640,101 @@ fn indexes_are_keys_of_their_table() {
             " drop key i2",
         ]
     );
+}
+
+#[test]
+fn an_index_keeps_its_method_operator_classes_and_settings() {
+    let found = statements(
+        "CREATE INDEX i1 ON shop.a USING btree (b DESC NULLS LAST, lower(c), d text_pattern_ops);
+         CREATE INDEX items_embedding_hnsw ON items USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+         CREATE INDEX ON items USING ivfflat (embedding vector_l2_ops) WITH (lists = 100);
+         CREATE INDEX docs_title ON docs USING gin (lower(title) gin_trgm_ops) WHERE NOT deleted;
+         CREATE INDEX i3 USING BTREE ON a (b(10));
+         CREATE INDEX i5 ON a (b) USING HASH;
+         CREATE INDEX i6 ON a (b COLLATE \"C\" varchar_pattern_ops DESC);
+         CREATE NONCLUSTERED INDEX i7 ON a (b) WHERE b IS NOT NULL WITH (ONLINE = ON);",
+        1,
+    );
+    let keys: Vec<(String, String, Vec<String>, String, String)> = found
+        .iter()
+        .filter_map(|s| match &s.op {
+            SchemaOp::AddKey { key, .. } => Some((
+                key.columns.join(", "),
+                key.method.clone(),
+                key.ops.clone(),
+                key.options.clone(),
+                key.condition.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let ops = |ops: &[&str]| ops.iter().map(|o| o.to_string()).collect::<Vec<_>>();
+    let none = String::new;
+    assert_eq!(
+        keys,
+        [
+            (
+                "b, lower(c), d".into(),
+                "btree".into(),
+                ops(&["", "", "text_pattern_ops"]),
+                none(),
+                none()
+            ),
+            (
+                "embedding".into(),
+                "hnsw".into(),
+                ops(&["vector_cosine_ops"]),
+                "m = 16, ef_construction = 64".into(),
+                none()
+            ),
+            (
+                "embedding".into(),
+                "ivfflat".into(),
+                ops(&["vector_l2_ops"]),
+                "lists = 100".into(),
+                none()
+            ),
+            (
+                "lower(title)".into(),
+                "gin".into(),
+                ops(&["gin_trgm_ops"]),
+                none(),
+                "NOT deleted".into()
+            ),
+            ("b".into(), "btree".into(), ops(&[]), none(), none()),
+            ("b".into(), "hash".into(), ops(&[]), none(), none()),
+            ("b".into(), none(), ops(&["varchar_pattern_ops"]), none(), none()),
+            (
+                "b".into(),
+                none(),
+                ops(&[]),
+                "ONLINE = ON".into(),
+                "b IS NOT NULL".into()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn extensions_are_created_and_dropped() {
+    assert_eq!(
+        both(
+            "CREATE EXTENSION IF NOT EXISTS vector;
+             CREATE EXTENSION \"uuid-ossp\" WITH SCHEMA extensions VERSION '1.1' CASCADE;
+             create extension pg_trgm schema public;
+             DROP EXTENSION IF EXISTS vector, pg_trgm CASCADE;"
+        ),
+        [
+            "extension vector",
+            "extension uuid-ossp in extensions",
+            "extension pg_trgm in public",
+            "drop extension vector",
+            "drop extension pg_trgm",
+        ]
+    );
+    // A sentence is no statement.
+    assert_eq!(read("Create extension points for the plugins"), [""; 0]);
+    assert_eq!(read("Drop extension support when the version is old"), [""; 0]);
 }
 
 #[test]
@@ -999,5 +1097,148 @@ fn a_broken_text_never_panics_and_never_takes_long() {
         assert_eq!(show(&found[0]), "create a [b int ?]", "{piece}");
         file_statements(&text);
         file_statements(&format!("`ENGINE \\' {text}"));
+    }
+}
+
+/// The indexes a string in a program adds: `table index(columns) using method
+/// ops [a|b] name with options where condition`.
+fn indexes(sql: &str) -> Vec<String> {
+    let line = |s: &Statement| {
+        let SchemaOp::AddKey { table, key: k } = &s.op else {
+            return show(s);
+        };
+        let kind = match k.kind {
+            KeyKind::Unique => "unique",
+            _ => "index",
+        };
+        let mut out = format!("{table} {kind}({})", k.columns.join(", "));
+        if !k.method.is_empty() {
+            out += &format!(" using {}", k.method);
+        }
+        if !k.ops.is_empty() {
+            out += &format!(" ops [{}]", k.ops.join("|"));
+        }
+        if !k.name.is_empty() {
+            out += &format!(" {}", k.name);
+        }
+        if !k.options.is_empty() {
+            out += &format!(" with {}", k.options);
+        }
+        if !k.condition.is_empty() {
+            out += &format!(" where {}", k.condition);
+        }
+        out
+    };
+    statements(sql, 1).iter().map(line).collect()
+}
+
+#[test]
+fn the_details_of_an_index_in_each_spelling() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS items_emb ON ONLY public.items USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)",
+            "public.items index(embedding) using hnsw ops [vector_cosine_ops] items_emb with m = 16, ef_construction = 64",
+        ),
+        (
+            "CREATE INDEX ON items USING ivfflat (embedding vector_l2_ops) WITH (lists = 100) WHERE category_id = 1",
+            "items index(embedding) using ivfflat ops [vector_l2_ops] with lists = 100 where category_id = 1",
+        ),
+        (
+            "CREATE INDEX users_lower_email ON users ((lower(email)))",
+            "users index((lower(email))) users_lower_email",
+        ),
+        (
+            "CREATE INDEX ON users (lower(email) text_pattern_ops)",
+            "users index(lower(email)) ops [text_pattern_ops]",
+        ),
+        (
+            "CREATE INDEX ON docs USING gin (to_tsvector('english', body))",
+            "docs index(to_tsvector('english', body)) using gin",
+        ),
+        (
+            "CREATE INDEX ON docs USING gin (title gin_trgm_ops, body gin_trgm_ops)",
+            "docs index(title, body) using gin ops [gin_trgm_ops|gin_trgm_ops]",
+        ),
+        (
+            "CREATE INDEX ON t USING gist (a gist_trgm_ops(siglen=32))",
+            "t index(a) using gist ops [gist_trgm_ops(siglen=32)]",
+        ),
+        (
+            "CREATE UNIQUE INDEX IF NOT EXISTS u ON t (a) INCLUDE (b) NULLS NOT DISTINCT WHERE deleted_at IS NULL",
+            "t unique(a) u where deleted_at IS NULL",
+        ),
+        (
+            "CREATE INDEX i ON t USING brin (created_at) WITH (pages_per_range = 32)",
+            "t index(created_at) using brin i with pages_per_range = 32",
+        ),
+        ("CREATE INDEX i ON t USING HASH (code)", "t index(code) using hash i"),
+        // A sort order and a collation are no operator class.
+        ("CREATE INDEX i ON t (a DESC NULLS LAST, b COLLATE \"C\")", "t index(a, b) i"),
+        ("CREATE INDEX IF NOT EXISTS i ON t(a COLLATE NOCASE)", "t index(a) i"),
+        ("CREATE INDEX i ON t (a) WITH (fillfactor=70)", "t index(a) i with fillfactor = 70"),
+        ("CREATE INDEX i ON t (a + b)", "t index(a + b) i"),
+        (
+            "CREATE INDEX i ON users (name(10)) USING BTREE",
+            "users index(name) using btree i",
+        ),
+    ];
+    for (sql, want) in cases {
+        assert_eq!(indexes(sql), [*want], "{sql}");
+    }
+}
+
+#[test]
+fn extensions_in_dumps_and_in_programs() {
+    assert_eq!(
+        file(
+            "create extension if not exists \"pg_net\" with schema \"extensions\";\n\
+             CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;\n\
+             COMMENT ON EXTENSION vector IS 'vector data type and ivfflat and hnsw access methods';\n\
+             CREATE EXTENSION postgis VERSION '3.4.0';\n\
+             CREATE EXTENSION hstore SCHEMA public FROM unpackaged;"
+        ),
+        [
+            "extension pg_net in extensions",
+            "extension vector in public",
+            "extension postgis",
+            "extension hstore in public",
+        ]
+    );
+    assert_eq!(read("create extension if not exists vector"), ["extension vector"]);
+    assert_eq!(read("CREATE EXTENSION vector"), ["extension vector"]);
+    assert_eq!(read("DROP EXTENSION vector CASCADE"), ["drop extension vector"]);
+    let found =
+        file("CREATE EXTENSION IF NOT EXISTS vector;\nCREATE TABLE items (id bigserial PRIMARY KEY, embedding vector(1536));");
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0], "extension vector");
+    assert!(found[1].starts_with("create items ["), "{found:?}");
+}
+
+#[test]
+fn odd_indexes_and_extensions_never_panic() {
+    for sql in [
+        "CREATE INDEX i ON t (COLLATE)",
+        "CREATE INDEX i ON t (a COLLATE)",
+        "CREATE INDEX i ON t ()",
+        "CREATE INDEX i ON t (a b c d)",
+        "CREATE INDEX i ON t USING (a)",
+        "CREATE INDEX i ON t (a) WITH (",
+        "CREATE INDEX i ON t (a) WITH ()",
+        "CREATE INDEX i ON t (a) WITH (=)",
+        "CREATE INDEX i ON t (a) WHERE b WITH (x",
+        "CREATE INDEX i ON t (a) WHERE b WITH",
+        "CREATE INDEX i ON t (a ops(",
+        "CREATE INDEX i ON t (a NULLS)",
+        "CREATE EXTENSION",
+        "CREATE EXTENSION IF NOT EXISTS",
+        "CREATE EXTENSION x SCHEMA",
+        "CREATE EXTENSION x VERSION",
+        "CREATE EXTENSION x WITH WITH WITH",
+        "DROP EXTENSION",
+        "DROP EXTENSION IF EXISTS ,",
+        "DROP EXTENSION a,",
+    ] {
+        read(sql);
+        file(sql);
     }
 }

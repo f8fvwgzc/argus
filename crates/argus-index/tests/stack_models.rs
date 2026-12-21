@@ -93,6 +93,8 @@ fn op(op: &SchemaOp) -> String {
             format!("mixin {}", parts.join(" | "))
         }
         SchemaOp::View { name, reads } => format!("view {name} over {}", reads.join(", ")),
+        SchemaOp::CreateExtension { name, .. } => format!("extension {name}"),
+        SchemaOp::DropExtension { name } => format!("drop extension {name}"),
         SchemaOp::Unread { table, why } => format!("unread {table}: {why}"),
     }
 }
@@ -145,6 +147,15 @@ fn key(k: &Key) -> String {
     }
     if !k.condition.is_empty() {
         out.push_str(&format!(" where {}", k.condition));
+    }
+    if !k.method.is_empty() {
+        out.push_str(&format!(" using {}", k.method));
+    }
+    if !k.ops.is_empty() {
+        out.push_str(&format!(" ops [{}]", k.ops.join(", ")));
+    }
+    if !k.options.is_empty() {
+        out.push_str(&format!(" with {}", k.options));
     }
     if k.guessed {
         out.push_str(" ?");
@@ -492,6 +503,148 @@ fn models_of_tests_are_no_schema() {
 // ---------------------------------------------------------------------------
 // Alembic
 // ---------------------------------------------------------------------------
+
+#[test]
+fn sqlalchemy_indexes_and_types_of_pgvector() {
+    let src = r#"
+from pgvector.sqlalchemy import HALFVEC, SPARSEVEC, BIT, Vector
+from sqlalchemy import Column, Index, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column
+from app.db import Base
+
+SIZE = 384
+
+class Item(Base):
+    __tablename__ = "items"
+    __table_args__ = (
+        Index(
+            "ix_items_embedding",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_with={"m": 16, "ef_construction": 64},
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+        Index("ix_items_title", "title", "id", postgresql_using="gin", postgresql_ops={"title": "gin_trgm_ops"}),
+    )
+    id = Column(Integer, primary_key=True)
+    title = Column(String)
+    embedding: Mapped[list] = mapped_column(Vector(1536))
+    half = mapped_column(HALFVEC(dim=3))
+    sparse = mapped_column(SPARSEVEC)
+    bits = mapped_column(BIT(8))
+    other = mapped_column(Vector(SIZE))
+
+Index("ix_items_half", Item.half, postgresql_using="ivfflat", postgresql_with={"lists": 100}, postgresql_ops={"half": "halfvec_l2_ops"})
+"#;
+    assert_eq!(
+        schema("svc/app/models.py", src),
+        [
+            "model table items = Item | id Integer not null generated | title String null | \
+             embedding vector(1536) not null | \
+             half halfvec(3) null | sparse sparsevec null | bits bit(8) null | other Vector(SIZE) null | \
+             primary (id) | \
+             index ix_items_embedding(embedding) using hnsw ops [vector_cosine_ops] with m = 16, ef_construction = 64 | \
+             index ix_items_title(title, id) using gin ops [gin_trgm_ops, ] | includes Base",
+            "model items add index ix_items_half(half) using ivfflat ops [halfvec_l2_ops] with lists = 100",
+        ]
+    );
+}
+
+#[test]
+fn alembic_indexes_and_extensions_of_pgvector() {
+    let src = r#"
+"""items
+
+Revision ID: c3
+"""
+from alembic import op
+import pgvector
+import sqlalchemy as sa
+
+revision = "c3"
+down_revision = "b2"
+
+def upgrade() -> None:
+    op.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    op.create_table(
+        "items",
+        sa.Column("id", sa.Integer(), nullable=False),
+        sa.Column("embedding", pgvector.sqlalchemy.vector.VECTOR(dim=3), nullable=True),
+        sa.PrimaryKeyConstraint("id"),
+    )
+    op.create_index(
+        "ix_items_embedding",
+        "items",
+        ["embedding"],
+        unique=False,
+        postgresql_using="hnsw",
+        postgresql_with={"m": 16, "ef_construction": 64},
+        postgresql_ops={"embedding": "vector_cosine_ops"},
+    )
+    op.execute("Create extension points for plugins")
+
+def downgrade() -> None:
+    op.drop_index("ix_items_embedding", table_name="items")
+"#;
+    assert_eq!(
+        schema("svc/alembic/versions/c3_items.py", src),
+        [
+            "migration extension vector",
+            "migration table items | id Integer not null generated | embedding vector(3) null | primary (id)",
+            "migration items add index ix_items_embedding(embedding) using hnsw ops [vector_cosine_ops] \
+             with m = 16, ef_construction = 64",
+        ]
+    );
+}
+
+/// A type of pgvector has its PostgreSQL name wherever SQLAlchemy takes a
+/// type: `alter_column(type_=...)` and SQLModel's `sa_type`. A `Vector` of
+/// another package is not one.
+#[test]
+fn pgvector_types_in_alter_column_and_in_sa_type() {
+    let migration = r#"
+"""more
+
+Revision ID: d4
+"""
+from alembic import op
+import sqlalchemy as sa
+from pgvector.sqlalchemy import HALFVEC
+
+revision = "d4"
+down_revision = "c3"
+
+def upgrade():
+    op.alter_column("items", "embedding", type_=HALFVEC(768))
+    op.alter_column("items", "scores", type_=sa.ARRAY(sa.Integer()))
+"#;
+    assert_eq!(
+        schema("svc/alembic/versions/d4_more.py", migration),
+        [
+            "migration items change embedding type halfvec(768)",
+            "migration items change scores type ARRAY(Integer)",
+        ]
+    );
+
+    let models = r#"
+from sqlmodel import Field, SQLModel
+from pgvector.sqlalchemy import Vector
+from geometry.types import Vector as Point
+
+class Item(SQLModel, table=True):
+    __tablename__ = "items"
+    id: int = Field(primary_key=True)
+    embedding: list[float] = Field(sa_type=Vector(5))
+    place: list[float] = Field(sa_type=Point(3))
+"#;
+    assert_eq!(
+        schema("svc/app/models.py", models),
+        [
+            "model table items = Item | id int not null generated | embedding vector(5) not null | \
+          place Point(3) not null | primary (id)"
+        ]
+    );
+}
 
 #[test]
 fn alembic_operations_run_in_order_and_downgrade_is_left_out() {
@@ -949,6 +1102,131 @@ class Migration(migrations.Migration):
 }
 
 #[test]
+fn django_fields_and_indexes_of_pgvector_and_postgresql() {
+    let src = r#"
+from django.contrib.postgres.indexes import BrinIndex, GinIndex, OpClass
+from django.db import models
+from django.db.models import F
+from pgvector.django import BitField, HalfVectorField, HnswIndex, IvfflatIndex, SparseVectorField, VectorField
+
+class Item(models.Model):
+    title = models.CharField(max_length=100)
+    embedding = VectorField(dimensions=1536)
+    half = HalfVectorField(dimensions=3, null=True)
+    sparse = SparseVectorField(dimensions=5)
+    bits = BitField(length=8)
+    loose = VectorField()
+    made = models.DateTimeField()
+
+    class Meta:
+        db_table = "items"
+        indexes = [
+            HnswIndex(
+                name="ix_embedding",
+                fields=["embedding"],
+                m=16,
+                ef_construction=64,
+                opclasses=["vector_cosine_ops"],
+            ),
+            IvfflatIndex(name="ix_half", fields=["half"], lists=100, opclasses=["halfvec_l2_ops"]),
+            GinIndex(OpClass(F("title"), name="gin_trgm_ops"), name="ix_title", fastupdate=False),
+            BrinIndex(fields=["made"], name="ix_made", autosummarize=True, pages_per_range=32),
+            models.Index(fields=["title"], name="ix_plain", opclasses=["text_pattern_ops"]),
+        ]
+"#;
+    assert_eq!(
+        schema("svc/shop/models.py", src),
+        [
+            "model table items = Item | id not null generated | title CharField(100) not null | \
+             embedding vector(1536) not null | half halfvec(3) null | sparse sparsevec(5) not null | \
+             bits bit(8) not null | loose vector not null | made DateTimeField not null | primary (id) | \
+             index ix_embedding(embedding) using hnsw ops [vector_cosine_ops] with m = 16, ef_construction = 64 | \
+             index ix_half(half) using ivfflat ops [halfvec_l2_ops] with lists = 100 | \
+             index ix_title(title) using gin ops [gin_trgm_ops] with fastupdate = off | \
+             index ix_made(made) using brin with autosummarize = on, pages_per_range = 32 | \
+             index ix_plain(title) ops [text_pattern_ops]",
+        ]
+    );
+
+    let migration = r#"
+import django.contrib.postgres.indexes
+import pgvector.django
+from django.contrib.postgres.operations import CreateExtension, HStoreExtension, TrigramExtension
+from django.db import migrations, models
+
+class Migration(migrations.Migration):
+    dependencies = [("shop", "0001_initial")]
+
+    operations = [
+        pgvector.django.VectorExtension(),
+        TrigramExtension(),
+        HStoreExtension(),
+        CreateExtension("postgis"),
+        CreateExtension(name=EXTENSION),
+        migrations.CreateModel(
+            name="Item",
+            fields=[
+                ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False)),
+                ("embedding", pgvector.django.vector.VectorField(dimensions=3)),
+            ],
+            options={"db_table": "items"},
+        ),
+        migrations.AddIndex(
+            model_name="item",
+            index=pgvector.django.HnswIndex(
+                ef_construction=64, fields=["embedding"], m=16, name="ix_embedding", opclasses=["vector_l2_ops"]
+            ),
+        ),
+        migrations.AddIndex(
+            model_name="item",
+            index=django.contrib.postgres.indexes.GinIndex(fields=["embedding"], name="ix_gin"),
+        ),
+    ]
+"#;
+    assert_eq!(
+        schema("svc/shop/migrations/0002_items.py", migration),
+        [
+            "migration extension vector",
+            "migration extension pg_trgm",
+            "migration extension hstore",
+            "migration extension postgis",
+            "migration table items = Item | id BigAutoField not null generated | embedding vector(3) not null | \
+             primary (id)",
+            "migration items add index ix_embedding(embedding) using hnsw ops [vector_l2_ops] \
+             with m = 16, ef_construction = 64",
+            "migration items add index ix_gin(embedding) using gin",
+        ]
+    );
+}
+
+/// Only the extension operations of Django and pgvector install one, and only
+/// with a name that is one word.
+#[test]
+fn django_extensions_of_other_packages_or_without_a_name_give_nothing() {
+    let migration = r#"
+from django.db import migrations
+from django.contrib.postgres.operations import CreateExtension as Create, BtreeGinExtension
+from plugins.operations import CreateExtension, VectorExtension
+
+class Migration(migrations.Migration):
+    dependencies = [("shop", "0002_items")]
+
+    operations = [
+        VectorExtension(),
+        CreateExtension("plugins"),
+        Create("pg trgm"),
+        Create(f"{NAME}"),
+        Create(name="citext"),
+        BtreeGinExtension(),
+    ]
+"#;
+    assert_eq!(
+        schema("svc/shop/migrations/0003_more.py", migration),
+        ["migration extension citext", "migration extension btree_gin"]
+    );
+}
+
+#[test]
 fn a_django_migration_without_a_schema_change_keeps_its_place_in_the_chain() {
     let src = "from django.db import migrations\n\nclass Migration(migrations.Migration):\n    dependencies = [(\"shop\", \"0002_orders\")]\n    operations = [migrations.RunPython(fill)]\n";
     let parsed = parse("svc/shop/migrations/0003_fill.py", src);
@@ -1125,7 +1403,7 @@ export const members = pgTable("members", {
                     foreign (team_id) -> class teams(id) | primary pk_members(user_id, team_id) | \
                     foreign fk_parent(parent_id) -> members(user_id) set null | \
                     foreign (team_id) -> class teams(id) | index ix_email(email, team_id) | \
-                    index ix_gin(email) | unique ux_lower(lower(email)) where parent_id is null | \
+                    index ix_gin(email) using gin | unique ux_lower(lower(email)) where parent_id is null | \
                     unique uq_pair(user_id, email) | check ck_user() where user_id > 0";
     assert_eq!(schema("web/src/db/members.ts", array), [expected]);
 
@@ -1144,6 +1422,84 @@ export const pairs = sqliteTable("pairs", { a: integer("a"), b: integer("b") }, 
         [
             "model table logs = logs | id integer not null generated | at integer null | primary (id) | index ix_at(at)",
             "model table pairs = pairs | a integer not null | b integer not null | primary (a, b)",
+        ]
+    );
+}
+
+#[test]
+fn drizzle_indexes_of_pgvector_keep_method_operator_class_and_settings() {
+    let src = r#"
+import { sql } from "drizzle-orm";
+import { index, pgTable, serial, text, vector } from "drizzle-orm/pg-core";
+
+const SETTINGS = { m: 16, ef_construction: 64 };
+
+export const items = pgTable("items", {
+  id: serial("id").primaryKey(),
+  title: text("title"),
+  embedding: vector("embedding", { dimensions: 1536 }),
+}, (t) => [
+  index("ix_embedding").using("hnsw", t.embedding.op("vector_cosine_ops")).with(SETTINGS),
+  index("ix_flat").using("ivfflat", t.embedding.op("vector_l2_ops")).with({ lists: 100 }),
+  index("ix_title").on(t.title.op("text_pattern_ops"), t.id),
+  index("ix_trgm").using("gin", sql`${t.title} gin_trgm_ops`),
+  index("ix_plain").on(t.title),
+]);
+"#;
+    let expected = "model table items = items | id serial not null generated | title text null | \
+                    embedding vector(1536) null | primary (id) | \
+                    index ix_embedding(embedding) using hnsw ops [vector_cosine_ops] with m = 16, ef_construction = 64 | \
+                    index ix_flat(embedding) using ivfflat ops [vector_l2_ops] with lists = 100 | \
+                    index ix_title(title, id) ops [text_pattern_ops, ] | \
+                    index ix_trgm(title gin_trgm_ops) using gin | index ix_plain(title)";
+    assert_eq!(schema("web/src/db/items.ts", src), [expected]);
+}
+
+/// MySQL's `.using("hash")` has no columns. Settings spread in from a constant
+/// count, a later one wins, and what an unknown spread may write over is left
+/// out.
+#[test]
+fn drizzle_index_methods_of_mysql_and_settings_spread_in() {
+    let mysql = r#"
+import { sql } from "drizzle-orm";
+import { index, int, mysqlTable, varchar } from "drizzle-orm/mysql-core";
+
+export const users = mysqlTable("users", {
+  id: int("id").primaryKey(),
+  name: varchar("name", { length: 10 }),
+}, (t) => [
+  index("ix_name").on(t.name).using("HASH"),
+  index("ix_sql").on(t.name).using(sql`btree`),
+]);
+"#;
+    assert_eq!(
+        schema("web/src/db/users.ts", mysql),
+        [
+            "model table users = users | id int not null | name varchar(10) null | primary (id) | \
+          index ix_name(name) using hash | index ix_sql(name)"
+        ]
+    );
+
+    let pg = r#"
+import { index, pgTable, serial, vector } from "drizzle-orm/pg-core";
+import { DEFAULTS } from "./settings";
+
+const BASE = { m: 8, ef_construction: 32 };
+
+export const items = pgTable("items", {
+  id: serial("id").primaryKey(),
+  embedding: vector("embedding", { dimensions: 3 }),
+}, (t) => [
+  index("ix_spread").using("hnsw", t.embedding.op("vector_l2_ops")).with({ ...BASE, ef_construction: 64, fillfactor: FILL }),
+  index("ix_unknown").using("hnsw", t.embedding.op("vector_l2_ops")).with({ m: 16, ...DEFAULTS, ef_construction: 64 }),
+]);
+"#;
+    assert_eq!(
+        schema("web/src/db/items.ts", pg),
+        [
+            "model table items = items | id serial not null generated | embedding vector(3) null | primary (id) | \
+          index ix_spread(embedding) using hnsw ops [vector_l2_ops] with m = 8, ef_construction = 64 | \
+          index ix_unknown(embedding) using hnsw ops [vector_l2_ops] with ef_construction = 64"
         ]
     );
 }
@@ -1866,6 +2222,98 @@ export class Orders1699999999999 implements MigrationInterface {
             "migration drop gone",
         ]
     );
+}
+
+#[test]
+fn typeorm_vector_columns_and_extensions_in_a_migration() {
+    let entity = r#"
+import { Column, Entity, PrimaryGeneratedColumn } from "typeorm";
+
+@Entity("items")
+export class Item {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Column("vector", { length: 384 })
+  embedding: number[];
+
+  @Column({ type: "halfvec", length: 1536, nullable: true })
+  half: string;
+}
+"#;
+    assert_eq!(
+        schema("api/src/entities/item.ts", entity),
+        [
+            "model table items = Item | id integer not null generated ? | embedding vector(384) not null ? | \
+          half halfvec(1536) null ? | primary (id)"
+        ]
+    );
+
+    let migration = r#"
+import { MigrationInterface, QueryRunner } from "typeorm";
+
+export class Items1700000000000 implements MigrationInterface {
+  public async up(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(`CREATE EXTENSION IF NOT EXISTS vector`);
+    await queryRunner.query(`CREATE INDEX ix_embedding ON items USING hnsw (embedding vector_cosine_ops) WITH (m = 16)`);
+    await queryRunner.query("Create extension points for plugins");
+  }
+}
+"#;
+    assert_eq!(
+        schema("api/src/migrations/1700000000000-items.ts", migration),
+        [
+            "migration extension vector",
+            "migration items add index ix_embedding(embedding) using hnsw ops [vector_cosine_ops] with m = 16",
+        ]
+    );
+}
+
+/// node-pg-migrate's `pgm.createExtension`, of one name or a list, and its
+/// `dropExtension`; `down` is left out, and a name that is not written is not
+/// read. The same call on what is not a runner of migrations gives nothing.
+#[test]
+fn node_pg_migrate_extensions() {
+    let up = r#"
+exports.up = (pgm) => {
+  pgm.createExtension("vector", { ifNotExists: true });
+  pgm.createExtension(["pg_trgm", "citext"], { schema: "extensions" });
+  pgm.addExtension(NAME);
+  pgm.dropExtension("hstore");
+};
+
+exports.down = (pgm) => {
+  pgm.dropExtension("vector");
+};
+"#;
+    let parsed = parse("web/migrations/1700000000000_extensions.js", up);
+    let shown: Vec<String> = parsed
+        .schema
+        .iter()
+        .map(|s| match &s.op {
+            SchemaOp::CreateExtension { name, schema } if !schema.is_empty() => {
+                format!("{} in {schema}", site(s))
+            }
+            _ => site(s),
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "migration extension vector",
+            "migration extension pg_trgm in extensions",
+            "migration extension citext in extensions",
+            "migration? unread : the operation addExtension",
+            "migration drop extension hstore",
+        ]
+    );
+
+    let other = r#"
+export async function setUp(service) {
+  await service.createExtension("vector");
+}
+"#;
+    assert!(schema("web/src/setup.ts", other).is_empty());
 }
 
 /// The SQL reader may not be there yet. With it, this is one table, from `up`

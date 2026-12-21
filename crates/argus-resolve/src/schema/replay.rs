@@ -7,8 +7,8 @@
 use super::classes::{class_name, Included};
 use super::words::{pieces, Piece};
 use argus_core::schema::{
-    compared, last_part, ColumnDef, Database, EnumDef, Key, KeyKind, Place, Reference, SchemaOp, SchemaSite,
-    SchemaSource, Table, TableDef,
+    compared, is_graph_name, last_part, ColumnDef, Database, EnumDef, Extension, Key, KeyKind, Place, Reference,
+    SchemaOp, SchemaSite, SchemaSource, Table, TableDef,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -35,6 +35,8 @@ pub(super) struct Replay {
     free: HashMap<String, Vec<usize>>,
     enums: Vec<EnumState>,
     enum_names: HashMap<String, usize>,
+    /// The extensions that are there, in the order they came.
+    extensions: Vec<Extension>,
     /// The tables are those of classes: a class can say one thing twice, at
     /// itself and where it is configured, and its rules give way to what is
     /// written.
@@ -350,6 +352,24 @@ impl Replay {
                     self.tables[t].columns[c].def.comment = text.clone();
                 }
             }
+            SchemaOp::CreateExtension { name, schema } => {
+                let there = self.extensions.iter().any(|e| compared(&e.name) == compared(name));
+                // One that may not be there is left out.
+                if !there && at.certain && !name.trim().is_empty() {
+                    self.extensions.push(Extension {
+                        name: name.trim().to_string(),
+                        schema: schema.trim().to_string(),
+                        file: site.file_path.clone(),
+                        line: site.line,
+                    });
+                }
+            }
+            SchemaOp::DropExtension { name } => {
+                // One that may still be there stays.
+                if at.certain {
+                    self.extensions.retain(|e| compared(&e.name) != compared(name));
+                }
+            }
             // Looked up by the classes that name it.
             SchemaOp::Mixin { .. } => {}
             // No table ([`super::no_tables`]).
@@ -499,7 +519,8 @@ impl Replay {
         if let Some(&t) = self.by_name.get(&wanted) {
             return Some((t, true));
         }
-        if wanted.contains('.') {
+        // A label or relationship type has no schema, and no class gives it.
+        if wanted.contains('.') || is_graph_name(&wanted) {
             return None;
         }
         let Some(same) = self.by_last.get(&wanted).filter(|same| !same.is_empty()) else {
@@ -525,7 +546,7 @@ impl Replay {
     /// class `Order`). Steps that name a class and not its table come with such
     /// a name, also when the table got another one in an earlier file.
     fn by_rule(&self, name: &str) -> Option<usize> {
-        if self.by_class.is_empty() {
+        if self.by_class.is_empty() || is_graph_name(name) {
             return None;
         }
         let starts = name.match_indices('_').map(|(at, _)| at + 1);
@@ -644,6 +665,11 @@ impl Replay {
             self.unread(at, "a table whose name is not known");
             return None;
         }
+        if is_graph_name(&new.name) {
+            if let Some(&t) = self.by_name.get(&compared(&new.name)) {
+                return Some(self.merge_graph(at, t, new));
+            }
+        }
         let named = |c: &ColumnDef| !c.name.trim().is_empty();
         let mut certain = at.certain && new.complete && new.columns.iter().all(named);
         let mut before = None;
@@ -702,6 +728,51 @@ impl Replay {
             }
         }
         Some(t)
+    }
+
+    /// A label or relationship type that is there already. A graph database has
+    /// no statement that creates one: every pattern, constraint and index says a
+    /// part of it, and all of them count.
+    fn merge_graph(&mut self, at: At, t: usize, new: NewTable) -> usize {
+        let mut added = false;
+        if !self.tables[t].created {
+            // Something was said about it before, and it was in doubt.
+            let state = &mut self.tables[t];
+            state.created = true;
+            state.unplaced = (!at.placed).then(|| at.site.file_path.clone());
+            state.table.place = place_of(at.site, &new.class);
+            added = true;
+        }
+        for column in new.columns.into_iter().filter(|c| !c.name.trim().is_empty()) {
+            let Some(c) = self.tables[t].column_called(&column.name) else {
+                self.put_column(t, column);
+                added = true;
+                continue;
+            };
+            let there = &mut self.tables[t].columns[c].def;
+            if there.data_type.is_empty() && !column.data_type.is_empty() {
+                there.data_type = column.data_type;
+                added = true;
+            }
+            let nullable = column.nullable.or(there.nullable);
+            if nullable != there.nullable {
+                there.nullable = nullable;
+                added = true;
+            }
+        }
+        for key in new.keys {
+            added |= matches!(self.key_there(t, &key), KeyThere::No);
+            self.add_key(t, key);
+        }
+        let table = &mut self.tables[t].table;
+        if table.comment.is_empty() && !new.comment.is_empty() {
+            table.comment = new.comment;
+        }
+        table.certain &= at.certain && new.complete;
+        if added {
+            self.touch(at, t);
+        }
+        t
     }
 
     /// What was said about a table that nothing created.
@@ -789,7 +860,7 @@ impl Replay {
         self.tables[t].named_by_rule &= !at.site.certain;
         let old = self.tables[t].table.name.clone();
         let to = match old.rsplit_once('.') {
-            Some((schema, _)) if !to.contains('.') => format!("{schema}.{to}"),
+            Some((schema, _)) if !to.contains('.') && !is_graph_name(&old) => format!("{schema}.{to}"),
             _ => to.to_string(),
         };
         self.leave(t);
@@ -1010,9 +1081,11 @@ impl Replay {
                     state.columns[c].def.nullable = Some(false);
                 }
             }
-            // The first one must have been taken away before.
+            // The first one must have been taken away before. A label of Neo4j
+            // can have several node keys.
             let first = state.primary.map(|k| &state.keys[k]).filter(|k| k.is_there);
-            state.table.certain &= self.of_classes || first.is_none_or(|k| k.key.guessed);
+            let several = is_graph_name(&state.table.name);
+            state.table.certain &= self.of_classes || several || first.is_none_or(|k| k.key.guessed);
         }
         self.add_key(t, key);
     }
@@ -1025,8 +1098,16 @@ impl Replay {
         let is_named = |k: &Key| !k.name.trim().is_empty();
         let over = state.expressions(&key.columns);
         let condition = state.expression(&key.condition);
+        // What one of them does not say is no difference.
+        let fits = |a: &str, b: &str| a.is_empty() || b.is_empty() || a == b;
+        let ops_fit = |a: &[String]| a.is_empty() || key.ops.is_empty() || a == key.ops.as_slice();
         let same = |k: &KeyState| {
-            k.key.kind == key.kind && k.over == over && k.condition == condition && self.points_like(k, key)
+            k.key.kind == key.kind
+                && k.over == over
+                && k.condition == condition
+                && fits(&k.key.method, &key.method)
+                && ops_fit(&k.key.ops)
+                && self.points_like(k, key)
         };
         let called = state.key_called(&name).filter(|k| is_named(&state.keys[*k].key));
         if let Some(k) = called.filter(|_| !name.is_empty()) {
@@ -1044,6 +1125,9 @@ impl Replay {
             let k = &state.keys[*k];
             let in_doubt = self.of_classes || key.guessed || k.key.guessed;
             let one_name = name.is_empty() && !is_named(&k.key) || in_doubt && (name.is_empty() || !is_named(&k.key));
+            // Two written indexes without a name are two when their methods or
+            // operator classes differ (`USING hnsw` and none).
+            let one_kind = in_doubt || k.key.method == key.method && k.key.ops == key.ops;
             // In code the class behind a relation can be a guess, and no column
             // points at two of them.
             let one_relation = self.of_classes
@@ -1051,7 +1135,7 @@ impl Replay {
                 && key.kind == KeyKind::Foreign
                 && k.key.kind == KeyKind::Foreign
                 && k.over == over;
-            k.is_there && one_name && (one_relation || same(k))
+            k.is_there && one_name && (one_relation || one_kind && same(k))
         });
         found.map_or(KeyThere::No, KeyThere::Same)
     }
@@ -1075,6 +1159,15 @@ impl Replay {
                     self.name_key(t, k, vec![name]);
                 }
                 let there = &mut self.tables[t].keys[k].key;
+                if there.method.is_empty() {
+                    there.method = std::mem::take(&mut key.method);
+                }
+                if there.ops.is_empty() {
+                    there.ops = std::mem::take(&mut key.ops);
+                }
+                if there.options.is_empty() {
+                    there.options = std::mem::take(&mut key.options);
+                }
                 if let Some((there, new)) = there.to.as_mut().zip(key.to) {
                     if there.on_delete.is_empty() {
                         there.on_delete = new.on_delete;
@@ -1096,8 +1189,10 @@ impl Replay {
         let condition = state.expression(&key.condition);
         if key.kind == KeyKind::Primary {
             // A table has one; a second takes the place of the first, unless
-            // that is written and this one is not.
-            if let Some(old) = state.primary.filter(|k| state.keys[*k].is_there) {
+            // that is written and this one is not. A label of Neo4j can have
+            // several node keys.
+            let several = is_graph_name(&state.table.name);
+            if let Some(old) = state.primary.filter(|k| state.keys[*k].is_there && !several) {
                 if key.guessed && !state.keys[old].key.guessed {
                     return;
                 }
@@ -1305,17 +1400,19 @@ impl Replay {
             return;
         }
         let called = self.keys_called(&wanted).to_vec();
-        match called[..] {
-            [(t, k)] => {
-                self.tables[t].table.certain &= at.certain;
-                self.touch(at, t);
-                self.remove_key(at, t, k);
+        // An index of Neo4j over several labels (`FOR (n:Movie|Book)`) is a key of
+        // each, and its name is one in the database.
+        let of_graph = |&(t, _): &(usize, usize)| is_graph_name(&self.tables[t].table.name);
+        if called.len() > 1 && !called.iter().all(of_graph) {
+            for (t, _) in called {
+                self.tables[t].table.certain = false;
             }
-            _ => {
-                for (t, _) in called {
-                    self.tables[t].table.certain = false;
-                }
-            }
+            return;
+        }
+        for (t, k) in called {
+            self.tables[t].table.certain &= at.certain;
+            self.touch(at, t);
+            self.remove_key(at, t, k);
         }
     }
 
@@ -1438,6 +1535,7 @@ impl Replay {
         finished.database.enums = enums.collect();
         finished.database.enums.sort_by_cached_key(|e| e.name.to_lowercase());
         finished.database.unread = self.unread;
+        finished.database.extensions = self.extensions;
         finished
     }
 

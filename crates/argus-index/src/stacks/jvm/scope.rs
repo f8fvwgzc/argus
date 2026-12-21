@@ -133,6 +133,7 @@ const LIBRARIES: &[&str] = &[
     "org.hibernate",
     "org.jdbi",
     "org.jooq",
+    "org.neo4j",
     "org.springframework",
 ];
 
