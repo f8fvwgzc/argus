@@ -149,7 +149,7 @@ fn snapshot_tree(wt: &Path) -> Result<String> {
 }
 
 /// Lockfiles and other files tools write.
-const GENERATED_NAMES: [&str; 20] = [
+const GENERATED_NAMES: [&str; 21] = [
     "Cargo.lock",
     "package-lock.json",
     "npm-shrinkwrap.json",
@@ -163,6 +163,7 @@ const GENERATED_NAMES: [&str; 20] = [
     "uv.lock",
     "composer.lock",
     "go.sum",
+    "go.work.sum",
     "flake.lock",
     "Podfile.lock",
     "pubspec.lock",

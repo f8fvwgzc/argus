@@ -16,6 +16,7 @@ pub mod facts;
 mod generic;
 pub mod git;
 mod go;
+mod go_head;
 mod jvm_types;
 mod names;
 mod packages;
@@ -44,7 +45,7 @@ use std::path::{Path, PathBuf};
 /// Counts the changes of what this crate takes out of a file. Raise it with every
 /// one: an unchanged file is not read again, so a graph stored by an older Argus
 /// keeps its old calls and facts until somebody sees that this number is another.
-pub const RULES: u32 = 22;
+pub const RULES: u32 = 23;
 
 /// A source file found by [`scan`].
 #[derive(Debug, Clone, PartialEq)]
@@ -57,12 +58,16 @@ pub struct ScannedFile {
     pub lang: &'static str,
 }
 
-/// Language of a file, decided by its extension, or by its name for `go.mod`.
+/// Language of a file, decided by its extension, or by its name for `go.mod` and
+/// `go.work`, in any case: `go` takes `Go.mod` for one where the disk ignores case.
 /// `None` means the file is not indexed.
 pub fn lang_of(path: &str) -> Option<&'static str> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    if name == "go.mod" {
+    if name.eq_ignore_ascii_case("go.mod") {
         return Some(document::GO_MOD);
+    }
+    if name.eq_ignore_ascii_case("go.work") {
+        return Some(document::GO_WORK);
     }
     let (stem, ext) = name.rsplit_once('.')?;
     if stem.is_empty() {
@@ -164,15 +169,47 @@ pub fn scan(root: &Path, service_depth: usize) -> Result<Vec<ScannedFile>> {
         let of_another = || of_one_checkout && is_checkout(e.path()) && !is_submodule(e.path());
         !(is_dir && (skipped() || of_another()))
     });
+    let mut found = Vec::new();
     for entry in walk.build() {
         let entry = entry?;
         let p = entry.path();
-        if !p.is_file() {
-            continue;
+        if p.is_file() {
+            found.push((p.to_path_buf(), entry.metadata().map(|m| m.len()).unwrap_or(0)));
         }
+    }
+    // `go` reads a `go.mod` and a `go.work` that a `.gitignore` leaves out: those
+    // of the folders of the files and of the folders above them count.
+    let mut folders: BTreeSet<PathBuf> = found
+        .iter()
+        .filter_map(|(p, _)| p.parent().map(Path::to_path_buf))
+        .collect();
+    for folder in folders.clone() {
+        folders.extend(
+            folder
+                .ancestors()
+                .take_while(|f| f.starts_with(&root))
+                .map(Path::to_path_buf),
+        );
+    }
+    let known: HashSet<PathBuf> = found.iter().map(|(p, _)| p.clone()).collect();
+    for folder in folders {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let is_go = name
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("go.mod") || n.eq_ignore_ascii_case("go.work"));
+            let p = entry.path();
+            if is_go && p.is_file() && !known.contains(&p) {
+                found.push((p, entry.metadata().map(|m| m.len()).unwrap_or(0)));
+            }
+        }
+    }
+    for (p, bytes) in found {
         let rel = p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
         let Some(lang) = lang_of(&rel) else { continue };
-        let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
         if is_generated(&rel) || is_dependency_or_generated(&rel, lang, bytes) {
             continue;
         }
@@ -182,7 +219,7 @@ pub fn scan(root: &Path, service_depth: usize) -> Result<Vec<ScannedFile>> {
         };
         out.push(ScannedFile {
             rel_path: rel,
-            abs_path: p.to_path_buf(),
+            abs_path: p,
             service,
             lang,
         });
@@ -203,6 +240,10 @@ pub fn is_left_out(root: &Path, rel_path: &str) -> bool {
     }
     if is_in_other_checkout(root, &root.join(rel_path)) {
         return true;
+    }
+    // `go` reads its files whatever a `.gitignore` says.
+    if file.eq_ignore_ascii_case("go.mod") || file.eq_ignore_ascii_case("go.work") {
+        return false;
     }
     (0..=folders.len()).any(|depth| {
         let rules = root.join(folders[..depth].join("/")).join(".gitignore");
@@ -550,6 +591,33 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn scan_gives_the_go_mod_and_go_work_that_a_gitignore_leaves_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, ".gitignore", "go.work\ngo.mod\nbuild/\n");
+        write(root, "go.work", "go 1.22\nuse ./app\n");
+        write(root, "app/go.mod", "module example.com/app\n");
+        write(root, "app/web/web.go", "package web\n");
+        write(root, "app/plugins/Go.mod", "module example.com/plugins\n");
+        write(root, "app/plugins/p.go", "package plugins\n");
+        // Of a folder that is left out whole, nothing.
+        write(root, "build/go.mod", "module example.com/build\n");
+        let files = scan(root, 0).unwrap();
+        let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            [
+                "app/go.mod",
+                "app/plugins/Go.mod",
+                "app/plugins/p.go",
+                "app/web/web.go",
+                "go.work"
+            ]
+        );
+        assert!(!is_left_out(root, "go.work") && !is_left_out(root, "app/go.mod"));
     }
 
     #[test]

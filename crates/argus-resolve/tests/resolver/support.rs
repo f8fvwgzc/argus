@@ -26,8 +26,10 @@ fn lang_of(path: &str) -> &'static str {
         "java" => "java",
         "kt" => "kotlin",
         "cs" => "csharp",
-        "c" => "c",
-        "cpp" => "cpp",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "cu" | "cuh" => "cuda",
+        "m" => "objc",
         "ex" => "elixir",
         _ => "",
     }

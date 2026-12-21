@@ -1,5 +1,5 @@
 //! Files that are not code but that tasks touch: HTML pages, stylesheets,
-//! Markdown, SQL and Prisma schemas, `go.mod` and configuration. Each becomes a `document` symbol
+//! Markdown, SQL and Prisma schemas, `go.mod`, `go.work` and configuration. Each becomes a `document` symbol
 //! with a short outline as its signature, plus one `section` symbol per
 //! heading, element id, selector, table or top-level key, with its line range.
 //! A task such as "make the checkout button blue" then finds `#checkout` in
@@ -28,6 +28,7 @@ pub const YAML: &str = "yaml";
 pub const TOML: &str = "toml";
 pub const JSON: &str = "json";
 pub const GO_MOD: &str = "go.mod";
+pub const GO_WORK: &str = "go.work";
 
 /// Larger documents keep only their file symbol: they are data, not text a
 /// task edits by hand.
@@ -51,7 +52,10 @@ pub fn lang_of_extension(ext: &str) -> Option<&'static str> {
 }
 
 pub fn is_document(lang: &str) -> bool {
-    matches!(lang, HTML | CSS | MARKDOWN | SQL | PRISMA | YAML | TOML | JSON | GO_MOD)
+    matches!(
+        lang,
+        HTML | CSS | MARKDOWN | SQL | PRISMA | YAML | TOML | JSON | GO_MOD | GO_WORK
+    )
 }
 
 /// Lock files and minified files are generated: never indexed.
@@ -75,7 +79,7 @@ pub fn comment_token(lang: &str) -> Option<&'static str> {
         CSS => "/*",
         SQL => "--",
         YAML | TOML => "#",
-        JSON | PRISMA | GO_MOD => "//",
+        JSON | PRISMA | GO_MOD | GO_WORK => "//",
         _ => return None,
     })
 }
@@ -533,7 +537,7 @@ pub fn parse_document(rel_path: &str, service: &str, src: &[u8], hash: &str, lan
                 };
                 (blocks.iter().map(of).collect(), String::new(), Vec::new())
             }
-            GO_MOD => Default::default(),
+            GO_MOD | GO_WORK => Default::default(),
             _ => (keys(&lines, lang), String::new(), Vec::new()),
         }
     };
@@ -590,8 +594,12 @@ pub fn parse_document(rel_path: &str, service: &str, src: &[u8], hash: &str, lan
         PRISMA => prisma_sites(rel_path, blocks, &document, &out.symbols[2..]),
         _ => Vec::new(),
     };
-    if lang == GO_MOD {
-        out.imports = go::module_sites(rel_path, &text);
+    if lang == GO_MOD || lang == GO_WORK {
+        out.imports = match src {
+            // `go` reads them as bytes of UTF-8.
+            [0xff, 0xfe, ..] | [0xfe, 0xff, ..] => go::unreadable(rel_path),
+            _ => go::module_sites(rel_path, &text),
+        };
     }
     if file_name == "package.json" {
         out.facts = crate::typescript::dependencies(rel_path, &out.symbols[0].id, &text);
@@ -824,5 +832,29 @@ mod tests {
         assert!(is_generated("package-lock.json") && is_generated("app.min.css") && !is_generated("package.json"));
         assert_eq!(lang_of_extension("HTML"), Some(HTML));
         assert_eq!(lang_of_extension("rs"), None);
+    }
+
+    #[test]
+    fn a_go_mod_in_utf16_is_one_that_go_cannot_read() {
+        let text = "module example.com/m\n";
+        let le: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let be: Vec<u8> = [0xfe, 0xff]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        for (path, lang, src) in [("go.mod", GO_MOD, le), ("a/go.work", GO_WORK, be)] {
+            let read = parse_document(path, "svc", &src, "h", lang).unwrap();
+            let unread = read
+                .imports
+                .iter()
+                .filter(|s| s.name == "unread")
+                .map(|s| s.alias.as_str());
+            assert_eq!(unread.collect::<Vec<_>>(), [""], "{path}");
+        }
+        let plain = parse_document("go.mod", "svc", text.as_bytes(), "h", GO_MOD).unwrap();
+        assert!(!plain.imports.iter().any(|s| s.name == "unread"));
     }
 }

@@ -706,8 +706,10 @@ fn go_calls(imports: &str, body: &str) -> Vec<String> {
     let g = graph(&[
         (
             "shop/go.mod",
-            "module example.com/shop\n\ngo 1.22\n\nreplace example.com/clock => ./third/clock\n",
+            "module example.com/shop\n\ngo 1.22\n\nrequire example.com/clock v0.0.0\n\n\
+             replace example.com/clock => ./third/clock\n",
         ),
+        ("shop/third/clock/go.mod", "module example.com/clock\n"),
         ("shop/cart/cart.go", &cart),
         (
             "shop/tax/tax.go",

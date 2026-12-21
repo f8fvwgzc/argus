@@ -45,7 +45,18 @@ off and on, and a share of conversations can be held out: they go out without Ar
 outputs, packs and notes. "Does Argus save?" on the page says what your own conversations prove
 so far, with the range the answer may lie in, or that they do not prove anything yet.
 
-What 0.3.0 adds (every version is in [CHANGELOG.md](CHANGELOG.md)):
+What 0.3.1 adds (every version is in [CHANGELOG.md](CHANGELOG.md)):
+
+- **Go workspaces**: a `go.work` is read, so a call into another module of the workspace is
+  certain again. Which modules are built together is worked out as `go` does it, and where `go`
+  would refuse to build, Argus is certain of nothing there.
+- **Go follows `go` more closely also without a `go.work`**: `go.mod` files are read as `go`
+  reads them, and a package that two modules hold, a folder with a `go.mod` of its own, a
+  `replace` line that `go` would not use, a version that `go` would select differently, a
+  `go.mod` that `go` refuses, `internal` packages and packages that come with Go no longer give a
+  wrong certain link.
+
+What 0.3.0 added:
 
 - **Tables and code that exist already**: when Codex adds a table or writes a function a second
   time, Argus works out the closest ones the project has. As installed this is only counted; with

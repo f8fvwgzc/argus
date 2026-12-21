@@ -379,7 +379,10 @@ fn go_a_go_mod_says_which_folder_a_type_is_in() {
     let mut r = Repo::new();
     r.file("app/go.mod", "shop");
     r.import("app/go.mod", "example.com/app", "module", "");
+    r.import("app/go.mod", "example.com/lib", "require", "v0.0.0");
     r.import("app/go.mod", "example.com/lib", "replace", "../vendor2/lib");
+    r.file("vendor2/lib/go.mod", "shop");
+    r.import("vendor2/lib/go.mod", "example.com/lib", "module", "");
     for path in ["lib/store/store.go", "vendor2/lib/store/store.go", "app/web/server.go"] {
         r.file(path, "shop");
     }

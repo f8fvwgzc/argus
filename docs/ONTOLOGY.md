@@ -376,12 +376,90 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   since which one runs is not worked out. Inside Kotlin's `apply`, `with` and `run`, a bare name
   or `this` gets no link.
 - Go: a call through a package is certain when the import and `go.mod` (`module`, `replace` with a
-  folder) lead to a folder of the repository that defines the name once. A package of the
-  standard library or of another repository is never a function here. A call into another module
-  of the repository without a `replace` stays a *maybe*, also when a `go.work` joins the two,
-  which is not read. The same folder is where a type named after a package (`store.Store`) is
-  looked up. Where no `go.mod` covers a file, where the module's path starts is guessed from the
-  imports, as in 0.2.0; a folder that only the last part of a path fits is then a *maybe*.
+  folder that has its own `go.mod`) lead to a folder of the repository that defines the name once.
+  A package of the standard library (the list of Go 1.27.4) or of another repository is never a
+  function here. Which modules are built together is worked out as `go` does it in the folder of
+  the file's module: the nearest `go.work` at or above that folder joins the modules that its
+  `use` lines name, in their order, when it names this one. Every module of that build whose path
+  is in front of the import is looked at. A package that two of them hold is not certain, and a
+  folder with a `go.mod` of its own belongs to that module, not to the one above it. The `replace`
+  lines are taken in `go`'s order: those of the `go.work` first, then those of its modules in the
+  order of the `use` lines, where the last module with a line wins; of each file, a line for the
+  selected version goes before one for every version. The selected version is the newest that the
+  main modules require and that the modules they take from folders of the repository ask for
+  (`go`'s selection, as far as the repository shows it). A path that no main module requires is
+  not in the build; below Go 1.17, without a `go.work`, a path that a module of the build requires
+  is in it too. A package with `internal` in its path is only certain for code below the folder in
+  front of `internal`. Versions of Go and of modules are compared as `go` compares them (`1.22` is
+  older than `1.22.0`; prereleases; `+incompatible`).
+  Nothing in a module is certain where `go` refuses to build it. `go.mod` and `go.work` are read
+  with `go`'s own rules for words, quotes, comments and blocks, and three kinds of refusal are told
+  apart: what `go` refuses of every module (a character it cannot print, a requirement whose path
+  ends in `/v1` or whose version does not fit the `/vN` or gopkg.in `.vN` of its path); what it
+  refuses only of a module it runs in (an unknown word or block, a version that is not written
+  exactly, a `retract` line it cannot read or whose version does not fit the module's path, a
+  module on the right of a `replace` line whose version does not fit its path, a `go.mod` without
+  a `module` line, a module or `tool` path that `go` refuses, `go` or `toolchain` as the path, a
+  `gopkg.in` version in the old `-gopkgin-` form, which `go` reads otherwise there); and what it
+  refuses only when it runs in the module without a `go.work`: a requirement of `go` or
+  `toolchain`, a `godebug` setting (unknown, removed and set to its old
+  value, or `default` newer than Go 1.27.4), a `go` line it can read but not compare
+  (`1.22.0rc1`), and a `toolchain` line it would drop (`default`, older than Go 1.21, or the
+  version of the `go` line). A `(` in the middle of a line is a word of it, as in `go`. A `go.mod`
+  or `go.work` written in UTF-16 is one that `go` cannot read at all. A workspace is
+  refused where its `go.work` has a line `go` refuses; does not name the module; names a folder
+  twice, one that is not a module of the repository (an absolute folder included), or two modules
+  with one path; replaces one of its modules at every version; says an older Go than one of its
+  modules of Go 1.21 or later; or where its modules take one path from two places, or a later
+  module replaces some version that the graph has with something else (also a version that a
+  dependency of a workspace module requires); or where one folder serves two paths of the build
+  (a folder of a `go.mod` line written from the `go.work`, `./lib`, as `go` writes it). Where `go`
+  reads the graph (in a workspace, or below Go 1.17), a module of it in a folder outside of the
+  repository makes nothing certain, as its `go.mod` is not read here. Relative folders of
+  `replace` lines are compared from the root of the repository, as `go` joins them, also outside
+  of it. A workspace module may exclude what it requires: `go` then drops it without a word. What a main module excludes is dropped from every `go.mod`
+  of the build. A version of a main module that a `replace` line takes from a folder counts with
+  what that folder's `go.mod` requires. A module without a `go.work` is refused where it requires
+  one path in two versions, excludes the version it requires, or where a module it takes from the
+  repository needs a newer Go from 1.21 on, or a newer version of something it requires (`go` asks
+  to update `go.mod` first). An import path that `go` refuses (`..`, an empty part, a name that
+  Windows keeps such as `aux`, `~1`, a space, `std` or `all`, a part that starts with a sign such
+  as `+` or `-`, a path in a `vendor` folder, `go`, `type` and `C`) is not certain, nor one that may
+  also be a folder that comes with Go (in another case, as `Html/template`, or its test data). A
+  folder is only certain where `go` can import it in every setting where it builds the file that
+  imports it: on Linux, macOS and Windows on amd64 and arm64, with cgo on and off. Build
+  constraints are read as `go` reads them (`//go:build` with its errors, the old `// +build` lines
+  in front of the last blank line before the package line, a system or an architecture in the file
+  name, a mark of the byte order in front); on each setting the files left must name one package,
+  not `main`, and a test's `package x_test` counts as `x`. `go` reads the head of every
+  file (the package line and the imports) before its name or constraint, and refuses the
+  package, on every system, for one it cannot read: no package line, a NUL byte, bytes that are
+  no UTF-8, a mark of the byte order further in, a form feed, an import path it refuses, or two
+  `//go:build` lines. The head is read here as `go` reads it. `go` also refuses the package where
+  it cannot read a constraint, where a test uses cgo, where a file is binary-only, where it cannot
+  read a `#cgo` line (with cgo on or off), where two file names differ only in case, or where a
+  file's name starts with a sign such as `-` (C, C++, Objective-C and header files included). With
+  cgo off a file that uses cgo only gives its package name, and `go` drops C, C++ and
+  Objective-C code; with cgo on such code makes it refuse the package where no file uses cgo
+  (taken as built everywhere, as its name and constraints are not read here). A `goexperiment`
+  tag depends on how `go` is set up, and `go` takes letters and digits of any language in a
+  `//go:build` tag, which this does not know, so a file with either is not certain. Where cgo is
+  on, flags of `#cgo` lines other than a few common ones may be refused when `go` builds, and a
+  folder that `${SRCDIR}` names may not be fit, so neither is certain. A file that embeds files
+  (`//go:embed`) is not certain where it is built: `go` refuses a pattern that matches no file. Files whose names start with `_` or `.` and files of the package
+  `documentation` do not count, before cgo is looked at. A `Go.mod` in another case is a module where the disk ignores case, so nothing below it is
+  certain. A `go.mod` and a `go.work` that a `.gitignore` leaves out are read, as `go` reads them. A call into another module of the repository that the build does not join
+  stays a *maybe*, as that module may also be taken from where it is published. The same folder is
+  where a type named after a package (`store.Store`) is looked up. Where no `go.mod` covers a
+  file, where the module's path starts is guessed from the imports, as in 0.2.0; a folder that
+  only the last part of a path fits is then a *maybe*. Not read: a `vendor` folder (`go` then
+  builds from it), what modules from outside the repository require (they can raise a version
+  further), `go.sum`, a folder in a `use` line that is a symbolic link, Go files that a
+  `.gitignore` leaves out (`go` builds them), files that Argus does not index (generated `.pb.go`
+  files, assembly files, an `.m` file that looks like MATLAB, folders it skips such as `build`),
+  tags given with `-tags`,
+  and settings of Go newer than 1.27.4. A name defined once per system in files for different
+  systems stays a *maybe*.
 - Calls to very common names (`get`, `run`) and to names of the standard library (`unwrap`,
   `forEach`) on an object of unknown type are not in the graph. The answer about such a name
   says so.

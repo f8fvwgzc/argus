@@ -234,7 +234,7 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
     let calls = call_tags(&tags, src, file.grammar.lang);
     let mut packages = go::PackageUses::default();
     if file.grammar.lang == lang::GO {
-        let (imports, code) = go::imports(rel_path, &text);
+        let (imports, code) = go::imports(rel_path, &text, src);
         let names: Vec<&str> = imports.iter().map(|i| i.alias.as_str()).collect();
         if !large {
             packages = go::PackageUses::of(&text, code, &names);

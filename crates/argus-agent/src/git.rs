@@ -676,7 +676,7 @@ impl Repo {
 }
 
 /// Lockfiles and other files tools write (the list of the Review screen).
-const GENERATED_NAMES: [&str; 20] = [
+const GENERATED_NAMES: [&str; 21] = [
     "Cargo.lock",
     "package-lock.json",
     "npm-shrinkwrap.json",
@@ -690,6 +690,7 @@ const GENERATED_NAMES: [&str; 20] = [
     "uv.lock",
     "composer.lock",
     "go.sum",
+    "go.work.sum",
     "flake.lock",
     "Podfile.lock",
     "pubspec.lock",

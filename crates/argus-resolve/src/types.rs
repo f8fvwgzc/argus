@@ -87,8 +87,8 @@ impl<'r, 'a> Types<'r, 'a> {
         let mut sites: Vec<_> = input.imports.iter().collect();
         sites.sort_by_key(|s| (&s.file_path, &s.module, &s.name, &s.alias));
         sites.dedup_by_key(|s| (&s.file_path, &s.module, &s.name, &s.alias));
-        // Those of Go and of `go.mod` are read in [`crate::go`].
-        let is_go = |path: &str| matches!(ix.lang_name(path), lang::GO | "go.mod");
+        // Those of Go, of `go.mod` and of `go.work` are read in [`crate::go`].
+        let is_go = |path: &str| matches!(ix.lang_name(path), lang::GO | "go.mod" | "go.work");
         let of_types = |s: &&ImportSite| ix.lang(&s.file_path) == Lang::Other && !is_go(&s.file_path);
         for site in sites.into_iter().filter(of_types) {
             let file = site.file_path.as_str();

@@ -159,17 +159,61 @@ impl<'a> Packages<'a> {
         let all = self.all.borrow();
         let all = &all[family];
         let mut reached = BTreeSet::from([package.to_string()]);
-        let mut next = vec![package];
+        let mut next = vec![package.to_string()];
         while let Some(here) = next.pop() {
-            let Some(manifest) = all.get(here) else { continue };
+            let Some(manifest) = all.get(&here) else { continue };
+            // The modules of a Go workspace use each other without naming them.
+            let joined = match family {
+                lang::GO => self.workspace_of(&here),
+                _ => Vec::new(),
+            };
             for (other, of_other) in all {
-                if !reached.contains(other) && depends_on(manifest, of_other, family) {
+                let uses = joined.contains(other) || depends_on(manifest, of_other, family);
+                if !reached.contains(other) && uses {
                     reached.insert(other.clone());
-                    next.push(other);
+                    next.push(other.clone());
                 }
             }
         }
         reached
+    }
+
+    /// The folders of the modules of the nearest `go.work` at or above the module
+    /// in `folder`, when it names that one.
+    fn workspace_of(&self, folder: &str) -> Vec<String> {
+        let mut at = folder;
+        let text = loop {
+            if let Ok(text) = std::fs::read_to_string(self.root.join(at).join("go.work")) {
+                break text;
+            }
+            if at.is_empty() {
+                return Vec::new();
+            }
+            at = self::folder(at);
+        };
+        let mut used = Vec::new();
+        let mut block = false;
+        for line in text.lines() {
+            let line = line.split("//").next().unwrap_or("").trim();
+            let written = match line.strip_prefix("use") {
+                Some(rest) if rest.trim() == "(" => {
+                    block = true;
+                    continue;
+                }
+                Some(rest) if rest.starts_with([' ', '\t']) => rest.trim(),
+                _ if line == ")" => {
+                    block = false;
+                    continue;
+                }
+                _ if block => line,
+                _ => continue,
+            };
+            used.extend(joined(at, written.trim_matches('"')));
+        }
+        match used.iter().any(|u| u == folder) {
+            true => used,
+            false => Vec::new(),
+        }
     }
 
     fn read(&self, folder: &str, family: &str) -> Option<Manifest> {
@@ -198,6 +242,25 @@ impl<'a> Packages<'a> {
             text,
         })
     }
+}
+
+/// `folder` and the relative folder written behind it, with `..` taken back. None
+/// when it leads out of the repository or is absolute.
+fn joined(folder: &str, written: &str) -> Option<String> {
+    if written.starts_with('/') || written.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
+    for part in written.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 fn line_value(text: &str, key: &str, sign: &str) -> Option<String> {
@@ -339,5 +402,27 @@ mod tests {
             packages.way("a/x.c", "b/y.c", lang::C, [].into_iter()),
             Way::SamePackage
         );
+    }
+
+    #[test]
+    fn the_modules_of_a_go_workspace_use_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            &[
+                ("go.work", "go 1.22\n\nuse (\n\t./app // the server\n\t\"./lib\"\n)\n"),
+                ("app/go.mod", "module example.com/app\n"),
+                ("lib/go.mod", "module example.com/lib\n"),
+                ("tools/go.mod", "module example.com/tools\n"),
+            ],
+        );
+        let packages = Packages::new(dir.path());
+        let go = ["app/a.go", "lib/l.go", "tools/t.go"];
+        let way = |from, to| packages.way(from, to, lang::GO, go.into_iter());
+        assert_eq!(way("app/a.go", "lib/l.go"), Way::Depends);
+        assert_eq!(way("lib/l.go", "app/a.go"), Way::Depends);
+        // Not one of the workspace.
+        assert_eq!(way("app/a.go", "tools/t.go"), Way::None);
+        assert_eq!(way("tools/t.go", "lib/l.go"), Way::None);
     }
 }

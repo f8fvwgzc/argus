@@ -8,9 +8,12 @@ use argus_core::{kind, EdgeType, NodeLabel, ResolveInput, Resolved, SymbolRec};
 
 const GO_MOD: (&str, &str) = (
     "go.mod",
-    "module example.com/shop\n\ngo 1.22\n\nrequire github.com/gin-gonic/gin v1.10.0\n\n\
+    "module example.com/shop\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n\texample.com/money v0.0.0\n)\n\n\
      replace example.com/money => ./third/money\n",
 );
+
+/// The module that the `replace` line takes from a folder.
+const MONEY_MOD: (&str, &str) = ("third/money/go.mod", "module example.com/money\n\ngo 1.22\n");
 
 const STORE: (&str, &str) = (
     "store/store.go",
@@ -130,7 +133,8 @@ fn routes(input: &ResolveInput, res: &Resolved) -> Vec<String> {
 
 #[test]
 fn go_mod_decides_the_folder_of_each_import() {
-    let (input, res) = read(&[GO_MOD, STORE, MONEY, OTHER_MONEY, OLD_STORE, ORDERS, MAIN]);
+    let all = [GO_MOD, MONEY_MOD, STORE, MONEY, OTHER_MONEY, OLD_STORE, ORDERS, MAIN];
+    let (input, res) = read(&all);
     assert_eq!(
         calls(&input, &res, "orders/orders.go", "List"),
         [
@@ -139,6 +143,23 @@ fn go_mod_decides_the_folder_of_each_import() {
             "static third/money/money.go Round",
         ]
     );
+    // `go` builds nothing with a `replace` line for a path that the module does not
+    // require, or with a folder that has no `go.mod`: the folder stays a guess.
+    let untidy = (
+        GO_MOD.0,
+        "module example.com/shop\n\ngo 1.22\n\nreplace example.com/money => ./third/money\n",
+    );
+    for files in [
+        vec![untidy, MONEY_MOD, STORE, MONEY, ORDERS],
+        vec![GO_MOD, STORE, MONEY, ORDERS],
+    ] {
+        let (input, res) = read(&files);
+        let found = calls(&input, &res, "orders/orders.go", "List");
+        assert!(
+            found.contains(&"inferred third/money/money.go Round".to_string()),
+            "{found:?}"
+        );
+    }
     assert_eq!(
         calls(&input, &res, "main.go", "main"),
         ["static orders/orders.go Register"]
@@ -146,4 +167,39 @@ fn go_mod_decides_the_folder_of_each_import() {
     // The group is made in `main` and handed to the other package. A route on a
     // router that a function is handed stays a guess, also within one file.
     assert_eq!(routes(&input, &res), ["?GET /api/orders/list < orders/orders.go List"]);
+}
+
+#[test]
+fn a_go_work_joins_the_modules_it_uses() {
+    const WORK: (&str, &str) = ("go.work", "go 1.22\n\nuse (\n\t./app\n\t./lib\n)\n");
+    const APP_MOD: (&str, &str) = (
+        "app/go.mod",
+        "module example.com/app\n\ngo 1.22\n\nrequire example.com/lib v0.0.0\n",
+    );
+    const LIB_MOD: (&str, &str) = ("lib/go.mod", "module example.com/lib\n\ngo 1.22\n");
+    const LIB: (&str, &str) = (
+        "lib/store/store.go",
+        "package store\n\nfunc Open(path string) error { return nil }\n",
+    );
+    /// A folder of the app called like the package, which is not it.
+    const OWN: (&str, &str) = (
+        "app/store/store.go",
+        "package store\n\nfunc Open(path string) error { return nil }\n",
+    );
+    const WEB: (&str, &str) = (
+        "app/web/web.go",
+        "package web\n\nimport \"example.com/lib/store\"\n\nfunc Serve() error { return store.Open(\"x\") }\n",
+    );
+    let (input, res) = read(&[WORK, APP_MOD, LIB_MOD, LIB, OWN, WEB]);
+    assert_eq!(
+        calls(&input, &res, "app/web/web.go", "Serve"),
+        ["static lib/store/store.go Open"]
+    );
+    // Without the `go.work` the other module may also be taken from where it is
+    // published, in another version.
+    let (input, res) = read(&[APP_MOD, LIB_MOD, LIB, OWN, WEB]);
+    assert_eq!(
+        calls(&input, &res, "app/web/web.go", "Serve"),
+        ["inferred lib/store/store.go Open"]
+    );
 }
