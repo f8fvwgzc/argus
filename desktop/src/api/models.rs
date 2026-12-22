@@ -131,6 +131,7 @@ wire! {
         pub annuity: Annuity,
         pub packs: Packs,
         pub unread_scripts: UnreadScripts,
+        pub wrapped: Wrapped,
         pub background: Vec<BackgroundRow>,
         pub guardian: Guardian,
         pub long_sessions: LongSessions,
@@ -654,6 +655,16 @@ wire! {
         pub tokens: i64,
         pub tool_output_tokens: i64,
         pub share: Option<f64>,
+    }
+
+    /// `status.wrapped`: what `argus wrap` had shortened before Codex read it, each output once.
+    pub struct Wrapped {
+        pub commands: i64,
+        /// Tokens Codex would have read, and those it did.
+        pub tokens_before: i64,
+        pub tokens_after: i64,
+        /// Times Codex opened a file with a whole output.
+        pub opened: i64,
     }
 
     /// `status.background[]`, one row per label.

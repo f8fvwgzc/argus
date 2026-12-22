@@ -423,7 +423,7 @@ fn every_failed_gradle_task_and_maven_goal_is_kept() {
                   BUILD FAILED in 9s\n44 actionable tasks: 44 executed\n";
     let got = filter_for_proxy("gradle", gradle, &opts(Some(false), true));
     let names: Vec<&str> = got.failures.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, ["ShopTest > refund()", "gradle"], "{}", got.text);
+    assert_eq!(names, ["ShopTest > refund() (:app:test)", "gradle"], "{}", got.text);
     assert!(got.text.contains("ktlintMainSourceSetCheck"), "{}", got.text);
     assert!(!got.text.contains("There were failing tests"), "{}", got.text);
 

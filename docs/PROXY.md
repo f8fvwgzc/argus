@@ -116,7 +116,7 @@ nothing was replaced or added is forwarded as the exact bytes that came in.
 
 | Rule | What it does | Default | Its `argus:` line | How to get the content back |
 |---|---|---|---|---|
-| `check` | A test, lint, type-check or build run (pytest, cargo `test`/`build`/`check`/`clippy`/`nextest`, jest, vitest, tsc, eslint, pyright, mypy, ruff, flake8, go `test`/`build`/`vet`, golangci-lint `run`, Maven, Gradle, gcc, clang) becomes every failure, every warning grouped by rule with all its locations, or one line when it passed (see "When a pass is stated") | on | ``argus: output of `cargo` reduced to its result and its 3 warnings (every location listed). Running the same command again before changing anything prints it whole.`` | Run the same command again before changing anything |
+| `check` | A test, lint, type-check or build run (pytest, cargo `test`/`build`/`check`/`clippy`/`nextest`, jest, vitest, tsc, eslint, pyright, mypy, ruff, flake8, go `test`/`build`/`vet`, golangci-lint `run`, Maven, Gradle, gcc, clang) becomes every failure the tool listed, every warning grouped by rule with all its locations, or one line when it passed (see "When a pass is stated"). Lines that no parser reads, such as what a test printed or why one was skipped, follow under `also printed:`, all of them up to 4,000 bytes (3,000 for one of several steps); of more only those that look like an error or a warning, what stands around the errors, and the last ones. Hundreds of failures keep their files, lines and rules; their messages are cut to fit 12,000 bytes, and a line says so. Left as it is when the command asks for more than a result (`--nocapture`, coverage, benchmarks, durations, a list of tests) | on | ``argus: output of `cargo` reduced to its result and its 3 warnings (every location listed). Running the same command again before changing anything prints it whole.`` | Run the same command again before changing anything |
 | `search_cap` | An `rg`, `grep`, `git grep` or `ag` search (alone, or piped only into `head`, `tail`, `sort`, `uniq`, `grep` or `rg`) with 60 or more matching lines that make up at least half of its non-blank lines is capped: the files the task is about first, then the files with the most matches, 6 lines per file, 60 in all. Lines that are not matches stay where they are | on | `path: (+4 more matching lines in this file)` after a capped file, and a closing line: ``argus: 60 of 412 matching lines shown, from 14 of 37 files. Not shown: a.py (12), b.py (3), ... Narrow the pattern or search one file to see the rest, or run the same search again before changing anything to see it whole.`` Every file left out is named with its count while the list fits in about 1,000 tokens, then `, and k more files (m matching lines; rg -l with the same pattern lists them)` | Narrow the pattern, search one file, or run the same search again before changing anything |
 | `repeat_pointer` | The same output of 2,000 bytes or more a second time, while the first copy, sent whole, is still in the request, becomes one line. Never a pointer to a shortened copy | on | ``argus: identical to the output of run 2 of `cargo test` earlier in this conversation (304 lines, first line: "running 12 tests"); it is not repeated here.`` | The first copy is in the conversation; once it is gone (after a compaction) the item is decided again |
 | `skeleton` | A read of a whole indexed file (`cat`, `cat -n`, `nl -ba`, or a range from line 1): definitions the task is not about keep their signature and first docstring line; each body of 8 or more lines is replaced by a marker. Only when the file inside the repository is exactly what was indexed and the output is exactly its lines from the top | shadow | `# argus: shortened view of svc/orders.py (lines 1-120): 2 definition(s) this task does not involve are reduced to their signature.` and ``# argus: 31 lines of function `create_order` left out; read them with: sed -n '5,35p' svc/orders.py`` | The `sed -n` in the marker; once a file's skeleton was sent, every later read of it is sent whole |
@@ -142,10 +142,11 @@ was for:
 | A whole read of a lock file | `lockfile` |
 | Another whole read, or a read from line 1 | `skeleton` (when the repository has a graph) |
 | A read further down, a diff | none |
-| `rtk <cmd>`, or output with RTK's markers | `inert` only |
-| `ARGUS_RAW=1 <cmd>` | none |
+| `rtk <cmd>`, or output with RTK's markers; output that `argus wrap` shortened | `inert` only |
+| `ARGUS_RAW=1` anywhere in the call | none |
 | Any other command | `inert`, then `check` judged by the content; if the output is not a check run and the exit code is known to be 0, `noise` |
-| No known command (another tool, a script the proxy cannot read) | escape codes and carriage returns only, `check` by content, `search_cap` for numbered matches only, and `json_minify` for a tool that is not a shell, `write_stdin`, or a tool whose name looks like a file reader |
+| No known command (a script the proxy cannot read, the rest of a command that ran on) | escape codes and carriage returns only, `check` by content, `search_cap` for numbered matches only |
+| Another tool, such as one of an MCP server | escape codes and carriage returns only, and `json_minify` unless its name looks like a file reader. Nothing is left out, since nothing could bring it back; only a tool that is given a command (`command`, `cmd`) is read like the row above |
 
 An output still sent whole after its rules may then become a repeat pointer, and the
 measured deltas are counted for it.
@@ -199,9 +200,14 @@ proxy can read:
   `update_plan`, `view_image`, `list_mcp_resources`, `list_mcp_resource_templates`,
   `read_mcp_resource` and `tool_search`. A third identical run points at the second, which
   was sent whole. A re-run after an edit is shortened again: it checks the change.
-- **`ARGUS_RAW=1 <command>`** is never shortened, in a chain too. Codex matches its saved
-  approvals against the start of a command, so a command that starts with `ARGUS_RAW=1` may
-  not match an approval saved for the command alone and may ask again.
+- **`ARGUS_RAW=1 <command>`** is never shortened, nor is what it prints later (`write_stdin`,
+  `wait`). It holds wherever these words stand in a call: in a chain, in a line given to
+  `bash -lc`, in a script, also in one the proxy cannot read. Codex matches its saved approvals
+  against the start of a command, so a command that starts with `ARGUS_RAW=1` may not match an
+  approval saved for the command alone and may ask again.
+
+The first way needs a command the proxy knows. Where it judges an output by its content alone (a
+script it cannot read, the rest of a command that ran on), the `argus:` line names the second.
 
 ## Packs: when they are added and how long they stay
 
@@ -675,6 +681,124 @@ Argus never shortens an output twice:
   `inert`, and is counted as condensed upstream. A file read or a diff that merely
   contains these words is still treated as a read or a diff.
 
+## Commands shortened before Codex reads them (`argus wrap`)
+
+The rules above change what Codex sends. `argus codex wrap on` also changes what Codex reads in the
+first place: Codex runs `argus wrap git log -20` instead of `git log -20`. This reaches what the
+rules cannot: commands in code-mode scripts the proxy cannot read, outputs from 200 tokens up
+(the rules need 400), and long outputs before Codex cuts their middle out.
+
+### How it gets in front of a command
+
+The hook (`argus hook codex`, a `PreToolUse` hook in `$CODEX_HOME/hooks.json`) is started by Codex
+before each shell command and gets the command line. It answers with the same line with
+`argus wrap` in front of the commands it knows, or with nothing, and then Codex runs the line as it
+is. It takes about 15 ms. Whatever goes wrong in it, the command runs unchanged. Codex applies its
+sandbox and its approvals to the changed line, and shows it: `argus wrap git log -20`, no longer as a
+search or a listing. The model gets only the output. Other hooks before a command
+(`PreToolUse`) get the line as the model wrote it, those after it (`PostToolUse`) and
+`PermissionRequest` hooks the changed one; `argus codex status` names those in your own Codex
+settings, not those in the `.codex` folder of a project.
+
+A line is left alone:
+
+- when a rule may be about any command in it, or about `argus` itself: rules in `$CODEX_HOME/rules`,
+  `/etc/codex/rules` and a project's `.codex/rules`, and what a company requires
+  (`requirements.toml`, managed preferences). A rule looks at the first words of a command, and those
+  would be others. A rule file with more in it than plain rules may be about every command. Codex
+  reads its rules once, when a session starts; so Argus notes those it finds at each command
+  (`codex-sessions` in the data folder, for 60 days), and a rule that is gone from
+  the disk still counts;
+- when the approval policy is not `on-request` or `never`;
+- when Codex asks to run it outside the sandbox, with more permissions, or in a terminal (in a
+  script `argus wrap` sees the terminal itself, and changes nothing);
+- when Codex may run commands on another computer (`environments.toml`, `CODEX_EXEC_SERVER_URL`);
+- when the program's name is a function, an alias or built in, in the shell Codex starts. Argus asks
+  that shell: once a turn, and again when one of its start files (`~/.zshenv`, `~/.zprofile`,
+  `~/.bash_profile`, ...) has changed or Codex has noted what your terminals have
+  (`shell_snapshots`). It starts it as Codex does for a command, as a login shell and then as a plain
+  one, with what Codex noted and with the variables of a command (`CODEX_SANDBOX`,
+  `[shell_environment_policy] set`, ...). It does so twice at the same time, with all variables of
+  that moment and with a few of yours (`HOME`, `USER`, ...), since a start file may do less when the
+  others are set. This takes a few milliseconds more than your start files take. Without an answer
+  after 4 seconds nothing is wrapped in that turn. The next turn asks once more, and after a second
+  time Argus waits until a start file changes. zsh and bash are both asked when the call names a
+  shell. A function or an alias that stands in a start file itself counts whenever it is set. The
+  shell is asked in your home folder, never in the project's, and without the project's folders in
+  `$PATH`: what a start file loads or runs from there would be outside of Codex's sandbox. So what
+  yours load from elsewhere for one folder only is not seen;
+- when the line itself gives a name to something else (`alias`, `eval`), or loads a file (`. ./env.sh`)
+  that does so for the program, or that Argus cannot follow. Such a file is read, never run;
+- for `docker`, `kubectl`, `gh` and others that talk to a server or a daemon, unless Codex has full
+  access;
+- for a command in a pipe, a loop, a substitution, a subshell or the background, or whose output
+  goes to a file;
+- in a code-mode script that does anything with an output but print it;
+- with `ARGUS_RAW=1` in front, or in Codex's environment: `ARGUS_RAW=1 codex --no-daemon` is a
+  session without the wrapper. `--no-daemon` belongs to it: without it the terminal app of Codex
+  0.160 works through a server in the background, which has the environment of the `codex` that
+  started it, for all later sessions too;
+- when Codex keeps no file of the session, since then nobody can tell the policy;
+- when `~/.zshenv` prints something: Codex then cannot read what the hook answers;
+- once the hook is turned off, also in a session that still starts it.
+
+### What the output becomes
+
+| Command | Codex reads |
+|---|---|
+| Tests, linters, type checks, builds (also `npm test`, `make check`, ...) | what the `check` rule makes of it: the failures and warnings the tool listed and what else was printed, or the result. Of a failed run that nobody can read, the lines around the errors and the end, once it is longer than Codex would show; when not all errors fit, a few test failures come before hundreds of a linter's remarks, and the closing line says that only some are there |
+| `git log` | one line per commit: name, day, author when there are several, subject. Up to 5 commits keep their messages; of more, `[+N lines]` stands for each message. With patches it is read as `git diff` is |
+| `git status` | without git's hints; 30 or more files by folder |
+| `git diff`, `git show`, `git log -p` | the patches, without those of lock files, built, generated and deleted files. When the rest is over 8,000 tokens, more files are left out, or all but the first part of one. Each is named with what happened to it (new, renamed, a changed mode, binary, in conflict), its size and its lines in the kept file. A diff by words (`--word-diff`) stays as it is |
+| `ls -l`, `ls -R` | names and sizes (and dates when the options ask for them), or one line per folder; a name with a blank in it is in quotes |
+| `find`, `rg --files`, `fd`, `git ls-files` | one line per folder; over 1,500 tokens only some names of each, or how many there are |
+| `rg`, `grep`, `git grep` | nothing changes for a direct call, where `search_cap` puts the files of your task first; in a script, or when Codex would cut the output, the matches are capped the same way |
+| `tree` | a space per level in place of the drawn branches; a very large one only to some depth |
+| `ps` | with its usual columns: the 25 busiest processes (or the first 25 when it was told how to sort them), and the names of the others |
+| `docker logs`, `kubectl logs`, `journalctl` | of more than 7 entries that differ only in time and numbers the first two, the last, and how many there were. An entry is a line with the indented ones below it, or a whole stack trace. A number with few different values, such as a status or an exit code, makes another kind of entry. Errors are alike only when they differ in nothing but the time they were written at |
+| `gh run view --log` | each job and step named once, without the times, and entries alike counted within each step |
+| JSON (`gh api`, `--json`, ...) | without the whitespace |
+| `cat` of a lock file | its packages, `name@version` |
+| `docker build`, `terraform plan`, `pre-commit` | without progress lines, when it went well |
+
+In Codex's sandbox Apple's `git`, `make` and `python3` may first print some lines about a cache file
+they cannot write. They are left out of an output that is shortened, and its closing line then says
+so; in a log, and in what `grep` or `rg` found, they stay.
+
+An output under 200 tokens stays as it is, and so does one whose short form would be more than 70%
+of it, one that does not read as expected, and one that takes more than 10 seconds to shorten. When
+Codex would cut such an output, it is at least printed as a terminal shows it, with repeated lines
+counted, if that is so much shorter. File reads other than of a whole lock file are never
+shortened: Codex edits against them. Installs, `git push` and the like are not wrapped: a company may have put a check of its
+own in front of `npm` or `pip`, and a push may ask for a password.
+
+A command that takes long says so after 8, 25 and 55 seconds and then every minute, with its last
+line, so Codex sees that it is alive; sooner when Codex said that it looks sooner (`yield_time_ms`).
+
+### The closing line and the file
+
+A shortened output ends with a line like this:
+
+    argus: commits as name, day and subject; [+N lines] is a message left out; 710 of 6,607 tokens shown, whole output: /tmp/argus-501/3f2a9c1b04.txt
+
+The file has the output byte for byte, of a very large one the first 64 MB, and then the line says so.
+It is in `/tmp/argus-<uid>`, or in `$TMPDIR` when the sandbox closes `/tmp`; only the user can open the
+folder. A file goes two days after it was last used, the
+oldest first when they are more than 512 MB together. In a sandbox that can write nowhere there is
+no file, and the line says to run the command with `ARGUS_RAW=1` in front. A command that fetches
+something and names a password, a token or another secret is never wrapped, so its output is not kept.
+
+### How it is counted
+
+The proxy reads the closing line of each output when it first sees it. "Shortened before Codex" (page,
+`argus report`, Settings of the app) counts the outputs, their tokens before and after, and how often
+Codex opened a kept file. What counts as "before" is what Codex would have shown: at most the
+`max_output_tokens` it asked for, and never more than its own limit (`tool_output_token_limit` in
+`config.toml`, else the number for the model in its list of models, 10,000 for most). What a fork or a
+sub-agent starts with is not counted again. "Kept out of requests", the app's
+"Tokens saved" and "Calculated, not measured" include these tokens on every request that would have
+carried them. The table of the rules does not: its rows are the proxy's own rules.
+
 ## Rule modes and shadow
 
 Every rule runs in one of three modes, set per rule on the page or in `daemon.json`
@@ -779,8 +903,10 @@ page. The file's settings are left as written until settings are saved from the 
 "Share held out" on the page (`holdout_share`, 0 by default, from 0 to 1) holds out a share of
 new conversations. A held-out conversation goes out without Argus's shortened outputs, packs and
 notes: every rule runs in shadow, and packs and maps are decided and counted but not added. It
-still gets one thing from Argus: the requests you type are put into their templates, as in every
-other conversation, while "Rewrite each request you type" is on. A conversation is assigned once, when it is first seen,
+still gets two things from Argus: the requests you type are put into their templates, as in every
+other conversation, while "Rewrite each request you type" is on, and `argus wrap` shortens what its
+commands print. So the comparison does not show what the templates cost, nor what the wrapper saves.
+A conversation is assigned once, when it is first seen,
 from the first 16 hex characters of the hash of its `prompt_cache_key` (which Codex
 shares between a parent and its sub-agents); a share of 1 holds out every conversation. A
 copy of a conversation goes into its parent's arm (see "Copies of a conversation").
@@ -792,6 +918,9 @@ The arm is stored with the session (`proxy` or `proxy-holdout`), with the share 
 the conversation started (`share`), and kept across restarts.
 A background session (see "Codex's background requests") is never held out and is left
 out of the comparison. So is a run of the issue board: it has its brief in either arm.
+`argus wrap` works in both arms, since it runs before a request is made: the comparison shows what
+the proxy saves, not what the wrapper does. `argus ab` runs its half without Argus with
+`ARGUS_RAW=1`, so there the wrapper counts as part of Argus.
 
 The two arms are compared under "Does Argus save?" (next section), over the conversations
 of the last 30 days that were placed in an arm at random: those that started while the
@@ -1106,6 +1235,7 @@ In the usage log (`usage.lbug` in the data directory), one record per conversati
 - monitor counts: cache breaks and the item index of the first one Argus caused, retries,
   cold restarts and their tokens, packs a held-out conversation would have added, packs
   added, not added as already known, for lack of room or as too large, and retired,
+  what `argus wrap` had shortened (outputs, tokens before and after, files opened),
   model requests, the background label, background requests and their input tokens by
   label, whether the session was placed in an arm at random, the `argus ab` arm, and the
   decision ledger above (hash prefixes, rule ids, pack sizes and starting points, for each
@@ -1154,6 +1284,11 @@ command correction seen at least twice as a convention fact in the repository's 
 (``Use `right` instead of `wrong` (class; seen N times).``, commands cut to 200
 characters, from sessions that worked inside the repository).
 
+With `argus codex wrap on`, the whole output of a shortened command is kept for two days, see "The
+closing line and the file". `codex-sessions` in the data folder has the command rules that each Codex
+session has had and the names of the functions and aliases of its shell, for 60 days after its last
+command.
+
 Nothing else of a conversation is written to disk. Credentials are passed through and
 never stored or logged. `argus ab` writes its own files in its work dir; see `docs/AB.md`.
 
@@ -1161,7 +1296,7 @@ never stored or logged. `argus ab` writes its own files in its work dir; see `do
 
 | Endpoint | What it does |
 |---|---|
-| `GET /argus/api/status` | Settings, folders, `saved` (what the conversations live in this daemon saved, each change counted once, with `since`, the unix time the daemon started), sessions (the newest 50 ordinary and 10 background ones; with their background label, `argus ab` arm, requests and mean input per request, null when unknown, and pack counts), rules with their counts and rates, cohorts, `proof` (what Argus and its tests save, see "Does Argus save?"; made at most every 30 seconds, and at once after a change of the settings or with a new conversation), `holdout` (the medians per session, for older apps), `whatif_available` (whether "What if Codex compacted sooner?" may have something to show), cache monitor, fixed prefix, unused tools, packs (over the sessions not held out, with what held-out ones would have added, and the tokens sent split into those of sessions whose packs no count covers and those of background sessions), background requests by label (with their input tokens), long sessions (with when each ran) |
+| `GET /argus/api/status` | Settings, folders, `saved` (what the conversations live in this daemon saved, each change counted once, with `since`, the unix time the daemon started), `wrapped` (what `argus wrap` shortened, over every stored session: `commands`, `tokens_before`, `tokens_after`, and `opened`, how often Codex opened a whole output), sessions (the newest 50 ordinary and 10 background ones; with their background label, `argus ab` arm, requests and mean input per request, null when unknown, and pack counts), rules with their counts and rates, cohorts, `proof` (what Argus and its tests save, see "Does Argus save?"; made at most every 30 seconds, and at once after a change of the settings or with a new conversation), `holdout` (the medians per session, for older apps), `whatif_available` (whether "What if Codex compacted sooner?" may have something to show), cache monitor, fixed prefix, unused tools, packs (over the sessions not held out, with what held-out ones would have added, and the tokens sent split into those of sessions whose packs no count covers and those of background sessions), background requests by label (with their input tokens), long sessions (with when each ran) |
 | `POST /argus/api/settings` | Changes only the keys the JSON body names. `clear_demotion: "<rule>"` re-enables a demoted rule; `demoted` and `rule_since` in a body are ignored; an unknown rule id is ignored, an unknown mode is an error. `ab_arm` (`"on"`, `"off"` or `""`) is set by `argus ab`. Saving clears an unreadable-file warning |
 | `POST /argus/api/discover` | Replays the Codex sessions of the last 30 days through every rule, in memory |
 | `GET /argus/api/sessions/<thread-id>/requests` | The traces of one conversation, oldest first: per request its status, whether it was retried, the usage, the tokens Argus added and removed, and its three largest new tool outputs (command cut to 120 characters, tokens, whether Argus shortened it; no output text). Keyed by Codex's `thread-id` header, else the `prompt_cache_key`; the last 500 requests of the last 200 conversations, in memory |
@@ -1269,6 +1404,11 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
 | `rule_since` | - | `{}` | Per rule, the time from which its recovery rate counts. Set by "Re-enable" |
 
 ## What is not verified
+
+- `argus wrap` is tested with the app server of Codex 0.160.0 (what the Codex desktop app runs
+  underneath) against a stand-in for the model: approvals, sandboxes, rules, scripts and long
+  runs. The desktop app's page for trusting a hook, and older versions of Codex, are not. What it
+  saves on whole sessions is not measured.
 
 - The proxy is tested against a stand-in provider over real sockets, and with real
   Codex 0.160 sessions for the v0.0.1 behaviour. The several-command code-mode layout,

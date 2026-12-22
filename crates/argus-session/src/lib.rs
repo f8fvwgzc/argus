@@ -179,6 +179,9 @@ pub struct SessionRequest {
     /// --approve-for-me`, which selects the workspace-write sandbox). Takes
     /// the place of `sandbox`: Codex refuses the two together.
     pub approve_for_me: bool,
+    /// Without `argus wrap`: `ARGUS_RAW=1` in the agent's environment, where
+    /// Argus's hook looks for it.
+    pub raw: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -335,7 +338,11 @@ impl SessionRunner for CodexRunner {
     }
 
     fn run(&self, request: &SessionRequest) -> Result<SessionResult> {
-        let mut child = Command::new(&self.bin)
+        let mut command = Command::new(&self.bin);
+        if request.raw {
+            command.env("ARGUS_RAW", "1");
+        }
+        let mut child = command
             .args(codex_args(request))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -521,6 +528,7 @@ pub fn run_task(
             effort: cfg.effort_for(level),
             sandbox: sandbox.clone(),
             approve_for_me,
+            raw: false,
         };
         let result = runner.run(&request)?;
         let mut parsed = parse_codex_jsonl(&result.events);

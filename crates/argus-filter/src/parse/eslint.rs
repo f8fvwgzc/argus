@@ -2,7 +2,7 @@
 //! `line:col  severity  message  rule` rows) and `unix`
 //! (`path:line:col: message [Error/rule]`).
 
-use super::{closing_state, number, pattern, Parsed};
+use super::{closing_state, mark, number, pattern, Parsed};
 use crate::format::failure;
 
 pattern!(ROW, r"^\s+(\d+):(\d+)\s+(error|warning)\s+(.+?)(?:\s{2,}(\S+))?\s*$");
@@ -15,11 +15,17 @@ pattern!(FIXABLE, r"^\s+\d+ errors? and \d+ warnings? potentially fixable");
 pub(crate) fn parse(text: &str) -> Parsed {
     let mut parsed = Parsed::default();
     // The last unindented line: the heading of the rows that follow.
-    let mut heading = "";
+    let (mut heading, mut heading_at) = ("", None);
     let mut unix_total: Option<usize> = None;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut read = vec![false; lines.len()];
+    mark(&mut read, &lines, &[&ROW, &UNIX, &TOTAL, &UNIX_TOTAL, &FIXABLE]);
 
-    for line in text.lines() {
+    for (at, line) in lines.iter().copied().enumerate() {
         let found = if let Some(c) = ROW.captures(line) {
+            if let Some(heading_at) = heading_at {
+                read[heading_at] = true;
+            }
             let rule = c.get(5).map_or(&c[3], |m| m.as_str());
             Some((&c[3] == "warning", failure(heading, number(&c[1]), rule, &c[4], &[])))
         } else if let Some(c) = UNIX.captures(line) {
@@ -40,11 +46,12 @@ pub(crate) fn parse(text: &str) -> Parsed {
                     parsed.summary = Some(line.to_string());
                     unix_total = c[1].parse().ok();
                 } else if !line.is_empty() && !line.starts_with(char::is_whitespace) {
-                    heading = line;
+                    (heading, heading_at) = (line, Some(at));
                 }
             }
         }
     }
+    parsed.read = read;
     // The unix total counts warnings too.
     if let Some(total) = unix_total {
         parsed.reported = Some(total.saturating_sub(parsed.warnings.len()));

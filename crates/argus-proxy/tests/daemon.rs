@@ -5115,6 +5115,112 @@ fn unread_script_outputs_show_on_the_status_as_a_count_and_a_share_of_tool_outpu
 }
 
 #[test]
+fn what_argus_wrap_shortened_is_counted_once_and_stays_after_a_restart() {
+    let (port, received) = provider();
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut cfg = config(dir.path(), &work.canonicalize().unwrap().join("shop"), port);
+    // Without a list of models: Codex passes on 10,000 tokens of an output.
+    cfg.codex_home = Some(dir.path().join("codex"));
+    let agent = plain_agent();
+    let file = "/tmp/argus-501/3f2a9c1b04.txt";
+    let closing = |shown, whole| argus_proxy::wrapped::line("one line per commit", shown, whole, Some(file));
+    let mut body = request_body(Path::new("/somewhere/else"), "conv-wrap", "what changed?");
+    let _slot = Slot::take();
+    // What a conversation starts with counts as another one's. A rule shortens it.
+    let by_rules = {
+        let first = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        send_to(&agent, first.addr, &body);
+        let saved = status_of(&agent, first.addr)["saved"].clone();
+        saved["tokens_before"].as_i64().unwrap() - saved["tokens_after"].as_i64().unwrap()
+    };
+    assert!(by_rules > 0);
+    // Far below the size the proxy itself would shorten.
+    push_call(
+        &mut body,
+        "c2",
+        "git log -20",
+        &format!("6dab0229 one\n{}\n", closing(40, 6607)),
+    );
+    // One script that printed two of them, longer than Codex shows.
+    let items = body["input"].as_array_mut().unwrap();
+    let long: String = (0..400).map(|n| format!("root {n} /sbin/launchd\n")).collect();
+    let count = argus_retrieve::budget::count;
+    let last = format!("{long}{}\n", closing(count(&long), 61_766));
+    let script = "const cmds = [\"git log -9\", \"ps aux\"];\nfor (const cmd of cmds) { const r = await tools.exec_command({cmd}); text(r.output); }";
+    items.push(json!({ "type": "custom_tool_call", "call_id": "s1", "name": "exec", "input": script }));
+    items.push(json!({ "type": "custom_tool_call_output", "call_id": "s1", "output": [
+        { "type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n" },
+        { "type": "input_text", "text": format!("a\n{}\n", closing(30, 5000)) },
+        { "type": "input_text", "text": last },
+    ] }));
+    let printed: usize = items.last().unwrap()["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| count(part["text"].as_str().unwrap()))
+        .sum();
+    push_call(&mut body, "c3", &format!("sed -n 1,20p {file}"), "commit 6dab0229\n");
+    // Codex shows 10,000 tokens of all a script prints.
+    let shown = 40 + 30 + count(&long);
+    let removed = 6_567 + (10_000 - printed);
+    let wanted = json!({ "commands": 3, "tokens_before": shown + removed, "tokens_after": shown, "opened": 1 });
+    for (at, again) in ["thanks", "thanks again", "and again"].into_iter().enumerate() {
+        let next = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        send_to(&agent, next.addr, &body);
+        body["input"].as_array_mut().unwrap().push(user(again));
+        send_to(&agent, next.addr, &body);
+        let status = status_of(&agent, next.addr);
+        assert_eq!(status["wrapped"], wanted, "{again}");
+        // They are missing from every request that carries the outputs, like
+        // what a rule took out of the first one.
+        let requests = 2 * (at as i64 + 1);
+        let sent_less = &status["annuity"]["removed_tokens_sent"];
+        let wanted = requests * removed as i64 + (requests + 1) * by_rules;
+        assert_eq!(sent_less, wanted, "{again}");
+    }
+    // The proxy adds no change of its own to such an output.
+    let sent = &received.lock().unwrap()[6];
+    for text in [closing(40, 6607), closing(30, 5000), closing(count(&long), 61_766)] {
+        assert!(sent.3.windows(text.len()).any(|w| w == text.as_bytes()), "{text}");
+    }
+}
+
+#[test]
+fn what_argus_wrap_kept_out_of_held_out_conversations_is_in_the_total_too() {
+    let (port, _received) = provider();
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut cfg = config(dir.path(), &work.canonicalize().unwrap().join("shop"), port);
+    // Without a list of models: Codex passes on 10,000 tokens of an output.
+    cfg.codex_home = Some(dir.path().join("codex"));
+    let agent = plain_agent();
+    let _slot = Slot::take();
+    let s = Serving::start(Daemon::open(cfg).unwrap());
+    let response = agent
+        .post(format!("http://{}/argus/api/settings", s.addr))
+        .header("content-type", "application/json")
+        .send(json!({ "holdout_share": 1.0 }).to_string())
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let mut body = request_body(Path::new("/somewhere/else"), "conv-held", "what changed?");
+    send_to(&agent, s.addr, &body);
+    let closing = argus_proxy::wrapped::line("one line per commit", 40, 6607, None);
+    push_call(&mut body, "c2", "git log -20", &format!("6dab0229 one\n{closing}\n"));
+    for requests in 1..3 {
+        send_to(&agent, s.addr, &body);
+        let status = status_of(&agent, s.addr);
+        assert_eq!(status["sessions"][0]["mode"], "proxy-holdout");
+        // No rule changed anything: the wrapper alone did, before the request was made.
+        assert_eq!(status["annuity"]["removed_tokens_sent"], requests * 6_567);
+        assert_eq!(status["annuity"]["added_tokens_sent"], 0);
+        assert_eq!(status["wrapped"]["commands"], 1);
+    }
+}
+
+#[test]
 fn a_mention_link_in_a_task_is_shown_by_its_label_only() {
     let page = String::from_utf8(start().get("/").1).unwrap();
     let from = page.find("function clean_task").expect("the page cleans task texts");

@@ -37,7 +37,7 @@ argus-agent = { path = "../argus-agent" }
 regex = "1.13.1"
 # Reads Codex's config.toml (read-only) to tell which configuration entry a tool comes from.
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
-argus-providers = { version = "0.3.3", path = "../argus-providers" }
+argus-providers = { version = "0.4.0", path = "../argus-providers" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

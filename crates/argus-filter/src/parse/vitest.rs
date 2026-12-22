@@ -1,8 +1,11 @@
 //! Vitest: after the file tree, a `FAIL  file > suite > test` block per failing test,
 //! separated by `⎯⎯⎯` rules, then `Test Files` and `Tests` totals.
+//!
+//! What a test printed (`stdout | file > test` and the lines under it), errors outside of
+//! a test and skipped tests are left among the lines not read.
 
 use super::jest::is_library_frame;
-use super::{closing_state, count_of, number, pattern, squeeze, Parsed};
+use super::{closing_state, count_of, mark, number, pattern, squeeze, Parsed};
 use crate::format::{clip_lines, failure};
 use crate::Failure;
 
@@ -18,6 +21,14 @@ pattern!(PROJECT, r"^\|[^|]*\|\s+");
 pattern!(CLOSING, r"^\s*Tests\s+\d+ ");
 // What vitest prints after its `Tests` line.
 pattern!(EPILOGUE, r"^\s*(?:Start at|Duration|Type Errors|Test Files)\b");
+
+// Lines that say only what ran and what the totals say already: the file tree without its
+// skipped tests (`↓`), the rules between the parts. A quick test has no time behind it, in
+// the tree or, in older versions, after its file: `✓ src/cart.test.ts > Cart > totals`.
+pattern!(
+    SAYS_NOTHING,
+    r"^\s*(?:RUN  v|DEV  v|[✓√×❯] \S.*?(?:\(\d+ tests?\b.*\)|\d+ ?ms)| {3}[✓√] \S|[✓√] (?:\|[^|]+\| )?\S+\.\w+ > \S|→ |⎯+(?:\[\d+/\d+\]⎯*)?\s*$|⎯+ Failed (?:Tests|Suites) \d+ ⎯+|Test Files\s{2,}|Tests\s{2,}|Start at\s{2,}|Duration\s{2,}|Type Errors\s+no errors)"
+);
 
 const SUITE_FAILED: &str = "suite failed to run";
 
@@ -73,8 +84,11 @@ pub(crate) fn parse(text: &str) -> Parsed {
     let mut open: Option<Block> = None;
     let (mut files, mut tests) = (None, None);
     let (mut saw_rule, mut saw_banner) = (false, false);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut read = vec![false; lines.len()];
+    mark(&mut read, &lines, &[&SAYS_NOTHING]);
 
-    for line in text.lines() {
+    for (at, line) in lines.iter().copied().enumerate() {
         let rule = line.trim_start().starts_with('⎯');
         let header = FAIL.captures(line);
         let totals = FILES.is_match(line) || TESTS.is_match(line);
@@ -85,14 +99,17 @@ pub(crate) fn parse(text: &str) -> Parsed {
         saw_banner |= line.trim_start().starts_with("RUN  v");
         if let Some(c) = header {
             open = Some(Block::open(&c[1]));
+            read[at] = true;
         } else if let Some(c) = FILES.captures(line) {
             files = Some(squeeze(&c[1]));
         } else if let Some(c) = TESTS.captures(line) {
             tests = Some(squeeze(&c[1]));
         } else if let Some(block) = open.as_mut() {
             block.lines.push(line.to_string());
+            read[at] = true;
         }
     }
+    parsed.read = read;
     parsed.failures.extend(open.take().map(Block::close));
 
     let failed_tests = tests.as_deref().map_or(0, |t| count_of(t, "failed"));
@@ -178,6 +195,20 @@ mod tests {
             .starts_with("Error: Failed to resolve import \"./orderz\""));
         assert!(!failures[0].excerpt.contains("node_modules"));
         assert!(text.ends_with("summary: Tests no tests\n"));
+    }
+
+    #[test]
+    fn passed_tests_listed_one_by_one_say_nothing() {
+        let tests: String = (0..60)
+            .map(|n| match n % 3 {
+                0 => format!(" ✓ src/cart.test.ts > Cart > totals items number {n}\n"),
+                1 => format!(" ✓ |unit| src/cart.test.ts > Cart > totals items number {n}\n"),
+                _ => format!(" ✓ src/cart.test.ts > Cart > totals items number {n} 312ms\n"),
+            })
+            .collect();
+        let raw = format!(" RUN  v2.1.0 /srv/web\n\n{tests}\n Test Files  1 passed (1)\n      Tests  60 passed (60)\n   Start at  12:00:00\n   Duration  1.2s (transform 1ms)\n\n");
+        let got = crate::filter_for_proxy("vitest", &raw, &crate::FilterOptions::default());
+        assert_eq!(got.with_others(), "ok: Tests 60 passed (60)");
     }
 
     #[test]

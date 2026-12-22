@@ -28,7 +28,7 @@ pub const LAUNCHD_LABEL: &str = "io.github.f8fvwgzc.argus.daemon";
 /// The old launchd label, booted out and removed by the installer.
 pub const LEGACY_LAUNCHD_LABEL: &str = "dev.lge.daemon";
 /// The release until which, at least, the old names keep working.
-pub const LEGACY_UNTIL: &str = "0.4.0";
+pub const LEGACY_UNTIL: &str = "0.5.0";
 
 /// Environment variables as (new, old) pairs. The old name is read when the
 /// new one is unset; see [`legacy_env`].

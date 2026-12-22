@@ -327,6 +327,8 @@ struct Monitor {
     typed_messages: Value,
     batch_arm: Value,
     note_tokens: Value,
+    /// What `argus wrap` had shortened before Codex got it.
+    wrapped: Value,
     /// Read for being there too: a record without it did not count the templates.
     prompt_tokens: Option<Value>,
     /// Missing when the conversation began with an older version.
@@ -367,6 +369,12 @@ impl Monitor {
     /// begun with one and gone on since.
     fn misses_prompts(&self) -> bool {
         self.prompt_tokens.is_none() || self.version.is_null()
+    }
+
+    /// Tokens the outputs `argus wrap` shortened came without, each output once.
+    fn wrapped_once(&self) -> i64 {
+        let of = |key: &str| count_of(&self.wrapped[key]);
+        of("tokens_before").saturating_sub(of("tokens_after")).max(0)
     }
 
     fn typed_messages(&self) -> u64 {
@@ -949,7 +957,8 @@ impl Block {
 ///
 /// A held-out conversation still gets the prompt enhancer's templates while the
 /// enhancer is on (and neither group gets them while it is off), so this cannot see
-/// what those cost or spare; [`calculated`] counts their tokens.
+/// what those cost or spare; [`calculated`] counts their tokens. Nor what `argus wrap`
+/// spares: that shortens a command's output before a request is made of it.
 pub fn argus<'a>(records: impl IntoIterator<Item = &'a UsageRecord>, share: f64) -> Proof {
     let (families, left_out) = families(records, |rec, m| {
         if m.ab_run() || m.randomized.as_bool() != Some(true) {
@@ -969,11 +978,11 @@ fn argus_words() -> Words<'static> {
         without: "held out",
         off: (
             "Not measured: no conversation is held out.",
-            "With a share held out above 0, a coin leaves that part of the new conversations without Argus's shortened outputs, packs and notes, and the two groups are compared. The templates for your requests are used in both groups, or in neither when \"Rewrite each request you type\" is off.",
+            "With a share held out above 0, a coin leaves that part of the new conversations without Argus's shortened outputs, packs and notes, and the two groups are compared. The templates for your requests are used in both groups, or in neither when \"Rewrite each request you type\" is off. What argus wrap shortens is short in both groups, so what it saves does not show here.",
         ),
         stopped: "No new conversation is held out now, so this does not get clearer.",
         blocked: "",
-        blind: "Both groups get the templates for your requests, or neither does, so this does not show what those cost.",
+        blind: "Both groups get the templates for your requests, or neither does, and what argus wrap shortens is short in both: this does not show what the templates cost or what argus wrap saves.",
         by_share: true,
         per_request_decides: true,
     }
@@ -1677,6 +1686,10 @@ fn waiting_words(open: &[Option<bool>]) -> String {
 /// a token costs 1 the first time it is sent and 0.1 on every later request, where
 /// the cache holds it. Give it the records of the time you want.
 ///
+/// Removed is what the rules took out, and what `argus wrap` had taken out before
+/// Codex got the output. That runs in held-out conversations too, so `share_of_all`
+/// counts it there.
+///
 /// Added are the context packs, the notes, and what the prompt enhancer's templates
 /// made the typed messages longer by. The later sends of these are counted together,
 /// so the part of the templates in them (`prompts_later`) is shared out like the
@@ -1696,7 +1709,8 @@ fn waiting_words(open: &[Option<bool>]) -> String {
 pub fn calculated<'a>(records: impl IntoIterator<Item = &'a UsageRecord>) -> Calculated {
     let mut out = Calculated::default();
     let weighed = |once: i64, later: i64| once as f64 + CACHED_WEIGHT * later as f64;
-    // Cost of the held-out records, and what their templates added to it.
+    // Cost of the held-out records, and what their templates added to it, less what
+    // `argus wrap` took from it.
     let (mut held_out, mut held_out_added) = (0.0, 0.0);
     // The conversations, and whether one misses templates in a record of it.
     let mut conversations: BTreeMap<String, bool> = BTreeMap::new();
@@ -1724,13 +1738,15 @@ pub fn calculated<'a>(records: impl IntoIterator<Item = &'a UsageRecord>) -> Cal
         let later = |sent: i64, once: i64| sent.saturating_sub(once).max(0);
         let added_later = later(rec.added_tokens_sent, added);
         let spent = cost_of(&TokenUsage::of(rec));
+        let wrapped = m.wrapped_once();
         if !treated {
             held_out += spent;
-            held_out_added += weighed(added, added_later);
+            // No rule runs there: all that is missing is the wrapper's doing.
+            held_out_added += weighed(added, added_later) - weighed(wrapped, later(rec.removed_tokens_sent, wrapped));
             continue;
         }
         out.cost += spent;
-        let removed = removed_once(rec);
+        let removed = removed_once(rec).saturating_add(wrapped);
         out.removed_once = out.removed_once.saturating_add(removed);
         out.removed_later = out
             .removed_later

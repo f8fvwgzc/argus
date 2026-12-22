@@ -3,7 +3,7 @@
 //! `ld:` or `undefined reference to` lines. clang closes with `N errors generated.`;
 //! gcc has no closing line, so a gcc run is never called passed on its word.
 
-use super::{closing_state, number, pattern, Parsed};
+use super::{closing_state, mark, number, pattern, Parsed};
 use crate::format::failure;
 
 pattern!(
@@ -23,6 +23,13 @@ pattern!(
 );
 pattern!(CLOSING, r"^\d+ (?:errors?|warnings?)(?: and \d+ errors?)? generated\.");
 pattern!(ERRORS, r"(?:^|and )(\d+) errors? generated\.");
+
+// Lines that say only what is built: cmake's and make's progress, a compiler's command
+// line, the function a diagnostic of gcc's is in.
+pattern!(
+    PROGRESS,
+    r"^(?:\[\s*\d+%\] |\[\d+/\d+\] |Scanning dependencies of |Consolidate compiler generated |-- (?:Configuring|Generating) done|-- Build files have been written|(?:\S*/)?(?:cc|gcc|g\+\+|c\+\+|clang|clang\+\+|ar|ranlib|ld|ccache|libtool)(?:-\d+)? .*-|\S+: (?:In|At) (?:\S+ )*(?:function|scope|constructor|destructor|instantiation|level|operator)\b|\S+:\d+(?::\d+)?:\s+required )"
+);
 
 /// Lines kept under a diagnostic: its source, caret and fix-it lines, and its notes.
 const EXCERPT_LINES: usize = 6;
@@ -53,6 +60,8 @@ pub(crate) fn parse(text: &str) -> Parsed {
     let mut diagnostics = 0;
     let mut reported: Option<usize> = None;
     let mut foreign = false;
+    let mut read = vec![false; lines.len()];
+    mark(&mut read, &lines, &[&PROGRESS, &CLOSING]);
 
     for (i, line) in lines.iter().enumerate() {
         if let Some(c) = DIAG.captures(line).filter(|c| !is_c_source(&c[1])) {
@@ -77,15 +86,24 @@ pub(crate) fn parse(text: &str) -> Parsed {
             {
                 excerpt.push(included.to_string());
             }
-            let detail = lines[i + 1..]
+            read[i] = true;
+            for k in (0..i).rev() {
+                if !(INCLUDED.is_match(lines[k]) || INCLUDED_MORE.is_match(lines[k])) {
+                    break;
+                }
+                read[k] = true;
+            }
+            let detail: Vec<&&str> = lines[i + 1..]
                 .iter()
                 .take_while(|l| {
                     !INCLUDED_MORE.is_match(l)
                         && (SNIPPET.is_match(l)
                             || DIAG.captures(l).is_some_and(|d| &d[4] == "note" && is_c_source(&d[1])))
                 })
-                .take(EXCERPT_LINES);
-            excerpt.extend(detail.map(|l| l.to_string()));
+                .take(EXCERPT_LINES)
+                .collect();
+            read[i + 1..=i + detail.len()].fill(true);
+            excerpt.extend(detail.iter().map(|l| l.to_string()));
             let flag = c.get(6).map(|m| m.as_str().rsplit(',').next().unwrap_or(""));
             let error = severity != "warning";
             let name = flag.unwrap_or(if error { "error" } else { "warning" });
@@ -96,8 +114,10 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 parsed.warnings.push(f);
             }
         } else if let Some(c) = LD.captures(line) {
+            read[i] = true;
             parsed.failures.push(failure("", None, "ld", &c[1], &[]));
         } else if line.contains("undefined reference to") {
+            read[i] = true;
             parsed.failures.push(failure("", None, "ld", line.trim(), &[]));
         } else if UNDEFINED_SYMBOLS.is_match(line) {
             let symbols: Vec<String> = lines[i + 1..]
@@ -106,8 +126,10 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 .take(10)
                 .map(|l| l.to_string())
                 .collect();
+            read[i..=i + symbols.len()].fill(true);
             parsed.failures.push(failure("", None, "ld", line.trim(), &symbols));
         } else if let Some(c) = DRIVER.captures(line) {
+            read[i] = true;
             parsed.failures.push(failure("", None, &c[1], &c[2], &[]));
         } else if CLOSING.is_match(line) {
             parsed.summary = Some(line.trim().trim_end_matches('.').to_string());
@@ -115,6 +137,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
             reported = Some(reported.unwrap_or(0) + errors);
         }
     }
+    parsed.read = read;
     parsed.recognised = diagnostics > 0;
     // A diagnostic line this parser did not read: shown with the unparsed output.
     parsed.partial = parsed.recognised && foreign;

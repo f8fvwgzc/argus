@@ -731,6 +731,14 @@ pub fn banner(tone: Tone, p: &Palette) -> Div {
         .text_color(color)
 }
 
+/// A banner that says `text`, in as many lines as it takes.
+pub fn text_banner(tone: Tone, text: impl Into<SharedString>, p: &Palette) -> AnyElement {
+    banner(tone, p)
+        // Without the smallest width of 0 the text stays one line that runs out of the banner.
+        .child(div().flex_1().min_w_0().text_size(theme::CAPTION).child(text.into()))
+        .into_any_element()
+}
+
 /// A tooltip whose long text wraps.
 pub fn wide_tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();

@@ -35,7 +35,7 @@ use gpui_component::{Disableable as _, Icon, Sizable as _, TitleBar, WindowExt a
 use serde::de::DeserializeOwned;
 
 use crate::api::client::normalize_base;
-use crate::api::models::{Settings, SettingsPatch, Status};
+use crate::api::models::{Settings, SettingsPatch, Status, Wrapped};
 use crate::api::{self, DEFAULT_DAEMON};
 use crate::cli::{self, CliError, CodexStatus, DaemonAction, DaemonLogs, DaemonStatus, UpdateApply, UpdateCheck};
 use crate::log::info;
@@ -209,6 +209,49 @@ pub fn connect_args(port: Option<&str>, force: bool) -> Vec<String> {
     args
 }
 
+/// `argus codex wrap on|off` arguments.
+pub fn wrap_args(on: bool) -> Vec<String> {
+    let switch = if on { "on" } else { "off" };
+    ["codex", "wrap", switch].map(str::to_string).to_vec()
+}
+
+/// What stands under the switch for `argus wrap`: what it does, and what it did in the stored
+/// sessions.
+pub fn wrap_hint(done: &Wrapped) -> String {
+    let what = "Argus runs the commands Codex asks for and hands it a short version of what they print. The whole \
+                output stays in a file Codex can open. Codex shows these commands with argus wrap in front.";
+    if done.commands <= 0 {
+        return what.to_string();
+    }
+    let shorter = widgets::pct(done.tokens_before - done.tokens_after, done.tokens_before);
+    format!(
+        "{what} So far {}, {shorter} smaller.",
+        widgets::counted(done.commands, "output")
+    )
+}
+
+/// What a notice says after `argus codex wrap on|off`.
+pub fn wrapped_text(on: bool, wrap: Option<&cli::WrapStatus>) -> &'static str {
+    let waits = |what: fn(&cli::WrapStatus) -> &Option<String>| wrap.is_some_and(|wrap| what(wrap).is_some());
+    match on {
+        false => "Argus's hook is out of Codex: it reads the whole output of its commands.",
+        true if waits(|wrap| &wrap.blocked) => "Argus's hook is in Codex, but it has no effect yet.",
+        true if waits(|wrap| &wrap.todo) => "Argus's hook is in Codex. It runs once you trust it there.",
+        true => "What Codex's commands print gets shorter before Codex reads it.",
+    }
+}
+
+/// The banners below the switch for `argus wrap`, in this order: why commands stay as they are, or
+/// what is left to do in Codex; what other hooks mean beside it; what the last change left behind.
+pub fn wrap_warnings(codex: &CodexStatus) -> Vec<String> {
+    let wrap = codex.wrap.as_ref();
+    let first = wrap.and_then(|wrap| wrap.blocked.as_ref().or(wrap.todo.as_ref()));
+    let beside = wrap.and_then(|wrap| wrap.beside.as_ref());
+    let left = codex.warning.as_ref().filter(|left| Some(*left) != beside);
+    let all = [first, beside, left].into_iter().flatten();
+    all.filter(|text| !text.is_empty()).cloned().collect()
+}
+
 /// The question before Argus replaces another model address in Codex's config.toml.
 pub const REPLACE_TITLE: &str = "Replace Codex's model address?";
 
@@ -240,8 +283,17 @@ pub fn disconnected_text(before: Option<&CodexStatus>, after: &CodexStatus) -> S
     }
 }
 
-/// What the user agrees to before Argus's lines come out of Codex's config.toml.
+/// What the user agrees to before Argus's lines come out of Codex's config.toml, and its hook
+/// out of hooks.json.
 pub fn disconnect_text(codex: &CodexStatus) -> String {
+    let lines = disconnect_lines(codex);
+    match codex.wrap.as_ref().is_some_and(|wrap| wrap.on) {
+        true => format!("{lines} Its hook goes too, so Codex reads the whole output of its commands."),
+        false => lines,
+    }
+}
+
+fn disconnect_lines(codex: &CodexStatus) -> String {
     match (codex.blocked(), codex.replaced.as_deref().filter(|url| !url.is_empty())) {
         (Some(_), Some(url)) => format!(
             "Argus removes its lines from Codex's config.toml and puts {url} back. They have no effect now, so \
@@ -446,6 +498,7 @@ enum Busy {
     Uninstall,
     Connect,
     Disconnect,
+    Wrap,
     UpdateApply,
 }
 
@@ -481,8 +534,8 @@ impl Seen {
 }
 
 /// The parts of a status snapshot this view shows.
-fn drawn(status: Option<&Arc<Status>>) -> Option<(&Settings, &str, &str)> {
-    status.map(|s| (&s.settings, s.listen.as_str(), s.version.as_str()))
+fn drawn(status: Option<&Arc<Status>>) -> Option<(&Settings, &str, &str, &Wrapped)> {
+    status.map(|s| (&s.settings, s.listen.as_str(), s.version.as_str(), &s.wrapped))
 }
 
 /// Settings view.
@@ -918,6 +971,25 @@ impl SettingsView {
             }
             Err(error) => Notification::error(error.to_string()),
         });
+    }
+
+    /// Argus's hook into Codex, or out of it.
+    fn wrap_commands(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_action::<CodexStatus>(
+            Busy::Wrap,
+            wrap_args(on),
+            window,
+            cx,
+            move |this, result, _| match result {
+                Ok(answer) => {
+                    let text = wrapped_text(on, answer.wrap.as_ref());
+                    this.codex.value = Some(answer);
+                    this.codex.error = None;
+                    Notification::success(text)
+                }
+                Err(error) => Notification::error(error.to_string()),
+            },
+        );
     }
 
     fn disconnect_codex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1545,11 +1617,23 @@ impl SettingsView {
         }
         if let Some(c) = &c {
             for text in codex_warnings(c) {
-                body.push(
-                    widgets::banner(Tone::Warn, &p)
-                        .child(div().flex_1().child(text))
+                body.push(widgets::text_banner(Tone::Warn, text, &p));
+            }
+            if let Some(wrap) = &c.wrap {
+                let done = self.state.read(cx).status.as_ref().map(|s| wrap_hint(&s.wrapped));
+                body.push(setting_row(
+                    "Shorten what commands print",
+                    Some(done.unwrap_or_else(|| wrap_hint(&Wrapped::default())).into()),
+                    Switch::new("codex-wrap")
+                        .checked(wrap.on)
+                        .disabled(any_busy || unusable || (wrap.blocked.is_some() && !wrap.on))
+                        .on_click(cx.listener(|this, on: &bool, window, cx| this.wrap_commands(*on, window, cx)))
                         .into_any_element(),
-                );
+                    &p,
+                ));
+                for text in wrap_warnings(c) {
+                    body.push(widgets::text_banner(Tone::Warn, text, &p));
+                }
             }
             let mono = |text: String| widgets::mono(text, cx).truncate().into_any_element();
             let dash = || div().text_color(p.dim).child(widgets::UNKNOWN).into_any_element();
@@ -2039,7 +2123,7 @@ fn page_text(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::Providers => "The models Argus can use, and which one does the work.",
         SettingsPage::Proxy => "The program between Codex and OpenAI.",
-        SettingsPage::Codex => "Whether Codex's requests go through Argus.",
+        SettingsPage::Codex => "Whether Codex's requests and commands go through Argus.",
         SettingsPage::Review => "The limit of a review, and GitHub.",
         SettingsPage::Tokens => "What Argus may change in a request to save tokens.",
         SettingsPage::Appearance => "How Argus looks and opens.",
@@ -2476,6 +2560,74 @@ mod tests {
             ..Default::default()
         };
         assert!(disconnected_text(Some(&before), &own).contains("It had no effect"));
+    }
+
+    #[test]
+    fn the_hook_says_what_it_does_and_goes_with_disconnecting() {
+        assert_eq!(wrap_args(true), ["codex", "wrap", "on"]);
+        assert_eq!(wrap_args(false), ["codex", "wrap", "off"]);
+        let idle = wrap_hint(&Wrapped::default());
+        assert!(idle.ends_with("with argus wrap in front."), "{idle}");
+        let done = Wrapped {
+            commands: 1_200,
+            tokens_before: 2_000_000,
+            tokens_after: 500_000,
+            opened: 9,
+        };
+        assert_eq!(wrap_hint(&done), format!("{idle} So far 1,200 outputs, 75% smaller."));
+
+        let with = |on| CodexStatus {
+            connected: true,
+            wrap: Some(cli::WrapStatus {
+                on,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(disconnect_text(&with(true)).ends_with("Codex reads the whole output of its commands."));
+        assert!(!disconnect_text(&with(false)).contains("hook"));
+    }
+
+    #[test]
+    fn what_is_left_to_do_about_the_hook_is_told_once() {
+        let some = |text: &str| Some(text.to_string());
+        let status = |wrap: cli::WrapStatus, warning: Option<String>| CodexStatus {
+            wrap: Some(wrap),
+            warning,
+            ..Default::default()
+        };
+        let on = cli::WrapStatus {
+            on: true,
+            trusted: true,
+            ..Default::default()
+        };
+        assert!(wrap_warnings(&status(on.clone(), None)).is_empty());
+        assert!(wrap_warnings(&CodexStatus::default()).is_empty());
+        assert!(wrapped_text(true, Some(&on)).contains("gets shorter"));
+        assert!(wrapped_text(false, Some(&on)).contains("out of Codex"));
+
+        // Right after it is turned on, the CLI warns of other hooks in the words of the status.
+        let waits = cli::WrapStatus {
+            trusted: false,
+            todo: some("trust it"),
+            beside: some("another hook"),
+            ..on.clone()
+        };
+        assert_eq!(
+            wrap_warnings(&status(waits.clone(), some("another hook"))),
+            ["trust it", "another hook"]
+        );
+        assert!(wrapped_text(true, Some(&waits)).contains("once you trust it"));
+
+        let blocked = cli::WrapStatus {
+            blocked: some("your company"),
+            ..on.clone()
+        };
+        assert_eq!(wrap_warnings(&status(blocked.clone(), None)), ["your company"]);
+        assert!(wrapped_text(true, Some(&blocked)).contains("no effect yet"));
+
+        // Disconnecting could not take the hook out.
+        assert_eq!(wrap_warnings(&status(on, some("the hook stays"))), ["the hook stays"]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! "Set up Argus" (DESIGN.md section 12): the page of an app from the .dmg, which brings the
-//! engine (the `argus` command-line tool and proxy) and installs it. Three steps: install the
-//! engine, connect Codex, connect an AI. Only the first one is needed, and nothing is installed
-//! or changed before its button is pressed.
+//! engine (the `argus` command-line tool and proxy) and installs it. Four steps: install the
+//! engine, connect Codex, shorten what its commands print, connect an AI. Only the first one is
+//! needed, and nothing is installed or changed before its button is pressed.
 //!
 //! It opens by itself when no engine is installed or the app brings a newer one, and from the
 //! app's menu. An app without the engine inside (built with bundle-macos.sh alone) has no such
@@ -20,13 +20,13 @@ use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use crate::api::DEFAULT_DAEMON;
 use crate::api::models::coerce;
 use crate::api::providers::{Provider, ProvidersResponse, providers_path};
-use crate::cli::{self, CliError, CodexStatus, DaemonStatus, Engine};
+use crate::cli::{self, CliError, CodexStatus, DaemonStatus, Engine, WrapStatus};
 use crate::log::info;
 use crate::state::{AppState, SettingsPage};
 use crate::theme::{self, Palette};
 use crate::ui::parts;
 use crate::ui::prompts::pre_block;
-use crate::ui::settings::{REPLACE_TITLE, ask, connect_args, replace_text};
+use crate::ui::settings::{REPLACE_TITLE, ask, connect_args, replace_text, wrap_args};
 use crate::ui::widgets::{self, DotState, Tone};
 
 /// A daemon that just started looks at the CLIs first; ask again after this long, this often.
@@ -117,6 +117,9 @@ pub const STOPS: &str = "pauses Codex's requests for a few seconds and stops the
                      now.";
 const CODEX_TEXT: &str = "Codex's model requests then go through Argus, which shortens them and adds what the graph \
                           knows. Argus writes these lines into Codex's config.toml and keeps a backup:";
+const WRAP_TEXT: &str = "Codex reads everything its commands print. Argus can run them for Codex and hand it a short \
+                         version: the tests that failed, one line per commit. The whole output stays in a file Codex \
+                         can open. Argus adds a hook to Codex's hooks.json for it.";
 const AI_TEXT: &str = "Choose which AI discusses, plans, works and reviews: Codex, Claude, or an API with your key.";
 
 fn engine_step(engine: &Engine, busy: bool, failed: bool) -> Step {
@@ -232,6 +235,42 @@ fn codex_stands(installed: Option<bool>, codex: Option<&CodexStatus>, busy: bool
     }
 }
 
+/// The button of a hook that waits for the person's trust in Codex.
+const LOOK_AGAIN: &str = "Check again";
+
+/// `None` for a CLI that cannot shorten what commands print.
+fn wrap_step(engine: bool, codex: Option<&CodexStatus>, busy: bool, failed: bool) -> Option<Step> {
+    if !engine {
+        return Some(Step::later(
+            "What Codex's commands print gets shorter then, before Codex reads it.",
+        ));
+    }
+    let Some(codex) = codex else {
+        return Some(Step::new(DotState::Unknown, "Checking", WRAP_TEXT, None));
+    };
+    let WrapStatus {
+        on,
+        blocked,
+        todo,
+        beside,
+        ..
+    } = codex.wrap.as_ref()?;
+    let mut step = match (on, blocked, todo) {
+        _ if busy => Step::new(DotState::Working, "Turning on", WRAP_TEXT, Some("Turn on")),
+        (true, Some(why), _) => Step::new(DotState::Idle, "On, without effect", why, None),
+        (false, Some(why), _) => Step::new(DotState::Idle, "Not available", why, None),
+        (true, None, Some(todo)) => Step::new(DotState::NeedsYou, "Trust it in Codex", todo, Some(LOOK_AGAIN)),
+        (true, None, None) => {
+            let text = "Codex reads a short version of what its commands print. Settings > Codex turns it off.";
+            Step::new(DotState::Up, "On", text, None)
+        }
+        (false, None, _) if failed => Step::new(DotState::Down, "Not turned on", WRAP_TEXT, Some("Try again")),
+        (false, None, _) => Step::new(DotState::Idle, "Optional", WRAP_TEXT, Some("Turn on")),
+    };
+    step.warning = beside.clone();
+    Some(step)
+}
+
 fn ai_step(engine: bool, providers: &[Provider]) -> Step {
     if !engine {
         return Step::later(AI_TEXT);
@@ -271,6 +310,7 @@ fn reason(error: &CliError) -> String {
 enum Busy {
     Install,
     Connect,
+    Wrap,
 }
 
 /// The page.
@@ -427,7 +467,21 @@ impl SetupView {
             let status = self.state.read(cx).status.clone();
             connect_args(status.as_ref().and_then(|s| s.port()), replace)
         };
-        (self.busy, self.error) = (Some(Busy::Connect), None);
+        self.change_codex(Busy::Connect, args, cx);
+    }
+
+    /// The button of the hook's step: turns it on, or looks whether it is trusted in Codex by now.
+    fn press_wrap(&mut self, cx: &mut Context<Self>) {
+        let wrap = self.codex.as_ref().and_then(|c| c.wrap.as_ref());
+        if wrap.is_some_and(|wrap| wrap.on) {
+            return self.look(cx);
+        }
+        self.change_codex(Busy::Wrap, wrap_args(true), cx);
+    }
+
+    /// Runs an `argus codex` command that answers with what is there then.
+    fn change_codex(&mut self, busy: Busy, args: Vec<String>, cx: &mut Context<Self>) {
+        (self.busy, self.error) = (Some(busy), None);
         cx.notify();
         let run = cli::spawn::<CodexStatus>(cx, None, args);
         cx.spawn(async move |this, cx| {
@@ -436,7 +490,7 @@ impl SetupView {
                 this.busy = None;
                 match answer {
                     Ok(status) => this.codex = Some(status),
-                    Err(error) => this.error = Some((Busy::Connect, reason(&error))),
+                    Err(error) => this.error = Some((busy, reason(&error))),
                 }
                 cx.notify();
             })
@@ -495,12 +549,6 @@ fn step_card(
         .into_any_element()
 }
 
-fn banner(tone: Tone, text: String, p: &Palette) -> AnyElement {
-    widgets::banner(tone, p)
-        .child(div().flex_1().min_w_0().text_size(theme::CAPTION).child(text))
-        .into_any_element()
-}
-
 impl Render for SetupView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
@@ -519,6 +567,13 @@ impl Render for SetupView {
             self.codex.as_ref(),
             busy == Some(Busy::Connect),
             codex_error.is_some(),
+        );
+        let wrap_error = self.error_of(Busy::Wrap);
+        let wrap = wrap_step(
+            ready,
+            self.codex.as_ref(),
+            busy == Some(Busy::Wrap),
+            wrap_error.is_some(),
         );
         let ai = ai_step(ready, self.providers.as_deref().unwrap_or_default());
 
@@ -540,6 +595,13 @@ impl Render for SetupView {
             b.loading(busy == Some(Busy::Connect))
                 .on_click(cx.listener(|this, _, window, cx| this.press_connect(window, cx)))
         });
+        let wrap = wrap.map(|step| {
+            let on = button("setup-wrap", step.button, step.button != Some(LOOK_AGAIN)).map(|b| {
+                b.loading(busy == Some(Busy::Wrap))
+                    .on_click(cx.listener(|this, _, _, cx| this.press_wrap(cx)))
+            });
+            (step, on)
+        });
         let state = self.state.clone();
         let add_ai = button("setup-ai", ai.button, false).map(|b| {
             b.on_click(move |_, _, cx| state.update(cx, |s, cx| s.select_settings(SettingsPage::Providers, cx)))
@@ -547,14 +609,17 @@ impl Render for SetupView {
 
         let lines = self.codex.as_ref().filter(|_| codex.button.is_some());
         let lines = lines.map(|c| pre_block(&c.lines.join("\n"), &p, cx).into_any_element());
-        let codex_error = codex_error.map(|why| banner(Tone::Bad, why, &p));
-        let mcp_blocked = codex.warning.clone().map(|why| banner(Tone::Warn, why, &p));
+        let codex_error = codex_error.map(|why| widgets::text_banner(Tone::Bad, why, &p));
+        let mcp_blocked = codex
+            .warning
+            .clone()
+            .map(|why| widgets::text_banner(Tone::Warn, why, &p));
         let installed = match (install_error, &self.note) {
-            (Some(why), _) => Some(banner(Tone::Bad, why, &p)),
-            (None, Some(note)) => Some(banner(Tone::Ok, note.clone(), &p)),
+            (Some(why), _) => Some(widgets::text_banner(Tone::Bad, why, &p)),
+            (None, Some(note)) => Some(widgets::text_banner(Tone::Ok, note.clone(), &p)),
             (None, None) => None,
         };
-        let cards = [
+        let mut cards = vec![
             step_card(
                 1,
                 "Install the engine",
@@ -571,12 +636,33 @@ impl Render for SetupView {
                 connect,
                 &p,
             ),
-            step_card(3, "Connect your AI", &ai, Vec::new(), add_ai, &p),
         ];
+        if let Some((step, on)) = wrap {
+            let beside = step.warning.clone();
+            let beside = beside.map(|text| widgets::text_banner(Tone::Warn, text, &p));
+            let error = wrap_error.map(|why| widgets::text_banner(Tone::Bad, why, &p));
+            let title = "Shorten what commands print";
+            cards.push(step_card(
+                3,
+                title,
+                &step,
+                beside.into_iter().chain(error).collect(),
+                on,
+                &p,
+            ));
+        }
+        cards.push(step_card(
+            cards.len() + 1,
+            "Connect your AI",
+            &ai,
+            Vec::new(),
+            add_ai,
+            &p,
+        ));
         let move_first = self.engine.from_image.then(|| {
             let text = "Move Argus to Applications first, then open it from there. This copy is gone when the disk \
                         image is ejected or the Mac restarts.";
-            banner(Tone::Warn, text.into(), &p)
+            widgets::text_banner(Tone::Warn, text, &p)
         });
         let close = Button::new("setup-close")
             .label(if ready { "Done" } else { "Not now" })
@@ -608,7 +694,7 @@ impl Render for SetupView {
                         .pb(theme::XXL)
                         .gap(theme::LG)
                         .children(move_first)
-                        .children(cards.map(|card| parts::card_rows(vec![card], &p))),
+                        .children(cards.into_iter().map(|card| parts::card_rows(vec![card], &p))),
                 ),
             )
     }
@@ -811,6 +897,64 @@ mod tests {
             ..connected
         };
         assert_eq!(codex_step(true, Some(true), Some(&free), false, false).warning, None);
+    }
+
+    #[test]
+    fn the_hook_is_offered_and_then_waits_for_trust_in_codex() {
+        let with = |wrap: Option<WrapStatus>| CodexStatus {
+            wrap,
+            ..Default::default()
+        };
+        let step = |wrap: WrapStatus, busy, failed| {
+            let step = wrap_step(true, Some(&with(Some(wrap))), busy, failed).unwrap();
+            (step.word, step.button, step.text)
+        };
+        let off = WrapStatus::default();
+        let (word, button, text) = step(off.clone(), false, false);
+        assert_eq!((word, button), ("Optional", Some("Turn on")));
+        assert!(text.contains("The whole output stays in a file"), "{text}");
+        assert_eq!(step(off.clone(), true, false).0, "Turning on");
+        assert_eq!(step(off.clone(), false, true).1, Some("Try again"));
+
+        let waits = WrapStatus {
+            on: true,
+            todo: Some("trust the one that runs \"argus hook codex\"".into()),
+            ..off.clone()
+        };
+        let (word, button, text) = step(waits.clone(), false, false);
+        assert_eq!((word, button), ("Trust it in Codex", Some("Check again")));
+        assert_eq!(Some(text), waits.todo);
+        let runs = WrapStatus {
+            trusted: true,
+            todo: None,
+            ..waits.clone()
+        };
+        assert_eq!(step(runs.clone(), false, false).0, "On");
+        let beside = WrapStatus {
+            beside: Some("Codex also runs another hook before commands (guard.sh)".into()),
+            ..runs.clone()
+        };
+        let shown = wrap_step(true, Some(&with(Some(beside.clone()))), false, false).unwrap();
+        assert_eq!((shown.word, shown.warning), ("On", beside.beside));
+
+        // A company that allows only its own hooks: said, and not offered.
+        let blocked = WrapStatus {
+            blocked: Some("Your company lets Codex run only its own hooks".into()),
+            ..off
+        };
+        let (word, button, text) = step(blocked.clone(), false, false);
+        assert_eq!((word, button), ("Not available", None));
+        assert_eq!(Some(text), blocked.blocked);
+        let useless = WrapStatus {
+            blocked: blocked.blocked,
+            ..runs
+        };
+        assert_eq!(step(useless, false, false).0, "On, without effect");
+
+        // Not before the engine, and not from a CLI that cannot do it.
+        assert_eq!(wrap_step(false, None, false, false).unwrap().button, None);
+        assert_eq!(wrap_step(true, None, false, false).unwrap().word, "Checking");
+        assert_eq!(wrap_step(true, Some(&with(None)), false, false), None);
     }
 
     #[test]

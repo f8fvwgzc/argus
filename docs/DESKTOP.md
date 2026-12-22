@@ -39,8 +39,9 @@ Contents:
    [Gatekeeper](#gatekeeper-says-the-app-cannot-be-opened).
 3. **Set up Argus** opens by itself. Press **Install** in the first step and wait until it says
    "Installed". Press **Connect** in the second step when Codex's own requests should go through
-   Argus too. The board and the reviews work without it.
-4. **Connect the AI.** Press **Open Settings** in the third step and open a row. Codex and Claude
+   Argus too. The board and the reviews work without it. **Turn on** in the third step gives Codex a
+   short version of what its commands print.
+4. **Connect the AI.** Press **Open Settings** in the last step and open a row. Codex and Claude
    are ready when you are signed in to them on this Mac; OpenAI API and Anthropic API need a key.
    Press **Add a model**, choose one, and press **Make default** on the one that should do the
    work. More in [AI providers](#ai-providers).
@@ -79,7 +80,12 @@ changed before you press it:
    would have no effect. When the company's list of approved MCP servers leaves out
    `local_graph`, or allows it only at another address, the step says that Codex does not use the
    graph tools.
-3. **Connect your AI** (optional): opens the AI providers in Settings.
+3. **Shorten what commands print** (optional): **Turn on** adds Argus's hook to Codex's
+   `hooks.json`, so that Codex reads a short version of what its commands print
+   ([what that is](../README.md#shorter-command-output-argus-codex-wrap-on)). Codex runs a new hook
+   only after you trust it there, and the step says how; **Check again** looks whether you have.
+   When your company allows only its own hooks, the step says so and has no button.
+4. **Connect your AI** (optional): opens the AI providers in Settings.
 
 **Not now** closes the page; **Argus > Set Up Argus…** in the menu bar opens it again. If it says
 "Move Argus to Applications first", the app was started from the disk image or from Downloads.
@@ -398,7 +404,7 @@ open stays on its page.
 |---|---|
 | **AI providers** | The connections, their models, and [which one does the work](#ai-providers). |
 | **Proxy** | Running or not, version, address and process; Start, Restart, Stop (asks first); "Start Argus when you log in" (installs or removes the LaunchAgent `io.github.f8fvwgzc.argus.daemon`; turning it off asks first); the program, log file and the last 200 lines of the log. |
-| **Codex** | Whether Codex sends its requests through Argus; Connect, or "Connect anyway" when `config.toml` points somewhere else (asks first, and Disconnect puts that address back when it fits in one line); Connect without a question when it is Argus's own line for another port; Disconnect (asks first); the config file, model address, graph tools and backup file; the exact lines Argus writes, with a copy button; and how to connect by hand. When Codex uses another provider or your company's settings decide where its requests go, it says "Not through Argus" with the reason and offers no Connect (only Disconnect, when Argus's line is there and does nothing). A company list of MCP servers without `local_graph`, or with it only at another address, is shown too. |
+| **Codex** | Whether Codex sends its requests through Argus; Connect, or "Connect anyway" when `config.toml` points somewhere else (asks first, and Disconnect puts that address back when it fits in one line); Connect without a question when it is Argus's own line for another port; Disconnect (asks first); the config file, model address, graph tools and backup file; the exact lines Argus writes, with a copy button; and how to connect by hand. When Codex uses another provider or your company's settings decide where its requests go, it says "Not through Argus" with the reason and offers no Connect (only Disconnect, when Argus's line is there and does nothing). A company list of MCP servers without `local_graph`, or with it only at another address, is shown too. The switch "Shorten what commands print" is `argus codex wrap on` and `off`; under it are how many outputs were shortened and by how much, and what is left to do when Codex has not run the hook yet. Disconnect takes the hook out too. |
 | **Code review** | Which model reviews now and why, the token limit of the [review agent](#6-code-review), and whether the GitHub CLI is signed in. |
 | **Tokens** | The page's four switches (add graph context, rewrite each request you type with the prompt templates, shorten tool outputs, index a git repository the first time Codex works in it), the per-conversation pack budget, the way to the tests on the Savings page, and when the router may lower the reasoning effort (`router_apply`, off by default). |
 | **Appearance** | System, Light or Dark (light is the default). Also the app's own settings: the daemon address (local addresses only, used from the next start), the path of the `argus` command if it is not at `~/.local/bin/argus`, and what a left click on the menu-bar icon opens (panel or menu). |

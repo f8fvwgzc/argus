@@ -9,6 +9,9 @@
 //! [`Purpose::Other`]: the output of anything else is not the output of one
 //! known program.
 
+use crate::session::is_lockfile;
+use std::ops::Range;
+
 // ---------------------------------------------------------------------------
 // Shell words
 // ---------------------------------------------------------------------------
@@ -24,6 +27,8 @@ struct Word {
     glob: bool,
     /// A `$` outside single quotes: the value is only known when the command runs.
     expands: bool,
+    /// Where it starts in the line, in characters.
+    at: usize,
 }
 
 /// An operator between words.
@@ -82,6 +87,7 @@ impl Lexer<'_> {
     fn end_word(&mut self, end: usize) {
         if let Some((start, mut w)) = self.word.take() {
             w.raw = self.s[start..end].iter().collect();
+            w.at = start;
             self.toks.push(Sh::Word(w));
         }
     }
@@ -359,20 +365,13 @@ fn is_quiet_set_flag(arg: &str) -> bool {
             && arg[1..].chars().all(|c| matches!(c, 'e' | 'u' | 'o')))
 }
 
-/// What a statement that prints nothing says about the command after it.
-#[derive(Debug, Clone, Copy, Default)]
-struct Quiet {
-    /// It exports `ARGUS_RAW=1` (or the older `LGE_RAW=1`).
-    raw: bool,
-    /// It turns on `pipefail`: a pipe's exit status is the producer's.
-    pipefail: bool,
-}
-
 /// `Some` when the statement prints nothing and changes nothing the command
 /// after it prints: `cd DIR` (not `cd -`, which prints the directory),
 /// `export NAME=literal ...`, `NAME=literal ...`, and `set` with only `-e`,
 /// `-u`, `-o pipefail` and the like (not `-x` or `-v`, which print a trace).
-fn quiet(statement: &[Sh]) -> Option<Quiet> {
+/// It says whether it turns on `pipefail`: a pipe's exit status is the
+/// producer's then.
+fn quiet(statement: &[Sh]) -> Option<bool> {
     let words: Vec<&Word> = statement
         .iter()
         .map(|t| match t {
@@ -381,27 +380,18 @@ fn quiet(statement: &[Sh]) -> Option<Quiet> {
         })
         .collect::<Option<_>>()?;
     let (first, rest) = words.split_first()?;
-    let sets_raw = |ws: &[&Word]| ws.iter().any(|w| is_raw_marker(w));
     match first.raw.as_str() {
-        "cd" => (rest.len() == 1 && rest[0].value != "-").then(Quiet::default),
-        "export" => (!rest.is_empty() && rest.iter().all(|w| is_assignment(w) && is_literal(w))).then(|| Quiet {
-            raw: sets_raw(rest),
-            pipefail: false,
-        }),
+        "cd" => (rest.len() == 1 && rest[0].value != "-").then_some(false),
+        "export" => (!rest.is_empty() && rest.iter().all(|w| is_assignment(w) && is_literal(w))).then_some(false),
         "set" => {
             // `set -o` with no option name after it prints every option.
             let ends_open = rest
                 .last()
                 .is_some_and(|w| w.raw.starts_with(['-', '+']) && w.raw.contains('o'));
-            (!rest.is_empty() && !ends_open && rest.iter().all(|w| is_quiet_set_flag(&w.raw))).then(|| Quiet {
-                raw: false,
-                pipefail: rest.iter().any(|w| w.raw == "pipefail"),
-            })
+            (!rest.is_empty() && !ends_open && rest.iter().all(|w| is_quiet_set_flag(&w.raw)))
+                .then(|| rest.iter().any(|w| w.raw == "pipefail"))
         }
-        _ => words.iter().all(|w| is_assignment(w) && is_literal(w)).then(|| Quiet {
-            raw: sets_raw(&words),
-            pipefail: false,
-        }),
+        _ => words.iter().all(|w| is_assignment(w) && is_literal(w)).then_some(false),
     }
 }
 
@@ -516,21 +506,20 @@ impl Parsed {
 /// `LGE_RAW=1` as agents learned it before the rename. Both are accepted for good.
 const RAW_MARKERS: [&str; 2] = ["ARGUS_RAW=1", "LGE_RAW=1"];
 
-fn is_raw_marker(word: &Word) -> bool {
-    RAW_MARKERS.contains(&word.raw.as_str())
+/// Whether they stand in a command, a script or the arguments of a call. Where
+/// makes no difference: in front of it, in a loop, in a line for another shell.
+/// One that only speaks of them is sent whole for it, and nothing is lost.
+pub fn names_raw(text: &str) -> bool {
+    RAW_MARKERS.iter().any(|marker| text.contains(marker))
 }
 
 /// Removes, from the front of the producer, what does not change what it
-/// prints: `NAME=value` words (`ARGUS_RAW=1` or `LGE_RAW=1` sets `raw`), `env`, `rtk`, and
-/// git's global options.
-fn strip_wrappers(words: &mut Vec<Word>, raw: &mut bool) -> Rtk {
+/// prints: `NAME=value` words, `env`, `rtk`, and git's global options.
+fn strip_wrappers(words: &mut Vec<Word>) -> Rtk {
     let mut rtk = Rtk::No;
     loop {
         let before = words.len();
         while words.first().is_some_and(is_assignment) {
-            if is_raw_marker(&words[0]) {
-                *raw = true;
-            }
             words.remove(0);
         }
         if words.first().is_some_and(|w| w.raw == "env") && words.get(1).is_some_and(|w| !w.value.starts_with('-')) {
@@ -574,6 +563,7 @@ fn strip_wrappers(words: &mut Vec<Word>, raw: &mut bool) -> Rtk {
 
 fn parse(command: &str) -> Option<Parsed> {
     let (mut toks, mut complex) = lex(command)?;
+    let asked_raw = names_raw(command);
     while matches!(toks.last(), Some(Sh::Op(Op::Semi))) {
         toks.pop();
     }
@@ -609,27 +599,14 @@ fn parse(command: &str) -> Option<Parsed> {
     }
     statements.extend(current);
 
-    let mut raw = false;
     let mut pipefail = false;
     let mut first = 0;
-    while let Some(q) = statements.get(first).and_then(|(_, s)| quiet(s)) {
-        raw |= q.raw;
-        pipefail |= q.pipefail;
+    while let Some(turned_on) = statements.get(first).and_then(|(_, s)| quiet(s)) {
+        pipefail |= turned_on;
         first += 1;
     }
     let rest = &statements[first.min(statements.len())..];
     let single_statement = rest.len() == 1;
-    // `ARGUS_RAW=1` (or `LGE_RAW=1`) in front of any statement left asks for the output whole.
-    for (_, statement) in rest {
-        let mut words = statement.iter().map_while(|t| match t {
-            Sh::Word(w) => Some(w),
-            Sh::Op(_) => None,
-        });
-        let leading = words.by_ref().take_while(|w| is_assignment(w) || w.raw == "env");
-        if leading.into_iter().any(is_raw_marker) {
-            raw = true;
-        }
-    }
     // The shell reports the last statement's status after `;` or a line break,
     // and the last stage's after a pipe without `pipefail`, and `||` turns a
     // failure into the next statement's status: then it is not the run's verdict.
@@ -659,7 +636,7 @@ fn parse(command: &str) -> Option<Parsed> {
             Sh::Op(_) => {}
         }
     }
-    let rtk = strip_wrappers(&mut stages[0].words, &mut raw);
+    let rtk = strip_wrappers(&mut stages[0].words);
     let opens_block = stages[0]
         .words
         .first()
@@ -689,7 +666,7 @@ fn parse(command: &str) -> Option<Parsed> {
             .map(|w| w.value.clone()),
         args: producer.args().iter().map(|w| w.value.clone()).collect(),
         stages: stages[1..].iter().map(|s| s.program().to_string()).collect(),
-        raw,
+        raw: asked_raw,
         rtk,
         single,
         exit_masked: or_true || joined_masked || (piped && !pipefail),
@@ -1338,26 +1315,65 @@ fn machine_format(args: &[&str]) -> bool {
         .any(|v| v.starts_with("json"))
 }
 
-/// pytest's `-s`, alone or in a cluster such as `-xvs`. The letters that take
-/// a value end a cluster: `-rs` is `-r s`.
-fn pytest_no_capture(args: &[&str]) -> bool {
-    args.iter().any(|a| {
-        if *a == "--capture=no" {
-            return true;
-        }
+/// pytest's options that print more than its result: what the tests print,
+/// coverage, times, the values of variables, a list of what was skipped.
+fn pytest_prints_more(args: &[&str]) -> bool {
+    let long = |a: &str| {
+        a == "--capture=no"
+            || [
+                "--cov",
+                "--durations",
+                "--showlocals",
+                "--full-trace",
+                "--setup-show",
+                "--setup-plan",
+                "--collect-only",
+                "--co",
+                "--fixtures",
+                "--markers",
+            ]
+            .iter()
+            .any(|o| {
+                a.strip_prefix(o)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['=', '-']))
+            })
+    };
+    // Failures and errors are what it lists by itself.
+    let lists_more = |what: &str| what.contains(|c| !matches!(c, 'f' | 'E' | 'N'));
+    // Short ones, alone or in a cluster such as `-xvs`. The letters that take a
+    // value end a cluster: `-rs` is `-r s`.
+    let short = |a: &str, next: Option<&&str>| {
         let Some(body) = a.strip_prefix('-').filter(|b| !b.starts_with('-')) else {
             return false;
         };
-        for c in body.chars() {
-            if c == 's' {
-                return true;
-            }
-            if "kmcpornW".contains(c) {
-                return false;
+        for (at, c) in body.char_indices() {
+            match c {
+                's' | 'l' => return true,
+                'r' => {
+                    let what = &body[at + 1..];
+                    return lists_more(if what.is_empty() {
+                        next.copied().unwrap_or("")
+                    } else {
+                        what
+                    });
+                }
+                _ if "kmcponW".contains(c) => return false,
+                _ => {}
             }
         }
         false
-    }) || args.windows(2).any(|w| w == ["--capture", "no"])
+    };
+    args.iter()
+        .enumerate()
+        .any(|(k, a)| long(a) || short(a, args.get(k + 1)))
+        || args.windows(2).any(|w| w == ["--capture", "no"])
+}
+
+/// One of `names` is among the options, alone or with a value: `-cover`,
+/// `-coverprofile=c.out`.
+fn has_option(args: &[&str], names: &[&str]) -> bool {
+    args.iter()
+        .any(|a| names.contains(&a.split_once('=').map_or(*a, |(name, _)| name)))
 }
 
 fn check(p: &Parsed) -> Option<Purpose> {
@@ -1423,7 +1439,30 @@ fn check(p: &Parsed) -> Option<Purpose> {
         .iter()
         .any(|a| matches!(*a, "--nocapture" | "--no-capture" | "--show-output"))
         || match tool.as_str() {
-            "pytest" | "py.test" => pytest_no_capture(after),
+            "pytest" | "py.test" => pytest_prints_more(after),
+            // Go takes one dash or two.
+            "go" => {
+                let one: Vec<&str> = after
+                    .iter()
+                    .map(|a| a.strip_prefix("--").map_or(*a, |_| &a[1..]))
+                    .collect();
+                has_option(
+                    &one,
+                    &[
+                        "-bench",
+                        "-benchmem",
+                        "-cover",
+                        "-covermode",
+                        "-coverpkg",
+                        "-coverprofile",
+                        "-list",
+                    ],
+                )
+            }
+            "jest" | "vitest" => {
+                has_option(after, &["--coverage", "--coverage.enabled", "--verbose", "--listTests"])
+                    || option_values(after, &["--reporter", "--reporters"]).contains(&"verbose")
+            }
             "mvn" | "mvnw" => after.iter().any(|a| matches!(*a, "-X" | "-e" | "--debug" | "--errors")),
             "gradle" | "gradlew" => after.iter().any(|a| {
                 matches!(
@@ -1498,7 +1537,20 @@ fn purpose_of(p: &Parsed) -> Purpose {
 
 /// Read the purpose of a command line; see [`Purpose`] and [`normalise`].
 pub fn purpose(command: &str) -> Purpose {
-    parse(command).map_or(Purpose::Other, |p| purpose_of(&p))
+    match parse(command) {
+        Some(p) => purpose_of(&p),
+        None if names_raw(command) => Purpose::Raw,
+        None => Purpose::Other,
+    }
+}
+
+/// Whether all that `command` prints is what files hold, none of them a lock file.
+pub(crate) fn only_reads(command: &str) -> bool {
+    let is_read = |s: &Statement| match &s.purpose {
+        Purpose::ReadWhole { path, .. } | Purpose::ReadRange { path, .. } => !is_lockfile(path),
+        _ => !s.reads.is_empty() && !s.reads.iter().any(|path| is_lockfile(path)),
+    };
+    statements(command).is_some_and(|all| !all.is_empty() && all.iter().all(is_read))
 }
 
 // ---------------------------------------------------------------------------
@@ -1575,6 +1627,78 @@ pub fn statements(command: &str) -> Option<Vec<Statement>> {
             dirs: dirs.clone(),
             reads,
         });
+    }
+    Some(out)
+}
+
+/// Shell words that start more than one simple command: a loop, a test, a
+/// function, a group.
+const RESERVED: [&str; 20] = [
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "select",
+    "function", "time", "coproc", "{", "}", "!",
+];
+
+/// One simple command of a line and where it stands, as [`pieces`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    /// Where its program's word starts, as a byte offset into the line. The
+    /// `NAME=value` words before it are not part of it.
+    pub at: usize,
+    /// The program and its arguments as the program receives them. Those with
+    /// a variable or a pattern in them stand here as written.
+    pub words: Vec<String>,
+    /// The program's name is written plainly: no variable, pattern or quote in it.
+    pub plain_program: bool,
+    /// The `NAME=value` words before the program, as written.
+    pub env: Vec<String>,
+    /// It is part of a pipe, on either side of the `|`.
+    pub piped: bool,
+    /// Its redirections: `2>&1`, `2>/dev/null` or `>/dev/null`.
+    pub redirects: Vec<&'static str>,
+}
+
+/// The simple commands of a line joined by `&&`, `||`, `;`, line breaks and
+/// `|`, each with its place in the line. `None` when the line holds more than
+/// that: a substitution, a here-document, a redirection to a file, a job in
+/// the background, a loop, a test, a group, or a quote left open.
+pub fn pieces(command: &str) -> Option<Vec<Piece>> {
+    let (toks, complex) = lex(command)?;
+    if complex {
+        return None;
+    }
+    // Character positions to byte offsets.
+    let bytes: Vec<usize> = command.char_indices().map(|(b, _)| b).collect();
+    let mut out = Vec::new();
+    for statement in toks.split(|t| matches!(t, Sh::Op(Op::And | Op::Or | Op::Semi))) {
+        let stages: Vec<&[Sh]> = statement.split(|t| matches!(t, Sh::Op(Op::Pipe))).collect();
+        for stage in &stages {
+            let words: Vec<&Word> = stage
+                .iter()
+                .filter_map(|t| match t {
+                    Sh::Word(w) => Some(w),
+                    Sh::Op(_) => None,
+                })
+                .collect();
+            let env = words.iter().take_while(|w| is_assignment(w)).count();
+            let Some(program) = words.get(env) else { continue };
+            if RESERVED.contains(&program.raw.as_str()) || words[0].raw.starts_with("[[") {
+                return None;
+            }
+            out.push(Piece {
+                at: *bytes.get(program.at)?,
+                words: words[env..].iter().map(|w| w.value.clone()).collect(),
+                plain_program: !program.glob && !program.expands && program.raw == program.value,
+                env: words[..env].iter().map(|w| w.raw.clone()).collect(),
+                piped: stages.len() > 1,
+                redirects: stage
+                    .iter()
+                    .filter_map(|t| match t {
+                        Sh::Op(Op::Redirect(r)) => Some(*r),
+                        _ => None,
+                    })
+                    .collect(),
+            });
+        }
     }
     Some(out)
 }
@@ -2050,15 +2174,20 @@ fn is_line_break(c: char) -> bool {
 /// whitespace or a comment): where a statement may end without a `;`.
 fn tokens_lines(script: &str, code: &mut String) -> Option<(Vec<Tok>, Vec<bool>)> {
     let s: Vec<char> = script.chars().collect();
+    tokens_places(&s, code).map(|(toks, lines, _)| (toks, lines))
+}
+
+/// Tokens, whether a line break comes before each, and where each stands.
+type Placed = (Vec<Tok>, Vec<bool>, Vec<Range<usize>>);
+
+fn tokens_places(s: &[char], code: &mut String) -> Option<Placed> {
     let mut out: Vec<Tok> = Vec::new();
     let mut lines: Vec<bool> = Vec::new();
+    let mut places: Vec<Range<usize>> = Vec::new();
     let mut line_break = false;
     let mut i = 0;
     while i < s.len() {
-        if out.len() > lines.len() {
-            lines.push(line_break);
-            line_break = false;
-        }
+        let from = i;
         let c = s[i];
         i += 1;
         if c.is_whitespace() {
@@ -2084,14 +2213,14 @@ fn tokens_lines(script: &str, code: &mut String) -> Option<(Vec<Tok>, Vec<bool>)
                     Some(Tok::Str(_) | Tok::Other) => false,
                 };
                 if regex_here {
-                    regex(&s, &mut i)?;
+                    regex(s, &mut i)?;
                     out.push(Tok::Other);
                 } else {
                     out.push(Tok::Punct("/".into()));
                 }
             }
-            '\'' | '"' => out.push(Tok::Str(Some(quoted(&s, &mut i, c)?))),
-            '`' => out.push(Tok::Str(template(&s, &mut i, code, 0)?)),
+            '\'' | '"' => out.push(Tok::Str(Some(quoted(s, &mut i, c)?))),
+            '`' => out.push(Tok::Str(template(s, &mut i, code, 0)?)),
             c if c.is_ascii_digit() || (c == '.' && s.get(i).is_some_and(char::is_ascii_digit)) => {
                 while i < s.len() && (is_ident_char(s[i]) || s[i] == '.') {
                     i += 1;
@@ -2119,11 +2248,13 @@ fn tokens_lines(script: &str, code: &mut String) -> Option<(Vec<Tok>, Vec<bool>)
             }
             c => out.push(Tok::Punct(c.to_string())),
         }
+        if out.len() > lines.len() {
+            lines.push(line_break);
+            places.push(from..i);
+            line_break = false;
+        }
     }
-    if out.len() > lines.len() {
-        lines.push(line_break);
-    }
-    Some((out, lines))
+    Some((out, lines, places))
 }
 
 fn punct(t: Option<&Tok>, p: &str) -> bool {
@@ -2670,6 +2801,244 @@ fn several_commands(script: &str) -> Option<(Vec<ScriptCommand>, Vec<usize>)> {
     Some((calls.into_iter().map(|c| c.cmd).collect(), order))
 }
 
+/// The code of each `${}` of a template literal, given with its backticks.
+fn expressions(template: &[char]) -> Option<Vec<Vec<char>>> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < template.len() {
+        match template[i] {
+            '\\' => i += 2,
+            '$' if template.get(i + 1) == Some(&'{') => {
+                i += 2;
+                let from = i;
+                skip_expression(template, &mut i, &mut String::new(), 0)?;
+                out.push(template[from..i - 1].to_vec());
+            }
+            _ => i += 1,
+        }
+    }
+    Some(out)
+}
+
+/// The tokens of a script with the code of its templates in their place:
+/// `` `a ${x}` `` reads as `("" + (x))`.
+fn tokens_inline(s: &[char], depth: usize) -> Option<Vec<Tok>> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return None;
+    }
+    let (toks, _, places) = tokens_places(s, &mut String::new())?;
+    let mark = |p: &str| Tok::Punct(p.to_string());
+    let mut out = Vec::with_capacity(toks.len());
+    for (tok, place) in toks.into_iter().zip(places) {
+        if tok != Tok::Str(None) {
+            out.push(tok);
+            continue;
+        }
+        out.extend([mark("("), Tok::Str(Some(String::new()))]);
+        for code in expressions(&s[place])? {
+            out.extend([mark("+"), mark("(")]);
+            out.extend(tokens_inline(&code, depth + 1)?);
+            out.push(mark(")"));
+        }
+        out.push(mark(")"));
+    }
+    Some(out)
+}
+
+/// A script's tokens with, for each, the bracket it is in, and for each
+/// bracket the one that belongs to it.
+struct Nested {
+    toks: Vec<Tok>,
+    inside: Vec<Option<usize>>,
+    partner: Vec<Option<usize>>,
+}
+
+impl Nested {
+    fn new(script: &str) -> Option<Nested> {
+        let s: Vec<char> = script.chars().collect();
+        let toks = tokens_inline(&s, 0)?;
+        let (_, opener) = brackets(&toks)?;
+        let mut partner = opener.clone();
+        let mut inside = Vec::with_capacity(toks.len());
+        let mut open: Vec<usize> = Vec::new();
+        for (k, of) in opener.iter().enumerate() {
+            if let Some(of) = of {
+                partner[*of] = Some(k);
+                open.pop();
+            }
+            inside.push(open.last().copied());
+            if matches!(&toks[k], Tok::Punct(p) if matches!(p.as_str(), "(" | "[" | "{")) {
+                open.push(k);
+            }
+        }
+        Some(Nested { toks, inside, partner })
+    }
+
+    fn punct(&self, k: usize) -> &str {
+        match self.toks.get(k) {
+            Some(Tok::Punct(p)) => p,
+            _ => "",
+        }
+    }
+
+    fn word(&self, k: usize) -> &str {
+        match self.toks.get(k) {
+            Some(Tok::Ident(w)) => w,
+            _ => "",
+        }
+    }
+
+    /// The token before `k`; before the first one an index no token has.
+    fn before(k: usize) -> usize {
+        k.wrapping_sub(1)
+    }
+
+    /// `k` is the name after a `.`.
+    fn is_member(&self, k: usize) -> bool {
+        matches!(self.punct(Self::before(k)), "." | "?.")
+    }
+
+    /// Where the expression starts whose member the token at `k` names:
+    /// `rs` of `rs[0].value.output`, the `(` of `(await run()).output`.
+    fn start_of(&self, mut k: usize) -> Option<usize> {
+        while self.is_member(k) {
+            k = k.checked_sub(2)?;
+            while matches!(self.punct(k), ")" | "]") {
+                let open = self.partner[k]?;
+                let callee = Self::before(open);
+                let has_one = !self.word(callee).is_empty() || matches!(self.punct(callee), ")" | "]");
+                if !has_one {
+                    return Some(open);
+                }
+                k = callee;
+            }
+            if self.word(k).is_empty() {
+                return None;
+            }
+        }
+        Some(k)
+    }
+
+    /// The value of the expression at `from..to` is only ever printed.
+    fn is_printed(&self, mut from: usize, mut to: usize) -> bool {
+        loop {
+            // Blanks cut from its ends, or text put between several.
+            while matches!(self.punct(to), "." | "?.")
+                && matches!(self.word(to + 1), "trim" | "trimEnd" | "trimStart" | "join")
+                && self.punct(to + 2) == "("
+            {
+                let Some(close) = self.partner[to + 2] else {
+                    return false;
+                };
+                to = close + 1;
+            }
+            let Some(open) = self.inside[from] else {
+                return false;
+            };
+            let Some(close) = self.partner[open] else {
+                return false;
+            };
+            if !self.is_joined(from, to, open, close) {
+                return false;
+            }
+            // What the bracket around it makes of it.
+            let callee = Self::before(open);
+            from = match (self.punct(open), self.word(callee)) {
+                ("(", "text") if !self.is_member(callee) => return true,
+                ("(", "String") if !self.is_member(callee) => callee,
+                ("(", "stringify") => match self.start_of(callee) {
+                    Some(start) => start,
+                    None => return false,
+                },
+                ("(", "") if !matches!(self.punct(callee), ")" | "]" | "}") => open,
+                ("[" | "{", _) => open,
+                _ => return false,
+            };
+            to = close + 1;
+        }
+    }
+
+    /// Between the brackets at `open` and `close`, the expression at `from..to`
+    /// is joined with other text, or is one of two values: it is not compared,
+    /// and it is not what a `? :` decides on.
+    fn is_joined(&self, from: usize, to: usize, open: usize, close: usize) -> bool {
+        let here = |k: &usize| self.inside[*k] == Some(open);
+        let last = self.punct(Self::before(from));
+        if !matches!(last, "(" | "[" | "," | "+" | ":" | "|" | "?") {
+            return false;
+        }
+        // To its right, up to the next argument: `+ x`, `|| x`, `?? x`, `: x`.
+        let mut k = to;
+        while k < close && self.punct(k) != "," {
+            match self.punct(k) {
+                "" | "+" | ":" | "." | "?." => {}
+                "|" | "?" if self.punct(k) == self.punct(k + 1) => k += 1,
+                "(" | "[" | "{" => k = self.partner[k].unwrap_or(k),
+                _ => return false,
+            }
+            k += 1;
+        }
+        let next = self.punct(to);
+        if to < close && !matches!(next, "," | "+" | ":" | "|" | "?") {
+            return false;
+        }
+        // To its left, back to where its argument or its half of a `? :` starts.
+        (open + 1..from)
+            .rev()
+            .filter(here)
+            .map(|k| self.punct(k))
+            .take_while(|p| !matches!(*p, "," | "?" | ":"))
+            .all(|p| !matches!(p, "=" | "=>" | "<" | ">" | "!" | "&" | "-" | "*" | "/" | "%" | ";"))
+    }
+}
+
+/// Whether a code-mode script does nothing with what its commands print but
+/// print it: every `output` goes into a `text(...)`, alone, in a template or
+/// joined with other text. Such a script works the same when an output is
+/// shorter. One that splits an output, compares it, keeps it for another
+/// script or hands it to a function of its own is not one, and neither is a
+/// script that this reader does not follow.
+pub fn script_prints_only(script: &str) -> bool {
+    let Some(script) = Nested::new(script) else {
+        return false;
+    };
+    let toks = &script.toks;
+    if hidden(toks, &["tools", "exec_command", "text", "output", "stringify"]) {
+        return false;
+    }
+    (0..toks.len()).all(|k| match script.word(k) {
+        // Other ways to an output, or a place where another script finds it.
+        "Object" | "Reflect" | "Proxy" | "globalThis" | "store" | "with" => script.is_member(k),
+        "text" if !script.is_member(k) => {
+            // Called, or handed on to be called: not a name of the script's own.
+            let last = script.punct(Nested::before(k));
+            match script.punct(k + 1) {
+                "(" => script.word(Nested::before(k)) != "function",
+                ")" => last == "(",
+                // The key of an argument: `{key: "a", text: "b"}`.
+                ":" => matches!(last, "{" | ","),
+                _ => false,
+            }
+        }
+        "stringify" => {
+            let start = script.start_of(k).filter(|_| script.punct(k + 1) == "(");
+            let end = script.partner.get(k + 1).copied().flatten();
+            start
+                .zip(end)
+                .is_some_and(|(from, close)| script.is_printed(from, close + 1))
+        }
+        "output" if script.is_member(k) => script.start_of(k).is_some_and(|from| script.is_printed(from, k + 1)),
+        "output" => {
+            // `const { output } = ...`: a name whose other uses are looked at too.
+            let named = matches!(script.punct(Nested::before(k)), "{" | ",")
+                && matches!(script.punct(k + 1), "," | "}")
+                && script.inside[k].is_some_and(|open| script.punct(open) == "{");
+            named || script.is_printed(k, k + 1)
+        }
+        _ => true,
+    })
+}
+
 /// True when a code-mode script may change files: it mentions `apply_patch`,
 /// calls any tool other than `exec_command` (or reaches tools in a way this
 /// reader does not follow), runs a command that is not a literal, or runs a
@@ -2710,6 +3079,105 @@ pub fn script_edits(script: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_that_only_prints_its_outputs() {
+        for script in [
+            "const r = await tools.exec_command({cmd: 'ls'}); text(r.output);",
+            "text((await tools.exec_command({cmd: 'ls'})).output)",
+            "const cmds = ['ls', 'pwd'];\nfor (const cmd of cmds) {\n  const r = await tools.exec_command({cmd, workdir: '/r'});\n  text(`== ${cmd}\\n${r.output}\\nexit=${r.exit_code}`);\n}",
+            "const rs = await Promise.all(cmds.map(cmd => tools.exec_command({cmd}))); rs.forEach((r, i) => text(`${i}: ${r.output}`));",
+            "for (const [name, cmd] of [['a', 'ls'], ['b', 'pwd']]) { const r = await tools.exec_command({cmd}); text(name + '\\n' + r.output.trimEnd()); }",
+            "let r = await tools.exec_command({cmd: 'cargo test'}); while (r.session_id) { r = await tools.write_stdin({session_id: r.session_id, chars: ''}); } text(r.output);",
+            "const r = await tools.exec_command({cmd: 'ls'}); if (r.exit_code !== 0) text('failed'); text(r.output || '(empty)');",
+            "text(await tools.exec_command({cmd: 'ls'}));",
+            "text(JSON.stringify(await tools.exec_command({cmd: 'ls'}), null, 2));",
+            "const { output, exit_code } = await tools.exec_command({cmd: 'ls'}); text(output ?? ''); text(String(exit_code));",
+            "for (const r of await Promise.allSettled(jobs)) text(r.status === 'fulfilled' ? r.value.output : String(r.reason));",
+            "text([a.output, b.output].join('\\n---\\n'));",
+            "text(`${rs[0].output}${`nested ${rs[1].output}`}`);",
+            "(await Promise.all(jobs)).forEach(text);",
+            "// nothing printed\nawait tools.exec_command({cmd: 'ls'});",
+            "const [r] = await Promise.all([tools.exec_command({cmd: 'ls'}), tools.remember({key: 'a', text: 'b'})]); text(r.output);",
+        ] {
+            assert!(script_prints_only(script), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_script_that_looks_into_an_output_is_told_apart() {
+        for script in [
+            "const r = await tools.exec_command({cmd: 'ls'}); text(r.output.split('\\n')[0]);",
+            "text(r.output.slice(0, 4000));",
+            "text(r.output.length);",
+            "text(`${r.output.length} characters`);",
+            "const data = JSON.parse(r.output); text(data.name);",
+            "if (r.output.includes('x')) text('found');",
+            "if (r.output) text('some');",
+            "text(r.output ? 'some' : 'none');",
+            "text(r.output || other ? 'some' : 'none');",
+            "text(r.output === '' ? 'none' : 'some');",
+            "text('' + r.output === 'a');",
+            "text(expected === '' + r.output);",
+            "const out = r.output; text(out);",
+            "let all = ''; all += r.output; text(all.slice(0, 10));",
+            "const lines = rs.map(r => r.output); text(lines[0]);",
+            "text(clean(r.output));",
+            "text(rs.map(r => r.output).filter(Boolean).join(''));",
+            "const run = async c => (await tools.exec_command({cmd: c})).output; text((await run('ls')).split('/')[0]);",
+            "const s = JSON.stringify(r); text(s.slice(0, 50));",
+            "const s = `${r.output}`; if (s === 'a') text('b');",
+            "store('r', r); text('kept');",
+            "const { output: o } = r; text(o.length);",
+            "text(r['output'].length);",
+            "text(Object.values(r)[0].length);",
+            "await tools.apply_patch(r.output);",
+            "const text = (s) => s.length; text(r.output);",
+            "function text(s) { return s.length } text(r.output);",
+            "text(r.\\u006futput.length);",
+            "text(r.output",
+            "for (const line of r.output) text(line);",
+            "return r.output;",
+            "",
+        ] {
+            assert!(!script_prints_only(script) || script.is_empty(), "{script}");
+        }
+    }
+
+    #[test]
+    fn the_commands_of_a_line_have_their_place() {
+        let line = "cd 'a b' && FOO=1 cargo test 2>&1 | tail -5; ls -la 2>/dev/null";
+        let found = pieces(line).unwrap();
+        let words: Vec<&str> = found
+            .iter()
+            .map(|p| line[p.at..].split(' ').next().unwrap_or(""))
+            .collect();
+        assert_eq!(words, ["cd", "cargo", "tail", "ls"]);
+        assert_eq!(found[0].words, ["cd", "a b"]);
+        assert_eq!(found[1].env, ["FOO=1"]);
+        let piped: Vec<bool> = found.iter().map(|p| p.piped).collect();
+        assert_eq!(piped, [false, true, true, false]);
+        assert_eq!(found[1].redirects, ["2>&1"]);
+        assert_eq!(found[3].redirects, ["2>/dev/null"]);
+        // The place is in bytes, also after letters of several.
+        let line = "echo 'é—日本' && ls -la";
+        assert_eq!(&line[pieces(line).unwrap()[1].at..], "ls -la");
+        // A program that only the shell can name.
+        assert!(!pieces("$CC -v").unwrap()[0].plain_program);
+        assert!(!pieces("'ls' -l").unwrap()[0].plain_program);
+        for line in [
+            "if true; then ls; fi",
+            "for f in *; do cat $f; done",
+            "ls &",
+            "ls > out.txt",
+            "cat <<E\nx\nE",
+            "echo $(ls)",
+            "[[ -f x ]] && ls",
+            "echo 'open",
+        ] {
+            assert_eq!(pieces(line), None, "{line}");
+        }
+    }
 
     fn read_range(path: &str, start: usize, end: usize) -> Purpose {
         range(path.to_string(), start, end, false)
@@ -3216,12 +3684,41 @@ mod tests {
             ("pytest -s", "pytest"),
             ("pytest -xvs tests", "pytest"),
             ("pytest --capture=no", "pytest"),
+            // Asked for: what was skipped and why, coverage, times, variables.
+            ("pytest -rs", "pytest"),
+            ("pytest -qra tests", "pytest"),
+            ("pytest -r sx", "pytest"),
+            ("pytest -l", "pytest"),
+            ("pytest --cov=shop --cov-report=term-missing", "pytest"),
+            ("python -m pytest --cov-report term", "pytest"),
+            ("pytest --durations=10 -v", "pytest"),
+            ("pytest --collect-only -q", "pytest"),
+            ("go test -bench=. ./...", "go"),
+            ("go test -run x -bench . -benchmem", "go"),
+            ("go test -cover ./...", "go"),
+            ("go test --coverprofile=c.out ./...", "go"),
+            ("npx jest --coverage", "jest"),
+            ("npx jest --verbose src", "jest"),
+            ("npx vitest run --coverage.enabled=true", "vitest"),
+            ("npx vitest run --reporter=verbose", "vitest"),
             ("mvn -X test", "mvn"),
             ("./gradlew test --info", "gradlew"),
         ] {
             assert_eq!(purpose(command), check(tool, true), "{command}");
         }
-        assert_eq!(purpose("pytest -rs"), check("pytest", false), "-r takes the s");
+        for (command, tool) in [
+            ("pytest -rfE", "pytest"),
+            ("pytest -k slow -q", "pytest"),
+            ("pytest -kslow", "pytest"),
+            ("pytest -x --tb=short tests/cov", "pytest"),
+            ("pytest --color=no", "pytest"),
+            ("go test -v -run TestCover ./...", "go"),
+            ("go test -race -count=1 ./...", "go"),
+            ("npx jest --runInBand", "jest"),
+            ("npx vitest run --reporter=dot", "vitest"),
+        ] {
+            assert_eq!(purpose(command), check(tool, false), "{command}");
+        }
     }
 
     #[test]
@@ -3383,8 +3880,26 @@ mod tests {
             "LGE_RAW=1 cargo test 2>&1 | tail -n 200; echo done",
             "cargo build; LGE_RAW=1 cargo test",
             "cargo build && env LGE_RAW=1 cargo test",
+            "for d in shop web; do ARGUS_RAW=1 pytest -v $d; done",
+            "if [ -d shop ]; then ARGUS_RAW=1 pytest -v; fi",
+            "while ! ARGUS_RAW=1 pytest -v; do sleep 1; done",
+            "{ ARGUS_RAW=1 pytest -v; }",
+            "( ARGUS_RAW=1 pytest -v )",
+            "time ARGUS_RAW=1 pytest -v",
+            "! ARGUS_RAW=1 pytest -v",
+            "yes | ARGUS_RAW=1 pytest -v",
+            "for d in shop web; do bash -lc 'ARGUS_RAW=1 pytest -v'; done",
+            "docker exec web bash -lc \"ARGUS_RAW=1 pytest -v\"",
+            "timeout 900 env ARGUS_RAW=1 pytest -v",
+            // A quote is left open: nothing else of it is read.
+            "ARGUS_RAW=1 pytest -v -k 'it",
+            // It only speaks of them, and is sent whole for it.
+            "rg -n 'ARGUS_RAW=1' docs",
         ] {
             assert_eq!(purpose(command), Purpose::Raw, "{command}");
+        }
+        for command in ["rg -n ARGUS_RAW docs", "ARGUS_RAW=0 pytest -v"] {
+            assert_ne!(purpose(command), Purpose::Raw, "{command}");
         }
         assert_eq!(purpose("cargo fmt --check; cargo test"), Purpose::Other);
 

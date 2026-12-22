@@ -1,7 +1,7 @@
 //! tsc: `file(line,col): error TS2322: message` when piped, and
 //! `file:line:col - error TS2322: message` followed by the source line with `--pretty`.
 
-use super::{closing_state, number, pattern, Parsed};
+use super::{closing_state, mark, number, pattern, Parsed};
 use crate::format::{clip_lines, failure};
 use crate::Failure;
 
@@ -11,6 +11,7 @@ pattern!(PRETTY, r"^(\S.*?):(\d+):(\d+) - (error|warning) (TS\d+): (.*)$");
 pattern!(GLOBAL, r"^error (TS\d+): (.*)$");
 pattern!(FOUND, r"^Found (\d+) errors?\b");
 // Under a diagnostic: indented elaboration and related locations, or the numbered source line.
+// Only `--pretty` has empty lines between these, one at a time.
 pattern!(DETAIL, r"^(?:\s+\S|\d+\s)");
 // The table of files tsc prints after `Found N errors in M files.`
 pattern!(TABLE_HEAD, r"^\s*Errors\s+Files\s*$");
@@ -22,6 +23,7 @@ struct Open {
     code: String,
     message: String,
     detail: Vec<String>,
+    pretty: bool,
 }
 
 impl Open {
@@ -40,9 +42,17 @@ pub(crate) fn parse(text: &str) -> Parsed {
     let mut parsed = Parsed::default();
     let mut open: Option<Open> = None;
     let mut found: Option<(String, Option<usize>)> = None;
-    for line in text.lines() {
-        let located = PLAIN.captures(line).or_else(|| PRETTY.captures(line));
-        if let Some(c) = located {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut read = vec![false; lines.len()];
+    mark(
+        &mut read,
+        &lines,
+        &[&PLAIN, &PRETTY, &GLOBAL, &FOUND, &TABLE_HEAD, &TABLE_ROW],
+    );
+    for (at, line) in lines.iter().copied().enumerate() {
+        let plain = PLAIN.captures(line);
+        let pretty = plain.is_none();
+        if let Some(c) = plain.or_else(|| PRETTY.captures(line)) {
             parsed.failures.extend(open.take().map(Open::close));
             open = Some(Open {
                 file: c[1].to_string(),
@@ -50,6 +60,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 code: c[5].to_string(),
                 message: c[6].to_string(),
                 detail: Vec::new(),
+                pretty,
             });
         } else if let Some(c) = GLOBAL.captures(line) {
             parsed.failures.extend(open.take().map(Open::close));
@@ -59,6 +70,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 code: c[1].to_string(),
                 message: c[2].to_string(),
                 detail: Vec::new(),
+                pretty: false,
             });
         } else if let Some(c) = FOUND.captures(line) {
             // The table of files after this line repeats what the diagnostics said.
@@ -67,12 +79,15 @@ pub(crate) fn parse(text: &str) -> Parsed {
         } else if DETAIL.is_match(line) {
             if let Some(o) = open.as_mut() {
                 o.detail.push(line.to_string());
+                read[at] = true;
             }
-        } else if !line.trim().is_empty() {
-            parsed.failures.extend(open.take().map(Open::close));
+        } else {
+            let goes_on = |o: &mut Open| o.pretty && line.trim().is_empty() && !lines[at - 1].trim().is_empty();
+            parsed.failures.extend(open.take_if(|o| !goes_on(o)).map(Open::close));
         }
     }
     parsed.failures.extend(open.take().map(Open::close));
+    parsed.read = read;
     // `Found N errors` is also how ruff and mypy close: it is tsc's only next to tsc's errors.
     parsed.recognised = !parsed.failures.is_empty();
     if let Some((summary, reported)) = found.filter(|_| parsed.recognised) {
@@ -170,6 +185,22 @@ mod tests {
     fn a_path_with_parentheses() {
         let parsed = parse("app/(shop)/page.tsx(3,5): error TS2304: Cannot find name 'x'.\n");
         assert_eq!(located(&parsed.failures), [("app/(shop)/page.tsx", Some(3), "TS2304")]);
+    }
+
+    #[test]
+    fn what_the_next_tool_prints_does_not_join_the_last_error() {
+        for error in [
+            "src/a.ts(1,1): error TS2322: Type 'X' is not assignable to type 'Y'.\n  Property 'id' is missing.\n",
+            "src/a.ts:1:1 - error TS2322: Type 'X' is not assignable to type 'Y'.\n  Property 'id' is missing.\n\n1 a();\n  ~\n",
+        ] {
+            let raw = format!("{error}\n\n  shop\n    1) adds up the total\n\n  1 failing\n");
+            let parsed = parse(&raw);
+            assert_eq!(parsed.failures.len(), 1);
+            assert!(parsed.failures[0].excerpt.contains("'id' is missing"), "{raw}");
+            assert!(!parsed.failures[0].excerpt.contains("shop"), "{raw}");
+            let read = raw.lines().zip(&parsed.read).filter(|(_, read)| **read);
+            assert!(read.into_iter().all(|(line, _)| !line.contains("adds up")), "{raw}");
+        }
     }
 
     #[test]

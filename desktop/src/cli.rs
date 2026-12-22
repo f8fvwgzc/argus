@@ -96,7 +96,22 @@ wire! {
         pub error: Option<String>,
     }
 
-    /// `argus codex status|connect|disconnect --json`.
+    /// Whether what Codex's commands print is shortened before Codex reads it.
+    pub struct WrapStatus {
+        /// Argus's hook is in Codex's hooks.json.
+        pub on: bool,
+        /// The person has trusted it in Codex, so Codex runs it.
+        pub trusted: bool,
+        /// Why commands stay as they are although the hook is there, or would be, in plain words.
+        pub blocked: Option<String>,
+        /// What the person still has to do in Codex, in plain words.
+        pub todo: Option<String>,
+        /// Other hooks of the person's that see or change commands, and what that means for them.
+        pub beside: Option<String>,
+        pub file: String,
+    }
+
+    /// `argus codex status|connect|disconnect|wrap --json`.
     pub struct CodexStatus {
         pub ok: bool,
         pub config: String,
@@ -123,6 +138,11 @@ wire! {
         /// The company's list of approved MCP servers leaves out the graph tools, or approves
         /// them only as another server, in plain words.
         pub mcp_blocked: Option<String>,
+        /// `None` from a CLI before 0.4.0, which cannot shorten what commands print.
+        pub wrap: Option<WrapStatus>,
+        /// What the person has to look after since the change that this answers: why Argus's hook
+        /// stays, or hooks of theirs that Codex wants to have trusted again.
+        pub warning: Option<String>,
         pub error: Option<String>,
     }
 

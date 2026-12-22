@@ -14,6 +14,7 @@
 //!   repeat a rewrite (the packs and notes Argus added among them, which are its
 //!   own text; a working map in it may name the last two test commands).
 
+use crate::codex_limit::CodexLimit;
 use crate::nearby;
 use crate::notes::behind::{same_in_words, tables_in_words, BehindCounts, Kind, Outcomes, Told};
 use crate::notes::beside::Beside;
@@ -29,6 +30,7 @@ use crate::rules::{
 use crate::session::{
     shared_start, CauseCount, Graph, Ledger, Options, PrefixStats, ProfileNotes, Saved, SentItems, Session,
 };
+use crate::wrapped;
 use anyhow::{anyhow, bail, Context, Result};
 use argus_core::{content_hash, outcome, stable_id, Level, UsageRecord};
 use argus_retrieve::{unix_now, IndexOptions};
@@ -792,6 +794,8 @@ struct MonitorJson {
     unread_script_outputs: u64,
     unread_script_tokens: u64,
     output_tokens_seen: u64,
+    /// What `argus wrap` had shortened before Codex got it.
+    wrapped: wrapped::Counts,
     /// Typed messages with a strong starting point declined for the limit of
     /// packs, and those a limit on live packs only would have let through.
     packs_at_limit: u64,
@@ -1087,6 +1091,7 @@ impl Conv {
             unread_script_outputs: base.unread_script_outputs + saved.unread_script_outputs as u64,
             unread_script_tokens: base.unread_script_tokens + saved.unread_script_tokens,
             output_tokens_seen: base.output_tokens_seen + saved.output_tokens_seen,
+            wrapped: base.wrapped.plus(&saved.wrapped),
             packs_at_limit: base.packs_at_limit + saved.contexts_at_limit as u64,
             packs_at_limit_live_would_add: base.packs_at_limit_live_would_add
                 + saved.contexts_at_limit_live_would_add as u64,
@@ -1209,6 +1214,8 @@ pub struct Daemon {
     mcp_folders: Mutex<HashMap<String, PathBuf>>,
     /// The newest graph tool calls: tool, seconds, outcome. For the status page.
     mcp_calls: Mutex<VecDeque<Value>>,
+    /// Where Codex cuts an output, by its settings and its list of models.
+    codex_limit: CodexLimit,
     /// The prompt templates, read again from `<data dir>/prompts` at most
     /// every [`TEMPLATES_FRESH`].
     templates: Mutex<Option<(Instant, Arc<crate::enhance::Templates>)>>,
@@ -2091,6 +2098,7 @@ impl Daemon {
             last_cwd: Mutex::new(None),
             mcp_folders: Mutex::new(HashMap::new()),
             mcp_calls: Mutex::new(VecDeque::new()),
+            codex_limit: CodexLimit::default(),
             templates: Mutex::new(None),
             prompts: Mutex::new(std::collections::VecDeque::new()),
             tools: Mutex::new(BTreeMap::new()),
@@ -2852,6 +2860,9 @@ impl Daemon {
         let has_history = seen.has_history;
         let board_run = seen.board_run;
         let model = seen.model.clone();
+        options.codex_limit = self
+            .codex_limit
+            .of(&self.codex_home(), model.as_deref().unwrap_or_default());
         let seen;
         let mut new_changes;
         let cause;
@@ -4468,6 +4479,7 @@ impl Daemon {
             saved.note_tokens += s.note_tokens;
             saved.typed_messages += s.typed_messages;
             saved.prompt_tokens += s.prompt_tokens;
+            saved.wrapped = saved.wrapped.plus(&s.wrapped);
         }
         // Packs a conversation added, from its ledger as well: a session of
         // v0.0.2 had no pack counts, and a pack restored after a restart is
@@ -4664,6 +4676,10 @@ impl Daemon {
         let (removed, added): (i64, i64) = counted
             .iter()
             .fold((0, 0), |(a, b), r| (a + r.removed_tokens_sent, b + r.added_tokens_sent));
+        // No rule changes a request that is held out, but `argus wrap` works in every
+        // conversation: what those came without is all of its doing, and was kept out too.
+        let held_out = records.iter().filter(|r| r.mode == "proxy-holdout");
+        let removed = removed + held_out.map(|r| r.removed_tokens_sent).sum::<i64>();
         // The tokens of packs sent, over the same sessions as the counts: of
         // them, those of sessions whose packs no count covers (no
         // `packs_added` in their raw monitor JSON and no pack in their ledger:
@@ -4697,6 +4713,7 @@ impl Daemon {
         let mut would_add = 0u64;
         let (mut at_limit, mut at_limit_live, mut no_graph) = (0u64, 0u64, 0u64);
         let (mut unread_outputs, mut unread_tokens, mut tokens_seen) = (0u64, 0u64, 0u64);
+        let mut wrapped = wrapped::Counts::default();
         let mut profile_notes = ProfileNotes::default();
         let mut behind = BehindCounts::default();
         let (mut of_tables, mut of_functions) = (Outcomes::default(), Outcomes::default());
@@ -4706,6 +4723,7 @@ impl Daemon {
                 unread_outputs += m.unread_script_outputs;
                 unread_tokens += m.unread_script_tokens;
                 tokens_seen += m.output_tokens_seen;
+                wrapped = wrapped.plus(&m.wrapped);
                 profile_notes.add(&m.profile_notes);
                 behind.add(&m.behind);
                 of_tables.add(&m.told, Kind::Tables);
@@ -4795,6 +4813,8 @@ impl Daemon {
                 "outputs": unread_outputs, "tokens": unread_tokens, "tool_output_tokens": tokens_seen,
                 "share": (tokens_seen > 0).then(|| unread_tokens as f64 / tokens_seen as f64),
             },
+            // What `argus wrap` had shortened before Codex got it, over the same sessions.
+            "wrapped": wrapped,
             // What recorded profiles said to messages about speed, over the same sessions.
             "profile_notes": profile_notes,
             // What was said, or would have been, behind an edit that added a

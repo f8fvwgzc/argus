@@ -480,6 +480,7 @@ success, 1 on failure (the JSON then has `"ok": false, "error": "…"`).
 | `argus ask "<question>" [--target ID] [--repo DIR]` | the answer of `POST ask` (section 4). `"answered": false` is an answer, not a failure: exit code 0 |
 | `argus codex status` | `{"ok":true,"config":"/abs/config.toml","connected":bool,"base_url":"…"|null,"other_url":"…"|null,"mcp":bool,"backup":"/abs"|null,"lines":["# Model requests go through the local Argus proxy. Remove this line to stop.","openai_base_url = \"http://127.0.0.1:8787/v1\""]}` |
 | `argus codex connect [--port N] [--force]` / `disconnect` | status shape after the action. Uses `toml_edit`, atomic write, mode 600, one-time backup `config.toml.before-argus` (an existing `.before-lge` is kept) and one more (`config.toml.before-argus-2`, …) when `--force` replaces an address that is in no backup, recognises the old lge marker, `codex mcp add local_graph --url …/mcp` (the MCP key `local_graph` and tool names never change) |
+| `argus codex wrap on` / `off` | status shape after the action, plus `"message"`. In every answer of `argus codex`: `"wrap":{"on":bool,"trusted":bool,"blocked":"why it has no effect","todo":"what is left to the person","beside":"other hooks around commands","file":"/abs/hooks.json"}`; `blocked`, `todo` and `beside` are missing when there is nothing to say, and `wrap` with a CLI before 0.4.0. `"warning"`: what the change left to look after |
 | `argus update check` | `{"ok":true,"current":"0.1.0","latest":"0.1.1"|null,"available":bool,"url":"release page","method":"download"|"source"|"none","source_dir":"/abs"|null}` |
 | `argus update apply` | `{"ok":bool,"from":"0.1.0","to":"0.1.1","restarted":bool,"message":"…"}`; download path verifies SHA-256, installs as new file + rename, ad-hoc signs, keeps `.prev`, restarts the daemon and checks `/health` version, rolls back on failure; source path checks out the tag in `source_dir` and runs `scripts/install-macos.sh` |
 | `argus migrate [--dry-run]` | `{"ok":true,"from":"~/.lge","to":"~/.argus","moved":bool,"reason":"…"}` |
@@ -848,7 +849,7 @@ before comes back; after a first install nothing stays installed.
 
 On the first start, and when the app holds a newer version than the installed one or another build of the same version (told by the linker's id in the
 binary, `LC_UUID`, which signing does not change), the window shows **Set up Argus**: install
-the engine, connect Codex (shows the lines it writes), add AI providers. Nothing is installed or changed before its button is pressed. An update passes
+the engine, connect Codex (shows the lines it writes), shorten what its commands print (`argus codex wrap on`), add AI providers. Nothing is installed or changed before its button is pressed. An update passes
 `--no-login-item`: a login item that is there is kept, and none is added.
 
 Signing: ad hoc by default, and then macOS asks for "Open Anyway" in System Settings on another Mac. With `ARGUS_SIGN_IDENTITY` (Developer ID) and

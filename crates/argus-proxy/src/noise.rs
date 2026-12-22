@@ -74,7 +74,8 @@ static DROPS: LazyLock<Vec<(&'static str, Vec<Regex>)>> = LazyLock::new(|| {
             "docker",
             &[
                 r"^[0-9a-f]{12}: (?:Pulling fs layer|Waiting|Downloading|Verifying Checksum|Download complete|Extracting|Pull complete)",
-                r"^#\d+ (?:sha256:|\d+\.\d+ |DONE |CACHED$|\[internal\])",
+                // Not `#12 0.345 ...`: that is what a step printed.
+                r"^#\d+ (?:sha256:|DONE |CACHED$|\[internal\])",
             ],
         ),
         (
@@ -202,10 +203,7 @@ pub fn apply(n: &Normalised, text: &str) -> Option<(&'static str, String)> {
         return None;
     }
     let name = entry(n)?;
-    let (kept, dropped) = drop_lines(name, text);
-    if dropped == 0 {
-        return None;
-    }
+    let (mut out, dropped) = without_progress(n, text)?;
     // Programs without subcommands are named alone: `wget`, not `wget out.html`.
     let label = match (&n.sub, name) {
         (Some(sub), "install" | "git-transfer" | "git-status" | "docker" | "terraform" | "pre-commit") => {
@@ -213,15 +211,26 @@ pub fn apply(n: &Normalised, text: &str) -> Option<(&'static str, String)> {
         }
         _ => n.program.clone(),
     };
-    let mut out = kept.join("\n");
-    if !out.is_empty() {
-        out.push('\n');
-    }
     out.push_str(&format!(
         "{} {dropped} progress lines of `{label}` left out (exit code 0).\n",
         names::note()
     ));
     worth_it(text, &out).then_some((name, out))
+}
+
+/// The lines [`apply`] keeps and how many it drops, for a caller that closes
+/// the output with its own line and knows that the command exited with code 0.
+/// `None` for a command with no entry, and when nothing was dropped.
+pub fn without_progress(n: &Normalised, text: &str) -> Option<(String, usize)> {
+    let (kept, dropped) = drop_lines(entry(n)?, text);
+    if dropped == 0 {
+        return None;
+    }
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Some((out, dropped))
 }
 
 #[cfg(test)]
@@ -391,10 +400,11 @@ mod tests {
     fn docker_gradle_terraform_and_pre_commit_lose_their_progress() {
         let docker = "Using default tag: latest\nlatest: Pulling from library/alpine\n9824c27679d3: Pulling fs layer\n9824c27679d3: Verifying Checksum\n9824c27679d3: Download complete\n9824c27679d3: Pull complete\nDigest: sha256:abc\nStatus: Downloaded newer image for alpine:latest\n#5 [2/3] RUN npm ci\n#5 0.412 npm warn deprecated inflight@1.0.6\n#5 1.200 added 10 packages\n#5 DONE 1.3s\n#6 CACHED\n";
         let (out, dropped) = kept("docker", docker);
-        assert_eq!(dropped, 7, "{out}");
+        assert_eq!(dropped, 6, "{out}");
+        // What a step of the build printed is no progress.
         assert!(
-            out.contains("#5 0.412 npm warn deprecated inflight@1.0.6"),
-            "warnings beat drop: {out}"
+            out.contains("#5 0.412 npm warn deprecated inflight@1.0.6\n#5 1.200 added 10 packages"),
+            "{out}"
         );
         assert!(out.contains("Status: Downloaded newer image for alpine:latest"));
         let gradle = "Starting a Gradle Daemon (subsequent builds will be faster)\n> Task :app:compileJava UP-TO-DATE\n> Task :app:test\n<=========----> 75% EXECUTING [2s]\nBUILD SUCCESSFUL in 4s\n";

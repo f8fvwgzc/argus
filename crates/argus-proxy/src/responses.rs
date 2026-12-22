@@ -13,14 +13,18 @@
 //! after a shortened one) is read from the earlier items of the request, which
 //! never change, so the same request always gives the same bytes.
 
-use crate::command::{is_read_only, normalise, patch_paths, purpose, script_edits, script_plan, Purpose, ScriptPlan};
+use crate::command::{
+    is_read_only, names_raw, normalise, only_reads, patch_paths, purpose, script_edits, script_plan, Purpose,
+    ScriptPlan,
+};
 use crate::notes::behind::Edit;
 use crate::notes::{self, Did, NewOutput, Step};
 use crate::rules::{Mode, RuleId};
 use crate::session::{
-    output_key, producer_of, same_path, Before, CallView, Draft, Graph, ItemKind, Options, Session, What,
+    output_key, producer_of, same_path, Before, CallView, Draft, Graph, ItemKind, Options, Session, Unknown, What,
 };
 use crate::shorten::RunStatus;
+use crate::wrapped;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -60,8 +64,8 @@ pub struct Seen {
     pub outputs_replaced: usize,
     /// Context messages present in this request.
     pub contexts_present: usize,
-    /// Tokens not sent in this request: over the items replaced in it, the
-    /// tokens before less the tokens after.
+    /// Tokens not sent in this request: over the items replaced in it and the
+    /// outputs `argus wrap` shortened, the tokens before less the tokens after.
     pub removed_present: i64,
     /// Tokens Argus added that are present in this request: of the context
     /// items, of the templates around typed requests (less the words that were
@@ -847,6 +851,96 @@ struct Call {
     kind: CallKind,
     /// It may have changed files.
     edit: bool,
+    /// Where Codex cuts what it prints.
+    cut: wrapped::Cut,
+    /// It reads a file `argus wrap` keeps a whole output in.
+    opens_kept: bool,
+    /// It asks for the output whole with `ARGUS_RAW=1`, or goes on with one that
+    /// did: what it prints is sent so.
+    raw: bool,
+    /// It takes a command, so it can be asked that way.
+    takes_command: bool,
+}
+
+/// The commands and scripts that ran on when their call answered, by the number
+/// the answer gives: a later `write_stdin` or `wait` names it, and gets the rest.
+#[derive(Debug, Default)]
+struct RunOn {
+    /// Those run with `ARGUS_RAW=1`.
+    raw: HashSet<String>,
+    /// Sessions of a shell in which the last line typed asks for it.
+    typed: HashSet<String>,
+}
+
+impl RunOn {
+    /// Reads the answer `output` of `call`.
+    fn answered(&mut self, output: &Value, call: &Call) {
+        // As Codex gives it: a cell's number is `3`, or `g2:3`.
+        static GIVEN: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?:Process|Script) running with (session|cell) ID ([\w:]+)"#).expect("valid regex")
+        });
+        static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").expect("valid regex"));
+        for text in wrapped::texts(output) {
+            let given = GIVEN.captures(&text[..text.floor_char_boundary(300)]);
+            let given = given.map(|n| format!("{} {}", &n[1], &n[2]));
+            if !call.raw {
+                // The number may have been a raw one's before.
+                given.map(|id| self.raw.remove(&id));
+                continue;
+            }
+            self.raw.extend(given);
+            // A script prints the number of a session in its own words: any may be one. What it
+            // prints after it ran on is what a `wait` gives.
+            if matches!(call.kind, CallKind::Script { .. }) || call.name == "wait" {
+                let numbers = NUMBER.find_iter(text);
+                self.raw.extend(numbers.map(|n| format!("session {}", n.as_str())));
+            }
+        }
+    }
+
+    /// Whether what a call with these arguments prints comes from a raw one.
+    fn goes_on_raw(&mut self, args: &Value) -> bool {
+        let named = [("session", "session_id"), ("cell", "cell_id")];
+        let id = named.iter().find_map(|(kind, key)| {
+            let id = args[*key].as_str().map(String::from);
+            let id = id.or_else(|| args[*key].as_u64().map(|n| n.to_string()))?;
+            Some(format!("{kind} {id}"))
+        });
+        let Some(id) = id else { return false };
+        let typed = args["chars"].as_str().unwrap_or_default();
+        if names_raw(typed) {
+            self.typed.insert(id.clone());
+        } else if typed.contains(['\n', '\r']) && !typed.trim().is_empty() {
+            self.typed.remove(&id);
+        }
+        self.is_raw(&id)
+    }
+
+    fn is_raw(&self, id: &str) -> bool {
+        self.raw.contains(id) || self.typed.contains(id)
+    }
+
+    /// Whether a script asks for a whole output itself, or goes on with a raw one: it names the
+    /// session, or it starts none and has the number from somewhere else.
+    fn goes_on_in(&mut self, script: &str) -> bool {
+        static SESSION: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"session_id["']?\s*:\s*["']?(\d+)"#).expect("valid regex"));
+        let mut named = SESSION
+            .captures_iter(script)
+            .map(|n| format!("session {}", &n[1]))
+            .peekable();
+        if names_raw(script) {
+            self.typed.extend(named);
+            return true;
+        }
+        if self.raw.is_empty() && self.typed.is_empty() {
+            return false;
+        }
+        match named.peek() {
+            Some(_) => named.any(|id| self.is_raw(&id)),
+            None => script.contains("write_stdin") && !script.contains("exec_command"),
+        }
+    }
 }
 
 /// The namespace Codex puts its own tools in when it groups them.
@@ -873,14 +967,23 @@ fn patch_of(arguments: &Value) -> Option<&str> {
     patch.and_then(Value::as_str)
 }
 
-/// The tool calls of a request, in order.
-fn history(items: &[Value]) -> Vec<Call> {
-    let mut calls = Vec::new();
+/// The tool calls of a request, in order; `limit` is [`Options::codex_limit`].
+fn history(items: &[Value], limit: usize) -> Vec<Call> {
+    let mut calls: Vec<Call> = Vec::new();
+    let mut run_on = RunOn::default();
     for (at, item) in items.iter().enumerate() {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
         let Some(call_id) = item.get("call_id").and_then(Value::as_str) else {
             continue;
         };
+        if is_output(item) {
+            let call = calls.iter().rev().find(|call| call.call_id == call_id);
+            // `write_stdin` names the session it goes on with itself.
+            if let Some(call) = call.filter(|call| call.prints_commands() && call.name != "write_stdin") {
+                run_on.answered(&item["output"], call);
+            }
+            continue;
+        }
         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
         // Codex's own tools may come back in its default namespace; they are
         // named without it, as Codex names them (codex-rs/protocol/src/tool_name.rs).
@@ -889,10 +992,20 @@ fn history(items: &[Value]) -> Vec<Call> {
             .and_then(Value::as_str)
             .filter(|n| *n != DEFAULT_TOOL_NAMESPACE)
             .unwrap_or("");
+        let mut cut = wrapped::Cut::of_call(&Value::Null, limit);
+        let said = item.get("arguments").or_else(|| item.get("input"));
+        let said = said.and_then(Value::as_str).unwrap_or("");
+        let mut raw = names_raw(said);
+        let mut takes_command = false;
         let kind = match item_type {
             "function_call" => {
-                let raw = item.get("arguments").and_then(Value::as_str).unwrap_or("");
-                let args = serde_json::from_str::<Value>(raw).ok();
+                let args = serde_json::from_str::<Value>(said).ok();
+                cut = args.as_ref().map_or(cut, |args| wrapped::Cut::of_call(args, limit));
+                raw |= matches!(name, "write_stdin" | "wait")
+                    && args.as_ref().is_some_and(|args| run_on.goes_on_raw(args));
+                takes_command = ["command", "cmd"]
+                    .iter()
+                    .any(|key| args.as_ref().is_some_and(|args| args.get(key).is_some()));
                 if !namespace.is_empty() {
                     CallKind::Tool(format!("{namespace}{name}"))
                 } else if SHELL_TOOLS.contains(&name) {
@@ -901,29 +1014,37 @@ fn history(items: &[Value]) -> Vec<Call> {
                         None => CallKind::Tool(name.to_string()),
                     }
                 } else if name == "apply_patch" {
-                    let patch = args.as_ref().and_then(patch_of).unwrap_or(raw);
+                    let patch = args.as_ref().and_then(patch_of).unwrap_or(said);
                     CallKind::Patch(patch_paths(patch))
                 } else {
                     CallKind::Tool(name.to_string())
                 }
             }
             "local_shell_call" => match item.get("action").and_then(command_of) {
-                Some(ran) => CallKind::Shell(ran),
+                Some(ran) => {
+                    raw = names_raw(&ran.command);
+                    CallKind::Shell(ran)
+                }
                 None => CallKind::Tool("local_shell".to_string()),
             },
-            "custom_tool_call" => {
-                let input = item.get("input").and_then(Value::as_str).unwrap_or("");
-                match name {
-                    "exec" => {
-                        let plan = script_plan(input);
-                        let edits = plan.as_ref().map_or_else(|| script_edits(input), |p| p.edits);
-                        CallKind::Script { plan, edits }
-                    }
-                    "apply_patch" => CallKind::Patch(patch_paths(input)),
-                    _ => CallKind::Tool(name.to_string()),
+            "custom_tool_call" => match name {
+                "exec" => {
+                    cut = wrapped::Cut::of_script(said, limit);
+                    raw = run_on.goes_on_in(said);
+                    let plan = script_plan(said);
+                    let edits = plan.as_ref().map_or_else(|| script_edits(said), |p| p.edits);
+                    CallKind::Script { plan, edits }
                 }
-            }
+                "apply_patch" => CallKind::Patch(patch_paths(said)),
+                _ => CallKind::Tool(name.to_string()),
+            },
             _ => continue,
+        };
+        let opens_kept = match &kind {
+            CallKind::Shell(ran) => wrapped::opens_kept(&ran.command),
+            CallKind::Script { plan: Some(plan), .. } => plan.commands.iter().any(|c| wrapped::opens_kept(&c.cmd)),
+            CallKind::Script { plan: None, .. } => wrapped::names_kept(said),
+            _ => false,
         };
         let edit = match &kind {
             CallKind::Shell(ran) => !is_read_only(&ran.command),
@@ -945,6 +1066,10 @@ fn history(items: &[Value]) -> Vec<Call> {
             name,
             kind,
             edit,
+            cut,
+            opens_kept,
+            raw,
+            takes_command,
         });
     }
     calls
@@ -965,6 +1090,38 @@ impl Call {
             CallKind::Tool(name) => name.clone(),
         };
         full.chars().take(120).collect()
+    }
+
+    /// What it printed is what commands printed: a command, a script, or what
+    /// comes later of one of them.
+    fn prints_commands(&self) -> bool {
+        match &self.kind {
+            CallKind::Shell(_) | CallKind::Script { .. } => true,
+            CallKind::Tool(name) => matches!(name.as_str(), "write_stdin" | "wait"),
+            CallKind::Patch(_) => false,
+        }
+    }
+
+    /// What `argus wrap` had shortened in the output of the call, as Codex sends it.
+    fn came_shorter(&self, output: &Value) -> wrapped::Counts {
+        if !self.prints_commands() {
+            return wrapped::Counts::default();
+        }
+        let mut marks: Vec<wrapped::Mark> = wrapped::texts(output).flat_map(wrapped::marks).collect();
+        // `argus wrap` never shortens a file that is read, a lock file aside: such a line
+        // in there is one that the file quotes.
+        let commands = if marks.is_empty() { Vec::new() } else { self.commands() };
+        if !commands.is_empty() && commands.iter().all(|command| only_reads(command)) {
+            marks.clear();
+        }
+        let present = match marks.is_empty() {
+            true => 0,
+            false => wrapped::texts(output).map(argus_retrieve::budget::count).sum(),
+        };
+        wrapped::Counts {
+            opened: u64::from(self.opens_kept),
+            ..wrapped::Counts::of(&marks, present, self.cut)
+        }
     }
 
     /// The shell commands the call ran, as far as it is known.
@@ -1340,14 +1497,12 @@ impl<'s, 'g> Known<'s, 'g> {
                             let line_id = format!("{id}#{}", skip + k);
                             self.text(at, j, ran, &line_id, &e.output, e.status)
                         } else {
-                            self.session.decide_content(
-                                &self.calls[at].call_id,
-                                &e.output,
-                                e.status,
-                                false,
-                                false,
-                                self.opts,
-                            )
+                            let about = Unknown {
+                                raw: self.calls[at].raw,
+                                ..Unknown::default()
+                            };
+                            self.session
+                                .decide_content(&self.calls[at].call_id, &e.output, e.status, about, self.opts)
                         }
                     });
                     replaced += usize::from(decided.is_some());
@@ -1488,16 +1643,14 @@ fn pointer_text(first: &Whole, text: &str) -> String {
 /// Shorten the texts of an output whose command is not known, each judged by
 /// its content. Returns how many were replaced. The JSON type of `output` and
 /// the number of its parts never change. `code_mode`: a script's result, whose
-/// parts may hold exec results as JSON lines. `minify`: JSON may be minified
-/// (a tool that is neither a shell nor a file reader).
+/// parts may hold exec results as JSON lines.
 fn rewrite_by_content(
     item: &mut Value,
     session: &mut Session,
     opts: &Options,
     call: &str,
     code_mode: bool,
-    minify: bool,
-    unread: bool,
+    about: Unknown,
 ) -> usize {
     let mut one = |raw: &mut String, outer: RunStatus| -> usize {
         match unframe(raw, code_mode) {
@@ -1505,8 +1658,9 @@ fn rewrite_by_content(
                 let new: Vec<Option<String>> = lines
                     .iter()
                     .map(|(_, exec)| {
+                        let about = Unknown { minify: false, ..about };
                         exec.as_ref()
-                            .and_then(|e| session.decide_content(call, &e.output, e.status, false, unread, opts))
+                            .and_then(|e| session.decide_content(call, &e.output, e.status, about, opts))
                     })
                     .collect();
                 let replaced = new.iter().filter(|n| n.is_some()).count();
@@ -1525,7 +1679,7 @@ fn rewrite_by_content(
                     running: status.running || outer.running,
                     masked: false,
                 };
-                match session.decide_content(call, &text, status, minify, unread, opts) {
+                match session.decide_content(call, &text, status, about, opts) {
                     Some(new) => {
                         *raw = reframe(framed, new);
                         1
@@ -1794,7 +1948,7 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
     let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return seen;
     };
-    let calls = history(items);
+    let calls = history(items, opts.codex_limit);
     noted.steps = steps(&calls, items, summaries.last().map_or(0, |(at, _)| at + 1));
     let index: HashMap<&str, usize> = calls.iter().enumerate().map(|(i, c)| (c.call_id.as_str(), i)).collect();
     for call in &calls {
@@ -1874,12 +2028,18 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                 let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("").to_string();
                 let at = index.get(call_id.as_str()).copied();
                 // A new item's size, read before it is rewritten.
-                let fresh = !previous.contains(&client[forwarded.len()]);
+                let hash = client[forwarded.len()];
+                let fresh = !previous.contains(&hash);
                 let mut tokens = 0;
                 if fresh {
                     let parts = new_output(&item, &call_id);
                     tokens = parts.status + parts.parts.iter().sum::<usize>();
                     noted.outputs.push(parts);
+                }
+                if let Some(at) = at {
+                    // Read before a rule rewrites it.
+                    let count = || calls[at].came_shorter(&item["output"]);
+                    known.session.came_shorter(hash, opts.first_request, count);
                 }
                 let replaced = at.and_then(|at| known.output(&mut item, &kind, at));
                 // No command to go by (another tool, a script this cannot read), or an
@@ -1893,10 +2053,13 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                             ..
                         })
                     );
-                    let minify = matches!(call.map(|c| &c.kind), Some(CallKind::Tool(name)) if name != "write_stdin" && !file_tool(name));
-                    // A script's output that is not matched to a command is only counted.
-                    let unread = matches!(call.map(|c| &c.kind), Some(CallKind::Script { .. }));
-                    rewrite_by_content(&mut item, known.session, opts, &call_id, code_mode, minify, unread)
+                    let about = Unknown {
+                        minify: matches!(call.map(|c| &c.kind), Some(CallKind::Tool(name)) if name != "write_stdin" && !file_tool(name)),
+                        unread: matches!(call.map(|c| &c.kind), Some(CallKind::Script { .. })),
+                        no_command: call.is_some_and(|c| !(c.prints_commands() || c.takes_command)),
+                        raw: call.is_some_and(|c| c.raw),
+                    };
+                    rewrite_by_content(&mut item, known.session, opts, &call_id, code_mode, about)
                 });
                 seen.outputs_replaced += replaced;
                 if fresh {
@@ -2475,6 +2638,215 @@ mod tests {
     }
 
     #[test]
+    fn what_a_raw_command_prints_later_is_sent_whole_too() {
+        let run = passing_run();
+        let running = |head: &str, text: &str| format!("Chunk ID: ab\nWall time: 10.0 seconds\n{head}Output:\n{text}");
+        let started = |id: &str, session: u32| {
+            output(
+                id,
+                &running(
+                    &format!("Process running with session ID {session}\nOriginal token count: 9\n"),
+                    "collecting ...\n",
+                ),
+            )
+        };
+        let ended = |id: &str| output(id, &running("Process exited with code 0\n", &run));
+        let tool = |id: &str, name: &str, arguments: Value| json!({ "type": "function_call", "name": name, "call_id": id, "arguments": arguments.to_string() });
+        let script = |id: &str, input: &str| json!({ "type": "custom_tool_call", "call_id": id, "name": "exec", "input": input });
+        let printed = |id: &str, kind: &str, head: &str, text: &str| {
+            json!({ "type": kind, "call_id": id, "output": [
+                { "type": "input_text", "text": format!("{head}\nWall time 10.0 seconds\nOutput:\n") },
+                { "type": "input_text", "text": text },
+            ] })
+        };
+        let goes_on = |id: &str, session: u32| tool(id, "write_stdin", json!({ "session_id": session, "chars": "" }));
+        // How many of the outputs are replaced, and that no other item changes.
+        let replaced = |items: Vec<Value>| {
+            let mut body = json!({ "input": items.clone() });
+            let mut session = Session::default();
+            let seen = transform(&mut body, &mut session, None, &later());
+            let changed = body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(&items)
+                .filter(|(a, b)| a != b);
+            assert_eq!(changed.count(), seen.outputs_replaced);
+            let mut again = json!({ "input": items });
+            transform(&mut again, &mut session, None, &later());
+            assert_eq!(again, body, "the same bytes on the next request");
+            seen.outputs_replaced
+        };
+        for (command, n) in [
+            ("pytest -v", 1),
+            ("ARGUS_RAW=1 pytest -v", 0),
+            ("cd web && LGE_RAW=1 pytest -v", 0),
+            ("bash -lc \"ARGUS_RAW=1 pytest -v\"", 0),
+            ("docker exec web bash -lc \"ARGUS_RAW=1 pytest -v\"", 0),
+            ("for d in shop web; do ARGUS_RAW=1 pytest -v $d; done", 0),
+            ("time ARGUS_RAW=1 pytest -v", 0),
+        ] {
+            assert_eq!(
+                replaced(vec![
+                    call("c1", command),
+                    started("c1", 4711),
+                    goes_on("c2", 4711),
+                    ended("c2")
+                ]),
+                n,
+                "{command}"
+            );
+        }
+        // The same text of both: each is judged for itself. A number given again is the new one's.
+        let both = vec![
+            call("c1", "pytest -v"),
+            started("c1", 4711),
+            goes_on("c2", 4711),
+            ended("c2"),
+            call("c3", "ARGUS_RAW=1 pytest -v"),
+            started("c3", 4712),
+            goes_on("c4", 4712),
+            started("c4", 4712),
+            goes_on("c5", 4712),
+            ended("c5"),
+            call("c6", "pytest -v"),
+            started("c6", 4712),
+            goes_on("c7", 4712),
+            ended("c7"),
+        ];
+        assert_eq!(replaced(both), 2, "that of c2 and that of c7");
+        // Typed into a shell that runs on, it holds until the next line is typed there.
+        for (lines, n) in [
+            (&["pytest -v\n"][..], 1),
+            (&["ARGUS_RAW=1 pytest -v\n"], 0),
+            (&["ARGUS_RAW=1 pytest -v --pdb\n", "", "\n", "c"], 0),
+            (&["ARGUS_RAW=1 pytest -v\n", "pytest -v\n"], 1),
+        ] {
+            for (shell, n) in [("bash", n), ("ARGUS_RAW=1 bash", 0)] {
+                let mut items = vec![call("c1", shell), started("c1", 4711)];
+                for (at, line) in lines.iter().enumerate() {
+                    let id = format!("t{at}");
+                    let arguments = json!({ "session_id": 4711, "chars": line });
+                    items.extend([tool(&id, "write_stdin", arguments), ended(&id)]);
+                }
+                assert_eq!(replaced(items), n, "{shell}: {lines:?}");
+            }
+        }
+        // It stays whole when Codex takes the call it was asked with out of its history, and when
+        // the daemon starts anew in between.
+        let poll = [goes_on("c2", 4711), ended("c2")];
+        let mut items = vec![call("c1", "ARGUS_RAW=1 pytest -v"), started("c1", 4711)];
+        items.extend(poll.clone());
+        let mut session = Session::default();
+        transform(&mut json!({ "input": items }), &mut session, None, &later());
+        for restarted in [false, true] {
+            if restarted {
+                let ledger = session.ledger().clone();
+                session = Session::default();
+                session.restore(ledger);
+            }
+            let mut body = json!({ "input": poll.clone() });
+            transform(&mut body, &mut session, None, &later());
+            assert_eq!(body["input"], json!(poll), "restarted: {restarted}");
+        }
+        // Scripts: one that is read, one that is not, and one that goes on with another's command.
+        let one = |raw: &str| {
+            format!(
+                "const r = await tools.exec_command({{cmd: \"{raw}pytest -v\", workdir: \"/repo\"}});\ntext(r.output);"
+            )
+        };
+        let many = |raw: &str| {
+            format!("for (const d of dirs) {{ const r = await tools.exec_command({{cmd: `cd ${{d}} && {raw}pytest -v`}}); text(r.output); }}")
+        };
+        for (raw, n) in [("", 1), ("ARGUS_RAW=1 ", 0)] {
+            for input in [one(raw), many(raw)] {
+                let done = printed("s1", "custom_tool_call_output", "Script completed", &run);
+                assert_eq!(replaced(vec![script("s1", &input), done]), n, "{input}");
+                // The second form is that of a Codex whose host for scripts began anew.
+                for cell in ["3", "g2:1"] {
+                    let head = format!("Script running with cell ID {cell}");
+                    let running = printed("s1", "custom_tool_call_output", &head, "collecting ...\n");
+                    let rest = printed("w1", "function_call_output", "Script completed", &run);
+                    let wait = tool("w1", "wait", json!({ "cell_id": cell }));
+                    let items = vec![script("s1", &input), running, wait, rest];
+                    assert_eq!(replaced(items), n, "{cell}: {input}");
+                }
+            }
+            // A script that goes on with it, by its number or by what an earlier one noted.
+            for started in [
+                r#"{"chunk_id":"ab","wall_time_seconds":10.0,"session_id":4711,"output":""}"#,
+                "still running (4711)",
+            ] {
+                for id in ["4711", "load(\"sid\")"] {
+                    let input = format!("const r = await tools.exec_command({{cmd: \"{raw}pytest -v\", yield_time_ms: 1000}});\nstore(\"sid\", r.session_id); tell(r);");
+                    let next = format!(
+                        "const r = await tools.write_stdin({{session_id: {id}, chars: \"\"}});\ntext(r.output);"
+                    );
+                    let mut items = vec![
+                        script("s1", &input),
+                        printed("s1", "custom_tool_call_output", "Script completed", started),
+                        script("s2", &next),
+                        printed("s2", "custom_tool_call_output", "Script completed", &run),
+                    ];
+                    assert_eq!(replaced(items.clone()), n, "{raw}{started} {id}");
+                    // The same number asked for directly.
+                    items.splice(2.., [goes_on("c2", 4711), ended("c2")]);
+                    assert_eq!(replaced(items.clone()), n, "{raw}{started} directly");
+                    // The script had run on itself before it printed the number.
+                    let running = printed("s1", "custom_tool_call_output", "Script running with cell ID 3", "");
+                    let wait = tool("w1", "wait", json!({ "cell_id": "3" }));
+                    let rest = printed("w1", "function_call_output", "Script completed", started);
+                    items.splice(1..2, [running, wait, rest]);
+                    assert_eq!(replaced(items), n, "{raw}{started} after a wait");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_left_out_of_what_a_tool_without_a_command_gave() {
+        let run = passing_run();
+        let sent = |arguments: Value| {
+            let mut item = call("c1", "x");
+            item["name"] = "run".into();
+            item["namespace"] = "mcp__box__".into();
+            item["arguments"] = arguments.to_string().into();
+            let mut body = json!({ "input": [item, output("c1", &run)] });
+            transform(&mut body, &mut Session::default(), None, &later());
+            body["input"][1]["output"].as_str().unwrap().to_string()
+        };
+        assert_eq!(sent(json!({ "suite": "all" })), run);
+        // One that takes a command can be asked for the whole.
+        let command = sent(json!({ "command": "pytest -v" }));
+        assert!(
+            command.ends_with("Running it again with ARGUS_RAW=1 in front of the command prints it whole.\n"),
+            "{command}"
+        );
+        assert_eq!(sent(json!({ "command": "ARGUS_RAW=1 pytest -v" })), run);
+        // The same text from both, in one request and in the next one.
+        let asked = |id: &str, arguments: Value| {
+            let mut item = call(id, "x");
+            item["name"] = "run".into();
+            item["namespace"] = "mcp__box__".into();
+            item["arguments"] = arguments.to_string().into();
+            item
+        };
+        let items = json!([
+            asked("c1", json!({ "command": "pytest -v" })),
+            output("c1", &run),
+            asked("c2", json!({ "run": 7 })),
+            output("c2", &run),
+        ]);
+        let mut session = Session::default();
+        for _ in 0..2 {
+            let mut body = json!({ "input": items });
+            transform(&mut body, &mut session, None, &later());
+            assert_eq!(body["input"][1]["output"], json!(command));
+            assert_eq!(body["input"][3]["output"], json!(run));
+        }
+    }
+
+    #[test]
     fn turning_shortening_off_mid_conversation_keeps_past_items() {
         let run = clippy(30);
         let first = vec![call("c1", "cargo clippy --all-targets"), output("c1", &run)];
@@ -2889,6 +3261,254 @@ mod tests {
         let after = transform(&mut body, &mut session, None, &opts);
         assert_eq!(after.removed_present, 0);
         assert_eq!(after.client_break_item, Some(0));
+    }
+
+    /// An output of `argus wrap` with `lines` lines, for a command that printed `whole` tokens.
+    fn came_short(lines: usize, whole: usize) -> (String, usize) {
+        let text: String = (0..lines).map(|n| format!("line {n} of what is shown\n")).collect();
+        let shown = argus_retrieve::budget::count(&text);
+        let closing = wrapped::line("one line per commit", shown, whole, None);
+        (format!("{text}{closing}\n"), shown)
+    }
+
+    /// The numbers of [`wrapped::Counts`].
+    fn numbers(session: &Session) -> (u64, u64, u64, u64) {
+        let c = session.saved.wrapped;
+        (c.commands, c.tokens_before, c.tokens_after, c.opened)
+    }
+
+    fn later() -> Options {
+        Options {
+            first_request: false,
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn what_argus_wrap_took_out_is_missing_from_every_request_with_the_output() {
+        let count = argus_retrieve::budget::count;
+        let mut asked = call("c1", "git log -20");
+        asked["arguments"] = json!({ "cmd": "git log -20", "max_output_tokens": 4000 })
+            .to_string()
+            .into();
+        let ((log, log_shown), (ps, ps_shown)) = (came_short(5, 6607), came_short(400, 61_766));
+        let items = vec![
+            user("what changed?"),
+            asked,
+            output("c1", &log),
+            // A longer one: Codex would have passed on 10,000 tokens of it.
+            call("c2", "ps aux"),
+            output("c2", &ps),
+        ];
+        let (log_room, ps_room) = (4_000 - count(&log), 10_000 - count(&ps));
+        for holdout in [false, true] {
+            let opts = Options { holdout, ..later() };
+            let mut session = Session::default();
+            for n in 1..4 {
+                let mut body = json!({ "input": items.clone() });
+                let seen = transform(&mut body, &mut session, None, &opts);
+                assert_eq!(body["input"], json!(items), "nothing is changed on top");
+                let removed = (log_room + ps_room) as i64;
+                assert_eq!(seen.removed_present, removed, "request {n}, held out: {holdout}");
+            }
+            let shown = (log_shown + ps_shown) as u64;
+            let removed = (log_room + ps_room) as u64;
+            assert_eq!(numbers(&session), (2, shown + removed, shown, 0), "each output once");
+        }
+        // A model with less room: the shorter output fills it already.
+        let mut session = Session::default();
+        let opts = Options {
+            codex_limit: 1_000,
+            ..later()
+        };
+        let mut body = json!({ "input": items });
+        let seen = transform(&mut body, &mut session, None, &opts);
+        assert_eq!(seen.removed_present, 1_000 - count(&log) as i64);
+    }
+
+    #[test]
+    fn what_a_conversation_starts_with_was_counted_in_another() {
+        let (log, shown) = came_short(5, 700);
+        let removed = 700 - shown as i64;
+        let mut items = vec![user("what changed?"), call("c1", "git log -9"), output("c1", &log)];
+        let mut session = Session::default();
+        let first = transform(
+            &mut json!({ "input": items.clone() }),
+            &mut session,
+            None,
+            &Options::default(),
+        );
+        assert_eq!(first.removed_present, removed, "the request is shorter all the same");
+        assert_eq!(numbers(&session), (0, 0, 0, 0));
+        items.extend([call("c2", "git log -8"), output("c2", &log)]);
+        let second = transform(&mut json!({ "input": items }), &mut session, None, &later());
+        assert_eq!(second.removed_present, 2 * removed);
+        assert_eq!(numbers(&session), (1, 700, shown as u64, 0));
+    }
+
+    #[test]
+    fn a_refused_request_counts_its_wrapped_outputs_once() {
+        let (log, shown) = came_short(5, 700);
+        let items = json!([user("what changed?"), call("c1", "git log -9"), output("c1", &log)]);
+        let mut session = Session::default();
+        for _ in 0..2 {
+            transform(&mut json!({ "input": items.clone() }), &mut session, None, &later());
+            session.revert_new();
+            let again = transform(&mut json!({ "input": items.clone() }), &mut session, None, &later());
+            assert_eq!(again.removed_present, 700 - shown as i64);
+            assert_eq!(numbers(&session), (1, 700, shown as u64, 0));
+        }
+    }
+
+    #[test]
+    fn only_what_commands_print_is_searched_for_the_closing_line() {
+        let (log, shown) = came_short(5, 700);
+        let tool = |name: &str, arguments: Value| {
+            let mut item = call("c1", "x");
+            item["name"] = name.into();
+            item["arguments"] = arguments.to_string().into();
+            item
+        };
+        let counted = |call: Value, text: &str| {
+            let mut session = Session::default();
+            let mut body = json!({ "input": [user("look"), call, output("c1", text)] });
+            transform(&mut body, &mut session, None, &later());
+            numbers(&session)
+        };
+        let one = (1, 700, shown as u64, 0);
+        assert_eq!(counted(call("c1", "git log -9"), &log), one);
+        // What a command that runs on prints later.
+        assert_eq!(
+            counted(tool("write_stdin", json!({ "session_id": 1, "chars": "" })), &log),
+            one
+        );
+        assert_eq!(counted(tool("wait", json!({ "cell_id": "1" })), &log), one);
+        assert_eq!(counted(tool("fetch_page", json!({ "url": "x" })), &log), (0, 0, 0, 0));
+        // A file that quotes some, however few tokens they name.
+        for command in [
+            "cat notes.md",
+            "sed -n 1,200p notes.md",
+            "cd docs && head -300 notes.md",
+        ] {
+            for quoted in [(1850, 6607), (40, 6607)] {
+                let quoted = wrapped::line("one line per commit", quoted.0, quoted.1, None);
+                let text = format!("{}{quoted}\n", "a line of the notes\n".repeat(60));
+                assert_eq!(counted(call("c1", command), &text), (0, 0, 0, 0), "{command}");
+            }
+        }
+        // Of a lock file that is what the wrapper says.
+        assert_eq!(counted(call("c1", "cat Cargo.lock"), &log), one);
+        // The same for several files at once, and for a script.
+        let script = |command: &str| {
+            let input = format!("const r = await tools.exec_command({{cmd: \"{command}\"}});\ntext(r.output);");
+            json!({ "type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": input })
+        };
+        for (command, found) in [
+            ("cat a.md b.md", (0, 0, 0, 0)),
+            ("sed -n 1,90p a.md && sed -n 1,90p b.md", (0, 0, 0, 0)),
+            ("cat a.md && git log -9", one),
+            ("cat Cargo.lock && cat a.md", one),
+        ] {
+            assert_eq!(counted(call("c1", command), &log), found, "{command}");
+            assert_eq!(counted(script(command), &log), found, "script: {command}");
+        }
+    }
+
+    #[test]
+    fn an_output_is_counted_when_it_is_new_and_only_then() {
+        let file = "/tmp/argus-501/3f2a9c1b04.txt";
+        // A search in a kept file that finds nothing has opened it as well.
+        let nothing = [
+            user("look"),
+            call("c1", &format!("rg -n nothing {file}")),
+            output("c1", ""),
+            call("c2", &format!("rg -n more {file}")),
+            output(
+                "c2",
+                "Chunk ID: ab\nWall time: 0.0 seconds\nProcess exited with code 1\nOutput:\n",
+            ),
+        ];
+        let mut session = Session::default();
+        for _ in 0..3 {
+            transform(&mut json!({ "input": nothing.clone() }), &mut session, None, &later());
+            assert_eq!(numbers(&session), (0, 0, 0, 2));
+        }
+        // Of a script that prints nothing Codex sends only the head, the same text for both.
+        let script = |id: &str, input: &str| json!({ "type": "custom_tool_call", "call_id": id, "name": "exec", "input": input });
+        let silent = |id: &str| {
+            json!({ "type": "custom_tool_call_output", "call_id": id, "output": [
+                { "type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n" },
+            ] })
+        };
+        for input in [
+            format!("const r = await tools.exec_command({{cmd: \"rg -n nothing {file}\"}});\ntext(r.output);"),
+            format!("for (const f of [\"{file}\"]) {{ const r = await tools.exec_command({{cmd: `rg -n x ${{f}}`}}); if (r.output) text(r.output); }}"),
+        ] {
+            let items = [user("look"), script("s1", &input), silent("s1"), script("s2", &input), silent("s2")];
+            let mut session = Session::default();
+            for restarted in [false, false, true] {
+                if restarted {
+                    let (ledger, saved) = (session.ledger().clone(), session.saved.clone());
+                    session = Session::default();
+                    session.restore(ledger);
+                    session.saved = saved;
+                }
+                transform(&mut json!({ "input": items.clone() }), &mut session, None, &later());
+                assert_eq!(numbers(&session), (0, 0, 0, 2), "restarted: {restarted}, {input}");
+            }
+        }
+        // The same large output twice: the second is a pointer to the first. When Codex takes the
+        // first out of its history, the second is decided anew, and counts no second time.
+        let text: String = (0..300)
+            .map(|n| format!("{n:07x} fix number {n} of the shop\n"))
+            .collect();
+        let shown = argus_retrieve::budget::count(&text);
+        let log = format!("{text}{}\n", wrapped::line("one line per commit", shown, 9_900, None));
+        let items = [
+            user("look"),
+            call("c1", "git log -300"),
+            output("c1", &log),
+            call("c2", "git log -300"),
+            output("c2", &log),
+        ];
+        let mut session = Session::default();
+        let mut body = json!({ "input": items.clone() });
+        transform(&mut body, &mut session, None, &later());
+        assert_ne!(body["input"][4], items[4], "a pointer");
+        let counted = numbers(&session);
+        assert_eq!(counted.0, 2);
+        let mut body = json!({ "input": [items[0], items[3], items[4]] });
+        transform(&mut body, &mut session, None, &later());
+        assert_eq!(body["input"][2], items[4], "whole again");
+        assert_eq!(numbers(&session), counted);
+    }
+
+    #[test]
+    fn a_whole_output_is_opened_once_a_call() {
+        let file = "/tmp/argus-501/3f2a9c1b04.txt";
+        let opened = |call: Value, out: Value| {
+            let mut session = Session::default();
+            let mut body = json!({ "input": [user("look"), call, out] });
+            transform(&mut body, &mut session, None, &later());
+            session.saved.wrapped.opened
+        };
+        let read = format!("sed -n 1,20p {file}");
+        assert_eq!(opened(call("c1", &read), output("c1", "commit 6dab0229\n")), 1);
+        let script =
+            |input: String| json!({ "type": "custom_tool_call", "call_id": "s1", "name": "exec", "input": input });
+        let printed = json!({ "type": "custom_tool_call_output", "call_id": "s1", "output": [
+            { "type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n" },
+            { "type": "input_text", "text": "the log" },
+            { "type": "input_text", "text": "commit 6dab0229\n" },
+        ] });
+        for input in [
+            format!("const r = await tools.exec_command({{cmd: \"{read}\"}});\ntext(\"the log\");\ntext(r.output);"),
+            // One that cannot be read command by command.
+            format!("for (const f of [\"{file}\"]) {{ const r = await tools.exec_command({{cmd: `cat ${{f}}`}}); text(\"the log\"); text(r.output); }}"),
+        ] {
+            assert_eq!(opened(script(input.clone()), printed.clone()), 1, "{input}");
+        }
+        assert_eq!(opened(call("c1", &format!("rm {file}")), output("c1", "")), 0);
     }
 
     #[test]

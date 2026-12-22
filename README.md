@@ -31,7 +31,7 @@ Applications, open it and follow "Set up Argus". Nothing else is needed, neither
 Rust: [section 2](#2-install-on-macos). Product page: <https://f8fvwgzc.github.io/>.
 
 **Renamed in 0.1.0.** Argus was called lge (token-reasoner, the Local Graph Intelligence
-Engine) before. The old names keep working until at least 0.4.0: the `lge` command (a link
+Engine) before. The old names keep working until at least 0.5.0: the `lge` command (a link
 to `argus` that prints a one-line notice), the `LGE_*` environment variables, the
 `/lge/api/` page API, a repository's `.lge` folder and `lge.toml`. The daemon's data
 folder `~/.lge` moves to `~/.argus` the first time `argus serve` (or `argus migrate`) starts
@@ -45,7 +45,13 @@ off and on, and a share of conversations can be held out: they go out without Ar
 outputs, packs and notes. "Does Argus save?" on the page says what your own conversations prove
 so far, with the range the answer may lie in, or that they do not prove anything yet.
 
-What 0.3.1 adds (every version is in [CHANGELOG.md](CHANGELOG.md)):
+What 0.4.0 adds (every version is in [CHANGELOG.md](CHANGELOG.md)):
+
+- **Shorter command output, like RTK.** `argus codex wrap on` has Argus run the commands Codex asks
+  for and hand it a short version: the tests that failed, one line per commit, a list by folder. The
+  whole output stays in a file Codex can open. [How to turn it on](#shorter-command-output-argus-codex-wrap-on).
+
+What 0.3.1 added:
 
 - **Go workspaces**: a `go.work` is read, so a call into another module of the workspace is
   certain again. Which modules are built together is worked out as `go` does it, and where `go`
@@ -298,6 +304,58 @@ does not fit in one comment: then only the backup keeps it, and `connect` says s
 `--force`. A company address usually means the company routes Codex's requests itself, so ask
 your IT team before you replace it.
 
+### Shorter command output (`argus codex wrap on`)
+
+Codex reads everything its commands print: every line of a `git log`, every test that passed.
+With this on, Argus runs those commands for Codex and hands it a short version, the way
+[RTK](https://github.com/rtk-ai/rtk) does. It is off until you turn it on:
+
+```bash
+argus codex wrap on      # adds Argus's hook to ~/.codex/hooks.json
+argus codex wrap off     # takes it out again
+```
+
+In the app it is the third step of **Set up Argus**, and a switch in Settings → Codex.
+
+**One step is left to you:** Codex runs a new hook only after you trust it. In the Codex app open
+Settings > Hooks; in a terminal start `codex` and type `/hooks`. Then trust the one that runs
+`argus hook codex`. `argus codex status` says whether you have. Turning it off works at once, also
+in a session that is open.
+
+What it did on this repository, in tokens:
+
+| Command | It prints | Codex reads |
+|---|---|---|
+| `git log -20` | 6,607 | 710 |
+| `cargo test -p argus-filter`, all passed | 4,376 | 162 |
+| `ls -la` | 733 | 150 |
+| `find crates -name '*.rs'` | 7,234 | 1,150 |
+| `cat Cargo.lock` | 30,910 | 3,564 |
+| `git diff HEAD~3` | 251,440 | 7,855 |
+
+Codex itself cuts an output at about 10,000 tokens, so without Argus the last two would have cost
+that much. A smaller output is not a smaller bill by the same share: most of a request is the
+conversation, which this does not touch.
+
+- **Nothing is lost.** The last line says what was left out and names a file with the whole output,
+  such as `/tmp/argus-501/3f2a9c1b04.txt`. Only you can read these files, and they go two days
+  after they were last used.
+- **The command is the same**, with the same exit code. A failed test run keeps every failure the
+  tool listed, and what else it printed beside them (of very much, the errors, the warnings and the
+  end). Of a long one that Argus cannot read, which Codex would cut in the middle, the lines around
+  the errors and the end stay. Codex shows the command with `argus wrap` in front.
+- **Left alone:** file reads (`cat`, `sed`; of a whole lock file Codex gets the packages), pipes,
+  output that goes to a file, installs and `git push`, every command that a rule of Codex's or your
+  company's may be about, every command Codex wants to run outside its sandbox, and a name that is a
+  function or an alias of your shell. When Codex asks you before each command
+  (`approval_policy` other than `on-request` or `never`), nothing is shortened this way.
+- **One output whole:** put `ARGUS_RAW=1` in front of the command. For one session without it, start
+  `ARGUS_RAW=1 codex --no-daemon`.
+- **RTK's own hook** changes the same commands, and only one of the two would win: `wrap on` says so
+  and writes nothing while RTK's is there.
+
+More: "Commands shortened before Codex reads them" in [docs/PROXY.md](docs/PROXY.md).
+
 ### The AGENTS.md rule and the terse-replies skill (`argus init`)
 
 `argus init` prints what connects a repository to Codex; with `--write` it puts the Argus block
@@ -358,7 +416,8 @@ The cards at the top count two ways, and say so: sessions, input and output cove
 stored session; "Removed from tool output" and "Graph context added" cover the
 conversations live in this daemon since it started, each change counted once (the cards
 "Kept out of requests" and "Added to requests" give the stored totals, on every request that
-carried them). The page shows, per session: requests and input tokens per request, input tokens, the
+carried them). "Shortened before Codex" appears once `argus codex wrap on` has shortened
+something: how many outputs, and what they lost, over every stored session. The page shows, per session: requests and input tokens per request, input tokens, the
 share that was cached, output and reasoning tokens, what Argus removed from tool output,
 what graph context it added, and the tokens not sent over every request net of Argus's own
 packs. Codex's background requests (the approval reviewer, reviews, task titles and
@@ -619,6 +678,9 @@ argus daemon logs --lines 50    # the end of serve.log
 argus codex status              # does Codex send its requests through Argus? (also: another provider, company settings)
 argus codex connect [--force]   # Argus's lines in config.toml (at the top, or with --force where the replaced line was), and the graph tools
 argus codex disconnect          # removes exactly those lines, puts back a line --force replaced
+argus codex wrap on             # Codex reads a short version of what its commands print
+argus codex wrap off            # and the whole output again
+argus wrap git log -20          # the short version of one command, as Codex would read it
 
 argus install                   # put this very binary in place and start it; never a downgrade
 
@@ -642,6 +704,15 @@ own line for another port. It reads
 `/etc/codex/config.toml`, `/etc/codex/managed_config.toml`, `/etc/codex/requirements.toml` and
 the managed preferences `com.openai.codex` (with `plutil`), skips any it cannot read, and never
 writes them.
+
+`argus codex wrap on` adds one entry at the end of `hooks.PreToolUse` in `$CODEX_HOME/hooks.json`,
+so every other hook keeps its place, and copies the file once to `hooks.json.before-argus`; `off`,
+and `disconnect` too, take exactly that entry out, and give the file's old bytes back when nothing
+else has changed. In `status --json`, `wrap` has `on`, `trusted` (you have trusted it in Codex, so
+Codex runs it), `todo` (what is left to you, in plain words), `blocked` (why it has no effect),
+`beside` (other hooks of yours around commands, and what that means for them) and `file`. After
+`off` or `disconnect`, `warning` names what is left to look after: hooks of yours that Codex wants to
+have trusted again because their place changed.
 
 `argus update` asks GitHub for the latest release of `f8fvwgzc/argus` (the answer is
 cached with its ETag in `update.json` in the data folder). It installs the release's
@@ -746,8 +817,8 @@ listed. A rule in `on` recovered more than 15% of the time over at least 200 ite
 shadow for new items by itself. With "Share held out" above 0, that share of new conversations
 goes out without Argus's shortened outputs, packs and notes, and the page compares the two
 groups. The templates for your requests are used in both, or in neither when "Rewrite each request
-you type" is off. A held-out conversation gets neither
-the map nor the line.
+you type" is off, and what `argus wrap` shortens is short in both. A held-out conversation gets
+neither the map nor the line.
 
 **Prompt caching.** The agent resends the whole conversation every turn, and the provider
 charges much less for the unchanged start of it. Argus decides how to rewrite each item
@@ -776,7 +847,11 @@ Argus sent it, so that a restart sends the same bytes. For the windows after a c
 counts only. A copy of a conversation (a fork, a
 side chat) stores those of the history it shares. No tool output of these conversations is
 stored; the board and the review agent keep the start of each tool output in their own
-conversations. Settings go to `daemon.json`, and `serve.log` gets one line per model request
+conversations. With `argus codex wrap on`, the whole output of each command that was shortened is
+kept in `/tmp/argus-<your user number>/`, readable only by you, for two days and at most 512 MB in
+all. `codex-sessions` in the data folder has the command rules each Codex session has had and the
+names of your shell's functions and aliases.
+Settings go to `daemon.json`, and `serve.log` gets one line per model request
 without any content.
 Request traces, the replay of past sessions and the fixed-prefix report stay in memory.
 The credentials of your agent pass through and are never stored or logged. `argus usage discover` stores
@@ -896,7 +971,7 @@ each, and what was left out on purpose, is in `docs/PRIOR_ART.md`.
 | Add graph context | `inject_context` | on | The evidence pack after a typed message about the code; never for Codex's background requests |
 | Apply the rules to tool output | `shorten_outputs` | on | The master switch of every rule below; off, new outputs get no rule, not even in shadow |
 | Rules | `rules` | `check`, `search_cap`, `repeat_pointer`, `inert`, `path_fold`, `json_minify` on; `skeleton`, `line_clip`, `noise`, `lockfile` shadow; `rerun_delta`, `read_delta` measured only | The mode of each rule: off, shadow or on |
-| Share held out | `holdout_share` | 0 | The share of new conversations (0 to 1) that go out without Argus's shortened outputs, packs and notes, for comparison. The templates for your requests are used in both groups, or in neither with `enhance_prompts` off |
+| Share held out | `holdout_share` | 0 | The share of new conversations (0 to 1) that go out without Argus's shortened outputs, packs and notes, for comparison. The templates for your requests are used in both groups, or in neither with `enhance_prompts` off; what `argus wrap` shortens is short in both |
 | Map after a compaction | `working_map` | shadow | `off`; `shadow` counts what Codex looks up again after a compaction and sends nothing; `trial` sends a small map of the files it worked on after half of the compactions, by a coin; `on` after every one. Needs "Add graph context" on |
 | Rewrite each request you type with the prompt templates | `enhance_prompts` | on | Each new message you type loses its filler words and goes into the template of its kind before it is sent. Off, what you type is sent as you typed it. Messages already sent keep their text, so the cache is not broken. `argus ab` sets it for its two arms and puts yours back at the end |
 | Read several things in one step | `batch_reads` | off | `off`; `trial` sends one line that asks for it in half of the new conversations, by a coin; `on` in every new one. Not in a conversation whose `AGENTS.md` asks for it already (`argus init --batch`). Needs "Add graph context" and the prompt enhancer on |
@@ -938,9 +1013,11 @@ output_per_mtok = 0.0
 ```
 
 This stops Argus, removes the start-at-login entry, removes the Argus line and the
-`local_graph` tool from `~/.codex/config.toml`, and deletes `~/.local/bin/argus` and the
-`lge` link beside it. An address that Argus replaced (`--force`, for example a company gateway)
-is put back where it was. Your config from before Argus stays at
+`local_graph` tool from `~/.codex/config.toml` and Argus's hook from `~/.codex/hooks.json`, and
+deletes `~/.local/bin/argus` and the `lge` link beside it. When `hooks.json` cannot be changed, the
+script says so; without Argus the hook does nothing. An address that Argus replaced (`--force`, for
+example a company gateway) is put back where it was. `--purge` also deletes the kept command outputs
+(`/tmp/argus-<your user number>`), which otherwise go when `/tmp` is cleaned. Your config from before Argus stays at
 `~/.codex/config.toml.before-argus` (or `config.toml.before-lge`, from an install before
 the rename). Settings that your company manages (`/etc/codex`, managed preferences) were never
 changed, so nothing there needs undoing.
@@ -966,6 +1043,7 @@ Docker: `docker compose down` (add `-v` to delete the data volume).
 | Codex hangs or keeps retrying | The line is in `~/.codex/config.toml` but Argus is not running. Start it (`argus serve`, or install with `--autostart`), or remove the line |
 | `The '<model>' model is not supported when using Codex with a ChatGPT account` | This comes from OpenAI, not argus: the model in your config is not available to your account in this Codex version. Pick one from `~/.codex/models_cache.json`, e.g. `codex -m <model>` |
 | Log shows `failed to connect to websocket: 426` | Expected: Argus declines the WebSocket and Codex switches to HTTP, which Argus can read |
+| Codex still reads whole outputs after `argus codex wrap on` | Run `argus codex status`: it says when Codex does not run the hook yet (trust it under Settings > Hooks in the Codex app, or with `/hooks` in a terminal) and when a setting or a rule file is in the way. Commands that [stay as they are](#shorter-command-output-argus-codex-wrap-on) are not meant to change |
 | Requests go to another proxy | `HTTP_PROXY` or `ALL_PROXY` is set in your shell: add `127.0.0.1` to `NO_PROXY` |
 | Codex gets `502` from Argus on a company network | Argus could not reach OpenAI. Look for the line `argus: outbound: …` in `~/.argus/serve.log`: it says which certificates and which proxy Argus uses. See [On a company network](#on-a-company-network) below |
 | `port 8787 is in use` | Another proxy (for example Headroom) holds the port. Quit it and try again, or install with `--port 8788` and use that port in the config line |
@@ -1042,6 +1120,9 @@ Not covered yet:
   titles and memory may change wording. Both Headroom and RTK report that shrinking tool
   output by 90% saves far less than 90% of the whole cost, because most of a request is
   the conversation itself.
+- **Shorter command output** was tested with Codex 0.160.0: with its app server, which the Codex
+  desktop app also uses, and a stand-in for the model. The desktop app's own page for trusting
+  hooks was not. It runs on macOS and Linux.
 - **Edges marked inferred or unresolved are not verified.** Argus says so in every answer.
 - **One process owns each database.** While the daemon runs, use its page, API and MCP
   tools rather than `argus index` on the same repository.
@@ -1063,6 +1144,7 @@ Not covered yet:
 | argus-router | Reasoning-level recommendation from change impact (logged; applied only with `router_apply`) |
 | argus-session | `argus run`: one Codex session per task from its evidence pack |
 | argus-filter | Lint, type, test and build output reduced to failures and warnings |
+| argus-wrap | `argus wrap` and the Codex hook that puts it in front of commands: which commands, what their output becomes, and the rules it must not touch |
 | argus-usage | Codex token usage parsing and reports |
 | argus-profile | Recorded profiles (flame graphs): reads the common formats, ties frames to symbols, writes the short text for an agent (no database) |
 | argus-mcp | MCP server |

@@ -235,6 +235,7 @@ fn request(sandbox: Option<&str>, approve_for_me: bool) -> SessionRequest {
         effort: None,
         sandbox: sandbox.map(str::to_string),
         approve_for_me,
+        raw: false,
     }
 }
 
@@ -301,6 +302,24 @@ fn fake_codex(dir: &Path, help: &str) -> (PathBuf, PathBuf) {
     .unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     (bin, calls)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_raw_session_has_argus_raw_in_its_environment() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("codex");
+    std::fs::write(&bin, "#!/bin/sh\ncat > /dev/null\nprintf 'raw=%s' \"$ARGUS_RAW\"\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let runner = CodexRunner::new(bin.to_string_lossy());
+    for (raw, said) in [(true, "raw=1"), (false, "raw=")] {
+        let request = SessionRequest {
+            raw,
+            ..request(None, false)
+        };
+        assert_eq!(runner.run(&request).unwrap().events, said);
+    }
 }
 
 #[cfg(unix)]

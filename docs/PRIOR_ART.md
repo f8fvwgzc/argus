@@ -140,12 +140,17 @@ summarise a format Argus does not recognise).
 | Code-mode results: several commands, exec results printed as JSON | Caveman (code-mode result unwrapping), checked against Codex's source | `command::script_plan`, `responses::unframe` |
 | Past sessions replayed through the rules; commands corrected after a usage error | RTK (`discover`, and `learn` with a window of 3 calls), Token Optimizer (reads Codex rollouts) | `argus-proxy::discover`, `argus usage discover` |
 | A terse-replies skill and AGENTS.md section | Caveman (terse reply rules), RTK (terse directive); written in Argus's own words | `argus_bench::agents`, `argus init --terse` |
+| A hook puts a wrapper in front of the commands the agent runs, and the agent reads a short output (since v0.4.0) | RTK (`rtk init --codex`, `rtk hook codex`) | `argus-wrap`, `argus codex wrap on` |
+| The whole output of a shortened command is kept in a file the closing line names | RTK (its tee files and `rtk recall`) | `argus-wrap::keep` |
+| One line per commit, listings without permissions and owners, paths by folder, processes by load, log lines alike counted | RTK's per-command filters; the forms and the code are Argus's own | `argus-wrap::filters` |
 | AGENTS.md lines on condensed output and on batching read-only commands | RTK (awareness note), Caveman (tool-run rule) | `argus_bench::agents`, `argus init`, `argus init --batch` |
 
 ### Deliberately not adopted from these three
 
-- Rewriting commands through a Codex hook: it breaks Codex's saved approvals and runs
-  commands again, and the proxy already sees every output.
+- Rewriting commands through a Codex hook, until v0.4.0: it can break Codex's saved approvals,
+  and the proxy already sees every output. Since then it is there, off by default, because the
+  proxy cannot tell which commands some scripts run. A command that a rule may be about is left
+  alone, so approvals hold, and nothing runs twice.
 - A retrieve tool answered inside the proxy: it changes tool definitions and calls, and
   would make the proxy edit the response stream.
 - Pointers for written file bodies, truncated tool-call arguments: Argus never touches tool
@@ -154,7 +159,8 @@ summarise a format Argus does not recognise).
   model or the reasoning, or cuts answers.
 - Setting `model_verbosity` or prompt-cache retention in flight: body fields outside Argus's
   forward-as-is contract; `argus init` only mentions `model_verbosity` as your choice.
-- Compacting `git diff` and `git show`: the model writes patches from diffs.
+- Compacting `git diff` and `git show`: the model writes patches from diffs. `argus wrap` leaves
+  out whole files of a patch that Codex would cut in the middle, and names each.
 - Head and tail caps on unknown output, log-template merging, folding library stack
   frames: they summarise formats Argus does not recognise.
 - An in-memory store of originals with a recall tool: needed only for caps Argus does not
@@ -168,7 +174,8 @@ summarise a format Argus does not recognise).
 - Top-N lint lists, head-biased line caps, first-N stack frames, tree depth cuts, row caps
   on listings, shortened paths: each can drop a finding or make a path unopenable.
 - Eliding base64, slimming HTML and Markdown bodies, compacting `env`, `psql`, `git log`
-  and branch lists: rare in coding sessions, or lossy without a way back.
+  and branch lists: rare in coding sessions, or lossy without a way back. (`argus wrap` has the way
+  back, and shortens `git log`.)
 - Parsers for JUnit XML or JSON test reports: agents write them to files; JSON printed to
   stdout still gets `json_minify`.
 - Attributing `write_stdin` polls to their command: a poll is a fragment of the run.

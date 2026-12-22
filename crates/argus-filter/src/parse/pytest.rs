@@ -5,25 +5,52 @@
 //! and `ERRORS` sections above it hold one traceback block per test, which gives the
 //! line and the excerpt. Either can be missing (`-rN`, `--tb=no`, a run cut short), so
 //! each is used alone when the other is absent.
+//!
+//! What a failing test printed (`Captured stdout call`) is in no failure: those lines are
+//! left among the ones not read, under the title of their test.
 
-use super::{closing_state, count_of, number, pattern, Parsed};
+use super::{closing_state, mark, number, pattern, Parsed};
 use crate::format::{clip_lines, failure};
 use crate::Failure;
+use std::collections::{HashMap, HashSet};
 
 pattern!(SECTION, r"^={2,} (.+?) ={2,}$");
 pattern!(BLOCK, r"^_{2,} (.+?) _{2,}$");
 pattern!(ENTRY, r"^(FAILED|ERROR) (.+)$");
 pattern!(
     TALLY,
-    r"^(?:\d+ [a-z]+(?:, )?)+ in [0-9.]+s(?: \([0-9:]+\))?$|^no tests ran in [0-9.]+s(?: \([0-9:]+\))?$"
+    r"^(?:\d+ (?:subtests )?[a-z]+(?:, )?)+ in [0-9.]+s(?: \([0-9:]+\))?$|^no tests ran in [0-9.]+s(?: \([0-9:]+\))?$"
 );
+// What failed in a tally: `2 failed, 5 passed, 1 error`, `3 subtests failed`.
+pattern!(FAILED_COUNT, r"\b(\d+) (?:subtests )?(?:failed|errors?)\b");
 pattern!(TIMING, r" in [0-9.]+s(?: \([0-9:]+\))?$");
 // `tests/test_cart.py:14: AssertionError`, `tests/test_cart.py:14: in test_x`, `/abs/test_x.py:40`
 pattern!(LOCATION, r"^([^\s:][^:]*):(\d+)(?::(?: (.*))?)?$");
 pattern!(NATIVE_FRAME, r#"^\s*File "(.+)", line (\d+)"#);
 pattern!(CAPTURED, r"^-{2,} (?:Captured|generated) .* -{2,}$");
 pattern!(VERBOSE, r"^(\S+::\S.*?) (?:FAILED|ERROR)(?:\s+\[\s*\d+%\])?$");
+// Lines that say only what runs and what passed: the session's header, a dot for each
+// test (`,`, `u` and `-` for a subtest), `tests/test_a.py::test_x PASSED`. Not a skipped
+// test, which has its reason.
+pattern!(
+    PROGRESS,
+    r"^(?:platform |rootdir: |configfile: |inifile: |testpaths: |cachedir: |plugins: |metadata: |asyncio: mode=|collecting |collected \d+ items?|bringing up nodes|created: \d+/\d+ workers|\d+ workers? \[|scheduling tests via |gw\d+ [\[IC]|(?:\S+ )?[.FEsxXR]+(?:\s*\[\s*\d+%\])?$|(?:\S+\.py )?[.,uFEsxXR-]+\s*\[\s*\d+%\]$|\S+\.py [.,uFEsxXR][.,uFEsxXR-]*$|\S+::\S.*? PASSED(?:\s+\[\s*\d+%\])?$|\S+\.py::\S+\s*$|\[gw\d+\] \[\s*\d+%\] (?:PASSED|FAILED|ERROR) )"
+);
+// Why the run ended before its end: `!!! stopping after 1 failures !!!`.
+pattern!(STOPPED, r"^!{2,} (.+?) !{2,}$");
+// In the warnings summary: `  /home/dev/shop/a.py:12: DeprecationWarning: use b()`, under
+// the tests it came from.
+pattern!(
+    WARNING,
+    r"^  (\S.*?):(\d+): ((?:[\w.]+)?(?:Warning|Error|Exception)\b.*)$"
+);
+// A bad command line. psql and unittest start their errors like this too.
 pattern!(USAGE, r"^ERROR: (.+)$");
+// unittest puts one above the name of a test that failed.
+pattern!(RULE, r"^={5,}$");
+// The last line of a failed doctest, below what was expected and what came.
+pattern!(DOCTEST, r"^\S.*:\d+: (?:DocTestFailure|UnexpectedException)$");
+pattern!(STATEMENT, r"^\d* *>>> ");
 // `rootdir: /home/dev/shop` (older versions add `, configfile: ...` on the same line)
 pattern!(ROOTDIR, r"^rootdir: (.+?)(?:, .*)?$");
 // `<shop.cart.Cart object at 0x7f3c1a2b4d10>`: the address is different on every run.
@@ -51,9 +78,12 @@ enum Section {
     Other,
     Tracebacks,
     Short,
+    Warnings,
 }
 
 struct Block<'a> {
+    /// The line its title is on; its lines follow.
+    at: usize,
     title: &'a str,
     lines: Vec<&'a str>,
     used: bool,
@@ -75,41 +105,65 @@ pub(crate) fn parse(text: &str) -> Parsed {
     let mut rootdir: Option<&str> = None;
     let mut tally: Option<&str> = None;
     let mut blocks: Vec<Block> = Vec::new();
-    let mut entries: Vec<(&str, &str, Option<&str>)> = Vec::new();
+    let mut entries: Vec<(&str, &str)> = Vec::new();
     let mut verbose: Vec<&str> = Vec::new();
     let mut internal: Vec<&str> = Vec::new();
     let mut failures: Vec<Failure> = Vec::new();
+    let mut warnings: Vec<Failure> = Vec::new();
+    let mut stopped: Vec<&str> = Vec::new();
+    let mut read = vec![false; lines.len()];
+    mark(&mut read, &lines, &[&PROGRESS, &VERBOSE]);
+    // How many of the failures are errors of the command line.
+    let mut usage = 0;
+    // Where the paragraph being read starts, and up to where the warnings' lines are read.
+    let (mut paragraph, mut warned) = (0, 0);
 
     for (i, line) in lines.iter().copied().enumerate() {
+        if line.trim().is_empty() || SECTION.is_match(line) {
+            paragraph = i + 1;
+        }
         if let Some(c) = SECTION.captures(line) {
             let title = c.get(1).map_or("", |m| m.as_str());
             if TALLY.is_match(title) {
                 tally = Some(title);
                 section = Section::Other;
+                read[i] = true;
                 continue;
             }
-            session |= title.starts_with("test session starts");
             section = match title {
                 "FAILURES" | "ERRORS" => Section::Tracebacks,
                 t if t.starts_with("short test summary") => Section::Short,
+                t if t.starts_with("warnings summary") => Section::Warnings,
                 _ => Section::Other,
             };
+            let starts = title.starts_with("test session starts");
+            session |= starts;
+            // A section of another kind (coverage, durations, a plugin's) is shown.
+            read[i] = starts || section != Section::Other;
             continue;
         }
         // With `-q` the closing tally has no `=` rule around it.
         if TALLY.is_match(line) {
             tally = Some(line);
             section = Section::Other;
+            read[i] = true;
             continue;
         }
         if let Some(rest) = line.strip_prefix(INTERNAL) {
             internal.push(rest.strip_prefix(' ').unwrap_or(rest));
+            read[i] = true;
+            continue;
+        }
+        if let Some(c) = STOPPED.captures(line) {
+            stopped.extend(c.get(1).map(|m| m.as_str()));
+            read[i] = true;
             continue;
         }
         match section {
             Section::Tracebacks => {
                 if let Some(c) = BLOCK.captures(line) {
                     blocks.push(Block {
+                        at: i,
                         title: c.get(1).map_or("", |m| m.as_str()),
                         lines: Vec::new(),
                         used: false,
@@ -118,14 +172,32 @@ pub(crate) fn parse(text: &str) -> Parsed {
                     block.lines.push(line);
                 }
             }
+            Section::Warnings => {
+                if line.starts_with("-- Docs: ") {
+                    read[i] = true;
+                    section = Section::Other;
+                } else if let Some(c) = WARNING.captures(line) {
+                    // The lines under it up to the next blank one are the rest of the
+                    // message and the statement; those above it are the tests.
+                    if i >= warned {
+                        warned = i + lines[i..].iter().take_while(|l| !l.trim().is_empty()).count();
+                        read[paragraph..warned].fill(true);
+                    }
+                    // The category does not say what to do: each message is its own rule.
+                    warnings.push(failure(
+                        strip_root(&c[1], rootdir),
+                        number(&c[2]),
+                        "warning",
+                        &c[3],
+                        &[],
+                    ));
+                }
+            }
             Section::Short => {
                 if let Some(c) = ENTRY.captures(line) {
-                    let titles: Vec<&str> = blocks.iter().map(|b| b.title).collect();
-                    let (node_id, message) = split_entry(c.get(2).map_or("", |m| m.as_str()), &titles);
-                    let entry = (c.get(1).map_or("", |m| m.as_str()), node_id, message);
-                    if !entries.iter().any(|e| e.0 == entry.0 && e.1 == entry.1) {
-                        entries.push(entry);
-                    }
+                    read[i] = true;
+                    let part = |n: usize| c.get(n).map_or("", |m| m.as_str());
+                    entries.push((part(1), part(2)));
                 }
             }
             Section::Other => {
@@ -133,7 +205,12 @@ pub(crate) fn parse(text: &str) -> Parsed {
                     verbose.push(c.get(1).map_or("", |m| m.as_str()));
                 } else if let Some(c) = ROOTDIR.captures(line) {
                     rootdir = c.get(1).map(|m| m.as_str());
-                } else if let Some(c) = USAGE.captures(line) {
+                } else if let Some(c) = USAGE
+                    .captures(line)
+                    // unittest puts another rule under the name and what the test says of itself.
+                    .filter(|_| !(i > 0 && RULE.is_match(lines[i - 1])))
+                    .filter(|_| !lines.get(i + 1).is_some_and(|l| l.starts_with("-----")))
+                {
                     // A bad command line or a missing path: the lines below say which.
                     let detail: Vec<String> = lines[i + 1..]
                         .iter()
@@ -141,24 +218,45 @@ pub(crate) fn parse(text: &str) -> Parsed {
                         .take(5)
                         .map(|l| l.to_string())
                         .collect();
+                    read[i..=i + detail.len()].fill(true);
                     failures.push(failure("", None, "pytest", &c[1], &detail));
+                    usage += 1;
                 }
             }
         }
     }
 
+    for block in &blocks {
+        let end = block.at + 1 + block.lines.len();
+        match block.lines.iter().position(|l| CAPTURED.is_match(l)) {
+            // The title stays with what its test printed.
+            Some(captured) => read[block.at + 1..block.at + 1 + captured].fill(true),
+            None => read[block.at..end].fill(true),
+        }
+    }
+
     // 1. The summary lines, each completed from its traceback block.
-    for (kind, node_id, message) in &entries {
+    let titles = known(blocks.iter().map(|b| b.title));
+    let mut places: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, block) in blocks.iter().enumerate() {
+        places.entry(block.title).or_default().push(i);
+    }
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    for (kind, entry) in &entries {
+        let (node_id, message) = split_entry(entry, &titles);
+        if !seen.insert((*kind, node_id)) {
+            continue;
+        }
         let (file, rest) = match node_id.split_once("::") {
             Some((file, rest)) => (file, Some(rest)),
-            None => (*node_id, None),
+            None => (node_id, None),
         };
-        let digest = pick(&mut blocks, kind, file, rest)
+        let digest = pick(&mut blocks, &places, kind, file, rest)
             .map(|block| digest(&block.lines, file))
             .unwrap_or_default();
         // The summary cuts messages at the terminal width; the traceback has them whole.
         let message = match (message, &digest.error) {
-            (Some(m), _) if !m.is_empty() && !m.ends_with("...") => (*m).to_string(),
+            (Some(m), _) if !m.is_empty() && !m.ends_with("...") => m.to_string(),
             (_, Some(e)) => e.clone(),
             (m, None) => m.unwrap_or("").to_string(),
         };
@@ -202,17 +300,25 @@ pub(crate) fn parse(text: &str) -> Parsed {
         failures.push(failure("", None, "INTERNALERROR", last, &clip_lines(trace, 0, 8)));
     }
 
-    let reported = tally.map(|t| count_of(t, "failed") + count_of(t, "error") + count_of(t, "errors"));
+    let reported = tally.map(|t| {
+        let counts = FAILED_COUNT.captures_iter(t);
+        counts.filter_map(|c| c[1].parse::<usize>().ok()).sum()
+    });
     let (closed, trailing) = closing_state(text, &[&CLOSE_RULED, &CLOSE_QUIET], &[]);
+    let mut summary: Vec<String> = tally.map(|t| TIMING.replace(t, "").into_owned()).into_iter().collect();
+    summary.extend(stopped.iter().map(|s| s.to_string()));
     Parsed {
-        recognised: session || tally.is_some() || !blocks.is_empty() || !entries.is_empty() || !failures.is_empty(),
-        partial: false,
-        summary: tally.map(|t| TIMING.replace(t, "").into_owned()),
+        recognised: session || tally.is_some() || !blocks.is_empty() || !entries.is_empty() || failures.len() > usage,
+        // Stopped before its end, and nothing that failed says why (Ctrl-C).
+        partial: !stopped.is_empty() && failures.is_empty(),
+        summary: (!summary.is_empty()).then(|| summary.join("; ")),
         reported,
         failures,
-        warnings: Vec::new(),
+        warnings,
+        warnings_inform: true,
         closed,
         trailing,
+        read,
         ..Parsed::default()
     }
 }
@@ -221,7 +327,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
 /// separator itself (`test_x[a - b] - assert 1 == 2`), so with parameters the node id
 /// runs to a `]`: the one that gives the title of a traceback block when there is such
 /// a block, the first one otherwise.
-fn split_entry<'a>(rest: &'a str, titles: &[&str]) -> (&'a str, Option<&'a str>) {
+fn split_entry<'a>(rest: &'a str, titles: &HashSet<&str>) -> (&'a str, Option<&'a str>) {
     const SEPARATOR: &str = " - ";
     let Some(first) = rest.find(SEPARATOR) else {
         return (rest, None);
@@ -236,14 +342,9 @@ fn split_entry<'a>(rest: &'a str, titles: &[&str]) -> (&'a str, Option<&'a str>)
         .filter(|&i| rest[..i].ends_with(']'))
         .collect();
     let has_block = |node_id: &str| {
-        node_id.split_once("::").is_some_and(|(_, tail)| {
-            let title = block_title(tail);
-            titles.iter().any(|t| {
-                *t == title
-                    || t.strip_suffix(title.as_str())
-                        .is_some_and(|head| head.ends_with(" of "))
-            })
-        })
+        node_id
+            .split_once("::")
+            .is_some_and(|(_, tail)| titles.contains(block_title(tail).as_str()))
     };
     if let Some(&i) = after_bracket.iter().find(|&&i| has_block(&rest[..i])) {
         return at(i);
@@ -254,10 +355,25 @@ fn split_entry<'a>(rest: &'a str, titles: &[&str]) -> (&'a str, Option<&'a str>)
     at(after_bracket.first().copied().unwrap_or(first))
 }
 
+/// The titles, and what each is of: `test_x` for `ERROR at setup of test_x`.
+fn known<'a>(titles: impl Iterator<Item = &'a str>) -> HashSet<&'a str> {
+    let of = |title: &'a str| title.match_indices(" of ").map(move |(at, of)| &title[at + of.len()..]);
+    titles
+        .flat_map(|title| std::iter::once(title).chain(of(title)))
+        .collect()
+}
+
 /// Finds the traceback block of a summary line by the title pytest gives it: the node
 /// id without its file, with `.` between class and function. Two files can have a test
-/// of the same name, so a block that mentions the file wins.
-fn pick<'b, 'a>(blocks: &'b mut [Block<'a>], kind: &str, file: &str, rest: Option<&str>) -> Option<&'b mut Block<'a>> {
+/// of the same name, so a block that mentions the file wins. `places` has the blocks of
+/// each title.
+fn pick<'b, 'a>(
+    blocks: &'b mut [Block<'a>],
+    places: &HashMap<&str, Vec<usize>>,
+    kind: &str,
+    file: &str,
+    rest: Option<&str>,
+) -> Option<&'b mut Block<'a>> {
     let titles: Vec<String> = match (kind, rest) {
         ("ERROR", None) => vec![format!("ERROR collecting {file}")],
         ("ERROR", Some(rest)) => {
@@ -268,14 +384,22 @@ fn pick<'b, 'a>(blocks: &'b mut [Block<'a>], kind: &str, file: &str, rest: Optio
                 title,
             ]
         }
-        (_, Some(rest)) => vec![block_title(rest)],
+        (_, Some(rest)) => vec![block_title(rest), format!("[doctest] {rest}")],
         (_, None) => vec![file.to_string()],
     };
-    let matches = |b: &Block| !b.used && titles.iter().any(|t| t == b.title);
-    let index = blocks
+    let mut free: Vec<usize> = titles
         .iter()
-        .position(|b| matches(b) && b.lines.iter().any(|l| l.contains(file)))
-        .or_else(|| blocks.iter().position(matches))?;
+        .filter_map(|title| places.get(title.as_str()))
+        .flatten()
+        .copied()
+        .filter(|&i| !blocks[i].used)
+        .collect();
+    free.sort_unstable();
+    let index = free
+        .iter()
+        .copied()
+        .find(|&i| blocks[i].lines.iter().any(|l| l.contains(file)))
+        .or(free.first().copied())?;
     blocks[index].used = true;
     Some(&mut blocks[index])
 }
@@ -326,8 +450,8 @@ fn same_file(a: &str, b: &str) -> bool {
 }
 
 /// Keeps the lines of a traceback that carry the failure: the failing statements
-/// (`>`), the error (`E`), and where each frame is. Source context, local variables
-/// and captured output are dropped.
+/// (`>`), the error (`E`), and where each frame is. Source context and local variables
+/// are dropped; what the test printed is not part of the traceback.
 fn digest(lines: &[&str], file: &str) -> Digest {
     let mut kept: Vec<String> = Vec::new();
     let mut locations: Vec<(String, u32)> = Vec::new();
@@ -382,13 +506,27 @@ fn digest(lines: &[&str], file: &str) -> Digest {
             frame_start = kept.len();
         }
     }
-    if kept.is_empty() {
-        kept = body
-            .iter()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| l.to_string())
-            .collect();
-    }
+    // Nothing of a traceback, or a doctest: all of it, cut in the middle when it is long.
+    let shortened = |lines: &[&str]| {
+        let said = lines.iter().filter(|l| !l.trim().is_empty());
+        clip_lines(said.map(|l| l.to_string()).collect(), 3, 9)
+    };
+    let failed: Vec<usize> = (0..body.len()).filter(|&k| DOCTEST.is_match(body[k])).collect();
+    let excerpt = match failed.as_slice() {
+        [] if !kept.is_empty() => clip_lines(kept, 3, 9),
+        [] | [_] => shortened(&body),
+        // `--doctest-continue-on-failure`: one below the other, and above each the text up to
+        // it once more. Its own lines start at the last statement.
+        _ => {
+            let starts = std::iter::once(0).chain(failed.iter().map(|end| end + 1));
+            let one = |(start, end): (usize, &usize)| {
+                let lines = &body[start..=*end];
+                let statement = lines.iter().rposition(|l| STATEMENT.is_match(l));
+                shortened(&lines[statement.unwrap_or(0)..])
+            };
+            starts.zip(&failed).flat_map(one).collect()
+        }
+    };
     Digest {
         // The deepest frame inside the test's own file is where the test failed.
         line: locations
@@ -402,14 +540,14 @@ fn digest(lines: &[&str], file: &str) -> Digest {
             .find(|e| EXCEPTION_LINE.is_match(e))
             .or(errors.first())
             .cloned(),
-        excerpt: clip_lines(kept, 3, 9),
+        excerpt,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::filter_output;
+    use crate::{filter_for_proxy, filter_output, FilterOptions};
 
     const PASS: &str = include_str!("../../testdata/pytest_pass.txt");
     const FAIL_LONG: &str = include_str!("../../testdata/pytest_fail_long.txt");
@@ -464,7 +602,7 @@ mod tests {
         assert_eq!(method.message, "assert 201 == 400");
         assert!(
             !method.excerpt.contains("created order 17"),
-            "captured output is dropped"
+            "what a test printed is no part of its traceback"
         );
 
         // Two parameter sets of one test: two failures, each with its own traceback.
@@ -504,6 +642,269 @@ mod tests {
         assert!(!method.excerpt.contains("created order"));
     }
 
+    fn read(raw: &str) -> crate::ProxyFiltered {
+        let opts = FilterOptions {
+            keep_warnings: true,
+            ..FilterOptions::default()
+        };
+        filter_for_proxy("pytest", raw, &opts)
+    }
+
+    #[test]
+    fn what_a_failing_test_printed_is_shown_under_its_name() {
+        let captured = "____________________ TestCheckout.test_rejects_empty_cart _____________________\n\
+                        ----------------------------- Captured stdout call -----------------------------\n\
+                        created order 17 with 0 items\n\
+                        ------------------------------ Captured log call -------------------------------\n\
+                        WARNING  shop.orders:orders.py:44 order 17 has no items\n";
+        let got = read(FAIL_LONG);
+        assert_eq!(got.others.join("\n") + "\n", captured);
+        let text = got.with_others();
+        let (_, printed) = captured.split_once('\n').unwrap();
+        assert!(
+            text.ends_with(&format!(
+                "summary: 4 failed, 3 passed, 1 error\nalso printed:\n__ TestCheckout.test_rejects_empty_cart __\n{printed}"
+            )),
+            "{text}"
+        );
+        assert_eq!(read(PASS).others, Vec::<String>::new());
+        assert_eq!(read(COLLECT).others, Vec::<String>::new());
+    }
+
+    #[test]
+    fn of_many_printed_lines_the_errors_stay_under_the_name_of_their_test() {
+        let mut raw =
+            String::from("============================= test session starts ==============================\n");
+        raw.push_str("=================================== FAILURES ===================================\n");
+        for n in 0..20 {
+            raw.push_str(&format!(
+                "_________________________________ test_order_{n} _________________________________\n\
+                 tests/test_orders.py:{n}: in test_order_{n}\n    assert 500 == 201\nE   assert 500 == 201\n\
+                 ------------------------------ Captured log call -------------------------------\n\
+                 INFO     shop.api:api.py:31 POST /orders/{n}, a line of some length that says little\n\
+                 ERROR    shop.db:db.py:88 duplicate key value {n}\n\
+                 INFO     shop.api:api.py:52 answered after 3 ms, another line that says little\n"
+            ));
+        }
+        raw.push_str("============================== 20 failed in 0.40s ==============================\n");
+        let text = read(&raw).with_others();
+        for n in 0..20 {
+            let title = text
+                .find(&format!("\n__ test_order_{n} __\n"))
+                .unwrap_or_else(|| panic!("{n}: {text}"));
+            let error = text
+                .find(&format!("ERROR    shop.db:db.py:88 duplicate key value {n}\n"))
+                .unwrap();
+            let next = text
+                .find(&format!("\n__ test_order_{} __\n", n + 1))
+                .unwrap_or(text.len());
+            assert!(title < error && error < next, "{n}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_starts_with_error_alone_is_not_pytest_s() {
+        let rows: String = (0..40).map(|n| format!(" {n} | order {n}\n")).collect();
+        let psql = format!(" id | name\n----+------\n{rows}(40 rows)\n\nERROR:  relation \"order_items\" does not exist\nLINE 1: select count(*) from order_items\n");
+        let unittest: String = (0..4)
+            .map(|n| {
+                format!(
+                    "======================================================================\n\
+                     ERROR: test_tax_{n} (test_b.Orders)\n\
+                     ----------------------------------------------------------------------\n\
+                     Traceback (most recent call last):\n  File \"/srv/test_b.py\", line 7, in err\n    price(\"tax\")\nKeyError: 'tax'\n\n"
+                )
+            })
+            .collect();
+        for (tool, raw) in [
+            ("psql", &psql),
+            ("", &psql),
+            ("python3", &unittest),
+            ("make", &unittest),
+        ] {
+            let got = filter_for_proxy(tool, raw, &FilterOptions::default());
+            assert!(!got.recognised && got.failures.is_empty(), "{tool}: {}", got.text);
+        }
+        // Beside a run of pytest its tests are none of pytest's failures either, whether or not
+        // they say what they are for. All are shown with what went wrong.
+        let described = unittest.replace("(test_b.Orders)\n", "(test_b.Orders)\nThe tax of an order.\n");
+        for unittest in [unittest, described] {
+            let many: String = (0..3).map(|n| unittest.replace("tax_", &format!("tax_{n}"))).collect();
+            let got = read(&(many + PASS));
+            assert!(got.failures.is_empty(), "{}", got.text);
+            let text = got.with_others();
+            assert_eq!(text.matches("ERROR: test_tax_").count(), 12, "{text}");
+            assert_eq!(text.matches("KeyError: 'tax'\n").count(), 12, "{text}");
+        }
+        // A command that names pytest gets what pytest says of its own command line.
+        let got = read("ERROR: file or directory not found: tests/gone.py\n\n");
+        assert_eq!(got.failures.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_doctest_is_one_failure_with_what_came() {
+        let raw = "============================= test session starts ==============================\n\
+                   shop/cart.py F                                                           [  0%]\n\
+                   =================================== FAILURES ===================================\n\
+                   ___________________________ [doctest] shop.cart.total ___________________________\n\
+                   001 The total of a cart.\n002 \n003 >>> total([])\n004 >>> total([1, 2])\n\
+                   Expected:\n    4.0\nGot:\n    3.0\n\n/home/dev/shop/shop/cart.py:4: DocTestFailure\n\
+                   =========================== short test summary info ============================\n\
+                   FAILED shop/cart.py::shop.cart.total\n\
+                   ======================== 1 failed, 211 passed in 1.31s =========================\n";
+        let got = read(raw);
+        assert_eq!(got.failures.len(), 1, "{}", got.text);
+        let failed = &got.failures[0];
+        assert_eq!(
+            (failed.name.as_str(), failed.line),
+            ("shop/cart.py::shop.cart.total", Some(4))
+        );
+        assert!(
+            failed.excerpt.contains("Expected:\n    4.0\nGot:\n    3.0"),
+            "{}",
+            failed.excerpt
+        );
+        assert_eq!(got.others, Vec::<String>::new());
+
+        // `--doctest-continue-on-failure`: every example that failed, each at its place.
+        let one = |n: usize| {
+            let text: String = (0..=n).map(|k| format!("{:03} >>> total([{k}])\n", k + 2)).collect();
+            format!("001 The total of a cart.\n{text}Expected:\n    {n}.0\nGot:\n    {n}.5\n\n/home/dev/shop/shop/cart.py:{}: DocTestFailure\n", n + 2)
+        };
+        let (head, rest) = raw.split_once("001 The total").unwrap();
+        let (_, tail) = rest.split_once("DocTestFailure\n").unwrap();
+        let all: String = (0..6).map(one).collect();
+        let got = read(&format!("{head}{all}{tail}"));
+        assert_eq!(got.failures.len(), 1, "{}", got.text);
+        let excerpt = &got.failures[0].excerpt;
+        for n in 0..6 {
+            let own = format!(
+                ">>> total([{n}])\nExpected:\n    {n}.0\nGot:\n    {n}.5\n/home/dev/shop/shop/cart.py:{}: DocTestFailure",
+                n + 2
+            );
+            assert!(excerpt.contains(&own), "{n}: {excerpt}");
+        }
+        assert_eq!(excerpt.lines().count(), 36, "{excerpt}");
+    }
+
+    #[test]
+    fn subtests_are_counted_and_their_marks_are_progress() {
+        let raw = "============================= test session starts ==============================\n\
+                   collected 200 items\n\n\
+                   tests/test_a1.py ,,,,.,,,-.                                              [ 50%]\n\
+                   tests/test_a2.py ,,,,.,,,,.                                              [100%]\n\
+                   ================= 200 passed, 800 subtests passed in 12.31s ==================\n";
+        let got = read(raw);
+        assert_eq!(got.with_others(), "ok: 200 passed, 800 subtests passed");
+        // A subtest that failed is a failure, whatever the tests say.
+        let failed = parse(&raw.replace("800 subtests passed", "2 subtests failed"));
+        assert_eq!(failed.reported, Some(2));
+        // Only a line of marks is one.
+        assert!(!PROGRESS.is_match("--") && !PROGRESS.is_match("u,") && !PROGRESS.is_match("a-b.py -x"));
+    }
+
+    #[test]
+    fn many_warnings_without_blank_lines_are_read_once() {
+        let mut raw =
+            String::from("=============================== warnings summary ===============================\n");
+        for n in 0..20_000 {
+            raw.push_str(&format!("  /x/a.py:{n}: DeprecationWarning: use b\n"));
+        }
+        raw.push_str("-- Docs: https://docs.pytest.org\n1 passed, 20000 warnings in 0.10s\n");
+        let begun = std::time::Instant::now();
+        let parsed = parse(&raw);
+        assert_eq!(parsed.warnings.len(), 20_000);
+        assert!(parsed.read.iter().all(|read| *read));
+        // Reading every paragraph again for each of its lines took a hundred times as long.
+        assert!(begun.elapsed().as_secs() < 3, "{:?}", begun.elapsed());
+    }
+
+    #[test]
+    fn a_run_that_stopped_early_says_so() {
+        let raw = "============================= test session starts ==============================\n\
+                   collected 40 items\n\ntests/test_a.py ..F\n\n\
+                   =================================== FAILURES ===================================\n\
+                   ____________________________________ test_c ____________________________________\n\
+                   tests/test_a.py:5: in test_c\n    assert 1 == 2\nE   assert 1 == 2\n\
+                   =========================== short test summary info ============================\n\
+                   FAILED tests/test_a.py::test_c - assert 1 == 2\n\
+                   !!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n\
+                   ========================= 1 failed, 2 passed in 0.02s ==========================\n";
+        let got = read(raw);
+        assert!(
+            got.text
+                .ends_with("summary: 1 failed, 2 passed; stopping after 1 failures\n"),
+            "{}",
+            got.text
+        );
+        assert_eq!(got.others, Vec::<String>::new());
+
+        // Ctrl-C after two passes: not a pass, whatever the tally says.
+        let raw = "============================= test session starts ==============================\n\
+                   collected 3 items\n\ntests/test_a.py ..\n\n\
+                   !!!!!!!!!!!!!!!!!!!!!!!!!!!!!! KeyboardInterrupt !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n\
+                   /home/dev/shop/tests/test_a.py:9: KeyboardInterrupt\n\
+                   (to show a full traceback on KeyboardInterrupt use --full-trace)\n\
+                   ============================== 2 passed in 0.31s ===============================\n";
+        let got = read(raw);
+        assert!(got.unparsed > 0, "{got:?}");
+        assert!(got.others[0].ends_with("test_a.py:9: KeyboardInterrupt"), "{got:?}");
+    }
+
+    #[test]
+    fn warnings_and_the_reasons_of_skipped_tests_are_kept() {
+        let raw = "============================= test session starts ==============================\n\
+                   platform linux -- Python 3.12.1, pytest-8.2.2, pluggy-1.5.0\nrootdir: /home/dev/shop\ncollected 4 items\n\n\
+                   tests/test_a.py::test_one PASSED                                         [ 25%]\n\
+                   tests/test_a.py::test_two SKIPPED (needs redis)                          [ 50%]\n\
+                   tests/test_a.py::test_three PASSED                                       [ 75%]\n\
+                   tests/test_a.py::test_four PASSED                                        [100%]\n\n\
+                   =============================== warnings summary ===============================\n\
+                   tests/test_a.py::test_one\ntests/test_a.py::test_three\n\
+                   \x20 /home/dev/shop/shop/orders.py:12: DeprecationWarning: datetime.utcnow() is deprecated\n\
+                   \x20   created = datetime.utcnow()\n\n\
+                   tests/test_a.py::test_four\n\
+                   \x20 /home/dev/shop/shop/db.py:7: DeprecationWarning: use connect() instead\n\
+                   \x20   return open_db()\n\n\
+                   -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n\
+                   =================== 3 passed, 1 skipped, 3 warnings in 0.12s ===================\n";
+        let got = read(raw);
+        assert_eq!(
+            got.with_others(),
+            "ok: 3 passed, 1 skipped, 3 warnings\nwarnings: 2 (2 rules)\n\
+             DeprecationWarning: datetime.utcnow() is deprecated (1)\n  at shop/orders.py:12\n\
+             DeprecationWarning: use connect() instead (1)\n  at shop/db.py:7\n\
+             also printed:\ntests/test_a.py::test_two SKIPPED (needs redis)                          [ 50%]\n"
+        );
+        // A run that failed for another reason did not fail because of its warnings.
+        let failed = FilterOptions {
+            passed: Some(false),
+            keep_warnings: true,
+            ..FilterOptions::default()
+        };
+        let got = filter_for_proxy(
+            "pytest",
+            &format!("{raw}ERROR: Coverage failure: total of 71 is less than fail-under=80\n"),
+            &failed,
+        );
+        assert!(got.text.contains("Coverage failure"), "{}", got.text);
+        assert!(got.failures.iter().all(|f| f.name != "warning"), "{}", got.text);
+    }
+
+    #[test]
+    fn another_section_is_shown() {
+        let raw = "...                                                                      [100%]\n\
+                   ================================ tests coverage ================================\n\
+                   _______________ coverage: platform linux, python 3.12.1-final-0 ________________\n\n\
+                   Name             Stmts   Miss  Cover\n------------------------------------\n\
+                   shop/orders.py      40      9    78%\n------------------------------------\n\
+                   TOTAL               40      9    78%\n3 passed in 0.12s\n";
+        let got = read(raw);
+        assert!(got.others.iter().any(|l| l.starts_with("shop/orders.py")), "{got:?}");
+        assert!(got.others.iter().any(|l| l.contains("tests coverage")), "{got:?}");
+        assert!(!got.others.iter().any(|l| l.starts_with("...")), "{got:?}");
+    }
+
     #[test]
     fn collection_errors_are_failures() {
         let (failures, text) = filter_output("pytest", COLLECT);
@@ -527,7 +928,7 @@ mod tests {
             import.excerpt,
             "tests/test_orders.py:3: in <module>\n    from shop.orders import create_order\nE   ImportError: cannot import name 'create_order' from 'shop.orders' (/home/dev/shop/shop/orders.py)"
         );
-        assert!(text.ends_with("summary: 2 errors\n"));
+        assert!(text.ends_with("summary: 2 errors; Interrupted: 2 errors during collection\n"));
     }
 
     #[test]
@@ -699,6 +1100,9 @@ mod tests {
 
     #[test]
     fn split_entry_prefers_the_id_a_traceback_block_has() {
+        fn split_entry<'a>(rest: &'a str, titles: &[&str]) -> (&'a str, Option<&'a str>) {
+            super::split_entry(rest, &known(titles.iter().copied()))
+        }
         assert_eq!(
             split_entry("a.py::t[x] - y] - boom", &[]),
             ("a.py::t[x]", Some("y] - boom"))

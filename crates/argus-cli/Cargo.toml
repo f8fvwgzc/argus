@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 argus-core = { path = "../argus-core" }
 argus-index = { path = "../argus-index" }
 argus-store = { path = "../argus-store" }
@@ -20,6 +20,7 @@ argus-bench = { path = "../argus-bench" }
 argus-usage = { path = "../argus-usage" }
 argus-filter = { path = "../argus-filter" }
 argus-proxy = { path = "../argus-proxy" }
+argus-wrap = { path = "../argus-wrap" }
 # The client of every call that leaves this computer (`argus update`): src/outbound.rs there.
 argus-providers = { path = "../argus-providers" }
 clap = { version = "4.6.7", features = ["derive", "env"] }
@@ -30,6 +31,7 @@ toml_edit.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # SHA-256 of a downloaded release (already in the tree through rustls).
 ring = "0.17"
+regex = "1.13.1"
 
 [[bin]]
 name = "argus"

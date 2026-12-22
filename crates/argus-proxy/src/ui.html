@@ -157,7 +157,7 @@
           <h2>Does Argus save? <span class="row"><span class="dim">Share held out</span><input type="number" id="holdout_share" min="0" max="1" step="0.05"><button id="holdout_save">Save</button></span></h2>
           <div class="wide">
             <div class="idea"><b id="proof_head"></b><div id="proof_detail"></div>
-              <div class="dim" id="proof_about">Share held out: this part of the new conversations goes out without Argus's shortened outputs, packs and notes. The templates for your requests are used in both groups, or in neither when "Rewrite each request you type" is off.</div></div>
+              <div class="dim" id="proof_about">Share held out: this part of the new conversations goes out without Argus's shortened outputs, packs and notes. The templates for your requests are used in both groups, or in neither when "Rewrite each request you type" is off. What argus wrap shortens is short in both groups, so what it saves does not show here.</div></div>
             <table id="proof"></table>
           </div>
           <div class="idea"><div class="dim" id="proof_note"></div><div id="proof_calculated"></div></div>
@@ -423,12 +423,14 @@ function render(s, seq) {
   const sv = s.saved;
   const removed = sv.tokens_before - sv.tokens_after;
   const an = s.annuity || {};
+  const wr = s.wrapped || {};
   const since = sv.since ? `at ${new Date(sv.since * 1000).toLocaleString()} (up ${Math.floor(s.uptime_seconds / 60)} min)` : '';
   $('cards').innerHTML = [
     ['Sessions', n(proxy.sessions), 'all stored; background and argus ab runs apart'],
     ['Input tokens', n(proxy.input_tokens), `cached ${pct(proxy.cached_input_tokens, proxy.input_tokens)}`],
     ['Output tokens', n(proxy.output_tokens), `reasoning ${pct(proxy.reasoning_tokens, proxy.output_tokens)}`],
     ['Removed from tool output', n(removed), `${n(sv.outputs_shortened)} outputs, ${pct(removed, sv.tokens_before)} smaller; since the daemon started ${since}, each change counted once`],
+    ...(wr.commands ? [['Shortened before Codex', n(wr.tokens_before - wr.tokens_after), `${n(wr.commands)} outputs, ${pct(wr.tokens_before - wr.tokens_after, wr.tokens_before)} smaller, by argus wrap; all stored sessions, each output counted once, at most as much of it as Codex would have shown; whole output opened ${n(wr.opened)} times`]] : []),
     ['Graph context added', n(sv.context_tokens), `${n(sv.contexts_added)} packs, and the briefs of board runs; since the daemon started ${since}, each counted once`],
     ['Kept out of requests', n(an.removed_tokens_sent), 'all stored sessions, on every request that carried the change'],
     // 'Packs sent' until 0.1.0: newer records count the templates too.

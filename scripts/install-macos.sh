@@ -16,6 +16,7 @@
 #   --workspace DIR   only folders under DIR may be indexed (repeatable; default: any folder)
 #   --force           replace an openai_base_url that points somewhere else
 #   --purge           with --uninstall: also delete ~/.argus and ~/.lge (graphs, usage log)
+#                     and the outputs of commands that argus wrap kept
 #
 # A LaunchAgent installed earlier (--autostart) is kept, with this run's port.
 # The checkout this runs from is recorded, so `argus update` can build the next release here.
@@ -39,7 +40,7 @@ while [ $# -gt 0 ]; do
     --uninstall) UNINSTALL=1; shift ;;
     --force) FORCE=1; shift ;;
     --purge) PURGE=1; shift ;;
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -52,6 +53,7 @@ OLD_BIN="$BIN_DIR/lge"
 DATA="$HOME/.argus"
 OLD_DATA="$HOME/.lge"
 CODEX_CONFIG="${CODEX_HOME:-$HOME/.codex}/config.toml"
+CODEX_HOOKS="${CODEX_HOME:-$HOME/.codex}/hooks.json"
 BACKUP="$CODEX_CONFIG.before-argus"
 # Written by installs before the rename; it holds the config from before any proxy, so it is kept.
 OLD_BACKUP="$CODEX_CONFIG.before-lge"
@@ -151,7 +153,14 @@ if [ "$UNINSTALL" = 1 ]; then
   remove_old_agent
   say "Removing the Argus line from $CODEX_CONFIG"
   if has_control; then
-    "$BIN" codex disconnect --port "$PORT" >/dev/null || remove_codex_line
+    # With a config.toml that cannot be read, the hook in hooks.json still goes. The first line
+    # says what was done, and which hooks of the person's Codex wants to have trusted again.
+    if SAID="$("$BIN" codex disconnect --port "$PORT")"; then
+      echo "    ${SAID%%$'\n'*}"
+    else
+      remove_codex_line
+      "$BIN" codex wrap off >/dev/null 2>&1 || true
+    fi
   else
     remove_codex_line
   fi
@@ -166,8 +175,14 @@ if [ "$UNINSTALL" = 1 ]; then
     say "Deleting $DATA and $OLD_DATA"
     rm -rf "$DATA"
     rm -rf "$OLD_DATA"
+    rm -rf "/tmp/argus-$(id -u)" "${TMPDIR:-/tmp}/argus-$(id -u)"
   fi
-  say "Done. Codex no longer sends its requests through Argus."
+  if grep -Eq "argus[\"'\\\\]* hook codex" "$CODEX_HOOKS" 2>/dev/null; then
+    say "Codex no longer sends its requests through Argus, but Argus's hook is still in its hooks"
+    echo "    $CODEX_HOOKS could not be changed. Take out the entry that runs \"argus hook codex\" yourself; without Argus it does nothing."
+  else
+    say "Done. Codex no longer sends its requests through Argus."
+  fi
   KEPT="$(backup_in_use)"
   [ -f "$KEPT" ] && echo "    Your config from before Argus is still at $KEPT"
   [ -d "$APPS/Argus.app" ] && echo "    The desktop app stays at $APPS/Argus.app; move it to the Trash to remove it"

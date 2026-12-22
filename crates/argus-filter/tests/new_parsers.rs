@@ -23,37 +23,20 @@ const PASSED: FilterOptions = FilterOptions {
 
 /// (tool, output of a failing run, the name of every failure in it, recognised when sniffed)
 fn failing_runs() -> Vec<(&'static str, &'static str, Vec<&'static str>, bool)> {
-    let go = vec![
-        "TestTotal",
-        "TestEmpty",
-        "TestTable",
-        "TestTable/one",
-        "TestPanics",
-        "build",
-        "build",
-        "build",
+    // Two packages may have a test of the same name.
+    let tests = vec![
+        "TestTotal (example.com/shop/cart)",
+        "TestEmpty (example.com/shop/cart)",
+        "TestTable (example.com/shop/cart)",
+        "TestTable/one (example.com/shop/cart)",
+        "TestPanics (example.com/shop/pricing)",
     ];
+    let panic = vec!["panic in TestPanics (example.com/shop/pricing)"];
+    let go = [tests.clone(), vec!["build"; 3]].concat();
     vec![
-        (
-            "go",
-            sample!("go_fail"),
-            [go.clone(), vec!["panic in TestPanics"]].concat(),
-            true,
-        ),
+        ("go", sample!("go_fail"), [go.clone(), panic.clone()].concat(), true),
         ("go", sample!("go_fail_json"), go, true),
-        (
-            "go",
-            sample!("go_fail_v"),
-            vec![
-                "TestTotal",
-                "TestEmpty",
-                "TestTable",
-                "TestTable/one",
-                "TestPanics",
-                "panic in TestPanics",
-            ],
-            true,
-        ),
+        ("go", sample!("go_fail_v"), [tests, panic].concat(), true),
         ("go", sample!("go_vet"), vec!["build", "build"], false),
         ("go", sample!("go_build"), vec!["build", "build", "build"], false),
         (

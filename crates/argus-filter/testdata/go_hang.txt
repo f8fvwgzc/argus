@@ -1,0 +1,36 @@
+panic: test timed out after 1s
+	running tests:
+		TestHangs (1s)
+
+goroutine 2 [running]:
+testing.(*M).startAlarm.func1()
+	/usr/local/go/src/testing/testing.go:2961 +0x2c4
+created by time.goFunc
+	/usr/local/go/src/time/sleep.go:182 +0x38
+
+goroutine 1 [chan receive]:
+testing.(*T).Run(0x3008c1de008, {0x1049e20cb?, 0x3008c11aa88?}, 0x104b4b730)
+	/usr/local/go/src/testing/testing.go:2268 +0x3cc
+testing.runTests.func1(0x3008c1de008)
+	/usr/local/go/src/testing/testing.go:2744 +0x38
+testing.tRunner(0x3008c1de008, 0x3008c11abb8)
+	/usr/local/go/src/testing/testing.go:2195 +0xc4
+testing.runTests({0x1049e3f5e, 0x10}, {0x1049e58fc, 0x15}, 0x3008c18a2e8, {0x104b69748, 0x1, 0x1}, {0x3008c11ac58?, 0x3008c1901c0?, ...})
+	/usr/local/go/src/testing/testing.go:2742 +0x400
+testing.(*M).Run(0x3008c1886e0)
+	/usr/local/go/src/testing/testing.go:2602 +0x578
+main.main()
+	_testmain.go:46 +0x80
+
+goroutine 34 [chan receive]:
+example.com/shop/slow.Wait(...)
+	/home/dev/shop/slow/slow.go:4
+example.com/shop/slow.TestHangs(0x3008c1de248)
+	/home/dev/shop/slow/slow_test.go:7 +0x38
+testing.tRunner(0x3008c1de248, 0x104b4b730)
+	/usr/local/go/src/testing/testing.go:2195 +0xc4
+created by testing.(*T).Run in goroutine 1
+	/usr/local/go/src/testing/testing.go:2260 +0x3b8
+FAIL	example.com/shop/slow	1.332s
+ok  	example.com/shop/util	0.454s
+FAIL

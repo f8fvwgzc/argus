@@ -39,6 +39,7 @@ argus-providers AI providers: settings, keys, models, routes     -> core, projec
 argus-board     issue board and its runs on every provider       -> core, store, projects, providers, memory
 argus-agent     Reviewer agent and the loop for an API provider  -> core, store, projects, providers, memory
 argus-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router, projects, providers, board, agent, profile
+argus-wrap      `argus wrap` and the Codex hook                  -> core, filter, retrieve, proxy
 argus-cli       the `argus` binary                               -> everything
 ```
 
@@ -548,10 +549,11 @@ The daemon (`server.rs`) and the decisions it makes on each Responses request.
 | `profiles.rs` | Recorded profiles a person imported: reading the file, what is taken out of it before it is stored (folders, arguments, the computer), the two records of a profile and their limits, the boxes of the flame graph, and what Codex is told about where the time goes, or why nothing (`Why`). The heads are in memory, so a request never waits for the usage store. `session.rs` decides whether a message hears of it (`profile_notes`) and puts it into the message's pack |
 | `brief.rs` | What a run on an issue is told first: evidence pack, remembered facts and earlier runs, in the frame of a pack, which nothing inside it can end; a message that holds that frame gets no pack, and the next one at most a follow-up |
 | `rules.rs` | The twelve rule ids, their kinds (lossy, lossless, measure-only), modes and defaults, per-rule and per-cohort counters, and the fixed thresholds (`FOLLOW_UP_CALLS` 3, `SKELETON_FOLLOW_UP_CALLS` 5, `MIN_JUDGED` 200, `DEMOTE_ABOVE` 0.15, `HEALTHY_BELOW` 0.05) |
-| `command.rs` | What a shell command was for (`purpose`): normalisation (leading statements that print nothing, wrappers, `ARGUS_RAW=1`, `rtk`), whether it is one producer and whether its exit status is masked, subcommand allowlists, read forms, read-only commands, patch paths; `script_plan` for code-mode scripts with one or several commands |
+| `command.rs` | What a shell command was for (`purpose`): normalisation (leading statements that print nothing, wrappers, `ARGUS_RAW=1` wherever it stands, `rtk`), whether it is one producer and whether its exit status is masked, subcommand allowlists, read forms, read-only commands, patch paths; `script_plan` for code-mode scripts with one or several commands |
 | `shorten.rs` | The pure shorteners: skeleton, search cap, `check_run` (the pass rules), long-line clip, `inert`, `terminal_only`, `minify_json`, RTK marker detection, `worth_it` (at least 400 tokens, at most 70% after) |
 | `fold.rs` | Path lists folded by folder and unfolded again; a fold is sent only when unfolding gives back the input |
 | `noise.rs` | The table of progress lines per command, with the lines that are always kept |
+| `wrapped.rs` | Outputs that `argus wrap` shortened before Codex read them: their closing line (`line`, `marks`), how much of an output Codex passes on (`Cut`), and the counts of a conversation (`Counts`). No lossy rule touches such an output |
 | `lockfile.rs` | Package lists of Cargo, npm, pnpm and yarn lock files |
 | `delta.rs` | Argus's own Myers line diff; `rerun_delta` and `read_delta`, measured only |
 | `discover.rs` | Replays past Codex sessions through `shadow_decide`, in memory: totals per rule and command family, code-mode scripts, requests per session, commands corrected after a usage error |
@@ -566,7 +568,8 @@ For each tool output of a request, in conversation order:
 2. **Ledger.** After a daemon restart, an item the stored ledger names is decided again
    with exactly the rules it got then, and is not counted, watched or reverted again.
 3. **Master switch and raw.** With "Apply the rules" off, or for `ARGUS_RAW=1`, the item is
-   sent as it is.
+   sent as it is. So is what a raw command prints later: `history` keeps the session and cell
+   numbers of those that ran on (`RunOn`).
 4. **Re-run recovery.** When an earlier call in the request ran the same normalised
    command, its output was shortened by a lossy rule, and no call that may change files
    lies between them, the item is sent whole.
@@ -592,6 +595,40 @@ Typed messages are handled in the same pass, in conversation order: each gets it
 none, decided once (also when no graph is ready) and replayed after. After the pass,
 `judge` looks at the pending items whose window of later calls is complete, and
 `compare_prefix` compares the request's item hashes with the previous request's.
+
+## argus-wrap
+
+`argus wrap COMMAND` runs a command and prints its output shorter. `argus hook codex` is Codex's
+`PreToolUse` hook, which puts `argus wrap` in front of the commands Codex runs. Neither needs the
+daemon.
+
+| Module | Role |
+|---|---|
+| `hook.rs` | One question of Codex's: where the command is from (its call in the session file), whether the session lets Argus start (sandbox, approval policy), which rules hold in this folder, and the answer |
+| `rules.rs` | Codex's command rules, the user's, the project's and the company's, as far as they say which commands to leave alone, with those each session has had |
+| `startup.rs` | The names that the shell does not run as programs, but as functions, aliases or what is built in: such a name is not wrapped. The shell is asked once a turn, and says where it finds programs as well; a file that the command line itself loads is read, never run |
+| `noted.rs` | What the hook notes for the next command of a session: its rules, and what its shell said |
+| `rewrite.rs` | A command line with `argus wrap` in front of the commands it can go in front of, and everything else byte for byte |
+| `family.rs` | Which commands have an output that can be shortened (`Family`). The hook and the filters both ask it, so they never disagree |
+| `run.rs` | Runs the command: its exit code, its signals, how much of the output is held in memory, a word now and then while it takes long |
+| `keep.rs` | The file with the whole output of a shortened one: only its user can open it, and it goes after two days |
+| `filters/` | What each kind of output becomes, and whether that is worth it (at least 200 tokens before, at most 70% after). What a filter does not understand it shows, or it leaves the whole output as it is |
+
+What the crate promises:
+
+- **Silence is the safe answer.** What the hook cannot read, find or be certain of leaves the
+  command as it is: exit code 0 and nothing printed. Exit code 2 would make Codex refuse the
+  command, so the hook's line in `hooks.json` turns every failure into 0.
+- **A rule is never bypassed.** Codex matches its rules against the command it is about to run, and
+  a wrapped command would no longer match. So a command that a rule may match stays as it is,
+  whatever the rule decides, and where a rule cannot be read, more is left alone, never less. Codex
+  keeps the rules a session began with, so a rule counts for the whole session once it was found.
+- **The command is the same.** Folder, environment, input, exit code and signals are its own. Only
+  what is printed of it changes, and what is left out is in the file the closing line names.
+- **The same output gives the same bytes**, the closing line and the file's name too, so the prompt
+  cache holds.
+
+`examples/replay.rs` prints what the filters make of recorded outputs, for comparing two versions.
 
 ## argus-bench
 

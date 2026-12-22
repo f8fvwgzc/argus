@@ -7,13 +7,16 @@
 //! takes over, so a failure is never lost to a format this crate does not know.
 
 use crate::ansi::strip_ansi;
-use crate::format::{cap_failures, clip_chars, format_failures, group_by_rule, sort_failures};
+use crate::format::{
+    cap_failures, clip_chars, count_repeats, format_failures, group_by_rule, sort_failures, CUT_TO_FIT,
+};
 use crate::{Failure, MAX_FILTERED_BYTES};
 use regex::Regex;
 
 mod cc;
 mod eslint;
 pub(crate) mod generic;
+pub use generic::has_errors_above_its_end;
 mod go;
 mod golangci;
 mod gradle;
@@ -24,6 +27,7 @@ mod pycodes;
 mod pyright;
 mod pytest;
 mod rust;
+mod sections;
 mod tsc;
 mod vitest;
 
@@ -45,6 +49,8 @@ pub(crate) struct Parsed {
     /// Lower-severity diagnostics. They are reported only when the run failed and
     /// there are no errors, because then they are why it failed (`--max-warnings`).
     pub warnings: Vec<Failure>,
+    /// The warnings are never why the run failed (pytest's).
+    pub warnings_inform: bool,
     /// The tool's own closing line, without timings.
     pub summary: Option<String>,
     /// How many entries `failures` should have according to the tool's own count.
@@ -65,6 +71,13 @@ pub(crate) struct Parsed {
     pub trailing: bool,
     /// How many test binaries closed with their own `test result:` line (cargo).
     pub suites: usize,
+    /// For each line of the output, whether the parser read it: the line is in a failure,
+    /// a warning or the summary, or it says only that something started, went on or
+    /// passed. The proxy shows the other lines too, so nothing is left out unsaid.
+    pub read: Vec<bool>,
+    /// Lines the parser took out of another form (`go test -json`) that are in none of
+    /// its failures, for the same reason.
+    pub printed: Vec<String>,
     /// Files whose diagnostics belong to this parser alone when it recognises the
     /// output. A parser that reads the same line shape for any tool (mypy reads every
     /// compiler's `file:line:col: error:`) leaves them out of a merge, so one
@@ -188,12 +201,26 @@ fn parse(tool: &str, text: &str, detail: bool) -> Parsed {
         merged.closed |= parsed.closed;
         merged.trailing |= parsed.trailing;
         merged.suites += parsed.suites;
+        merged.printed.append(&mut parsed.printed);
         // Each tool counts only its own failures, so what is missing is added up per tool.
         missing += parsed.missing();
+        let found = parsed.failures.len() + parsed.warnings.len();
         if parsed.owns_files.is_none() && !owners.is_empty() {
             let owned = |f: &Failure| owners.iter().any(|owns| owns(&f.file));
             parsed.failures.retain(|f| !owned(f));
             parsed.warnings.retain(|f| !owned(f));
+        }
+        // A parser that read another tool's lines says nothing about the lines after them.
+        if parsed.failures.len() + parsed.warnings.len() == found {
+            if merged.read.len() < parsed.read.len() {
+                merged.read.resize(parsed.read.len(), false);
+            }
+            for (all, one) in merged.read.iter_mut().zip(&parsed.read) {
+                *all |= one;
+            }
+        }
+        if !parsed.warnings.is_empty() {
+            merged.warnings_inform = parsed.warnings_inform && (merged.warnings.is_empty() || merged.warnings_inform);
         }
         merged.failures.extend(parsed.failures);
         merged.warnings.extend(parsed.warnings);
@@ -262,6 +289,34 @@ pub struct ProxyFiltered {
     /// runner's failure note, `BUILD FAILED`). While this is above 0, a run without
     /// parsed failures is not a certain pass.
     pub unparsed: usize,
+    /// The output of a tool no parser knows, or one of several parts, has more lines that
+    /// look like an error than fit in `text`: failures may be missing from it.
+    pub cut: bool,
+    /// Lines of the output that are not in `text` and that no parser read: what a test
+    /// or another step printed, a skipped test with its reason, a coverage table. Lines
+    /// that say only what started, went on or passed are not among them.
+    pub others: Vec<String>,
+}
+
+/// Longest part of [`ProxyFiltered::with_others`] made of lines no parser read, in bytes.
+const MAX_OTHER_BYTES: usize = 4_000;
+
+impl ProxyFiltered {
+    /// `text`, then the lines no parser read under a heading of their own: all of them,
+    /// or of many those that look like an error or a warning and the last ones, with a
+    /// marker where lines were left out.
+    pub fn with_others(&self) -> String {
+        let mut out = self.text.clone();
+        if self.others.is_empty() {
+            return out;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("also printed:\n");
+        out.push_str(&generic::excerpt(&self.others.join("\n"), MAX_OTHER_BYTES));
+        out
+    }
 }
 
 /// Reduces the raw output of `tool` to its failures and their text form.
@@ -312,7 +367,31 @@ fn filter_full(
     detail: bool,
 ) -> ProxyFiltered {
     let text = strip_ansi(raw);
+    if detail {
+        if let Some(whole) = sections::filter(tool, &text, opts, rewrite) {
+            return whole;
+        }
+    }
     let parsed = parse(&tool_of(tool), &text, detail);
+    if !detail {
+        return filter_parsed(parsed, &text, opts, rewrite, false);
+    }
+    let (read, printed) = (parsed.read.clone(), parsed.printed.clone());
+    let mut out = filter_parsed(parsed, &text, opts, rewrite, true);
+    if out.recognised || !out.failures.is_empty() {
+        out.others = unread(&text, &read, &out.text);
+        out.others.extend(printed);
+    }
+    out
+}
+
+fn filter_parsed(
+    parsed: Parsed,
+    text: &str,
+    opts: &FilterOptions,
+    rewrite: &dyn Fn(&str) -> String,
+    detail: bool,
+) -> ProxyFiltered {
     let mut out = ProxyFiltered {
         failures: Vec::new(),
         warnings: 0,
@@ -325,7 +404,9 @@ fn filter_full(
         unparsed: parsed
             .missing()
             .max(usize::from(parsed.partial))
-            .max(usize::from(parsed.failures.is_empty() && says_failed(&text))),
+            .max(usize::from(parsed.failures.is_empty() && says_failed(text))),
+        cut: false,
+        others: Vec::new(),
     };
     let mut warnings = parsed.warnings.clone();
     for w in &mut warnings {
@@ -348,20 +429,27 @@ fn filter_full(
     let (found, missing, partial) = (parsed.failures.len(), parsed.missing(), parsed.partial);
     let mut failures = parsed.failures;
     let mut grouped = String::new();
-    if failures.is_empty() && opts.passed == Some(false) {
+    if failures.is_empty() && opts.passed == Some(false) && !parsed.warnings_inform {
         // The warnings are why the run failed (`--max-warnings 0`): they are the failures.
         failures = parsed.warnings;
     } else if opts.keep_warnings {
         grouped = group_by_rule(&warnings);
     }
     if failures.is_empty() {
-        out.text = generic::filter(&text, opts.max_bytes);
+        let (shown, all_errors) = generic::filter_whole(text, opts.max_bytes);
+        out.text = shown;
+        out.cut = !all_errors;
         return out;
     }
     for f in &mut failures {
         f.file = rewrite(&f.file);
     }
-    sort_failures(&mut failures);
+    if detail {
+        // Two failures that read the same can be those of two programs or folders.
+        count_repeats(&mut failures);
+    } else {
+        sort_failures(&mut failures);
+    }
 
     let mut tail = parsed.summary.map(|s| format!("summary: {s}\n")).unwrap_or_default();
     // The tool counted more failures than were parsed: show the raw tail as well,
@@ -371,15 +459,18 @@ fn filter_full(
             "parsed {found} of {} reported failures; unparsed output:\n",
             found + missing
         ));
-        tail.push_str(&generic::filter(&text, opts.max_bytes / 3));
+        tail.push_str(&generic::filter(text, opts.max_bytes / 3));
     } else if partial {
         tail.push_str("the tool reported a failure in a form that was not parsed; unparsed output:\n");
-        tail.push_str(&generic::filter(&text, opts.max_bytes / 3));
+        tail.push_str(&generic::filter(text, opts.max_bytes / 3));
     }
     // The warnings are not part of the budget: errors keep their excerpts, and the
     // grouped warnings are short already (one line per rule, then locations).
-    cap_failures(&mut failures, tail.len(), opts.max_bytes);
-    out.text = format_failures(&failures) + &grouped + &tail;
+    let cut = cap_failures(&mut failures, tail.len(), opts.max_bytes);
+    out.text = format_failures(&failures);
+    out.text.push_str(if cut { CUT_TO_FIT } else { "" });
+    out.text.push_str(&grouped);
+    out.text.push_str(&tail);
     out.failures = failures;
     out
 }
@@ -421,6 +512,54 @@ pattern!(
     GLOBAL_EPILOGUE,
     r"^(?:npm (?:ERR!|(?:error|warn)\b)|\s*ELIFECYCLE\b|error Command failed with exit code \d+|info Visit https://yarnpkg|make(?:\[\d+\])?: \*\*\* |argus: |lge: )"
 );
+
+// What a script runner or `make` prints around a tool, which says nothing about its
+// result: a command it runs, how long it took, where its log is.
+pattern!(
+    RUNNER,
+    r"^(?:\$ \S|yarn (?:run )?v\d|Done in [\d.]+m?s\b|info Visit https://yarnpkg|error Command failed with exit code \d+|\s*ELIFECYCLE\b|npm notice\b|make(?:\[\d+\])?: (?:Entering|Leaving) directory |make(?:\[\d+\])?: Nothing to be done |make(?:\[\d+\])?: \*\*\* Waiting for unfinished jobs)"
+);
+// npm's words about a script that failed. Its other errors (`Missing script`) are news.
+pattern!(
+    NPM_FAILED,
+    r"^npm (?:ERR!|error)(?:\s*$| (?:Lifecycle script |code (?:\d+|ELIFECYCLE)|errno \d+|path |workspace |location |command |Test failed|Exit status \d+|Failed at the |This is probably not a problem|A complete log of this run|    /|\S+@\S+ [\w:.-]+: `))"
+);
+// A note of Argus's about the line above it.
+pattern!(REPEATS, r"^(?:argus|lge): the line above repeats ");
+
+/// The lines of `text` that no parser read, that a script runner does not print around
+/// every tool, and that are not a line of `shown` already.
+fn unread(text: &str, read: &[bool], shown: &str) -> Vec<String> {
+    let shown: std::collections::HashSet<&str> = shown.lines().map(str::trim).collect();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut kept = false;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        kept = if REPEATS.is_match(line) {
+            kept
+        } else {
+            !(read.get(i).copied().unwrap_or(false)
+                || RUNNER.is_match(line)
+                || NPM_FAILED.is_match(line)
+                || sections::is_heading(&lines, i)
+                || shown.contains(line.trim()))
+        };
+        if kept {
+            out.push(line.trim_end().to_string());
+        }
+    }
+    out
+}
+
+/// Marks the lines that one of `known` matches as read.
+pub(crate) fn mark(read: &mut [bool], lines: &[&str], known: &[&Regex]) {
+    for (seen, line) in read.iter_mut().zip(lines) {
+        *seen = *seen || known.iter().any(|re| re.is_match(line));
+    }
+}
 
 // Lines that say a run failed, whoever printed them: cargo's list of failed targets,
 // go's bare `FAIL`, any line starting `FAIL ` (pytest-cov's threshold, jest's file),
@@ -490,6 +629,26 @@ mod tests {
         ] {
             assert_eq!(tool_of(command), tool, "{command}");
         }
+    }
+
+    #[test]
+    fn it_is_said_when_messages_are_cut_to_fit() {
+        let read = |errors: usize| {
+            let raw: String = (0..errors)
+                .map(|n| {
+                    format!("src/part{n}.ts(3,7): error TS2322: Type 'string' is not assignable to type 'Order{n}'.\n")
+                })
+                .collect();
+            filter_for_proxy("tsc", &raw, &FilterOptions::default()).text
+        };
+        let few = read(60);
+        assert!(few.contains("to type 'Order59'.") && !few.contains(CUT_TO_FIT), "{few}");
+        let many = read(400);
+        assert!(
+            many.contains("src/part399.ts\n  3: TS2322") && many.ends_with(CUT_TO_FIT),
+            "{many}"
+        );
+        assert!(!many.contains("'Order399'"));
     }
 
     #[test]

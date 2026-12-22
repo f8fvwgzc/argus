@@ -8,6 +8,8 @@
 
 mod binary;
 pub mod codex;
+mod codex_hooks;
+pub mod codex_wrap;
 pub mod daemon;
 pub mod host;
 pub mod install;

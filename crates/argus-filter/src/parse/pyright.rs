@@ -2,7 +2,7 @@
 //! indented continuation lines, and a closing `N errors, M warnings, K informations`.
 //! pyright prints absolute paths; the runner makes them relative.
 
-use super::{closing_state, number, pattern, Parsed};
+use super::{closing_state, mark, number, pattern, Parsed};
 use crate::format::{clip_lines, failure};
 use crate::Failure;
 
@@ -11,6 +11,12 @@ pattern!(RULE, r"^(.*?)\s*\((report[A-Za-z]+)\)\s*$");
 pattern!(
     TOTALS,
     r"^(\d+) errors?, (\d+) warnings?, (\d+) (?:informations?|notes?)\s*$"
+);
+
+// What pyright says about itself before it starts.
+pattern!(
+    SAYS_NOTHING,
+    r"^(?:pyright \d|No configuration file found\.|No pyproject\.toml file found\.|Assuming Python |Searching for source files|Found \d+ source files?|Auto-excluding |Loading |Pyright language server|WARNING: there is a new pyright version|Please install the new version|Completed in )"
 );
 
 struct Open {
@@ -47,10 +53,20 @@ pub(crate) fn parse(text: &str) -> Parsed {
     let mut parsed = Parsed::default();
     let mut open: Option<Open> = None;
     let mut done: Vec<(String, Failure)> = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut read = vec![false; lines.len()];
+    mark(&mut read, &lines, &[&TOTALS, &SAYS_NOTHING]);
+    // The last unindented line: the file of the diagnostics under it.
+    let mut heading: Option<usize> = None;
 
-    for line in text.lines() {
+    for (at, line) in lines.iter().copied().enumerate() {
         if let Some(c) = DIAG.captures(line) {
             done.extend(open.take().map(Open::close));
+            // Informations are neither failures nor warnings: they are left to be shown.
+            read[at] = &c[4] != "information";
+            if let Some(heading) = heading {
+                read[heading] = true;
+            }
             open = Some(Open {
                 file: c[1].to_string(),
                 line: number(&c[2]),
@@ -65,12 +81,17 @@ pub(crate) fn parse(text: &str) -> Parsed {
             parsed.reported = c[1].parse().ok();
         } else if line.starts_with("    ") && open.is_some() {
             if let Some(o) = open.as_mut() {
+                read[at] = o.severity != "information";
                 o.detail.push(line.trim().to_string());
             }
         } else {
             done.extend(open.take().map(Open::close));
+            if !line.starts_with(char::is_whitespace) && !line.is_empty() {
+                heading = Some(at);
+            }
         }
     }
+    parsed.read = read;
     done.extend(open.take().map(Open::close));
 
     for (severity, f) in done {

@@ -4,9 +4,10 @@
 //!
 //! Only an output with that closing line is read.
 
-use super::{closing_state, number, pattern, Parsed};
+use super::{closing_state, mark, number, pattern, Parsed};
 use crate::format::failure;
 use crate::Failure;
+use std::collections::BTreeSet;
 
 pattern!(BUILD, r"^BUILD (SUCCESSFUL|FAILED) in ");
 pattern!(
@@ -20,8 +21,17 @@ pattern!(JAVAC, r"^(\S+\.java):(\d+): (error|warning): (.*)$");
 // javac's lint category in front of a warning: `[deprecation] Date(int,int,int) ...`
 pattern!(CATEGORY, r"^\[([\w-]+)\] (.*)$");
 pattern!(TEST_FAILED, r"^(\S+) > (.+) FAILED$");
+// `> Task :api:test FAILED`: the project's path, and the task in it.
+pattern!(TASK, r"^> Task (\S*:)([^\s:]+)");
 pattern!(TESTS, r"^(\d+) tests? completed, (\d+) failed");
 pattern!(WRONG, r"^\* What went wrong:\s*$");
+
+// Lines that say only what ran and where to read about Gradle. Not a skipped test, what a
+// test printed, or the place of an error in a build file (`* Where:`).
+pattern!(
+    SAYS_NOTHING,
+    r"^(?:> Task |> Configure project|BUILD (?:SUCCESSFUL|FAILED) in |\d+ actionable tasks?:|Starting a Gradle Daemon|Daemon will be stopped|Welcome to Gradle |Here are the highlights|For more details see https://docs\.gradle|To honour the JVM settings|Calculating task graph|Reusing configuration cache|Configuration cache entry |FAILURE: Build (?:failed|completed) with |[-=]{9,}\s*$|\d+: Task failed with an exception\.|\* Try:|> Run with |> Get more help at |\* Get more help at |\S.* > .+ PASSED$|\d+ tests? completed, \d+ failed)"
+);
 
 /// Lines kept under a compile error (source, caret, `symbol:`, `location:`).
 const DETAIL_LINES: usize = 6;
@@ -45,13 +55,26 @@ pub(crate) fn parse(text: &str) -> Parsed {
         ..Parsed::default()
     };
     let (mut tests, mut failed_tests, mut tallied) = (0usize, 0usize, false);
+    // The projects that ran something, the task that runs, and that of each failing test.
+    let mut projects: BTreeSet<&str> = BTreeSet::new();
+    let mut task = String::new();
+    let mut tasks: Vec<(usize, String)> = Vec::new();
     let mut wrong: Vec<Failure> = Vec::new();
+    let mut read = vec![false; lines.len()];
+    mark(
+        &mut read,
+        &lines,
+        &[&SAYS_NOTHING, &KOTLIN, &KOTLIN_OLD, &JAVAC, &TEST_FAILED, &WRONG],
+    );
 
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         i += 1;
-        if let Some(c) = KOTLIN.captures(line).or_else(|| KOTLIN_OLD.captures(line)) {
+        if let Some(c) = TASK.captures(line) {
+            projects.extend(c.get(1).map(|m| m.as_str()));
+            task = format!("{}{}", &c[1], &c[2]);
+        } else if let Some(c) = KOTLIN.captures(line).or_else(|| KOTLIN_OLD.captures(line)) {
             let f = failure(&c[2], number(&c[3]), "kotlin", &c[5], &[]);
             if &c[1] == "e" {
                 parsed.failures.push(f);
@@ -64,6 +87,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 if detail.len() < DETAIL_LINES {
                     detail.push(lines[i].to_string());
                 }
+                read[i] = true;
                 i += 1;
             }
             if &c[3] == "error" {
@@ -83,10 +107,12 @@ pub(crate) fn parse(text: &str) -> Parsed {
             let mut block = Vec::new();
             while i < lines.len() && lines[i].starts_with(char::is_whitespace) && !lines[i].trim().is_empty() {
                 block.push(lines[i].to_string());
+                read[i] = true;
                 i += 1;
             }
             let message = block.first().map_or("", |l| l.trim());
             let name = format!("{} > {}", &c[1], &c[2]);
+            tasks.push((parsed.failures.len(), task.clone()));
             parsed.failures.push(failure("", None, &name, message, &block));
         } else if let Some(c) = TESTS.captures(line) {
             tallied = true;
@@ -98,9 +124,18 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 .take_while(|l| !l.trim().is_empty())
                 .map(|l| l.to_string())
                 .collect();
+            read[i..i + block.len()].fill(true);
             i += block.len();
             let message = block.first().map_or("", |l| l.as_str());
             wrong.push(failure("", None, "gradle", message, &block));
+        }
+    }
+    parsed.read = read;
+    // Two projects can have a test of the same name.
+    if projects.len() > 1 {
+        for (at, task) in tasks.into_iter().filter(|(_, task)| !task.is_empty()) {
+            let f = &mut parsed.failures[at];
+            f.name = format!("{} ({task})", f.name);
         }
     }
     // Each `What went wrong` block is kept unless the failures read above already
@@ -253,6 +288,38 @@ mod tests {
             "> Could not resolve com.example:missing:1.0."
         );
         assert!(parsed.closed && !parsed.trailing);
+    }
+
+    #[test]
+    fn a_test_name_says_its_task_when_there_are_several_projects() {
+        let project = |name: &str| {
+            format!("> Task :{name}:compileJava\n\n> Task :{name}:test FAILED\n\nCartTest > totalsItems() FAILED\n    org.opentest4j.AssertionFailedError: expected: <3.0> but was: <3.01>\n        at CartTest.java:14\n\n12 tests completed, 1 failed\n")
+        };
+        let wrong = |n: usize, name: &str| {
+            format!("{n}: Task failed with an exception.\n-----------\n* What went wrong:\nExecution failed for task ':{name}:test'.\n> There were failing tests. See the report at: file:///srv/index.html\n\n* Try:\n> Run with --scan to get full insights.\n==============================================================================\n\n")
+        };
+        let raw = format!(
+            "{}{}\nFAILURE: Build completed with 2 failures.\n\n{}{}BUILD FAILED in 9s\n15 actionable tasks: 15 executed\n",
+            project("api"),
+            project("billing"),
+            wrong(1, "api"),
+            wrong(2, "billing")
+        );
+        let got = crate::filter_for_proxy("./gradlew", &raw, &crate::FilterOptions::default());
+        let names: Vec<&str> = got.failures.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "CartTest > totalsItems() (:api:test)",
+                "CartTest > totalsItems() (:billing:test)"
+            ],
+            "{}",
+            got.text
+        );
+        assert_eq!(got.others, Vec::<String>::new());
+        // One project: its name says nothing.
+        let one = format!("{}\nBUILD FAILED in 9s\n", project("api"));
+        assert_eq!(parse(&one).failures[0].name, "CartTest > totalsItems()");
     }
 
     #[test]

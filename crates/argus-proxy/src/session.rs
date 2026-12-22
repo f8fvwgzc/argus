@@ -16,9 +16,10 @@ use crate::notes::{self, Asked, StoredNote, Trial, Window};
 use crate::profiles::{Measured, Shelf};
 use crate::rules::{cohort_key, CohortStats, Mode, RuleId, RuleModes, RuleStats};
 use crate::shorten::{
-    cap_numbered_search, cap_search, check_run, clip_match_lines, condensed_upstream, inert, minify_json, skeleton,
-    terminal_only, worth_it, CheckDecision, RunStatus,
+    cap_numbered_search, cap_search, check_run, check_unknown, clip_match_lines, condensed_upstream, inert,
+    minify_json, skeleton, terminal_only, worth_it, CheckDecision, RunStatus,
 };
+use crate::wrapped;
 use argus_core::names::{self, Marker};
 use argus_core::{content_hash, split_words, NodeLabel, NodeRec};
 use argus_retrieve::budget::count;
@@ -66,6 +67,9 @@ pub struct Options {
     pub batch_line: bool,
     /// Who asks with this request. Only the work itself decides a note.
     pub asked: Asked,
+    /// The tokens of one output Codex passes on at most for this model (see
+    /// [`crate::codex_limit`]).
+    pub codex_limit: usize,
     /// This is the conversation's first request, counted over restarts too.
     /// Only it can bring the first message the batch line stands behind: a
     /// restarted daemon has seen none, and would take the same request sent
@@ -119,6 +123,7 @@ impl Default for Options {
             working_map: Trial::Shadow,
             batch_line: false,
             asked: Asked::Work,
+            codex_limit: wrapped::CODEX_CUT,
             first_request: true,
             family: String::new(),
             typed_by_person: true,
@@ -252,6 +257,8 @@ pub struct Saved {
     /// as it went out less those of the text as it was typed, once for each
     /// message. Below 0 when its templates came out shorter.
     pub prompt_tokens: i64,
+    /// What `argus wrap` had shortened before Codex got it.
+    pub wrapped: wrapped::Counts,
 }
 
 impl Saved {
@@ -321,7 +328,7 @@ fn ledger_key(id: &str) -> String {
 pub struct Ledger {
     /// The first 12 hex characters of a tool output's key -> the rules whose
     /// result was sent, one bit per rule in [`RuleId::ALL`] order; 0 = sent as
-    /// it was.
+    /// it was, or a mark ([`Session::mark`]).
     pub outputs: BTreeMap<String, u16>,
     /// The first 12 hex characters of a typed message's key -> a pack was
     /// added after it.
@@ -699,7 +706,8 @@ struct RequestLog {
     files_added: Vec<String>,
     shadow_files_added: Vec<String>,
     shadow_profiles_added: Vec<String>,
-    /// Tokens not sent because of replaced items present in this request.
+    /// Tokens not sent because of the items present in this request that were
+    /// replaced, or shortened by `argus wrap` before Codex had them.
     removed_present: i64,
     /// Tokens Argus added that are present in this request: its packs, its
     /// notes, and what the enhancer added to typed messages.
@@ -837,6 +845,8 @@ pub struct Session {
     raw_calls: BTreeSet<String>,
     /// Item key -> tokens it removes from every request it is in.
     removed: HashMap<String, i64>,
+    /// Hash of an output item -> what `argus wrap` had shortened in it.
+    wrapped_items: HashMap<u64, wrapped::Counts>,
     /// `{rule}:{item key}` -> the item, until it is judged.
     pending: BTreeMap<String, Pending>,
     /// `{rule}:{item key}` of the items judged.
@@ -899,10 +909,30 @@ pub(crate) fn output_key(id: &str, command: &str, text: &str) -> String {
     key(&["output", id, command, text])
 }
 
+/// What is known of an output whose command is not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Unknown {
+    /// JSON in it may be minified: it is from a tool that is neither a shell
+    /// nor a file reader.
+    pub minify: bool,
+    /// It is from a script, and not matched to a command of it.
+    pub unread: bool,
+    /// It is from a tool that takes no command, so nothing can be run again for
+    /// the output whole.
+    pub no_command: bool,
+    /// It was asked for with `ARGUS_RAW=1`: it is sent whole.
+    pub raw: bool,
+}
+
 /// The key of an output judged by content alone.
-fn content_key(text: &str, status: RunStatus, minify: bool) -> String {
+fn content_key(text: &str, status: RunStatus, about: Unknown) -> String {
     let status = format!("{:?}:{}", status.exit, status.running);
-    key(&["text", if minify { "tool" } else { "shell" }, &status, text])
+    let kind = match about {
+        Unknown { raw: true, .. } => "raw",
+        Unknown { minify: true, .. } => "tool",
+        _ => "shell",
+    };
+    key(&["text", kind, &status, text])
 }
 
 /// The string two calls share when they ran the same producer, whatever was
@@ -1884,7 +1914,7 @@ impl Session {
     /// distinct text and repeated exactly afterwards.
     pub fn rewrite_text(&mut self, output: &str, opts: &Options) -> Option<String> {
         names::with_marker(self.marker(), || {
-            self.decide_content("", output, RunStatus::default(), false, false, opts)
+            self.decide_content("", output, RunStatus::default(), Unknown::default(), opts)
         })
     }
 
@@ -2294,11 +2324,11 @@ impl Session {
                 None => self.ledger.anchors.remove(k),
             };
         }
-        // A message stays typed when the provider refuses its request, and the
-        // retry does not count it again.
-        let typed_messages = self.saved.typed_messages;
+        // A message stays typed when the provider refuses its request, and an
+        // output stays as `argus wrap` made it: the retry counts neither again.
         self.saved = Saved {
-            typed_messages,
+            typed_messages: self.saved.typed_messages,
+            wrapped: self.saved.wrapped,
             ..log.saved_before.clone()
         };
         self.retrying = true;
@@ -2333,6 +2363,33 @@ impl Session {
         let text = text.clone();
         self.request.removed_present += self.removed.get(id).copied().unwrap_or(0);
         Some(Some(text))
+    }
+
+    /// What `argus wrap` had shortened in an output of this request, by the
+    /// output's hash and worked out once, however many requests bring it. What
+    /// it came without is missing from the request like what the rules take
+    /// out. It is counted once, also over a restart, and not at all when the
+    /// conversation starts with it: then it was counted in the one it is from.
+    pub(crate) fn came_shorter(&mut self, item: u64, starts_with: bool, count: impl FnOnce() -> wrapped::Counts) {
+        let counts = *self.wrapped_items.entry(item).or_insert_with(count);
+        if counts == wrapped::Counts::default() {
+            return;
+        }
+        self.request.removed_present += counts.removed() as i64;
+        if self.mark("wrapped", &item.to_string()) && !starts_with {
+            self.saved.wrapped = self.saved.wrapped.plus(&counts);
+        }
+    }
+
+    /// Remember `what` of the output or call `id`, over a restart too. True the first time.
+    fn mark(&mut self, what: &str, id: &str) -> bool {
+        let id = key(&[what, id]);
+        self.mark_used(&id);
+        self.ledger.outputs.insert(ledger_key(&id), 0).is_none()
+    }
+
+    fn is_marked(&self, what: &str, id: &str) -> bool {
+        self.ledger.outputs.contains_key(&ledger_key(&key(&[what, id])))
     }
 
     /// True when the item's decision sent a lossy rule's result.
@@ -2537,7 +2594,9 @@ impl Session {
     /// The first decision for an output judged by its content alone: terminal
     /// clean-up, a recognised check run, a list of numbered search matches,
     /// and (for a tool that is not a shell or a file reader) JSON minified.
-    pub(crate) fn draft_content(&self, text: &str, status: RunStatus, minify: bool, opts: &Options) -> Draft {
+    /// Nothing is left out of what a tool that takes no command gave: it could
+    /// not be asked for the whole.
+    pub(crate) fn draft_content(&self, text: &str, status: RunStatus, about: Unknown, opts: &Options) -> Draft {
         if !opts.shorten_outputs {
             return Draft::default();
         }
@@ -2548,15 +2607,20 @@ impl Session {
             draft.condensed = true;
             return draft;
         }
-        let decision = check_run("", "", chain.input(), status);
+        let decision = match about.no_command {
+            true => CheckDecision::NotACheck,
+            false => check_unknown(chain.input(), status),
+        };
         let not_a_check = decision == CheckDecision::NotACheck;
         let checked = chain.stage(RuleId::Check, |_| decision.shorter());
         if not_a_check {
             let files = &self.relevant_files;
-            let capped = chain.stage(RuleId::SearchCap, |t| {
-                cap_numbered_search(t, &|path| files.contains(path.trim_start_matches("./")))
-            });
-            if minify && checked.is_none() && capped.is_none() {
+            let relevant = |path: &str| files.contains(path.trim_start_matches("./"));
+            let capped = match about.no_command {
+                true => None,
+                false => chain.stage(RuleId::SearchCap, |t| cap_numbered_search(t, &relevant)),
+            };
+            if about.minify && checked.is_none() && capped.is_none() {
                 chain.stage(RuleId::JsonMinify, minify_json);
             }
         }
@@ -2570,18 +2634,30 @@ impl Session {
         call: &str,
         text: &str,
         status: RunStatus,
-        minify: bool,
-        unread: bool,
+        about: Unknown,
         opts: &Options,
     ) -> Option<String> {
-        let id = content_key(text, status, minify);
+        // What was sent whole for its `ARGUS_RAW=1` stays whole, also when the call
+        // that had it is no longer in the request.
+        let mut raw = about.raw || self.is_marked("raw", call);
+        if raw {
+            self.mark("raw", call);
+        }
+        let key = |raw| content_key(text, status, Unknown { raw, ..about });
+        // Cut down for a command that gave the same text, it stays whole for a tool that takes
+        // none: nobody could ask that one for the rest.
+        raw |= about.no_command && self.lossy(&key(raw));
+        let id = key(raw);
         if let Some(known) = self.replay(&id, &|_| false) {
             return known;
         }
         let pinned = self.pinned(&id).map(|mask| opts.pinned(mask));
-        let mut draft = self.draft_content(text, status, minify, pinned.as_ref().unwrap_or(opts));
+        let mut draft = match raw {
+            true => Draft::default(),
+            false => self.draft_content(text, status, about, pinned.as_ref().unwrap_or(opts)),
+        };
         draft.pinned = pinned.is_some();
-        draft.unread = unread;
+        draft.unread = about.unread;
         self.commit(id, draft, text, call, None)
     }
 
@@ -3050,8 +3126,9 @@ impl Session {
         self.ledger.outputs.get(&ledger_key(id)).copied()
     }
 
-    /// Tokens removed by the replaced items, and added by the packs, the notes
-    /// and the enhancer, present in the current request so far.
+    /// Tokens the replaced items and the outputs `argus wrap` shortened came
+    /// without, and those added by the packs, the notes and the enhancer, in
+    /// the current request so far.
     pub(crate) fn present_tokens(&self) -> (i64, i64) {
         let r = &self.request;
         (r.removed_present, r.packs_present + r.notes_present + r.prompts_present)
@@ -3079,7 +3156,8 @@ impl Session {
     }
 }
 
-fn is_lockfile(path: &str) -> bool {
+/// A lock file whose packages are all that is said of it.
+pub(crate) fn is_lockfile(path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     matches!(
         base,
@@ -3109,7 +3187,7 @@ pub fn shadow_decide(command: &str, output: &str, status: RunStatus) -> Vec<(Rul
         ..Options::default()
     };
     let draft = if command.trim().is_empty() {
-        session.draft_content(output, status, false, &opts)
+        session.draft_content(output, status, Unknown::default(), &opts)
     } else {
         session.draft_known(None, command, None, output, status, &opts, false)
     };

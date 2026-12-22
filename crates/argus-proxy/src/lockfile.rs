@@ -176,8 +176,14 @@ fn yarn(text: &str) -> Option<Vec<String>> {
 /// A lock file read whole, as its sorted, de-duplicated package list, when
 /// its basename is `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`,
 /// `pnpm-lock.yaml` or `yarn.lock` and its content reads as that format.
-/// `None` when it does not, or when the list is not worth sending.
+/// `None` when it does not, or when the list is not worth sending. Also `None`
+/// for the file of a merge that stopped: which package is from which side is
+/// what its reader wants to know.
 pub fn lockfile_summary(path: &str, text: &str) -> Option<String> {
+    let in_conflict = |l: &str| ["<<<<<<<", "=======", ">>>>>>>"].iter().any(|mark| l.starts_with(mark));
+    if text.lines().any(in_conflict) {
+        return None;
+    }
     let base = path.rsplit('/').next().unwrap_or(path);
     let (packages, needle) = match base {
         "Cargo.lock" => (cargo(text)?, "name = \"NAME\""),
@@ -226,6 +232,15 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort_unstable();
         assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn a_lock_file_in_conflict_stays_whole() {
+        let text = fixture("Cargo.lock");
+        let end = text[text.len() / 2..].find("[[package]]").unwrap() + text.len() / 2;
+        let (first, rest) = text.split_at(end);
+        let stopped = format!("{first}<<<<<<< HEAD\n=======\n>>>>>>> other\n{rest}");
+        assert_eq!(lockfile_summary("Cargo.lock", &stopped), None);
     }
 
     #[test]

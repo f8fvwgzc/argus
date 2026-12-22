@@ -135,7 +135,7 @@
     "argus": {
       "verdict": "saves",
       "headline": "Argus saves 8.1% per message you type (between 3.0% and 13.0%).",
-      "detail": "214 conversations with Argus against 31 held out, placed by a coin and compared on the same model. Per request: 6.2% less (between 8.9% less and 3.2% less). Both groups get the templates for your requests, or neither does, so this does not show what those cost. Left out: 18 recorded by an older version of Argus, 12 not placed by the coin, 4 partly in each group, 7 without a count of requests or tokens, 2 on a model without a conversation in the other group. 96 with fewer than 10 requests count in the cost per message, not in the numbers per request.",
+      "detail": "214 conversations with Argus against 31 held out, placed by a coin and compared on the same model. Per request: 6.2% less (between 8.9% less and 3.2% less). Both groups get the templates for your requests, or neither does, and what argus wrap shortens is short in both: this does not show what the templates cost or what argus wrap saves. Left out: 18 recorded by an older version of Argus, 12 not placed by the coin, 4 partly in each group, 7 without a count of requests or tokens, 2 on a model without a conversation in the other group. 96 with fewer than 10 requests count in the cost per message, not in the numbers per request.",
       "treated": {
         "families": 214,
         "requests": 12840,

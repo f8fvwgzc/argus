@@ -373,7 +373,15 @@ fn roles<'a>(lines: &[&'a str], numbered_only: bool) -> (Vec<Role>, Vec<&'a str>
 /// For the output of a command known to be a search. `None` when the output
 /// is not mostly matches or capping saves too little.
 pub fn cap_search(text: &str, relevant: &dyn Fn(&str) -> bool) -> Option<String> {
-    cap(text, relevant, false)
+    cap_noted(text, relevant, false)
+}
+
+/// [`cap_search`] in two parts, for a caller that closes the output with its
+/// own line: the kept lines, and what was left out. The caller decides whether
+/// the result is worth sending.
+pub fn cap_search_parts(text: &str, relevant: &dyn Fn(&str) -> bool) -> Option<(String, String)> {
+    let (lines, closing) = cap(text, relevant, false)?;
+    Some((lines.join("\n") + "\n", closing))
 }
 
 /// [`cap_search`] for an output whose command is not known: only numbered
@@ -381,7 +389,22 @@ pub fn cap_search(text: &str, relevant: &dyn Fn(&str) -> bool) -> Option<String>
 /// test listings whose lines merely start with `name:` are never taken for a
 /// search.
 pub fn cap_numbered_search(text: &str, relevant: &dyn Fn(&str) -> bool) -> Option<String> {
-    cap(text, relevant, true)
+    cap_noted(text, relevant, true)
+}
+
+/// A capped search with the line that says what was left out and how to see it.
+fn cap_noted(text: &str, relevant: &dyn Fn(&str) -> bool, numbered_only: bool) -> Option<String> {
+    let (mut out, closing) = cap(text, relevant, numbered_only)?;
+    let again = match numbered_only {
+        false => "run the same search again before changing anything",
+        true => "run it with ARGUS_RAW=1 in front",
+    };
+    out.push(format!(
+        "{} {closing} Narrow the pattern or search one file to see the rest, or {again} to see it whole.",
+        names::note()
+    ));
+    let out = out.join("\n") + "\n";
+    worth_it(text, &out).then_some(out)
 }
 
 /// The files a capped search left out, best first, each with its number of
@@ -418,7 +441,8 @@ fn not_shown(skipped: &[usize], files: &[&str], matches: &[usize]) -> String {
     out
 }
 
-fn cap(text: &str, relevant: &dyn Fn(&str) -> bool, numbered_only: bool) -> Option<String> {
+/// The kept lines, and the sentences that say what was left out.
+fn cap(text: &str, relevant: &dyn Fn(&str) -> bool, numbered_only: bool) -> Option<(Vec<String>, String)> {
     let lines: Vec<&str> = text.lines().collect();
     let (role, files) = roles(&lines, numbered_only);
     let mut matches = vec![0usize; files.len()];
@@ -553,9 +577,8 @@ fn cap(text: &str, relevant: &dyn Fn(&str) -> bool, numbered_only: bool) -> Opti
 
     let files_shown = order.iter().filter(|f| take[**f] > 0).count();
     let skipped: Vec<usize> = order.iter().copied().filter(|f| take[*f] == 0).collect();
-    let note = names::note();
     let mut closing = format!(
-        "{note} {shown} of {total} matching lines shown, from {files_shown} of {} files.",
+        "{shown} of {total} matching lines shown, from {files_shown} of {} files.",
         order.len()
     );
     if !skipped.is_empty() {
@@ -563,12 +586,7 @@ fn cap(text: &str, relevant: &dyn Fn(&str) -> bool, numbered_only: bool) -> Opti
         closing.push_str(&not_shown(&skipped, &files, &matches));
         closing.push('.');
     }
-    closing.push_str(
-        " Narrow the pattern or search one file to see the rest, or run the same search again before changing anything to see it whole.",
-    );
-    out.push(closing);
-    let out = out.join("\n") + "\n";
-    worth_it(text, &out).then_some(out)
+    Some((out, closing))
 }
 
 // ---------------------------------------------------------------------------
@@ -602,11 +620,21 @@ pub enum CheckDecision {
     Shorter(String),
 }
 
+/// How an output that was cut down can be had whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// Its command is known: the same one again, with nothing changed in between, is sent whole.
+    Same,
+    /// It is not: it is in a script, or the output is what came after the call had answered.
+    Raw,
+}
+
 /// Reduce the output of a test, lint, type-check or build run to its result:
-/// every failure, and every warning grouped by rule with all its locations;
-/// one line for a pass. `tool` picks the parser (`""` lets the output decide);
-/// `label` names the command in the marker (`tool` when empty, then "the
-/// command").
+/// every failure the tool listed, and every warning grouped by rule with all
+/// its locations; one line for a pass. Lines no parser reads, such as what a
+/// test printed, follow under `also printed:`. `tool` picks the parser (`""`
+/// lets the output decide); `label` names the command in the marker (`tool`
+/// when empty, then "the command").
 ///
 /// A run is only called passed when the tool's own closing line is in the
 /// output and nothing but the tool's epilogue follows it, the process is not
@@ -619,6 +647,50 @@ pub enum CheckDecision {
 /// that continues after the tool's result (`cargo run`, `pytest && script`)
 /// is always sent as it is.
 pub fn check_run(tool: &str, label: &str, text: &str, status: RunStatus) -> CheckDecision {
+    checked(tool, label, text, status, Again::Same)
+}
+
+/// [`check_run`] for an output whose command is not known.
+pub fn check_unknown(text: &str, status: RunStatus) -> CheckDecision {
+    checked("", "", text, status, Again::Raw)
+}
+
+fn checked(tool: &str, label: &str, text: &str, status: RunStatus, again: Again) -> CheckDecision {
+    let (result, warnings) = match check_parts(tool, text, status) {
+        Ok(parts) => parts,
+        Err(decision) => return decision,
+    };
+    let label = match (label, tool) {
+        ("", "") => "the command".to_string(),
+        ("", tool) => format!("`{tool}`"),
+        (label, _) => format!("`{label}`"),
+    };
+    let warnings = match warnings {
+        0 => String::new(),
+        1 => " and its 1 warning (every location listed)".to_string(),
+        n => format!(" and its {n} warnings (every location listed)"),
+    };
+    let note = names::note();
+    let again = match again {
+        Again::Same => "Running the same command again before changing anything prints it whole.",
+        Again::Raw => "Running it again with ARGUS_RAW=1 in front of the command prints it whole.",
+    };
+    let out = format!(
+        "{}\n{note} output of {label} reduced to its result{warnings}. {again}\n",
+        result.trim_end()
+    );
+    if worth_it(text, &out) {
+        CheckDecision::Shorter(out)
+    } else {
+        CheckDecision::AsIs
+    }
+}
+
+/// The result [`check_run`] would send, by the same rules, and the number of
+/// warnings in it, for a caller that closes the output with its own line and
+/// decides itself whether it is worth sending. `Err` when the output is not a
+/// run Argus recognises, or one that is sent as it is.
+pub fn check_parts(tool: &str, text: &str, status: RunStatus) -> Result<(String, usize), CheckDecision> {
     let opts = argus_filter::FilterOptions {
         passed: None,
         keep_warnings: true,
@@ -627,10 +699,12 @@ pub fn check_run(tool: &str, label: &str, text: &str, status: RunStatus) -> Chec
     let filtered = argus_filter::filter_for_proxy(tool, text, &opts);
     let failed = !filtered.failures.is_empty();
     if !filtered.recognised && !failed {
-        return CheckDecision::NotACheck;
+        return Err(CheckDecision::NotACheck);
     }
-    if filtered.trailing {
-        return CheckDecision::AsIs;
+    // Lines that look like errors were left out: a run that passed may have had them.
+    let cut = filtered.cut && (status.exit != Some(0) || status.masked);
+    if filtered.trailing || cut {
+        return Err(CheckDecision::AsIs);
     }
     // A pass needs exit 0, or an unknown status that is not masked (a code-mode
     // part prints a whole output without its status).
@@ -641,28 +715,9 @@ pub fn check_run(tool: &str, label: &str, text: &str, status: RunStatus) -> Chec
     // The tool counted failures no parser read, or a line says the run failed:
     // not a pass Argus can vouch for.
     if !failed && (!exit_ok || status.masked || !filtered.closed || status.running || filtered.unparsed > 0) {
-        return CheckDecision::AsIs;
+        return Err(CheckDecision::AsIs);
     }
-    let label = match (label, tool) {
-        ("", "") => "the command".to_string(),
-        ("", tool) => format!("`{tool}`"),
-        (label, _) => format!("`{label}`"),
-    };
-    let warnings = match filtered.warnings {
-        0 => String::new(),
-        1 => " and its 1 warning (every location listed)".to_string(),
-        n => format!(" and its {n} warnings (every location listed)"),
-    };
-    let note = names::note();
-    let out = format!(
-        "{}\n{note} output of {label} reduced to its result{warnings}. Running the same command again before changing anything prints it whole.\n",
-        filtered.text.trim_end()
-    );
-    if worth_it(text, &out) {
-        CheckDecision::Shorter(out)
-    } else {
-        CheckDecision::AsIs
-    }
+    Ok((filtered.with_others(), filtered.warnings))
 }
 
 /// [`check_run`] for a finished run of `tool` whose exit code is not known:
@@ -853,9 +908,13 @@ pub fn minify_json(text: &str) -> Option<String> {
     worth_it(text, &out).then_some(out)
 }
 
-/// True when RTK has condensed the output already (its recall hints, its
-/// stamps, its notes about what it left out). Such output gets no lossy rule.
+/// True when RTK, or `argus wrap` where the command ran, has condensed the
+/// output already (RTK's recall hints, its stamps, its notes about what it left
+/// out; the closing line of [`crate::wrapped`]). Such output gets no lossy rule.
 pub fn condensed_upstream(text: &str) -> bool {
+    if crate::wrapped::is_wrapped(text) {
+        return true;
+    }
     static MARKS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"rtk recall [0-9a-f]{6,}|\[rtk:|lines omitted by rtk|\[full output: |full output in recall file\]|\[full diff: rtk ",
@@ -900,6 +959,32 @@ mod tests {
             symbols.push(sym(name, kind::FUNCTION, start, start + lines as i64 + 2));
         }
         (text, symbols)
+    }
+
+    #[test]
+    fn lines_like_errors_are_left_out_only_of_a_run_that_surely_passed() {
+        let spoken: String = (0..2_000)
+            .map(|n| format!("order {n}: refused, as it should be\n"))
+            .collect();
+        let text = format!(
+            "\n> @s/web@1.0.0 test\n> jest\n\nPASS src/a.test.ts\nTests:       3 passed, 3 total\n\n\
+             > @s/api@1.0.0 test\n> node check.js\n\n{spoken}"
+        );
+        let shown = |exit, masked| {
+            check_parts(
+                "npm test",
+                &text,
+                RunStatus {
+                    exit,
+                    masked,
+                    ..RunStatus::default()
+                },
+            )
+        };
+        assert!(shown(Some(0), false).is_ok_and(|(short, _)| short.len() < 10_000));
+        for (exit, masked) in [(Some(0), true), (Some(1), false), (None, false), (None, true)] {
+            assert_eq!(shown(exit, masked), Err(CheckDecision::AsIs), "{exit:?} {masked}");
+        }
     }
 
     #[test]
@@ -1252,11 +1337,19 @@ mod tests {
         let numbered: String = (0..30)
             .flat_map(|f| (0..10).map(move |l| flat(&module(f), l + 1)))
             .collect();
+        let known = cap_search(&numbered, &|_| false).unwrap();
+        let unknown = cap_numbered_search(&numbered, &|_| false).unwrap();
         assert_eq!(
-            cap_numbered_search(&numbered, &|_| false),
-            cap_search(&numbered, &|_| false)
+            unknown.replace(
+                "run it with ARGUS_RAW=1 in front",
+                "run the same search again before changing anything"
+            ),
+            known
         );
-        assert!(cap_numbered_search(&numbered, &|_| false).is_some());
+        assert!(
+            unknown.ends_with(", or run it with ARGUS_RAW=1 in front to see it whole.\n"),
+            "{unknown}"
+        );
         let mut heading = String::new();
         for f in 0..30 {
             heading.push_str(&format!("{}\n", module(f)));
@@ -1388,6 +1481,37 @@ mod tests {
     }
 
     #[test]
+    fn a_part_with_more_errors_than_there_is_room_for_goes_whole() {
+        let node = |package: &str, failed: usize| {
+            let passed = "ok - another order is right as well\n".repeat(8);
+            let tests: String = (0..failed)
+                .map(|n| {
+                    format!("{passed}not ok {n} - the total of an order with {n} lines is right\n  expected: {n}\n")
+                })
+                .collect();
+            format!("\n> @s/{package}@1.0.0 test\n> node --test\n\n{tests}# pass 3\n# fail {failed}\n")
+        };
+        let built =
+            "\n> @s/web@1.0.0 build\n> tsc -p .\n\nsrc/a.ts(3,7): error TS2322: Type 'string' is not assignable.\n";
+        let run = |failed: usize| {
+            let raw = node("api", failed) + &node("db", failed) + built;
+            check_run("npm", "npm test", &raw, exited(1))
+        };
+        // The names of all that failed, then as much around them as there is room for.
+        match run(40) {
+            CheckDecision::Shorter(out) => {
+                for n in 0..40 {
+                    let name = format!("not ok {n} - the total of an order with {n} lines is right\n");
+                    assert_eq!(out.matches(&name).count(), 2, "{n}: {out}");
+                }
+                assert!(out.contains("TS2322"), "{out}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(run(400), CheckDecision::AsIs);
+    }
+
+    #[test]
     fn a_check_chained_with_another_program_is_sent_as_is() {
         let mut run = pytest_lines(300);
         run.push_str("\n============================= 300 passed in 9.87s ==============================\n");
@@ -1453,13 +1577,23 @@ mod tests {
             .map(|i| format!("step {i}: doing some work that is not a known tool format\n"))
             .collect();
         assert_eq!(failures_only("pytest", &unknown), None);
-        // Without a tool, the label is the command.
-        match check_run("", "", &raw, RunStatus::default()) {
-            CheckDecision::Shorter(out) => assert!(
-                out.contains("argus: output of the command reduced to its result."),
-                "{out}"
+        // Without a tool, the label is the command. One that is not known cannot be told when it
+        // runs again: there the way back is the word in front of it.
+        for (decision, again) in [
+            (
+                check_run("", "", &raw, RunStatus::default()),
+                "Running the same command again before changing anything prints it whole.\n",
             ),
-            other => panic!("{other:?}"),
+            (
+                check_unknown(&raw, RunStatus::default()),
+                "Running it again with ARGUS_RAW=1 in front of the command prints it whole.\n",
+            ),
+        ] {
+            let CheckDecision::Shorter(out) = decision else {
+                panic!("{decision:?}")
+            };
+            let closing = format!("argus: output of the command reduced to its result. {again}");
+            assert!(out.ends_with(&closing), "{out}");
         }
     }
 

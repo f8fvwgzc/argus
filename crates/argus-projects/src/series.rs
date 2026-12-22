@@ -42,12 +42,13 @@ fn bucket_start(unix: i64, size: i64, offset: &dyn Fn(i64) -> i64) -> i64 {
 }
 
 /// Net tokens the proxy kept out of a record's requests (what `status`
-/// reports as `net_tokens`): removed minus added, for proxy records only.
+/// reports as `net_tokens`): removed minus added, for proxy records only. In a
+/// held-out conversation that is what came shortened by `argus wrap` already.
 fn saved(r: &UsageRecord) -> i64 {
-    if PROXY_MODES.contains(&r.mode.as_str()) {
-        r.removed_tokens_sent - r.added_tokens_sent
-    } else {
-        0
+    match r.mode.as_str() {
+        "proxy-holdout" => r.removed_tokens_sent,
+        mode if PROXY_MODES.contains(&mode) => r.removed_tokens_sent - r.added_tokens_sent,
+        _ => 0,
     }
 }
 
@@ -155,6 +156,8 @@ mod tests {
         let records = vec![
             rec(now - 60, 100, "proxy", 50, 20),
             rec(now - 86_400, 40, "history", 0, 0),
+            // Held out: only what came shortened counts.
+            rec(now - 86_400, 0, "proxy-holdout", 12, 5),
             rec(now - 30 * 86_400, 1, "proxy", 1, 0),
         ];
         let v = usage_series_in(&records, "7d", now, &plus2).unwrap();
@@ -167,7 +170,7 @@ mod tests {
         assert_eq!(buckets[6]["requests"], 3);
         assert_eq!(buckets[5]["input"], 40);
         assert_eq!(v["totals"]["input"], 140);
-        assert_eq!(v["totals"]["saved"], 30);
+        assert_eq!(v["totals"]["saved"], 30 + 12);
         assert_eq!(v["by_model"][0]["model"], "gpt-test");
         assert_eq!(v["by_model"][0]["cached"], 70);
     }

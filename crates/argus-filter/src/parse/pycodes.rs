@@ -4,7 +4,7 @@
 //! followed by a source snippet) and the newer `full`, where the code comes first and
 //! the location follows on a ` --> path:line:col` line.
 
-use super::{closing_state, number, pattern, Parsed};
+use super::{closing_state, mark, number, pattern, Parsed};
 use crate::format::{clip_lines, failure};
 
 pattern!(
@@ -28,9 +28,11 @@ pub(crate) fn parse(text: &str) -> Parsed {
     let lines: Vec<&str> = text.lines().collect();
     let mut parsed = Parsed::default();
     let mut found: Option<(String, Option<usize>)> = None;
+    let mut read = vec![false; lines.len()];
+    mark(&mut read, &lines, &[&FOUND, &CLOSING, &EPILOGUE]);
     let mut i = 0;
     while i < lines.len() {
-        let line = lines[i];
+        let (at, line) = (i, lines[i]);
         i += 1;
         if let Some(c) = FOUND.captures(line) {
             let count = c.get(3).or(c.get(1)).and_then(|m| m.as_str().parse().ok());
@@ -40,17 +42,20 @@ pub(crate) fn parse(text: &str) -> Parsed {
             parsed.summary = Some(line.to_string());
         } else if let Some(c) = CONCISE.captures(line) {
             let excerpt = snippet(&lines, &mut i);
+            read[at..i].fill(true);
             parsed
                 .failures
                 .push(failure(&c[1], number(&c[2]), &c[4], &c[5], &excerpt));
-        } else if let (Some(head), Some(at)) = (HEAD.captures(line), lines.get(i).and_then(|l| ARROW.captures(l))) {
+        } else if let (Some(head), Some(place)) = (HEAD.captures(line), lines.get(i).and_then(|l| ARROW.captures(l))) {
             i += 1;
             let excerpt = snippet(&lines, &mut i);
+            read[at..i].fill(true);
             parsed
                 .failures
-                .push(failure(&at[1], number(&at[2]), &head[1], &head[2], &excerpt));
+                .push(failure(&place[1], number(&place[2]), &head[1], &head[2], &excerpt));
         }
     }
+    parsed.read = read;
     // tsc closes with the same `Found 1 error.`: the line is ruff's only next to violations.
     if let Some((summary, reported)) = found.filter(|_| !parsed.failures.is_empty()) {
         parsed.summary = Some(summary);

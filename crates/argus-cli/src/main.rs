@@ -24,6 +24,7 @@ mod report;
 mod same;
 mod schema;
 mod shutdown;
+mod wrap;
 
 #[derive(Parser)]
 #[command(
@@ -266,6 +267,12 @@ enum Cmd {
     /// Codex's model requests through Argus or straight to OpenAI (its config.toml), and the
     /// graph tools' registration.
     Codex(control::codex::CodexArgs),
+    /// Run a command and print its output shorter: every failure, without the progress. The whole
+    /// output is kept in a file the last line names.
+    Wrap(wrap::WrapArgs),
+    /// The hook that puts `argus wrap` in front of the commands Codex runs.
+    #[command(hide = true)]
+    Hook(wrap::HookArgs),
     /// Put this binary in place as ~/.local/bin/argus and start it, at login too: what the desktop
     /// app does with the one it brings. Refused when the installed one is newer.
     Install(control::install::InstallArgs),
@@ -438,6 +445,8 @@ fn uses_repo_graph(cmd: &Cmd) -> bool {
             | Cmd::Ab(_)
             | Cmd::Daemon(_)
             | Cmd::Codex(_)
+            | Cmd::Wrap(_)
+            | Cmd::Hook(_)
             | Cmd::Install(_)
             | Cmd::Update(_)
             | Cmd::Usage {
@@ -708,6 +717,9 @@ fn migrate_command(cwd: &Path, dry_run: bool, json: bool, host: &str, port: u16)
 }
 
 fn main() -> Result<()> {
+    if let Some(code) = wrap::before_anything(std::env::args_os()) {
+        std::process::exit(code);
+    }
     legacy_names();
     let cli = Cli::parse();
     output::until_nobody_reads(|| command(cli))
@@ -718,6 +730,8 @@ fn command(cli: Cli) -> Result<()> {
     match &cli.cmd {
         Cmd::Daemon(args) => return control::daemon::run(args),
         Cmd::Codex(args) => return control::codex::run(args),
+        Cmd::Wrap(args) => wrap::run(args),
+        Cmd::Hook(args) => wrap::run_hook(args),
         Cmd::Install(args) => return control::install::run(args),
         Cmd::Update(args) => return control::update::run(args),
         _ => {}
@@ -948,6 +962,8 @@ fn command(cli: Cli) -> Result<()> {
         | Cmd::Graphs { .. }
         | Cmd::Daemon(_)
         | Cmd::Codex(_)
+        | Cmd::Wrap(_)
+        | Cmd::Hook(_)
         | Cmd::Install(_)
         | Cmd::Update(_)
         | Cmd::Profile(_)
@@ -1164,6 +1180,7 @@ fn command(cli: Cli) -> Result<()> {
                     effort: cfg.effort_for(plan.level),
                     sandbox,
                     approve_for_me,
+                    raw: false,
                 };
                 println!(
                     "router: {} ({}){}",

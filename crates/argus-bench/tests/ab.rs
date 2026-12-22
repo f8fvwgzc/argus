@@ -134,6 +134,8 @@ struct Seen {
     setup_ran: bool,
     sandbox: Option<String>,
     approve_for_me: bool,
+    /// It runs without `argus wrap`.
+    raw: bool,
     /// `moved.txt` in the copy: what a session committed to the repository.
     moved: Option<String>,
     /// AGENTS.md at the top of the copy.
@@ -223,6 +225,7 @@ impl SessionRunner for FakeAgent<'_> {
             setup_ran: cwd.join("setup.txt").exists(),
             sandbox: request.sandbox.clone(),
             approve_for_me: request.approve_for_me,
+            raw: request.raw,
             moved: std::fs::read_to_string(cwd.join("moved.txt")).ok(),
             agents_md: std::fs::read_to_string(cwd.join("AGENTS.md")).ok(),
         });
@@ -392,6 +395,7 @@ fn arms_alternate_and_each_session_sees_its_arm() {
         assert!(s.setup_ran, "setup runs before the session");
         assert_eq!(s.sandbox.as_deref(), Some("workspace-write"));
         assert!(!s.approve_for_me, "this agent has no --approve-for-me");
+        assert_eq!(s.raw, !on, "argus wrap belongs to the features: {s:?}");
         assert_eq!(
             s.prompt,
             format!("{}\n\n{DEFAULT_NOTE}", s.task),

@@ -1,0 +1,66 @@
+==================
+WARNING: DATA RACE
+Read at 0x00c0000ac178 by goroutine 8:
+  example.com/shop/cache.(*Cache).Get()
+      /home/dev/shop/cache/cache.go:6 +0x90
+  example.com/shop/cache.TestParallelGet.func1()
+      /home/dev/shop/cache/cache_test.go:16 +0x8c
+
+Previous write at 0x00c0000ac178 by goroutine 10:
+  example.com/shop/cache.(*Cache).Get()
+      /home/dev/shop/cache/cache.go:6 +0xa0
+  example.com/shop/cache.TestParallelGet.func1()
+      /home/dev/shop/cache/cache_test.go:16 +0x8c
+
+Goroutine 8 (running) created at:
+  example.com/shop/cache.TestParallelGet()
+      /home/dev/shop/cache/cache_test.go:13 +0x6c
+  testing.tRunner()
+      /usr/local/go/src/testing/testing.go:2195 +0x164
+  testing.(*T).Run.gowrap1()
+      /usr/local/go/src/testing/testing.go:2260 +0x34
+
+Goroutine 10 (finished) created at:
+  example.com/shop/cache.TestParallelGet()
+      /home/dev/shop/cache/cache_test.go:13 +0x6c
+  testing.tRunner()
+      /usr/local/go/src/testing/testing.go:2195 +0x164
+  testing.(*T).Run.gowrap1()
+      /usr/local/go/src/testing/testing.go:2260 +0x34
+==================
+==================
+WARNING: DATA RACE
+Write at 0x00c0000ac178 by goroutine 7:
+  example.com/shop/cache.(*Cache).Get()
+      /home/dev/shop/cache/cache.go:6 +0xa0
+  example.com/shop/cache.TestParallelGet.func1()
+      /home/dev/shop/cache/cache_test.go:16 +0x8c
+
+Previous write at 0x00c0000ac178 by goroutine 8:
+  example.com/shop/cache.(*Cache).Get()
+      /home/dev/shop/cache/cache.go:6 +0xa0
+  example.com/shop/cache.TestParallelGet.func1()
+      /home/dev/shop/cache/cache_test.go:16 +0x8c
+
+Goroutine 7 (running) created at:
+  example.com/shop/cache.TestParallelGet()
+      /home/dev/shop/cache/cache_test.go:13 +0x6c
+  testing.tRunner()
+      /usr/local/go/src/testing/testing.go:2195 +0x164
+  testing.(*T).Run.gowrap1()
+      /usr/local/go/src/testing/testing.go:2260 +0x34
+
+Goroutine 8 (running) created at:
+  example.com/shop/cache.TestParallelGet()
+      /home/dev/shop/cache/cache_test.go:13 +0x6c
+  testing.tRunner()
+      /usr/local/go/src/testing/testing.go:2195 +0x164
+  testing.(*T).Run.gowrap1()
+      /usr/local/go/src/testing/testing.go:2260 +0x34
+==================
+--- FAIL: TestParallelGet (0.00s)
+    testing.go:1867: race detected during execution of test
+FAIL
+FAIL	example.com/shop/cache	0.661s
+ok  	example.com/shop/util	1.349s
+FAIL

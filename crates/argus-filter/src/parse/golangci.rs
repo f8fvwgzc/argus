@@ -1,7 +1,7 @@
 //! golangci-lint, text output: `path:line:col: message (linter)`, then the source line
 //! and a caret under it; v2 closes with `N issues:` and a count per linter.
 
-use super::{closing_state, number, pattern, Parsed};
+use super::{closing_state, mark, number, pattern, Parsed};
 use crate::format::failure;
 
 // golangci-lint lints Go code: an issue is on a `.go` file or on `go.mod`. Other tools
@@ -15,6 +15,8 @@ pattern!(EPILOGUE, r"^\* [\w-]+: \d+");
 pub(crate) fn parse(text: &str) -> Parsed {
     let lines: Vec<&str> = text.lines().collect();
     let mut parsed = Parsed::default();
+    let mut read = vec![false; lines.len()];
+    mark(&mut read, &lines, &[&CLOSING, &EPILOGUE]);
     for (i, line) in lines.iter().enumerate() {
         if let Some(c) = ISSUE.captures(line) {
             // The source line under the issue; the caret under it says nothing more.
@@ -23,6 +25,11 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 .filter(|l| !l.trim().is_empty() && !CARET.is_match(l) && !ISSUE.is_match(l) && !CLOSING.is_match(l))
                 .map(|l| vec![l.trim().to_string()])
                 .unwrap_or_default();
+            let caret = i + 1 + source.len();
+            read[i..caret].fill(true);
+            if lines.get(caret).is_some_and(|l| CARET.is_match(l)) {
+                read[caret] = true;
+            }
             parsed
                 .failures
                 .push(failure(&c[1], number(&c[2]), &c[5], &c[4], &source));
@@ -31,6 +38,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
             parsed.reported = c[1].parse().ok();
         }
     }
+    parsed.read = read;
     parsed.recognised = !parsed.failures.is_empty() || parsed.summary.is_some();
     (parsed.closed, parsed.trailing) = closing_state(text, &[&CLOSING], &[&EPILOGUE]);
     parsed

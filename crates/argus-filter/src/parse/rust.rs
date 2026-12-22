@@ -4,11 +4,11 @@
 //! `cargo nextest run` prints the same diagnostics, then one status line per test and
 //! the captured output of each failing one.
 
-use super::{closing_state, count_of, number, pattern, Parsed};
+use super::{closing_state, count_of, mark, number, pattern, Parsed};
 use crate::format::{clip_lines, failure};
 use crate::Failure;
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pattern!(DIAG, r"^(error|warning)(?:\[(E\d+)\])?: (.*)$");
 pattern!(ARROW, r"^\s*--> (.+?):(\d+):(\d+)$");
@@ -32,6 +32,17 @@ pattern!(
     CARGO_STATUS,
     r"^(?:   Compiling|    Checking|    Finished|     Running|   Doc-tests| Documenting|       Fresh) "
 );
+// Lines that say only what cargo does, and which lines count the diagnostics above them.
+// Not which target to run again: that names the one that failed.
+pattern!(
+    SAYS_NOTHING,
+    r"^(?:\s+(?:Updating|Downloading|Downloaded|Locking|Blocking|Building|Adding|Removing|Packaging|Scraping|Compiling|Checking|Finished|Running|Doc-tests|Documenting|Fresh) |running \d+ tests?$|test result: |test .* has been running for over \d+ seconds$|(?:error|warning): (?:could not compile|aborting due to|build failed|`[^`]+` \([^)]*\) generated \d+ warnings?)|Some errors have detailed explanations: |For more information about (?:this|an) error, try `|\s*-{12,}\s*$|\s+Nextest run ID |\s+Starting \d+ tests? across )"
+);
+// Which target to run again. Under `--no-fail-fast` a list at the end says it once more.
+pattern!(RERUN, r"^error: (?:test|doctest) failed, to rerun pass `");
+pattern!(TARGETS_FAILED, r"^error: \d+ targets? failed:$");
+// `test a ... ok`, or ignored without a reason; its number is in the summary.
+pattern!(TEST_DONE, r"^test .+? \.\.\. (?:ok|FAILED|ignored)(?: <[\d.]+s>)?$");
 pattern!(RUNNING, r"^running \d+ tests?$");
 pattern!(TEST_LINE, r"^test (.+?) \.\.\. (.*)$");
 pattern!(VERDICT, r"^(?:ok|FAILED|ignored|bench)\b");
@@ -94,6 +105,9 @@ struct TestRun<'a> {
     names: Vec<&'a str>,
     /// Tests the progress lines marked `FAILED`.
     failed: Vec<&'a str>,
+    /// Their names. A doc test carries its mode there (`... (line 5) - compile fail`) and
+    /// nowhere else, so its name is here with and without it.
+    known: HashSet<&'a str>,
     /// The test whose progress line has no verdict: it was running when the binary died.
     unfinished: Option<&'a str>,
     blocks: BTreeMap<&'a str, Vec<&'a str>>,
@@ -105,14 +119,6 @@ struct TestRun<'a> {
     list_at: Option<usize>,
 }
 
-/// Whether `name` is one of the tests the progress lines marked `FAILED`. A doc test
-/// carries its mode there (`... (line 5) - compile fail`) and nowhere else.
-fn is_failed(failed: &[&str], name: &str) -> bool {
-    failed
-        .iter()
-        .any(|f| *f == name || f.strip_prefix(name).is_some_and(|mode| mode.starts_with(" - ")))
-}
-
 /// Where the list of failed names starts in `lines`: the first `failures:` line
 /// followed by the name of a test that did fail. A test can print lines that look like
 /// the harness's own (a tool that runs `cargo test`, for one); its captured output can
@@ -120,7 +126,7 @@ fn is_failed(failed: &[&str], name: &str) -> bool {
 ///
 /// `budget` bounds the lines looked at over a whole parse, so output made of thousands
 /// of cut-off runs is still read in linear time.
-fn names_list_at(lines: &[&str], failed: &[&str], budget: &mut usize) -> Option<usize> {
+fn names_list_at(lines: &[&str], failed: &HashSet<&str>, budget: &mut usize) -> Option<usize> {
     if failed.is_empty() {
         return None;
     }
@@ -130,7 +136,7 @@ fn names_list_at(lines: &[&str], failed: &[&str], budget: &mut usize) -> Option<
         }
         *budget -= 1;
         let names = lines[at + 1..].iter().take_while(|l| l.starts_with("    "));
-        if *line == "failures:" && names.into_iter().any(|l| is_failed(failed, l.trim())) {
+        if *line == "failures:" && names.into_iter().any(|l| failed.contains(l.trim())) {
             return Some(at);
         }
     }
@@ -138,15 +144,19 @@ fn names_list_at(lines: &[&str], failed: &[&str], budget: &mut usize) -> Option<
 }
 
 impl<'a> TestRun<'a> {
+    fn add_failed(&mut self, name: &'a str) {
+        self.failed.push(name);
+        self.known.insert(name);
+        self.known.extend(name.match_indices(" - ").map(|(at, _)| &name[..at]));
+    }
+
     fn failures(&self, finished: bool, caused_by: Option<&str>) -> Vec<Failure> {
         let mut names: Vec<&str> = self.names.clone();
         if names.is_empty() {
             // A run that was cut short has no list: fall back to what was seen.
-            for name in self.failed.iter().chain(&self.block_order) {
-                if !names.contains(name) {
-                    names.push(*name);
-                }
-            }
+            let mut seen: HashSet<&str> = HashSet::new();
+            let all = self.failed.iter().chain(&self.block_order).copied();
+            names = all.filter(|name| seen.insert(*name)).collect();
         }
         let mut out: Vec<Failure> = names
             .iter()
@@ -173,19 +183,30 @@ pub(crate) fn parse(text: &str) -> Parsed {
     let mut lookahead = lines.len().saturating_mul(4);
     // A bare `error: ...` was taken as a failure, and a line nothing here reads was seen.
     let (mut weak, mut loose) = (false, false);
+    let mut seen: HashSet<(bool, Failure)> = HashSet::new();
+    let mut read = vec![false; lines.len()];
+    mark(&mut read, &lines, &[&SAYS_NOTHING, &TEST_DONE]);
+    if let Some(list) = lines.iter().position(|l| TARGETS_FAILED.is_match(l)) {
+        if lines[..list].iter().any(|l| RERUN.is_match(l)) {
+            let targets = lines[list + 1..].iter().take_while(|l| l.starts_with("    `"));
+            let end = list + 1 + targets.count();
+            read[list..end].fill(true);
+        }
+    }
 
     let mut i = 0;
     while i < lines.len() {
-        let line = lines[i];
+        let (at, line) = (i, lines[i]);
         i += 1;
-        if nextest.as_ref().is_some_and(|n| n.consumed[i - 1]) {
+        if nextest.as_ref().is_some_and(|n| n.consumed[at]) {
             continue;
         }
 
         // Before the list of names, the failures section is captured output only.
         if let Some(r) = run.as_mut().filter(|r| r.list_at.is_some_and(|at| i <= at)) {
+            read[at] = true;
             let header = STDOUT_HEAD.captures(line).and_then(|c| c.get(1));
-            if let Some(name) = header.map(|m| m.as_str()).filter(|name| is_failed(&r.failed, name)) {
+            if let Some(name) = header.map(|m| m.as_str()).filter(|name| r.known.contains(name)) {
                 r.block = Some(name);
                 r.block_order.push(name);
                 r.blocks.entry(name).or_default();
@@ -223,13 +244,15 @@ pub(crate) fn parse(text: &str) -> Parsed {
         if let Some(r) = run.as_mut() {
             if line == "failures:" {
                 if !r.in_failures {
-                    r.list_at = names_list_at(&lines[i..], &r.failed, &mut lookahead).map(|at| i + at);
+                    r.list_at = names_list_at(&lines[i..], &r.known, &mut lookahead).map(|at| i + at);
                 }
                 r.in_failures = true;
                 r.block = None;
+                read[at] = true;
                 continue;
             }
             if r.in_failures {
+                read[at] = true;
                 if let Some(c) = STDOUT_HEAD.captures(line) {
                     let name = c.get(1).map_or("", |m| m.as_str());
                     r.block = Some(name);
@@ -247,7 +270,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 let name = name.strip_suffix(" - should panic").unwrap_or(name);
                 let verdict = c.get(2).map_or("", |m| m.as_str());
                 if verdict.starts_with("FAILED") {
-                    r.failed.push(name);
+                    r.add_failed(name);
                 } else if !VERDICT.is_match(verdict) {
                     r.unfinished = Some(name);
                 }
@@ -268,6 +291,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
             if NOT_A_DIAGNOSTIC.is_match(message) {
                 continue;
             }
+            read[at..i].fill(true);
             let (strong, f) = diagnostic(
                 c.get(2).map(|m| m.as_str()),
                 &c[1],
@@ -276,14 +300,15 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 &lines[i..],
             );
             parsed.recognised |= strong;
-            let list = if &c[1] == "warning" {
+            let warning = &c[1] == "warning";
+            let list = if warning {
                 &mut parsed.warnings
             } else {
                 weak |= !strong;
                 &mut parsed.failures
             };
             // The same diagnostic is printed once per target (lib, lib test).
-            if !list.contains(&f) {
+            if seen.insert((warning, f.clone())) {
                 list.push(f);
             }
         } else if line.trim() == "Caused by:" {
@@ -291,6 +316,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
             while i < lines.len() && !lines[i].trim().is_empty() {
                 i += 1;
             }
+            read[at..i.min(at + 1 + CAUSE_LINES)].fill(true);
         } else if run.is_none() && !line.trim().is_empty() {
             loose = true;
         }
@@ -310,8 +336,12 @@ pub(crate) fn parse(text: &str) -> Parsed {
     }
     parsed.suites = results;
     if let Some(n) = nextest {
+        for (seen, own) in read.iter_mut().zip(&n.told) {
+            *seen |= own;
+        }
         n.apply(&mut parsed);
     }
+    parsed.read = read;
     (parsed.closed, parsed.trailing) = closing_state(text, &[&CLOSING], &[&EPILOGUE]);
     parsed
 }
@@ -321,6 +351,9 @@ pub(crate) fn parse(text: &str) -> Parsed {
 struct Nextest<'a> {
     /// Lines read here, which the rest of the parser must not read again.
     consumed: Vec<bool>,
+    /// Those of them that are in the result, or say only that a test ran or passed. Not
+    /// a flaky or slow test, and not what a passing test printed.
+    told: Vec<bool>,
     /// Failing tests as `binary test`, in the order they finished, with their output.
     failed: Vec<(String, Vec<&'a str>)>,
     passed: usize,
@@ -337,16 +370,19 @@ fn nextest<'a>(lines: &[&'a str]) -> Option<Nextest<'a>> {
     }
     let mut n = Nextest {
         consumed: vec![false; lines.len()],
+        told: vec![false; lines.len()],
         failed: Vec::new(),
         passed: 0,
         summary: None,
     };
-    let mut outputs: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut outputs: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut places: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+    let mut failed: HashSet<String> = HashSet::new();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         if let Some(c) = NEXTEST_SUMMARY.captures(line) {
-            n.consumed[i] = true;
+            (n.consumed[i], n.told[i]) = (true, true);
             n.summary = c.get(1).map(|m| m.as_str());
         } else if let Some(c) = NEXTEST_OUTPUT.captures(line) {
             n.consumed[i] = true;
@@ -362,19 +398,18 @@ fn nextest<'a>(lines: &[&'a str]) -> Option<Nextest<'a>> {
                 n.consumed[end] = true;
                 end += 1;
             }
-            match outputs.iter_mut().find(|(o, _)| *o == name) {
-                Some((_, block)) => block.extend_from_slice(&lines[start..end]),
-                None => outputs.push((name, lines[start..end].to_vec())),
-            }
+            places.push((name.clone(), i..end));
+            outputs.entry(name).or_default().extend_from_slice(&lines[start..end]);
             i = end;
             continue;
         } else if NEXTEST_STATUS.is_match(line) {
             n.consumed[i] = true;
+            n.told[i] = NEXTEST_FAIL.is_match(line) || NEXTEST_PASS.is_match(line);
             // After the summary, nextest lists the failing tests again.
             if n.summary.is_none() {
                 if let Some(c) = NEXTEST_FAIL.captures(line) {
                     let name = format!("{} {}", &c[1], &c[2]);
-                    if !n.failed.iter().any(|(f, _)| *f == name) {
+                    if failed.insert(name.clone()) {
                         n.failed.push((name, Vec::new()));
                     }
                 } else if NEXTEST_PASS.is_match(line) {
@@ -384,9 +419,14 @@ fn nextest<'a>(lines: &[&'a str]) -> Option<Nextest<'a>> {
         }
         i += 1;
     }
+    for (name, place) in places {
+        if failed.contains(&name) {
+            n.told[place].fill(true);
+        }
+    }
     for (name, block) in &mut n.failed {
-        if let Some((_, out)) = outputs.iter().find(|(o, _)| o == name) {
-            block.clone_from(out);
+        if let Some(out) = outputs.remove(name) {
+            *block = out;
         }
     }
     Some(n)
@@ -433,6 +473,9 @@ impl Nextest<'_> {
     }
 }
 
+/// Lines kept of what cargo says under `Caused by:`.
+const CAUSE_LINES: usize = 6;
+
 /// Builds the failure for one diagnostic. The first value says whether the block looks
 /// like rustc's (an error code or a `-->` location): a bare `error: ...` line could be
 /// any program's.
@@ -457,7 +500,11 @@ fn diagnostic(code: Option<&str>, severity: &str, message: &str, block: &[&str],
         // cargo's own errors explain themselves under `Caused by:`, after a blank line.
         let mut rest = after.iter().skip_while(|l| l.trim().is_empty());
         if rest.next().is_some_and(|l| l.trim() == "Caused by:") {
-            excerpt.extend(rest.take_while(|l| !l.trim().is_empty()).take(6).map(|l| l.to_string()));
+            excerpt.extend(
+                rest.take_while(|l| !l.trim().is_empty())
+                    .take(CAUSE_LINES)
+                    .map(|l| l.to_string()),
+            );
         }
     }
     let (file, line) = match &location {

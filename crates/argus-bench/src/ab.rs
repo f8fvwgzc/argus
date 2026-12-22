@@ -149,7 +149,7 @@ pub fn prompt_with_note(prompt: &str, note: Option<&str>) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Arm {
-    /// The proxy forwards every request unchanged.
+    /// The proxy forwards every request unchanged, and `argus wrap` stays off.
     Off,
     /// Graph context and output shortening on.
     On,
@@ -955,6 +955,7 @@ fn run_arm(
             opts.sandbox.clone()
         },
         approve_for_me: plan.approve_for_me,
+        raw: opts.variant == Variant::Features && arm == Arm::Off,
     });
     out.seconds = started.elapsed().as_secs_f64();
     let session = session.with_context(|| format!("the {} session could not run", env.runner.name()))?;

@@ -512,7 +512,7 @@ fn write_proof(o: &mut String, s: &Value) -> bool {
     if let Some(share) = float(s, "/settings/holdout_share") {
         let _ = writeln!(
             o,
-            "Share held out: {share} (this part of the new conversations goes out without Argus's shortened outputs, packs and notes; the templates for your requests are used in both groups, or in neither when the prompt enhancer is off)."
+            "Share held out: {share} (this part of the new conversations goes out without Argus's shortened outputs, packs and notes; the templates for your requests are used in both groups, or in neither when the prompt enhancer is off; what argus wrap shortens is short in both groups)."
         );
     }
     let _ = writeln!(
@@ -865,6 +865,20 @@ fn write_cards(o: &mut String, s: &Value) {
             format!(
                 "{} packs; since the daemon started{since}, each pack counted once",
                 n(sv, "/contexts_added")
+            ),
+        ]);
+    }
+    if let Some(w) = at(s, "/wrapped").filter(|w| int(w, "/commands").unwrap_or(0) > 0) {
+        let before = float(w, "/tokens_before");
+        let kept = before.zip(float(w, "/tokens_after")).map(|(b, a)| b - a);
+        t.row(vec![
+            "Shortened before Codex".into(),
+            kept.map_or_else(|| DASH.to_string(), |k| group(k as i64)),
+            format!(
+                "{} outputs, {} smaller, by argus wrap; all stored sessions, each output counted once, at most as much of it as Codex would have shown; whole output opened {} times",
+                n(w, "/commands"),
+                pct(kept, before),
+                n(w, "/opened")
             ),
         ]);
     }
@@ -2567,7 +2581,7 @@ mod tests {
               "argus": {
                 "verdict": "saves",
                 "headline": "Argus saves 8.1% per message you type (between 3.0% and 13.0%).",
-                "detail": "214 conversations with Argus against 31 held out, placed by a coin and compared on the same model. Per request: 6.2% less (between 8.9% less and 3.2% less). Both groups get the templates for your requests, or neither does, so this does not show what those cost. Left out: 18 recorded by an older version of Argus, 12 not placed by the coin, 4 partly in each group, 7 without a count of requests or tokens, 2 on a model without a conversation in the other group. 96 with fewer than 10 requests count in the cost per message, not in the numbers per request.",
+                "detail": "214 conversations with Argus against 31 held out, placed by a coin and compared on the same model. Per request: 6.2% less (between 8.9% less and 3.2% less). Both groups get the templates for your requests, or neither does, and what argus wrap shortens is short in both: this does not show what the templates cost or what argus wrap saves. Left out: 18 recorded by an older version of Argus, 12 not placed by the coin, 4 partly in each group, 7 without a count of requests or tokens, 2 on a model without a conversation in the other group. 96 with fewer than 10 requests count in the cost per message, not in the numbers per request.",
                 "treated": {"families": 214, "requests": 12840, "messages": 1190, "typical": {"cost_per_message": 88120.4, "cost_per_request": 9012.8, "requests_per_message": 9.78}},
                 "control": {"families": 31, "requests": 1902, "messages": 171, "typical": {"cost_per_message": 95890.2, "cost_per_request": 9604.9, "requests_per_message": 9.98}},
                 "effects": [
@@ -2664,7 +2678,7 @@ mod tests {
         assert!(at("# Argus report") < at("## Does Argus save?") && at("## Does Argus save?") < at("## Cards"));
         assert!(!out.contains("## Holdout"), "{out}");
         for expected in [
-            "Share held out: 0.25 (this part of the new conversations goes out without Argus's shortened outputs, packs and notes; the templates for your requests are used in both groups, or in neither when the prompt enhancer is off).",
+            "Share held out: 0.25 (this part of the new conversations goes out without Argus's shortened outputs, packs and notes; the templates for your requests are used in both groups, or in neither when the prompt enhancer is off; what argus wrap shortens is short in both groups).",
             "an input token from the cache as 0.1, any other as 1 and an output token as 8; it is not money.",
             "Argus: Argus saves 8.1% per message you type (between 3.0% and 13.0%).",
             "With Argus (214)",
@@ -2983,6 +2997,23 @@ mod tests {
         assert_eq!(back, status);
         let plain: Value = serde_json::from_str(&json_text(&status, None, false).unwrap()).unwrap();
         assert_eq!(plain, status);
+    }
+
+    #[test]
+    fn what_argus_wrap_shortened_has_a_card_once_there_is_some() {
+        let with = |wrapped: Value| {
+            let mut out = String::new();
+            write_cards(&mut out, &json!({ "wrapped": wrapped }));
+            out
+        };
+        let out = with(json!({ "commands": 1200, "tokens_before": 2_000_000, "tokens_after": 500_000, "opened": 14 }));
+        assert!(
+            out.contains("Shortened before Codex  1,500,000  1,200 outputs, 75% smaller"),
+            "{out}"
+        );
+        assert!(out.contains("whole output opened 14 times"), "{out}");
+        assert_eq!(with(json!({ "commands": 0, "tokens_before": 0 })), "");
+        assert_eq!(with(Value::Null), "");
     }
 
     #[test]

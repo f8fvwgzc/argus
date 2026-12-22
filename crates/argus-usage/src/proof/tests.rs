@@ -710,6 +710,27 @@ fn the_one_step_test_compares_the_conversations_its_coin_placed() {
 }
 
 #[test]
+fn what_argus_wrap_took_out_counts_also_where_nothing_else_runs() {
+    let wrapped = json!({"wrapped": {"commands": 2, "tokens_before": 5_000, "tokens_after": 1_000, "opened": 0}});
+    let with = |mode: &str| UsageRecord {
+        removed_tokens_sent: 24_000,
+        ..record(mode, mode, "m", 10_000, wrapped.clone())
+    };
+    let c = calculated([&with(PROXY_ARM)]);
+    assert_eq!((c.removed_once, c.removed_later), (4_000, 20_000));
+    // 4,000 + 2,000, on top of what was spent.
+    assert!((c.net - 6_000.0).abs() < 1e-9, "{c:?}");
+    assert!((c.share.unwrap() - 6_000.0 / (c.cost + 6_000.0)).abs() < 1e-12);
+    // Held out from the rules, not from the wrapper.
+    let both = calculated(&[with(PROXY_ARM), with(HOLDOUT_ARM)]);
+    assert_eq!((both.removed_once, both.net), (c.removed_once, c.net));
+    assert!(
+        (both.share_of_all.unwrap() - c.share.unwrap()).abs() < 1e-12,
+        "{both:?}"
+    );
+}
+
+#[test]
 fn the_calculated_saving_by_hand() {
     let rules = json!({"by_rule": {
         "check": {"tokens_before": 1_000, "tokens_after": 300, "shadow_tokens_before": 9_999, "shadow_tokens_after": 1},

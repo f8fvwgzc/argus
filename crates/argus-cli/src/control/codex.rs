@@ -38,7 +38,8 @@
 //! http://127.0.0.1:<port>/mcp`), and removed on disconnect when they point at this daemon.
 //! The key `local_graph` never changes: Codex names the tools after it.
 
-use super::daemon::{Daemon, Places, DEFAULT_PORT};
+use super::codex_wrap::{self, Done, Switch, WrapStatus};
+use super::daemon::{Daemon, Places};
 use super::host::{write_atomic, Host, System, PLUTIL};
 use super::{finish, Failure, Outcome};
 use argus_bench::ab::codex_points_at;
@@ -84,8 +85,11 @@ pub enum CodexCmd {
         force: bool,
     },
     /// Send Codex's model requests to OpenAI directly again: remove the lines Argus wrote, and
-    /// put back an address that connect --force replaced.
+    /// put back an address that connect --force replaced. Also takes the hook of `wrap on` out.
     Disconnect,
+    /// Shorten what the commands Codex runs print, before Codex reads it: `on` puts Argus's hook
+    /// into Codex's hooks.json, which you then trust in Codex, `off` takes it out.
+    Wrap { switch: Switch },
 }
 
 /// Codex's config and its backups.
@@ -96,16 +100,22 @@ pub struct CodexPaths {
     pub backup: PathBuf,
     /// `config.toml.before-lge`, made by installs from before the rename; kept and used.
     pub legacy_backup: PathBuf,
+    pub hooks: PathBuf,
+    /// `hooks.json.before-argus`, made before Argus's hook is added to a file with others.
+    pub hooks_backup: PathBuf,
 }
 
 impl CodexPaths {
     pub fn new(codex_home: &Path) -> CodexPaths {
         let config = codex_home.join("config.toml");
         let beside = |suffix: &str| codex_home.join(format!("config.toml.{suffix}"));
+        let (hooks, hooks_backup) = CodexPaths::hooks_in(codex_home);
         CodexPaths {
             backup: beside("before-argus"),
             legacy_backup: beside("before-lge"),
             config,
+            hooks,
+            hooks_backup,
         }
     }
 
@@ -218,6 +228,13 @@ pub struct CodexStatus {
     /// as another server, in plain words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_blocked: Option<String>,
+    /// The hook that shortens what commands print (`argus codex wrap on`).
+    pub wrap: WrapStatus,
+    /// What the person has to look after. After `wrap on`: hooks of theirs that see or change
+    /// commands too. After `wrap off` or `disconnect`: hooks of theirs that Codex wants to have
+    /// trusted again, or why Argus's stays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -552,7 +569,7 @@ fn kept_address(text: &str, seen: &Seen, port: u16) -> Option<String> {
 
 /// Where a settings file stands among the ones Codex reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     /// `/etc/codex/config.toml`: the user's file wins over it.
     Machine,
     /// The user's `config.toml`.
@@ -561,9 +578,9 @@ enum Kind {
     Company,
 }
 
-/// What one settings file says about where Codex's requests go.
+/// What one settings file says about where Codex's requests go, and whether its hooks run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Says {
+pub(super) struct Says {
     profile: Option<String>,
     model_provider: Option<String>,
     /// `model_provider` of each `[profiles.<name>]`.
@@ -576,6 +593,10 @@ struct Says {
     /// In requirements: `[mcp_servers.local_graph.identity]`, the only server Codex then allows
     /// under that name.
     graph_identity: Option<Identity>,
+    /// `[features] hooks`.
+    pub(super) hooks: Option<bool>,
+    /// By `approval_policy`, Codex asks before commands also where its sandbox would do.
+    pub(super) asks_first: Option<bool>,
 }
 
 /// How requirements name the one MCP server they approve under a name.
@@ -603,6 +624,10 @@ fn says(text: &str) -> Option<Says> {
             .map(Identity::Url)
             .or_else(|| field("command").map(Identity::Command))
     });
+    // Requirements may call the table `feature_requirements`, and the switch has an older name.
+    let features = top.get("features").or_else(|| top.get("feature_requirements"));
+    let features = features.and_then(|t| t.as_table_like());
+    let feature = |key: &str| features.and_then(|t| t.get(key)).and_then(|v| v.as_bool());
     let each = |key: &str, field: &str| -> BTreeMap<String, String> {
         let Some(table) = top.get(key).and_then(|t| t.as_table_like()) else {
             return BTreeMap::new();
@@ -626,20 +651,27 @@ fn says(text: &str) -> Option<Says> {
             .and_then(|t| t.as_table_like())
             .map(|t| t.iter().map(|(name, _)| name.to_string()).collect()),
         graph_identity: identity,
+        hooks: feature("hooks").or_else(|| feature("codex_hooks")),
+        asks_first: top
+            .get("approval_policy")
+            .map(|policy| !matches!(policy.as_str(), Some("on-request" | "on-failure" | "never"))),
     })
 }
 
 /// One settings file Codex reads, or a managed preference.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Layer {
+pub(super) struct Layer {
     /// The file, or `<plist> (<key>)`.
-    source: String,
-    kind: Kind,
+    pub(super) source: String,
+    pub(super) kind: Kind,
     says: Says,
 }
 
 /// The value of the last of `layers` that sets it (the one that wins), with that layer.
-fn last_set<'a, T>(layers: &'a [Layer], pick: impl Fn(&'a Says) -> Option<&'a T>) -> Option<(&'a T, &'a Layer)> {
+pub(super) fn last_set<'a, T>(
+    layers: &'a [Layer],
+    pick: impl Fn(&'a Says) -> Option<&'a T>,
+) -> Option<(&'a T, &'a Layer)> {
     layers
         .iter()
         .rev()
@@ -798,6 +830,10 @@ pub struct Codex<'a> {
     /// Where else Codex reads its settings; only read.
     pub company: CompanyPaths,
     pub port: u16,
+    /// The `argus` Codex starts for its hook.
+    pub program: PathBuf,
+    /// A folder of Argus's, where the hook writes down what it finds out about each session.
+    pub noted: PathBuf,
 }
 
 impl Codex<'_> {
@@ -816,24 +852,40 @@ impl Codex<'_> {
     /// The TOML a managed preference holds in `key` (base64), from the first preference file that
     /// has it, and where it is. `plutil` reads the file, binary or not.
     fn preference(&self, key: &str) -> Option<(String, String)> {
-        self.company
-            .preferences
-            .iter()
-            .filter(|plist| plist.is_file())
-            .find_map(|plist| {
-                let mut args: Vec<String> = ["-extract", key, "raw", "-o", "-"].map(String::from).to_vec();
-                args.push(path_text(plist));
-                let out = self.host.run(PLUTIL, &args, None);
-                let bytes = base64(out.stdout.trim()).filter(|_| out.ok())?;
-                let text = String::from_utf8(bytes).ok()?;
-                Some((format!("{} ({key})", plist.display()), text))
-            })
+        self.company.preferences.iter().find_map(|plist| {
+            let text = self.in_plist(plist, key)??;
+            Some((format!("{} ({key})", plist.display()), text))
+        })
+    }
+
+    /// What every preference file holds in `key`; `None` in the list for one that cannot be read.
+    pub(super) fn preferences(&self, key: &str) -> Vec<Option<String>> {
+        let files = self.company.preferences.iter();
+        files.filter_map(|plist| self.in_plist(plist, key)).collect()
+    }
+
+    /// The TOML in `key` of one preference file: `None` when the file or the key is not there,
+    /// `Some(None)` when it cannot be read.
+    fn in_plist(&self, plist: &Path, key: &str) -> Option<Option<String>> {
+        if !plist.exists() {
+            return None;
+        }
+        let mut args: Vec<String> = ["-extract", key, "raw", "-o", "-"].map(String::from).to_vec();
+        args.push(path_text(plist));
+        let out = self.host.run(PLUTIL, &args, None);
+        if !out.ok() {
+            let no_key = [&out.stdout, &out.stderr]
+                .iter()
+                .any(|t| t.contains("No value at that key path"));
+            return (!no_key).then_some(None);
+        }
+        Some(base64(out.stdout.trim()).and_then(|bytes| String::from_utf8(bytes).ok()))
     }
 
     /// The settings Codex reads, with the user's file (`text`) in its place: the layers, in the
     /// order Codex reads them, and the requirements, the last of each wins. A file that cannot be
     /// read or is not TOML is left out.
-    fn layers(&self, text: &str) -> (Vec<Layer>, Vec<Layer>) {
+    pub(super) fn layers(&self, text: &str) -> (Vec<Layer>, Vec<Layer>) {
         let file = |path: &Path, kind| {
             let says = says(&std::fs::read_to_string(path).ok()?)?;
             Some(Layer {
@@ -894,6 +946,8 @@ impl Codex<'_> {
             company_url: route.company_url,
             blocked: route.blocked,
             mcp_blocked: route.mcp_blocked,
+            wrap: self.wrap_status(text, &layers, &requirements),
+            warning: None,
             message: None,
         })
     }
@@ -1046,12 +1100,20 @@ impl Codex<'_> {
     }
 
     pub fn disconnect(&self) -> Outcome<CodexStatus> {
-        let text = self.read_text()?;
-        let (new, what) = disconnect_text(&text, self.port).map_err(|e| self.fail(e))?;
+        // The hook first: it goes also when config.toml cannot be read.
+        let hook = self.wrap_off_too();
+        let failed = |mut e: Failure| {
+            if let Some(hook) = &hook {
+                e.error = format!("{}. {}", e.error.trim_end_matches('.'), hook.text());
+            }
+            e
+        };
+        let text = self.read_text().map_err(failed)?;
+        let (new, what) = disconnect_text(&text, self.port).map_err(|e| failed(self.fail(e)))?;
         if new != text {
-            self.write(&new)?;
+            self.write(&new).map_err(failed)?;
         }
-        // The graph tools first: the status after it says whether they are still registered.
+        // Before the status, which says whether they are still there.
         let unregistered = self.unregister_mcp(&new);
         let mut status = self.status()?;
         // When another provider or a company setting decides where Codex's requests go (`blocked`,
@@ -1076,9 +1138,35 @@ impl Codex<'_> {
             (Disconnected::NotOurs(_), true) => "Codex's config.toml has no line of Argus's: left as it is".to_string(),
             (Disconnected::Nothing, _) => "Codex was not connected to Argus".to_string(),
         };
-        let notes: Vec<String> = std::iter::once(note).chain(unregistered).collect();
+        let said = hook.as_ref().map(Done::text);
+        let notes: Vec<String> = std::iter::once(note).chain(unregistered).chain(said).collect();
         status.message = Some(notes.join("; "));
+        status.warning = hook.and_then(|hook| hook.warning);
         Ok(status)
+    }
+
+    /// `argus codex wrap on|off`.
+    pub fn wrap(&self, switch: Switch) -> Outcome<CodexStatus> {
+        let done = match switch {
+            // Nothing is written beside a config.toml that cannot be read.
+            Switch::On => self.read_text().and_then(|config| {
+                read(&config).map_err(|e| self.fail(e))?;
+                self.wrap_on(&config)
+            }),
+            Switch::Off => self
+                .wrap_off()
+                .map(|done| done.unwrap_or_else(|| Done::said("Codex does not have Argus's hook"))),
+        };
+        match (done, self.status()) {
+            (Ok(done), Ok(mut status)) => {
+                status.message = Some(done.text());
+                status.warning = done.warning;
+                Ok(status)
+            }
+            (Ok(done), Err(failure)) => Err(Failure::new(format!("{}. But {}", done.text(), failure.error))),
+            (Err(failure), Ok(status)) => Err(failure.with_state(&status)),
+            (Err(failure), Err(_)) => Err(failure),
+        }
     }
 }
 
@@ -1119,6 +1207,8 @@ pub fn render(s: &CodexStatus) -> String {
         out.push_str(why);
         out.push('\n');
     }
+    out.push_str(&codex_wrap::render(&s.wrap));
+    out.push('\n');
     out.push_str(&format!("Config: {}\n", s.config));
     if let Some(backup) = &s.backup {
         out.push_str(&format!("Backup from before Argus: {backup}\n"));
@@ -1126,29 +1216,40 @@ pub fn render(s: &CodexStatus) -> String {
     out
 }
 
+impl Codex<'static> {
+    /// Codex on this machine, for the daemon on `port`.
+    pub fn here(places: &Places, port: u16) -> Codex<'static> {
+        // The user's own managed preferences are under their login name.
+        let user = std::env::var("USER")
+            .ok()
+            .filter(|u| !u.is_empty())
+            .or_else(|| places.home.file_name().map(|n| n.to_string_lossy().to_string()));
+        Codex {
+            host: &System,
+            paths: CodexPaths::new(&argus_usage::codex_home()),
+            company: CompanyPaths::this_machine(user.as_deref()),
+            port,
+            program: codex_wrap::program(&places.home, &places.binary),
+            noted: places.data.join("codex-sessions"),
+        }
+    }
+}
+
 /// `argus codex ...`.
 pub fn run(args: &CodexArgs) -> anyhow::Result<()> {
     let env = std::env::var("ARGUS_DAEMON").ok();
-    let port = match Places::detect() {
-        Ok(places) => Daemon::new(&System, places, args.port, env.as_deref()).target.port,
-        Err(_) => args.port.unwrap_or(DEFAULT_PORT),
-    };
-    // The user's own managed preferences are under their login name.
-    let user = std::env::var("USER")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .or_else(|| std::env::home_dir().and_then(|h| h.file_name().map(|n| n.to_string_lossy().to_string())));
-    let codex = Codex {
-        host: &System,
-        paths: CodexPaths::new(&argus_usage::codex_home()),
-        company: CompanyPaths::this_machine(user.as_deref()),
-        port,
-    };
-    let outcome = match &args.cmd {
-        CodexCmd::Status => codex.status(),
-        CodexCmd::Connect { force } => codex.connect(*force),
-        CodexCmd::Disconnect => codex.disconnect(),
-    };
+    let outcome = Places::detect().and_then(|places| {
+        let port = Daemon::new(&System, places.clone(), args.port, env.as_deref())
+            .target
+            .port;
+        let codex = Codex::here(&places, port);
+        match &args.cmd {
+            CodexCmd::Status => codex.status(),
+            CodexCmd::Connect { force } => codex.connect(*force),
+            CodexCmd::Disconnect => codex.disconnect(),
+            CodexCmd::Wrap { switch } => codex.wrap(*switch),
+        }
+    });
     finish(args.json, outcome, render)
 }
 
@@ -1173,6 +1274,8 @@ mod tests {
             // A made-up machine under the test's folder: the real /etc/codex is never read.
             company: CompanyPaths::at(&home.join("machine"), Some("dev")),
             port: 8787,
+            program: PathBuf::from("/Users/dev/.local/bin/argus"),
+            noted: home.join("argus/codex-sessions"),
         }
     }
 
@@ -1267,7 +1370,8 @@ mod tests {
                 "other_url",
                 "mcp",
                 "backup",
-                "lines"
+                "lines",
+                "wrap"
             ]
         );
     }
@@ -1976,7 +2080,10 @@ mod tests {
             [
                 extract("config_toml_base64", own),
                 extract("config_toml_base64", machine),
-                extract("requirements_toml_base64", own)
+                extract("requirements_toml_base64", own),
+                // Whether the hook of `wrap on` may run: every requirement counts.
+                extract("requirements_toml_base64", own),
+                extract("requirements_toml_base64", machine),
             ]
         );
     }

@@ -1,0 +1,31 @@
+[package]
+name = "argus-wrap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+argus-core = { path = "../argus-core" }
+argus-filter = { path = "../argus-filter" }
+# How a shell line is read, what a command prints, and the closing line of a shortened output.
+argus-proxy = { path = "../argus-proxy" }
+argus-retrieve = { path = "../argus-retrieve" }
+# Names the file that keeps a whole output after its content.
+blake3.workspace = true
+# Finds the few lines of interest in a session file that may be large.
+memchr = "2.8.3"
+regex = "1.13.1"
+serde.workspace = true
+serde_json.workspace = true
+# Reads the command rules in a company's requirements.toml (read-only).
+toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+# A signal to `argus wrap` goes on to the command it runs.
+signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

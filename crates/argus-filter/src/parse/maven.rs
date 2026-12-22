@@ -6,9 +6,10 @@
 //! Surefire block per test class (with the stack traces, every frame kept) and once in
 //! the `Results:` list (one line per test); compile errors are javac's, in brackets.
 
-use super::{closing_state, number, pattern, Parsed};
+use super::{closing_state, mark, number, pattern, Parsed};
 use crate::format::failure;
 use crate::Failure;
+use std::collections::HashSet;
 
 pattern!(BUILD, r"BUILD (SUCCESS|FAILURE)\s*$");
 pattern!(EPILOGUE, r"^\[(?:INFO|ERROR|WARNING)\]");
@@ -34,6 +35,13 @@ pattern!(CATEGORY, r"^\[([\w-]+)\] (.*)$");
 pattern!(GOAL, r"^\[ERROR\] Failed to execute goal (.*)$");
 pattern!(RESUME, r"^\[ERROR\]\s+(mvn\b.*-rf :\S+)\s*$");
 
+// Lines that say only what ran and where to read about Maven. Not the other warnings, and
+// not a class with skipped tests.
+pattern!(
+    SAYS_NOTHING,
+    r"^(?:\[INFO\]|\[ERROR\]\s*(?:-> \[Help|\[Help|To see the full stack trace|Re-run Maven using|For more information about the errors|After correcting the problems|Please refer to |See .*for the individual test results|COMPILATION ERROR\s*:|-+\s*$|$)|\[WARNING\]\s*$|Downloading from |Downloaded from |Progress \(|-{20,}\s*$| T E S T S\s*$|Running \S+$|Results\s*:\s*$|Tests run: \d+, Failures: \d+, Errors: \d+, Skipped: 0\b)"
+);
+
 /// Lines kept under a compile error (`symbol:`, `location:`).
 const DETAIL_LINES: usize = 6;
 
@@ -51,12 +59,30 @@ pub(crate) fn parse(text: &str) -> Parsed {
     let mut goals: Vec<&str> = Vec::new();
     let mut resume: Option<&str> = None;
     let mut in_results = false;
+    let (mut failures, mut warnings) = (Found::default(), Found::default());
+    let mut read = vec![false; lines.len()];
+    mark(
+        &mut read,
+        &lines,
+        &[
+            &SAYS_NOTHING,
+            &CLASS,
+            &RESULTS,
+            &JAVAC,
+            &JAVAC_WARNING,
+            &GOAL,
+            &RESUME,
+            &ENTRY,
+        ],
+    );
 
     let mut i = 0;
     while i < lines.len() {
-        let line = lines[i];
+        let (at, line) = (i, lines[i]);
         i += 1;
         if let Some(c) = TALLY.captures(line) {
+            // The last of them is the summary; the others are a class's.
+            read[at] |= line.starts_with("[ERROR]");
             let failed = c[2].parse::<usize>().unwrap_or(0) + c[3].parse::<usize>().unwrap_or(0);
             tally = Some((c[0].to_string(), failed));
         }
@@ -66,17 +92,10 @@ pub(crate) fn parse(text: &str) -> Parsed {
         }
         if in_results {
             if let Some(c) = RESULTS_ENTRY.captures(line) {
+                read[at] = true;
                 let message = c.get(3).map_or("", |m| m.as_str());
-                push_new(
-                    &mut parsed.failures,
-                    failure(
-                        "",
-                        c.get(2).and_then(|m| number(m.as_str())),
-                        &c[1],
-                        clean(message),
-                        &[],
-                    ),
-                );
+                let line = c.get(2).and_then(|m| number(m.as_str()));
+                failures.push_new(failure("", line, &c[1], clean(message), &[]));
                 continue;
             }
             if line.starts_with("[ERROR]  ") {
@@ -91,7 +110,8 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 .unwrap_or(lines.len());
             let excerpt: Vec<String> = lines[i..end].iter().map(|l| l.to_string()).collect();
             let message = TALLY.find(line).map_or("", |m| m.as_str());
-            parsed.failures.push(failure("", None, &c[1], message, &excerpt));
+            failures.push(failure("", None, &c[1], message, &excerpt));
+            read[i..end].fill(true);
             i = end;
         } else if let Some(c) = JAVAC.captures(line) {
             let mut detail = Vec::new();
@@ -99,34 +119,28 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 if detail.len() < DETAIL_LINES {
                     detail.push(lines[i].to_string());
                 }
+                read[i] = true;
                 i += 1;
             }
             // Maven lists the compile errors again under `Failed to execute goal`.
-            push_new(
-                &mut parsed.failures,
-                failure(&c[1], number(&c[2]), "javac", &c[4], &detail),
-            );
+            failures.push_new(failure(&c[1], number(&c[2]), "javac", &c[4], &detail));
         } else if let Some(c) = JAVAC_WARNING.captures(line) {
             let (name, message) = match CATEGORY.captures(&c[4]) {
                 Some(k) => (k[1].to_string(), k[2].to_string()),
                 None => ("javac".to_string(), c[4].to_string()),
             };
-            push_new(
-                &mut parsed.warnings,
-                failure(&c[1], number(&c[2]), &name, &message, &[]),
-            );
+            warnings.push_new(failure(&c[1], number(&c[2]), &name, &message, &[]));
         } else if let Some(c) = GOAL.captures(line) {
             goals.push(c.get(1).map_or("", |m| m.as_str()));
         } else if let Some(c) = RESUME.captures(line) {
             resume = c.get(1).map(|m| m.as_str());
         } else if let Some(c) = ENTRY.captures(line) {
             let name = format!("{}.{}", &c[1], &c[2]);
-            push_new(
-                &mut parsed.failures,
-                failure("", number(&c[3]), &name, clean(&c[4]), &[]),
-            );
+            failures.push_new(failure("", number(&c[3]), &name, clean(&c[4]), &[]));
         }
     }
+    (parsed.failures, parsed.warnings) = (failures.list, warnings.list);
+    parsed.read = read;
     // Each goal that failed is kept unless the failures read above already explain
     // it: Surefire's or Failsafe's `There are test failures` once a test failure was
     // read, the compiler's `Compilation failure` once a compile error was. Another
@@ -161,11 +175,28 @@ fn clean(message: &str) -> &str {
     message.trim().trim_start_matches('»').trim_start()
 }
 
-/// Adds `f` unless a failure with the same file, line, name and message is there.
-fn push_new(list: &mut Vec<Failure>, f: Failure) {
-    let same = |g: &Failure| g.file == f.file && g.line == f.line && g.name == f.name && g.message == f.message;
-    if !list.iter().any(same) {
-        list.push(f);
+/// Failures, and the file, line, name and message of each.
+#[derive(Default)]
+struct Found {
+    list: Vec<Failure>,
+    seen: HashSet<(String, Option<u32>, String, String)>,
+}
+
+impl Found {
+    fn push(&mut self, f: Failure) {
+        self.seen
+            .insert((f.file.clone(), f.line, f.name.clone(), f.message.clone()));
+        self.list.push(f);
+    }
+
+    /// Adds `f` unless one with the same file, line, name and message is there.
+    fn push_new(&mut self, f: Failure) {
+        if !self
+            .seen
+            .contains(&(f.file.clone(), f.line, f.name.clone(), f.message.clone()))
+        {
+            self.push(f);
+        }
     }
 }
 

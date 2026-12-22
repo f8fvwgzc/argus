@@ -1,9 +1,13 @@
 //! Jest: a `FAIL <file>` line per failing suite, then one `● suite › test` block per
 //! failing test with the assertion, a code frame and the stack.
+//!
+//! What a file logged (`● Console`, or `console.log` blocks between the results) and the
+//! tests that were skipped are left among the lines not read.
 
-use super::{closing_state, count_of, number, pattern, squeeze, Parsed};
+use super::{closing_state, count_of, mark, number, pattern, squeeze, Parsed};
 use crate::format::{clip_lines, failure};
 use crate::Failure;
+use std::collections::HashSet;
 
 // With colours on, the status is a padded badge: ` FAIL  src/a.test.ts`.
 pattern!(SUITE, r"^\s?(?:FAIL|PASS)\s+(\S+)");
@@ -17,6 +21,16 @@ pattern!(
     r"^(?:(?:Snapshots|Time|Test Suites):|Ran all test suites|Watch Usage)"
 );
 
+// Lines that say only what ran and what the totals say already.
+pattern!(
+    SAYS_NOTHING,
+    r"^(?:Test Suites:|Tests:|Time:|Snapshots:\s+(?:0 total|\d+ passed, \d+ total)\s*$|Ran all test suites|Summary of all failing tests|Determining test suites to run|\s?RUNS\s)"
+);
+// In the tree of a single file: `    ✓ adds (2 ms)`. A skipped or missing one (`○`, `✎`)
+// is not among them.
+pattern!(TREE, r"^\s+[✓√✕×] \S");
+pattern!(TREE_OTHER, r"^\s+[○✎] \S");
+
 /// Blocks that use the bullet but are not failures.
 const NOT_FAILURES: &[&str] = &["Console", "Deprecation Warning", "Validation Warning"];
 
@@ -24,6 +38,19 @@ struct Block<'a> {
     file: &'a str,
     title: &'a str,
     lines: Vec<&'a str>,
+}
+
+/// Marks the headings of the tree of tests: indented lines right above a deeper one of
+/// the tree.
+fn mark_headings(read: &mut [bool], lines: &[&str]) {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut below: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate().rev() {
+        let test = TREE.is_match(line) || TREE_OTHER.is_match(line);
+        let heading = !test && indent(line) > 0 && below.is_some_and(|b| b > indent(line));
+        read[i] |= heading;
+        below = (!line.trim().is_empty() && (test || heading)).then(|| indent(line));
+    }
 }
 
 impl Block<'_> {
@@ -71,13 +98,23 @@ pub(crate) fn parse(text: &str) -> Parsed {
     let mut skipping = false;
     let (mut suites, mut tests) = (None, None);
     let (mut saw_suite, mut saw_bullet) = (false, false);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut read = vec![false; lines.len()];
+    mark(&mut read, &lines, &[&SAYS_NOTHING, &TREE]);
+    mark_headings(&mut read, &lines);
+    // The line that names the file of what follows.
+    let mut suite_at = 0;
 
-    for line in text.lines() {
+    for (at, line) in lines.iter().copied().enumerate() {
         if let Some(c) = BULLET.captures(line) {
             parsed.failures.extend(open.take().map(Block::close));
             let title = c.get(1).map_or("", |m| m.as_str()).trim();
             skipping = NOT_FAILURES.iter().any(|t| title.starts_with(t));
             saw_bullet = true;
+            read[at] = !skipping;
+            if skipping && !file.is_empty() {
+                read[suite_at] = false;
+            }
             if !skipping {
                 open = Some(Block {
                     file,
@@ -99,6 +136,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
         }
         if let Some(c) = suite {
             file = c.get(1).map_or("", |m| m.as_str());
+            (suite_at, read[at]) = (at, true);
             saw_suite = true;
         } else if let Some(c) = TESTS.captures(line) {
             tests = Some(c[1].to_string());
@@ -106,17 +144,14 @@ pub(crate) fn parse(text: &str) -> Parsed {
             suites = Some(c[1].to_string());
         } else if let Some(block) = open.as_mut().filter(|_| !skipping) {
             block.lines.push(line);
+            read[at] = true;
         }
     }
+    parsed.read = read;
     parsed.failures.extend(open.take().map(Block::close));
     // The end of a long run repeats every failure under "Summary of all failing tests".
-    let mut unique: Vec<Failure> = Vec::new();
-    for f in parsed.failures.drain(..) {
-        if !unique.contains(&f) {
-            unique.push(f);
-        }
-    }
-    parsed.failures = unique;
+    let mut seen: HashSet<Failure> = HashSet::new();
+    parsed.failures.retain(|f| seen.insert(f.clone()));
 
     let failed_tests = tests.as_deref().map_or(0, |t| count_of(t, "failed"));
     let failed_suites = suites.as_deref().map_or(0, |t| count_of(t, "failed"));

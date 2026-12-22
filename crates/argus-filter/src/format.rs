@@ -13,7 +13,7 @@ pub(crate) const MAX_MESSAGE_CHARS: usize = 300;
 pub(crate) const MAX_LINE_CHARS: usize = 200;
 
 const NO_FILE: &str = "(no file)";
-const CUT: &str = "...";
+pub(crate) const CUT: &str = "...";
 
 /// Builds a failure from what a parser found: the message becomes one clipped line,
 /// excerpt lines lose trailing blanks and their common indentation, and an excerpt
@@ -98,6 +98,27 @@ pub(crate) fn sort_failures(failures: &mut Vec<Failure>) {
     failures.dedup();
 }
 
+/// Sorts like [`sort_failures`], and of failures that read the same keeps one that says
+/// how often it was reported.
+pub(crate) fn count_repeats(failures: &mut Vec<Failure>) {
+    failures.sort_by(order);
+    let mut kept: Vec<(Failure, usize)> = Vec::with_capacity(failures.len());
+    for f in failures.drain(..) {
+        match kept.last_mut() {
+            Some((last, times)) if *last == f => *times += 1,
+            _ => kept.push((f, 1)),
+        }
+    }
+    failures.extend(kept.into_iter().map(|(mut f, times)| {
+        if times > 1 {
+            f.message = format!("{} (reported {times} times)", f.message)
+                .trim_start()
+                .to_string();
+        }
+        f
+    }));
+}
+
 fn order(a: &Failure, b: &Failure) -> Ordering {
     // Failures without a file or a line go last within their group.
     (
@@ -160,8 +181,6 @@ pub(crate) fn format_failures(failures: &[Failure]) -> String {
 
 /// Longest message shown for a warning rule, in characters.
 const RULE_MESSAGE_CHARS: usize = 160;
-/// Longest message used as the rule of a warning that names none, in characters.
-const RULE_KEY_CHARS: usize = 80;
 /// Width the list of a rule's locations is wrapped at, in characters.
 const LOCATION_WIDTH: usize = 120;
 /// Excerpt lines that say how to fix or silence a warning.
@@ -186,8 +205,7 @@ const FALLBACK_RULES: [&str; 4] = ["warning", "error", "kotlin", "javac"];
 /// The message and the hint are the first occurrence's (by file, then line); the other
 /// occurrences keep only their location, which is enough to find them. A warning
 /// without a rule (or named only by its severity or tool, see [`FALLBACK_RULES`]) is
-/// grouped by its message (cut to 80 characters), which is then not repeated after the
-/// count when it is whole.
+/// grouped by its message, which then stands in front of the count.
 pub(crate) fn group_by_rule(warnings: &[Failure]) -> String {
     if warnings.is_empty() {
         return String::new();
@@ -195,7 +213,7 @@ pub(crate) fn group_by_rule(warnings: &[Failure]) -> String {
     let mut rules: std::collections::BTreeMap<String, Vec<&Failure>> = std::collections::BTreeMap::new();
     for w in warnings {
         let key = if w.name.is_empty() || FALLBACK_RULES.contains(&w.name.as_str()) {
-            clip_chars(&w.message, RULE_KEY_CHARS)
+            w.message.clone()
         } else {
             w.name.clone()
         };
@@ -210,7 +228,7 @@ pub(crate) fn group_by_rule(warnings: &[Failure]) -> String {
     let mut out = format!("warnings: {} ({} rules)\n", warnings.len(), rules.len());
     for (rule, list) in &rules {
         let first = list[0];
-        out.push_str(&format!("{rule} ({})", list.len()));
+        out.push_str(&format!("{} ({})", clip_chars(rule, RULE_MESSAGE_CHARS), list.len()));
         // A rule made of the message says it already.
         if !first.message.is_empty() && first.message != *rule {
             out.push_str(": ");
@@ -268,23 +286,28 @@ fn push_locations(out: &mut String, list: &[&Failure]) {
     out.push('\n');
 }
 
+/// Stands below failures that [`cap_failures`] made shorter.
+pub(crate) const CUT_TO_FIT: &str = "[... messages and excerpts cut short to fit ...]\n";
+
 /// Shrinks `failures` until their text plus `extra` bytes fits in `max_bytes`:
 /// excerpts first, then messages. Names, files and lines are never touched, so the
-/// result can still be over the cap when the names alone do not fit.
-pub(crate) fn cap_failures(failures: &mut [Failure], extra: usize, max_bytes: usize) {
-    let fits = |fs: &[Failure]| format_failures(fs).len() + extra <= max_bytes;
-    if fits(failures) {
-        return;
+/// result can still be over the cap when the names alone do not fit. Whether anything
+/// was cut, and then there is room for [`CUT_TO_FIT`] too.
+pub(crate) fn cap_failures(failures: &mut [Failure], extra: usize, max_bytes: usize) -> bool {
+    if format_failures(failures).len() + extra <= max_bytes {
+        return false;
     }
+    let fits = |fs: &[Failure]| format_failures(fs).len() + CUT_TO_FIT.len() + extra <= max_bytes;
     let longest = failures.iter().map(|f| f.excerpt.len()).max().unwrap_or(0);
     let limit = largest_fitting(longest, |l| fits(&shrunk(failures, l, usize::MAX)));
     shrink(failures, limit, usize::MAX);
     if fits(failures) {
-        return;
+        return true;
     }
     let longest = failures.iter().map(|f| f.message.len()).max().unwrap_or(0);
     let limit = largest_fitting(longest, |l| fits(&shrunk(failures, 0, l)));
     shrink(failures, 0, limit);
+    true
 }
 
 /// Largest value in `0..=max` for which `fits` holds, assuming smaller values fit
@@ -547,20 +570,25 @@ mod tests {
         for i in 1..=40 {
             assert!(text.contains(&format!("src/module_{i:02}.rs:{}", i * 10)), "lost {i}");
         }
-        // A rule key from the message is clipped, and rules with more warnings come first.
-        let mut ws = vec![f("a.c", Some(1), "", &"x".repeat(100), "")];
+        // A message that is its own rule stands there once, and is clipped too; rules with
+        // more warnings come first.
+        let mut ws = vec![f("a.c", Some(1), "", &"x".repeat(170), "")];
         ws.push(f("a.c", Some(2), "w", "y", ""));
         ws.push(f("a.c", Some(3), "w", "y", ""));
         let text = group_by_rule(&ws);
         assert!(text.starts_with("warnings: 3 (2 rules)\nw (2): y\n  at a.c:2, a.c:3\n"));
-        assert!(text.contains(&format!("\n{}... (1): {}", "x".repeat(80), "x".repeat(100))));
+        assert!(
+            text.ends_with(&format!("\n{}... (1)\n  at a.c:1\n", "x".repeat(160))),
+            "{text}"
+        );
     }
 
     #[test]
     fn cap_counts_the_extra_bytes() {
         let mut fs = vec![f("a.py", Some(1), "t", "m", &"x".repeat(50))];
         let full = format_failures(&fs).len();
-        cap_failures(&mut fs, 10, full + 9);
-        assert!(format_failures(&fs).len() + 10 <= full + 9);
+        assert!(!cap_failures(&mut fs, 10, full + 10) && format_failures(&fs).len() == full);
+        assert!(cap_failures(&mut fs, 10, full + 9));
+        assert!(format_failures(&fs).len() + CUT_TO_FIT.len() + 10 <= full + 9);
     }
 }

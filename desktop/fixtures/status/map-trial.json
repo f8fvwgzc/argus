@@ -135,7 +135,7 @@
     "argus": {
       "verdict": "off",
       "headline": "Not measured: no conversation is held out.",
-      "detail": "With a share held out above 0, a coin leaves that part of the new conversations without Argus's shortened outputs, packs and notes, and the two groups are compared. The templates for your requests are used in both groups, or in neither when \"Rewrite each request you type\" is off.",
+      "detail": "With a share held out above 0, a coin leaves that part of the new conversations without Argus's shortened outputs, packs and notes, and the two groups are compared. The templates for your requests are used in both groups, or in neither when \"Rewrite each request you type\" is off. What argus wrap shortens is short in both groups, so what it saves does not show here.",
       "treated": {
         "families": 0,
         "requests": 0,

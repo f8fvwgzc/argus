@@ -1,5 +1,50 @@
 # Changelog
 
+## v0.4.0 (2026-12-23)
+
+Codex reads a short version of what its commands print, the way RTK does it, from inside Argus.
+
+- **`argus codex wrap on`** (in the app: the third step of Set up, or Settings > Codex) adds a hook to
+  Codex's `hooks.json`. From then on Codex runs `argus wrap git log -20` where it would have run
+  `git log -20`, and reads 710 tokens instead of 6,607. Test, lint and build runs, `git log`, `git
+  status`, `git diff`, `ls -l`, `find`, `tree`, `ps`, container logs, JSON and lock files become
+  shorter; the failures and warnings that Argus reads in a tool's output all stay. It also reaches
+  the commands in code-mode scripts that the proxy cannot read. It is off until you turn it on, and
+  `argus codex wrap off` or `argus codex disconnect` takes the hook out again, at once also for a
+  session that is open.
+- **One step is left to you.** Codex runs a new hook only after you trust it: Settings > Hooks in the
+  Codex app, `/hooks` in a terminal. `argus codex status`, Set up and Settings say so until you have,
+  and they name the file when a setting of yours or your company's keeps the hook from working.
+- **Nothing is lost.** The last line of a shortened output names a file with all of it, readable only
+  by you, for two days. The exit code is the command's own. `ARGUS_RAW=1` in front of a command asks
+  for all of it, and `ARGUS_RAW=1 codex --no-daemon` starts a session without the wrapper.
+- **Your rules hold.** A command that a rule of Codex's or your company's may be about, or that Codex
+  wants to run outside its sandbox, is left as it is, and so is every command when Codex asks before
+  each. File reads, pipes, installs and pushes are never touched, nor is a name that is a function or
+  an alias of your shell. Other hooks of yours keep their place, and Codex keeps trusting them.
+- **It is counted.** "Shortened before Codex" on the page and in `argus report`, the switch in the app,
+  "Kept out of requests" and the app's "Tokens saved" have what it took out, measured against what
+  Codex would have shown of each output.
+- **`ARGUS_RAW=1` holds wherever it stands in a command**, also for those the proxy shortens as
+  before: in a chain, in a line given to `bash -lc`, in a script that Argus cannot read, and for what
+  the command prints after Codex's first look. A shortened output whose command Argus does not know
+  now names this way back; the one it named, running the command again, did not work there.
+- **Nothing is left out of what other tools give Codex**, such as those of an MCP server. Argus could
+  shorten a long list of matches or a test run in it, and there was no way to ask for the rest.
+- **Shortened test runs say more**, also those the proxy shortens as before. Lines that Argus does not
+  read, such as what a test printed or why one was skipped, follow under `also printed:`. A Go test is
+  named with its package, since two packages may have a test of the same name; Go's data races and
+  time-outs, a crash under `go test -json`, and a pytest run that was stopped are failures, as they
+  should have been. Runs that ask for coverage, benchmarks, durations or a list of tests are left
+  whole, and so are a lock file with merge conflicts and what the steps of a `docker build` print.
+- **Once, after the update:** a conversation that is open then and has a shortened test run in it, or
+  a shortened list of matches from a script or another tool, is read again by the model without its
+  cache, because these texts are new. After that the cache holds as before.
+- **In the app** a long warning in Settings > Codex goes on in the next line instead of out of its box.
+- **Uninstalling** says when Argus's hook could not be taken out of Codex, and `--purge` also deletes
+  the kept outputs.
+- The names from before the rename (`lge`, `LGE_*`, `/lge/api/`) keep working until at least 0.5.0.
+
 ## v0.3.3 (2026-12-22)
 
 Argus on a company Mac: its calls get through a company network, connecting Codex says plainly

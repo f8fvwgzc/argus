@@ -12,6 +12,8 @@ pattern!(
     DIAG,
     r"^([^\s:][^:]*):(\d+)(?::\d+)?(?::\d+:\d+)?: (error|warning|note): (.*)$"
 );
+// `reveal_type(x)`: what the agent asked for, not the explanation of an error.
+pattern!(REVEALED, r"^Revealed (?:type is|local types are)\b");
 pattern!(CODE, r"^(.*?)\s+\[([a-z][a-z0-9-]*)\]$");
 pattern!(FOUND, r"^Found (\d+) errors? in \d+ files? \(.*\)$");
 pattern!(SUCCESS, r"^Success: (no issues found in \d+ source files?)$");
@@ -49,16 +51,23 @@ pub(crate) fn parse(text: &str) -> Parsed {
     let mut parsed = Parsed::default();
     let mut open: Option<Open> = None;
     let mut done: Vec<(bool, Failure)> = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut read = vec![false; lines.len()];
 
-    for line in text.lines() {
+    for (at, line) in lines.iter().copied().enumerate() {
         if let Some(c) = DIAG.captures(line) {
             if &c[3] == "note" {
+                if REVEALED.is_match(&c[4]) {
+                    done.extend(open.take().map(Open::close));
+                }
                 // A note explains the error just above it; alone it is not a failure.
                 if let Some(o) = open.as_mut().filter(|o| o.file == c[1]) {
                     o.excerpt.push(format!("note: {}", &c[4]));
+                    read[at] = true;
                 }
                 continue;
             }
+            read[at] = true;
             done.extend(open.take().map(Open::close));
             open = Some(Open {
                 file: c[1].to_string(),
@@ -70,27 +79,32 @@ pub(crate) fn parse(text: &str) -> Parsed {
             });
         } else if let Some(c) = FOUND.captures(line) {
             done.extend(open.take().map(Open::close));
+            read[at] = true;
             parsed.recognised = true;
             parsed.summary = Some(line.to_string());
             parsed.reported = c[1].parse().ok();
         } else if let Some(c) = SUCCESS.captures(line) {
             done.extend(open.take().map(Open::close));
+            read[at] = true;
             parsed.recognised = true;
             parsed.summary = Some(c[1].to_string());
         } else if let Some(o) = open.as_mut() {
             if line.starts_with(' ') {
                 // `--pretty`: the source line and the marker under it.
                 o.excerpt.push(line.to_string());
+                read[at] = true;
             } else if !line.is_empty() && o.excerpt.is_empty() && o.wrapped < 2 && !CODE.is_match(&o.message) {
                 // `--pretty` wraps a long message; the code closes it.
                 o.message = format!("{} {}", o.message, line.trim());
                 o.wrapped += 1;
+                read[at] = true;
             } else {
                 done.extend(open.take().map(Open::close));
             }
         }
     }
     done.extend(open.take().map(Open::close));
+    parsed.read = read;
 
     for (warning, f) in done {
         if warning {

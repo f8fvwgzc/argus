@@ -53,7 +53,9 @@ pub use ansi::{normalize_terminal, strip_ansi};
 pub use config::load_config;
 pub use detect::detect_checks;
 pub use diff::relevant_diff_hunks;
-pub use parse::{filter_for_proxy, filter_output, filter_with, tool_of, FilterOptions, ProxyFiltered};
+pub use parse::{
+    filter_for_proxy, filter_output, filter_with, has_errors_above_its_end, tool_of, FilterOptions, ProxyFiltered,
+};
 pub use render::render;
 pub use repeat::collapse_repeats;
 pub use run::{run_all, run_check};
@@ -122,7 +124,7 @@ pub struct CheckSpec {
 ///   `clippy::needless_return`, `no-unused-vars`).
 /// * `message` is one line. `excerpt` is the few lines of traceback or source the tool
 ///   printed for it, possibly shortened.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Failure {
     pub file: String,
     pub line: Option<u32>,

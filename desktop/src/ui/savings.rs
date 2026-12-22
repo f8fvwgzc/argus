@@ -79,7 +79,8 @@ pub const METRICS: [(&str, &str); 7] = [
 /// Note of the "Does Argus save?" card: what the share over it is.
 pub const HOLDOUT_NOTE: &str = "Share held out: this part of the new conversations goes out without Argus's shortened \
                                 outputs, packs and notes. The templates for your requests are used in both groups, or in \
-                                neither when \"Rewrite each request you type\" is off.";
+                                neither when \"Rewrite each request you type\" is off. \"Shorten what commands print\" \
+                                works in both groups, so what it saves does not show here.";
 
 /// Note of the "Tests" card.
 pub const TESTS_NOTE: &str = "Ideas that may help, all unproven. Measure only counts and sends nothing. Test gives the \
@@ -1798,6 +1799,7 @@ mod tests {
     fn the_share_s_note_says_what_a_held_out_conversation_still_gets() {
         assert!(HOLDOUT_NOTE.starts_with("Share held out: "), "the setting has one name");
         assert!(HOLDOUT_NOTE.contains("templates for your requests are used in both groups"));
+        assert!(HOLDOUT_NOTE.contains("\"Shorten what commands print\" works in both groups"));
     }
 
     #[test]

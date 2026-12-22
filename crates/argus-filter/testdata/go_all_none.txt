@@ -1,0 +1,3 @@
+ok  	example.com/shop/cart	0.151s [no tests to run]
+ok  	example.com/shop/store	0.284s [no tests to run]
+ok  	example.com/shop/util	0.416s [no tests to run]
