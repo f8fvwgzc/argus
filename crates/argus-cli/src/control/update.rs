@@ -13,19 +13,19 @@
 //!
 //! **apply** (download): the archive is streamed into a folder beside the binary (same
 //! volume, so the final rename is atomic) while its SHA-256 is computed, checked, unpacked;
-//! the new binary becomes `argus.new`, is signed ad hoc and must report the new version; the
-//! old one is kept as `argus.prev`, and `argus.new` is renamed over `argus` (a new file:
-//! macOS on Apple Silicon kills a binary written over a signed one in place). A running
-//! daemon is restarted and must answer `/health` with the new version, otherwise the old
-//! binary is put back and the daemon restarted again.
+//! the new binary becomes `argus.new`, keeps the signature it came with and must report the
+//! new version; the old one is kept as `argus.prev`, and `argus.new` is renamed over `argus`
+//! (a new file: macOS on Apple Silicon kills a binary written over a signed one in place). A
+//! running daemon is restarted and must answer `/health` with the new version, otherwise the
+//! old binary is put back and the daemon restarted again.
 //!
 //! **apply** (source): in the checkout, which must have no local changes, `git fetch --tags`,
 //! `git checkout <tag>`, then `scripts/install-macos.sh` (it builds, installs and restarts),
 //! and the installed binary must report the new version.
 
-use super::binary::{check_runs, io_fail, lock, make_executable, reports_version, sibling, swap};
+use super::binary::{check_runs, io_fail, lock, make_executable, reports_version, sibling, sign, swap};
 use super::daemon::{Daemon, Places};
-use super::host::{write_atomic, Host, System, BASH, CODESIGN, TAR};
+use super::host::{write_atomic, Host, System, BASH, TAR};
 use super::{finish, Failure, Outcome};
 use argus_providers::outbound;
 use serde::{Deserialize, Serialize};
@@ -700,11 +700,7 @@ impl Updater<'_> {
             .map_err(|e| io_fail(format!("cannot write {}", new.display()), e))?;
         make_executable(&new)?;
         if cfg!(target_os = "macos") {
-            // Release binaries are signed by the linker already; an error here shows up below.
-            let new = new.to_string_lossy().to_string();
-            let _ = self
-                .host
-                .run(CODESIGN, &["--force".into(), "--sign".into(), "-".into(), new], None);
+            sign(self.host, &new);
         }
         check_runs(self.host, &new, to)?;
         let prev = swap(&new, &bin)?;
@@ -1195,6 +1191,48 @@ mod tests {
         };
         let done = updater.apply(2).unwrap();
         assert!(done.ok && !done.restarted && done.from == done.to);
+    }
+
+    #[test]
+    fn a_download_keeps_the_signature_it_came_with() {
+        use super::super::host::{fake::FakeHost, Output};
+        // The answer to `codesign --verify`, and the calls of codesign that follow from it.
+        for (holds, calls) in [
+            (0, vec!["--verify --strict"]),
+            (1, vec!["--verify --strict", "--force --sign -"]),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let p = places(home.path());
+            std::fs::create_dir_all(p.binary.parent().unwrap()).unwrap();
+            std::fs::write(&p.binary, "the old argus").unwrap();
+            let r = release();
+            let url = r.assets[0].browser_download_url.clone();
+            let mut fake = FakeReleases::new(vec![Ok(Fetched::Release { etag: None, release: r })]);
+            fake.files.push((url, b"abc".to_vec()));
+            let mut host = FakeHost::new();
+            host.effect = Some(|name, args| {
+                if name == "tar" {
+                    std::fs::write(Path::new(args.last().unwrap()).join("argus"), "the new argus").unwrap();
+                }
+            });
+            host.answer("codesign --verify", vec![Output::new(holds, "", "")]);
+            host.answer("argus.new --version", vec![Output::new(0, "argus 0.1.1\n", "")]);
+            let daemon = Daemon::new(&host, p.clone(), Some(8890), None);
+            let updater = Updater {
+                host: &host,
+                releases: &fake,
+                daemon: &daemon,
+                arch: Some("aarch64"),
+                current: "0.1.0".into(),
+            };
+            let done = updater.apply(1).unwrap_or_else(|f| panic!("{}", f.error));
+            assert!(done.ok && !done.restarted, "{}", done.message);
+            assert_eq!(std::fs::read_to_string(&p.binary).unwrap(), "the new argus");
+            let new = p.binary.with_file_name("argus.new");
+            let calls = calls.iter().map(|c| format!("codesign {c} {}", new.display()));
+            let expected: Vec<String> = calls.filter(|_| cfg!(target_os = "macos")).collect();
+            assert_eq!(host.calls_to("codesign"), expected);
+        }
     }
 
     #[test]

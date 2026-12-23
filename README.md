@@ -184,9 +184,10 @@ Requirements: macOS 13.3 or later on Apple silicon.
 1. Download `Argus-<version>-arm64.dmg` from the
    [releases](https://github.com/f8fvwgzc/argus/releases), open it, drag Argus to Applications
    and eject the image.
-2. Open Argus. macOS refuses the first start, because the app is not signed by Apple: choose
-   **Done**, go to System Settings > Privacy & Security, choose **Open Anyway** next to the message
-   about Argus, and confirm.
+2. Open Argus. macOS refuses the first start ("Apple could not verify…"), because Apple has not
+   checked this app: choose **Done**, go to System Settings > Privacy & Security, choose **Open
+   Anyway** next to the message about Argus, and confirm. On a Mac that your company manages, that
+   button may be missing or against its rules: ask its IT.
 3. The window shows **Set up Argus**. Nothing is installed or changed before you press a button:
    - **Install the engine** copies `argus` to `~/.local/bin`, starts it on `127.0.0.1:8787` and
      at every login, and moves the data of an install from before the rename.
@@ -1052,7 +1053,7 @@ Docker: `docker compose down` (add `-v` to delete the data volume).
 | Build tries to run cmake | The LadybugDB download failed. Check the network; the version is pinned in `.cargo/config.toml` |
 | The page shows no session after a request | Check `~/.argus/serve.log`: each model request leaves one line with the usage it read |
 | Search is weak | `argus --db ~/.argus/setup/graph.lbug setup` installs the full-text extension (needs network once) |
-| Argus.app "cannot be opened" or "could not be verified" | The app of the disk image is signed ad hoc, not notarized: Control-click the app → Open (macOS 14 and earlier), or System Settings → Privacy & Security → Open Anyway (macOS 15 and later). More in [docs/DESKTOP.md](docs/DESKTOP.md#9-troubleshooting) |
+| Argus.app "cannot be opened" or "could not be verified" | Apple has not checked (notarized) the app of the disk image: Control-click the app → Open (macOS 14 and earlier), or System Settings → Privacy & Security → Open Anyway (macOS 15 and later). On a company's Mac, ask its IT. More in [docs/DESKTOP.md](docs/DESKTOP.md#gatekeeper-says-the-app-cannot-be-opened) |
 
 ### On a company network
 
@@ -1168,13 +1169,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 `scripts/build-dmg.sh` makes `dist/Argus-<version>-arm64.dmg` (no Xcode needed). It is signed ad
-hoc; with `ARGUS_SIGN_IDENTITY` and `ARGUS_NOTARY_PROFILE` set it is signed with a Developer ID
-and notarized.
+hoc, so another Mac refuses it at first; a member of the Apple Developer Program can have it signed
+and notarized: [Sign and notarize a release](docs/DESKTOP.md#sign-and-notarize-a-release).
 
 Release: `scripts/release-macos.sh v<version>` builds the `.dmg`, the `argus` archive and
 `SHA256SUMS`, and uploads them to an existing GitHub release. `--no-upload` only builds them;
 `--upload-only` uploads the files of the last build as they are. Every build gives new
-checksums, so use these two when a checksum is already written somewhere.
+checksums, so use these two when a checksum is already written somewhere, and for a notarized image:
+another build without the two variables of that section would replace it by one that is not.
 
 More: `docs/PROXY.md` (the proxy in detail), `docs/ARCHITECTURE.md` (what each crate
 promises), `docs/ONTOLOGY.md` (questions, derived facts and checked claims),

@@ -4,6 +4,8 @@
 #   scripts/release-macos.sh v0.1.1               build, package, upload
 #   scripts/release-macos.sh v0.1.1 --no-upload   build and package only
 #   scripts/release-macos.sh v0.1.1 --upload-only upload the files of the last build, unchanged
+#   scripts/release-macos.sh v0.1.1 --resume      Apple's check of the last build had not ended: go on
+#                                                 with it, then package and upload (or --no-upload)
 #
 # Files, in target/release-files/<tag>/ (arch is this Mac's: aarch64 on Apple silicon):
 #   Argus-<version>-<arch>.dmg                         the desktop app with the daemon inside
@@ -23,11 +25,13 @@ set -euo pipefail
 TAG=""
 UPLOAD=1
 BUILD=1
+RESUME=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-upload) UPLOAD=0; shift ;;
     --upload-only) BUILD=0; shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    --resume) RESUME=--resume; shift ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     *) [ -z "$TAG" ] || { echo "one tag only (see --help)" >&2; exit 2; }; TAG="$1"; shift ;;
   esac
@@ -38,6 +42,7 @@ fail() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ -n "$TAG" ] || fail "give the release tag, such as v0.1.1 (see --help)"
 [ "$BUILD" = 1 ] || [ "$UPLOAD" = 1 ] || fail "--no-upload and --upload-only leave nothing to do"
+[ "$BUILD" = 1 ] || [ -z "$RESUME" ] || fail "--upload-only builds nothing, so there is nothing to --resume"
 [ "$(uname -s)" = "Darwin" ] || fail "the macOS release files are built on a Mac"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -54,6 +59,12 @@ esac
 CLI_NAME="argus-cli-v$VERSION-$ARCH-apple-darwin"
 DMG="Argus-$VERSION-$(uname -m).dmg"
 OUT="$REPO/target/release-files/$TAG"
+
+# A new build is wanted. When it stops, even right below, neither --resume nor --upload-only may take
+# the last one for it.
+if [ "$BUILD" = 1 ] && [ -z "$RESUME" ]; then
+  rm -rf "$OUT" "$REPO/target/dmg/app.submission" "$REPO/target/dmg/dmg.submission"
+fi
 
 if [ "$UPLOAD" = 1 ]; then
   command -v gh >/dev/null 2>&1 || fail "the GitHub CLI (gh) is needed to upload; or use --no-upload"
@@ -73,13 +84,12 @@ if [ "$BUILD" = 0 ]; then
   exit 0
 fi
 
-rm -rf "$OUT"
 mkdir -p "$OUT"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/argus-release.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 # ---- the disk image ------------------------------------------------------------------
-bash "$REPO/scripts/build-dmg.sh"
+bash "$REPO/scripts/build-dmg.sh" $RESUME
 cp "$REPO/dist/$DMG" "$OUT/"
 
 # ---- the CLI -------------------------------------------------------------------------

@@ -16,7 +16,7 @@ pub const LAUNCHCTL: &str = "/bin/launchctl";
 pub const LSOF: &str = "/usr/sbin/lsof";
 /// `ps`: the command line of that process.
 pub const PS: &str = "/bin/ps";
-/// `codesign`: the ad-hoc signature of an installed binary.
+/// `codesign`: checks the signature of a downloaded binary, and makes an ad hoc one.
 pub const CODESIGN: &str = "/usr/bin/codesign";
 /// `tar`: unpacks a downloaded release.
 pub const TAR: &str = "/usr/bin/tar";
@@ -303,6 +303,8 @@ pub mod fake {
         pub calls: RefCell<Vec<String>>,
         /// What `find_program` finds, by name.
         pub programs: HashMap<String, PathBuf>,
+        /// What a program does besides answering, by its file name and arguments: `tar` leaves files.
+        pub effect: Option<fn(&str, &[String])>,
     }
 
     impl FakeHost {
@@ -355,6 +357,9 @@ pub mod fake {
             let name = name(program);
             let line = format!("{name} {}", args.join(" ")).trim().to_string();
             self.calls.borrow_mut().push(line.clone());
+            if let Some(effect) = &self.effect {
+                effect(&name, args);
+            }
             let first = args.first().map(String::as_str).unwrap_or_default();
             self.next(&line)
                 .or_else(|| self.next(&format!("{name} {first}")))

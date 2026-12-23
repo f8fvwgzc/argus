@@ -4,7 +4,7 @@
 //! on Apple Silicon kills a binary that was written over a signed one in place). One at a time:
 //! [`lock`].
 
-use super::host::Host;
+use super::host::{Host, CODESIGN};
 use super::{Failure, Outcome};
 use std::fs::{File, TryLockError};
 use std::io;
@@ -56,6 +56,18 @@ pub fn make_executable(path: &Path) -> Outcome<()> {
     Ok(())
 }
 
+/// Give `new` a signature that macOS accepts: on Apple silicon it runs no program without one. A
+/// signature that holds stays, since it says who made the program: Apple's check of a release, and a
+/// company's rule for it, go by that. Anything else gets an ad hoc one; whether that helped shows
+/// when the program is run.
+pub fn sign(host: &dyn Host, new: &Path) {
+    let path = new.to_string_lossy().to_string();
+    let holds = host.run(CODESIGN, &["--verify".into(), "--strict".into(), path.clone()], None);
+    if !holds.ok() {
+        let _ = host.run(CODESIGN, &["--force".into(), "--sign".into(), "-".into(), path], None);
+    }
+}
+
 /// Run `new` once: it must be Argus `version`, else it is deleted and nothing is installed.
 pub fn check_runs(host: &dyn Host, new: &Path, version: &str) -> Outcome<()> {
     let runs = host.run(&new.to_string_lossy(), &["--version".into()], None);
@@ -95,6 +107,42 @@ mod tests {
         assert!(reports_version("argus 0.1.1\n", "0.1.1"));
         assert!(!reports_version("argus 0.1.10\n", "0.1.1"));
         assert_eq!(sibling(Path::new("/b/argus"), "prev"), Path::new("/b/argus.prev"));
+    }
+
+    /// With the real `codesign`, which every Mac has.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_signature_that_holds_stays_and_a_missing_one_is_made() {
+        use super::super::host::System;
+        let dir = tempfile::tempdir().unwrap();
+        let holds = |p: &Path| {
+            let args = ["--verify".into(), "--strict".into(), p.to_string_lossy().to_string()];
+            System.run(CODESIGN, &args, None).ok()
+        };
+
+        // A program somebody signed.
+        let signed = dir.path().join("signed.new");
+        std::fs::copy("/usr/bin/true", &signed).unwrap();
+        let before = std::fs::read(&signed).unwrap();
+        assert!(holds(&signed));
+        sign(&System, &signed);
+        assert!(
+            std::fs::read(&signed).unwrap() == before,
+            "the signature it came with stays"
+        );
+
+        // One without a signature, and one that was changed after it was signed.
+        let unsigned = dir.path().join("unsigned.new");
+        std::fs::write(&unsigned, "#!/bin/sh\necho argus\n").unwrap();
+        let changed = dir.path().join("changed.new");
+        std::fs::write(&changed, "#!/bin/sh\necho argus\n").unwrap();
+        sign(&System, &changed);
+        std::fs::write(&changed, "#!/bin/sh\necho other\n").unwrap();
+        for file in [unsigned, changed] {
+            assert!(!holds(&file), "{}", file.display());
+            sign(&System, &file);
+            assert!(holds(&file), "{}", file.display());
+        }
     }
 
     #[test]

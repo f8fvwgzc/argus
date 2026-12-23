@@ -10,10 +10,11 @@
 #   --out DIR       where Argus.app goes (default desktop/dist)
 #
 # It writes only inside desktop/target (or CARGO_TARGET_DIR) and the folder of --out; it does not
-# install or launch anything. The signature is ad hoc, or with ARGUS_SIGN_IDENTITY (a Developer
-# ID) the hardened runtime's. The bundle is staged next to the old one and swapped in at the end:
-# binaries are always copied to a new file, never over an existing signed one (macOS on Apple
-# Silicon kills a binary whose inode still carries the old signature).
+# install or launch anything. The signature is ad hoc, or with ARGUS_SIGN_IDENTITY that of your
+# Developer ID. It always has the hardened runtime, which Apple asks for: a build tried on this Mac
+# runs under the rules of one that is given to others. The bundle is staged next to the old one and
+# swapped in at the end: binaries are always copied to a new file, never over an existing signed one
+# (macOS on Apple Silicon kills a binary whose inode still carries the old signature).
 set -euo pipefail
 
 DESKTOP="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,7 +24,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --helper) HELPER="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; shift 2 ;;
     --out) mkdir -p "$2"; DIST="$(cd "$2" && pwd)"; shift 2 ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -101,21 +102,23 @@ done
 iconutil -c icns "$ICONSET" -o "$STAGE/Contents/Resources/AppIcon.icns"
 
 echo "==> signature"
-SIGN=(--force --sign "${ARGUS_SIGN_IDENTITY:--}")
+SIGN=(--force --options runtime --sign "${ARGUS_SIGN_IDENTITY:--}")
 if [ -n "${ARGUS_SIGN_IDENTITY:-}" ]; then
-  SIGN+=(--options runtime --timestamp)
+  SIGN+=(--timestamp)
 else
   SIGN+=(--timestamp=none)
 fi
 # From the inside out: the signature of the app covers the one of the helper.
 if [ -n "$HELPER" ]; then
-  # The daemon loads LadybugDB's full-text extension, which has another signature; the hardened
-  # runtime refuses that without this.
+  # What the hardened runtime must still let `argus` do: load LadybugDB's full-text extension, which
+  # has another signature, and pass DYLD_LIBRARY_PATH and its like on to the commands it runs
+  # (`argus wrap`), which macOS would take out of its environment.
   cat > "$WORK/helper.entitlements" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>com.apple.security.cs.allow-dyld-environment-variables</key><true/>
   <key>com.apple.security.cs.disable-library-validation</key><true/>
 </dict>
 </plist>

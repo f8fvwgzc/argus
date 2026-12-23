@@ -482,7 +482,7 @@ success, 1 on failure (the JSON then has `"ok": false, "error": "…"`).
 | `argus codex connect [--port N] [--force]` / `disconnect` | status shape after the action. Uses `toml_edit`, atomic write, mode 600, one-time backup `config.toml.before-argus` (an existing `.before-lge` is kept) and one more (`config.toml.before-argus-2`, …) when `--force` replaces an address that is in no backup, recognises the old lge marker, `codex mcp add local_graph --url …/mcp` (the MCP key `local_graph` and tool names never change) |
 | `argus codex wrap on` / `off` | status shape after the action, plus `"message"`. In every answer of `argus codex`: `"wrap":{"on":bool,"trusted":bool,"blocked":"why it has no effect","todo":"what is left to the person","beside":"other hooks around commands","file":"/abs/hooks.json"}`; `blocked`, `todo` and `beside` are missing when there is nothing to say, and `wrap` with a CLI before 0.4.0. `"warning"`: what the change left to look after |
 | `argus update check` | `{"ok":true,"current":"0.1.0","latest":"0.1.1"|null,"available":bool,"url":"release page","method":"download"|"source"|"none","source_dir":"/abs"|null}` |
-| `argus update apply` | `{"ok":bool,"from":"0.1.0","to":"0.1.1","restarted":bool,"message":"…"}`; download path verifies SHA-256, installs as new file + rename, ad-hoc signs, keeps `.prev`, restarts the daemon and checks `/health` version, rolls back on failure; source path checks out the tag in `source_dir` and runs `scripts/install-macos.sh` |
+| `argus update apply` | `{"ok":bool,"from":"0.1.0","to":"0.1.1","restarted":bool,"message":"…"}`; download path verifies SHA-256, installs as new file + rename, keeps the signature it came with (ad hoc when none holds), keeps `.prev`, restarts the daemon and checks `/health` version, rolls back on failure; source path checks out the tag in `source_dir` and runs `scripts/install-macos.sh` |
 | `argus migrate [--dry-run]` | `{"ok":true,"from":"~/.lge","to":"~/.argus","moved":bool,"reason":"…"}` |
 
 ## 6. How to build and run
@@ -853,7 +853,11 @@ the engine, connect Codex (shows the lines it writes), shorten what its commands
 `--no-login-item`: a login item that is there is kept, and none is added.
 
 Signing: ad hoc by default, and then macOS asks for "Open Anyway" in System Settings on another Mac. With `ARGUS_SIGN_IDENTITY` (Developer ID) and
-`ARGUS_NOTARY_PROFILE` the script signs with the hardened runtime, notarizes and staples.
+`ARGUS_NOTARY_PROFILE` the script notarizes the app and the image and staples both (docs/DESKTOP.md, "Sign and notarize a release"). Every build has the
+hardened runtime, so a local one runs under the rules of a notarized one. The daemon needs two exceptions from it: `disable-library-validation`, without
+which LadybugDB's full-text extension does not load and search falls back to plain text, and `allow-dyld-environment-variables`, without which the
+commands under `argus wrap` lose `DYLD_LIBRARY_PATH`. The app has none. `argus install` and `argus update` keep the signature an engine came with;
+0.4.0 did not, so an installed engine without the maker of the app's own one counts as another build, and Set up offers the update.
 
 ---
 

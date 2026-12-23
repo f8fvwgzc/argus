@@ -1,5 +1,26 @@
 # Changelog
 
+## Not released yet
+
+- **The release scripts can have Apple check the disk image.** Another Mac refuses Argus at first
+  ("Apple could not verify…"), because Apple has not checked it. For a member of the Apple Developer
+  Program the scripts now sign the engine, the app and the image, send the app and the image to Apple,
+  attach its answers, and check the result as macOS will. `--resume` goes on when Apple takes its time.
+  [How](docs/DESKTOP.md#sign-and-notarize-a-release). Until a release says that Apple has checked it,
+  Argus still needs **Open Anyway** once.
+- **The stricter rules Apple asks for** (the hardened runtime) hold for every Argus.app now, so that
+  they are tried before a release. Search keeps its full-text index under them, and the commands that
+  `argus wrap` runs keep `DYLD_LIBRARY_PATH`.
+- **`argus update` keeps the signature** the new engine came with. It put an anonymous one in its
+  place, and a company's rule that knows Argus by its maker would no longer have fit. The update from
+  0.4.0 is still made by the old engine: the app of a signed release notices that, and Set up Argus
+  offers its own engine.
+- **The start at login says that it belongs to Argus.app**, so that Login Items in System Settings can
+  show Argus instead of the name of whoever signed it. macOS goes by it once a Developer ID has signed
+  both. The entry is written when Set up Argus installs the engine or the start at login is switched
+  on, not by **Update now**.
+- The docs say what to do when a company's Mac refuses Argus: ask its IT.
+
 ## v0.4.0 (2026-12-23)
 
 Codex reads a short version of what its commands print, the way RTK does it, from inside Argus.

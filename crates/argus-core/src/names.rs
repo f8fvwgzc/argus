@@ -23,6 +23,8 @@ pub const LEGACY_CONFIG_FILE: &str = "lge.toml";
 pub const API_PREFIX: &str = "/argus/api/";
 /// The old HTTP API prefix, still answered.
 pub const LEGACY_API_PREFIX: &str = "/lge/api/";
+/// The bundle identifier of the desktop app.
+pub const APP_BUNDLE_ID: &str = "io.github.f8fvwgzc.argus";
 /// The launchd label of the daemon's LaunchAgent.
 pub const LAUNCHD_LABEL: &str = "io.github.f8fvwgzc.argus.daemon";
 /// The old launchd label, booted out and removed by the installer.

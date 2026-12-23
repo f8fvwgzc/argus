@@ -33,10 +33,10 @@ Contents:
 1. **Download** `Argus-<version>-arm64.dmg` from the
    [releases](https://github.com/f8fvwgzc/argus/releases), open it, drag Argus to Applications
    and eject the image.
-2. **Open Argus.** macOS refuses the first start, because the app is not signed by Apple. Choose
-   **Done**, go to System Settings → Privacy & Security, scroll down to the message about Argus,
-   click **Open Anyway** and confirm. Older versions of macOS: see
-   [Gatekeeper](#gatekeeper-says-the-app-cannot-be-opened).
+2. **Open Argus.** macOS refuses the first start ("Apple could not verify…"), because Apple has not
+   checked this app. Choose **Done**, go to System Settings → Privacy & Security, scroll down to the
+   message about Argus, click **Open Anyway** and confirm. Older versions of macOS, and Macs that a
+   company manages: see [Gatekeeper](#gatekeeper-says-the-app-cannot-be-opened).
 3. **Set up Argus** opens by itself. Press **Install** in the first step and wait until it says
    "Installed". Press **Connect** in the second step when Codex's own requests should go through
    Argus too. The board and the reviews work without it. **Turn on** in the third step gives Codex a
@@ -479,8 +479,11 @@ own release page.
 - macOS 14 and earlier: Control-click (right-click) Argus.app in Finder, choose **Open**, then
   **Open** again in the dialog. macOS remembers the choice.
 - macOS 15 and later: try to open it once, then go to System Settings → Privacy & Security,
-  scroll to the message about Argus, click **Open Anyway** and confirm.
-- From the Terminal, instead: `xattr -dr com.apple.quarantine /Applications/Argus.app`.
+  scroll to the message about Argus, click **Open Anyway** and confirm with the password you log in
+  with. The button is there for about an hour after the try.
+- On a Mac that your company manages, the button may be missing, or pressing it may be against the
+  company's rules. Ask its IT to allow Argus; they can compare the file with the `SHA256SUMS` of the
+  release.
 
 An app you built on your own Mac (`--desktop` or `bundle-macos.sh`) is not quarantined and
 opens directly.
@@ -527,3 +530,65 @@ cargo test && cargo clippy --all-targets -- -D warnings
 `desktop/fixtures/projects/*.json`, so the project views can be worked on without a daemon
 that has the endpoints; release builds ignore it. `ARGUS_DESKTOP_SELFTEST=projects` opens the
 most recent project and walks through its views, logging one line per view.
+
+### Sign and notarize a release
+
+A Mac opens a downloaded app without a detour only when Apple has checked ("notarized") it. Only a
+member of the Apple Developer Program can have that done, and three steps are theirs alone. Do them
+on the Mac that builds the releases: the certificate and the sign-in stay in its keychain.
+
+1. Join the [Apple Developer Program](https://developer.apple.com/programs/enroll/) (99 USD a year).
+   The signature names the account, and everyone who has the app can read it there: the legal name
+   of a person, or the name of an organization, which has to be a legal entity with a D-U-N-S
+   number.
+2. Make a **Developer ID Application** certificate. In an organization its Account Holder does this.
+   - In Xcode: Settings → Apple Accounts (Accounts in older versions), add the account, choose the
+     team, then **Manage Certificates** → **+** → **Developer ID Application**.
+   - Or on the [developer site](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/):
+     choose **G2 Sub-CA** if it asks who shall issue it, and open the downloaded file, so that it
+     goes into the keychain.
+
+   `security find-identity -v -p codesigning` must list it then. The ten characters in brackets after
+   the name are the team ID. If it is not in the list, Apple's own certificate that issued it may be
+   missing, which Xcode brings along: install "Developer ID - G2" from
+   [Apple's page](https://www.apple.com/certificateauthority/). Keep a backup of the certificate and
+   its key: Keychain Access exports both as one `.p12` file with a password.
+3. Save a sign-in for Apple's notary service in the keychain:
+
+   ```bash
+   xcrun notarytool store-credentials argus
+   ```
+
+   It asks for an API key first, which is another way to sign in: press Return. Then it asks for the
+   email address of the account, for an
+   [app-specific password](https://support.apple.com/en-us/102654), which is not the password of the
+   account, and for the team ID.
+
+Every release is then built like this:
+
+```bash
+ARGUS_SIGN_IDENTITY="Developer ID Application" ARGUS_NOTARY_PROFILE=argus \
+  scripts/release-macos.sh v<version> --no-upload
+```
+
+It looks at the certificate and the sign-in before the long build, signs the engine, the app and the
+image, sends the app and then the image to Apple, attaches the ticket that Apple gives for each, and
+ends with an error if macOS would still refuse either. The first time, macOS asks whether `codesign`
+may use the key: type the password you log in to this Mac with and choose **Always Allow**.
+
+Apple usually answers within minutes, but it can take a day or two over the first files of an
+account. After an hour without an answer the script ends and says so. The same line with `--resume`
+then goes on from there, also after a broken connection or Control-C.
+
+The files are then in `target/release-files/v<version>/`. Upload exactly these to the release on
+GitHub, which must exist:
+
+```bash
+scripts/release-macos.sh v<version> --upload-only
+```
+
+Without `--upload-only` it would build again, and without the two variables the new image would be
+one that other Macs refuse.
+
+A certificate that has run out does not stop the apps it signed, but the next release needs a new
+one. A certificate that Apple revokes does stop them.

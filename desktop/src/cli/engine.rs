@@ -15,7 +15,8 @@ pub struct Engine {
     pub helper: PathBuf,
     /// What is installed under the home folder; a version that cannot be read is empty.
     pub installed: Option<String>,
-    /// The installed one was built from other code than the helper, whatever its version says.
+    /// The installed one was built from other code than the helper, or lost the signature of its
+    /// maker, whatever its version says.
     pub other_build: bool,
     /// The app runs from the disk image or from the read-only copy macOS makes of a downloaded app
     /// that was not moved: it is gone after a restart.
@@ -33,7 +34,9 @@ impl Engine {
             return None;
         }
         let installed = locate_in(None, home).ok();
-        let other_build = installed.as_deref().is_some_and(|cli| is_other_build(cli, &helper));
+        let other_build = installed
+            .as_deref()
+            .is_some_and(|cli| is_other_build(cli, &helper) || is_signed_otherwise(cli, &helper));
         Some(Self {
             helper,
             installed: installed.map(|cli| version_of(&cli)),
@@ -83,6 +86,25 @@ fn first_words(cli: &Path, wait: Duration) -> Option<String> {
 fn is_other_build(one: &Path, other: &Path) -> bool {
     let ids = build_id(one).zip(build_id(other));
     ids.is_some_and(|(one, other)| one != other)
+}
+
+/// Whether the helper says who made it and the installed one does not say the same: the update of
+/// Argus 0.4.0 puts an anonymous signature in place of the one that a release came with.
+fn is_signed_otherwise(installed: &Path, helper: &Path) -> bool {
+    team_of(helper).is_some_and(|maker| team_of(installed) != Some(maker))
+}
+
+/// The team in the signature of a program, or `None` when it names nobody.
+fn team_of(program: &Path) -> Option<String> {
+    let mut codesign = command(Path::new("/usr/bin/codesign"));
+    let shown = codesign.arg("-dv").arg(program).output().ok()?;
+    team_in(&String::from_utf8_lossy(&shown.stderr)).map(str::to_string)
+}
+
+/// The team in what `codesign -dv` prints.
+fn team_in(shown: &str) -> Option<&str> {
+    let team = shown.lines().find_map(|line| line.strip_prefix("TeamIdentifier="))?;
+    (team != "not set").then_some(team)
 }
 
 /// `0.1.0` as numbers to compare; what is not a number counts as 0.
@@ -189,6 +211,15 @@ mod tests {
         std::fs::write(&installed, &bytes).unwrap();
         assert!(is_other_build(&installed, &helper));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_signature_names_its_maker_or_nobody() {
+        let shown =
+            |signature: &str| format!("Executable=/tmp/argus\nIdentifier=x\n{signature}\nSealed Resources=none\n");
+        assert_eq!(team_in(&shown("TeamIdentifier=ABCDE12345")), Some("ABCDE12345"));
+        assert_eq!(team_in(&shown("Signature=adhoc\nTeamIdentifier=not set")), None);
+        assert_eq!(team_in("/tmp/argus: code object is not signed at all\n"), None);
     }
 
     #[test]

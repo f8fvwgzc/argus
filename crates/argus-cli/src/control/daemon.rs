@@ -23,7 +23,7 @@
 
 use super::host::{write_atomic, Host, Output, System, LAUNCHCTL, LSOF, PS};
 use super::{finish, Failure, Outcome};
-use argus_core::names::{self, LAUNCHD_LABEL, LEGACY_LAUNCHD_LABEL};
+use argus_core::names::{self, APP_BUNDLE_ID, LAUNCHD_LABEL, LEGACY_LAUNCHD_LABEL};
 use serde::Serialize;
 use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
@@ -762,7 +762,9 @@ fn xml_unescape(text: &str) -> String {
 }
 
 /// The LaunchAgent: `args` (absolute program first), the home folder as working folder,
-/// started at login and kept alive, stdout and stderr appended to `log`.
+/// started at login and kept alive, stdout and stderr appended to `log`. It names the desktop app
+/// it belongs to: without that, macOS lists it in Login Items under the name of whoever signed it.
+/// macOS goes by it only when one Developer ID signed both; with an ad hoc signature it does nothing.
 pub fn plist_xml(label: &str, args: &[String], home: &Path, log: &Path) -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -771,6 +773,7 @@ pub fn plist_xml(label: &str, args: &[String], home: &Path, log: &Path) -> Strin
     );
     let string = |key: &str, value: &str| format!("  <key>{key}</key>\n  <string>{}</string>\n", xml_escape(value));
     xml.push_str(&string("Label", label));
+    xml.push_str(&string("AssociatedBundleIdentifiers", APP_BUNDLE_ID));
     xml.push_str("  <key>ProgramArguments</key>\n  <array>\n");
     for arg in args {
         xml.push_str(&format!("    <string>{}</string>\n", xml_escape(arg)));
@@ -983,6 +986,7 @@ mod tests {
             Path::new("/Users/me"),
             Path::new("/Users/me/.argus/serve.log"),
         );
+        assert!(xml.contains("<key>AssociatedBundleIdentifiers</key>\n  <string>io.github.f8fvwgzc.argus</string>"));
         assert!(xml.contains("<key>RunAtLoad</key>\n  <true/>"));
         assert!(xml.contains("<key>KeepAlive</key>\n  <true/>"));
         assert!(xml.contains("<key>WorkingDirectory</key>\n  <string>/Users/me</string>"));
