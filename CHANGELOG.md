@@ -25,7 +25,7 @@
   ran on last, and keeps the start at login and the `--workspace` folders of the running engine. It
   went back to port 8787 and to any folder, and it took lge's start at login away: Codex then had no
   model on the other port, or after the next login.
-- **An update from a checkout cannot leave Codex without a model.** The script lets the engine it built
+- **A failed update from a checkout brings the old engine back.** The script lets the engine it built
   do the exchange (`argus install`, as the app does): it runs once before the old one stops, it notices
   a port that another program has before anything changes, Ctrl-C does not end it halfway, and the old
   engine comes back when the new one does not start. In between Codex has no model for a few seconds.

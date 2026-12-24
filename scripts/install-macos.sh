@@ -24,8 +24,8 @@
 #                     and the outputs of commands that argus wrap kept
 #
 # A LaunchAgent installed earlier (--autostart), lge's too, is kept, with this run's port.
-# To go back to lge, which has to build the graphs of your projects again:
-#   argus daemon uninstall; argus daemon stop; rm -rf ~/.argus/graphs
+# To go back to lge:  argus daemon uninstall; argus daemon stop
+#   mv ~/.lge/graphs ~/.lge/graphs.argus    # lge cannot read them; keep them, they hold stored facts
 #   mv -f ~/.local/bin/lge.prev ~/.local/bin/lge; lge serve --port N [--workspace DIR]
 # The checkout this runs from is recorded, so `argus update` can build the next release here.
 set -euo pipefail
@@ -348,9 +348,10 @@ mkdir -p "$DATA"
 printf '%s\n' "$REPO" > "$DATA/source_dir"
 
 # ---- connect Codex --------------------------------------------------------------------
-# Codex's config names another port, where Argus was until now: that is no address to keep.
+# Codex's config names another port, where Argus was until now: that is no address to keep. (Another
+# Argus, one in Docker for example, may go on there.)
 ELSEWHERE=0
-[ "${CODEX_PORT:-$PORT}" = "$PORT" ] || ELSEWHERE=1
+[ "${CODEX_PORT:-$PORT}" = "$PORT" ] || status_on "$CODEX_PORT" >/dev/null || ELSEWHERE=1
 if [ "$CONNECT" = 1 ]; then
   # Writes the marker comment and openai_base_url at the top of the file (with --force, where
   # the replaced line was, kept in a comment that disconnect turns back into the line), after a

@@ -231,19 +231,25 @@ fn an_address_that_argus_did_not_write_says_nothing_about_its_port() {
 #[test]
 fn a_codex_that_asks_at_another_port_is_named_or_connected_again() {
     let line = "openai_base_url = \"http://127.0.0.1:8788/v1\"";
-    // Argus's own line, and one that a person wrote, while an engine answers there.
-    for config in [format!("{MARK}\n{line}\n"), format!("{line}\n")] {
-        for (option, connects) in [("--autostart", false), ("--connect-codex", true)] {
-            let home = Home::new();
-            home.write(".codex/config.toml", &config);
-            home.program("bin/curl", ENGINE_ANSWERS);
-            let out = home.run(&["--port", "8790", option]);
-            assert!(out.status.success(), "{out:?}");
-            let said = String::from_utf8_lossy(&out.stdout);
-            let named = said.contains("codex connect --port 8790 --force");
-            assert_eq!(named, !connects, "{config:?}: {said}");
-            let connected = home.has("argus [codex] [connect] [--port] [8790] [--force]");
-            assert_eq!(connected, connects, "{config:?}: {:?}", home.calls());
+    // The engine that answers there ends with the install, or it is another one that goes on.
+    let ends = "grep -q '^argus .install' \"$HOME/calls\" && exit 7\necho '{";
+    let ends = ENGINE_ANSWERS.replace("echo '{", ends);
+    for (curl, moved) in [(ends.as_str(), true), (ENGINE_ANSWERS, false)] {
+        // Argus's own line, and one that a person wrote.
+        for config in [format!("{MARK}\n{line}\n"), format!("{line}\n")] {
+            for (option, connects) in [("--autostart", false), ("--connect-codex", true)] {
+                let home = Home::new();
+                home.write(".codex/config.toml", &config);
+                home.program("bin/curl", curl);
+                let out = home.run(&["--port", "8790", option]);
+                assert!(out.status.success(), "{out:?}");
+                let said = String::from_utf8_lossy(&out.stdout);
+                let named = said.contains("codex connect --port 8790 --force");
+                assert_eq!(named, moved && !connects, "{config:?}: {said}");
+                let force = if moved { " [--force]" } else { "" };
+                let connected = home.has(&format!("argus [codex] [connect] [--port] [8790]{force}"));
+                assert_eq!(connected, connects, "{config:?}: {:?}", home.calls());
+            }
         }
     }
 }
