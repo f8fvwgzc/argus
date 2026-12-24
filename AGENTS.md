@@ -9,8 +9,8 @@ scripts/install-macos.sh --connect-codex
 ```
 
 Do not improvise other install steps, do not add `--autostart` or `--force` unless the
-user asked, and report the page URL `http://127.0.0.1:8787` and the undo command
-(`scripts/install-macos.sh --uninstall`) when done.
+user asked, and report the page URL (`http://127.0.0.1:8787`, or the port that the script names)
+and the undo command (`scripts/install-macos.sh --uninstall`) when done.
 
 ## Working on this repository
 

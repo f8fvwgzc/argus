@@ -486,7 +486,7 @@ own release page.
   release.
 
 An app you built on your own Mac (`--desktop` or `bundle-macos.sh`) is not quarantined and
-opens directly.
+opens directly. A company's Mac can have rules for programs that are built on it, too.
 
 ### Other problems
 
@@ -500,7 +500,7 @@ opens directly.
 | Start work says "there is no folder …" or "… has no branch …" | The worktree or the branch of the issue was removed. Open the "…" next to it and choose a new one: see [Board](#5-board). |
 | Projects is empty | The daemon found no Codex sessions. It reads `~/.codex`, or the folder in `ARGUS_CODEX_HOME` / `CODEX_HOME` of the daemon's environment. |
 | The numbers are not those of the browser page | The app talks to another daemon: check the address in Settings → Appearance (`ARGUS_DAEMON` overrides it when set in the app's environment). |
-| The app looks stuck on "Connecting…" | Nothing answers at the address. `curl -s http://127.0.0.1:8787/health` should print `{"ok":true,...}`. |
+| The app looks stuck on "Connecting…" | Nothing answers at the address. `argus daemon status` in a terminal says where Argus runs, or that it does not. |
 | On a company network, Codex or a provider gets errors through Argus | Argus trusts the certificates in the macOS keychain and uses the Mac's secure web proxy (HTTPS) from System Settings → Network. When Argus starts, its log (`~/.argus/serve.log`) gets a line `argus: outbound: …` that says which certificates and which proxy it uses. An automatic proxy configuration (a PAC file) is not read. Argus reads the proxy setting when it starts: restart it (`argus daemon restart`) after you connect to or leave a VPN. More in the README, [On a company network](../README.md#on-a-company-network). |
 | A provider says "Not installed on this Mac" | The daemon looks for `codex` and `claude` in its `PATH` and the usual install folders. Install the one you want, then press "Check again" in Settings → AI providers. |
 | Tables is empty | No file Argus could read describes a table. A database that is set up by hand or in another repository is not seen. |

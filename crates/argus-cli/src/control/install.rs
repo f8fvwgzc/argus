@@ -1,21 +1,22 @@
 //! `argus install`: puts this very binary in place as `~/.local/bin/argus` and starts it. The
 //! desktop app runs it from its own `Contents/Helpers/argus`, so that an install from the .dmg
-//! needs neither Rust nor Homebrew; `scripts/install-macos.sh` does the same from a checkout.
+//! needs neither Rust nor Homebrew; `scripts/install-macos.sh` runs the one it built.
 //!
-//! 1. Refused when the installed argus is newer than this one.
+//! 1. Refused when the installed argus is newer than this one, or another program has the port.
 //! 2. This one is copied beside it and must run; the full-text search extension is installed
 //!    (a failure, such as no network, is only a note); then the copy takes the place of the old
 //!    one, which stays as `argus.prev`, and `lge` becomes a link to it. All this time the old
 //!    daemon runs.
-//! 3. The old daemon stops, `~/.lge` moves to `~/.argus`, and the new daemon starts, at login too
-//!    unless told otherwise. When it does not answer with this version, the old binary comes
-//!    back and is started again; after a first install nothing stays installed.
+//! 3. The old daemon stops, `~/.lge` moves to `~/.argus`, and the new daemon starts on the same
+//!    port and with the same folders, at login too unless told otherwise. When it does not answer
+//!    with this version, the old binary comes back and is started again; after a first install
+//!    nothing stays installed. Codex has no model meanwhile, so Ctrl-C does not end this step.
 //!
 //! Only one install or update runs at a time.
 
 use super::binary::{check_runs, io_fail, lock, make_executable, sibling, swap};
-use super::daemon::{render_status, Daemon, DaemonStatus, Places, Target};
-use super::host::{Host, System};
+use super::daemon::{absolute, is_our_program, render_status, Daemon, DaemonStatus, Places, Target};
+use super::host::{Host, System, PS};
 use super::update::{is_newer, VERSION};
 use super::{finish, Failure, Outcome};
 use argus_core::names::{BIN, LEGACY_BIN, LEGACY_HOME_DIR};
@@ -30,9 +31,13 @@ pub struct InstallArgs {
     /// Print one JSON object on stdout (for the desktop app and scripts).
     #[arg(long)]
     pub json: bool,
-    /// The daemon's port. Default: the port of ARGUS_DAEMON, else the installed LaunchAgent's, else 8787.
+    /// The daemon's port. Default: the port of ARGUS_DAEMON, else the installed LaunchAgent's, else
+    /// that of its last start, else 8787.
     #[arg(long)]
     pub port: Option<u16>,
+    /// A folder the daemon may index (repeatable). Default: those of the daemon from before.
+    #[arg(long = "workspace", value_name = "DIR")]
+    pub workspaces: Vec<PathBuf>,
     /// Start the daemon now, but not at login. A login item from before is kept.
     #[arg(long)]
     pub no_login_item: bool,
@@ -44,6 +49,9 @@ struct Installer<'a> {
     home: PathBuf,
     source: PathBuf,
     target: Target,
+    /// Where the daemon ran last, which can be another port than the one that is asked for.
+    last: Target,
+    workspaces: Vec<String>,
     login_item: bool,
 }
 
@@ -52,6 +60,8 @@ struct Before {
     /// The installed binary, when it is another one than the source.
     binary: Option<PathBuf>,
     version: Option<String>,
+    /// Where it runs, or starts at login.
+    target: Target,
     running: bool,
     login_item: bool,
     workspaces: Vec<String>,
@@ -64,10 +74,14 @@ impl Installer<'_> {
 
     /// The daemon as `binary` runs it, with the data folder where it is now.
     fn daemon(&self, binary: &Path) -> Daemon<'_> {
+        self.daemon_at(binary, &self.target)
+    }
+
+    fn daemon_at(&self, binary: &Path, target: &Target) -> Daemon<'_> {
         Daemon {
             host: self.host,
             places: Places::new(&self.home, binary),
-            target: self.target.clone(),
+            target: target.clone(),
         }
     }
 
@@ -82,13 +96,27 @@ impl Installer<'_> {
             let last = out.stdout.split_whitespace().last().map(str::to_string);
             last.filter(|_| out.ok())
         });
-        let daemon = self.daemon(&bin);
-        let status = daemon.status();
+        let mut daemon = self.daemon(&bin);
+        let mut status = daemon.status();
+        let login_item = daemon.places.plist().exists() || daemon.places.legacy_plist().exists();
+        if !status.running && self.last != self.target {
+            let last = self.daemon_at(&bin, &self.last);
+            // Another program may have taken that port, which is why a new one is asked for, or it is
+            // the daemon of another home folder.
+            let runs = last.runs_here();
+            if runs {
+                status = last.status();
+            }
+            if runs || login_item {
+                daemon = last;
+            }
+        }
         let before = Before {
             binary: installed.filter(|p| p.canonicalize().ok() != self.source.canonicalize().ok()),
             version,
+            target: daemon.target.clone(),
             running: status.running,
-            login_item: daemon.places.plist().exists() || daemon.places.legacy_plist().exists(),
+            login_item,
             workspaces: daemon.current_workspaces(),
         };
         (before, status)
@@ -100,9 +128,31 @@ impl Installer<'_> {
         installed.is_ok_and(|bin| Some(bin) == self.source.canonicalize().ok())
     }
 
+    /// `argus update apply` builds a release with the install script, which runs `argus install`,
+    /// and holds the lock for both.
+    fn is_part_of_an_update(&self) -> bool {
+        let mut pid = std::process::id().to_string();
+        for _ in 0..3 {
+            let args = ["-ww", "-o", "ppid=", "-o", "command=", "-p", &pid].map(String::from);
+            let out = self.host.run(PS, &args, None).stdout;
+            let mut words = out.split_whitespace();
+            let parent = words.next().unwrap_or_default().to_string();
+            let words: Vec<&str> = words.collect();
+            if words.iter().any(|w| is_our_program(w)) && words.contains(&"update") && words.contains(&"apply") {
+                return true;
+            }
+            pid = parent;
+        }
+        false
+    }
+
     fn install(&self) -> Outcome<DaemonStatus> {
         let bin = self.bin();
-        let _lock = lock(&bin.with_file_name("")).map_err(|f| f.with_state(&self.daemon(&bin).status()))?;
+        let _lock = match lock(&bin.with_file_name("")) {
+            Ok(lock) => Some(lock),
+            Err(_) if self.is_part_of_an_update() => None,
+            Err(failure) => return Err(failure.with_state(&self.daemon(&bin).status())),
+        };
         let (before, status) = self.before();
         if let Some(installed) = before.version.as_deref().filter(|v| is_newer(v, VERSION)) {
             return Err(Failure::new(format!(
@@ -110,8 +160,12 @@ impl Installer<'_> {
             ))
             .with_state(&status));
         }
+        if let Some(taken) = self.daemon(&bin).port_taken() {
+            return Err(Failure::new(format!("{}. Nothing was changed.", taken.error)).with_state(&status));
+        }
         let mut notes = Vec::new();
         self.put_in_place(&mut notes).map_err(|f| f.with_state(&status))?;
+        self.host.hold_signals();
         let started = self.link_old_name().and_then(|()| self.restart(&before, &mut notes));
         let status = started.map_err(|f| self.roll_back(&before, &f.error))?;
         let at_login = if status.installed {
@@ -161,18 +215,25 @@ impl Installer<'_> {
     /// From the running old daemon to the running new one.
     fn restart(&self, before: &Before, notes: &mut Vec<String>) -> Outcome<DaemonStatus> {
         let bin = self.bin();
-        let stopped = self.daemon(&bin).stop()?;
+        let stopped = self.daemon_at(&bin, &before.target).stop()?;
         // One of the same version that is still there would pass for the new one.
-        if stopped.running {
-            let why = stopped.message.unwrap_or_default();
-            return Err(Failure::new(format!("the running daemon could not be stopped: {why}")));
+        if before.running && stopped.running {
+            return Err(Failure::new(format!(
+                "the running daemon at {} could not be stopped",
+                stopped.url
+            )));
         }
         notes.extend(self.move_data());
         let daemon = self.daemon(&bin);
-        let status = if self.login_item || before.login_item {
-            daemon.install(&before.workspaces)?
+        let folders = if self.workspaces.is_empty() {
+            &before.workspaces
         } else {
-            daemon.start(&before.workspaces)?
+            &self.workspaces
+        };
+        let status = if self.login_item || before.login_item {
+            daemon.install(folders)?
+        } else {
+            daemon.start(folders)?
         };
         match status.version.as_deref() {
             Some(VERSION) => Ok(status),
@@ -250,9 +311,9 @@ impl Installer<'_> {
         if *old != bin {
             let _ = std::fs::remove_file(&bin);
         }
-        let daemon = self.daemon(old);
+        let daemon = self.daemon_at(old, &before.target);
         let again = if before.login_item {
-            daemon.install(&before.workspaces)
+            daemon.install_or_run(&before.workspaces)
         } else if before.running {
             daemon.start(&before.workspaces)
         } else {
@@ -286,7 +347,9 @@ pub fn run(args: &InstallArgs) -> anyhow::Result<()> {
         host: &System,
         home,
         source,
+        last: Daemon::new(&System, places.clone(), None, None).target,
         target: Daemon::new(&System, places, args.port, env.as_deref()).target,
+        workspaces: absolute(&args.workspaces),
         login_item: !args.no_login_item,
     };
     finish(args.json, installer.install(), render_status)
@@ -323,6 +386,8 @@ mod tests {
             host,
             home: home.to_path_buf(),
             target: Daemon::new(host, Places::new(home, &source), None, None).target,
+            last: Daemon::new(host, Places::new(home, &source), None, None).target,
+            workspaces: Vec::new(),
             source,
             login_item,
         }
@@ -334,6 +399,18 @@ mod tests {
 
     fn health(version: &str) -> Option<Value> {
         Some(json!({"ok": true, "version": version}))
+    }
+
+    /// What `lsof` says while process 10 has the port, for so many questions, and then not any more.
+    fn listening_for(questions: usize) -> Vec<Output> {
+        let mut answers = vec![Output::new(0, "10\n", ""); questions];
+        answers.push(Output::new(1, "", ""));
+        answers
+    }
+
+    /// What `lsof` says when process 10 has the data of this home folder open.
+    fn has_the_data() -> Vec<Output> {
+        vec![Output::new(0, "10\n", "")]
     }
 
     /// A machine whose new binary runs, and whose daemon answers as `health` says.
@@ -379,11 +456,7 @@ mod tests {
         let host = host([vec![health("0.0.9")], vec![None; 3], vec![health(VERSION)]].concat());
         host.answer("argus --version", says("0.0.9"));
         host.answer("argus --db", vec![Output::new(1, "", "no network")]);
-        let listening = Output::new(0, "10\n", "");
-        host.answer(
-            "lsof",
-            vec![listening.clone(), listening.clone(), listening, Output::new(1, "", "")],
-        );
+        host.answer("lsof", listening_for(4));
         host.answer(
             "ps",
             vec![Output::new(0, "/x/argus serve --port 8787 --workspace /w\n", "")],
@@ -391,6 +464,16 @@ mod tests {
         let status = installer(&host, home.path(), false).install().unwrap();
         assert_eq!((read(&bin), read(sibling(&bin, "prev"))), ("new".into(), "old".into()));
         assert_eq!(host.calls_to("terminate"), ["terminate 10"]);
+        // All that takes long comes before the old one stops, and Ctrl-C ends nothing from there on.
+        let order = [
+            "argus.new --version",
+            "argus --db",
+            "hold signals",
+            "terminate 10",
+            "spawn",
+        ];
+        let at = order.map(|call| host.calls().iter().position(|c| c.starts_with(call)).unwrap());
+        assert!(at.is_sorted(), "{:?}", host.calls());
         assert_eq!(
             host.calls_to("spawn"),
             [format!("spawn {} serve --port 8787 --workspace /w", bin.display())]
@@ -401,6 +484,103 @@ mod tests {
             message.contains("no network") && !message.contains("log in"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_daemon_without_a_login_item_keeps_its_port_and_its_folders() {
+        for (given, folders) in [
+            (vec![], "--workspace /My Projects"),
+            (vec!["/new".to_string()], "--workspace /new"),
+        ] {
+            let home = home();
+            let bin = home.path().join(".local/bin");
+            write(&bin.join("lge"), "lge");
+            let started = "lge: proxy and page on http://127.0.0.1:8788  (data in /u/.lge)\n";
+            write(&home.path().join(".lge/serve.log"), started);
+            let host = host([vec![health("0.0.20")], vec![None; 3], vec![health(VERSION)]].concat());
+            host.answer("lsof", listening_for(6));
+            host.answer("lsof -t", has_the_data());
+            let command = "/u/.local/bin/lge serve --port 8788 --workspace /My Projects\n";
+            host.answer("ps", vec![Output::new(0, command, "")]);
+            let installer = Installer {
+                workspaces: given,
+                ..installer(&host, home.path(), false)
+            };
+            let status = installer.install().unwrap();
+            assert_eq!(status.url, "http://127.0.0.1:8788");
+            assert_eq!(host.calls_to("terminate"), ["terminate 10"]);
+            assert_eq!(
+                host.calls_to("spawn"),
+                [format!(
+                    "spawn {} serve --port 8788 {folders}",
+                    bin.join("argus").display()
+                )]
+            );
+        }
+    }
+
+    /// The port that is asked for, over a daemon that ran on 8787.
+    fn moving<'a>(host: &'a FakeHost, home: &Path) -> Installer<'a> {
+        Installer {
+            target: Target::local(8790),
+            ..installer(host, home, false)
+        }
+    }
+
+    #[test]
+    fn a_new_port_takes_over_from_the_old_one() {
+        let old = |bin: &Path, health: Vec<Option<Value>>| {
+            write(bin, "old");
+            let host = host(health);
+            host.answer("argus --version", says("0.0.9"));
+            host.answer("lsof -nP -t -iTCP:8787 -sTCP:LISTEN", listening_for(5));
+            host.answer("lsof -t", has_the_data());
+            host.answer(
+                "ps",
+                vec![Output::new(0, "/x/argus serve --port 8787 --workspace /w\n", "")],
+            );
+            host
+        };
+        let home_1 = home();
+        let bin = home_1.path().join(".local/bin/argus");
+        let answers = [vec![None, health("0.0.9")], vec![None; 3], vec![health(VERSION)]].concat();
+        let host = old(&bin, answers);
+        let status = moving(&host, home_1.path()).install().unwrap();
+        assert_eq!(status.url, "http://127.0.0.1:8790");
+        assert_eq!(host.calls_to("terminate"), ["terminate 10"]);
+        let new = format!("spawn {} serve --port 8790 --workspace /w", bin.display());
+        assert_eq!(host.calls_to("spawn"), [new]);
+
+        // It does not start: the old one comes back where it was.
+        let home_2 = home();
+        let bin = home_2.path().join(".local/bin/argus");
+        let answers = [vec![None, health("0.0.9")], vec![None; 140], vec![health("0.0.9")]].concat();
+        let host = old(&bin, answers);
+        let failure = moving(&host, home_2.path()).install().unwrap_err();
+        assert!(failure.error.contains("is back and runs again"), "{}", failure.error);
+        let spawned = host.calls_to("spawn");
+        let back = format!("spawn {} serve --port 8787 --workspace /w", bin.display());
+        assert_eq!(spawned.last(), Some(&back), "{spawned:?}");
+    }
+
+    #[test]
+    fn what_is_not_ours_on_the_usual_port_goes_on_running() {
+        // Another program, and the daemon of another home folder.
+        let argus = "/x/argus serve --port 8787\n";
+        for (installed, command) in [(true, "/x/headroom\n"), (true, argus), (false, argus)] {
+            let home = home();
+            if installed {
+                write(&home.path().join(".local/bin/argus"), "old");
+            }
+            let foreign = || Some(json!({"ok": true}));
+            let host = host(vec![None, foreign(), foreign(), None, health(VERSION)]);
+            host.answer("argus --version", says("0.0.9"));
+            host.answer("lsof -nP -t -iTCP:8787 -sTCP:LISTEN", vec![Output::new(0, "10\n", "")]);
+            host.answer("ps", vec![Output::new(0, command, "")]);
+            let status = moving(&host, home.path()).install().unwrap();
+            assert_eq!(status.url, "http://127.0.0.1:8790");
+            assert!(host.calls_to("terminate").is_empty(), "{:?}", host.calls());
+        }
     }
 
     #[test]
@@ -445,28 +625,85 @@ mod tests {
     }
 
     #[test]
+    fn the_old_one_runs_again_when_launchd_loads_neither() {
+        for folders in [vec!["--workspace", "/w"], vec![]] {
+            let home = home();
+            let lge = home.path().join(".local/bin/lge");
+            write(&lge, "lge");
+            let serve = [vec!["--port", "8788"], folders].concat();
+            let args: Vec<String> = [vec!["/x/lge", "serve"], serve.clone()]
+                .concat()
+                .into_iter()
+                .map(String::from)
+                .collect();
+            let agent = home
+                .path()
+                .join(format!("Library/LaunchAgents/{LEGACY_LAUNCHD_LABEL}.plist"));
+            write(
+                &agent,
+                &plist_xml(LEGACY_LAUNCHD_LABEL, &args, home.path(), Path::new("/x/serve.log")),
+            );
+            let host = host([vec![None; 20], vec![health("0.0.20")]].concat());
+            host.answer("lge --version", vec![Output::new(0, "lge 0.0.20\n", "")]);
+            let refused = "Bootstrap failed: 5: Input/output error";
+            host.answer("launchctl bootstrap", vec![Output::new(5, "", refused)]);
+            let installer = Installer {
+                workspaces: vec!["/new".into()],
+                ..installer(&host, home.path(), false)
+            };
+            let failure = installer.install().unwrap_err();
+            for part in [refused, "Argus 0.0.20 is back and runs again"] {
+                assert!(failure.error.contains(part), "{}", failure.error);
+            }
+            assert_eq!(read(&lge), "lge");
+            // With the folders from before, at the next login, too.
+            let command = format!("spawn {} serve {}", lge.display(), serve.join(" "));
+            assert_eq!(host.calls_to("spawn"), [command]);
+            assert_eq!(installer.daemon(&lge).places.installed_serve_args().unwrap(), serve);
+        }
+    }
+
+    #[test]
     fn a_first_install_that_does_not_start_leaves_nothing() {
         let home = home();
         let host = host(vec![None]);
-        host.answer("lsof", vec![Output::new(0, "10\n", "")]);
-        host.answer("ps", vec![Output::new(0, "/x/other\n", "")]);
         let installer = installer(&host, home.path(), true);
         let failure = installer.install().unwrap_err();
-        for part in [
-            "is not installed",
-            "port 8787 is in use",
-            "pid 10: /x/other",
-            "quit it and try again",
-        ] {
-            assert!(failure.error.contains(part), "{}", failure.error);
-        }
+        let why = "is not installed, because it did not start: Argus did not answer at http://127.0.0.1:8787";
+        assert!(failure.error.contains(why), "{}", failure.error);
         let left = std::fs::read_dir(home.path().join(".local/bin")).unwrap().count();
         assert_eq!(
             left, 0,
             "no argus and no lge: the next start of the app offers it again"
         );
         assert!(!installer.daemon(&installer.bin()).places.plist().exists());
-        assert!(host.calls_to("terminate").is_empty(), "the other program is left alone");
+    }
+
+    #[test]
+    fn a_port_that_another_program_has_is_said_before_anything_changes() {
+        let home = home();
+        let bin = home.path().join(".local/bin/argus");
+        write(&bin, "old");
+        // The other program answers like the new version, too.
+        for answer in [None, health(VERSION)] {
+            let host = host(vec![answer]);
+            host.answer("argus --version", says("0.0.9"));
+            host.answer("lsof", vec![Output::new(0, "10\n", "")]);
+            host.answer("ps", vec![Output::new(0, "/x/other\n", "")]);
+            let failure = installer(&host, home.path(), true).install().unwrap_err();
+            for part in [
+                "port 8787 is in use",
+                "pid 10: /x/other",
+                "quit it and try again",
+                "Nothing was changed",
+            ] {
+                assert!(failure.error.contains(part), "{}", failure.error);
+            }
+            assert_eq!(read(&bin), "old");
+            for call in ["argus.new", "terminate", "spawn", "launchctl boot"] {
+                assert!(host.calls_to(call).is_empty(), "{:?}", host.calls());
+            }
+        }
     }
 
     #[test]
@@ -476,14 +713,16 @@ mod tests {
         write(&bin, "here");
         let host = host(vec![None]);
         host.answer("argus --version", says(VERSION));
-        host.answer("lsof", vec![Output::new(0, "10\n", "")]);
-        host.answer("ps", vec![Output::new(0, "/x/other\n", "")]);
         let installer = Installer {
             source: bin.clone(),
             ..installer(&host, home.path(), true)
         };
         let failure = installer.install().unwrap_err();
-        assert!(failure.error.contains("did not start: port 8787"), "{}", failure.error);
+        assert!(
+            failure.error.contains("did not start: Argus did not answer"),
+            "{}",
+            failure.error
+        );
         assert_eq!(read(&bin), "here");
     }
 
@@ -503,6 +742,21 @@ mod tests {
             ("old".into(), "half a copy".into())
         );
         assert!(host.calls_to("argus").is_empty(), "{:?}", host.calls());
+        // `argus update apply` holds the lock for the install script that it runs.
+        host.answer("argus --version", says("0.0.9"));
+        host.healths(vec![health("0.0.9"), None, None, None, health(VERSION)]);
+        host.answer(
+            "ps",
+            [
+                "20 /c/target/release/argus install",
+                "30 /bin/bash /c/scripts/install-macos.sh --port 8787",
+                "1 /home/a b/.local/bin/argus update apply --json",
+            ]
+            .map(|line| Output::new(0, line, ""))
+            .to_vec(),
+        );
+        installer(&host, home.path(), true).install().unwrap();
+        assert_eq!(read(&bin), "new");
         drop(other);
     }
 
@@ -511,14 +765,12 @@ mod tests {
         let home = home();
         let bin = home.path().join(".local/bin/argus");
         write(&bin, "old");
-        // Something that is not known as ours answers on the port, with the very same version.
+        // What answers on the port, with the very same version, does not show who it is.
         let host = host(vec![health(VERSION)]);
         host.answer("argus --version", says(VERSION));
-        host.answer("lsof", vec![Output::new(0, "10\n", "")]);
-        host.answer("ps", vec![Output::new(0, "/x/other\n", "")]);
         let failure = installer(&host, home.path(), false).install().unwrap_err();
-        assert!(failure.error.contains("could not be stopped"), "{}", failure.error);
-        assert!(failure.error.contains("pid 10"), "{}", failure.error);
+        let why = "the running daemon at http://127.0.0.1:8787 could not be stopped";
+        assert!(failure.error.contains(why), "{}", failure.error);
         assert_eq!(read(&bin), "old");
         assert!(host.calls_to("terminate").is_empty() && host.calls_to("spawn").is_empty());
     }

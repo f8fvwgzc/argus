@@ -493,7 +493,9 @@ cargo run                      # debug, window + menu bar
 cargo build --release
 scripts/bundle-macos.sh        # dist/Argus.app, ad-hoc signed, LSUIElement
 ```
-The app talks to `http://127.0.0.1:8787` by default; `ARGUS_DAEMON` or Settings override it.
+The app talks to `http://127.0.0.1:8787` by default; `ARGUS_DAEMON` or Settings override it. Without
+either, when nothing answers there, it asks `argus daemon status` for the engine's address and goes on
+at that one.
 
 ## 7. What 0.1.0 builds of this design
 
@@ -842,8 +844,9 @@ daemon as `Contents/Helpers/argus`, with OpenSSL linked in, so that a Mac needs 
 Apple silicon: LadybugDB's prebuilt library is built for 13.3 and uses `std::to_chars` for floating point, which older systems lack.
 (The app alone, from `bundle-macos.sh` without the daemon inside, runs on macOS 12.)
 
-`Contents/Helpers/argus install [--port N] [--no-login-item] --json` copies itself to `~/.local/bin/argus` (a new file, then a rename), keeps
-the binary it replaces as `argus.prev`, links `lge`, moves `~/.lge` if it is there, starts the daemon (login item) and answers with the status of `argus daemon`. It is refused when the installed one
+`Contents/Helpers/argus install [--port N] [--no-login-item] [--workspace DIR]… --json` copies itself to `~/.local/bin/argus` (a new file, then a rename), keeps
+the binary it replaces as `argus.prev`, links `lge`, moves `~/.lge` if it is there, starts the daemon (login item) and answers with the status of `argus daemon`.
+Without `--port` and `--workspace` it keeps those of the daemon before it, so the app goes on at the `url` of the answer. It is refused when the installed one
 is newer, and while another install or `argus update apply` runs (a lock on the folder of the binary). When the new daemon does not answer, what was there
 before comes back; after a first install nothing stays installed.
 

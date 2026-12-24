@@ -8,7 +8,7 @@
 //!   cross-site checks, `.notes/map_api.md` section 3).
 
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -73,7 +73,8 @@ impl std::error::Error for ApiError {}
 
 /// A daemon at a loopback address. Cheap to share behind an `Arc`; all methods block.
 pub struct Client {
-    base: String,
+    /// Another one when the engine turns out to run on another port: all who share this client go there.
+    base: Mutex<String>,
     agent: ureq::Agent,
     slow_agent: ureq::Agent,
     prefix: Mutex<Option<String>>,
@@ -82,7 +83,7 @@ pub struct Client {
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
-            .field("base", &self.base)
+            .field("base", &self.base())
             .field("prefix", &self.prefix())
             .finish()
     }
@@ -93,7 +94,7 @@ impl Client {
     pub fn new(base: &str) -> Result<Self, ApiError> {
         let base = normalize_base(base)?;
         Ok(Self {
-            base,
+            base: Mutex::new(base),
             agent: agent(Duration::from_secs(15)),
             slow_agent: agent(SLOW),
             prefix: Mutex::new(None),
@@ -101,8 +102,19 @@ impl Client {
     }
 
     /// The daemon's address without a trailing slash.
-    pub fn base(&self) -> &str {
-        &self.base
+    pub fn base(&self) -> String {
+        self.base.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Goes on at another address of this Mac. True when it is another one than before.
+    pub fn move_to(&self, base: &str) -> bool {
+        let Ok(new) = normalize_base(base) else { return false };
+        let old = std::mem::replace(
+            &mut *self.base.lock().unwrap_or_else(PoisonError::into_inner),
+            new.clone(),
+        );
+        self.forget_prefix();
+        old != new
     }
 
     /// The negotiated API prefix, if negotiation happened.
@@ -120,7 +132,7 @@ impl Client {
 
     /// `GET /health`, which also (re)negotiates the API prefix.
     pub fn health(&self) -> Result<Health, ApiError> {
-        let bytes = self.request(&self.agent, "GET", &format!("{}/health", self.base), None)?;
+        let bytes = self.request(&self.agent, "GET", &format!("{}/health", self.base()), None)?;
         let value: Value = serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))?;
         let health: Health = coerce(&value);
         if !health.ok {
@@ -146,7 +158,7 @@ impl Client {
                 self.prefix().unwrap_or_else(|| LEGACY_API.to_string())
             }
         };
-        Ok(format!("{}{}/{}", self.base, prefix, path.trim_start_matches('/')))
+        Ok(format!("{}{}/{}", self.base(), prefix, path.trim_start_matches('/')))
     }
 
     /// Raw body of `GET <prefix>/<path>`.
@@ -226,7 +238,7 @@ impl Client {
             Ok(response) => response,
             Err(error) => {
                 self.forget_prefix();
-                return Err(ApiError::Unreachable(no_answer(&self.base, &error)));
+                return Err(ApiError::Unreachable(no_answer(&self.base(), &error)));
             }
         };
         let status = response.status().as_u16();
@@ -235,7 +247,7 @@ impl Client {
             .with_config()
             .limit(MAX_BODY)
             .read_to_vec()
-            .map_err(|e| ApiError::Unreachable(format!("the answer from {} was cut: {e}", self.base)))?;
+            .map_err(|e| ApiError::Unreachable(format!("the answer from {} was cut: {e}", self.base())))?;
         if (200..300).contains(&status) {
             return Ok(bytes);
         }

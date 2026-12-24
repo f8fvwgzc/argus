@@ -140,16 +140,17 @@ Run these steps in order. Stop and report if a step fails; do not work around it
    git clone https://github.com/f8fvwgzc/argus.git ~/argus
    cd ~/argus
    ```
-   If `~/argus` already exists, run `git -C ~/argus pull` instead.
+   If `~/argus` already exists, run `git -C ~/argus checkout main && git -C ~/argus pull` instead.
 4. **Run the installer.**
    ```bash
    scripts/install-macos.sh --connect-codex
    ```
    It installs Rust and OpenSSL 3 (through Homebrew) if missing, builds Argus (a few minutes the first time), copies it to
-   `~/.local/bin/argus`, starts the daemon on `127.0.0.1:8787`, adds one line to
-   `~/.codex/config.toml` (backup in `~/.codex/config.toml.before-argus`), and registers the
-   graph tools with Codex.
-   - Add `--autostart` only if the user asked for Argus to start at login.
+   `~/.local/bin/argus`, starts the daemon on `127.0.0.1:8787` (over an older install, on the port
+   that one had), adds one line to `~/.codex/config.toml` (backup in
+   `~/.codex/config.toml.before-argus`), and registers the graph tools with Codex.
+   - Add `--autostart` only if the user asked for Argus to start at login. An older install that
+     started at login goes on doing so.
    - If it reports that port 8787 is in use (another proxy such as Headroom), ask the user
      whether to stop that program or to use `--port 8788`.
    - If it reports that `openai_base_url` is already set to something else, ask the user
@@ -159,19 +160,19 @@ Run these steps in order. Stop and report if a step fails; do not work around it
      would have no effect. Tell the user what it said.
 5. **Verify.**
    ```bash
-   curl -s http://127.0.0.1:8787/health
+   ~/.local/bin/argus daemon status
    ```
-   must print a line that starts with `{"ok":true`. `~/.local/bin/argus codex status` must say
+   must say that Argus is running, and at which address. `~/.local/bin/argus codex status` must say
    that Codex sends its model requests through Argus, unless step 4 said why it does not.
-6. **Report** to the user: the page URL `http://127.0.0.1:8787`, that the change is undone
-   with `~/argus/scripts/install-macos.sh --uninstall`, and that Argus stops at logout
-   unless `--autostart` was used.
+6. **Report** to the user: the page URL (that address), that the change is undone
+   with `~/argus/scripts/install-macos.sh --uninstall`, and, when the status says that Argus does
+   not start at login, that it stops at logout.
 
 The installer is safe to run again. It changes nothing outside `~/.local/bin/argus` (and
 the `lge` link beside it), `~/.argus` (and `~/.lge`, which it moves there),
 `~/.codex/config.toml` (one line plus the `local_graph` tool entry) and, with
-`--autostart`, `~/Library/LaunchAgents/io.github.f8fvwgzc.argus.daemon.plist` (the
-LaunchAgent of an install before the rename, `dev.lge.daemon`, is removed).
+`--autostart`, `~/Library/LaunchAgents/io.github.f8fvwgzc.argus.daemon.plist` (it takes the place
+of the LaunchAgent of an install before the rename, `dev.lge.daemon`).
 
 ---
 
@@ -187,7 +188,8 @@ Requirements: macOS 13.3 or later on Apple silicon.
 2. Open Argus. macOS refuses the first start ("Apple could not verify…"), because Apple has not
    checked this app: choose **Done**, go to System Settings > Privacy & Security, choose **Open
    Anyway** next to the message about Argus, and confirm. On a Mac that your company manages, that
-   button may be missing or against its rules: ask its IT.
+   button may be missing or against its rules: ask its IT. An Argus that you build
+   [from source](#from-source) opens without this message; a company's rules count for that, too.
 3. The window shows **Set up Argus**. Nothing is installed or changed before you press a button:
    - **Install the engine** copies `argus` to `~/.local/bin`, starts it on `127.0.0.1:8787` and
      at every login, and moves the data of an install from before the rename.
@@ -221,6 +223,19 @@ scripts/install-macos.sh --connect-codex --autostart
 Add `--desktop` to also build the menu-bar app from `desktop/` and install it as
 `~/Applications/Argus.app` (it pins its own Rust version, which the script installs with
 rustup). The app's guide: [docs/DESKTOP.md](docs/DESKTOP.md).
+
+**Update it** by running the script again:
+
+```bash
+git -C ~/argus checkout main && git -C ~/argus pull
+~/argus/scripts/install-macos.sh           # with --desktop if you have the app
+```
+
+It keeps your data and settings, Codex's connection and its port, the start at login, and the
+`--workspace` folders of an engine that runs or starts at login. The new engine has run once before
+the old one is stopped, and the old one comes back when the new one does not start. Codex has no model
+for a few seconds in between. An install from before the rename (lge, token-reasoner) is updated the
+same way, from its old folder or from a new clone.
 
 Or every step yourself:
 
@@ -665,7 +680,8 @@ Guide: [docs/DESKTOP.md](docs/DESKTOP.md). The Projects data is also served to a
 
 The desktop app runs these commands too; each takes `--json` and then prints one JSON
 object (exit code 1 and `{"ok": false, "error": ...}` when it fails). `--port N` picks the
-daemon (default: the port in `ARGUS_DAEMON`, else the installed LaunchAgent's, else 8787).
+daemon (default: the port in `ARGUS_DAEMON`, else the installed LaunchAgent's, else that of the
+daemon's last start, else 8787).
 
 ```bash
 argus daemon status             # running? version, process, start at login, log path
@@ -723,9 +739,11 @@ old binary as `argus.prev`; without such a file it builds the release tag in the
 `"source_dir"` in `update.json` to use another), and refuses when that checkout has local
 changes. `scripts/release-macos.sh <tag>` builds and uploads those files.
 
-`argus install` is what the app from the `.dmg` runs: the old binary stays as `argus.prev`, and
-it comes back and is started again when the new one does not answer (a first install is undone).
-Only one install or update runs at a time.
+`argus install` is what the app from the `.dmg` and `scripts/install-macos.sh` run: the new engine
+keeps the port and the `--workspace` folders, the old binary stays as `argus.prev`, and it comes back
+and is started again when the new one does not answer (a first install is undone). Ctrl-C does not end
+that exchange. When another program has the port, nothing is changed. Only one install or update runs
+at a time.
 
 ---
 
@@ -1018,7 +1036,8 @@ This stops Argus, removes the start-at-login entry, removes the Argus line and t
 deletes `~/.local/bin/argus` and the `lge` link beside it. When `hooks.json` cannot be changed, the
 script says so; without Argus the hook does nothing. An address that Argus replaced (`--force`, for
 example a company gateway) is put back where it was. `--purge` also deletes the kept command outputs
-(`/tmp/argus-<your user number>`), which otherwise go when `/tmp` is cleaned. Your config from before Argus stays at
+(`/tmp/argus-<your user number>`), which otherwise go when `/tmp` is cleaned. The programs from before
+(`argus.prev` and `lge.prev` in `~/.local/bin`) stay, to go back to. Your config from before Argus stays at
 `~/.codex/config.toml.before-argus` (or `config.toml.before-lge`, from an install before
 the rename). Settings that your company manages (`/etc/codex`, managed preferences) were never
 changed, so nothing there needs undoing.
@@ -1041,7 +1060,7 @@ Docker: `docker compose down` (add `-v` to delete the data volume).
 
 | Symptom | Cause and fix |
 |---|---|
-| Codex hangs or keeps retrying | The line is in `~/.codex/config.toml` but Argus is not running. Start it (`argus serve`, or install with `--autostart`), or remove the line |
+| Codex hangs or keeps retrying | The line is in `~/.codex/config.toml` but Argus is not running. Start it (`argus daemon start`; `argus daemon install` starts it at every login, too), or use Codex without it (`argus codex disconnect`) |
 | `The '<model>' model is not supported when using Codex with a ChatGPT account` | This comes from OpenAI, not argus: the model in your config is not available to your account in this Codex version. Pick one from `~/.codex/models_cache.json`, e.g. `codex -m <model>` |
 | Log shows `failed to connect to websocket: 426` | Expected: Argus declines the WebSocket and Codex switches to HTTP, which Argus can read |
 | Codex still reads whole outputs after `argus codex wrap on` | Run `argus codex status`: it says when Codex does not run the hook yet (trust it under Settings > Hooks in the Codex app, or with `/hooks` in a terminal) and when a setting or a rule file is in the way. Commands that [stay as they are](#shorter-command-output-argus-codex-wrap-on) are not meant to change |

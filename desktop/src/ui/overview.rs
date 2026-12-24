@@ -32,7 +32,7 @@ use crate::api::models::Proofs;
 use crate::api::projects::{
     LiveSession, ModelUse, Project, ProjectsResponse, UsageBucket, UsageSeries, usage_series_path,
 };
-use crate::state::{AppState, Section};
+use crate::state::{AppState, Connection, Section};
 use crate::theme::{self, Palette};
 
 /// How often the numbers are asked for while the page is shown.
@@ -349,6 +349,7 @@ pub struct OverviewView {
     projects: Vec<ProjectRow>,
     sessions: Vec<SessionRow>,
     poll: Option<Task<()>>,
+    engine_was_away: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -379,6 +380,7 @@ impl OverviewView {
             projects: Vec::new(),
             sessions: Vec::new(),
             poll: None,
+            engine_was_away: false,
             _subscriptions: subscriptions,
         };
         view.follow(cx);
@@ -412,13 +414,18 @@ impl OverviewView {
 
     /// Asks for the numbers while the page is on screen.
     fn follow(&mut self, cx: &mut Context<Self>) {
-        let shown = {
+        let (shown, connection) = {
             let state = self.state.read(cx);
-            state.main_window_visible && state.place.section == Section::Overview
+            let shown = state.main_window_visible && state.place.section == Section::Overview;
+            (shown, state.connection)
         };
-        if !shown {
+        // Once the engine answers again, the page begins anew: its next round can be minutes away.
+        let is_back = self.engine_was_away && connection == Connection::Up;
+        self.engine_was_away = connection == Connection::Down || self.engine_was_away && !is_back;
+        if !shown || is_back {
             self.poll = None;
-        } else if self.poll.is_none() {
+        }
+        if shown && self.poll.is_none() {
             self.poll = Some(cx.spawn(async move |weak, cx| {
                 for round in 0u32.. {
                     let asked = weak.update(cx, |this, cx| {

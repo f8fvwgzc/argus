@@ -17,7 +17,6 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 
-use crate::api::DEFAULT_DAEMON;
 use crate::api::models::coerce;
 use crate::api::providers::{Provider, ProvidersResponse, providers_path};
 use crate::cli::{self, CliError, CodexStatus, DaemonStatus, Engine, WrapStatus};
@@ -286,10 +285,10 @@ fn ai_step(engine: bool, providers: &[Provider]) -> Step {
 
 /// `argus install`, on the port of an address the user has set; else the engine knows its own.
 /// An update leaves the start at login as it is: `argus install` keeps a login item that is there.
-fn install_args(base: &str, update: bool) -> Vec<String> {
-    let port = base.rsplit(':').next().and_then(|port| port.parse::<u16>().ok());
+fn install_args(set_address: Option<&str>, update: bool) -> Vec<String> {
+    let port = set_address.and_then(|url| url.rsplit(':').next()?.parse::<u16>().ok());
     let mut args = vec!["install".to_string()];
-    if let Some(port) = port.filter(|_| base != DEFAULT_DAEMON) {
+    if let Some(port) = port {
         args.extend(["--port".to_string(), port.to_string()]);
     }
     if update {
@@ -412,7 +411,8 @@ impl SetupView {
         cx.notify();
         info!("setup: installing argus {}", Engine::VERSION);
         let helper = self.engine.helper.clone();
-        let args = install_args(self.state.read(cx).client().base(), self.engine.installed.is_some());
+        let set_address = self.state.read(cx).set_address();
+        let args = install_args(set_address.as_deref(), self.engine.installed.is_some());
         // Also after a failure: the old one is back then, or none is installed.
         let run = cx.background_spawn(async move { (cli::run_blocking(&helper, &args), find_engine()) });
         cx.spawn(async move |this, cx| {
@@ -422,6 +422,8 @@ impl SetupView {
                 this.engine = engine.unwrap_or_else(|| this.engine.clone());
                 match answer.map(|value| coerce::<DaemonStatus>(&value)) {
                     Ok(status) => {
+                        // It stays on the port of the one before it.
+                        this.state.update(cx, |s, _| s.follow(&status.url));
                         this.note = status.message;
                         this.look(cx);
                     }
@@ -992,18 +994,18 @@ mod tests {
 
     #[test]
     fn the_port_is_passed_on_only_when_it_was_set() {
-        assert_eq!(install_args(DEFAULT_DAEMON, false), ["install"]);
+        assert_eq!(install_args(None, false), ["install"]);
         assert_eq!(
-            install_args("http://127.0.0.1:8890", false),
+            install_args(Some("http://127.0.0.1:8890"), false),
             ["install", "--port", "8890"]
         );
         for without in ["http://localhost", "http://[::1]", "http://127.0.0.1:99999"] {
-            assert_eq!(install_args(without, false), ["install"], "{without}");
+            assert_eq!(install_args(Some(without), false), ["install"], "{without}");
         }
     }
 
     #[test]
     fn an_update_adds_no_login_item() {
-        assert_eq!(install_args(DEFAULT_DAEMON, true), ["install", "--no-login-item"]);
+        assert_eq!(install_args(None, true), ["install", "--no-login-item"]);
     }
 }

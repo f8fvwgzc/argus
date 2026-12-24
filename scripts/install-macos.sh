@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Install Argus on macOS: build it, put it on PATH, start the daemon, and
 # optionally connect Codex, start Argus at login and install the desktop app.
-# Safe to run again, and over an install from before the rename (lge): its
-# daemon is stopped, its LaunchAgent removed, and ~/.lge moved to ~/.argus (a
-# link stays at ~/.lge).
+# Safe to run again, and over an install from before the rename (lge). The
+# argus that was built does the exchange (`argus install`): it runs once before
+# the old one is stopped, keeps its port, its folders and its start at login,
+# moves ~/.lge to ~/.argus (a link stays at ~/.lge), and brings the old one
+# back when it does not start itself.
 #
 #   scripts/install-macos.sh                      build, install, start
 #   scripts/install-macos.sh --connect-codex      also point Codex at Argus
@@ -12,17 +14,23 @@
 #   scripts/install-macos.sh --uninstall          undo everything (keeps ~/.argus)
 #
 # Options:
-#   --port N          port of the daemon (default 8787)
-#   --workspace DIR   only folders under DIR may be indexed (repeatable; default: any folder)
+#   --port N          port of the daemon (default: the one in Codex's config or of the daemon's
+#                     last start, else 8787)
+#   --workspace DIR   only folders under DIR may be indexed (repeatable; default: those of the
+#                     running daemon or of its start at login, at first any folder;
+#                     --workspace / allows any again)
 #   --force           replace an openai_base_url that points somewhere else
 #   --purge           with --uninstall: also delete ~/.argus and ~/.lge (graphs, usage log)
 #                     and the outputs of commands that argus wrap kept
 #
-# A LaunchAgent installed earlier (--autostart) is kept, with this run's port.
+# A LaunchAgent installed earlier (--autostart), lge's too, is kept, with this run's port.
+# To go back to lge, which has to build the graphs of your projects again:
+#   argus daemon uninstall; argus daemon stop; rm -rf ~/.argus/graphs
+#   mv -f ~/.local/bin/lge.prev ~/.local/bin/lge; lge serve --port N [--workspace DIR]
 # The checkout this runs from is recorded, so `argus update` can build the next release here.
 set -euo pipefail
 
-PORT=8787
+PORT=""
 WORKSPACES=()
 CONNECT=0
 AUTOSTART=0
@@ -40,10 +48,13 @@ while [ $# -gt 0 ]; do
     --uninstall) UNINSTALL=1; shift ;;
     --force) FORCE=1; shift ;;
     --purge) PURGE=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set /p' "$0" | sed '$d'; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
+case "$PORT" in
+  *[!0-9]*) echo "--port needs a number: $PORT" >&2; exit 2 ;;
+esac
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 BIN_DIR="$HOME/.local/bin"
@@ -61,7 +72,6 @@ LABEL="io.github.f8fvwgzc.argus.daemon"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 OLD_LABEL="dev.lge.daemon"
 OLD_PLIST="$HOME/Library/LaunchAgents/$OLD_LABEL.plist"
-URL="http://127.0.0.1:$PORT"
 MARK="# Model requests go through the local Argus proxy. Remove this line to stop."
 OLD_MARK="# Model requests go through the local lge proxy. Remove this line to stop."
 # Under the marker, the line `argus codex connect --force` replaced; disconnecting puts it back.
@@ -70,6 +80,57 @@ APPS="$HOME/Applications"
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 fail() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# Whether version $1 is before version $2.
+older() {
+  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" != "$2" ]
+}
+
+# What the daemon on a port says about itself. Argus answers at lge's address too; lge would pass
+# one that it does not know on to OpenAI. Never through a company's proxy.
+status_on() {
+  curl -sf -m 10 --noproxy '*' "http://127.0.0.1:$1/lge/api/status" 2>/dev/null
+}
+
+# The port of this Mac that Codex's config names: "ours 8787" in the line under Argus's or lge's
+# comment, "theirs 8787" in one that a person wrote.
+line_of_codex() {
+  [ -f "$CODEX_CONFIG" ] || return 0
+  # Byte by byte: in Terminal's locale awk would not find the byte order mark.
+  LC_ALL=C awk -v mark="$MARK" -v old="$OLD_MARK" -v replaced="$REPLACED" '
+    NR == 1 { sub(/^\357\273\277/, "") }
+    { sub(/\r$/, "") }
+    /^[ \t]*\[/ { exit }
+    /^[ \t]*openai_base_url[ \t]*=/ && match($0, /:\/\/(127\.0\.0\.1|localhost):[0-9]+/) {
+      port = substr($0, RSTART, RLENGTH); sub(/.*:/, "", port)
+      print (ours ? "ours" : "theirs"), port; exit
+    }
+    $0 == mark || $0 == old { ours = 1; next }
+    index($0, replaced) != 1 { ours = 0 }' "$CODEX_CONFIG"
+}
+
+# Whether no program listens on a port (curl's exit code 7). One that does may not speak HTTP.
+nobody_on() {
+  local code=0
+  curl -s -o /dev/null -m 5 --noproxy '*' "http://127.0.0.1:$1/" || code=$?
+  [ "$code" = 7 ]
+}
+
+# The daemon's port in Codex's config: in Argus's own line, or in one that a person wrote, when
+# Argus or lge answers there (it could be another proxy).
+port_of_codex() {
+  local line
+  line="$(line_of_codex)"
+  case "$line" in
+    "ours "*) echo "${line#* }" ;;
+    "theirs "*) if status_on "${line#* }" | grep '"upstream_chatgpt"' >/dev/null; then echo "${line#* }"; fi ;;
+  esac
+}
+
+# Codex has no model when the daemon starts on another port than the one in its config. Without
+# such a line, `argus` itself knows where the daemon ran last.
+CODEX_PORT="$(port_of_codex)"
+[ -n "$PORT" ] || PORT="$CODEX_PORT"
 
 # The backup of the Codex config to mention or keep: the one from before lge when it exists.
 backup_in_use() {
@@ -90,7 +151,9 @@ stop_daemon() {
   pkill -f "$OLD_BIN serve" 2>/dev/null || true
   pkill -f "target/release/argus serve" 2>/dev/null || true
   pkill -f "target/release/lge serve" 2>/dev/null || true
-  # Wait until they are gone: the data folder moves only when no process has it open.
+  # One that was started by its name in a terminal.
+  pkill -f "^(argus|lge) serve" 2>/dev/null || true
+  # Wait until they are gone, before --purge deletes the data they have open.
   for _ in $(seq 1 20); do
     pgrep -f "(argus|lge) serve" >/dev/null 2>&1 || break
     sleep 0.25
@@ -155,7 +218,7 @@ if [ "$UNINSTALL" = 1 ]; then
   if has_control; then
     # With a config.toml that cannot be read, the hook in hooks.json still goes. The first line
     # says what was done, and which hooks of the person's Codex wants to have trusted again.
-    if SAID="$("$BIN" codex disconnect --port "$PORT")"; then
+    if SAID="$("$BIN" codex disconnect ${PORT:+--port "$PORT"})"; then
       echo "    ${SAID%%$'\n'*}"
     else
       remove_codex_line
@@ -177,12 +240,25 @@ if [ "$UNINSTALL" = 1 ]; then
     rm -rf "$OLD_DATA"
     rm -rf "/tmp/argus-$(id -u)" "${TMPDIR:-/tmp}/argus-$(id -u)"
   fi
-  if grep -Eq "argus[\"'\\\\]* hook codex" "$CODEX_HOOKS" 2>/dev/null; then
-    say "Codex no longer sends its requests through Argus, but Argus's hook is still in its hooks"
-    echo "    $CODEX_HOOKS could not be changed. Take out the entry that runs \"argus hook codex\" yourself; without Argus it does nothing."
-  else
-    say "Done. Codex no longer sends its requests through Argus."
+  ALL_GONE=1
+  # A line that a person wrote stays, and the one from before Argus comes back: either can name the
+  # port of an engine that is gone now.
+  LEFT="$(line_of_codex)"
+  LEFT="${LEFT#* }"
+  if [ -n "$LEFT" ] && nobody_on "$LEFT"; then
+    ALL_GONE=0
+    say "Codex has no model yet: its config still names port $LEFT, where nothing answers now"
+    echo "    Delete the line that starts with openai_base_url in $CODEX_CONFIG, then quit Codex and open it again."
   fi
+  if grep -Eq "argus[\"'\\\\]* hook codex" "$CODEX_HOOKS" 2>/dev/null; then
+    ALL_GONE=0
+    say "Argus's hook is still in Codex's hooks"
+    echo "    $CODEX_HOOKS could not be changed. Take out the entry that runs \"argus hook codex\" yourself; without Argus it does nothing."
+  fi
+  [ "$ALL_GONE" = 0 ] || say "Done. Codex no longer sends its requests through Argus."
+  for KEPT in "$BIN.prev" "$OLD_BIN.prev"; do
+    [ -f "$KEPT" ] && echo "    The program from before stays at $KEPT; delete it when you do not need it"
+  done
   KEPT="$(backup_in_use)"
   [ -f "$KEPT" ] && echo "    Your config from before Argus is still at $KEPT"
   [ -d "$APPS/Argus.app" ] && echo "    The desktop app stays at $APPS/Argus.app; move it to the Trash to remove it"
@@ -204,9 +280,19 @@ if ! command -v cargo >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
+# desktop/ pins its own Rust (rust-toolchain.toml), which rustup installs; another Rust has to be
+# new enough.
+NEEDED=1.94.1
+if [ "$DESKTOP" = 1 ]; then
+  [ -f "$REPO/desktop/scripts/bundle-macos.sh" ] || fail "no desktop/ folder in $REPO"
+  TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$REPO/desktop/rust-toolchain.toml")"
+  command -v rustup >/dev/null 2>&1 || NEEDED="$TOOLCHAIN"
+fi
 RUST_VERSION="$(rustc --version | awk '{print $2}')"
-if [ "$(printf '%s\n1.94.1\n' "$RUST_VERSION" | sort -V | head -1)" != "1.94.1" ]; then
-  say "Rust $RUST_VERSION is older than 1.94.1; updating"
+if older "$RUST_VERSION" "$NEEDED"; then
+  command -v rustup >/dev/null 2>&1 \
+    || fail "Rust $RUST_VERSION is older than $NEEDED. Update it the way it was installed (Homebrew: brew upgrade rust) and run this script again"
+  say "Rust $RUST_VERSION is older than $NEEDED; updating"
   rustup update stable
 fi
 
@@ -227,67 +313,44 @@ fi
 
 # ---- build and install ------------------------------------------------------------
 say "Building Argus (the first build takes a few minutes)"
-(cd "$REPO" && cargo build --release -p argus-cli)
-mkdir -p "$BIN_DIR"
-stop_daemon
-remove_old_agent
-# Copy to a new file and rename it into place. Copying over the old binary keeps
-# its inode, and macOS on Apple Silicon then checks the new code against the old
-# file's cached signature and kills it on start ("Killed: 9").
-cp "$REPO/target/release/argus" "$BIN.new"
-codesign --force --sign - "$BIN.new" 2>/dev/null || true
-mv -f "$BIN.new" "$BIN"
-# The old name, as a link. The binary an install before the rename put there is kept beside it,
-# to go back to:  argus daemon stop; mv -f ~/.local/bin/lge.prev ~/.local/bin/lge; lge serve
-if [ -f "$OLD_BIN" ] && [ ! -L "$OLD_BIN" ]; then
-  mv -f "$OLD_BIN" "$OLD_BIN.prev"
+(cd "$REPO" && cargo build --release -p argus-cli --target-dir target)
+NEW="$REPO/target/release/argus"
+"$NEW" --version >/dev/null \
+  || fail "the Argus just built does not run on this Mac, so nothing was changed. On a company's Mac a rule can refuse such programs: ask its IT"
+
+say "Installing and starting it (full-text search needs the network once)"
+INSTALL_ARGS=()
+[ -z "$PORT" ] || INSTALL_ARGS+=(--port "$PORT")
+[ "$AUTOSTART" = 1 ] || INSTALL_ARGS+=(--no-login-item)
+for dir in ${WORKSPACES[@]+"${WORKSPACES[@]}"}; do INSTALL_ARGS+=(--workspace "$dir"); done
+if ! "$NEW" install ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}; then
+  case "$("$NEW" daemon status --json ${CODEX_PORT:+--port "$CODEX_PORT"} 2>/dev/null)" in
+    *'"running":true'*) fail "Argus was not installed; the reason is above" ;;
+    *) fail "Argus was not installed; the reason is above. A Codex that is connected to it has no model until it runs. To use Codex without it:  $NEW codex disconnect" ;;
+  esac
 fi
-ln -sfn argus "$OLD_BIN"
-say "Installed $BIN (and $OLD_BIN, a link to it)"
+URL="$("$BIN" daemon status --json ${PORT:+--port "$PORT"} | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')"
+PORT="${URL##*:}"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "    $BIN_DIR is not on your PATH. Add this to ~/.zshrc:  export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
 esac
 
-# ---- the data folder ------------------------------------------------------------------
-# Before anything is written to ~/.argus: move ~/.lge there (one rename, then a link at
-# ~/.lge). Refused while a process still has files there open; then ~/.lge stays in use.
-if [ -d "$OLD_DATA" ] && [ ! -L "$OLD_DATA" ]; then
-  say "Moving $OLD_DATA to $DATA"
-  "$BIN" migrate --port "$PORT" || echo "    $OLD_DATA stays where it is and is used; run  argus migrate  later"
-fi
-# Where the daemon will read its data (as `argus serve` decides): ~/.lge while it is still a
-# folder of its own and ~/.argus holds no daemon data.
+# Where the daemon reads its data (as `argus serve` decides): ~/.lge while it is still a folder of
+# its own and ~/.argus holds no daemon data.
 if [ -d "$OLD_DATA" ] && [ ! -L "$OLD_DATA" ] \
   && [ ! -f "$DATA/daemon.json" ] && [ ! -e "$DATA/usage.lbug" ] && [ ! -d "$DATA/graphs" ]; then
   DATA="$OLD_DATA"
 fi
-mkdir -p "$DATA"
 # The checkout this was built from: `argus update` builds the next release here when no
 # prebuilt one fits.
+mkdir -p "$DATA"
 printf '%s\n' "$REPO" > "$DATA/source_dir"
 
-say "Installing the full-text search extension (needs network once)"
-"$BIN" --db "$DATA/setup/graph.lbug" setup || echo "    skipped: search falls back to substring matching"
-
-# ---- start the daemon ---------------------------------------------------------------
-# `argus daemon` waits until the daemon answers, and says why when it does not (a port in use
-# by another program, such as Headroom: run again with --port 8788).
-DAEMON_ARGS=(--port "$PORT")
-for dir in ${WORKSPACES[@]+"${WORKSPACES[@]}"}; do DAEMON_ARGS+=(--workspace "$dir"); done
-
-if [ "$AUTOSTART" = 1 ] || [ -f "$PLIST" ]; then
-  say "Starting Argus at login ($PLIST)"
-  "$BIN" daemon install "${DAEMON_ARGS[@]}" || fail "Argus did not start; see $DATA/serve.log"
-else
-  say "Starting Argus in the background (it stops at logout; use --autostart to keep it)"
-  # restart, not start: a daemon the stop above did not catch (another copy) is replaced.
-  "$BIN" daemon restart "${DAEMON_ARGS[@]}" || fail "Argus did not start; see $DATA/serve.log"
-fi
-curl -s -m 2 "$URL/health" | grep -q '"ok":true' || fail "Argus did not start; see $DATA/serve.log"
-say "Argus is running: $URL"
-
 # ---- connect Codex --------------------------------------------------------------------
+# Codex's config names another port, where Argus was until now: that is no address to keep.
+ELSEWHERE=0
+[ "${CODEX_PORT:-$PORT}" = "$PORT" ] || ELSEWHERE=1
 if [ "$CONNECT" = 1 ]; then
   # Writes the marker comment and openai_base_url at the top of the file (with --force, where
   # the replaced line was, kept in a comment that disconnect turns back into the line), after a
@@ -296,26 +359,27 @@ if [ "$CONNECT" = 1 ]; then
   # or a company setting decides where Codex's requests go, the line would have no effect: it
   # refuses, says why, and the rest of the install goes on.
   CODEX_ARGS=(--port "$PORT")
-  [ "$FORCE" = 1 ] && CODEX_ARGS+=(--force)
+  [ "$FORCE$ELSEWHERE" = 00 ] || CODEX_ARGS+=(--force)
   if ! "$BIN" codex connect "${CODEX_ARGS[@]}"; then
     CODEX_STATE="$("$BIN" codex status --port "$PORT" --json 2>/dev/null || true)"
     case "$CODEX_STATE" in
       *'"blocked":'*) say "Codex was not connected: its own settings send its requests elsewhere (see above). The rest of the install goes on." ;;
-      *) fail "Codex was not connected; the reason is above" ;;
+      *) fail "Codex was not connected; the reason is above. Argus runs: $URL" ;;
     esac
   fi
+elif [ "$ELSEWHERE" = 1 ]; then
+  say "Codex's config names another port, where Argus does not run now. To point Codex here:"
+  echo "    $BIN codex connect --port $PORT --force"
 fi
 
 # ---- the desktop app --------------------------------------------------------------------
 if [ "$DESKTOP" = 1 ]; then
-  [ -f "$REPO/desktop/scripts/bundle-macos.sh" ] || fail "no desktop/ folder in $REPO"
-  # desktop/ pins its own Rust (rust-toolchain.toml); install it before the build needs it.
-  TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$REPO/desktop/rust-toolchain.toml" 2>/dev/null | head -1)"
-  if [ -n "$TOOLCHAIN" ] && command -v rustup >/dev/null 2>&1; then
-    rustup toolchain install "$TOOLCHAIN" --profile minimal
+  no_app() { fail "the desktop app was not built; the reason is above. Argus itself is installed and runs: $URL"; }
+  if command -v rustup >/dev/null 2>&1; then
+    rustup toolchain install "$TOOLCHAIN" --profile minimal || no_app
   fi
   say "Building the desktop app (desktop/, release; the first build takes a while)"
-  bash "$REPO/desktop/scripts/bundle-macos.sh"
+  bash "$REPO/desktop/scripts/bundle-macos.sh" || no_app
   mkdir -p "$APPS"
   # Staged beside the old bundle and swapped in: never copied over a signed one in place.
   rm -rf "$APPS/Argus.app.new"

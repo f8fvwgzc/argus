@@ -67,7 +67,8 @@ pub struct CodexArgs {
     /// Print one JSON object on stdout (for the desktop app and scripts).
     #[arg(long, global = true)]
     pub json: bool,
-    /// The daemon's port. Default: the port of ARGUS_DAEMON, else the installed LaunchAgent's, else 8787.
+    /// The daemon's port. Default: the port of ARGUS_DAEMON, else the installed LaunchAgent's, else
+    /// that of its last start, else 8787.
     #[arg(long, global = true)]
     pub port: Option<u16>,
 }

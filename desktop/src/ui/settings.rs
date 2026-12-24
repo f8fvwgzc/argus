@@ -79,8 +79,6 @@ pub const TESTS_HELP: &str = "The map after a compaction, where the time goes, t
 pub const ROUTER_LABEL: &str = "Lower the reasoning effort when the router recommends it:";
 /// Lines of the proxy log shown.
 const LOG_LINES: usize = 200;
-/// The daemon's default port: `--port` is passed to the CLI only for another one.
-const DEFAULT_PORT: &str = "8787";
 
 /// The four switches, sent together like the page does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,11 +182,11 @@ fn update_text(to: &str) -> String {
     format!("Argus {to} replaces the installed version and the proxy restarts. This {STOPS}")
 }
 
-/// `argus daemon install` arguments: the daemon's port when it is not the default, and its
-/// allowed folders, so the login item runs the proxy the way it runs now.
+/// `argus daemon install` arguments: the daemon's port and its allowed folders, so the login item
+/// runs the proxy the way it runs now.
 pub fn install_args(port: Option<&str>, workspaces: &[String]) -> Vec<String> {
     let mut args = vec!["daemon".to_string(), "install".to_string()];
-    if let Some(port) = port.filter(|p| *p != DEFAULT_PORT) {
+    if let Some(port) = port {
         args.extend(["--port".to_string(), port.to_string()]);
     }
     for folder in workspaces {
@@ -197,10 +195,10 @@ pub fn install_args(port: Option<&str>, workspaces: &[String]) -> Vec<String> {
     args
 }
 
-/// `argus codex connect` arguments.
+/// `argus codex connect` arguments: Codex goes to the daemon that this app shows.
 pub fn connect_args(port: Option<&str>, force: bool) -> Vec<String> {
     let mut args = vec!["codex".to_string(), "connect".to_string()];
-    if let Some(port) = port.filter(|p| *p != DEFAULT_PORT) {
+    if let Some(port) = port {
         args.extend(["--port".to_string(), port.to_string()]);
     }
     if force {
@@ -833,6 +831,9 @@ impl SettingsView {
             let result = task.await;
             state.update(cx, |s, cx| {
                 s.daemon_busy = None;
+                if let Ok(answer) = &result {
+                    s.follow(&answer.url);
+                }
                 s.client().forget_prefix();
                 s.refresh(cx);
                 cx.notify();
@@ -1281,7 +1282,7 @@ impl SettingsView {
                 s.daemon_busy,
                 s.version(),
                 s.status.as_ref().map(|st| st.listen.clone()),
-                s.client().base().to_string(),
+                s.client().base(),
             )
         };
         let d = self.daemon.value.clone();
@@ -1507,7 +1508,7 @@ impl SettingsView {
 
     fn codex_group(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
-        let base = self.state.read(cx).client().base().to_string();
+        let base = self.state.read(cx).client().base();
         let c = self.codex.value.clone();
         let error = self.codex.error.clone();
         let unusable = cli_unusable(error.as_ref());
@@ -1978,7 +1979,7 @@ impl SettingsView {
         let (base, from_env, panel) = {
             let s = self.state.read(cx);
             (
-                s.client().base().to_string(),
+                s.client().base(),
                 std::env::var("ARGUS_DAEMON").is_ok() || std::env::var("LGE_DAEMON").is_ok(),
                 s.prefs.panel.clone(),
             )
@@ -2339,16 +2340,16 @@ mod tests {
 
     #[test]
     fn cli_arguments() {
-        assert_eq!(install_args(Some("8787"), &[]), ["daemon", "install"]);
+        assert_eq!(install_args(None, &[]), ["daemon", "install"]);
         assert_eq!(
             install_args(Some("8890"), &["/w/a".to_string()]),
             ["daemon", "install", "--port", "8890", "--workspace", "/w/a"]
         );
         assert_eq!(connect_args(None, false), ["codex", "connect"]);
-        assert_eq!(connect_args(Some("8787"), true), ["codex", "connect", "--force"]);
+        // The usual port is named, too: the CLI could know another one from an earlier start.
         assert_eq!(
-            connect_args(Some("8894"), false),
-            ["codex", "connect", "--port", "8894"]
+            connect_args(Some("8787"), true),
+            ["codex", "connect", "--port", "8787", "--force"]
         );
     }
 

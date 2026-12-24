@@ -487,6 +487,8 @@ enum ProjectsFetch {
 /// App-wide state. One instance, created in `main` and shared with every view.
 pub struct AppState {
     client: Arc<Client>,
+    /// The user has set the daemon's address: the app looks nowhere else.
+    address_is_set: bool,
     /// Answer of `/health` from the last negotiation.
     pub health: Option<Health>,
     /// Last good `status`, typed.
@@ -524,6 +526,8 @@ pub struct AppState {
     projects_hash: u64,
     projects_checked: Option<Instant>,
     polls: u64,
+    /// Status polls without an answer since the last one with it.
+    failed_polls: u32,
     status_kick: mpsc::UnboundedSender<()>,
     projects_kick: mpsc::UnboundedSender<()>,
     _status_poll: Task<()>,
@@ -539,11 +543,12 @@ impl AppState {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let prefs_path = Prefs::path();
         let prefs = prefs_path.as_deref().map(Prefs::load_from).unwrap_or_default();
-        let wanted = std::env::var("ARGUS_DAEMON")
+        let set = std::env::var("ARGUS_DAEMON")
             .ok()
             .or_else(|| std::env::var("LGE_DAEMON").ok())
-            .or_else(|| prefs.daemon_url.clone())
-            .unwrap_or_else(|| api::DEFAULT_DAEMON.to_string());
+            .or_else(|| prefs.daemon_url.clone());
+        let address_is_set = set.is_some();
+        let wanted = set.unwrap_or_else(|| api::DEFAULT_DAEMON.to_string());
         let client = match Client::new(&wanted) {
             Ok(client) => client,
             Err(error) => {
@@ -576,6 +581,7 @@ impl AppState {
         let (projects_kick, projects_rx) = mpsc::unbounded();
         Self {
             client: Arc::new(client),
+            address_is_set,
             health: None,
             status: None,
             status_json: None,
@@ -601,6 +607,7 @@ impl AppState {
             projects_hash: 0,
             projects_checked: None,
             polls: 0,
+            failed_polls: 0,
             status_kick,
             projects_kick,
             _status_poll: Self::spawn_status_poll(status_rx, cx),
@@ -715,6 +722,40 @@ impl AppState {
         let _ = self.projects_kick.unbounded_send(());
         self.refreshes += 1;
         cx.notify();
+    }
+
+    /// The daemon's address when the user has set it.
+    pub fn set_address(&self) -> Option<String> {
+        self.address_is_set.then(|| self.client.base())
+    }
+
+    /// Goes on at the address the engine says it has, unless the user has set one. True when that is
+    /// another one than before.
+    pub fn follow(&mut self, url: &str) -> bool {
+        let moved = !self.address_is_set && self.client.move_to(url);
+        if moved {
+            info!("the engine is at {}", self.client.base());
+        }
+        moved
+    }
+
+    /// Asks the engine where it is: an install that found it on another port left it there.
+    fn look_for_engine(&self, cx: &mut Context<Self>) {
+        if self.address_is_set {
+            return;
+        }
+        let status = cli::spawn::<cli::DaemonStatus>(cx, self.cli_path(), vec!["daemon".into(), "status".into()]);
+        cx.spawn(async move |this, cx| {
+            if let Ok(status) = status.await {
+                this.update(cx, |s, cx| {
+                    if s.follow(&status.url) {
+                        s.refresh(cx);
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     /// Shows a message in the global status line. Ok and dim messages fade after a few seconds.
@@ -1002,6 +1043,7 @@ impl AppState {
                 state.daemon_busy = None;
                 match result {
                     Ok(answer) => {
+                        state.follow(&answer.url);
                         let text = answer.message.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| {
                             if answer.running {
                                 "Argus is running.".into()
@@ -1111,6 +1153,10 @@ impl AppState {
                 } else {
                     debug!("status poll #{poll} failed in {ms} ms: {error:?}");
                 }
+                self.failed_polls += 1;
+                if asks_where(self.failed_polls) {
+                    self.look_for_engine(cx);
+                }
                 self.connection = Connection::Down;
                 self.status_error = Some(text);
                 // Parse the next answer even if it looks the same: a restarted daemon has a new
@@ -1135,6 +1181,7 @@ impl AppState {
         }
         self.connection = Connection::Up;
         self.status_error = None;
+        self.failed_polls = 0;
     }
 
     fn summary(&self) -> (String, usize) {
@@ -1331,6 +1378,12 @@ pub fn content_hash(bytes: &[u8]) -> u64 {
     hasher.finish().max(1)
 }
 
+/// Whether to ask the engine where it is after so many polls without an answer. The second time, as
+/// one that moves to another port names the old one until it has started there; then once a minute.
+fn asks_where(failed_polls: u32) -> bool {
+    failed_polls <= 2 || failed_polls.is_multiple_of(20)
+}
+
 /// Sidebar and panel order of projects: present folders first, then most recent activity, then name.
 fn sort_projects(list: &mut [&Project]) {
     list.sort_by(|a, b| {
@@ -1388,6 +1441,25 @@ mod tests {
             SettingsPage::to_open(Some(SettingsPage::Review), updates),
             SettingsPage::Review
         );
+    }
+
+    #[test]
+    fn all_who_share_the_client_go_where_the_engine_is() {
+        let client = Arc::new(Client::new(api::DEFAULT_DAEMON).unwrap());
+        let of_a_page = client.clone();
+        assert!(!client.move_to(api::DEFAULT_DAEMON));
+        for unsaid in ["", "http://example.com:8787"] {
+            assert!(!client.move_to(unsaid), "{unsaid}");
+        }
+        assert_eq!(of_a_page.base(), api::DEFAULT_DAEMON);
+        assert!(client.move_to("http://127.0.0.1:8788/"));
+        assert_eq!(of_a_page.base(), "http://127.0.0.1:8788");
+    }
+
+    #[test]
+    fn the_engine_is_asked_where_it_is_more_than_once() {
+        let asked: Vec<u32> = (1..=60).filter(|n| asks_where(*n)).collect();
+        assert_eq!(asked, [1, 2, 20, 40, 60]);
     }
 
     #[test]

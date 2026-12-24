@@ -14,24 +14,28 @@
 //!   does not end), else stop and start.
 //! - **install**: writes the LaunchAgent (`RunAtLoad`, `KeepAlive`, absolute paths only:
 //!   launchd expands neither `~` nor variables) and loads it; the agent of an install from
-//!   before the rename (`dev.lge.daemon`) is booted out and deleted first.
+//!   before the rename (`dev.lge.daemon`) is booted out first, and deleted once this one is written.
 //! - **uninstall**: boots the job out and deletes the LaunchAgent; a daemon that was running
 //!   goes on running in the background until logout, so Codex keeps its proxy.
 //!
 //! The log is `serve.log` in the data folder (`~/.argus`, or `~/.lge` until `argus serve`
-//! moved it: nothing is written into `~/.argus` before that, or the move would be refused).
+//! moved it: nothing is written into `~/.argus` before that, or the move would be refused). It
+//! also says on which port the daemon started last, which is where these commands look for it.
 
 use super::host::{write_atomic, Host, Output, System, LAUNCHCTL, LSOF, PS};
 use super::{finish, Failure, Outcome};
 use argus_core::names::{self, APP_BUNDLE_ID, LAUNCHD_LABEL, LEGACY_LAUNCHD_LABEL};
 use serde::Serialize;
 use serde_json::Value;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The daemon's port when nothing else says.
 pub const DEFAULT_PORT: u16 = 8787;
+/// What `argus serve`, and `lge serve` before it, logs at every start, right before its address.
+pub const STARTED_AT: &str = "proxy and page on http://";
 const POLL: Duration = Duration::from_millis(250);
 /// How long a started daemon may take to answer (it may move `~/.lge` and open its databases first).
 const START_WAIT: Duration = Duration::from_secs(30);
@@ -44,7 +48,8 @@ pub struct DaemonArgs {
     /// Print one JSON object on stdout (for the desktop app and scripts).
     #[arg(long, global = true)]
     pub json: bool,
-    /// The daemon's port. Default: the port of ARGUS_DAEMON, else the installed LaunchAgent's, else 8787.
+    /// The daemon's port. Default: the port of ARGUS_DAEMON, else the installed LaunchAgent's, else
+    /// that of its last start, else 8787.
     #[arg(long, global = true)]
     pub port: Option<u16>,
 }
@@ -125,13 +130,31 @@ impl Places {
     }
 
     /// The arguments after `serve` in the installed LaunchAgent (or the old one).
-    fn installed_serve_args(&self) -> Option<Vec<String>> {
+    pub fn installed_serve_args(&self) -> Option<Vec<String>> {
         [self.plist(), self.legacy_plist()].iter().find_map(|plist| {
             let args = program_arguments(&std::fs::read_to_string(plist).ok()?)?;
             let serve = args.iter().position(|a| a == "serve")?;
             Some(args[serve + 1..].to_vec())
         })
     }
+
+    /// The port of the last start, by the log. A daemon that was started without a LaunchAgent and
+    /// does not run now left no other trace of it.
+    fn last_port(&self) -> Option<u16> {
+        BufReader::new(File::open(self.log()).ok()?)
+            .split(b'\n')
+            .map_while(Result::ok)
+            .filter_map(|line| started_port(&String::from_utf8_lossy(&line)))
+            .last()
+    }
+}
+
+/// The port in the line that `argus serve` or `lge serve` logs when it starts.
+fn started_port(line: &str) -> Option<u16> {
+    let (name, rest) = line.split_once(": ")?;
+    let ours = [names::BIN, names::LEGACY_BIN].contains(&name);
+    let address = rest.strip_prefix(STARTED_AT).filter(|_| ours)?;
+    address.split_whitespace().next()?.rsplit_once(':')?.1.parse().ok()
 }
 
 /// The daemon's address.
@@ -149,9 +172,8 @@ impl Target {
         }
     }
 
-    /// `--port`, else the address in ARGUS_DAEMON, else the installed LaunchAgent's `--port`,
-    /// else 8787.
-    pub fn resolve(port: Option<u16>, env: Option<&str>, installed: Option<u16>) -> Target {
+    /// `--port`, else the address in ARGUS_DAEMON, else the port the daemon is `known` by, else 8787.
+    pub fn resolve(port: Option<u16>, env: Option<&str>, known: impl FnOnce() -> Option<u16>) -> Target {
         if let Some(port) = port {
             return Target::local(port);
         }
@@ -162,7 +184,7 @@ impl Target {
                 url,
             };
         }
-        Target::local(installed.unwrap_or(DEFAULT_PORT))
+        Target::local(known().unwrap_or(DEFAULT_PORT))
     }
 }
 
@@ -233,10 +255,23 @@ fn strings(words: &[&str]) -> Vec<String> {
 }
 
 impl<'a> Daemon<'a> {
-    /// The address comes from `port`, else `env` (ARGUS_DAEMON), else the installed LaunchAgent.
+    /// The address comes from `port`, else `env` (ARGUS_DAEMON), else the installed LaunchAgent, else
+    /// the daemon's last start.
     pub fn new(host: &'a dyn Host, places: Places, port: Option<u16>, env: Option<&str>) -> Daemon<'a> {
-        let installed = places.installed_serve_args().and_then(|args| port_in(&args));
-        let target = Target::resolve(port, env, installed);
+        let runs_on = |port| {
+            let daemon = Daemon {
+                host,
+                places: places.clone(),
+                target: Target::local(port),
+            };
+            daemon.runs_here()
+        };
+        // One that was started in a terminal is not in the log. It has the usual port, mostly.
+        let is_last = |port: &u16| *port == DEFAULT_PORT || runs_on(*port) || !runs_on(DEFAULT_PORT);
+        let target = Target::resolve(port, env, || {
+            let installed = places.installed_serve_args().and_then(|args| port_in(&args));
+            installed.or_else(|| places.last_port().filter(is_last))
+        });
         Daemon { host, places, target }
     }
 
@@ -291,6 +326,29 @@ impl<'a> Daemon<'a> {
             }
         }
         (ours, others)
+    }
+
+    /// Whether the daemon of this home folder listens on the port: it has the data open. One without
+    /// it belongs to another home folder.
+    pub fn runs_here(&self) -> bool {
+        let records = path_text(&self.places.data.join("usage.lbug"));
+        self.port_owners().0.iter().any(|pid| {
+            let args = ["-t", "-a", "-p", &pid.to_string(), &records];
+            self.host.run(LSOF, &strings(&args), None).ok()
+        })
+    }
+
+    /// The failure that names a program on the port that is not ours, when there is one.
+    pub fn port_taken(&self) -> Option<Failure> {
+        self.port_owners().1.first().map(|other| self.taken_by(other))
+    }
+
+    fn taken_by(&self, (pid, command): &(u32, String)) -> Failure {
+        Failure::new(format!(
+            "port {} is in use by another program (pid {pid}: {command}); quit it and try again, or use another port \
+             with --port",
+            self.target.port
+        ))
     }
 
     /// The arguments after `serve` of the daemon listening on the port, if it is one of ours.
@@ -453,15 +511,7 @@ impl<'a> Daemon<'a> {
         let before = self.status();
         let mut booted = 0;
         for label in [LAUNCHD_LABEL, LEGACY_LAUNCHD_LABEL] {
-            if self.job(label).is_some() {
-                let out = self.launchctl(&["bootout", &self.service(label)]);
-                if !out.ok() && self.job(label).is_some() {
-                    return Err(
-                        Failure::new(format!("launchctl could not stop {label}: {}", out.why())).with_state(&before)
-                    );
-                }
-                booted += 1;
-            }
+            booted += usize::from(self.boot_out(label).map_err(|f| f.with_state(&before))?);
         }
         let (terminated, others) = self.stop_unmanaged(&before)?;
         let mut message = if booted + terminated == 0 {
@@ -526,30 +576,40 @@ impl<'a> Daemon<'a> {
         Ok(started.with_message(format!("Argus restarted in the background at {}", self.target.url)))
     }
 
-    /// Boot out and delete the LaunchAgent of an install from before the rename.
-    fn remove_legacy_agent(&self) -> Outcome<Option<String>> {
+    /// Take a job out of launchd, and whether it was there. It can still end after launchctl has
+    /// answered, "Operation now in progress" at times, and launchd takes no new one in its place till then.
+    fn boot_out(&self, label: &str) -> Outcome<bool> {
+        if self.job(label).is_none() {
+            return Ok(false);
+        }
+        let out = self.launchctl(&["bootout", &self.service(label)]);
+        if self.wait_for(STOP_WAIT, |d| d.job(label).is_none()) {
+            return Ok(true);
+        }
+        let why = if out.ok() { "it did not end".into() } else { out.why() };
+        Err(Failure::new(format!("launchctl could not stop {label}: {why}")))
+    }
+
+    /// Delete the file of the LaunchAgent of an install from before the rename, and say so.
+    fn delete_legacy_agent(&self) -> Outcome<Option<String>> {
         let plist = self.places.legacy_plist();
-        let loaded = self.job(LEGACY_LAUNCHD_LABEL).is_some();
-        if !loaded && !plist.exists() {
+        if !plist.exists() {
             return Ok(None);
         }
-        if loaded {
-            let out = self.launchctl(&["bootout", &self.service(LEGACY_LAUNCHD_LABEL)]);
-            if !out.ok() && self.job(LEGACY_LAUNCHD_LABEL).is_some() {
-                return Err(Failure::new(format!(
-                    "launchctl could not stop the old {LEGACY_LAUNCHD_LABEL}: {}",
-                    out.why()
-                )));
-            }
-        }
-        if plist.exists() {
-            std::fs::remove_file(&plist)
-                .map_err(|e| Failure::new(format!("cannot delete {}: {e}", plist.display())))?;
-        }
+        std::fs::remove_file(&plist).map_err(|e| Failure::new(format!("cannot delete {}: {e}", plist.display())))?;
         Ok(Some(format!("removed the old LaunchAgent {LEGACY_LAUNCHD_LABEL}")))
     }
 
+    /// Start at login, and now. Without `workspaces` it keeps the ones it has.
     pub fn install(&self, workspaces: &[String]) -> Outcome<DaemonStatus> {
+        if workspaces.is_empty() {
+            return self.install_for(&self.current_workspaces());
+        }
+        self.install_for(workspaces)
+    }
+
+    /// The same for these folders; none allows any.
+    fn install_for(&self, workspaces: &[String]) -> Outcome<DaemonStatus> {
         let before = self.status();
         if !cfg!(target_os = "macos") {
             return Err(Failure::new(
@@ -557,39 +617,21 @@ impl<'a> Daemon<'a> {
             )
             .with_state(&before));
         }
-        let keep = if workspaces.is_empty() {
-            self.current_workspaces()
-        } else {
-            workspaces.to_vec()
-        };
-        let mut notes = Vec::new();
-        if let Some(note) = self.remove_legacy_agent().map_err(|f| f.with_state(&before))? {
-            notes.push(note);
-        }
-        // launchd reads the file when the job is loaded: unload the old one first.
-        if self.job(LAUNCHD_LABEL).is_some() {
-            let out = self.launchctl(&["bootout", &self.service(LAUNCHD_LABEL)]);
-            if !out.ok() && self.job(LAUNCHD_LABEL).is_some() {
-                return Err(
-                    Failure::new(format!("launchctl could not unload {LAUNCHD_LABEL}: {}", out.why()))
-                        .with_state(&before),
-                );
-            }
+        // The old agent's file stays until the new one is there: it is what starts Argus at login,
+        // and what knows the port and the folders, when this fails.
+        // launchd reads the file when the job is loaded: unload the one of an earlier install, too.
+        for label in [LEGACY_LAUNCHD_LABEL, LAUNCHD_LABEL] {
+            self.boot_out(label).map_err(|f| f.with_state(&before))?;
         }
         // A daemon started without launchd holds the port.
         let (_, others) = self.stop_unmanaged(&before)?;
-        if let Some((pid, command)) = others.first() {
-            return Err(Failure::new(format!(
-                "port {} is in use by another program (pid {pid}: {command}); quit it and try again, or use another \
-                 port with --port",
-                self.target.port
-            ))
-            .with_state(&self.status()));
+        if let Some(other) = others.first() {
+            return Err(self.taken_by(other).with_state(&self.status()));
         }
         let plist = self.places.plist();
         let log = self.places.log();
         let mut args = vec![path_text(&self.places.binary)];
-        args.extend(serve_command(self.target.port, &keep));
+        args.extend(serve_command(self.target.port, workspaces));
         let xml = plist_xml(LAUNCHD_LABEL, &args, &self.places.home, &log);
         let made = log
             .parent()
@@ -598,6 +640,8 @@ impl<'a> Daemon<'a> {
         if let Err(e) = made {
             return Err(Failure::new(format!("cannot write {}: {e}", plist.display())).with_state(&before));
         }
+        let mut notes = vec![format!("Argus starts at login now ({LAUNCHD_LABEL})")];
+        notes.extend(self.delete_legacy_agent().map_err(|f| f.with_state(&before))?);
         let out = self.launchctl(&["bootstrap", &self.domain(), &path_text(&plist)]);
         if !out.ok() {
             return Err(Failure::new(format!(
@@ -607,23 +651,28 @@ impl<'a> Daemon<'a> {
             ))
             .with_state(&self.status()));
         }
-        notes.insert(0, format!("Argus starts at login now ({LAUNCHD_LABEL})"));
         self.until_running(|d| d.answers(), notes.join("; "))
+    }
+
+    /// Start at login with exactly these folders; when launchd does not load it, it runs in the
+    /// background until logout.
+    pub fn install_or_run(&self, workspaces: &[String]) -> Outcome<DaemonStatus> {
+        self.install_for(workspaces).or_else(|failed| {
+            if self.job(LAUNCHD_LABEL).is_some() || self.runs_here() || self.spawn(workspaces).is_err() {
+                return Err(failed);
+            }
+            self.until_running(
+                |d| d.answers(),
+                format!("Argus started in the background at {}", self.target.url),
+            )
+        })
     }
 
     pub fn uninstall(&self) -> Outcome<DaemonStatus> {
         let before = self.status();
         let mut notes = Vec::new();
         let was_running = before.running;
-        if self.job(LAUNCHD_LABEL).is_some() {
-            let out = self.launchctl(&["bootout", &self.service(LAUNCHD_LABEL)]);
-            if !out.ok() && self.job(LAUNCHD_LABEL).is_some() {
-                return Err(
-                    Failure::new(format!("launchctl could not unload {LAUNCHD_LABEL}: {}", out.why()))
-                        .with_state(&before),
-                );
-            }
-        }
+        self.boot_out(LAUNCHD_LABEL).map_err(|f| f.with_state(&before))?;
         let plist = self.places.plist();
         let args = self.places.installed_serve_args();
         if plist.exists() {
@@ -633,9 +682,8 @@ impl<'a> Daemon<'a> {
                 "removed the LaunchAgent {LAUNCHD_LABEL}: Argus no longer starts at login"
             ));
         }
-        if let Some(note) = self.remove_legacy_agent().map_err(|f| f.with_state(&before))? {
-            notes.push(note);
-        }
+        self.boot_out(LEGACY_LAUNCHD_LABEL).map_err(|f| f.with_state(&before))?;
+        notes.extend(self.delete_legacy_agent().map_err(|f| f.with_state(&before))?);
         if notes.is_empty() {
             notes.push("the LaunchAgent was not installed".to_string());
         }
@@ -695,7 +743,7 @@ pub fn serve_command(port: u16, workspaces: &[String]) -> Vec<String> {
 
 /// Whether a word of a command line is our program: `argus` or `lge`, by any path, or a
 /// copy named after a version (`lge-0.0.1`).
-fn is_our_program(word: &str) -> bool {
+pub fn is_our_program(word: &str) -> bool {
     let name = Path::new(word).file_name().and_then(|n| n.to_str()).unwrap_or_default();
     [names::BIN, names::LEGACY_BIN].iter().any(|bin| {
         name == *bin
@@ -707,13 +755,23 @@ fn is_our_program(word: &str) -> bool {
 }
 
 /// The arguments after `serve` when `command` (as `ps` prints it) runs `argus serve` or
-/// `lge serve`; `None` for anything else. Words are split at spaces, so a path with spaces
-/// in the arguments comes back cut.
+/// `lge serve`; `None` for anything else. `ps` puts a space between the arguments and shows none
+/// in them: a value, such as a folder's path, goes on until the next option.
 pub fn serve_args(command: &str) -> Option<Vec<String>> {
-    let words: Vec<&str> = command.split_whitespace().collect();
+    let words: Vec<&str> = command.trim().split(' ').collect();
     let program = words.iter().position(|w| is_our_program(w))?;
     let serve = program + 1 + words[program + 1..].iter().position(|w| *w == "serve")?;
-    Some(words[serve + 1..].iter().map(|w| w.to_string()).collect())
+    let mut args: Vec<String> = Vec::new();
+    for word in &words[serve + 1..] {
+        match args.last_mut() {
+            Some(value) if !value.starts_with("--") && !word.starts_with("--") => {
+                value.push(' ');
+                value.push_str(word);
+            }
+            _ => args.push(word.to_string()),
+        }
+    }
+    Some(args)
 }
 
 /// The `--workspace` values in `serve` arguments.
@@ -863,7 +921,7 @@ pub fn render_status(s: &DaemonStatus) -> String {
 }
 
 /// The `--workspace` folders as absolute paths.
-fn absolute(dirs: &[PathBuf]) -> Vec<String> {
+pub fn absolute(dirs: &[PathBuf]) -> Vec<String> {
     let cwd = std::env::current_dir().unwrap_or_default();
     dirs.iter()
         .map(|d| path_text(&d.canonicalize().unwrap_or_else(|_| cwd.join(d))))
@@ -925,20 +983,78 @@ mod tests {
     #[test]
     fn the_target_comes_from_the_flag_then_the_environment_then_the_agent() {
         assert_eq!(
-            Target::resolve(Some(9000), Some("http://127.0.0.1:8888"), Some(8789)),
+            Target::resolve(Some(9000), Some("http://127.0.0.1:8888"), || Some(8789)),
             Target::local(9000)
         );
         assert_eq!(
-            Target::resolve(None, Some("http://localhost:8888/"), Some(8789)),
+            Target::resolve(None, Some("http://localhost:8888/"), || Some(8789)),
             Target {
                 port: 8888,
                 url: "http://localhost:8888".into()
             }
         );
-        assert_eq!(Target::resolve(None, Some(" "), Some(8789)), Target::local(8789));
-        assert_eq!(Target::resolve(None, None, None), Target::local(8787));
+        assert_eq!(Target::resolve(None, Some(" "), || Some(8789)), Target::local(8789));
+        assert_eq!(Target::resolve(None, None, || None), Target::local(8787));
         assert_eq!(port_of_url("http://[::1]:8790/x"), Some(8790));
         assert_eq!(port_of_url("http://127.0.0.1"), None);
+    }
+
+    #[test]
+    fn without_an_agent_the_last_start_names_the_port() {
+        let home = tempfile::tempdir().unwrap();
+        let host = FakeHost::new();
+        let port = |port, env| Daemon::new(&host, places(home.path()), port, env).target.port;
+        assert_eq!(port(None, None), 8787, "there is no log yet");
+        // An install from before the rename, whose data has not moved.
+        std::fs::create_dir_all(home.path().join(".lge")).unwrap();
+        let mut log = b"lge: proxy and page on http://127.0.0.1:8788  (data in /u/.lge)\n".to_vec();
+        log.extend(b"lge: point Codex at it: add  openai_base_url = \"http://127.0.0.1:1/v1\"\n\xff\n");
+        std::fs::write(home.path().join(".lge/serve.log"), &log).unwrap();
+        assert_eq!(port(None, None), 8788);
+        assert_eq!(port(None, Some("http://127.0.0.1:8888")), 8888);
+        assert_eq!(port(Some(9000), None), 9000);
+        log.extend(b"argus: proxy and page on http://127.0.0.1:8790  (data in /u/.argus)\n");
+        log.extend(b"codex: proxy and page on http://127.0.0.1:2\nproxy and page on http://127.0.0.1:3\n");
+        log.extend(b"argus: POST /v1/responses: proxy and page on http://127.0.0.1:4\nargus: proxy and pa");
+        std::fs::write(home.path().join(".lge/serve.log"), &log).unwrap();
+        assert_eq!(port(None, None), 8790);
+        let p = places(home.path());
+        std::fs::create_dir_all(p.plist().parent().unwrap()).unwrap();
+        let args = strings(&["/x/argus", "serve", "--port", "8791"]);
+        std::fs::write(p.plist(), plist_xml(LAUNCHD_LABEL, &args, home.path(), &p.log())).unwrap();
+        assert_eq!(port(None, None), 8791, "launchd starts it there");
+    }
+
+    #[test]
+    fn one_that_was_started_in_a_terminal_is_found_on_the_usual_port() {
+        let home = tempfile::tempdir().unwrap();
+        let log = places(home.path()).log();
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &log,
+            "argus: proxy and page on http://127.0.0.1:8788  (data in /u/.argus)\n",
+        )
+        .unwrap();
+        for (runs_on, command, has_the_data, port) in [
+            (vec![8787], "/x/argus serve", true, 8787),
+            // That of another home folder.
+            (vec![8787], "/x/argus serve", false, 8788),
+            (vec![8787], "/x/headroom proxy", false, 8788),
+            (vec![8787, 8788], "/x/argus serve", true, 8788),
+            (vec![], "", false, 8788),
+        ] {
+            let host = FakeHost::new();
+            if has_the_data {
+                host.answer("lsof -t", vec![Output::new(0, "10\n", "")]);
+            }
+            for port in &runs_on {
+                let question = format!("lsof -nP -t -iTCP:{port} -sTCP:LISTEN");
+                host.answer(&question, vec![Output::new(0, "10\n", "")]);
+            }
+            host.answer("ps", vec![Output::new(0, command, "")]);
+            let daemon = Daemon::new(&host, places(home.path()), None, None);
+            assert_eq!(daemon.target.port, port, "{runs_on:?} {command}");
+        }
     }
 
     #[test]
@@ -946,6 +1062,17 @@ mod tests {
         assert_eq!(
             serve_args("/Users/me/.local/bin/argus serve --port 8787 --workspace /w"),
             Some(strings(&["--port", "8787", "--workspace", "/w"]))
+        );
+        assert_eq!(
+            serve_args("/home/me/.local/bin/lge serve --workspace /My  Projects/kü x --port 8787 --workspace /y\n"),
+            Some(strings(&[
+                "--workspace",
+                "/My  Projects/kü x",
+                "--port",
+                "8787",
+                "--workspace",
+                "/y"
+            ]))
         );
         assert_eq!(serve_args("lge serve"), Some(vec![]));
         assert_eq!(serve_args("/x/target/release/argus --repo /r serve"), Some(vec![]));
@@ -1143,6 +1270,25 @@ mod tests {
     }
 
     #[test]
+    fn a_job_that_has_not_ended_yet_is_waited_for() {
+        let home = tempfile::tempdir().unwrap();
+        let slow = "Boot-out failed: 36: Operation now in progress";
+        for ends in [true, false] {
+            let host = FakeHost::new();
+            let mut answers = vec![print(Some(10)); 5];
+            answers.extend(ends.then(missing));
+            host.answer("launchctl print", answers);
+            host.answer("launchctl bootout", vec![Output::new(36, "", slow)]);
+            let stopped = Daemon::new(&host, places(home.path()), None, None).stop();
+            assert_eq!(stopped.is_ok(), ends);
+            if let Err(failure) = stopped {
+                assert!(failure.error.contains(slow), "{}", failure.error);
+            }
+            assert_eq!(host.calls_to("launchctl bootout").len(), 1);
+        }
+    }
+
+    #[test]
     fn stop_when_nothing_runs_says_so() {
         let home = tempfile::tempdir().unwrap();
         let host = FakeHost::new();
@@ -1281,6 +1427,31 @@ mod tests {
             message.contains("starts at login") && message.contains(LEGACY_LAUNCHD_LABEL),
             "{message}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_old_agent_stays_when_the_port_is_taken() {
+        let home = tempfile::tempdir().unwrap();
+        let p = places(home.path());
+        std::fs::create_dir_all(p.legacy_plist().parent().unwrap()).unwrap();
+        let args = strings(&["/u/.local/bin/lge", "serve", "--port", "8788", "--workspace", "/w"]);
+        let xml = plist_xml(LEGACY_LAUNCHD_LABEL, &args, home.path(), &p.log());
+        std::fs::write(p.legacy_plist(), &xml).unwrap();
+        let host = FakeHost::new();
+        host.answer("launchctl print", vec![missing()]);
+        host.healths(vec![None]);
+        host.answer("lsof", vec![Output::new(0, "10\n", "")]);
+        host.answer("ps", vec![Output::new(0, "/x/other\n", "")]);
+        let d = Daemon::new(&host, p.clone(), None, None);
+        let failure = d.install(&[]).unwrap_err();
+        assert!(
+            failure.error.contains("port 8788 is in use by another program"),
+            "{}",
+            failure.error
+        );
+        assert_eq!(std::fs::read_to_string(p.legacy_plist()).unwrap(), xml);
+        assert!(!p.plist().exists());
     }
 
     #[test]

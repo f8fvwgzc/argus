@@ -91,6 +91,8 @@ pub trait Host {
     /// Where a program the user installed is, looked up on PATH and in the usual folders.
     fn find_program(&self, name: &str) -> Option<PathBuf>;
     fn sleep(&self, duration: Duration);
+    /// From here on Ctrl-C and a closed terminal window do not end this program.
+    fn hold_signals(&self);
 }
 
 /// The real machine.
@@ -117,6 +119,11 @@ impl System {
         let mut command = Command::new(&program);
         if program.is_absolute() {
             command.env("PATH", argus_core::programs::path_for(&program));
+        }
+        // Without such a locale, which an app opened from Finder does not have, `ps` writes a
+        // folder like `Büro` in a form that names no folder.
+        if program == Path::new(PS) {
+            command.env("LC_ALL", "en_US.UTF-8");
         }
         command.args(args).stdin(Stdio::null());
         if let Some(dir) = cwd {
@@ -235,6 +242,14 @@ impl Host for System {
 
     fn sleep(&self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+
+    fn hold_signals(&self) {
+        #[cfg(unix)]
+        for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGHUP] {
+            // A handler and not "ignore", which the daemon started later would inherit.
+            let _ = signal_hook::flag::register(signal, std::sync::Arc::default());
+        }
     }
 }
 
@@ -406,6 +421,10 @@ pub mod fake {
         }
 
         fn sleep(&self, _duration: Duration) {}
+
+        fn hold_signals(&self) {
+            self.calls.borrow_mut().push("hold signals".to_string());
+        }
     }
 }
 

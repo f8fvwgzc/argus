@@ -935,8 +935,10 @@ fn command(cli: Cli) -> Result<()> {
         }
         let daemon = argus_proxy::server::Daemon::open(cfg)?;
         let (server, addr) = argus_proxy::server::bind(&daemon)?;
+        // `argus daemon` and the desktop app find the port by this line.
         eprintln!(
-            "argus: proxy and page on http://{addr}  (data in {})",
+            "argus: {}{addr}  (data in {})",
+            control::daemon::STARTED_AT,
             daemon.cfg.data_dir.display()
         );
         eprintln!(

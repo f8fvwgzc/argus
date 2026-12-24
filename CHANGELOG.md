@@ -20,6 +20,25 @@
   both. The entry is written when Set up Argus installs the engine or the start at login is switched
   on, not by **Update now**.
 - The docs say what to do when a company's Mac refuses Argus: ask its IT.
+- **The install script takes over from what was there.** `scripts/install-macos.sh`, run again or over
+  an install from before the rename (lge), stays on the port that Codex's config names or the daemon
+  ran on last, and keeps the start at login and the `--workspace` folders of the running engine. It
+  went back to port 8787 and to any folder, and it took lge's start at login away: Codex then had no
+  model on the other port, or after the next login.
+- **An update from a checkout cannot leave Codex without a model.** The script lets the engine it built
+  do the exchange (`argus install`, as the app does): it runs once before the old one stops, it notices
+  a port that another program has before anything changes, Ctrl-C does not end it halfway, and the old
+  engine comes back when the new one does not start. In between Codex has no model for a few seconds.
+- **An engine on another port than 8787 is found.** Without `--port` and `ARGUS_DAEMON`, `argus daemon`,
+  `argus codex`, `argus install` and `argus update` go to the port of the daemon's last start, and
+  Argus.app asks for it when nothing answers on 8787. Until now they knew it only when Argus starts at
+  login.
+- `argus install` and `argus update` keep `--workspace` folders with a space or an umlaut in their name,
+  and `argus install` takes `--workspace`. The update to this version is still made by the old engine,
+  which cuts such names, and which knows only port 8787 unless Argus starts at login: in these cases
+  pull and run `scripts/install-macos.sh` instead of `argus update apply`.
+- `scripts/install-macos.sh --uninstall` says so when Codex's config still names the port of the engine
+  that is gone, and it also stops one that was started by its name in a terminal.
 
 ## v0.4.0 (2026-12-23)
 
