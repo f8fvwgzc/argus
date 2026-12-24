@@ -1,16 +1,44 @@
 # Changelog
 
-## Not released yet
+## v0.4.1 (2026-12-24)
 
-- **The release scripts can have Apple check the disk image.** Another Mac refuses Argus at first
-  ("Apple could not verify…"), because Apple has not checked it. For a member of the Apple Developer
-  Program the scripts now sign the engine, the app and the image, send the app and the image to Apple,
-  attach its answers, and check the result as macOS will. `--resume` goes on when Apple takes its time.
-  [How](docs/DESKTOP.md#sign-and-notarize-a-release). Until a release says that Apple has checked it,
-  Argus still needs **Open Anyway** once.
+Argus takes the place of an older install, one of lge too, and keeps its port and its start at login.
+Argus.app finds an engine on another port by itself.
+
+- **An engine on another port than 8787 is found.** Without `--port` and `ARGUS_DAEMON`, `argus daemon`,
+  `argus codex`, `argus install` and `argus update` go to the port of the daemon's last start, and
+  Argus.app looks there by itself when nothing answers on 8787. Until now they knew another port only
+  when Argus starts at login. An engine that somebody started in a terminal (`argus serve --port N`) is
+  not found this way: give the commands `--port N`.
+- **The install script takes over from what was there.** `scripts/install-macos.sh`, run again or over
+  an install from before the rename (lge), stays on the port that Codex's config names or the daemon
+  ran on last, and keeps the start at login, and the `--workspace` folders of an engine that runs or
+  starts at login. It went back to port 8787, let an Argus that does not start at login index any
+  folder again, and took lge's start at login away: Codex then had no model on the other port, or after
+  the next login. `--workspace /` allows any folder again.
+- The script no longer puts an older Argus over a newer one, and it keeps the program from before as
+  `argus.prev`. When Argus moves to another port and nothing answers on the old one any more,
+  `--connect-codex` points Codex to the new port without `--force`.
+- **A failed update from a checkout brings the old engine back.** The script lets the engine it built
+  do the exchange (`argus install`, as the app does): it runs once before the old one stops, it notices
+  a port that another program has before anything changes, Ctrl-C does not end it halfway, and the old
+  engine comes back when the new one does not start. In between Codex has no model: for a few seconds,
+  or for about half a minute when the new engine does not answer.
+- **Set up Argus is as careful**, because it runs the same `argus install`. The old engine now also comes
+  back when macOS does not take the start at login, and with exactly the folders it had, and one that
+  needs a moment to end is waited for.
+- `argus install` and `argus update` keep `--workspace` folders with a space or an umlaut in their name,
+  and `argus install` takes `--workspace`. The old engine still does the update to this version when you
+  choose **Update now** or run `argus update apply`. Unless Argus starts at login, it does not pass on
+  such names whole, and it looks for the engine only on port 8787. In these cases install the new app,
+  whose Set up Argus updates the engine, or run `scripts/install-macos.sh` from a pulled checkout.
+- `scripts/install-macos.sh --uninstall` says so when Codex's config still names the port of the engine
+  that is gone, and it also stops one that was started by its name in a terminal.
+- In the app, the Overview asks for its numbers again as soon as the engine is back. The pictures of the
+  year could be missing for up to five minutes.
 - **The stricter rules Apple asks for** (the hardened runtime) hold for every Argus.app now, so that
-  they are tried before a release. Search keeps its full-text index under them, and the commands that
-  `argus wrap` runs keep `DYLD_LIBRARY_PATH`.
+  they are tried before Apple checks one. Search keeps its full-text index under them, and the commands
+  that `argus wrap` runs keep `DYLD_LIBRARY_PATH`.
 - **`argus update` keeps the signature** the new engine came with. It put an anonymous one in its
   place, and a company's rule that knows Argus by its maker would no longer have fit. The update from
   0.4.0 is still made by the old engine: the app of a signed release notices that, and Set up Argus
@@ -19,26 +47,14 @@
   show Argus instead of the name of whoever signed it. macOS goes by it once a Developer ID has signed
   both. The entry is written when Set up Argus installs the engine or the start at login is switched
   on, not by **Update now**.
+- **The release scripts can have Apple check the disk image.** Another Mac refuses Argus at first
+  ("Apple could not verify…"), because Apple has not checked it. For a member of the Apple Developer
+  Program the scripts could sign everything and send the image to Apple already. Now the app gets an
+  answer of its own, the certificate is looked at before the long build, the result is checked as macOS
+  will, and `--resume` goes on when Apple takes its time. So far this was tried only with a stand-in for
+  Apple's service. [How](docs/DESKTOP.md#sign-and-notarize-a-release). Until a release says that Apple
+  has checked it, Argus still needs **Open Anyway** once.
 - The docs say what to do when a company's Mac refuses Argus: ask its IT.
-- **The install script takes over from what was there.** `scripts/install-macos.sh`, run again or over
-  an install from before the rename (lge), stays on the port that Codex's config names or the daemon
-  ran on last, and keeps the start at login and the `--workspace` folders of the running engine. It
-  went back to port 8787 and to any folder, and it took lge's start at login away: Codex then had no
-  model on the other port, or after the next login.
-- **A failed update from a checkout brings the old engine back.** The script lets the engine it built
-  do the exchange (`argus install`, as the app does): it runs once before the old one stops, it notices
-  a port that another program has before anything changes, Ctrl-C does not end it halfway, and the old
-  engine comes back when the new one does not start. In between Codex has no model for a few seconds.
-- **An engine on another port than 8787 is found.** Without `--port` and `ARGUS_DAEMON`, `argus daemon`,
-  `argus codex`, `argus install` and `argus update` go to the port of the daemon's last start, and
-  Argus.app asks for it when nothing answers on 8787. Until now they knew it only when Argus starts at
-  login.
-- `argus install` and `argus update` keep `--workspace` folders with a space or an umlaut in their name,
-  and `argus install` takes `--workspace`. The update to this version is still made by the old engine,
-  which cuts such names, and which knows only port 8787 unless Argus starts at login: in these cases
-  pull and run `scripts/install-macos.sh` instead of `argus update apply`.
-- `scripts/install-macos.sh --uninstall` says so when Codex's config still names the port of the engine
-  that is gone, and it also stops one that was started by its name in a terminal.
 
 ## v0.4.0 (2026-12-23)
 

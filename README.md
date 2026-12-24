@@ -1037,7 +1037,8 @@ deletes `~/.local/bin/argus` and the `lge` link beside it. When `hooks.json` can
 script says so; without Argus the hook does nothing. An address that Argus replaced (`--force`, for
 example a company gateway) is put back where it was. `--purge` also deletes the kept command outputs
 (`/tmp/argus-<your user number>`), which otherwise go when `/tmp` is cleaned. The programs from before
-(`argus.prev` and `lge.prev` in `~/.local/bin`) stay, to go back to. Your config from before Argus stays at
+(`argus.prev` and `lge.prev` in `~/.local/bin`) stay, to go back to. lge cannot read the graphs that
+Argus made: `scripts/install-macos.sh --help` has the steps back to lge. Your config from before Argus stays at
 `~/.codex/config.toml.before-argus` (or `config.toml.before-lge`, from an install before
 the rename). Settings that your company manages (`/etc/codex`, managed preferences) were never
 changed, so nothing there needs undoing.
