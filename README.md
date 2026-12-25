@@ -1,13 +1,16 @@
 # Argus
 
-Argus (command name `argus`) sits between your
-coding agent and the model. It builds a graph of your code and gives
-the model the code that matters for your request:
+**Argus is our own harness for coding agents, with a graph of your code in it.** It runs Codex or Claude
+Code, and they edit the files. It stands between Codex and its model and decides what the model is told: it
+adds the code that a request is about, and shortens long output. We wrote it ourselves, in Rust. The command is
+`argus`, and on a Mac there is an app.
 
 ```
 Codex (Argus's chats, CLI, app)  ──►  argus on 127.0.0.1:8787  ──►  OpenAI
                                        │
                                        ├─ code graph of your repositories (LadybugDB)
+                                       ├─ ontology: 15 kinds of links and five rules, no model
+                                       ├─ fixed rules that shorten long output
                                        ├─ long-term project memory
                                        └─ page with tokens per session
 ```
@@ -19,16 +22,77 @@ Codex (Argus's chats, CLI, app)  ──►  argus on 127.0.0.1:8787  ──►  
 - Argus, its graph and its memory run on your machine: one Rust binary, one embedded
   database. What a model needs for its work goes to the provider you chose: your request or
   issue, the conversation, code, and facts from the memory.
-- **Argus.app** (optional): a native macOS menu-bar app with chats to develop with Codex, the
-  page's numbers, every Codex project on the Mac (sessions, worktrees, branches), running
-  sessions as they work, an issue board per project that plans and works with Codex or Claude,
-  a code review agent, and start, stop, connect and update buttons. See
-  [docs/DESKTOP.md](docs/DESKTOP.md).
 
 **Install on a Mac** (Apple silicon, macOS 13.3 or later): download the `.dmg` of the
 [latest release](https://github.com/f8fvwgzc/argus/releases/latest), drag Argus to
 Applications, open it and follow "Set up Argus". Nothing else is needed, neither Homebrew nor
-Rust: [section 2](#2-install-on-macos). Product page: <https://f8fvwgzc.github.io/>.
+Rust: [section 2](#2-install-on-macos). The product page, <https://f8fvwgzc.github.io/>, lists every feature
+and says whether it is on.
+
+## Our own harness, in four parts
+
+A harness is the program around a model. It runs the model and decides what the model is told. Argus
+also works out what a change touches, and counts the tokens.
+
+**1. Running the agents.** Codex's requests pass through Argus on their way to OpenAI. Around this,
+[Argus.app](docs/DESKTOP.md) has:
+
+- [Chats](docs/DESKTOP.md#chat) to develop with Codex. You see its commands and its edits, say yes or no when it
+  asks, stop it or go on another day, then commit, push and open a pull request with a click. The Codex
+  CLI works underneath, with your login; Codex's own app is not needed for it.
+- A [board](docs/DESKTOP.md#6-board) for each project. Codex, Claude or a model over an API answers questions about an
+  issue and plans it; Codex or Claude does the work, in a git worktree of that issue. You choose which model
+  does what.
+- Every Codex session on the Mac while it works, and your projects with their worktrees and branches.
+- The Reviewer, the one agent of our own. It follows a change through the graph, and a finding must quote the
+  line it is about: when that line is not in the file, Argus refuses the finding. It needs an API key.
+
+**2. Code graph.** A parser, not a model, reads your code into a graph database: what calls what, from one
+service to the next, down to the route, the queue and the table.
+
+- When a request is about something in your code, Argus puts the places to start behind your words, with their source,
+  what uses them and the tests to run. Codex reads that before it starts to search.
+- `argus ask "who calls create_order"`, or ⌘K in the app, answers [14 kinds of question](#ask-the-code) with
+  file and line, without a model.
+- Codex, Claude Code and other programs that speak MCP can use ten tools for the graph and the memory.
+- It reads functions and calls in 36 languages, and in eight of them also routes, requests, tables and queues.
+  Each git worktree has a graph of its own.
+
+**3. Ontology.** It says which things there are, how they are linked and which rules hold for the links. The one in
+Argus has 15 kinds of links and five rules that work out new ones: a test covers what it calls, also through
+other functions; a route reaches the tables that its code reads or writes. So Argus can reason about your code
+without a model, and it says what is certain, what is a guess and what is not known.
+[docs/ONTOLOGY.md](docs/ONTOLOGY.md) has all of it.
+
+- [`argus schema`](#the-tables-of-your-database) lists the tables you have, with their columns and keys and the
+  code that reads and writes them, so that you see what is there before another one is added.
+- [`argus same`](#code-that-exists-already) finds functions that repeat another one.
+- [`argus profile`](#where-the-time-goes) ties a flame graph to your functions.
+
+**4. Token efficiency.** Fixed rules shorten what commands print, before the model reads it: of a failed test run
+with 216 tests, 106 tokens are left of 4,252, with the failed test, its place and both values.
+
+- [What Argus does with each request](#what-argus-does-with-each-request) has every rule and whether it is on.
+- [`argus codex wrap on`](#shorter-command-output-argus-codex-wrap-on) shortens one step earlier, before Codex
+  itself reads the output.
+- [Long conversations](#long-sessions) are summarized sooner, at 150,000 tokens. A limit that you set in Codex
+  still wins.
+- What was sent once goes out with the same bytes each time, so that the provider can read it from its cache.
+- The page and the app count the tokens of every session, [thinking](#thinking-tokens) included.
+
+No saving is claimed here: the page shows the real token counts of your own sessions,
+and two ways of measuring a difference are built in: `argus ab` runs your own tasks with Argus
+off and on, and a share of conversations can be held out: they go out without Argus's shortened
+outputs, packs and notes. "Does Argus save?" on the page says what your own conversations prove
+so far, with the range the answer may lie in, or that they do not prove anything yet.
+
+## What is new
+
+0.5.1 was tried out with Codex 0.180.0, the newest version, and repairs what that showed. The most important:
+an agent keeps to what its chat may do now, what you type goes out as you typed it, a question is not
+turned into an order, and the graph answers from the project that asks. 0.5.0 brought the chats with Codex,
+the earlier summary of long conversations and a rule for long outputs that no other rule knows. All of it, and
+every other version, is in [CHANGELOG.md](CHANGELOG.md).
 
 **Renamed in 0.1.0.** Argus was called lge (token-reasoner, the Local Graph Intelligence
 Engine) before. The old names still work and will until at least 0.7.0: the `lge` command (a link
@@ -38,81 +102,6 @@ folder `~/.lge` moves to `~/.argus` the first time `argus serve` (or `argus migr
 while nothing else uses it, and a link stays at `~/.lge`. Conversations started before the
 update keep their `lge:` notes and `<lge_context>` packs byte for byte, so their prompt cache
 holds. See CHANGELOG.md.
-
-No saving is claimed here: the page shows the real token counts of your own sessions,
-and two ways of measuring a difference are built in: `argus ab` runs your own tasks with Argus
-off and on, and a share of conversations can be held out: they go out without Argus's shortened
-outputs, packs and notes. "Does Argus save?" on the page says what your own conversations prove
-so far, with the range the answer may lie in, or that they do not prove anything yet.
-
-0.5.1 was tried out with Codex 0.180.0, the newest version, and repairs what that showed. The most important:
-an agent keeps to what its chat may do now, what you type goes out as you typed it, a question is not
-turned into an order, and the graph answers from the project that asks. All of it, and every other
-version, is in [CHANGELOG.md](CHANGELOG.md).
-
-What 0.5.0 added:
-
-- **Chats with Codex in Argus.app.** Give Codex work, see its commands and its edits, say yes or no
-  when it asks, send a message into work under way, stop it, go on another day, then commit, push
-  and open a pull request with a click. The Codex CLI works underneath, with your login; Codex's own app is
-  not needed for it. [What it does and what it does not](docs/DESKTOP.md#chat).
-- **Codex summarizes a long conversation sooner.** Argus has it compact at 150,000 tokens, with no
-  line in Codex's config. A limit that you set there still wins. [How](#long-sessions).
-- **Long outputs that no rule knows** are cut once, before Codex reads them the first time: the
-  start and the end stay and, as far as there is room, what failed and what is unlike the rest. The
-  whole text waits in a file.
-- **What thinking costs**: its tokens, its share of the output and of the cost, and whether what Argus
-  adds makes it more or less. [What to expect](#thinking-tokens).
-
-What 0.4.0 added:
-
-- **Shorter command output, like RTK.** `argus codex wrap on` has Argus run the commands Codex asks
-  for and hand it a short version: the tests that failed, one line per commit, a list by folder. The
-  whole output stays in a file Codex can open. [How to turn it on](#shorter-command-output-argus-codex-wrap-on).
-
-What 0.3.1 added:
-
-- **Go workspaces**: a `go.work` is read, so a call into another module of the workspace is
-  certain again. Which modules are built together is worked out as `go` does it, and where `go`
-  would refuse to build, Argus is certain of nothing there.
-- **Go follows `go` more closely also without a `go.work`**: `go.mod` files are read as `go`
-  reads them, and a package that two modules hold, a folder with a `go.mod` of its own, a
-  `replace` line that `go` would not use, a version that `go` would select differently, a
-  `go.mod` that `go` refuses, `internal` packages and packages that come with Go no longer give a
-  wrong certain link.
-
-What 0.3.0 added:
-
-- **Tables and code that exist already**: when Codex adds a table or writes a function a second
-  time, Argus works out the closest ones the project has. As installed this is only counted; with
-  "Test" or "On" in the app, Codex is told right behind the edit.
-- **Find repeated code**: `argus same` lists functions that are, word for word or nearly, one the
-  repository has already, with file and line. No model is asked.
-- **Tables and a flame graph in the app**: the databases a project's files describe, with a diagram
-  of the foreign keys, and a recorded profile as a flame graph.
-- **A graph per worktree**: a git worktree inside a checkout has a graph of its own.
-- **Go calls follow `go.mod`**, and fewer links are called certain where other code may run
-  (overloads, Kotlin's `apply`/`with`/`run`, Python decorators).
-
-What 0.2.0 added:
-
-- **Answers about your code without a model.** `argus ask "who calls create_order"`, or the ⌘K
-  panel in the app: questions of 14 fixed forms are answered from the graph, with file and line.
-  What is certain, what is a guess and what is not known stand apart.
-- **Every table of your database**, with its columns, keys and the code that reads and writes it:
-  `argus schema`. It is worked out from migrations, schema files and model classes; no database
-  is opened.
-- **More languages for endpoints, tables and queues**: Rust, Go, Java, Kotlin and C#, besides
-  Python, TypeScript and JavaScript. [docs/ONTOLOGY.md](docs/ONTOLOGY.md) says what is read, how
-  sure each link is, and what is missed.
-- **Whole routes**: the prefixes that one file gives the routers of another are followed, and the
-  routes that the folders of Next.js and SvelteKit make are found, with the requests that go to them.
-- **Calls on an object lead to the right class** where the source writes its type, in Java, Kotlin,
-  C#, Go, Python, TypeScript, JavaScript and Rust.
-- **Where the time goes**: `argus profile import` ties a recorded profile (the data behind a flame
-  graph) to your functions. What Codex would be told is only counted until you turn it on.
-- **Checked reviews**: the files, lines and names that a review mentions are looked up, and what is
-  not there is marked.
 
 ---
 
@@ -213,6 +202,8 @@ Requirements: macOS 13.3 or later on Apple silicon.
    - **Install the engine** copies `argus` to `~/.local/bin`, starts it on `127.0.0.1:8787` and
      at every login, and moves the data of an install from before the rename.
    - **Connect Codex** shows the lines it adds to `~/.codex/config.toml`, and keeps a backup.
+   - **Shorten what commands print** has Codex read a short version of what its commands print
+     ([what that is](#shorter-command-output-argus-codex-wrap-on)). You then trust Argus's hook in Codex.
    - **Connect your AI** opens the settings of the AI providers: your own Codex or Claude with the
      sign-in they have, or the OpenAI or Anthropic API with your key. Add a model and press **Make
      default** on the one that should do the work.
@@ -688,8 +679,8 @@ only while the measured code is unchanged. As installed this is only counted; se
 ### The desktop app (Argus.app)
 
 On macOS, Argus.app shows the same numbers without a browser: an eye icon in the menu bar
-opens a panel with the proxy's state (Start / Stop), the tokens kept out of requests today
-and your most active Codex projects; the main window has every tab of the page, Settings
+opens a panel with the proxy's state (Start / Stop), the tokens Argus kept out of today's sessions
+less those it added, and your most active Codex projects; the main window has every tab of the page, Settings
 (proxy, start at login, Codex connection, updates, appearance) and a **Projects** view:
 
 - every Codex project on the Mac, with a live state dot (working, waiting for you, finished);
