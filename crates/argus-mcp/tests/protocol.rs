@@ -1051,6 +1051,32 @@ fn a_call_says_which_codex_thread_it_comes_from() {
 }
 
 #[test]
+fn a_call_says_where_the_conversation_it_comes_from_works() {
+    let call = |workspaces: Value| {
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "search_symbols", "_meta": {
+            "callId": "exec-0f8b0a52-7d0e-4c62-9f5e-1c1f6a7e2b11",
+            "threadId": "thread-1",
+            "x-codex-turn-metadata": { "turn_id": "t1", "workspaces": workspaces },
+        } } })
+    };
+    let one = call(json!({ "/work/shop": { "has_changes": true } }));
+    assert_eq!(argus_mcp::workspace(&one), Some("/work/shop"));
+    // Also from a script, whose answer nobody can point to.
+    assert_eq!(
+        (argus_mcp::asking_thread(&one), argus_mcp::thread(&one)),
+        (Some("thread-1"), None)
+    );
+    // None, or which of them nobody can tell.
+    for workspaces in [json!({}), json!({ "/work/shop": {}, "/work/billing": {} }), Value::Null] {
+        assert_eq!(argus_mcp::workspace(&call(workspaces.clone())), None, "{workspaces}");
+    }
+    assert_eq!(
+        argus_mcp::workspace(&json!({ "method": "tools/call", "params": {} })),
+        None
+    );
+}
+
+#[test]
 fn the_list_of_files_is_not_read_from_disk_for_every_call() {
     let (_dir, mut server) = server();
     let root = server.root().to_path_buf();

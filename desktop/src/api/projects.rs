@@ -215,7 +215,7 @@ wire! {
         pub at: i64,
         pub turn: i64,
         /// `turn_start | user | assistant | reasoning | plan | exec | patch | mcp | web_search |
-        /// compaction | token | error | turn_end`.
+        /// compaction | token | error | turn_end | note`; a note is what Argus says of the session.
         pub kind: String,
         pub title: String,
         pub detail: Option<String>,

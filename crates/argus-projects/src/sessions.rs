@@ -2,13 +2,14 @@
 //! and `archived_sessions/`, read once and then only where it grew. Keyed by
 //! the thread id of each file's `session_meta` line, never by the file name: a
 //! file moves when Codex compresses it (`.jsonl` -> `.jsonl.zst`) or archives
-//! it, and a reverted thread's file name carries a second id.
+//! it, and a thread in which an earlier message was edited goes on in another
+//! file, whose name carries a second id.
 
 use crate::lock::writer_locked;
 use crate::rollout::{feed, End, Summary};
 use crate::util::mtime_ms;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,10 +22,36 @@ const RUNNING_IDLE_MS: i64 = 120_000;
 /// An open turn idle this long with no writer is stalled.
 const STALLED_IDLE_MS: i64 = 600_000;
 
+/// Who started a session, by the `originator` and `source` Codex wrote into it: `argus`,
+/// `desktop`, `cli`, `exec`, `ide` or `other`. The program's own name goes first: Codex's
+/// server writes the source `vscode` for every client, and a session typed in a terminal
+/// runs in such a server too.
+pub fn client_of(originator: &str, source: &str) -> &'static str {
+    let name = originator.to_ascii_lowercase();
+    let is_named = |names: &[&str]| names.iter().any(|known| name.contains(known));
+    if name.starts_with("argus") {
+        "argus"
+    } else if is_named(&["desktop"]) {
+        "desktop"
+    } else if is_named(&["vscode", "jetbrains", "xcode", "cursor", "ide"]) {
+        "ide"
+    } else if source == "exec" || is_named(&["exec"]) {
+        "exec"
+    } else if source == "cli" || is_named(&["cli", "tui"]) {
+        "cli"
+    } else if source == "vscode" {
+        "ide"
+    } else {
+        "other"
+    }
+}
+
 /// One session as the scan last read it.
 #[derive(Debug, Clone)]
 pub(crate) struct Session {
     pub path: PathBuf,
+    /// The files of the thread before that one, oldest first.
+    pub earlier: Vec<PathBuf>,
     pub archived: bool,
     pub mtime_ms: i64,
     pub summary: Arc<Summary>,
@@ -35,6 +62,41 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn id(&self) -> &str {
         &self.summary.id
+    }
+
+    /// The second id in the file's name; empty for the first file of a thread.
+    fn part(&self) -> &str {
+        let name = self.path.file_name().and_then(|name| name.to_str());
+        name.and_then(argus_usage::rollout_part).unwrap_or("")
+    }
+
+    fn is_newer(&self, other: &Session) -> bool {
+        (self.activity_ms(), self.archived) > (other.activity_ms(), other.archived)
+    }
+
+    /// The files of one thread as one session: the most recently active one, with those that
+    /// Codex left behind when an earlier message was edited.
+    fn of_thread(mut files: Vec<Session>) -> Option<Session> {
+        if files.len() < 2 {
+            return files.pop();
+        }
+        let mut parts: BTreeMap<String, Session> = BTreeMap::new();
+        for file in files {
+            let part = file.part().to_string();
+            if parts.get(&part).is_none_or(|known| file.is_newer(known)) {
+                parts.insert(part, file);
+            }
+        }
+        let newest = parts.values().reduce(|a, b| if b.is_newer(a) { b } else { a })?;
+        let newest = newest.part().to_string();
+        let mut session = parts.remove(&newest)?;
+        let mut whole = Summary::clone(&session.summary);
+        for earlier in parts.values().rev() {
+            whole.add_earlier(&earlier.summary);
+        }
+        session.earlier = parts.into_values().map(|file| file.path).collect();
+        session.summary = Arc::new(whole);
+        Some(session)
     }
 
     /// Unix milliseconds of the newest line, else of the file's last change.
@@ -60,25 +122,9 @@ impl Session {
             .unwrap_or_default()
     }
 
-    /// `argus`, `desktop`, `cli`, `exec`, `ide` or `other`, from `originator` and `source`.
+    /// Who started it, see [`client_of`].
     pub(crate) fn client(&self) -> &'static str {
-        let o = self.summary.originator.to_ascii_lowercase();
-        let src = self.summary.source.as_str();
-        // First: a chat of Argus runs in `codex app-server`, which writes the
-        // source `vscode` for everybody.
-        if o.starts_with("argus") {
-            "argus"
-        } else if o.contains("desktop") {
-            "desktop"
-        } else if src == "vscode" || o.contains("vscode") || o.contains("jetbrains") || o.contains("ide") {
-            "ide"
-        } else if src == "exec" || o == "codex_exec" {
-            "exec"
-        } else if src == "cli" || o == "codex_cli_rs" || o.contains("tui") {
-            "cli"
-        } else {
-            "other"
-        }
+        client_of(&self.summary.originator, &self.summary.source)
     }
 
     /// Whether a turn goes on: one is open, and something was written not long
@@ -137,7 +183,7 @@ pub(crate) struct SessionScan {
 
 impl SessionScan {
     /// Read what changed since the last call and return every session, one
-    /// per thread id (the most recently active file of a thread wins).
+    /// per thread id (see [`Session::of_thread`]).
     pub(crate) fn refresh(&mut self, home: &Path) -> Vec<Session> {
         if self.home.as_deref() != Some(home) {
             *self = SessionScan {
@@ -181,26 +227,21 @@ impl SessionScan {
         }
         self.files.clear();
         self.refresh_names(home);
-        let mut by_id: HashMap<String, Session> = HashMap::new();
+        let mut threads: HashMap<String, Vec<Session>> = HashMap::new();
         for (path, (entry, archived)) in seen {
             if !entry.summary.id.is_empty() {
-                let session = Session {
+                threads.entry(entry.summary.id.clone()).or_default().push(Session {
                     path: path.clone(),
+                    earlier: Vec::new(),
                     archived,
                     mtime_ms: entry.mtime,
                     summary: entry.summary.clone(),
                     name: self.names.1.get(&entry.summary.id).cloned(),
-                };
-                let better = by_id
-                    .get(&session.summary.id)
-                    .is_none_or(|old| (session.activity_ms(), session.archived) > (old.activity_ms(), old.archived));
-                if better {
-                    by_id.insert(session.summary.id.clone(), session);
-                }
+                });
             }
             self.files.insert(path, entry);
         }
-        let mut sessions: Vec<Session> = by_id.into_values().collect();
+        let mut sessions: Vec<Session> = threads.into_values().filter_map(Session::of_thread).collect();
         sessions.sort_by(|a, b| b.activity_ms().cmp(&a.activity_ms()).then_with(|| a.id().cmp(b.id())));
         sessions
     }
@@ -262,6 +303,7 @@ fn collect(dir: &Path, depth: usize, archived: bool, found: &mut Vec<(PathBuf, u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::io::Write;
 
     fn meta(id: &str) -> String {
@@ -336,6 +378,7 @@ mod tests {
             };
             let session = Session {
                 path: PathBuf::new(),
+                earlier: Vec::new(),
                 archived: false,
                 mtime_ms: 0,
                 summary: Arc::new(summary),
@@ -349,7 +392,92 @@ mod tests {
         assert_eq!(client("codex_vscode", "vscode"), "ide");
         assert_eq!(client("codex_exec", "exec"), "exec", "what the Board starts");
         assert_eq!(client("codex_cli_rs", "cli"), "cli");
+        assert_eq!(client("codex-tui", "vscode"), "cli", "typed in a terminal");
+        assert_eq!(client("someone", "vscode"), "ide");
         assert_eq!(client("someone", ""), "other");
+    }
+
+    /// The file `n` of the thread 1, in which earlier messages were edited, as Codex writes it:
+    /// `base` is the file it goes on from, and each turn is what was typed and the tokens it took.
+    fn part(day: &Path, n: usize, base: Option<usize>, turns: &[(&str, i64)]) -> PathBuf {
+        let id = |n: usize| format!("01a2ab93-0000-7000-8000-{n:012}");
+        let name = if n == 1 { id(1) } else { format!("{}_{}", id(1), id(n)) };
+        let path = day.join(format!("rollout-2026-01-01T00-{n:02}-00-{name}.jsonl"));
+        let line = |second: usize, kind: &str, payload: Value| {
+            let at = format!("2026-01-01T00:{n:02}:{second:02}Z");
+            json!({ "timestamp": at, "type": kind, "payload": payload }).to_string() + "\n"
+        };
+        let begun = format!("2026-01-01T00:{n:02}:00Z");
+        let mut meta = json!({ "id": id(1), "cwd": "/r", "originator": "codex-tui", "timestamp": begun });
+        if let Some(base) = base {
+            meta["history_base"] = json!({ "thread_id": id(base), "end_byte_offset": 9 });
+        }
+        let mut text = line(0, "session_meta", meta);
+        for (n, (typed, tokens)) in turns.iter().enumerate() {
+            let item = |item: Value| json!({ "type": "item_completed", "item": item });
+            let typed = json!({ "type": "UserMessage", "content": [{ "type": "text", "text": typed }] });
+            let file = format!("/r/{name}-{n}.txt");
+            let change = json!({ "type": "FileChange", "status": "completed", "changes": { file: { "type": "add" } } });
+            let used = json!({ "thread_id": id(1), "usage": { "input_tokens": tokens, "output_tokens": 0 },
+                "thread_token_usage": { "input_tokens": 1_000 + tokens, "output_tokens": 0 } });
+            text += &line(n + 1, "event_msg", json!({ "type": "task_started" }));
+            text += &line(n + 1, "event_msg", item(typed));
+            text += &line(n + 1, "event_msg", item(change));
+            text += &line(n + 1, "token_usage_record", used);
+            text += &line(n + 1, "event_msg", json!({ "type": "task_complete" }));
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_session_keeps_its_past_when_an_earlier_message_is_edited() {
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let mut scan = SessionScan::default();
+        let mut look = || {
+            let mut sessions = scan.refresh(home.path());
+            assert_eq!(sessions.len(), 1);
+            sessions.remove(0)
+        };
+        let first = part(&day, 1, None, &[("Build it", 10), ("Wrong", 20)]);
+        assert_eq!(look().summary.tokens().input, 1_020, "Codex's own count");
+        // Edited, and nothing asked since.
+        let second = part(&day, 2, Some(1), &[]);
+        let s = look();
+        assert_eq!((&s.path, &s.earlier), (&second, &vec![first.clone()]));
+        assert_eq!((s.title().as_str(), s.summary.turns), ("Build it", 2));
+        assert_eq!(s.status(home.path(), crate::util::now_ms()), "done");
+        // Edited again, this time a message of the first file.
+        part(&day, 2, Some(1), &[("Better", 30)]);
+        let third = part(&day, 3, Some(1), &[("Best", 40)]);
+        let s = look();
+        assert_eq!((&s.path, &s.earlier), (&third, &vec![first.clone(), second.clone()]));
+        assert_eq!((s.title().as_str(), s.summary.turns), ("Build it", 4));
+        assert_eq!(s.summary.tokens().input, 1_020 + 30 + 40, "all of it was used");
+        assert_eq!(s.summary.files.len(), 4);
+        assert_eq!(
+            s.summary.created_at,
+            crate::util::iso_ms("2026-01-01T00:01:00Z").unwrap() / 1000
+        );
+
+        // After an edit of the first message the file goes on from none, and in a copy of a
+        // conversation from one of that.
+        let anew = part(&day, 4, None, &[("Anew", 50)]);
+        let s = look();
+        assert_eq!((&s.path, s.title().as_str(), s.summary.turns), (&anew, "Build it", 5));
+        assert_eq!(s.summary.tokens().input, 1_020 + 30 + 40 + 1_050);
+        let other = part(&day, 5, Some(9), &[("Other", 60)]);
+        let s = look();
+        assert_eq!((&s.path, s.earlier.len(), s.summary.turns), (&other, 4, 6));
+
+        // A copy that somebody made of a file is no part of its own.
+        let copy = |of: &Path, to: &str| std::fs::copy(of, day.join(to)).unwrap();
+        let name = second.file_stem().unwrap().to_str().unwrap();
+        copy(&second, &format!("{name} copy.jsonl"));
+        copy(&first, "rollout-first.jsonl");
+        assert_eq!((look().earlier.len(), look().summary.turns), (4, 6));
     }
 
     #[test]

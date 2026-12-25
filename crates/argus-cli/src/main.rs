@@ -1179,7 +1179,8 @@ fn command(cli: Cli) -> Result<()> {
                 cfg.run_checks = false;
             }
             let index = IndexOptions::default();
-            let runner = CodexRunner::new(cfg.codex_bin.clone());
+            let mut runner = CodexRunner::new(cfg.codex_bin.clone());
+            runner.model_reviews = control::codex::model_reviews_in(&repo);
             if dry_run {
                 let plan = plan_task(&store, &repo, &task, &cfg, &index)?;
                 let (sandbox, approve_for_me) = cfg.sandbox_for(&runner);
@@ -1191,6 +1192,7 @@ fn command(cli: Cli) -> Result<()> {
                     sandbox,
                     approve_for_me,
                     raw: false,
+                    model_reviews: runner.model_reviews,
                 };
                 println!(
                     "router: {} ({}){}",

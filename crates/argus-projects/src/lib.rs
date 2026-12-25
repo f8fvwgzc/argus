@@ -31,11 +31,12 @@ mod sessions;
 mod util;
 
 pub use codex::{
-    compact_limit, model_reviews, own_model_provider, project_starts_graph_tools, provider_key, starts_graph_tools,
-    trusted_by, trusts, COMPACT_LIMIT,
+    compact_limit, has_own_settings, model_reviews, own_model, own_model_provider, project_starts_graph_tools,
+    provider_key, starts_graph_tools, trusted_by, trusts, COMPACT_LIMIT,
 };
 pub use lock::writer_locked;
 pub use series::usage_series;
+pub use sessions::client_of;
 pub use util::one_line;
 
 use actions::{Hands, Step};
@@ -654,20 +655,25 @@ impl Projects {
         if !reusable {
             traces.remove(&id);
         }
+        // What the thread did before an edit stands first. Nothing is written there any more.
+        let begin = || {
+            let mut trace = Trace::default();
+            for earlier in &session.earlier {
+                _ = feed(earlier, 0, &mut trace);
+                trace.next_file();
+            }
+            trace
+        };
         let entry = traces.entry(id).or_insert_with(|| TraceEntry {
             path: session.path.clone(),
             size: 0,
             mtime: -1,
             offset: 0,
-            trace: Trace::default(),
+            trace: begin(),
             used: Instant::now(),
         });
         if entry.size != size || entry.mtime != mtime {
-            let from = if plain { entry.offset } else { 0 };
-            if !plain {
-                entry.trace = Trace::default();
-            }
-            entry.offset = feed(&session.path, from, &mut entry.trace).ok()?;
+            entry.offset = feed(&session.path, entry.offset, &mut entry.trace).ok()?;
             entry.size = size;
             entry.mtime = mtime;
         }
@@ -791,7 +797,7 @@ impl Projects {
                     "project": project.map(|p| p.name.clone()),
                     "title": s.title(), "model": s.summary.model, "status": status,
                     "started_at": s.summary.created_at, "updated_at": s.updated_at(),
-                    "turns": s.summary.turns, "tokens": s.summary.tokens.json(),
+                    "turns": s.summary.turns, "tokens": s.summary.tokens().json(),
                     "context_fill": s.summary.context_fill(), "last_event": last,
                 })
             })
@@ -891,7 +897,7 @@ fn session_json(s: &Session, p: &Project, home: &Path, now: i64) -> Value {
         "worktree": p.worktree_of(&m.cwd).map(|w| w.entry.path.clone()),
         "branch": m.git_branch, "start_sha": m.git_sha, "model": m.model, "effort": m.effort,
         "created_at": m.created_at, "updated_at": s.updated_at(), "ended_at": m.ended_at,
-        "turns": m.turns, "status": s.status(home, now), "tokens": m.tokens.json(),
+        "turns": m.turns, "status": s.status(home, now), "tokens": m.tokens().json(),
         "context_fill": m.context_fill(), "parent_id": m.parent_id, "background": m.background.is_some(),
         "archived": s.archived, "files_touched": m.files.len(), "commits": m.commits,
     })
@@ -1087,6 +1093,7 @@ mod tests {
         };
         Session {
             path: PathBuf::from("/x"),
+            earlier: Vec::new(),
             archived: false,
             mtime_ms: last_ms,
             summary: Arc::new(summary),

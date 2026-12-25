@@ -123,6 +123,29 @@ pub(crate) fn tail_with_level(file: &Path, max: u64) -> Tail {
     tail
 }
 
+/// Whether the user or the model said `word`, given in small letters. Codex also searches what it
+/// puts in front of each chat by itself: the text of `AGENTS.md`, the folder, the shell. `None`
+/// when the file cannot be read, as one that Codex has packed.
+pub(crate) fn is_said(file: &Path, word: &str) -> Option<bool> {
+    let lines = BufReader::new(File::open(file).ok()?).split(b'\n');
+    let mut said = lines.map_while(Result::ok).filter_map(|line| told(&line, &SAID));
+    Some(said.any(|line| {
+        let (event, item) = (&line["payload"], &line["payload"]["item"]);
+        let texts = [&event["message"], &item["text"]].map(|text| text.as_str().unwrap_or(""));
+        let has = |text: &str| text.to_lowercase().contains(word);
+        line["type"] == "event_msg" && (texts.into_iter().any(has) || has(&items::texts(&item["content"])))
+    }))
+}
+
+/// The kinds of lines with what the user and the model said: first those of an older Codex.
+const SAID: [&str; 5] = [
+    "\"type\":\"user_message\"",
+    "\"type\":\"agent_message\"",
+    "\"type\":\"UserMessage\"",
+    "\"type\":\"AgentMessage\"",
+    "\"type\":\"Plan\"",
+];
+
 /// The turn the lines are of, and what the thread had used before it.
 #[derive(Default)]
 struct Running {

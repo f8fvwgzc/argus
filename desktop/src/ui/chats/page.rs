@@ -422,9 +422,14 @@ impl ChatPage {
                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
                 };
                 let view = view.clone();
-                // The rest needs a chat that this Codex can take up.
+                // The rest needs a chat that this Codex can take up. How a terminal goes on with it
+                // helps also where another Codex has it: its window may be closed.
                 let rests = !chat.is_active() && !chat.is_elsewhere();
                 let free = rests && !chat.archived;
+                let to_terminal = match chat.is_elsewhere() {
+                    true => act("Continue in Terminal", ChatData::copy_resume).disabled(chat.archived),
+                    false => act("Continue in Terminal", ChatData::to_terminal).disabled(!free),
+                };
                 let mut menu = menu.item(
                     PopupMenuItem::new("Rename")
                         .disabled(chat.archived)
@@ -444,7 +449,7 @@ impl ChatPage {
                 menu.item(copy("Copy chat id", chat.id.clone()))
                     .separator()
                     .item(act("Go on in a copy", ChatData::fork))
-                    .item(act("Continue in Terminal", ChatData::to_terminal).disabled(!free))
+                    .item(to_terminal)
                     .item(act("Compact now", ChatData::compact).disabled(!free))
                     .separator()
                     .item(archive.disabled(!rests))
@@ -547,12 +552,7 @@ impl ChatPage {
         } else if chat.is_elsewhere() {
             row()
                 .text_color(p.dim)
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child("This chat is open in another Codex. Close it there, or go on in a copy."),
-                )
+                .child(div().min_w_0().flex_1().child(words::ELSEWHERE))
                 .child(small("chat-copy", "Go on in a copy", data.is_sending(&id), move |cx| {
                     copied.update(cx, |data, cx| data.fork(&id, cx))
                 }))

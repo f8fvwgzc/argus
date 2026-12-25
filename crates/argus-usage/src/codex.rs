@@ -96,6 +96,16 @@ pub struct ParsedSession {
 }
 
 impl ParsedSession {
+    /// The session with its next rollout file, see [`rollout_part`]: all of it was used, also
+    /// what the model no longer knows since the edit.
+    pub fn followed_by(self, next: ParsedSession) -> ParsedSession {
+        ParsedSession {
+            usage: self.usage + next.usage,
+            turns: self.turns + next.turns,
+            ..next.merged_with(&self)
+        }
+    }
+
     /// Combines two views of the same session, typically the `exec --json` stream
     /// and the rollout file found for its session id.
     ///
@@ -127,17 +137,24 @@ const BACKGROUND_LABEL_CHARS: usize = 40;
 /// (`thread_source` in a rollout's `session_meta` and in a request's turn
 /// metadata; codex-rs/protocol/src/protocol.rs `ThreadSource`): a task title
 /// and a recap (the TUI's temporary threads, sources `thread_title` and
-/// `system`), the approval reviewer, a memory consolidation. `None` for any
-/// other source (`user`, `subagent`, another feature).
+/// `system`), a prompt of the app's own in a copy of a conversation, the
+/// approval reviewer, a memory consolidation. `None` for any other source
+/// (`user`, `subagent`, another feature).
 pub fn background_thread_source(thread_source: &str) -> Option<&'static str> {
     match thread_source.trim() {
         "thread_title" => Some("title"),
         "system" => Some("recap"),
+        "thread_sample" | "composer_predictions" => Some(SAMPLE),
         "guardian_review" => Some("guardian"),
         "memory_consolidation" => Some("memory_consolidation"),
         _ => None,
     }
 }
+
+/// The label of one answer that an app asks for in a temporary copy of a conversation
+/// (`thread/sample` of Codex's app-server), as for what the person may ask next. Its
+/// history is the conversation's.
+pub const SAMPLE: &str = "sample";
 
 /// The default model of Codex's approval reviewer
 /// (codex-rs/model-provider/src/provider.rs), whose label is `guardian`.
@@ -258,6 +275,25 @@ pub fn parse_codex_jsonl(text: &str) -> ParsedSession {
 /// keeps older sessions in.
 pub fn is_rollout_file_name(name: &str) -> bool {
     name.starts_with("rollout-") && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
+}
+
+/// The second id in the name of a rollout file, `rollout-<time>-<thread>_<id>.jsonl`. Codex
+/// begins such a file when an earlier message of the thread is edited. Its ids are in the
+/// order of their time.
+pub fn rollout_part(name: &str) -> Option<&str> {
+    let part = name.rsplit_once('_')?.1.get(..UUID_LEN)?;
+    looks_like_uuid(part).then_some(part)
+}
+
+/// Since this version Codex writes down what each request used, a `token_usage_record`.
+const HAS_RECORDS: (u64, u64) = (0, 153);
+
+/// Whether the Codex that wrote this `session_meta` writes such records. Then a file without
+/// one had no request, whatever its running total says: that can begin with another file's.
+pub fn has_usage_records(meta: &Value) -> bool {
+    let mut numbers = text(meta, "cli_version").split('.').map(|n| n.parse().unwrap_or(0));
+    let mut next = || numbers.next().unwrap_or(0);
+    (next(), next()) >= HAS_RECORDS
 }
 
 /// A rollout file for reading line by line; a `.zst` file is decompressed on
@@ -880,6 +916,13 @@ struct Scan {
     /// The first `session_meta` line was read: it describes the thread itself.
     meta_seen: bool,
     background: Option<String>,
+    /// The file goes on from another one: it is of a copy, or of a thread in which an earlier
+    /// message was edited. Codex's running total then has what was used in the other one too.
+    goes_on: bool,
+    /// See [`has_usage_records`].
+    has_records: bool,
+    /// Sum of `usage` over the `token_usage_record` lines of the session itself.
+    own: TokenUsage,
 }
 
 impl Scan {
@@ -916,6 +959,8 @@ impl Scan {
                 if !self.meta_seen {
                     self.meta_seen = true;
                     self.background = background_session(payload);
+                    self.goes_on = !payload["history_base"].is_null() || !text(payload, "forked_from_id").is_empty();
+                    self.has_records = has_usage_records(payload);
                 }
             }
             "turn_context" => self.turn_context(payload),
@@ -923,6 +968,9 @@ impl Scan {
                 let thread = self.current();
                 thread.reading(&payload["thread_token_usage"]);
                 add_usage(&mut thread.per_call_records, &payload["usage"]);
+                if [&self.session_id, ""].contains(&text(payload, "thread_id")) {
+                    add_usage(&mut self.own, &payload["usage"]);
+                }
             }
             "event_msg" => self.event_msg(payload),
             "response_item" if text(payload, "type") == "message" && text(payload, "role") == "assistant" => {
@@ -999,10 +1047,13 @@ impl Scan {
     }
 
     fn finish(self) -> ParsedSession {
-        let usage = self
-            .threads
-            .values()
-            .fold(TokenUsage::default(), |sum, thread| sum + thread.usage());
+        let usage = match self.goes_on && (self.has_records || self.own.total() > 0) {
+            true => self.own,
+            false => self
+                .threads
+                .values()
+                .fold(TokenUsage::default(), |sum, thread| sum + thread.usage()),
+        };
         ParsedSession {
             session_id: self.session_id,
             model: self.model,
@@ -1068,6 +1119,7 @@ fn content_text(content: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// Shapes copied from codex-cli 0.160.0 rollout files; ids and text are made up.
     const ROLLOUT: &str = include_str!("../tests/fixtures/rollout.jsonl");
@@ -1149,7 +1201,7 @@ mod tests {
             usage: stream.usage,
             final_message: "from the rollout".to_string(),
             turns: 2,
-            background: None,
+            ..ParsedSession::default()
         };
         let merged = stream.clone().merged_with(&rollout);
         assert_eq!(merged.session_id, EXEC_ID, "the stream's own values stay");
@@ -1374,6 +1426,59 @@ mod tests {
         let s = parse_codex_jsonl(text);
         assert_eq!(s.session_id, "child");
         assert_eq!(s.usage, usage(160, 50, 4, 16));
+    }
+
+    #[test]
+    fn a_file_that_goes_on_from_another_counts_its_own_requests() {
+        let file = |meta: &str, records: &[(i64, i64)]| {
+            let mut text = format!(r#"{{"type":"session_meta","payload":{{"id":"t1"{meta}}}}}"#) + "\n";
+            for (used, total) in records {
+                text += r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
+                text += &format!(
+                    "\n{{\"type\":\"token_usage_record\",\"payload\":{{\"thread_id\":\"t1\",\"usage\":{{\"input_tokens\":{used},\"output_tokens\":1}},\"thread_token_usage\":{{\"input_tokens\":{total},\"output_tokens\":9}}}}}}\n"
+                );
+            }
+            parse_codex_jsonl(&text)
+        };
+        let first = file("", &[(10, 10), (20, 30)]);
+        assert_eq!(first.usage, usage(30, 0, 0, 9));
+        let edited = file(r#","history_base":{"thread_id":"t1"}"#, &[(15, 25)]);
+        assert_eq!(edited.usage, usage(15, 0, 0, 1));
+        let copy = file(r#","forked_from_id":"t0""#, &[(40, 70), (50, 120)]);
+        assert_eq!(copy.usage, usage(90, 0, 0, 2));
+        let both = first.followed_by(edited);
+        assert_eq!((both.usage, both.turns), (usage(45, 0, 0, 10), 3));
+
+        // The first request after the edit was refused: Codex writes the old total once more.
+        let refused = |version: &str| {
+            let meta = json!({ "id": "t1", "cli_version": version, "history_base": { "thread_id": "t1" } });
+            let total = json!({ "input_tokens": 30, "output_tokens": 9 });
+            let count = json!({ "type": "token_count", "info": { "total_token_usage": total } });
+            let lines = [("session_meta", meta), ("event_msg", count)];
+            let lines = lines.map(|(kind, payload)| json!({ "type": kind, "payload": payload }).to_string());
+            parse_codex_jsonl(&lines.join("\n")).usage
+        };
+        assert_eq!(refused("0.180.0"), TokenUsage::default());
+        assert_eq!(refused("0.153.0-alpha.2"), TokenUsage::default());
+        assert_eq!(refused("0.150.0"), usage(30, 0, 0, 9), "it may have had requests");
+    }
+
+    #[test]
+    fn the_next_file_of_a_thread_has_a_second_id_in_its_name() {
+        let (thread, part) = (
+            "01a2ab93-a061-74a0-ac75-f145676f271a",
+            "01a2ab93-a83d-7793-a9e7-d7bbd87c09f6",
+        );
+        let first = format!("rollout-2026-12-25T14-01-48-{thread}");
+        assert_eq!(rollout_part(&format!("{first}.jsonl")), None);
+        // Also of a compressed one, and of a copy that somebody made of it.
+        for end in [".jsonl", ".jsonl.zst", " copy.jsonl"] {
+            assert_eq!(rollout_part(&format!("{first}_{part}{end}")), Some(part));
+        }
+        for other in ["rollout-1_2.jsonl", "", "_"] {
+            assert_eq!(rollout_part(other), None);
+        }
+        assert_eq!(rollout_part(&format!("{first}_backup.jsonl")), None);
     }
 
     #[test]

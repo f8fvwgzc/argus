@@ -43,11 +43,20 @@ is still open.";
 
 const MESSAGE: &str = "Message from the developer:";
 
-/// True when a request carries the instructions of a board run. They say what
-/// the run may do and what its last message has to be, so the proxy's prompt
-/// templates, which ask for other things, must not be put around them.
+/// True for what the Board writes: a request with the instructions of a run, or what the
+/// developer asked next in one that has them, with what they changed in the issue before
+/// it. The instructions say what the run may do and what its last message has to be, so
+/// the proxy's prompt templates, which ask for other things, must not be put around them.
 pub fn is_board_prompt(text: &str) -> bool {
-    [DISCUSS, PLAN, WORK].iter().any(|rules| text.contains(rules))
+    let goes_on = || text.starts_with("<plan>\n") && text.contains(&format!("\n</plan>\n\n{MESSAGE}\n\n"));
+    [MESSAGE, CHANGED].iter().any(|begins| text.starts_with(begins))
+        || goes_on()
+        || [DISCUSS, PLAN, WORK].iter().any(|rules| text.contains(rules))
+}
+
+/// The developer's words in a request that has nothing else: the next question in a talk.
+pub fn message_in(text: &str) -> Option<&str> {
+    text.trim_start().strip_prefix(MESSAGE).map(str::trim)
 }
 
 /// What a run asks of a model.
@@ -127,12 +136,9 @@ pub(crate) fn build(q: &Question, thread: &Thread) -> Prompt {
     }
     let message = q.message.trim();
     if !message.is_empty() {
-        // Claude Code takes a prompt that begins with `/` for one of its commands.
-        parts.push(if parts.is_empty() && !message.starts_with('/') {
-            message.to_string()
-        } else {
-            format!("{MESSAGE}\n\n{message}")
-        });
+        // Never the bare words: the proxy would take them for a request of its own kind, and
+        // Claude Code one that begins with `/` for a command.
+        parts.push(format!("{MESSAGE}\n\n{message}"));
     }
     Prompt {
         text: parts.join("\n\n") + "\n",
@@ -331,7 +337,10 @@ mod tests {
             brief: None,
             ..q
         };
-        assert_eq!(build(&next, &after(prompt.told)).text, "And now?\n");
+        assert_eq!(
+            build(&next, &after(prompt.told)).text,
+            "Message from the developer:\n\nAnd now?\n"
+        );
         // A thread that never read its first prompt gets all of it again.
         let unread = Thread {
             id: Some("t".into()),
@@ -369,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_with_instructions_is_told_from_a_message() {
+    fn what_the_board_writes_is_known() {
         let issue = issue();
         let known = after(first(&ask(&issue, &[], Mode::Discuss, "x")).told);
         for mode in [Mode::Discuss, Mode::Plan, Mode::Work] {
@@ -379,9 +388,23 @@ mod tests {
         for mode in [Mode::Plan, Mode::Work] {
             assert!(is_board_prompt(&build(&ask(&issue, &[], mode, ""), &known).text));
         }
-        // What the developer types in a talk is a request like any other.
         let typed = ask(&issue, &[], Mode::Discuss, "Why is it slow?");
-        assert!(!is_board_prompt(&build(&typed, &known).text));
+        let next = build(&typed, &known).text;
+        assert!(is_board_prompt(&next));
+        assert_eq!(message_in(&next), Some("Why is it slow?"));
+        // The developer changed the issue, or the plan, since.
+        let mut changed = issue.clone();
+        changed.title = "Fix the store".into();
+        assert!(is_board_prompt(
+            &build(&ask(&changed, &[], Mode::Discuss, "Why?"), &known).text
+        ));
+        let mut planned = issue.clone();
+        planned.plan = "1. Do less".into();
+        assert!(is_board_prompt(
+            &build(&ask(&planned, &[], Mode::Discuss, "Why?"), &known).text
+        ));
+        let quoted = "Why is it slow? Message from the developer:";
+        assert!(!is_board_prompt(quoted) && message_in(quoted).is_none());
         assert!(WORK.contains("`retain_memory`"));
     }
 

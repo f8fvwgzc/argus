@@ -26,9 +26,9 @@ use crate::notes::beside::Beside;
 use crate::notes::{self, Asked, Trial, Window};
 use crate::profiles::{self, Import, Profiles, Shelf, Why};
 use crate::responses::{
-    background_label, before_last_typed, client_hashes, compaction_request, effort, inspect, opening, spawned_agent,
-    transform, updated_effort, OutputFact, Seen, Usage, UsageScanner, Withheld, WithheldItems, SUBAGENT_HEADER,
-    TURN_METADATA_HEADER,
+    agent_name, background_label, before_last_typed, client_hashes, compaction_request, effort, inspect,
+    memory_request, opening, spawned_agent, transform, updated_effort, OutputFact, Seen, Usage, UsageScanner, Withheld,
+    WithheldItems, SUBAGENT_HEADER, TURN_METADATA_HEADER,
 };
 use crate::rules::{
     CohortStats, Mode, RuleId, RuleKind, RuleModes, RuleStats, DEMOTE_ABOVE, HEALTHY_BELOW, MIN_JUDGED,
@@ -40,6 +40,8 @@ use crate::wrapped;
 use anyhow::{anyhow, bail, Context, Result};
 use argus_core::codex_setup::{CodexRoute, CodexSetup};
 use argus_core::{content_hash, outcome, stable_id, Level, UsageRecord};
+use argus_providers::outbound::in_turns;
+use argus_providers::Tokens;
 use argus_retrieve::{unix_now, IndexOptions};
 use argus_store::{GraphStore, Store};
 use serde::{Deserialize, Serialize};
@@ -991,8 +993,42 @@ struct History {
     /// took items out (a compaction, a rollback, an edit), or an answer never
     /// arrived.
     stretch: u64,
+    /// The folder it works in, as its requests name it.
+    cwd: Option<PathBuf>,
     /// What a copy and a sub-agent of it have from it besides.
     drawn: Drawn,
+}
+
+/// How it is known which folder a graph tool call is about.
+#[derive(Clone, Copy, PartialEq)]
+enum Found {
+    /// The call names it, or its conversation works in it. Also where nobody says who asks.
+    Sure,
+    /// The conversation works above it, and named a file of it before.
+    Named,
+    /// It is the one last worked in, or the only one there is.
+    Guessed,
+}
+
+/// Who makes a graph tool call, as far as somebody says so.
+#[derive(Clone, Copy)]
+struct Asker<'a> {
+    /// The folder it is about: the one it names, else the one its conversation
+    /// works in.
+    folder: Option<&'a Path>,
+    /// The folder the agent works in, for relative paths.
+    cwd: Option<&'a Path>,
+    /// See [`Daemon::mcp_asker`].
+    by: Option<&'a str>,
+    found: Found,
+}
+
+/// The messages of one post to the graph tools: a batch has several.
+fn messages(post: &Value) -> &[Value] {
+    match post {
+        Value::Array(batch) => batch,
+        single => std::slice::from_ref(single),
+    }
 }
 
 /// The arms of a conversation and what they were drawn with. One piece of work
@@ -1133,6 +1169,16 @@ impl Traces {
     }
 }
 
+/// What the Codex of a conversation was told of the compaction limit.
+#[derive(Clone, Copy)]
+struct LimitTold {
+    limit: u64,
+    /// A list of models that went out since then (Unix seconds) has it.
+    since: i64,
+    /// So many answers have said so.
+    times: u32,
+}
+
 /// One conversation as the proxy sees it.
 struct Conv {
     key: String,
@@ -1169,6 +1215,8 @@ struct Conv {
     raw_retries: u64,
     /// Carried from the stored record, then added to.
     withheld: WithheldItems,
+    /// What its Codex knows of the compaction limit, as far as Argus knows that.
+    limit_told: Option<LimitTold>,
     /// The reasoning effort of the last request of the work.
     effort: String,
     cold_restarts: u64,
@@ -1354,6 +1402,9 @@ struct Rewritten {
     /// decision.
     decided_record: Option<UsageRecord>,
     conv: Arc<Mutex<Conv>>,
+    /// The thread whose work it is: an agent works for the one that somebody began, and what
+    /// Codex reads for its memories is nobody's.
+    root: Option<String>,
     /// When the request arrived, for the idle time before it.
     request_at: i64,
     /// Guardian only: the parent thread, the request's place in the parent's
@@ -1386,11 +1437,13 @@ pub struct Daemon {
     last_repo: Mutex<Option<PathBuf>>,
     /// The working folder of the newest request of a conversation someone
     /// works in (not one of Codex's background requests), whether or not its
-    /// graph is ready: the folder the graph tools answer for.
+    /// graph is ready: the folder the graph tools answer for when the client
+    /// does not say who asks.
     last_cwd: Mutex<Option<PathBuf>>,
-    /// The folder a graph tool session last named a file of by its absolute
-    /// path: its later calls are answered from that folder's graph while no
-    /// conversation has said which folder it works in.
+    /// The folder a conversation, or a session of the graph tools that does not
+    /// say which one asks, last named a file of by its absolute path: later
+    /// calls are answered from that folder's graph while no graph holds the
+    /// folder they are made in, and it lies below that one.
     mcp_folders: Mutex<HashMap<String, PathBuf>>,
     /// The newest graph tool calls: tool, seconds, outcome. For the status page.
     mcp_calls: Mutex<VecDeque<Value>>,
@@ -1398,6 +1451,10 @@ pub struct Daemon {
     codex_limit: CodexLimit,
     /// The last list of models that went to Codex since the start.
     models: Mutex<Option<models::Sent>>,
+    /// The compaction limit, and since when it is set, as far as this process knows.
+    limit_since: Mutex<(u64, i64)>,
+    /// What each thread used since the start of Argus, with its compactions and its agents.
+    used: Mutex<HashMap<String, Tokens>>,
     /// The prompt templates, read again from `<data dir>/prompts` at most
     /// every [`TEMPLATES_FRESH`].
     templates: Mutex<Option<(Instant, Arc<crate::enhance::Templates>)>>,
@@ -1587,12 +1644,34 @@ fn hop_by_hop(name: &str) -> bool {
     )
 }
 
+/// When Codex began the thread with this id, in Unix seconds: an id begins with its time (UUIDv7).
+fn begun_at(id: &str) -> Option<i64> {
+    let is_v7 = id.len() == 36 && id.get(8..9) == Some("-") && id.get(13..15) == Some("-7");
+    let millis = is_v7.then(|| format!("{}{}", &id[..8], &id[9..13]))?;
+    Some(i64::from_str_radix(&millis, 16).ok()? / 1000)
+}
+
 /// True for a request with a ChatGPT login: it names its account, one with an
 /// API key does not.
 fn is_chatgpt_login(headers: &[(String, String)]) -> bool {
     headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("chatgpt-account-id"))
+}
+
+/// How long the provider may say nothing in a stream of events before the
+/// client is asked for with [`STILL_THERE`].
+const SILENCE: Duration = Duration::from_millis(500);
+
+/// A comment in a stream of events, which its reader passes over
+/// (<https://html.spec.whatwg.org/multipage/server-sent-events.html>). Writing
+/// it fails when nobody reads any more.
+const STILL_THERE: &[u8] = b":\n\n";
+
+/// True when the bytes sent so far, which end in `last`, end with an event: a
+/// comment may stand there. In the middle of one it would break its line.
+fn ends_an_event(last: &[u8]) -> bool {
+    last.is_empty() || last.ends_with(b"\n\n") || last.ends_with(b"\r\n\r\n")
 }
 
 /// Write one chunk of a chunked body. No bytes are no chunk: an empty one ends
@@ -1909,6 +1988,12 @@ fn copied_thread(origin: &Origin, body: &Value) -> Option<String> {
 
 /// The label under which requests for a compaction's summary are counted.
 const COMPACTION_LABEL: &str = "compaction";
+
+/// True when a conversation with this background label can have the history of another one:
+/// one that somebody works in, or an app's own prompt in a copy of it.
+fn may_be_a_copy(background: Option<&str>) -> bool {
+    background.is_none_or(|label| label == argus_usage::SAMPLE)
+}
 
 /// The record mode of a conversation of Codex's background requests (an
 /// approval review, a review, a title, a recap, a memory consolidation): its
@@ -2318,6 +2403,8 @@ impl Daemon {
                 .max_redirects(0)
                 .timeout_connect(Some(Duration::from_secs(20)))
         });
+        let settings = saved.settings.unwrap_or_default();
+        let limit = settings.compact_limit;
         let daemon = Arc::new_cyclic(|me| Daemon {
             me: me.clone(),
             cfg,
@@ -2326,7 +2413,7 @@ impl Daemon {
             repos: Mutex::new(BTreeMap::new()),
             convs: Mutex::new(HashMap::new()),
             histories: Mutex::new(HashMap::new()),
-            settings: Mutex::new(saved.settings.unwrap_or_default()),
+            settings: Mutex::new(settings),
             settings_error: Mutex::new(settings_error),
             last_repo: Mutex::new(None),
             last_cwd: Mutex::new(None),
@@ -2334,6 +2421,8 @@ impl Daemon {
             mcp_calls: Mutex::new(VecDeque::new()),
             codex_limit: CodexLimit::default(),
             models: Mutex::new(None),
+            limit_since: Mutex::new((limit, unix_now())),
+            used: Mutex::default(),
             templates: Mutex::new(None),
             prompts: Mutex::new(std::collections::VecDeque::new()),
             tools: Mutex::new(BTreeMap::new()),
@@ -2731,6 +2820,11 @@ impl Daemon {
     /// Register the git repository `dir` is in, which no registered one holds,
     /// when auto-indexing is on; its root. The index goes on in the background.
     fn start_first_index(self: &Arc<Self>, dir: &Path) -> Option<PathBuf> {
+        self.register(self.indexes_itself(dir)?, false).ok()
+    }
+
+    /// What is indexed when Codex works in `dir`, without anybody adding it.
+    fn indexes_itself<'a>(&self, dir: &'a Path) -> Option<&'a Path> {
         if !lock(&self.settings).auto_index {
             return None;
         }
@@ -2742,10 +2836,7 @@ impl Daemon {
             .ancestors()
             .find(|d| d.join(".git").exists())
             .or_else(repositories)?;
-        if !self.allowed(root) {
-            return None;
-        }
-        self.register(root, false).ok()
+        self.allowed(root).then_some(root)
     }
 
     /// Wait up to `limit` for the first index of a repository. The first
@@ -2787,6 +2878,18 @@ impl Daemon {
         });
         let settings = lock(&self.settings).clone();
         let (share, ab_arm) = (settings.holdout_share, settings.ab_arm.clone());
+        // Codex reads its list of models when a conversation begins. An agent can begin with what
+        // was said before in the one it works for.
+        let (limit, since) = self.limit_since();
+        let begins = stored.is_none() && (spawned || !seen.has_history);
+        // A terminal can stand open for an hour before the first word is typed.
+        let begun_at = begun_at(key).unwrap_or(i64::MAX).min(self.now());
+        // Nobody changed it since the start of Argus: then the list of before had it as well,
+        // or the first one from here has it.
+        let is_the_same = since <= self.started_unix && since <= begun_at;
+        let is_listed = is_the_same && self.listed_limit().is_some_and(|(of, _)| of == limit);
+        let has_it = begun_at - since > models::KEPT_SECONDS || is_listed;
+        let limit_told = (begins && has_it).then_some(LimitTold { limit, since, times: 0 });
         let bucket_key = seen.conversation.as_deref().unwrap_or(key);
         let family = || Some(stable_id(&["family", bucket_key])[..12].to_string());
         let now = self.now();
@@ -2923,6 +3026,7 @@ impl Daemon {
             requests: carried.monitor.requests,
             raw_retries: carried.monitor.raw_retries,
             withheld: carried.monitor.withheld.clone(),
+            limit_told,
             effort: carried.monitor.effort.clone(),
             cold_restarts: carried.monitor.cold_restarts,
             cold_tokens: carried.monitor.cold_tokens,
@@ -3015,7 +3119,7 @@ impl Daemon {
     fn start_as_copy(&self, conv: &Arc<Mutex<Conv>>, body: &Value, origin: &Origin) {
         let key = {
             let c = lock(conv);
-            if c.requests > 0 || c.background.is_some() || !c.session.decided_nothing() {
+            if c.requests > 0 || !may_be_a_copy(c.background.as_deref()) || !c.session.decided_nothing() {
                 return;
             }
             c.key.clone()
@@ -3115,10 +3219,20 @@ impl Daemon {
         let key = thread
             .map(str::to_string)
             .or_else(|| seen.conversation.clone())
-            .unwrap_or_else(|| stable_id(&["conversation", &seen.first_user_raw, seen.cwd.as_deref().unwrap_or("")]));
+            .unwrap_or_else(|| {
+                let began_in = seen.first_cwd.as_deref().unwrap_or("");
+                stable_id(&["conversation", &seen.first_user_raw, began_in])
+            });
+        // Codex reads an earlier conversation for its memories under the thread that is open now, often
+        // before that one's first request. Under its key it would make a background session of it.
+        let for_memory = memory_request(origin.turn_metadata.as_deref(), &value);
+        let key = match for_memory {
+            true => format!("{key}-memory"),
+            false => key,
+        };
         let conv = self.conv_for(&key, &seen, background.as_deref(), spawned);
         let arrived = Instant::now();
-        if self.cfg.untouched_copies && !again && seen.has_history && background.is_none() {
+        if self.cfg.untouched_copies && !again && seen.has_history && may_be_a_copy(background.as_deref()) {
             self.start_as_copy(&conv, &value, origin);
         }
         // The arm of an `argus ab` run with Argus's features off adds nothing
@@ -3217,12 +3331,12 @@ impl Daemon {
                 };
             }
             // Every request someone typed is enhanced while the setting is on;
-            // Codex's own background requests and a compaction's summary are
-            // sent as they are, and so is the arm of an `argus ab` run with
+            // Codex's own background requests, a compaction's summary and what
+            // another agent wrote are sent as they are, and so is the arm of an `argus ab` run with
             // Argus's features off. Without templates a new typed message goes
             // as typed, and one decided before is still replayed with its
             // bytes ([`crate::session::Session::enhanced_request`]).
-            if self.cfg.enhance_prompts && enhance && !is_background && background.is_none() {
+            if self.cfg.enhance_prompts && enhance && !is_background && background.is_none() && !spawned {
                 options.enhance = Some(self.templates());
             }
             label = background.clone();
@@ -3241,12 +3355,13 @@ impl Daemon {
             // handled as usual. Measured: such one-request copies were 0-30%
             // cached through Argus and 98% held out.
             // A request typed now, at the end of such a history, is new to
-            // the provider and is enhanced like any other. A compaction's
+            // the provider: it is enhanced and gets its pack like any other. A compaction's
             // summary asked for first is such a history too. What a copy
             // took over from its parent ([`Daemon::start_as_copy`]) is
             // replayed whatever the options say.
-            if self.cfg.untouched_copies && c.requests == 1 && has_history && !c.holdout && !is_background {
-                options.holdout = true;
+            let may_be_a_copy = !is_background || may_be_a_copy(background.as_deref());
+            if self.cfg.untouched_copies && c.requests == 1 && has_history && !c.holdout && may_be_a_copy {
+                (options.holdout, options.copied) = (true, true);
             }
             if c.requests == 1 && has_history && !is_background {
                 c.copy.get_or_insert_default();
@@ -3276,6 +3391,14 @@ impl Daemon {
             }
             if c.record.task.is_empty() {
                 c.record.task = first.clone();
+            }
+            // Nobody typed in it: an agent has the name its parent gave it.
+            if c.record.task.is_empty() {
+                c.record.task = match (agent_name(origin.turn_metadata.as_deref(), &value), &label) {
+                    (Some(name), None) if spawned => format!("Agent {}", name.trim_start_matches("/root/")),
+                    (_, Some(label)) if label == "review" => "Code review".to_string(),
+                    _ => String::new(),
+                };
             }
             if let Some(model) = &model {
                 c.record.model = model.clone();
@@ -3398,10 +3521,13 @@ impl Daemon {
                 let items = c.session.last_items();
                 let drawn = Drawn::of(c.holdout, &c.carried.monitor);
                 let mut histories = lock(&self.histories);
-                let stretch = histories.get(&key).map_or(0, |last| {
+                let last = histories.get(&key);
+                let stretch = last.map_or(0, |last| {
                     let kept = last.items.iter().zip(items.iter()).take_while(|(a, b)| a.0 == b.0);
                     last.stretch + u64::from(kept.count() < last.items.len())
                 });
+                let cwd = seen.cwd.as_deref().filter(|c| !c.is_empty()).map(PathBuf::from);
+                let cwd = cwd.or_else(|| last?.cwd.clone());
                 let without_ids = c.session.ledger().without_ids;
                 histories.insert(
                     key.clone(),
@@ -3409,6 +3535,7 @@ impl Daemon {
                         items,
                         without_ids,
                         stretch,
+                        cwd,
                         drawn,
                     },
                 );
@@ -3575,6 +3702,7 @@ impl Daemon {
             background: label,
             effort_changed,
             decided_record,
+            root: (!for_memory).then(|| origin.session_id.clone().unwrap_or_else(|| key.clone())),
             conv,
             request_at: now,
             guardian,
@@ -3597,6 +3725,15 @@ impl Daemon {
     /// rules' recovery rates are checked.
     fn record_usage(&self, r: &Rewritten, usage: Usage) {
         let now = self.now();
+        let count = |tokens: i64| u64::try_from(tokens).unwrap_or(0);
+        if let Some(root) = &r.root {
+            lock(&self.used).entry(root.clone()).or_default().add(Tokens {
+                input: count(usage.input_tokens),
+                cached: count(usage.cached_input_tokens),
+                output: count(usage.output_tokens),
+                reasoning: count(usage.reasoning_tokens),
+            });
+        }
         let record = {
             let mut c = lock(&r.conv);
             if let Some(cause) = &r.cause {
@@ -3720,6 +3857,48 @@ impl Daemon {
         }
     }
 
+    /// The compaction limit that is set, and since when, as far as this process knows.
+    fn limit_since(&self) -> (u64, i64) {
+        let limit = lock(&self.settings).compact_limit;
+        let mut since = lock(&self.limit_since);
+        if since.0 != limit {
+            *since = (limit, self.now());
+        }
+        *since
+    }
+
+    /// The limit when a list of models last went out from here, and when that was. One that nobody
+    /// could write it into counts too: asking for it again brings nothing else.
+    fn listed_limit(&self) -> Option<(u64, i64)> {
+        lock(&self.models).as_ref().map(|sent| (sent.limit, sent.at))
+    }
+
+    /// The compaction limit, when the Codex of a conversation that is open can still have
+    /// another one: each is told of each limit, with the answer to a request of its work. A
+    /// Codex that heard it asks for its list of models at once. When none has, the person has
+    /// stopped that request before the answer came, and the next answer says it again.
+    fn limit_to_tell(&self, r: &Rewritten, headers: &[(String, String)]) -> Option<u64> {
+        let list = self.listed_limit();
+        // With an API key Codex has no use for the list.
+        if r.background.is_some() || list.is_none() && !is_chatgpt_login(headers) {
+            return None;
+        }
+        let (limit, _) = self.limit_since();
+        let mut conv = lock(&r.conv);
+        let mut told = conv.limit_told.filter(|told| told.limit == limit);
+        let has_it = told.is_some_and(|told| list.is_some_and(|(of, at)| of == limit && at >= told.since));
+        // One that never asks here is not told for ever.
+        let tells = !has_it && told.is_none_or(|told| told.times < models::TOLD_AT_MOST);
+        if tells {
+            let (since, times) = (self.now(), told.map_or(1, |told| told.times + 1));
+            conv.limit_told = Some(LimitTold { limit, since, times });
+        } else if let Some(told) = told.as_mut().filter(|_| has_it) {
+            told.times = 0;
+            conv.limit_told = Some(*told);
+        }
+        tells.then_some(limit)
+    }
+
     /// `body`, the list of models a client asked for, as it goes out: Codex's with
     /// the compaction limit in it, any other and one that is not `readable` as it
     /// came. With it what the status says of Codex's list.
@@ -3733,6 +3912,7 @@ impl Daemon {
         let sent = models::Sent {
             at: self.now(),
             limit,
+            chatgpt,
             models,
         };
         (written.map_or(body, String::into_bytes), Some(sent))
@@ -3806,9 +3986,10 @@ impl Daemon {
                 .find(|(k, _)| k.eq_ignore_ascii_case("thread-id"))
                 .map(|(_, v)| v.clone());
             if thread.is_some() && !is_chatgpt_login(&headers) {
-                // This Codex asks for no list: what another one got, or this one
-                // before, says nothing of it.
-                *lock(&self.models) = None;
+                // This Codex may ask for no list: what one with a ChatGPT login got
+                // says nothing of it.
+                let mut sent = lock(&self.models);
+                sent.take_if(|sent| sent.chatgpt);
             }
             let header = |name: &str| {
                 headers
@@ -3975,8 +4156,14 @@ impl Daemon {
         );
         let mut event_stream = false;
         let (mut kind, mut response_encoding) = (String::new(), String::new());
+        // Codex asks for its list of models again when an answer names another one than it has.
+        let answered = rewritten.as_ref().filter(|_| is_responses && status.is_success());
+        let new_limit = answered.and_then(|r| self.limit_to_tell(r, &headers));
+        if let Some(limit) = new_limit {
+            head.push_str(&format!("{}: argus-{limit}\r\n", models::NAMES_THE_LIST));
+        }
         for (name, value) in response.headers() {
-            if hop_by_hop(name.as_str()) {
+            if hop_by_hop(name.as_str()) || new_limit.is_some() && name.as_str() == models::NAMES_THE_LIST {
                 continue;
             }
             let Ok(value) = value.to_str() else { continue };
@@ -3998,6 +4185,10 @@ impl Daemon {
         let mut whole = Vec::new();
         let is_list = method == "GET" && status.as_u16() == 200 && path.trim_end_matches('/').ends_with("/models");
         let mut sent_models = None;
+        // What this request changed first, every later one of the conversation carries. It is stored as
+        // soon as the answer begins: the person can stop that and type on, and Argus can end before it
+        // hears of it.
+        let mut to_store = rewritten.as_ref().filter(|r| r.new_changes > 0 && status.is_success());
         let relay = (|| -> std::io::Result<()> {
             writer.write_all(head.as_bytes())?;
             if is_list {
@@ -4011,8 +4202,25 @@ impl Daemon {
                 sent_models = sent;
             }
             let mut buf = vec![0u8; 16 * 1024];
+            // While the model thinks, nothing arrives, and a client that left would only be missed at
+            // its next word. So the client is asked for in between, and when it has gone the
+            // provider's connection is closed: it stops thinking for nobody.
+            let in_events = event_stream && response_encoding.is_empty();
+            let mut last = Vec::new();
             loop {
-                let n = reader.read(&mut buf)?;
+                let read = match in_events {
+                    true => in_turns(SILENCE, || reader.read(&mut buf)),
+                    false => reader.read(&mut buf),
+                };
+                let n = match read {
+                    Err(e) if in_events && e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if ends_an_event(&last) {
+                            write_chunk(&mut writer, STILL_THERE)?;
+                        }
+                        continue;
+                    }
+                    read => read?,
+                };
                 if n == 0 {
                     break;
                 }
@@ -4023,9 +4231,17 @@ impl Daemon {
                     whole.extend_from_slice(&buf[..n]);
                 }
                 write_chunk(&mut writer, &buf[..n])?;
+                last.extend_from_slice(&buf[..n]);
+                last.drain(..last.len().saturating_sub(4));
+                if let Some(r) = to_store.take() {
+                    let record = lock(&r.conv).record.clone();
+                    self.store_record(&record);
+                }
             }
             Ok(())
         })();
+        // Closes the provider's connection when the answer was not read to its end.
+        drop(reader);
         // A response that was not streamed carries its usage in the body.
         if scanner.usage.is_none() {
             if let Ok(response) = serde_json::from_slice(&whole) {
@@ -4135,8 +4351,6 @@ impl Daemon {
 
     // ---- MCP over HTTP ----------------------------------------------------
 
-    /// The repository an MCP call is about: named in the query, or the one the
-    /// agent last worked in.
     /// The prompt templates, from `<data dir>/prompts`.
     fn templates(&self) -> Arc<crate::enhance::Templates> {
         let mut cache = lock(&self.templates);
@@ -4162,83 +4376,117 @@ impl Daemon {
                 .any(|project| project.worktrees.iter().any(|checkout| checkout == root))
     }
 
+    /// The folder that the conversation behind a graph tool call works in: the
+    /// one its last request named, else the git repository Codex names with
+    /// the call (a conversation whose requests did not come through here).
+    /// `None` for a client that says neither.
+    fn mcp_cwd(&self, message: &Value) -> Option<PathBuf> {
+        let cwd = messages(message).iter().find_map(|m| {
+            let thread = argus_mcp::asking_thread(m);
+            let named = thread.and_then(|thread| lock(&self.histories).get(thread)?.cwd.clone());
+            named.or_else(|| argus_mcp::workspace(m).map(PathBuf::from))
+        })?;
+        Some(cwd.canonicalize().unwrap_or(cwd))
+    }
+
     /// The folder a graph tool call answers for: the one named in the URL (or
     /// the registered folder that holds it), else the registered folder that
     /// holds a file the call names by its absolute path (for that call), else
-    /// the registered folder that holds the working folder of the newest
-    /// conversation (ready or still being indexed: the call waits for it),
-    /// else the folder the session last named a file of, else the folder of
-    /// the newest answered request, else the only folder.
-    fn mcp_repo(self: &Arc<Self>, query: &str, session: Option<&str>, message: &Value) -> Option<Arc<Repo>> {
-        let named = query_value(query, "repo").map(PathBuf::from);
-        if named.is_none() {
-            let mut paths: Vec<PathBuf> = Vec::new();
-            let calls: Vec<&Value> = match message {
-                Value::Array(batch) => batch.iter().collect(),
-                single => vec![single],
-            };
-            for m in calls {
-                if m.get("method").and_then(Value::as_str) != Some("tools/call") {
-                    continue;
-                }
-                let args = argus_mcp::arguments(m.get("params").unwrap_or(&Value::Null));
-                let values: Vec<&Value> = match &args {
-                    Value::Object(o) => o.values().collect(),
-                    other => vec![other],
-                };
-                for v in values {
-                    let texts: Vec<&str> = match v {
-                        Value::String(s) => vec![s.as_str()],
-                        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
-                        _ => Vec::new(),
-                    };
-                    paths.extend(
-                        texts
-                            .into_iter()
-                            .map(|t| PathBuf::from(t.trim()))
-                            .filter(|p| p.is_absolute()),
-                    );
-                }
-            }
-            // A path decides for the call that names it. One call that reads
-            // a file of another folder (a sibling checkout) must not move the
-            // session there: its later calls go by the working folder again.
-            if let Some(repo) = paths.iter().find_map(|p| self.holding(p)) {
-                if let Some(id) = session {
-                    let mut folders = lock(&self.mcp_folders);
-                    if folders.len() >= 512 {
-                        folders.clear();
-                    }
-                    folders.insert(id.to_string(), repo.root.clone());
-                }
-                return Some(repo);
-            }
-            if let Some(repo) = lock(&self.last_cwd).clone().and_then(|cwd| self.holding(&cwd)) {
-                return Some(repo);
-            }
-            // No conversation has said where it works (the daemon was
-            // restarted, say): the folder the session last named a file of.
-            let remembered = session.and_then(|id| lock(&self.mcp_folders).get(id).cloned());
-            if let Some(repo) = remembered.and_then(|root| lock(&self.repos).get(&root).cloned()) {
-                return Some(repo);
-            }
-        }
-        let known = |root: &Path| lock(&self.repos).get(root).cloned();
-        if let Some(root) = named {
+    /// the registered folder (ready or still being indexed: the call waits for
+    /// it) that holds `cwd`, where the conversation that asks works
+    /// ([`Daemon::mcp_cwd`]), or the newest one when nobody says who asks. When
+    /// none holds that: the folder the asker last named a file of, else the one
+    /// of the newest answered request, else the only one. No `cwd`: Argus knows
+    /// nothing of the conversation that asks (its requests go to another
+    /// provider, say), so what others work on is no answer to it. With it how
+    /// that is known.
+    fn mcp_repo(
+        self: &Arc<Self>,
+        query: &str,
+        session: Option<&str>,
+        own: Option<&Path>,
+        cwd: Option<&Path>,
+        message: &Value,
+    ) -> (Option<Arc<Repo>>, Found) {
+        let known = |root: PathBuf| lock(&self.repos).get(&root).cloned();
+        if let Some(root) = query_value(query, "repo").map(PathBuf::from) {
             // The worktree of an issue is new when Claude Code asks about it:
             // indexed now, as for a conversation that works there. Until that
             // is done the call waits for it.
-            return known(&root).or_else(|| {
+            let repo = known(root.clone()).or_else(|| {
                 let root = root.canonicalize().ok()?;
                 self.repo_for(&root, self.may_index(&root), false)
-                    .or_else(|| known(&root))
+                    .or_else(|| known(root))
             });
+            return (repo, Found::Sure);
         }
-        let root = lock(&self.last_repo).clone().or_else(|| {
+        let calls = messages(message);
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for m in calls {
+            if m.get("method").and_then(Value::as_str) != Some("tools/call") {
+                continue;
+            }
+            let args = argus_mcp::arguments(m.get("params").unwrap_or(&Value::Null));
+            let values: Vec<&Value> = match &args {
+                Value::Object(o) => o.values().collect(),
+                other => vec![other],
+            };
+            for v in values {
+                let texts: Vec<&str> = match v {
+                    Value::String(s) => vec![s.as_str()],
+                    Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+                    _ => Vec::new(),
+                };
+                paths.extend(
+                    texts
+                        .into_iter()
+                        .map(|t| PathBuf::from(t.trim()))
+                        .filter(|p| p.is_absolute()),
+                );
+            }
+        }
+        // Conversations of one Codex program can share a session.
+        let asker = calls.iter().find_map(argus_mcp::asking_thread).or(session);
+        // A path decides for the call that names it. One call that reads a
+        // file of another folder (a sibling checkout) must not move the asker
+        // there: its later calls go by the working folder again.
+        if let Some(repo) = paths.iter().find_map(|p| self.holding(p)) {
+            if let Some(id) = asker {
+                let mut folders = lock(&self.mcp_folders);
+                if folders.len() >= 512 {
+                    folders.clear();
+                }
+                folders.insert(id.to_string(), repo.root.clone());
+            }
+            return (Some(repo), Found::Sure);
+        }
+        if let Some(repo) = cwd.and_then(|cwd| self.holding(cwd)) {
+            return (Some(repo), Found::Sure);
+        }
+        // No conversation has said where it works (the daemon was restarted,
+        // say), or it works above the folders that have a graph. The graph of
+        // a folder elsewhere is no answer to it.
+        let fits = |root: &PathBuf| own.is_none_or(|own| root.starts_with(own));
+        let named = asker.and_then(|id| lock(&self.mcp_folders).get(id).cloned());
+        let last = || lock(&self.last_repo).clone().filter(|_| cwd.is_some());
+        let only = || {
             let repos = lock(&self.repos);
             (repos.len() == 1).then(|| repos.keys().next().cloned()).flatten()
-        })?;
-        known(&root)
+        };
+        let named = named.filter(fits).and_then(known);
+        if named.is_some() {
+            return (named, Found::Named);
+        }
+        let repo = last().filter(fits).and_then(known);
+        (repo.or_else(|| only().filter(fits).and_then(known)), Found::Guessed)
+    }
+
+    /// Somebody begins who will ask about `root`: its first index begins too.
+    fn expect_calls(self: &Arc<Self>, root: &Path) {
+        let Ok(root) = root.canonicalize() else { return };
+        if self.holding(&root).is_none() && self.may_index(&root) {
+            self.start_first_index(&root);
+        }
     }
 
     /// The project `root` is a checkout of.
@@ -4248,10 +4496,12 @@ impl Daemon {
             .find(|project| project.root == root || project.worktrees.iter().any(|checkout| checkout == root))
     }
 
-    /// What answers for `root`, a checkout that is not indexed (auto-indexing
-    /// is off, say): another one of its project, or at least the main one that
-    /// still is being indexed.
-    fn stand_in(&self, root: &Path) -> Option<Arc<Repo>> {
+    /// What answers for `folder` in a checkout that is not indexed
+    /// (auto-indexing is off, say): another one of its project, or at least
+    /// the main one that still is being indexed.
+    fn stand_in(&self, folder: &Path) -> Option<Arc<Repo>> {
+        let root = folder.ancestors().find(|dir| dir.join(".git").exists());
+        let root = root.unwrap_or(folder);
         self.other_checkout(root)
             .or_else(|| self.holding(&self.project_of(root)?.root))
     }
@@ -4302,38 +4552,64 @@ impl Daemon {
     /// that could not be, a graph other calls keep busy) is an answer that
     /// says so, not an error: the client's turn goes on, and the model knows
     /// to ask again or to read the files. `waited` is the time spent waiting
-    /// for the folder, before the tool ran. `asker`: see [`Daemon::mcp_asker`].
+    /// for the folder, before the tool ran.
     fn mcp_call(
         &self,
         repo: Option<&Arc<Repo>>,
-        asked: Option<&str>,
-        asker: Option<&str>,
+        asked: Asker,
         name: &str,
         args: &Value,
         waited: &mut Duration,
     ) -> Result<String> {
         let started = Instant::now();
         let Some(repo) = repo else {
+            let folder = asked.folder.or(asked.cwd);
+            let folder = folder.map_or("the working folder".into(), Path::to_string_lossy);
             // A fact is not kept in the graph of another checkout: see below.
-            let asked_for = asked.filter(|_| name != "retain_memory").map(Path::new);
-            if let Some(other) = asked_for.and_then(|root| self.stand_in(root)) {
-                let answer = self.mcp_call(Some(&other), asked, asker, name, args, waited)?;
+            let about = asked.folder.filter(|_| name != "retain_memory");
+            if let Some(other) = about.and_then(|about| self.stand_in(about)) {
+                // The line below says whose answer it is.
+                let sure = Asker {
+                    found: Found::Sure,
+                    ..asked
+                };
+                let answer = self.mcp_call(Some(&other), sure, name, args, waited)?;
                 return Ok(format!(
-                    "note: {} has no graph of its own; this answer is about {} (another checkout, maybe another branch).\n{answer}",
-                    asked.unwrap_or_default(),
+                    "note: {folder} has no graph of its own; this answer is about {} (another checkout, maybe another branch).\n{answer}",
                     other.root.display()
                 ));
             }
-            let folder = match asked {
-                Some(asked) => asked.to_string(),
-                None => lock(&self.last_cwd)
-                    .clone()
-                    .map_or("the working folder".to_string(), |c| c.display().to_string()),
+            let Some(about) = asked.folder else {
+                return Ok("It is not known here where you work, so the graph has no answer. To ask about a project that has a graph, name a file in it by its absolute path. Else read the files instead.\n".to_string());
+            };
+            return Ok(match self.indexes_itself(about) {
+                Some(_) => format!(
+                    "No indexed folder holds {folder}, so the graph has no answer yet. A folder is indexed the first time Codex works in a git repository in it (or add it on the Argus page); ask again in a minute, and read the files for this step.\n"
+                ),
+                None => format!(
+                    "No indexed folder holds {folder}, so the graph has no answer. It gets a graph only when it is added on the Argus page. Read the files instead.\n"
+                ),
+            });
+        };
+        if asked.found != Found::Sure {
+            // A fact would be lost or wrong in another project.
+            if asked.found == Found::Guessed && name == "retain_memory" {
+                return Ok("Not stored: it is not clear which project this is about. Name a file of that project by its absolute path first (in get_file_outline, say), then store it again.\n".to_string());
+            }
+            let sure = Asker {
+                found: Found::Sure,
+                ..asked
+            };
+            let answer = self.mcp_call(Some(repo), sure, name, args, waited)?;
+            let why = match asked.folder {
+                Some(folder) => format!("one of the folders in {}", folder.display()),
+                None => "as it is not known here where you work".to_string(),
             };
             return Ok(format!(
-                "No indexed folder holds {folder}, so the graph has no answer yet. A folder is indexed the first time Codex works in a git repository in it (or add it on the Argus page); ask again in a minute, and read the files for this step.\n"
+                "note: this answer is about {}, {why}. To ask about another folder, name a file in it by its absolute path.\n{answer}",
+                repo.root.display()
             ));
-        };
+        }
         // A folder still being indexed: wait for it rather than fail.
         let indexing = || lock_now(&repo.state).is_some_and(|s| matches!(*s, RepoState::Indexing));
         let deadline = started + MCP_INDEX_WAIT;
@@ -4351,8 +4627,8 @@ impl Daemon {
                 if let Some(mut state) = lock_within(&other.state, Duration::from_secs(5)) {
                     if let RepoState::Ready(server) = &mut *state {
                         *waited = started.elapsed();
-                        server.set_cwd(lock(&self.last_cwd).clone());
-                        let answer = server.call_in(asker, name, args)?;
+                        server.set_cwd(asked.cwd.map(Path::to_path_buf));
+                        let answer = server.call_in(asked.by, name, args)?;
                         return Ok(format!(
                             "note: {} is still being indexed; this answer comes from the graph of {} (another checkout, maybe another branch).\n{answer}",
                             repo.root.display(),
@@ -4373,8 +4649,8 @@ impl Daemon {
         };
         match &mut *state {
             RepoState::Ready(server) => {
-                server.set_cwd(lock(&self.last_cwd).clone());
-                let answer = server.call_in(asker, name, args);
+                server.set_cwd(asked.cwd.map(Path::to_path_buf));
+                let answer = server.call_in(asked.by, name, args);
                 if name == "retain_memory" {
                     if let (Some(daemon), repo) = (self.me.upgrade(), repo.clone()) {
                         std::thread::spawn(move || daemon.share_facts(&repo));
@@ -4427,7 +4703,6 @@ impl Daemon {
         }
         let url = request.url().to_string();
         let (_, query) = split_url(&url);
-        let asked = query_value(query, "repo");
         // Streamable HTTP sessions: an id is given with the answer to
         // `initialize` and sent back by the client with every later request.
         // The folder a session last named a file of is remembered per id. An
@@ -4463,15 +4738,29 @@ impl Daemon {
             );
         }
         let initialize = |m: &Value| m.get("method").and_then(Value::as_str) == Some("initialize");
-        let initializing = match &message {
-            Value::Array(batch) => batch.iter().any(initialize),
-            single => initialize(single),
-        };
+        let initializing = messages(&message).iter().any(initialize);
         let issued = (session.is_none() && initializing).then(new_session_id);
         if issued.is_some() {
             session = issued.clone();
         }
-        let repo = self.mcp_repo(query, session.as_deref(), &message);
+        let own = self.mcp_cwd(&message);
+        let named = query_value(query, "repo").map(PathBuf::from).or_else(|| own.clone());
+        let says_who = messages(&message).iter().any(|m| argus_mcp::asking_thread(m).is_some());
+        let newest = || lock(&self.last_cwd).clone().filter(|_| !says_who);
+        let cwd = own.clone().or_else(newest);
+        // Only a call needs a graph, and may wait for it. Codex 0.180 begins without the tools of
+        // a server that takes longer than a second to say which it has.
+        let calls = |m: &Value| m.get("method").and_then(Value::as_str) == Some("tools/call");
+        let (repo, found) = match messages(&message).iter().any(calls) {
+            true => self.mcp_repo(query, session.as_deref(), own.as_deref(), cwd.as_deref(), &message),
+            false => (None, Found::Sure),
+        };
+        // A client that never says who asks is told nothing of it.
+        let found = if says_who || own.is_some() { found } else { Found::Sure };
+        if let Some(root) = query_value(query, "repo").filter(|_| initializing && repo.is_none()) {
+            let daemon = self.clone();
+            std::thread::spawn(move || daemon.expect_calls(Path::new(&root)));
+        }
         let folder = repo
             .as_ref()
             .map_or("(no folder)".to_string(), |r| r.root.display().to_string());
@@ -4484,14 +4773,13 @@ impl Daemon {
             // A panic in a tool is an answered error with its reason in the
             // log, not a connection closed without a word.
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.mcp_call(
-                    repo.as_ref(),
-                    asked.as_deref(),
-                    asker.as_deref(),
-                    name,
-                    args,
-                    &mut waited,
-                )
+                let asked = Asker {
+                    folder: named.as_deref(),
+                    cwd: cwd.as_deref(),
+                    by: asker.as_deref(),
+                    found,
+                };
+                self.mcp_call(repo.as_ref(), asked, name, args, &mut waited)
             }))
             .unwrap_or_else(|panic| Err(anyhow!("internal error in {name}: {}", panic_text(panic.as_ref()))));
             let took = started.elapsed();
@@ -5302,9 +5590,13 @@ impl Daemon {
             self.cfg.codex_home.clone().ok_or_else(|| {
                 anyhow!("no agent home folder is configured (mount ~/.codex and set ARGUS_CODEX_HOME)")
             })?;
-        let known: std::collections::HashSet<String> = self.usage.list_usage(0)?.into_iter().map(|r| r.id).collect();
+        let known = self.usage.list_usage(0)?.into_iter().map(|r| (r.id.clone(), r));
+        let known: HashMap<String, UsageRecord> = known.collect();
         let (mut imported, mut skipped, mut failed, mut background) = (0, 0, 0, 0);
-        let mut stack = vec![home.join("sessions")];
+        // By the thread and the second id in the name: a session in which an earlier message
+        // was edited has several files.
+        let mut files: BTreeMap<(String, String), (argus_usage::ParsedSession, i64)> = BTreeMap::new();
+        let mut stack = vec![home.join("sessions"), home.join("archived_sessions")];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {
@@ -5325,8 +5617,7 @@ impl Daemon {
                     background += 1;
                     continue;
                 }
-                let id = stable_id(&["session", &session.session_id]);
-                if session.session_id.is_empty() || known.contains(&id) || session.usage.total() == 0 {
+                if session.session_id.is_empty() {
                     skipped += 1;
                     continue;
                 }
@@ -5337,27 +5628,75 @@ impl Daemon {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
-                let record = UsageRecord {
-                    id,
-                    task_id: session.session_id.clone(),
-                    attempt: 1,
-                    level: "top".to_string(),
-                    runner: "codex".to_string(),
-                    model: session.model.clone(),
-                    session_id: session.session_id.clone(),
-                    started_at: when,
-                    finished_at: when,
-                    input_tokens: session.usage.input_tokens,
-                    cached_input_tokens: session.usage.cached_input_tokens,
-                    reasoning_tokens: session.usage.reasoning_tokens,
-                    output_tokens: session.usage.output_tokens,
-                    outcome: outcome::UNKNOWN.to_string(),
-                    mode: "history".to_string(),
-                    ..UsageRecord::default()
+                let part = argus_usage::rollout_part(&name).unwrap_or("");
+                let key = (session.session_id.clone(), part.to_string());
+                let file = match files.remove(&key) {
+                    // Somebody made a copy of it.
+                    Some((other, at)) => (other.merged_with(&session), when.max(at)),
+                    None => (session, when),
                 };
-                self.usage.put_usage(&record)?;
-                imported += 1;
+                files.insert(key, file);
             }
+        }
+        let mut sessions: BTreeMap<String, (argus_usage::ParsedSession, i64)> = BTreeMap::new();
+        for ((id, _), (file, when)) in files {
+            let whole = match sessions.remove(&id) {
+                Some((earlier, at)) => (earlier.followed_by(file), when.max(at)),
+                None => (file, when),
+            };
+            sessions.insert(id, whole);
+        }
+        for (session_id, (session, when)) in sessions {
+            let id = stable_id(&["session", &session_id]);
+            let (before, used) = (known.get(&id), &session.usage);
+            // What went through Argus was counted there. What an import wrote is counted again: the
+            // session went on since then, or an older Argus counted it wrong.
+            let is_counted = before.is_some_and(|r| {
+                r.mode != "history"
+                    || [
+                        r.input_tokens,
+                        r.cached_input_tokens,
+                        r.reasoning_tokens,
+                        r.output_tokens,
+                    ] == [
+                        used.input_tokens,
+                        used.cached_input_tokens,
+                        used.reasoning_tokens,
+                        used.output_tokens,
+                    ]
+            });
+            // A copy that used nothing itself was counted with what it is a copy of.
+            if is_counted || before.is_none() && used.total() == 0 {
+                skipped += 1;
+                continue;
+            }
+            let outcome = before.map_or_else(|| outcome::UNKNOWN.to_string(), |r| r.outcome.clone());
+            let record = UsageRecord {
+                id,
+                task_id: session_id.clone(),
+                attempt: 1,
+                level: "top".to_string(),
+                runner: "codex".to_string(),
+                model: session.model,
+                session_id,
+                started_at: when,
+                finished_at: when,
+                input_tokens: session.usage.input_tokens,
+                cached_input_tokens: session.usage.cached_input_tokens,
+                reasoning_tokens: session.usage.reasoning_tokens,
+                output_tokens: session.usage.output_tokens,
+                outcome,
+                mode: "history".to_string(),
+                ..UsageRecord::default()
+            };
+            // It may have gone on through Argus while all the files were read.
+            let now = self.usage.get_usage(&record.id)?;
+            if now.is_some_and(|now| now.mode != "history") {
+                skipped += 1;
+                continue;
+            }
+            self.usage.put_usage(&record)?;
+            imported += 1;
         }
         Ok(json!({ "imported": imported, "skipped": skipped, "unreadable": failed, "background": background }))
     }
@@ -5436,6 +5775,7 @@ impl Daemon {
                     settings.apply(patch, now)?;
                     *lock(&self.settings) = settings.clone();
                     *lock(&self.settings_error) = None;
+                    self.limit_since();
                     self.save();
                     Ok(json!(settings))
                 }),
@@ -5552,6 +5892,10 @@ impl Daemon {
             respond_json(request, 200, &health());
         } else if path == "/favicon.ico" {
             let _ = request.respond(Response::empty(204));
+        } else if path.contains("/.well-known/") {
+            // Codex asks a server of tools here how to sign in to it. Nobody signs in to
+            // Argus, and the provider has nothing to say about it.
+            let _ = request.respond(Response::empty(404));
         } else {
             self.proxy(request);
         }
@@ -6054,6 +6398,10 @@ impl argus_board::Host for Daemon {
         argus_projects::starts_graph_tools(&Daemon::codex_home(self))
     }
 
+    fn counted(&self, thread: &str) -> Tokens {
+        lock(&self.used).get(thread).copied().unwrap_or_default()
+    }
+
     fn codex_options(&self) -> Vec<(String, Value)> {
         Daemon::codex_options(self)
     }
@@ -6142,9 +6490,14 @@ impl argus_agent::Host for Daemon {
 
     fn graph(&self, root: &Path, tool: &str, args: &Value) -> Result<String> {
         let repo = self.holding(root);
-        let asked = root.to_string_lossy();
+        let asked = Asker {
+            folder: Some(root),
+            cwd: Some(root),
+            by: None,
+            found: Found::Sure,
+        };
         let mut waited = Duration::ZERO;
-        self.mcp_call(repo.as_ref(), Some(&asked), None, tool, args, &mut waited)
+        self.mcp_call(repo.as_ref(), asked, tool, args, &mut waited)
     }
 
     fn graph_roots(&self) -> Vec<PathBuf> {
@@ -6179,6 +6532,9 @@ pub fn run(daemon: Arc<Daemon>, server: tiny_http::Server) {
             }
         });
     }
+    // Only the user's shell may know where Codex is, and it can take seconds to say so: it is
+    // asked before somebody looks.
+    std::thread::spawn(argus_core::programs::find_codex);
     for request in server.incoming_requests() {
         let daemon = daemon.clone();
         std::thread::spawn(move || daemon.handle(request));
@@ -6807,6 +7163,7 @@ mod tests {
             background_removed: BTreeMap::new(),
             waited_for_graph: false,
             carried: Carried::default(),
+            limit_told: None,
             raw_retries: 0,
             withheld: WithheldItems::default(),
             effort: String::new(),
@@ -6856,6 +7213,7 @@ mod tests {
             background_removed: BTreeMap::new(),
             waited_for_graph: false,
             carried: Carried::default(),
+            limit_told: None,
             raw_retries: 0,
             withheld: WithheldItems::default(),
             effort: String::new(),
@@ -7190,6 +7548,19 @@ mod tests {
             "{found}"
         );
         assert!(found.contains("a.warm_cache"), "{found}");
+        // One that Codex only names as its folder is told the same, and nothing else.
+        let guessed = Asker {
+            folder: Some(&worktree),
+            cwd: Some(&worktree),
+            by: None,
+            found: Found::Guessed,
+        };
+        let args = json!({ "query": "warm_cache" });
+        let mut waited = Duration::ZERO;
+        let told = daemon.mcp_call(None, guessed, "search_symbols", &args, &mut waited);
+        let told = told.unwrap();
+        assert!(told.contains("has no graph of its own"), "{told}");
+        assert_eq!(told.matches("note: ").count(), 1, "{told}");
         // A fact of a branch is not kept as one of another.
         assert!(ask("retain_memory").starts_with("No indexed folder holds"));
         let own = daemon

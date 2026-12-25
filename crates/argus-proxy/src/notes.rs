@@ -15,10 +15,10 @@
 //! history, the hash no longer matches and the note is gone with the cache.
 
 use crate::command::{
-    basename, patched_in, path_words, plain_stages, script_strings, statements, Purpose, ScriptPlan, CHECK_TOOLS,
-    LAUNCHERS,
+    basename, patched_in, path_words, plain_stages, script_patches, script_strings, statements, Purpose, ScriptPlan,
+    CHECK_TOOLS, LAUNCHERS,
 };
-use crate::responses::{Ran, Usage};
+use crate::responses::{in_plan_mode, Ran, Usage};
 use crate::session::{without_context_tags, Graph, Options};
 use argus_core::names::Marker;
 use argus_core::schema::Schema;
@@ -158,20 +158,17 @@ fn instructions(body: &Value) -> Option<&str> {
 
 /// The lines that the instructions or a message in front of the first one the
 /// person typed (AGENTS.md) have already: such a conversation says nothing
-/// about them, in either arm.
+/// about them, in either arm. Nor does one that starts in Codex's Plan mode
+/// about [`FOCUS_LINE`], which asks for a change.
 pub(crate) fn told_by_the_user(body: &Value, first_typed: usize) -> Lines {
     let input = body.get("input").and_then(Value::as_array);
+    let before = input.map_or(&[][..], |input| &input[..first_typed.min(input.len())]);
     let says = |is_line: fn(&str) -> bool| {
-        instructions(body).is_some_and(is_line)
-            || input
-                .into_iter()
-                .flatten()
-                .take(first_typed)
-                .any(|item| message_says(item, is_line))
+        instructions(body).is_some_and(is_line) || before.iter().any(|item| message_says(item, is_line))
     };
     Lines {
         batch: says(is_batch_line),
-        focus: says(is_focus_line),
+        focus: says(is_focus_line) || in_plan_mode(before),
     }
 }
 
@@ -591,10 +588,14 @@ impl Request {
             window = self.count_request(memory);
         }
         // A title or an approval asked for under the same id says nothing about
-        // the work: neither what was done nor which summaries it had.
-        if self.asked != Asked::Background {
+        // the work: neither what was done nor which summaries it had. Nor does a
+        // second summary asked for before the work went on from the first.
+        let last_summary = self.summaries.last().copied();
+        let is_second = self.asked == Asked::Summary
+            && memory.met
+            && last_summary.is_some_and(|summary| !memory.summaries.contains(&summary));
+        if self.asked != Asked::Background && !is_second {
             memory.met = true;
-            let last_summary = self.summaries.last().copied();
             if let Some(changed) = self.changed {
                 memory.changed = Arc::new(changed);
             } else if memory.last_summary != last_summary {
@@ -874,14 +875,13 @@ impl Work {
     /// commands: Codex likes to loop over a list of them. A check in such a
     /// list is left out, as nothing says that it ran.
     fn script(&mut self, places: &mut Places, home: &Path, text: &str, now: usize) {
-        let strings = script_strings(text, MAX_SCRIPT_STRINGS).into_iter();
-        let (patches, commands): (Vec<String>, Vec<String>) = strings.partition(|s| s.contains(PATCH));
-        // One in a string that is put together is taken as the script has it.
-        let raw = patches.is_empty().then_some(text);
-        for patch in patches.iter().map(String::as_str).chain(raw) {
+        let (patches, beside) = script_patches(text);
+        // One that cannot be read is taken as the script has it.
+        for patch in patches.iter().chain([&beside]) {
             self.wrote(places, home, &Edit::new(patch, None));
         }
-        for command in commands.iter().rev() {
+        let commands = script_strings(text, MAX_SCRIPT_STRINGS);
+        for command in commands.iter().filter(|s| !s.contains(PATCH)).rev() {
             for s in statements(command).into_iter().flatten().rev() {
                 if let Purpose::ReadRange { path, start, end, .. } = &s.purpose {
                     let dir = places.dir(None, &s.dirs);

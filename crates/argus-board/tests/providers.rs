@@ -291,7 +291,7 @@ fn another_provider_is_told_what_was_said_meanwhile() {
 
     // Its own words it has; then Codex hears what it missed, once.
     b.discuss(&id, "And?");
-    assert_eq!(b.called(3).stdin, "And?\n");
+    assert_eq!(b.called(3).stdin, "Message from the developer:\n\nAnd?\n");
     b.post(&format!("board/issues/{id}"), json!({ "use": null }));
     b.behave(ANSWER);
     b.discuss(&id, "Agreed?");
@@ -307,7 +307,7 @@ fn another_provider_is_told_what_was_said_meanwhile() {
         assert!(call.stdin.contains(said), "{said} is missing in {}", call.stdin);
     }
     b.discuss(&id, "Good.");
-    assert_eq!(b.called(5).stdin, "Good.\n");
+    assert_eq!(b.called(5).stdin, "Message from the developer:\n\nGood.\n");
 }
 
 #[test]
@@ -644,6 +644,63 @@ fn what_a_failed_run_used_is_not_counted_for_the_next() {
     assert_eq!(run_row(&b, &id)["tokens"], Value::Null);
     assert_eq!(used(520), Value::Null, "how much of it is its own is not known");
     assert_eq!(used(540), 20);
+}
+
+#[test]
+fn a_run_shows_what_argus_counted_for_it() {
+    let b = Bench::new();
+    let id = b.issue("Fix");
+    let of = |input: u64| Tokens {
+        input,
+        cached: input / 2,
+        output: 9,
+        reasoning: 3,
+    };
+    let counts = |counts: &[Tokens]| *b.host.counted.lock().unwrap() = counts.to_vec();
+    let input = || run_row(&b, &id)["tokens"]["input"].clone();
+    // Codex says 100: the summary of a compaction and an agent are missing there.
+    counts(&[of(180)]);
+    b.behave(TALK);
+    b.discuss(&id, "Why?");
+    let whole = json!({ "input": 180, "cached": 90, "output": 9, "reasoning": 3 });
+    assert_eq!(run_row(&b, &id)["tokens"], whole);
+    // The next run has its own part, once the last answer is counted too.
+    let mut late = of(400);
+    late.output = 18;
+    counts(&[of(180), of(200), late]);
+    b.behave(
+        &TALK
+            .replace(r#""input_tokens":100"#, r#""input_tokens":250"#)
+            .replace(r#""output_tokens":9"#, r#""output_tokens":18"#),
+    );
+    b.discuss(&id, "And now?");
+    assert_eq!(input(), 220);
+    // One that fails or is stopped has a number as well.
+    counts(&[late, of(450)]);
+    b.behave(
+        "echo '{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}'\necho '{\"type\":\"turn.started\"}'\nexit 1\n",
+    );
+    b.discuss(&id, "x");
+    assert_eq!(input(), 50);
+    // Somebody went on in the terminal: Codex counts that for the next run.
+    let went_on = of(600);
+    counts(&[went_on, of(640)]);
+    b.behave(&TALK.replace(r#""input_tokens":100"#, r#""input_tokens":500"#));
+    b.discuss(&id, "x");
+    b.behave(&TALK.replace(r#""input_tokens":100"#, r#""input_tokens":690"#));
+    counts(&[went_on, of(640)]);
+    b.discuss(&id, "x");
+    assert_eq!(input(), 40);
+    // Codex's requests go elsewhere now: its own count is all there is.
+    b.behave("echo '{\"type\":\"turn.started\"}'\nexit 1\n");
+    counts(&[late]);
+    b.discuss(&id, "x");
+    b.behave(&TALK.replace(r#""input_tokens":100"#, r#""input_tokens":700"#));
+    b.discuss(&id, "x");
+    assert_eq!(input(), Value::Null, "how much of it is its own is not known");
+    b.behave(&TALK.replace(r#""input_tokens":100"#, r#""input_tokens":730"#));
+    b.discuss(&id, "x");
+    assert_eq!(input(), 30);
 }
 
 #[test]

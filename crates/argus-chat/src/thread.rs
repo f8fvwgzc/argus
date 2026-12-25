@@ -7,7 +7,7 @@ use crate::command::{visible, Own};
 use crate::items::{self, now_ms, Item, Kind, Output, Tokens, COMPACTING, STOPPED};
 use crate::questions::Question;
 use crate::stored::{self, Stamp};
-use argus_projects::one_line;
+use argus_projects::{client_of, one_line};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 
 /// Characters of a title, and of the line of the last message.
 pub(crate) const TITLE_MAX: usize = 120;
+
+/// Characters of the reason that Codex's own reviewer or a hook gives.
+const REASON_MAX: usize = 300;
 
 /// The names of models by their ids.
 pub(crate) type Names = HashMap<String, String>;
@@ -81,7 +84,7 @@ impl About {
             effort: text("reasoningEffort"),
             started_at: thread["createdAt"].as_i64().unwrap_or(0),
             updated_at: thread["updatedAt"].as_i64().unwrap_or(0),
-            source: source(&text("originator"), &thread["source"]),
+            source: client_of(&text("originator"), thread["source"].as_str().unwrap_or_default()),
             // Codex moves the file and does not say it otherwise.
             archived: file
                 .iter()
@@ -102,34 +105,15 @@ impl About {
             .unwrap_or_else(|| "New chat".to_string())
     }
 
+    /// Whether `word`, in small letters, stands in its name or in what it begins with.
+    pub(crate) fn is_named(&self, word: &str) -> bool {
+        let names = [&self.name, &self.preview];
+        names.iter().any(|name| name.to_lowercase().contains(word))
+    }
+
     /// Whether the title is only what its first message says.
     pub(crate) fn is_unnamed(&self) -> bool {
         self.name.is_empty() && !self.preview.is_empty()
-    }
-}
-
-/// Where a thread was started. Codex calls every client of its server `vscode`,
-/// so the client's own name goes first.
-fn source(originator: &str, source: &Value) -> &'static str {
-    let name = originator.to_ascii_lowercase();
-    let source = source.as_str().unwrap_or("");
-    if name.starts_with("argus") {
-        "argus"
-    } else if name.contains("desktop") {
-        "desktop"
-    } else if ["vscode", "jetbrains", "xcode", "cursor", "ide"]
-        .iter()
-        .any(|ide| name.contains(ide))
-    {
-        "ide"
-    } else if source == "exec" || name.contains("exec") {
-        "exec"
-    } else if source == "cli" || name.contains("cli") || name.contains("tui") {
-        "cli"
-    } else if source == "vscode" {
-        "ide"
-    } else {
-        "other"
     }
 }
 
@@ -182,19 +166,25 @@ pub(crate) struct State {
     /// What running commands have written.
     outputs: HashMap<String, Output>,
     /// Commands that run, by the key of their row, with Codex's name for the
-    /// process. They can outlive their turn, as a server that was started to try
-    /// something does.
+    /// process: empty for one that Codex asked about first, as it says that name only
+    /// in a list of its own. They can outlive their turn, as a server that was started
+    /// to try something does.
     commands: HashMap<String, String>,
     /// Messages from here that the model has not read yet, by the id they were
     /// sent with, and the ids of those that were read before that was noted.
     unread: Vec<String>,
     read: Vec<String>,
+    /// A hook turned a message of this turn away before it was noted here.
+    refused: bool,
     /// Codex's server has the thread open, and nobody else can write to it.
     pub loaded: bool,
     /// Codex's server is about to have it open. The lock on it is that one's.
     pub opening: bool,
     /// This daemon works with it: it was opened here and not let go since.
     pub open: bool,
+    /// When it was opened here last, and when Codex's server closed it last.
+    pub since: Option<Instant>,
+    pub closed: Option<Instant>,
     /// Its file as it was last read, and from when on it may be read again.
     read_at: Option<(Option<Stamp>, Instant)>,
     pub turn: Option<Turn>,
@@ -212,9 +202,14 @@ pub(crate) struct State {
     pub level: Option<Access>,
     /// Another chat with the same agents works, or has worked beside this turn, on another level.
     pub mixed: bool,
+    /// Somebody said yes to something for the rest of the chat. Codex goes by that as long as it
+    /// has the thread open, whatever the level is by then.
+    pub allowed: bool,
     /// The one that opened this agent. Codex has it down as an agent of that one, also when it
     /// works for a copy.
     pub under: Option<String>,
+    /// It is an agent as older models have them.
+    pub is_older: bool,
     /// Why the last turn failed.
     pub failed: String,
     pub plan: Vec<Step>,
@@ -229,6 +224,16 @@ pub(crate) struct State {
     pub seen: Instant,
 }
 
+/// What Codex says of its own reviewer, beside the items for each decision.
+pub(crate) const REVIEWER: &str = "guardianWarning";
+
+/// Whether the reviewer refused so much that Codex ends the turn. All else under that name
+/// stands in the items too.
+pub(crate) fn has_stopped(params: &Value) -> bool {
+    let message = params["message"].as_str();
+    message.is_some_and(|message| message.contains("too many approval requests"))
+}
+
 fn new_epoch() -> String {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     format!("{:x}-{}", now_ms(), COUNT.fetch_add(1, Ordering::Relaxed))
@@ -237,6 +242,11 @@ fn new_epoch() -> String {
 /// The key of a row: Codex numbers items anew in some turns.
 fn key(turn: &str, item: &str) -> String {
     format!("{turn}/{item}")
+}
+
+/// Whether the row with this key is the one of `item`.
+pub(crate) fn is_of(key: &str, item: &str) -> bool {
+    key.split_once('/').is_some_and(|(_, of)| of == item)
 }
 
 /// What a chat says of an MCP server that it has to do without.
@@ -274,9 +284,12 @@ impl State {
             commands: HashMap::new(),
             unread: Vec::new(),
             read: Vec::new(),
+            refused: false,
             loaded: false,
             opening: false,
             open: false,
+            since: None,
+            closed: None,
             read_at: None,
             turn: None,
             over: String::new(),
@@ -285,7 +298,9 @@ impl State {
             ended: false,
             level: None,
             mixed: false,
+            allowed: false,
             under: None,
+            is_older: false,
             failed: String::new(),
             plan: Vec::new(),
             questions: Vec::new(),
@@ -392,6 +407,7 @@ impl State {
     pub(crate) fn opened(&mut self) {
         (self.loaded, self.open) = (true, true);
         self.used = Instant::now();
+        self.since = Some(self.used);
         self.changed();
     }
 
@@ -422,6 +438,29 @@ impl State {
     /// The row of an item, for a question about it.
     pub(crate) fn row(&self, turn: &str, item: &str) -> Option<&Item> {
         self.places.get(&key(turn, item)).map(|place| &self.rows[*place])
+    }
+
+    /// The item of the call of a tool that Codex asks about for an MCP server. It does not name it:
+    /// the newest one that runs in that turn, with the server and the arguments it does name.
+    pub(crate) fn call_asked_about(&self, asked: &Value) -> Option<&str> {
+        let meta = &asked["_meta"];
+        if meta["codex_approval_kind"] != "mcp_tool_call" {
+            return None;
+        }
+        let call = json!({ "type": "mcpToolCall", "server": asked["serverName"], "arguments": meta["tool_params"] });
+        let call = items::row(&call, &self.about.cwd, &self.own)?;
+        let is_it = |row: &&Item| {
+            let of_server = row.tool.as_ref().zip(call.tool.as_ref());
+            row.running && row.args == call.args && of_server.is_some_and(|(tool, server)| tool.starts_with(server))
+        };
+        let mut items = self
+            .rows
+            .iter()
+            .rev()
+            .filter(is_it)
+            .filter_map(|row| row.key.split_once('/'));
+        let turn = asked["turnId"].as_str()?;
+        items.find(|(of, _)| *of == turn).map(|(_, item)| item)
     }
 
     /// The rows that changed after `after`.
@@ -559,14 +598,14 @@ impl State {
             }
             // Only when Codex's own settings say so: on the other levels the user is asked.
             "item/autoApprovalReview/completed" => {
-                let what = self.reviewed(&params["action"]);
-                let said = match params["review"]["status"].as_str() {
-                    Some("approved") => format!("Codex's own reviewer allowed {what}."),
-                    Some("denied") => format!("Codex's own reviewer refused {what}."),
-                    _ => format!("Codex's own reviewer gave no answer about {what}."),
-                };
+                let said = self.review(params);
                 self.note(&key(turn, &format!("review/{}", text("reviewId"))), said);
             }
+            REVIEWER if has_stopped(params) => {
+                let turn = self.turn.as_ref().map_or("", |turn| &turn.id).to_string();
+                self.note(&key(&turn, "reviews"), text("message").trim().to_string());
+            }
+            "hook/completed" => self.hook(turn, &params["run"]),
             "warning" => {
                 let text = text("message").trim();
                 if !text.is_empty() {
@@ -609,7 +648,7 @@ impl State {
             before: self.usage.map(|usage| usage.total),
             instead: None,
         });
-        (self.answered, self.asks, self.ended) = (false, false, false);
+        (self.answered, self.asks, self.ended, self.refused) = (false, false, false, false);
         self.failed.clear();
         if self.plan.iter().all(|step| step.status == "done") {
             self.plan.clear();
@@ -640,7 +679,7 @@ impl State {
         self.unread.push(sent.to_string());
         if self.turn.is_none() {
             // The turn it went into is over already.
-            self.settle(false);
+            self.settle(Over::Done);
         }
     }
 
@@ -659,9 +698,11 @@ impl State {
         if !row.ok && old.is_some_and(|old| old.kind == Kind::Tool && old.text == STOPPED) {
             row.text = STOPPED.to_string();
         }
-        match item["processId"].as_str().filter(|_| started) {
-            Some(process) => drop(self.commands.insert(row.key.clone(), process.to_string())),
-            None => drop(self.commands.remove(&row.key)),
+        if started && item["type"] == "commandExecution" {
+            let process = item["processId"].as_str().unwrap_or("");
+            self.commands.insert(row.key.clone(), process.to_string());
+        } else {
+            self.commands.remove(&row.key);
         }
         if row.kind == Kind::User {
             self.cut_short();
@@ -743,6 +784,23 @@ impl State {
         self.changed();
     }
 
+    /// What Codex's own reviewer decided, and why it refused something.
+    pub(crate) fn review(&self, params: &Value) -> String {
+        const FAILED: &str = "Automatic approval review failed";
+        let what = self.reviewed(&params["action"]);
+        let why = params["review"]["rationale"].as_str().unwrap_or("").trim();
+        match (params["review"]["status"].as_str(), why.strip_prefix(FAILED)) {
+            (Some("approved"), _) => format!("Codex's own reviewer allowed {what}."),
+            (Some("denied"), None) => format!("Codex's own reviewer refused {what}{}", because(why)),
+            (_, failed) => {
+                let why = failed.unwrap_or(why).trim_start_matches([':', ' ']);
+                let error: Value = serde_json::from_str(why).unwrap_or_default();
+                let why = error["error"]["message"].as_str().unwrap_or(why);
+                format!("Codex's own reviewer gave no answer about {what}{}", because(why))
+            }
+        }
+    }
+
     /// What Codex had its own reviewer look at.
     fn reviewed(&self, action: &Value) -> String {
         let text = |key: &str| action[key].as_str().unwrap_or("");
@@ -761,6 +819,39 @@ impl State {
         self.put(Item::new(Kind::Note, key, text));
     }
 
+    /// A hook of Codex's settings has run. What it refuses Codex says nowhere else.
+    fn hook(&mut self, turn: &str, run: &Value) {
+        let text = |key: &str| run[key].as_str().unwrap_or("");
+        let (status, event) = (text("status"), text("eventName"));
+        let did = match (status, event) {
+            ("blocked" | "stopped", "userPromptSubmit") => "A hook did not let the message through",
+            // Codex goes on with what the hook said.
+            ("blocked" | "stopped", "postToolUse") => "A hook told Codex",
+            ("stopped", _) => "A hook stopped Codex",
+            ("blocked", "stop" | "subagentStop") => "A hook had Codex go on",
+            ("blocked", _) => "A hook refused what Codex wanted to do",
+            _ => return,
+        };
+        // The model gets no message, and nobody overlooked it.
+        if event == "userPromptSubmit" || (status, event) == ("stopped", "sessionStart") {
+            match self.unread.is_empty() {
+                true => self.refused = true,
+                false => {
+                    let refused = self.unread.remove(0);
+                    self.finish(&refused, |row| row.ok = false);
+                }
+            }
+        }
+        // The reason first. What it gave the model to know beside that can be long.
+        let mut said: Vec<&Value> = run["entries"].as_array().into_iter().flatten().collect();
+        said.sort_by_key(|entry| entry["kind"] == "context");
+        let said: Vec<&str> = said.iter().filter_map(|entry| entry["text"].as_str()).collect();
+        let note = format!("{did}{}", because(&said.join(" ")));
+        // Its time has only seconds: two runs of a hook can share it.
+        let run = format!("hook/{}/{}/{}", text("id"), run["startedAt"], self.rows.len());
+        self.note(&key(turn, &run), note);
+    }
+
     fn end(&mut self, turn: &Value, names: &Names) {
         let id = turn["id"].as_str().unwrap_or("");
         // Stopped at once, the first turn of an agent has an end without a beginning.
@@ -770,9 +861,13 @@ impl State {
         }
         self.begin(id);
         let ran = self.turn.take().unwrap_or_default();
-        let stopped = turn["status"] == "interrupted";
-        self.answered &= stopped || !self.asks;
-        self.settle(stopped);
+        let over = match turn["status"].as_str() {
+            Some("interrupted") => Over::Stopped,
+            Some("completed") => Over::Done,
+            _ => Over::Broken,
+        };
+        self.answered &= over == Over::Stopped || !self.asks;
+        self.settle(over);
         self.failed = match turn["status"].as_str() {
             Some("failed") => items::error_text(&turn["error"]),
             _ => String::new(),
@@ -796,9 +891,13 @@ impl State {
     }
 
     /// A turn is over: end what its rows say is still open, but for commands,
-    /// which go on. `stopped`: it did not come to its own end.
-    fn settle(&mut self, stopped: bool) {
-        self.questions.clear();
+    /// which go on.
+    fn settle(&mut self, over: Over) {
+        // Nobody said yes to these, so they never began.
+        let asked = std::mem::take(&mut self.questions);
+        let never_began = |key: &str| asked.iter().any(|question| is_of(key, &question.item));
+        self.commands
+            .retain(|key, process| !process.is_empty() || !never_began(key));
         for step in self.plan.iter_mut().filter(|step| step.status == "running") {
             step.status = "pending";
         }
@@ -809,11 +908,25 @@ impl State {
             self.finish(&key, |row| match row.kind {
                 Kind::Assistant | Kind::Reasoning => {}
                 Kind::Note => row.text = "The conversation was not summarized.".to_string(),
-                Kind::Tool if stopped => (row.ok, row.text) = (false, STOPPED.to_string()),
+                Kind::Tool if over == Over::Stopped => (row.ok, row.text) = (false, STOPPED.to_string()),
+                Kind::Tool if never_began(&row.key) => {
+                    (row.ok, row.output) = (false, Some("Not done: nobody said yes.".to_string()));
+                }
+                // It goes on without the turn, as a slow tool of an MCP server does when a message
+                // comes meanwhile. What comes of it Codex says later, but not when a script has
+                // given it up.
+                Kind::Tool if over == Over::Done => {
+                    let so_far = || "It had not answered when the turn was over.".to_string();
+                    if !row.files.is_empty() {
+                        // An edit has its lines from the start, before anybody said yes.
+                        (row.ok, row.output) = (false, None);
+                    }
+                    row.output.get_or_insert_with(so_far);
+                }
                 _ => row.ok = false,
             });
         }
-        if let Some(last) = unread.last() {
+        if let Some(last) = unread.last().filter(|_| !self.refused) {
             let text = "Codex did not read the last message: the turn ended first. Send it again.";
             self.note(&format!("{last}/unread"), text.to_string());
         }
@@ -826,7 +939,7 @@ impl State {
         if let Some(ran) = self.turn.take().filter(|ran| !ran.id.is_empty()) {
             self.over = ran.id;
         }
-        self.settle(false);
+        self.settle(Over::Broken);
         self.failed = why.to_string();
         self.put(Item::new(Kind::Error, key(&self.over, "error"), why));
         self.let_go();
@@ -839,9 +952,10 @@ impl State {
             self.command_over(&key);
         }
         if self.turn.take().is_some() {
-            self.settle(true);
+            self.settle(Over::Stopped);
         }
-        (self.loaded, self.level, self.under) = (false, None, None);
+        (self.loaded, self.level, self.under, self.allowed) = (false, None, None, false);
+        self.closed = Some(Instant::now());
         if std::mem::take(&mut self.answered) {
             self.note(&key(&self.over, "lost"), LOST.to_string());
         }
@@ -889,6 +1003,22 @@ impl State {
             self.over = id;
         }
         notes.into_iter().for_each(|note| self.put(note));
+    }
+}
+
+/// How a turn ended: by itself, because somebody stopped it, or because something broke.
+#[derive(Clone, Copy, PartialEq)]
+enum Over {
+    Done,
+    Stopped,
+    Broken,
+}
+
+/// The rest of a sentence, with the reason that somebody else gives.
+fn because(why: &str) -> String {
+    match one_line(&visible(why), REASON_MAX) {
+        why if why.is_empty() => ".".to_string(),
+        why => format!(": {why}"),
     }
 }
 
@@ -1228,7 +1358,11 @@ mod tests {
         let plan = json!([{ "step": "Look", "status": "completed" }, { "step": "Fix", "status": "inProgress" }]);
         say(&mut state, "turn/plan/updated", json!({ "turnId": "T1", "plan": plan }));
         state.sent("c-2", "and be polite", &[]);
-        state.questions.push(Question::default());
+        // Nobody has said yes to the command, so it does not go on.
+        state.questions.push(Question {
+            item: "x".to_string(),
+            ..Question::default()
+        });
         assert_eq!(state.state(false), "waiting");
         done(&mut state, "T1", "interrupted", Value::Null);
         assert_eq!((state.state(false), state.questions.len()), ("idle", 0));
@@ -1251,6 +1385,123 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_for_a_yes_when_its_turn_ends_was_not_done() {
+        // A script can go on without the edit that it asked for.
+        let lines = json!([{ "path": "/p/a.py", "kind": { "type": "add" }, "diff": "one\ntwo\n" }]);
+        for (is_asked, changes) in [
+            (true, json!([])),
+            (false, json!([])),
+            (true, lines.clone()),
+            (false, lines),
+        ] {
+            let is_edit = changes != json!([]);
+            let edit = json!({ "type": "fileChange", "id": "x", "changes": changes, "status": "inProgress" });
+            let mut state = chat();
+            state.begin("T1");
+            item(&mut state, "item/started", edit);
+            state.questions.extend(is_asked.then(|| Question {
+                item: "x".to_string(),
+                ..Question::default()
+            }));
+            done(&mut state, "T1", "completed", Value::Null);
+            let row = &state.rows_after(0)[0];
+            assert_eq!((row.kind, row.running), (Kind::Tool, false));
+            assert_eq!(row.ok, !is_asked && !is_edit);
+            let said = match is_asked {
+                true => "Not done: nobody said yes.",
+                false => "It had not answered when the turn was over.",
+            };
+            assert_eq!(row.output.as_deref(), Some(said));
+        }
+    }
+
+    #[test]
+    fn what_a_hook_did_is_said_with_its_reason() {
+        let said = |event: &str, status: &str| {
+            let mut state = chat();
+            state.begin("T1");
+            state.sent("c-1", "fix it", &[]);
+            let entries = json!([{ "kind": "context", "text": "more" }, { "kind": "feedback", "text": "Lint it." }]);
+            let run = json!({ "id": "h", "eventName": event, "status": status, "entries": entries });
+            say(&mut state, "hook/completed", json!({ "turnId": "T1", "run": run }));
+            done(&mut state, "T1", "completed", Value::Null);
+            let rows = state.rows_after(0);
+            let notes = rows.iter().filter(|row| row.kind == Kind::Note);
+            notes.map(|row| row.text.clone()).collect::<Vec<_>>()
+        };
+        let unread = "Codex did not read the last message: the turn ended first. Send it again.";
+        for status in ["blocked", "stopped"] {
+            assert_eq!(
+                said("postToolUse", status),
+                ["A hook told Codex: Lint it. more", unread]
+            );
+        }
+        assert_eq!(said("stop", "stopped"), ["A hook stopped Codex: Lint it. more", unread]);
+        assert_eq!(said("sessionStart", "stopped"), ["A hook stopped Codex: Lint it. more"]);
+        assert_eq!(said("preToolUse", "completed"), [unread]);
+    }
+
+    #[test]
+    fn each_message_that_a_hook_refuses_has_a_note() {
+        let mut state = chat();
+        state.begin("T1");
+        for sent in ["c-1", "c-2"] {
+            state.sent(sent, "fix it", &[]);
+            let run = json!({ "id": "h", "eventName": "userPromptSubmit", "status": "blocked", "startedAt": 7 });
+            say(&mut state, "hook/completed", json!({ "turnId": "T1", "run": run }));
+        }
+        done(&mut state, "T1", "completed", Value::Null);
+        let shown: Vec<_> = rows(&state).into_iter().map(|row| (row.0, row.3)).collect();
+        assert_eq!(
+            shown,
+            [
+                (Kind::User, false),
+                (Kind::Note, true),
+                (Kind::User, false),
+                (Kind::Note, true),
+                (Kind::Run, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_message_that_a_hook_refused_was_not_overlooked() {
+        let refuse = |state: &mut State| {
+            let entries = json!([{ "kind": "feedback", "text": "Not this word.\n" }]);
+            let run = json!({ "id": "h", "eventName": "userPromptSubmit", "status": "blocked", "entries": entries });
+            say(state, "hook/completed", json!({ "turnId": "T1", "run": run }));
+            done(state, "T1", "completed", Value::Null);
+        };
+        let said = "A hook did not let the message through: Not this word.";
+        // Codex can have said that before its answer to the message is read here.
+        for is_known in [true, false] {
+            let mut state = chat();
+            state.begin("T1");
+            if is_known {
+                state.sent("c-1", "fix it", &[]);
+                refuse(&mut state);
+            } else {
+                refuse(&mut state);
+                state.sent("c-1", "fix it", &[]);
+            }
+            let rows = rows(&state);
+            let of = |kind: Kind| {
+                rows.iter()
+                    .filter(move |row| row.0 == kind)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(of(Kind::User), [(Kind::User, "fix it".into(), false, false)]);
+            assert_eq!(of(Kind::Note), [(Kind::Note, said.into(), false, true)]);
+            // The next one is another matter.
+            state.begin("T2");
+            state.sent("c-2", "and this", &[]);
+            done(&mut state, "T2", "completed", Value::Null);
+            assert!(state.rows_after(0).iter().any(|row| row.text.contains("did not read")));
+        }
+    }
+
+    #[test]
     fn a_command_goes_on_when_its_turn_is_over() {
         let command = |status: &str, code: Value| {
             json!({ "type": "commandExecution", "id": "x", "processId": "7", "command": "npm run dev",
@@ -1270,6 +1521,15 @@ mod tests {
             assert_eq!(state.commands(Some("T")), []);
             state
         };
+        // Codex does not name the process of one that had to ask first.
+        let mut state = chat();
+        state.begin("T1");
+        let mut asked = command("inProgress", Value::Null);
+        asked["processId"].take();
+        item(&mut state, "item/started", asked);
+        done(&mut state, "T1", "completed", Value::Null);
+        assert_eq!(rows(&state)[0], (Kind::Tool, "shell".into(), true, true), "it runs");
+        assert_eq!(state.commands(None), [("T1/x".to_string(), String::new())]);
         let shown = |state: &State| {
             assert!(state.rests());
             let row = state.rows_after(0).swap_remove(0);
@@ -1523,21 +1783,6 @@ mod tests {
         assert_eq!(state.state(true), "elsewhere");
         say(&mut state, "thread/unarchived", json!({}));
         assert!(!state.about.archived);
-    }
-
-    #[test]
-    fn where_a_thread_was_started() {
-        for (originator, kind, expected) in [
-            ("argus", "vscode", "argus"),
-            ("Codex Desktop", "vscode", "desktop"),
-            ("codex_vscode", "vscode", "ide"),
-            ("someone", "vscode", "ide"),
-            ("codex_exec", "exec", "exec"),
-            ("codex-tui", "cli", "cli"),
-            ("", "", "other"),
-        ] {
-            assert_eq!(source(originator, &json!(kind)), expected, "{originator} {kind}");
-        }
     }
 
     fn turn(id: &str, status: &str, items: Value) -> Value {

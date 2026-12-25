@@ -65,9 +65,9 @@ pub const ROUTER_HELP: &str = "Never raises the effort. Decided on a conversatio
 pub const INJECT_LABEL: &str = "Add graph context after a message about the code";
 pub const ENHANCE_LABEL: &str = "Rewrite each request you type with the prompt templates";
 /// The dim line under the enhancer's switch, verbatim.
-pub const ENHANCE_HELP: &str = "Each new request you type loses its filler words and goes into the template of its kind; \
-                                 off, it is sent as you typed it, and messages already sent keep their text, so the \
-                                 cache is not broken.";
+pub const ENHANCE_HELP: &str = "Each new request you type goes, word for word, into the template of its kind; one of a \
+                                 single line loses words such as please and thanks first. Off, it is sent as you typed \
+                                 it, and messages already sent keep their text, so the cache is not broken.";
 pub const SHORTEN_LABEL: &str = "Apply the rules to tool output (each rule's own switch is on the Rules page)";
 pub const AUTO_INDEX_LABEL: &str = "Index a git repository the first time the agent works in it";
 /// Label of the budget row, verbatim.
@@ -307,6 +307,18 @@ pub fn replace_text(other: &str, kept: bool) -> String {
     )
 }
 
+/// What a notice says after `argus codex connect`.
+pub fn connected_text(codex: &CodexStatus) -> String {
+    let more = codex.next.as_ref().map(|more| format!(" {more}"));
+    format!(
+        "Codex is connected: its model requests go through Argus.{}",
+        more.unwrap_or_default()
+    )
+}
+
+/// What disconnecting does not change.
+const OPEN_SESSIONS: &str = "A Codex session that is open now still asks Argus: quit it and start Codex again.";
+
 /// What a notice says after `argus codex disconnect`: `before` and `after` are the status then.
 /// When another provider or a company setting decides where Codex's requests go (or a provider
 /// whose own address is Argus), Argus's line had no effect, and the notice says no more.
@@ -315,10 +327,13 @@ pub fn disconnected_text(before: Option<&CodexStatus>, after: &CodexStatus) -> S
     let elsewhere = after.blocked().is_some() || after.through_argus();
     match (elsewhere, back.filter(|url| after.other_url() == Some(*url))) {
         (true, _) => "Argus's line is out of Codex's config.toml. It had no effect, so nothing else changes.".into(),
-        (false, Some(url)) => format!("Codex is disconnected: its model requests go to {url} again."),
-        (false, None) => "Codex is disconnected: its model requests no longer go through Argus, only those of the \
-                          chats and issues in Argus."
-            .into(),
+        (false, Some(url)) => {
+            format!("Codex is disconnected: its model requests go to {url} again. {OPEN_SESSIONS}")
+        }
+        (false, None) => format!(
+            "Codex is disconnected: its model requests no longer go through Argus, only those of the chats and \
+             issues in Argus. {OPEN_SESSIONS}"
+        ),
     }
 }
 
@@ -1030,7 +1045,8 @@ impl SettingsView {
             Ok(answer) => {
                 let note = match answer.blocked() {
                     Some(why) => Notification::warning(format!("Argus's line has no effect: {why}")),
-                    None => Notification::success("Codex is connected: its model requests go through Argus."),
+                    // More than anybody reads in the five seconds that a notice stays.
+                    None => Notification::success(connected_text(&answer)).autohide(answer.next.is_none()),
                 };
                 this.codex.value = Some(answer);
                 this.codex.error = None;
@@ -1066,7 +1082,7 @@ impl SettingsView {
                 let text = disconnected_text(this.codex.value.as_ref(), &answer);
                 this.codex.value = Some(answer);
                 this.codex.error = None;
-                Notification::success(text)
+                Notification::success(text).autohide(false)
             }
             Err(error) => Notification::error(error.to_string()),
         });
@@ -2368,7 +2384,7 @@ mod tests {
         );
         assert!(ENHANCE_HELP.contains("sent as you typed it") && ENHANCE_HELP.contains("keep their text"));
         assert!(
-            ENHANCE_HELP.starts_with("Each new request you type loses its filler words"),
+            ENHANCE_HELP.starts_with("Each new request you type goes, word for word, into the template"),
             "says what it does"
         );
         assert_eq!(
@@ -2648,12 +2664,13 @@ mod tests {
         };
         assert_eq!(
             disconnected_text(Some(&before), &back),
-            "Codex is disconnected: its model requests go to https://gateway.example.com/v1 again."
+            "Codex is disconnected: its model requests go to https://gateway.example.com/v1 again. A Codex session \
+             that is open now still asks Argus: quit it and start Codex again."
         );
         assert_eq!(
             disconnected_text(None, &CodexStatus::default()),
             "Codex is disconnected: its model requests no longer go through Argus, only those of the chats and issues \
-             in Argus."
+             in Argus. A Codex session that is open now still asks Argus: quit it and start Codex again."
         );
         // Another provider or a company setting: the line had no effect, and nothing else changes.
         let blocked = CodexStatus {
@@ -2667,7 +2684,7 @@ mod tests {
         let text = disconnected_text(Some(&before), &blocked);
         assert!(text.contains("It had no effect"), "{text}");
         assert!(
-            !text.contains("again") && !text.contains("no longer go through"),
+            !text.contains("again") && !text.contains("no longer go through") && !text.contains("open now"),
             "{text}"
         );
         // A provider whose own address is Argus: still through Argus after it.
@@ -2676,6 +2693,14 @@ mod tests {
             ..Default::default()
         };
         assert!(disconnected_text(Some(&before), &own).contains("It had no effect"));
+        // What connecting changes about approval questions, as the engine says it.
+        let plain = "Codex is connected: its model requests go through Argus.";
+        assert_eq!(connected_text(&own), plain);
+        let asks = CodexStatus {
+            next: Some("Through Argus, Codex asks you.".into()),
+            ..own
+        };
+        assert_eq!(connected_text(&asks), format!("{plain} Through Argus, Codex asks you."));
     }
 
     #[test]

@@ -54,6 +54,10 @@ pub struct Options {
     /// This conversation is in the control arm: every rule acts as `shadow`,
     /// and packs are decided and counted but not added.
     pub holdout: bool,
+    /// The first request of a conversation that starts with a history (a copy, a side
+    /// chat, a thread without a record): `holdout` is meant for that history alone, and
+    /// what is typed behind it gets its pack.
+    pub copied: bool,
     /// Tokens of one injected pack.
     pub context_budget: usize,
     /// Packs in the conversation at most: one that a compaction took away
@@ -136,6 +140,7 @@ impl Default for Options {
             shorten_outputs: true,
             rules: RuleModes::default(),
             holdout: false,
+            copied: false,
             context_budget: 1500,
             max_contexts: 6,
             pack_conversation_budget: PACK_CONVERSATION_BUDGET,
@@ -195,6 +200,7 @@ impl Options {
         Options {
             shorten_outputs: true,
             holdout: false,
+            copied: false,
             rules,
             // The place is the one of then, also when nothing new is kept by now.
             keep: match mask & NAMES_FILE {
@@ -2340,7 +2346,11 @@ impl Session {
             let full = self.ledger.prompt_full.get(&lk);
             let again = retyped && fresh && templates.is_some() && known.is_some() && full.is_none();
             if !again {
-                self.request.kinds_present.extend(full.cloned());
+                // A later request of its kind points back at the template in it, when that is
+                // still the one of today: an older one can order what this one does not.
+                let sent = known.as_deref().unwrap_or_default();
+                let is_todays = |label: &&String| templates.is_some_and(|templates| templates.is_full(label, sent));
+                self.request.kinds_present.extend(full.filter(is_todays).cloned());
                 return known.clone();
             }
         }
@@ -2364,6 +2374,21 @@ impl Session {
         let sent = decided.map(|e| e.text);
         self.ledger.prompts.insert(lk, sent.clone());
         sent
+    }
+
+    /// Whether the typed message `text` goes out as it is because it was typed in Codex's Plan
+    /// mode, whatever was decided about the same words elsewhere. `now`: it is typed there in
+    /// this request.
+    pub(crate) fn typed_in_plan_mode(&mut self, text: &str, now: bool) -> bool {
+        let lk = ledger_key(&key(&["plan", text]));
+        if let Some((_, prompts)) = &mut self.used {
+            prompts.insert(lk.clone());
+        }
+        if now {
+            self.ledger.prompts.insert(lk, None);
+            return true;
+        }
+        self.ledger.prompts.contains_key(&lk)
     }
 
     /// Typed requests the enhancer rewrote for the first time in this request.

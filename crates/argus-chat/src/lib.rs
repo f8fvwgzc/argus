@@ -199,6 +199,7 @@ impl Shared {
             // An agent that writes to the one it works for names that one.
             let back = self.with_below(&agent).iter().any(|chat| chat.id == above.id);
             let mut state = lock(&agent.state);
+            state.is_older |= items::is_of_older(&params["item"]);
             if !back && !state.open {
                 // So its questions come up where it was given the work: maybe in a copy of its chat.
                 if items::gives_work(&params["item"]) {
@@ -211,6 +212,35 @@ impl Shared {
                 state.works_for(&above.id, &dir, name, started);
             }
         }
+    }
+
+    /// What Codex's own reviewer decided for an agent stands in the chat too: an agent has no
+    /// page. So does that it stopped the agent.
+    fn reviewed_below(&self, agent: &Arc<Chat>, method: &str, params: &Value) {
+        let above = |id: &String| {
+            let chat = self.chat(id)?;
+            let state = lock(&chat.state);
+            state.about.parent.clone()
+        };
+        let top = std::iter::successors(Some(agent.id.clone()), above).take(10).last();
+        let top = top.filter(|id| *id != agent.id).and_then(|id| self.chat(&id));
+        let Some(top) = top else { return };
+        let (key, said) = {
+            let state = lock(&agent.state);
+            let (key, said) = match method {
+                thread::REVIEWER => {
+                    let turn = state.turn.as_ref().map_or("", |turn| &turn.id);
+                    let said = params["message"].as_str().unwrap_or("").trim();
+                    (format!("reviews/{}/{turn}", agent.id), said.to_string())
+                }
+                _ => {
+                    let id = params["reviewId"].as_str().unwrap_or("");
+                    (format!("review/{id}"), state.review(params))
+                }
+            };
+            (key, format!("Agent {}: {said}", state.about.title()))
+        };
+        lock(&top.state).note(&key, said);
     }
 
     fn drop_chat(&self, id: &str) {
@@ -292,6 +322,11 @@ impl Listener for Ears {
         if let Some(chat) = chat {
             let names = self.shared.codex.names();
             lock(&chat.state).said(method, params, &names);
+            if method == "item/autoApprovalReview/completed"
+                || method == thread::REVIEWER && thread::has_stopped(params)
+            {
+                self.shared.reviewed_below(&chat, method, params);
+            }
         }
     }
 
@@ -314,6 +349,9 @@ impl Listener for Ears {
             // The change itself came before, as an item.
             let turn = params["turnId"].as_str().unwrap_or("");
             question.about(state.row(turn, &question.item));
+        }
+        if question.kind == "mcp" {
+            question.item = state.call_asked_about(params).unwrap_or_default().to_string();
         }
         state.questions.push(question);
         state.changed();

@@ -18,7 +18,12 @@ pub(crate) const GRAPH: &str = "local_graph";
 /// What a run of a CLI is started with.
 pub(crate) struct Start {
     pub cli: Cli,
+    /// The first two numbers of its version, where that is known.
+    pub version: Option<(u64, u64)>,
+    /// The model and level that are passed.
     pub pick: Use,
+    /// Whether they are named for this run, here or in the CLI's settings.
+    pub named: bool,
     pub mode: Mode,
     /// Where it works: a worktree, or the project's folder.
     pub dir: PathBuf,
@@ -122,6 +127,8 @@ pub(crate) fn example(provider: ProviderId, mode: Mode, thread: Option<&str>) ->
             program: "/bin/cli".into(),
             key: None,
         },
+        version: None,
+        named: false,
         pick: Use {
             provider,
             model: String::new(),

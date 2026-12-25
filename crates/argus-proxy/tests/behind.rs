@@ -962,6 +962,24 @@ fn a_pair_that_waits_has_the_lines_of_today() {
     assert_eq!(talk.counts(Kind::Same).found, 1);
 }
 
+/// Most models of Codex write through a script, where the patch is a string of the code with all that
+/// this asks for.
+#[test]
+fn a_function_that_a_script_writes_twice_is_told_as_well() {
+    let mut talk = Talk::new(options(Trial::Off, Trial::On));
+    let text = slug("slugify");
+    write(&talk.root, "src/billing/export.ts", &text);
+    talk.index();
+    let lines: String = text.lines().map(|l| format!("+{l}\n")).collect();
+    let patch = format!("*** Begin Patch\n*** Add File: src/billing/export.ts\n{lines}*** End Patch");
+    let patch = serde_json::to_string(&patch).unwrap();
+    assert!(patch.contains("\\n+") && patch.contains("\\\""), "{patch}");
+    talk.call("exec", &format!("text(await tools.apply_patch({patch}));"), "ok");
+    talk.ask();
+    assert_eq!(talk.note(), None, "still writing");
+    assert_eq!(talk.run("ls").as_deref(), Some(SAME_NOTE));
+}
+
 /// A copy that was only alike at first and is the same code in the end.
 #[test]
 fn a_function_that_becomes_the_same_is_told() {

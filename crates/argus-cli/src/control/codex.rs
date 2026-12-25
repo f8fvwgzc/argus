@@ -40,7 +40,7 @@
 //! The key `local_graph` never changes: Codex names the tools after it.
 
 use super::codex_wrap::{self, Done, Switch, WrapStatus};
-use super::daemon::{Daemon, Places};
+use super::daemon::{Daemon, Places, DEFAULT_PORT};
 use super::host::{write_atomic, Host, System, PLUTIL};
 use super::{finish, Failure, Outcome};
 use argus_bench::ab::codex_points_at;
@@ -63,12 +63,15 @@ const KEY: &str = "openai_base_url";
 const OPENAI: &str = "openai";
 /// The `approvals_reviewer` that is the user; every other one is a model.
 const PERSON: &str = "user";
+/// What connecting and disconnecting do not change: a session keeps the address it began with.
+const OPEN_SESSIONS: &str = "A Codex session that is open now keeps its old address: type /new in it, or quit it and \
+                             go on with codex resume.";
 /// What connecting changes for somebody who has chosen no `approvals_reviewer`. It stays their
 /// choice: Argus never writes that setting.
 const WHO_APPROVES: &str = "Newer versions of Codex (seen in 0.180.0) let an automatic reviewer answer approval \
-                            questions by default, but only when Codex talks to OpenAI directly. Through Argus, Codex \
-                            asks you. To have the reviewer here too, choose /permissions and then \"Approve for me\"; \
-                            Codex keeps that as approvals_reviewer = \"auto_review\" in config.toml.";
+                            questions, but not through Argus: here Codex asks you. To have the reviewer here too, \
+                            choose /permissions in Codex and then \"Approve for me\" for one session, or put \
+                            approvals_reviewer = \"auto_review\" at the top of its config.toml for all.";
 
 #[derive(clap::Args)]
 pub struct CodexArgs {
@@ -246,6 +249,10 @@ pub struct CodexStatus {
     /// trusted again, or why Argus's stays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// After `connect`: what a person has to know now, about sessions that are open and about who
+    /// answers approval questions. The message has it too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -855,6 +862,14 @@ fn reviewer(layers: &[Layer]) -> Option<&String> {
     chosen.map(|(reviewer, _)| reviewer)
 }
 
+/// Whether a model answers what Codex asks in `dir`, by the user's settings, the company's, or
+/// those of a project that Codex trusts.
+pub fn model_reviews_in(dir: &Path) -> bool {
+    let home = argus_usage::codex_home();
+    let of_all = Places::detect().is_ok_and(|here| Codex::here(&here, DEFAULT_PORT).setup().model_reviews);
+    of_all || argus_projects::trusts(&home, dir) == Some(true) && argus_projects::model_reviews(dir)
+}
+
 /// Whether a model answers Codex's questions in place of the user: the settings choose one, or
 /// the company allows nobody else.
 fn model_reviews(layers: &[Layer], requirements: &[Layer]) -> bool {
@@ -1018,6 +1033,7 @@ impl Codex<'_> {
             mcp_blocked: route.mcp_blocked,
             wrap: self.wrap_status(text, &layers, &requirements),
             warning: None,
+            next: None,
             message: None,
         })
     }
@@ -1193,11 +1209,16 @@ impl Codex<'_> {
                 .map(|why| why.trim_end_matches('.').to_string()),
         );
         let mut message = notes.join("; ");
-        let is_new = matches!(what, Connected::Added { replaced: None, .. }) && blocked.is_none();
-        let (layers, requirements) = self.layers(&new);
-        let allowed = last_set(&requirements, |s| s.reviewers.as_ref());
-        if is_new && reviewer(&layers).is_none() && allowed.is_none() {
-            message = format!("{message}. {WHO_APPROVES}");
+        if let (Connected::Added { replaced, .. }, None) = (&what, &blocked) {
+            let (layers, requirements) = self.layers(&new);
+            let allowed = last_set(&requirements, |s| s.reviewers.as_ref());
+            let asks_now = replaced.is_none() && reviewer(&layers).is_none() && allowed.is_none();
+            let next = match asks_now {
+                true => format!("{OPEN_SESSIONS} {WHO_APPROVES}"),
+                false => OPEN_SESSIONS.to_string(),
+            };
+            message = format!("{message}. {next}");
+            status.next = Some(next);
         }
         status.message = Some(message);
         Ok(status)
@@ -1224,6 +1245,7 @@ impl Codex<'_> {
         // or a provider whose own address is Argus), Argus's line had no effect and the line put
         // back has none either: the note says what changed in the file, and the status the rest.
         let elsewhere = status.blocked.is_some() || status.effective;
+        let is_over = !elsewhere && matches!(what, Disconnected::Removed | Disconnected::Restored(_));
         let note = match (what, elsewhere) {
             (Disconnected::Removed, false) => "Codex sends its model requests to OpenAI directly again".to_string(),
             (Disconnected::Restored(url), false) => {
@@ -1244,7 +1266,11 @@ impl Codex<'_> {
         };
         let said = hook.as_ref().map(Done::text);
         let notes: Vec<String> = std::iter::once(note).chain(unregistered).chain(said).collect();
-        status.message = Some(notes.join("; "));
+        let mut message = notes.join("; ");
+        if is_over {
+            message = format!("{}. {OPEN_SESSIONS}", message.trim_end_matches('.'));
+        }
+        status.message = Some(message);
         status.warning = hook.and_then(|hook| hook.warning);
         Ok(status)
     }
@@ -1455,15 +1481,20 @@ mod tests {
             std::fs::write(&c.paths.config, config).unwrap();
             std::fs::write(&c.company.managed, managed).unwrap();
             std::fs::write(&c.company.requirements, requirements).unwrap();
-            let message = c.connect(force).unwrap().message.unwrap();
+            let status = c.connect(force).unwrap();
+            let message = status.message.unwrap();
+            let next = status.next.unwrap_or_default();
+            assert_eq!(next.contains(WHO_APPROVES), message.contains(WHO_APPROVES));
+            // A session that is open notices neither this nor the end of it.
+            assert_eq!(next.starts_with(OPEN_SESSIONS), status.blocked.is_none());
+            assert!(message.ends_with(&next), "{message}");
             let written = std::fs::read_to_string(&c.paths.config).unwrap();
             assert_eq!(
                 written.contains("approvals_reviewer"),
                 config.contains("approvals_reviewer")
             );
             // Not again when it is connected already.
-            assert!(!c.connect(false).unwrap().message.unwrap().contains(WHO_APPROVES));
-            assert!(!message.contains(WHO_APPROVES) || message.ends_with(&format!(". {WHO_APPROVES}")));
+            assert_eq!(c.connect(false).unwrap().next, None);
             message.contains(WHO_APPROVES)
         };
         assert!(says_it("", "", "", false) && says_it(ORIGINAL, "", "", false));

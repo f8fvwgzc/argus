@@ -3,6 +3,7 @@
 use crate::file::Saved;
 use crate::{catalog, lock, secrets, Kept, KeySource, List, Model, ProviderId, Providers, LIST_HOLDS};
 use anyhow::{anyhow, bail, Result};
+use argus_core::terminal;
 use argus_projects::Call;
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -127,6 +128,10 @@ impl Providers {
     /// what was found is in the next one.
     fn check(&self, id: ProviderId) {
         lock(&self.lists).clear();
+        if id == ProviderId::Codex {
+            // It may have been installed since, where only the user's shell knows.
+            terminal::forget();
+        }
         if id.is_cli() {
             self.look_at_cli(id, true);
         } else if let Ok(api) = self.api(id) {

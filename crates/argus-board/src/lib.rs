@@ -35,10 +35,10 @@ use anyhow::{anyhow, bail, Result};
 use argus_memory::forget_episodes;
 use argus_projects::checkout;
 pub use argus_projects::{Call, ProjectInfo};
-use argus_providers::{Answer, ApiAsk, Heard, ProviderId, Providers};
+use argus_providers::{Answer, ApiAsk, Heard, ProviderId, Providers, Tokens};
 use argus_store::GraphStore;
 use model::{Context, Fields, Issue, Status};
-pub use prompt::is_board_prompt;
+pub use prompt::{is_board_prompt, message_in};
 use route::Names;
 use rows::{new_id, Rows};
 use run::{Runs, Shown};
@@ -89,6 +89,11 @@ pub trait Host: Send + Sync + 'static {
     /// Why Codex's requests do not go through Argus, in one sentence; `None`
     /// when they do.
     fn codex_elsewhere(&self) -> Option<String>;
+    /// What Argus counted for the Codex thread `thread` until now, with its compactions and
+    /// its agents. Nothing when Codex's requests do not go through Argus.
+    fn counted(&self, _thread: &str) -> Tokens {
+        Tokens::default()
+    }
     /// Where a CLI finds the graph tools; `None` when the daemon cannot be
     /// reached from this machine.
     fn mcp_url(&self) -> Option<String>;

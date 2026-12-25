@@ -3,7 +3,7 @@
 
 use crate::job::Task;
 use crate::rows::Rows;
-use crate::talk::{Item, Kind, Talk};
+use crate::talk::{Item, Kind, Talk, CODEX_SAYS};
 use crate::Host;
 use argus_projects::one_line;
 use argus_providers::{Heard, Tokens};
@@ -14,6 +14,8 @@ use std::time::Instant;
 /// Characters kept of a tool's output and of its arguments.
 const SHOWN: usize = 4_000;
 const ARGS_MAX: usize = 300;
+/// Characters kept of a warning.
+const WARNING_MAX: usize = 600;
 
 struct Open {
     seq: i64,
@@ -35,15 +37,14 @@ pub(crate) struct Steps {
 }
 
 impl Steps {
-    /// Add the developer's words and the run that answers them. The note of a
-    /// run is not said again while it stays the same.
+    /// Add the developer's words and the run that answers them.
     pub(crate) fn begin(host: &dyn Host, task: &Task) -> Steps {
         let asked = task.talk.add(Item::new(Kind::User, &task.asked));
         let run = Open {
             seq: task.talk.add(Item::run(task.mode, task.ran.clone())),
             since: Instant::now(),
         };
-        let steps = Steps {
+        let mut steps = Steps {
             issue: task.issue.clone(),
             talk: task.talk.clone(),
             asked,
@@ -55,11 +56,25 @@ impl Steps {
         steps.change(host, steps.asked, |_| {});
         // Stored at its start too: the next daemon sees that this one ended in it.
         steps.change(host, steps.run.seq, |_| {});
-        if let Some(note) = task.note.as_deref().filter(|note| !task.talk.noted(note)) {
-            let seq = task.talk.add(Item::new(Kind::Note, note));
-            steps.change(host, seq, |_| {});
+        if let Some(note) = &task.note {
+            steps.note(host, note);
         }
         steps
+    }
+
+    /// Add a note to the developer, unless it was made before and still holds.
+    fn note(&mut self, host: &dyn Host, note: &str) {
+        if self.over || self.talk.noted(note) {
+            return;
+        }
+        self.settle(host);
+        let seq = self.talk.add(Item::new(Kind::Note, note));
+        self.change(host, seq, |_| {});
+    }
+
+    /// Pass on what Codex says beside its steps.
+    pub(crate) fn warn(&mut self, host: &dyn Host, warning: &str) {
+        self.note(host, &format!("{CODEX_SAYS}{}", one_line(warning, WARNING_MAX)));
     }
 
     /// Change a row and store it.
@@ -89,11 +104,15 @@ impl Steps {
                 ms,
                 ok,
             } => {
-                if !self.tools.contains_key(&id) {
+                let args = Some(one_line(&args, ARGS_MAX)).filter(|args| !args.is_empty());
+                if let Some(open) = self.tools.get(&id) {
+                    // Codex starts a web search from a script before it says what it looks for.
+                    self.talk.change(open.seq, |item| item.args = item.args.take().or(args));
+                } else {
                     self.settle(host);
                     let mut item = Item::new(Kind::Tool, "");
                     item.tool = Some(name);
-                    item.args = Some(one_line(&args, ARGS_MAX)).filter(|args| !args.is_empty());
+                    item.args = args;
                     item.running = true;
                     let open = Open {
                         seq: self.talk.add(item),
@@ -203,6 +222,7 @@ pub(crate) fn in_words(heard: &Heard) -> Option<String> {
         Heard::Tool { name, args, .. } => Some(match name.as_str() {
             "shell" => args.clone(),
             "edit" => format!("Edited {args}"),
+            "web_search" if args.is_empty() => "Searching the web".to_string(),
             "web_search" => format!("Searching: {args}"),
             name => format!("{} {args}", name.replace('_', " ")),
         }),
@@ -246,5 +266,7 @@ mod tests {
         assert_eq!(tool("shell", "cargo test"), "cargo test");
         assert_eq!(tool("edit", "a.rs"), "Edited a.rs");
         assert_eq!(tool("search_symbols", "due"), "search symbols due");
+        assert_eq!(tool("web_search", "gpui"), "Searching: gpui");
+        assert_eq!(tool("web_search", ""), "Searching the web");
     }
 }

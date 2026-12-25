@@ -310,6 +310,27 @@ impl Running {
         self.wait_ready();
     }
 
+    /// Another project beside the first one, with one file in it. Both have a graph.
+    fn add_beside(&self, name: &str, file: &str, text: &str) -> PathBuf {
+        let other = self.repo.parent().unwrap().join(name);
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(file), text).unwrap();
+        let other = other.canonicalize().unwrap();
+        for root in [&self.repo, &other] {
+            self.api("/argus/api/repos", &json!({ "path": root.to_string_lossy() }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = self.json("/argus/api/status");
+            let repos = status["repos"].as_array().unwrap();
+            if repos.len() == 2 && repos.iter().all(|x| x["state"] == "ready") {
+                return other;
+            }
+            assert!(Instant::now() < deadline, "not ready: {status}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn last(&self) -> (String, String, Vec<(String, String)>, Vec<u8>) {
         self.received
             .lock()
@@ -423,6 +444,25 @@ fn turn(conversation: &str, items: &[Value]) -> Value {
         "input": input,
         "stream": true,
     })
+}
+
+/// [`turn`] in the folder that Argus has a graph of, once it was added.
+fn turn_in(r: &Running, conversation: &str, items: &[Value]) -> Value {
+    let mut body = turn(conversation, items);
+    let cwd = r.repo.join("orders_api");
+    body["input"][0] = user(&format!(
+        "<environment_context>\n  <cwd>{}</cwd>\n</environment_context>",
+        cwd.display()
+    ));
+    body
+}
+
+/// Requests that name code of that folder.
+const ORDER: &str = "create_order must validate the payload";
+const MAIL: &str = "BaseMailer must keep one connection open";
+
+fn is_pack(item: &Value) -> bool {
+    item["role"] == "user" && text_of(item).contains("Code-graph context")
 }
 
 /// A run of the tests whose output Argus shortens, as a call and its output.
@@ -705,6 +745,156 @@ fn a_copy_of_a_conversation_goes_out_with_the_bytes_its_parent_sent() {
     );
 }
 
+#[test]
+fn what_is_typed_in_a_copy_gets_its_code_and_the_history_before_it_does_not() {
+    let r = as_installed(provider());
+    r.add_repo();
+    let turn = |conversation: &str, items: &[Value]| turn_in(&r, conversation, items);
+    r.forwarded(&turn("conv-parent", &[user(ORDER)]), &[]);
+    let [call, output] = test_run("c0");
+    let mut items = vec![user(ORDER), call, output];
+    let parent = r.forwarded(&turn("conv-parent", &items), &[]);
+    assert!(enhanced(&parent[1], ORDER) && is_pack(&parent[2]), "{parent:?}");
+    items.extend([answer("It does now."), user(MAIL)]);
+    let copy = r.forwarded(&turn("conv-copy", &items), &[]);
+    assert_extends(&copy, &parent);
+    let typed = parent.len() + 1;
+    assert!(enhanced(&copy[typed], MAIL), "{}", copy[typed]);
+    assert!(is_pack(&copy[typed + 1]) && text_of(&copy[typed + 1]).contains("notifier/src/mailer.ts"));
+    let [call, output] = test_run("c1");
+    items.extend([call, output]);
+    let next = r.forwarded(&turn("conv-copy", &items), &[]);
+    assert_extends(&next, &copy);
+
+    // Without its parent, only what is typed behind the history gets something.
+    let history = [user(ORDER), answer("It does now.")];
+    let resumed = r.forwarded(&turn("conv-unknown", &[&history[..], &[user(MAIL)]].concat()), &[]);
+    assert_eq!(resumed[1..3], history);
+    assert!(is_pack(&resumed[4]), "{resumed:?}");
+    // One that the model works on already went out without it.
+    let [call, output] = test_run("c2");
+    let midway = r.forwarded(&turn("conv-in-a-turn", &[user(MAIL), call, output]), &[]);
+    assert_eq!(midway[1], user(MAIL));
+    assert!(!midway.iter().any(|item| item["type"] == "message" && is_pack(item)));
+    assert_eq!(breaks(&r), (0, 0));
+}
+
+#[test]
+fn an_apps_own_prompt_in_a_copy_goes_out_as_it_is_behind_the_parents_bytes() {
+    const ASKS: &str = "Suggest three short requests the user could send next. Return only the requests.";
+    let sample = [("x-codex-turn-metadata", r#"{"thread_source":"thread_sample"}"#)];
+    let r = as_installed(provider());
+    let [call, output] = test_run("c1");
+    let mut items = vec![user(ASKED)];
+    r.forwarded(&turn("conv-parent", &items), &[]);
+    items.extend([call, output]);
+    let parent = r.forwarded(&turn("conv-parent", &items), &[]);
+    assert!(enhanced(&parent[1], ASKED) && shortened(&parent[3]));
+    items.extend([answer("The refund test passes now."), user(ASKS)]);
+    let copy = r.forwarded(&turn("conv-sample", &items), &sample);
+    assert_extends(&copy, &parent);
+    assert_eq!(copy[4..], items[3..], "nobody typed it");
+    // Without the parent the history goes out as the app has it.
+    let alone = r.forwarded(
+        &turn("conv-other-sample", &[user(NEXT), answer("Done."), user(ASKS)]),
+        &sample,
+    );
+    assert_eq!(alone[1..], [user(NEXT), answer("Done."), user(ASKS)]);
+    // The conversation goes on as before.
+    items.pop();
+    items.push(user(NEXT));
+    let next = r.forwarded(&turn("conv-parent", &items), &[]);
+    assert_extends(&next, &parent);
+    assert!(enhanced(&next[5], NEXT), "{}", next[5]);
+    let status = r.json("/argus/api/status");
+    let row = |id: &str| session_row(&status, id);
+    assert_eq!(row("conv-parent")["mode"], "proxy");
+    assert_eq!(row("conv-sample")["mode"], "proxy-background");
+    assert_eq!(row("conv-sample")["background"], "sample");
+    assert_eq!(breaks(&r), (0, 0));
+}
+
+#[test]
+fn what_codex_reads_for_its_memories_is_no_request_of_the_chat_that_is_open() {
+    // codex-rs/memories/write/src/runtime.rs: under the thread that was opened just now, before its first request.
+    let reads = [
+        ("thread-id", "conv-chat"),
+        ("x-openai-subagent", "memory_consolidation"),
+        (
+            "x-codex-turn-metadata",
+            r#"{"request_kind":"memory","thread_source":"user"}"#,
+        ),
+    ];
+    let types = [
+        ("thread-id", "conv-chat"),
+        (
+            "x-codex-turn-metadata",
+            r#"{"request_kind":"turn","thread_source":"user"}"#,
+        ),
+    ];
+    let r = as_installed(provider());
+    r.add_repo();
+    let turn = |items: &[Value]| turn_in(&r, "conv-chat", items);
+    let old = "Analyze this rollout and tell what to remember.";
+    let sent = r.forwarded(&turn(&[user(old)]), &reads);
+    assert_eq!(sent[1..], [user(old)], "nobody typed it");
+    let mut items = vec![user(ORDER)];
+    let first = r.forwarded(&turn(&items), &types);
+    assert!(enhanced(&first[1], ORDER) && is_pack(&first[2]), "{first:?}");
+    r.forwarded(&turn(&[user(old), user("Another rollout.")]), &reads);
+    items.extend([answer("It does now."), user(MAIL)]);
+    let second = r.forwarded(&turn(&items), &types);
+    assert_extends(&second, &first);
+    let typed = first.len() + 1;
+    assert!(
+        enhanced(&second[typed], MAIL) && is_pack(&second[typed + 1]),
+        "{second:?}"
+    );
+    let status = r.json("/argus/api/status");
+    let row = |id: &str| {
+        let row = session_row(&status, id);
+        (row["mode"].clone(), row["background"].clone(), row["requests"].clone())
+    };
+    assert_eq!(row("conv-chat"), (json!("proxy"), Value::Null, json!(2)));
+    let label = json!("memory_consolidation");
+    assert_eq!(row("conv-chat-memory"), (json!("proxy-background"), label, json!(2)));
+    assert_eq!(breaks(&r), (0, 0));
+}
+
+#[test]
+fn what_an_agent_is_told_by_another_one_goes_out_as_it_is() {
+    let r = as_installed(provider());
+    r.add_repo();
+    let turn = |conversation: &str, items: &[Value]| turn_in(&r, conversation, items);
+    let told = r.forwarded(
+        &turn("conv-agent", &[user(ORDER)]),
+        &[("x-openai-subagent", "collab_spawn")],
+    );
+    assert_eq!(told[1], user(ORDER), "nobody typed it");
+    assert!(is_pack(&told[2]), "{told:?}");
+    // Newer agents get their task as an item of its own. Neither they nor a review have a typed message to be called by.
+    let task = json!({ "type": "agent_message", "author": "/root", "recipient": "/root/look",
+                       "content": [{ "type": "input_text", "text": ORDER }] });
+    let named = r#"{"agent_name":"/root/look","request_kind":"turn","thread_source":"subagent"}"#;
+    let newer = r.forwarded(
+        &turn("conv-newer", std::slice::from_ref(&task)),
+        &[("x-codex-turn-metadata", named)],
+    );
+    assert_eq!(newer[1..], [task]);
+    let prompt =
+        json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": "Review it." }] });
+    r.forwarded(&turn("conv-review", &[prompt]), &[("x-openai-subagent", "review")]);
+    let status = r.json("/argus/api/status");
+    let name = |id: &str| session_row(&status, id)["task"].clone();
+    assert_eq!(name("conv-agent"), ORDER);
+    assert_eq!(
+        (name("conv-newer"), name("conv-review")),
+        (json!("Agent look"), json!("Code review"))
+    );
+    let copies = &status["monitor"]["copies"];
+    assert_eq!(copies["no_parent"]["sessions"], 0, "a new agent is no copy: {copies}");
+}
+
 /// Codex's own first item with the id `id`: a copy of a conversation gets a new one.
 fn opened(mut body: Value, id: &str) -> Value {
     body["input"][0]["id"] = json!(id);
@@ -904,6 +1094,171 @@ fn what_a_request_decided_is_kept_when_its_answer_breaks_off() {
         let record = record_of(store, "conv-dropped");
         assert_eq!((record.input_tokens, record.added_tokens_sent), (1200, added));
     });
+}
+
+#[test]
+fn what_a_request_decided_is_kept_when_argus_ends_while_the_model_thinks() {
+    use std::io::Write;
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let received = Received::default();
+    let (thinking, done) = std::sync::mpsc::channel::<()>();
+    let log = received.clone();
+    std::thread::spawn(move || {
+        let (begun, _) = STREAM.split_once("event: response.completed").unwrap();
+        for mut request in server.incoming_requests() {
+            let mut body = Vec::new();
+            request.as_reader().read_to_end(&mut body).unwrap();
+            let (method, url) = (request.method().to_string(), request.url().to_string());
+            log.lock().unwrap().push((method, url, Vec::new(), body));
+            let mut writer = request.into_writer();
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nTransfer-Encoding: chunked";
+            write!(writer, "{head}\r\n\r\n{:x}\r\n{begun}\r\n", begun.len()).unwrap();
+            writer.flush().unwrap();
+            // Nothing more until the test lets go of its end.
+            let _ = done.recv();
+            let _ = writer.write_all(b"0\r\n\r\n").and_then(|_| writer.flush());
+        }
+    });
+    let (r, cfg) = with_templates((port, received));
+    let mut items = vec![user(ASKED)];
+    let mut later = cfg.clone();
+    let first = std::thread::scope(|s| {
+        let under_way = s.spawn(|| r.forwarded(&turn("conv-ended", &items), &[]));
+        // What the next Argus finds on the disk when this one ends now.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for n in 0.. {
+            assert!(Instant::now() < deadline, "nothing is stored while the model thinks");
+            later.data_dir = r.dir.path().join(format!("later-{n}"));
+            copy_dir(&cfg.data_dir, &later.data_dir);
+            let stored = Store::open(&later.data_dir.join("usage.lbug"))
+                .and_then(|store| store.get_usage(&argus_core::stable_id(&["session", "conv-ended"])));
+            if matches!(stored, Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(thinking);
+        under_way.join().unwrap()
+    });
+    assert!(enhanced(&first[1], ASKED));
+    let r = r.restarted(&later, |_| {});
+    items.push(user(NEXT));
+    let second = r.forwarded(&turn("conv-ended", &items), &[]);
+    assert_extends(&second, &first);
+    assert!(enhanced(&second[2], NEXT));
+}
+
+/// A provider whose answer comes in pieces, each after some milliseconds; an empty one is its end.
+/// The other end gets how long after the last piece the connection was closed.
+fn speaks(pieces: Vec<(u64, String)>) -> ((u16, Received), std::sync::mpsc::Receiver<Duration>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tell, closed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            stream.write_all(head.as_bytes()).unwrap();
+            for (wait, piece) in &pieces {
+                std::thread::sleep(Duration::from_millis(*wait));
+                write!(stream, "{:x}\r\n{piece}\r\n", piece.len()).unwrap();
+            }
+            let said = Instant::now();
+            let _ = reader.read(&mut [0]);
+            let _ = tell.send(said.elapsed());
+        }
+    });
+    ((port, Received::default()), closed)
+}
+
+#[test]
+fn a_client_that_leaves_while_the_model_thinks_ends_the_request() {
+    use std::io::{Read, Write};
+    let begun = "event: response.created\ndata: {}\n\n";
+    let (provider, closed) = speaks(vec![(0, begun.to_string())]);
+    let r = start_with(provider, |_| {});
+    let body = turn("conv-left", &[user("hello")]).to_string();
+    let address = r.base.trim_start_matches("http://");
+    let mut client = std::net::TcpStream::connect(address).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let length = body.len();
+    let head = format!("POST /v1/responses HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n");
+    client.write_all((head + &body).as_bytes()).unwrap();
+    let (mut answer, mut buf) = (Vec::new(), [0; 4096]);
+    while !String::from_utf8_lossy(&answer).contains(begun) {
+        let n = client.read(&mut buf).unwrap();
+        assert!(n > 0, "{}", String::from_utf8_lossy(&answer));
+        answer.extend_from_slice(&buf[..n]);
+    }
+    // As long as it is there, the model may think.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(closed.try_recv().is_err());
+    let left = Instant::now();
+    drop(client);
+    closed
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the provider goes on for nobody");
+    assert!(left.elapsed() < Duration::from_secs(10), "{:?}", left.elapsed());
+}
+
+#[test]
+fn a_client_that_waits_gets_every_byte_and_is_only_asked_for_between_events() {
+    let (first, second) = ("event: a\ndata: {}\n\n", ["event: b\nda", "ta: {}\n", "\n"]);
+    let pieces = [
+        (0, first),
+        (1300, second[0]),
+        (1300, second[1]),
+        (0, second[2]),
+        (0, ""),
+    ];
+    let (provider, _closed) = speaks(pieces.map(|(wait, piece)| (wait, piece.to_string())).to_vec());
+    let r = start_with(provider, |_| {});
+    let (status, answer) = r.send(&turn("conv-stays", &[user("hello")]));
+    let answer = String::from_utf8(answer).unwrap();
+    assert_eq!(status, 200);
+    // Of a comment every reader of such a stream takes no notice.
+    let (before, after) = answer.split_once(first).unwrap();
+    let after = after.trim_start_matches(":\n\n");
+    assert_eq!((before, after), ("", &*second.concat()));
+    assert!(answer.len() > first.len() + after.len(), "nobody asked");
+}
+
+#[test]
+fn connections_of_the_same_moment_are_all_answered() {
+    use std::io::{Read, Write};
+    let r = start();
+    let address = r.base.trim_start_matches("http://");
+    for round in 0..20 {
+        let open = (0..12).map(|_| std::net::TcpStream::connect(address).unwrap());
+        let mut open: Vec<_> = open.collect();
+        // Codex keeps its connections, so none of them makes room for another.
+        for stream in &mut open {
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let asked = format!("GET /health HTTP/1.1\r\nHost: {address}\r\n\r\n");
+            stream.write_all(asked.as_bytes()).unwrap();
+        }
+        for stream in &mut open {
+            let mut first = [0; 12];
+            let read = stream.read_exact(&mut first);
+            assert!(read.is_ok() && &first == b"HTTP/1.1 200", "round {round}: {read:?}");
+        }
+    }
 }
 
 #[test]
@@ -1342,6 +1697,23 @@ fn each_agent_thread_gets_its_own_record() {
     r.post("/v1/responses", &body, &[("thread-id", "thread-child")]);
     let status = r.json("/argus/api/status");
     assert_eq!(status["sessions"].as_array().unwrap().len(), 2, "{status}");
+    // On the Board an agent's work is part of the thread it works for.
+    let counted = |thread: &str| argus_board::Host::counted(r.serving.daemon.as_ref(), thread);
+    let alone = counted("thread-parent");
+    assert!(alone.input > 0 && counted("thread-child") == alone, "{alone:?}");
+    let of_parent = [("thread-id", "thread-child"), ("session-id", "thread-parent")];
+    r.post("/v1/responses", &body, &of_parent);
+    assert_eq!(counted("thread-parent").total(), 2 * alone.total());
+    assert_eq!(counted("thread-child"), alone);
+    // What Codex reads for its memories meanwhile is no part of it.
+    let for_memory = [
+        ("thread-id", "thread-parent"),
+        ("session-id", "thread-parent"),
+        ("x-codex-turn-metadata", r#"{"request_kind":"memory"}"#),
+    ];
+    r.post("/v1/responses", &body, &for_memory);
+    assert_eq!(counted("thread-parent").total(), 2 * alone.total());
+    assert_eq!(counted("thread-other").total(), 0);
 }
 
 #[test]
@@ -3146,6 +3518,87 @@ fn compressed_rollouts_are_imported_and_a_corrupt_one_is_counted_as_unreadable()
 }
 
 #[test]
+fn copied_and_edited_sessions_are_imported_with_what_they_used() {
+    let (port, _received) = provider();
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let home = dir.path().join("codex");
+    let day = home.join("sessions/2026/12/25");
+    std::fs::create_dir_all(&day).unwrap();
+    // Codex's running total goes on from the other file.
+    let rollout = |name: &str, meta: Value, used: i64, total: i64| {
+        let text = format!(
+            "{}\n{}\n",
+            json!({ "type": "session_meta", "payload": meta }),
+            json!({ "type": "token_usage_record", "payload": { "thread_id": meta["id"],
+                "usage": { "input_tokens": used, "output_tokens": 0 },
+                "thread_token_usage": { "input_tokens": total, "output_tokens": 0 } } })
+        );
+        std::fs::write(day.join(format!("rollout-2026-12-25T00-00-00-{name}.jsonl")), text).unwrap();
+    };
+    rollout("t1", json!({ "id": "t1" }), 9_000, 9_000);
+    let base = json!({ "thread_id": "t1", "end_byte_offset": 10 });
+    let next = |n: usize| format!("t1_01a2ab93-0000-7000-8000-{n:012}");
+    rollout(&next(2), json!({ "id": "t1", "history_base": base }), 500, 4_500);
+    rollout(&next(3), json!({ "id": "t1", "history_base": base }), 600, 4_600);
+    // Here the first message was edited. The second file is one that somebody copied.
+    for name in [next(4), next(4) + " copy"] {
+        rollout(&name, json!({ "id": "t1" }), 800, 800);
+    }
+    rollout(
+        "copy",
+        json!({ "id": "copy", "forked_from_id": "t1", "history_base": base }),
+        70,
+        9_070,
+    );
+    // One that was put away counts too.
+    std::fs::create_dir_all(home.join("archived_sessions")).unwrap();
+    let copy = "rollout-2026-12-25T00-00-00-copy.jsonl";
+    let archived = home.join("archived_sessions").join(copy);
+    std::fs::rename(day.join(copy), &archived).unwrap();
+    let mut cfg = config(dir.path(), &work.canonicalize().unwrap().join("shop"), port);
+    cfg.codex_home = Some(home);
+    let _slot = Slot::take();
+    let s = Serving::start(Daemon::open(cfg).unwrap());
+    let agent = plain_agent();
+    let import = || -> Value {
+        let url = format!("http://{}/argus/api/import-history", s.addr);
+        let answer = agent.post(url).header("content-type", "application/json").send("{}");
+        serde_json::from_slice(&answer.unwrap().into_body().read_to_vec().unwrap()).unwrap()
+    };
+    assert_eq!(import()["imported"], 2);
+    let status = status_of(&agent, s.addr);
+    let past = &status["modes"][0];
+    assert_eq!((&past["mode"], &past["sessions"]), (&json!("history"), &json!(2)));
+    assert_eq!(past["input_tokens"], 9_000 + 500 + 600 + 800 + 70);
+    let again = import();
+    assert_eq!((&again["imported"], &again["skipped"]), (&json!(0), &json!(2)));
+    // One that went on since then, or that an older Argus counted wrong, is counted again.
+    std::fs::remove_file(&archived).unwrap();
+    rollout(
+        "copy",
+        json!({ "id": "copy", "forked_from_id": "t1", "history_base": base }),
+        90,
+        9_090,
+    );
+    let again = import();
+    assert_eq!((&again["imported"], &again["skipped"]), (&json!(1), &json!(1)));
+    let past = &status_of(&agent, s.addr)["modes"][0];
+    assert_eq!((&past["mode"], &past["sessions"]), (&json!("history"), &json!(2)));
+    assert_eq!(past["input_tokens"], 9_000 + 500 + 600 + 800 + 90);
+    // Also as one that used nothing itself.
+    let meta = json!({ "id": "copy", "forked_from_id": "t1", "history_base": base });
+    let nothing = json!({ "type": "session_meta", "payload": meta }).to_string() + "\n";
+    std::fs::write(day.join(copy), nothing).unwrap();
+    let again = import();
+    assert_eq!((&again["imported"], &again["skipped"]), (&json!(1), &json!(1)));
+    let past = &status_of(&agent, s.addr)["modes"][0];
+    assert_eq!(past["input_tokens"], 9_000 + 500 + 600 + 800);
+    assert_eq!(import()["imported"], 0);
+}
+
+#[test]
 fn held_out_sessions_are_not_counted_in_the_pack_totals() {
     let r = start();
     r.add_repo();
@@ -4857,22 +5310,7 @@ fn a_saved_codex_memory_folder_is_left_out_when_the_daemon_starts() {
 #[test]
 fn a_background_request_does_not_change_the_folder_the_graph_tools_answer_for() {
     let r = start();
-    let other = r.repo.parent().unwrap().join("other");
-    std::fs::create_dir_all(&other).unwrap();
-    std::fs::write(other.join("helper.py"), "def other_helper():\n    return 1\n").unwrap();
-    let other = other.canonicalize().unwrap();
-    r.api("/argus/api/repos", &json!({ "path": r.repo.to_string_lossy() }));
-    r.api("/argus/api/repos", &json!({ "path": other.to_string_lossy() }));
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let status = r.json("/argus/api/status");
-        let repos = status["repos"].as_array().unwrap();
-        if repos.len() == 2 && repos.iter().all(|x| x["state"] == "ready") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "not ready: {status}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let other = r.add_beside("other", "helper.py", "def other_helper():\n    return 1\n");
     r.send_with(&request_body(&r.repo.join("orders_api"), "fg-shop", ABOUT_ROUTES), &[]);
     r.send_with(
         &request_body(&other, "bg-other", "is this command safe"),
@@ -5815,29 +6253,59 @@ fn the_page_says_when_cached_counts_cover_fewer_input_tokens_and_shows_no_estima
     assert!(page.contains("c.delta_pct == null ? `At ${n(c.limit)}: no estimate.`"));
 }
 
+/// Codex 0.180 waits a second for the names of a server's tools. The first index of the new
+/// worktree of an issue takes longer.
+#[test]
+fn the_graph_tools_are_named_before_the_graph_of_a_new_worktree_is_there() {
+    let r = start_tuned(
+        provider(),
+        |_| {},
+        |cfg| cfg.workspaces.push(cfg.data_dir.canonicalize().unwrap()),
+    );
+    let root = r.dir.path().canonicalize().unwrap().join("data/worktrees/shop/1-new");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    for n in 0..600 {
+        let text = format!("def part_{n}(x):\n    return x + {n}\n");
+        std::fs::write(root.join(format!("part_{n}.py")), text).unwrap();
+    }
+    let ask = |method: &str, params: Value| -> Value {
+        let message = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let path = format!("/mcp?repo={}", root.display());
+        let (status, _, answer) = r.post(
+            &path,
+            message.to_string().as_bytes(),
+            &[("content-type", "application/json")],
+        );
+        assert_eq!(status, 200);
+        serde_json::from_slice::<Value>(&answer).unwrap()["result"].take()
+    };
+    let is_ready = || {
+        let status = r.json("/argus/api/status");
+        let mut repos = status["repos"].as_array().unwrap().iter();
+        repos.any(|repo| repo["root"] == json!(root) && repo["state"] == "ready")
+    };
+    ask("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let named = ask("tools/list", json!({}));
+    assert!(named["tools"].as_array().unwrap().len() > 3, "{named}");
+    assert!(!is_ready(), "the answers waited for the graph");
+    // It is made meanwhile, for the first call.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !is_ready() {
+        assert!(Instant::now() < deadline, "nobody indexes it");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let found = ask(
+        "tools/call",
+        json!({ "name": "search_symbols", "arguments": { "query": "part_77" } }),
+    );
+    let found = found["content"][0]["text"].as_str().unwrap();
+    assert!(found.contains("part_77"), "{found}");
+}
+
 #[test]
 fn a_graph_tool_call_is_answered_whatever_its_shape_and_from_the_folder_it_names() {
     let r = start();
-    let other = r.repo.parent().unwrap().join("billing");
-    std::fs::create_dir_all(&other).unwrap();
-    std::fs::write(
-        other.join("invoices.py"),
-        "def total_due(invoice):\n    return invoice.amount\n",
-    )
-    .unwrap();
-    let other = other.canonicalize().unwrap();
-    r.api("/argus/api/repos", &json!({ "path": r.repo.to_string_lossy() }));
-    r.api("/argus/api/repos", &json!({ "path": other.to_string_lossy() }));
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let status = r.json("/argus/api/status");
-        let repos = status["repos"].as_array().unwrap();
-        if repos.len() == 2 && repos.iter().all(|x| x["state"] == "ready") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "not ready: {status}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let other = r.add_beside("billing", "invoices.py", INVOICES);
     // The newest request someone typed came from the shop.
     r.send_with(&request_body(&r.repo.join("orders_api"), "fg-shop", ABOUT_ROUTES), &[]);
 
@@ -5962,9 +6430,15 @@ fn a_graph_tool_call_is_answered_whatever_its_shape_and_from_the_folder_it_names
 /// A graph tool call as Codex sends it, over a connection that all threads
 /// share: its `_meta` says which one asks. The text of the answer.
 fn asks_the_graph(r: &Running, thread: Option<&str>, tool: &str, arguments: Value) -> String {
+    let meta = thread.map(|thread| json!({ "callId": "call_1", "threadId": thread }));
+    calls_the_graph(r, meta, tool, arguments)
+}
+
+/// [`asks_the_graph`] with this `_meta`.
+fn calls_the_graph(r: &Running, meta: Option<Value>, tool: &str, arguments: Value) -> String {
     let mut params = json!({ "name": tool, "arguments": arguments });
-    if let Some(thread) = thread {
-        params["_meta"] = json!({ "callId": "call_1", "threadId": thread });
+    if let Some(meta) = meta {
+        params["_meta"] = meta;
     }
     let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
     let headers = [("content-type", "application/json"), ("mcp-session-id", "shared")];
@@ -5974,12 +6448,148 @@ fn asks_the_graph(r: &Running, thread: Option<&str>, tool: &str, arguments: Valu
     answer["result"]["content"][0]["text"].as_str().unwrap().to_string()
 }
 
+/// The other project of [`Running::add_beside`].
+const INVOICES: &str = "def total_due(invoice):\n    return invoice.amount\n";
+
+#[test]
+fn a_conversation_that_moves_to_another_folder_gets_the_code_of_that_one() {
+    let r = start();
+    let billing = r.add_beside("billing", "invoices.py", INVOICES);
+    let mut items = vec![at(&r.repo.join("orders_api")), user(ABOUT_ROUTES)];
+    let first = r.forwarded(&asking("moves", &items), &[]);
+    let found = |items: &[Value]| {
+        let pack = items.iter().rfind(|item| is_pack(item)).expect("code from the graph");
+        text_of(pack).to_string()
+    };
+    assert!(found(&first).contains("def create_order"), "{first:?}");
+    // As Codex does it: where it is now stands before the next message, and no word of before.
+    items.extend([
+        answer("Done."),
+        at(&billing),
+        user("total_due must round to whole cents"),
+    ]);
+    let second = r.forwarded(&asking("moves", &items), &[]);
+    assert_extends(&second, &first);
+    assert!(found(&second).contains("def total_due"), "{second:?}");
+    let search = |name: &str| asks_the_graph(&r, Some("moves"), "search_symbols", json!({ "query": name }));
+    assert!(search("total_due").contains("invoices.py"));
+    assert!(search("create_order").contains("No symbol matches"));
+}
+
+#[test]
+fn each_conversation_is_answered_from_the_project_it_works_in() {
+    let r = start();
+    let billing = r.add_beside("billing", "invoices.py", INVOICES);
+    let both = r.repo.parent().unwrap().canonicalize().unwrap();
+    // Both at work at once, the one in billing asked last.
+    r.send_with(&request_body(&r.repo.join("orders_api"), "in-shop", ABOUT_ROUTES), &[]);
+    r.send_with(&request_body(&billing, "in-billing", "round what is due"), &[]);
+    let finds = |meta: Value, name: &str| {
+        let text = calls_the_graph(&r, Some(meta), "search_symbols", json!({ "query": name }));
+        !text.contains("No symbol matches") && text.contains(name)
+    };
+    let by = |thread: &str| json!({ "callId": "call_1", "threadId": thread });
+    let in_script = |thread: &str| json!({ "callId": "exec-0f8b0a52-7d0e", "threadId": thread });
+    // One whose requests Argus has not seen: Codex names its git repository.
+    let unseen = |root: &Path| {
+        let roots = json!({ root.to_str().unwrap(): { "has_changes": false } });
+        json!({ "callId": "call_1", "threadId": "unseen", "x-codex-turn-metadata": { "workspaces": roots } })
+    };
+    for (meta, here, there) in [
+        (by("in-shop"), "create_order", "total_due"),
+        (by("in-billing"), "total_due", "create_order"),
+        (in_script("in-shop"), "create_order", "total_due"),
+        (in_script("in-billing"), "total_due", "create_order"),
+        (unseen(&r.repo), "create_order", "total_due"),
+        (unseen(&billing), "total_due", "create_order"),
+    ] {
+        assert!(finds(meta.clone(), here) && !finds(meta.clone(), there), "{meta}");
+    }
+    // Relative paths are those of its own folder too.
+    let outline = asks_the_graph(&r, Some("in-shop"), "get_file_outline", json!({ "path": "routes.py" }));
+    assert!(outline.starts_with("orders_api/routes.py: "), "{outline}");
+    // A fact is kept in its own project.
+    let fact = json!({ "text": "Orders are rounded to whole cents.", "kind": "decision" });
+    let kept = asks_the_graph(&r, Some("in-shop"), "retain_memory", fact);
+    assert!(!kept.contains("No indexed folder"), "{kept}");
+    let recalled = |thread: &str| {
+        let text = asks_the_graph(
+            &r,
+            Some(thread),
+            "recall_memory",
+            json!({ "query": "rounded to whole cents" }),
+        );
+        text.contains("whole cents.")
+    };
+    assert!(recalled("in-shop") && !recalled("in-billing"));
+
+    // Where no graph is, another project is no answer.
+    let text = calls_the_graph(
+        &r,
+        Some(unseen(Path::new("/nowhere/at/all"))),
+        "search_symbols",
+        json!({ "query": "create_order" }),
+    );
+    // None comes by itself for a folder in no git repository.
+    let none = "No indexed folder holds /nowhere/at/all, so the graph has no answer. It gets a graph only when";
+    assert!(text.starts_with(none), "{text}");
+    // Nor is it for one that Argus knows nothing of, and its facts are not kept there.
+    let fact = json!({ "text": "Nobody rounds anything here.", "kind": "decision" });
+    for (tool, arguments) in [
+        ("search_symbols", json!({ "query": "total_due" })),
+        ("retain_memory", fact),
+    ] {
+        let text = asks_the_graph(&r, Some("stranger"), tool, arguments);
+        assert!(
+            text.starts_with("It is not known here where you work, so the graph has no answer."),
+            "{text}"
+        );
+    }
+    // One that works above both is told which of them an answer is about. The one last worked in
+    // is a guess, and nothing is kept there for it.
+    r.send_with(&request_body(&both, "above", "compare the two"), &[]);
+    let of_billing = format!(
+        "note: this answer is about {}, one of the folders in {}. ",
+        billing.canonicalize().unwrap().display(),
+        both.display()
+    );
+    let above = |tool: &str, arguments: Value| asks_the_graph(&r, Some("above"), tool, arguments);
+    let text = above("search_symbols", json!({ "query": "total_due" }));
+    assert!(
+        text.starts_with(&of_billing) && text.contains("invoices.total_due"),
+        "{text}"
+    );
+    let fact = json!({ "text": "Invoices have no tax.", "kind": "decision" });
+    let text = above("retain_memory", fact.clone());
+    assert!(text.starts_with("Not stored: "), "{text}");
+    // It goes on in the one it named a file of, whoever asked last.
+    let file = billing.join("invoices.py");
+    let text = above("get_file_outline", json!({ "path": file.to_string_lossy() }));
+    assert!(text.starts_with("invoices.py: "), "{text}");
+    r.send_with(&request_body(&r.repo, "in-shop", ABOUT_ROUTES), &[]);
+    assert!(finds(by("in-shop"), "create_order"));
+    let text = above("search_symbols", json!({ "query": "invoices" }));
+    assert!(text.starts_with(&of_billing), "{text}");
+    let text = above("retain_memory", fact);
+    assert!(text.starts_with(&of_billing) && text.contains("\nstored"), "{text}");
+    let text = asks_the_graph(&r, Some("in-billing"), "recall_memory", json!({ "query": "tax" }));
+    assert!(text.contains("Invoices have no tax."), "{text}");
+}
+
 #[test]
 fn a_graph_tool_points_only_to_an_answer_that_is_still_in_the_conversation() {
     // Both kinds of pointer: to a whole answer, and to source shown before.
     let whole = |r: &Running, thread: Option<&str>| {
-        let impact = asks_the_graph(r, thread, "analyze_change_impact", json!({ "target": "insert_order" }));
-        let source = asks_the_graph(r, thread, "get_relevant_source", json!({ "symbols": ["insert_order"] }));
+        let ask = |tool: &str, arguments: Value| {
+            let text = asks_the_graph(r, thread, tool, arguments);
+            // A thread that Argus has not seen is told first which folder the answer is about.
+            match text.split_once('\n') {
+                Some((note, answer)) if note.starts_with("note: this answer is about") => answer.to_string(),
+                _ => text,
+            }
+        };
+        let impact = ask("analyze_change_impact", json!({ "target": "insert_order" }));
+        let source = ask("get_relevant_source", json!({ "symbols": ["insert_order"] }));
         assert!(
             impact.starts_with("# Impact of changing") || impact.starts_with("Same answer as call"),
             "{impact}"
@@ -6010,7 +6620,7 @@ fn a_graph_tool_points_only_to_an_answer_that_is_still_in_the_conversation() {
     assert_eq!(whole(&r, main), POINTED, "the history only grew");
     // A sub-agent on the same connection never saw them.
     let agent = [("thread-id", "agent-g"), ("x-openai-subagent", "collab_spawn")];
-    r.forwarded(&turn("conv-g", &[user("read the mailer")]), &agent);
+    r.forwarded(&turn_in(&r, "conv-g", &[user("read the mailer")]), &agent);
     assert_eq!(whole(&r, Some("agent-g")), WHOLE);
     assert_eq!(whole(&r, main), WHOLE, "asked again after a pointer");
 
@@ -6649,6 +7259,17 @@ fn the_trials_of_the_lines_put_half_in_each_arm_each_with_its_own_coin() {
             none.push(id);
         }
     }
+    // One that starts in Codex's Plan mode has nothing to change yet: only the other test.
+    let plan = [
+        json!({ "type": "message", "role": "developer", "content": [
+            { "type": "input_text", "text": "<collaboration_mode># Plan Mode (Conversational)</collaboration_mode>" },
+        ] }),
+        user("please help me"),
+    ];
+    let planning: Vec<String> = (0..12).map(|k| format!("conv-plan-{k}")).collect();
+    for id in &planning {
+        assert!(!lines(&r, id, &plan)[1], "{id}");
+    }
     // Switched off, no new conversation gets them, and none that has them loses them.
     r.api(
         "/argus/api/settings",
@@ -6680,6 +7301,12 @@ fn the_trials_of_the_lines_put_half_in_each_arm_each_with_its_own_coin() {
                 "{id}: {m}"
             );
             assert_eq!(m.get("focus_arm"), None, "{id}");
+        }
+        for id in &planning {
+            let m = monitor_of(store, id);
+            let focus = (m["focus_line"].as_bool(), m.get("focus_arm"));
+            assert_eq!(focus, (Some(false), None), "{id}: {m}");
+            assert!(m["batch_arm"].is_boolean(), "{id}: {m}");
         }
         let families: std::collections::HashSet<String> = ids
             .iter()
@@ -8181,6 +8808,20 @@ fn a_profile_shows_nothing_from_above_the_allowed_folders() {
     assert!(!answer.contains("from above"), "{answer}");
     let answer: Value = serde_json::from_str(&answer).unwrap();
     assert_eq!(answer["profile"]["own_share"], 0.0, "{answer}");
+}
+
+/// Codex asks a server of tools at these addresses how to sign in to it, at every start.
+#[test]
+fn the_provider_is_not_asked_how_to_sign_in_to_the_graph_tools() {
+    let r = start();
+    for path in [
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server",
+        "/mcp/.well-known/openid-configuration",
+    ] {
+        assert_eq!(r.get(path), (404, Vec::new()), "{path}");
+    }
+    assert!(r.received.lock().unwrap().is_empty());
 }
 
 /// The template of a request holds words the person did not type.

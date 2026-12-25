@@ -117,6 +117,11 @@ pub struct Use {
 }
 
 impl Use {
+    /// Whether it names a model or a level, so that not all is as the CLI itself is set.
+    pub fn is_named(&self) -> bool {
+        !self.model.is_empty() || !self.effort.is_empty()
+    }
+
     /// The choice a caller sends as `"use"`, checked; `None` for null: the
     /// rules decide.
     pub fn read(value: &Value) -> Result<Option<Use>> {

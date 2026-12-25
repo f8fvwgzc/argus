@@ -6,6 +6,7 @@ FROM rust:1-trixie AS build
 ENV LBUG_VERSION=0.22.3
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
+COPY vendor ./vendor
 COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

@@ -242,9 +242,9 @@ pub fn trust(config: &toml_edit::Table, file: &Path, entry: &Entry) -> Trust {
     }
 }
 
-/// hooks.json as Codex 0.160 reads it (`HooksFile` in codex-rs/config/src/hook_config.rs, with what
+/// hooks.json as Codex 0.180 reads it (`HooksFile` in codex-rs/config/src/hook_config.rs, with what
 /// is in codex-rs/protocol/src/hooks.rs). When one thing in it does not fit, Codex runs no hook of
-/// the file. An event it does not know is passed over.
+/// the file. An event it does not know is passed over, and so are the newer parts by Codex 0.160.
 #[allow(dead_code)] // Only whether a file fits is asked.
 mod form {
     use serde::de::{Deserializer, Error};
@@ -262,6 +262,8 @@ mod form {
     #[derive(Default, Deserialize)]
     #[serde(default, rename_all = "PascalCase")]
     struct Events {
+        pre_model_request: Vec<Group>,
+        post_model_request: Vec<Group>,
         pre_tool_use: Vec<Group>,
         permission_request: Vec<Group>,
         post_tool_use: Vec<Group>,
@@ -299,36 +301,54 @@ mod form {
             #[serde(default)]
             status_message: Option<String>,
             #[serde(default)]
+            on_failure: Option<OnFailure>,
+            #[serde(default)]
+            include_workspace_roots: bool,
+            #[serde(default)]
             additional_context_limit: Option<usize>,
         },
         McpTool {
             server: String,
             tool: String,
-            #[serde(default, deserialize_with = "without_null")]
+            #[serde(default, deserialize_with = "as_toml")]
             input: Map<String, Value>,
             #[serde(default)]
             timeout: Option<u64>,
             #[serde(default)]
             status_message: Option<String>,
+            #[serde(default)]
+            on_failure: Option<OnFailure>,
+            #[serde(default)]
+            include_workspace_roots: bool,
+            #[serde(default)]
+            additional_context_limit: Option<usize>,
         },
         Prompt {},
         Agent {},
     }
 
-    /// Codex keeps this as TOML, which has no null.
-    fn without_null<'de, D: Deserializer<'de>>(json: D) -> Result<Map<String, Value>, D::Error> {
-        fn has_null(value: &Value) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum OnFailure {
+        Continue,
+        Block,
+    }
+
+    /// Codex keeps this as TOML, which has no null and no number above that of an i64.
+    fn as_toml<'de, D: Deserializer<'de>>(json: D) -> Result<Map<String, Value>, D::Error> {
+        fn is_odd(value: &Value) -> bool {
             match value {
                 Value::Null => true,
-                Value::Array(list) => list.iter().any(has_null),
-                Value::Object(map) => map.values().any(has_null),
+                Value::Number(n) => n.is_u64() && n.as_i64().is_none(),
+                Value::Array(list) => list.iter().any(is_odd),
+                Value::Object(map) => map.values().any(is_odd),
                 _ => false,
             }
         }
         let input = Map::deserialize(json)?;
-        match input.values().any(has_null) {
+        match input.values().any(is_odd) {
             true => Err(Error::custom(
-                "MCP hook input must be representable as TOML: it has a null",
+                "MCP hook input must be representable as TOML: it has a null or a number that is too large",
             )),
             false => Ok(input),
         }
@@ -866,7 +886,27 @@ mod tests {
                 with(r#"{"type": "mcp_tool", "server": "a", "tool": "b", "input": {"c": [{"d": null}]}}"#),
                 "representable as TOML",
             ),
+            (
+                with(r#"{"type": "mcp_tool", "server": "a", "tool": "b", "input": {"c": [18446744073709551615]}}"#),
+                "representable as TOML",
+            ),
             (r#"{"hooks": {"Interrupt": {}}}"#.to_string(), "expected a sequence"),
+            (
+                r#"{"hooks": {"PreModelRequest": {}}}"#.to_string(),
+                "expected a sequence",
+            ),
+            (
+                with(r#"{"type": "command", "command": "x", "onFailure": "stop"}"#),
+                "unknown variant `stop`",
+            ),
+            (
+                with(r#"{"type": "command", "command": "x", "includeWorkspaceRoots": "yes"}"#),
+                "expected a boolean",
+            ),
+            (
+                with(r#"{"type": "mcp_tool", "server": "a", "tool": "b", "additionalContextLimit": -1}"#),
+                "`-1`",
+            ),
             ("{\"hooks\": {},}".to_string(), "trailing comma"),
         ] {
             let said = refused(&file).unwrap_or_default();
@@ -880,7 +920,8 @@ mod tests {
             with(
                 r#"{"type": "mcp_tool", "server": "a", "tool": "b"}, {"type": "prompt", "prompt": "x"}, {"type": "agent"}"#,
             ),
-            with(r#"{"type": "mcp_tool", "server": "a", "tool": "b", "input": {"c": [18446744073709551615]}}"#),
+            with(r#"{"type": "mcp_tool", "server": "a", "tool": "b", "input": {"c": [9223372036854775807]}}"#),
+            with(r#"{"type": "command", "command": "x", "onFailure": "block", "includeWorkspaceRoots": true}"#),
             // Values in the order of the fields.
             r#"{"hooks": {"Stop": [[], ["x"]]}}"#.to_string(),
             with(r#"["command", "x.sh"]"#),

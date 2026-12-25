@@ -7,12 +7,20 @@
 //! [`argus_core::outbound`]: a variable, else the Mac's setting. A local
 //! address never goes through a proxy. Clients of the local daemon do not use
 //! this: they set no proxy at all.
+//!
+//! An answer that arrives in pieces can be read with [`in_turns`]: a read then
+//! comes back when nothing arrived for a while, and can be tried again.
 
 use argus_core::outbound::{Outbound, Proxy};
+use std::cell::Cell;
+use std::io;
 use std::sync::{Arc, Once};
+use std::time::Duration;
 use ureq::config::ConfigBuilder;
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::typestate::AgentScope;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
 
 /// The settings of a client, before the certificates and the proxy are set.
 pub type Config = ConfigBuilder<AgentScope>;
@@ -42,7 +50,9 @@ impl Client {
                 .tls_config(tls.clone())
                 .proxy(proxy)
                 .build();
-            ureq::Agent::new_with_config(config)
+            // What `Agent::new_with_config` makes, with one step more.
+            let connector = DefaultConnector::default().chain(Turns);
+            ureq::Agent::with_parts(config, connector, DefaultResolver::default())
         };
         let proxied = route.proxy.as_ref().and_then(|p| match ureq::Proxy::new(p.url()) {
             Ok(proxy) => Some(agent(Some(proxy))),
@@ -73,6 +83,77 @@ impl Client {
     }
 }
 
+thread_local! {
+    /// How long a read of this thread waits: see [`in_turns`].
+    static TURN: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Runs `read`, which reads the body of an answer to a [`Client`]. When nothing
+/// arrives for `turn`, the read fails with [`io::ErrorKind::WouldBlock`]: nothing
+/// is lost, and the next one goes on where it stopped. So whoever passes an
+/// answer on can look after its reader while the provider says nothing.
+pub fn in_turns<T>(turn: Duration, read: impl FnOnce() -> T) -> T {
+    struct Before(Option<Duration>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            TURN.set(self.0);
+        }
+    }
+    let _before = Before(TURN.replace(Some(turn)));
+    read()
+}
+
+/// The last step of every connection, behind the proxy and the encryption: it
+/// passes everything on, and ends a read that waits longer than its turn.
+#[derive(Debug)]
+struct Turns;
+
+impl<In: Transport> Connector<In> for Turns {
+    type Out = InTurns<In>;
+
+    fn connect(&self, _: &ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(InTurns))
+    }
+}
+
+#[derive(Debug)]
+struct InTurns<T>(T);
+
+impl<T: Transport> Transport for InTurns<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let turn = TURN.get().map(|turn| NextTimeout {
+            after: turn.into(),
+            ..timeout
+        });
+        // A limit of the client that is nearer than the turn stays one.
+        let Some(turn) = turn.filter(|turn| turn.after < timeout.after) else {
+            return self.0.await_input(timeout);
+        };
+        match self.0.await_input(turn) {
+            Err(ureq::Error::Timeout(why)) if why == turn.reason => {
+                Err(ureq::Error::Io(io::ErrorKind::WouldBlock.into()))
+            }
+            read => read,
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.0.is_tls()
+    }
+}
+
 /// Says once that a client cannot use `proxy` and goes direct: its address
 /// and where it was found, never the URL (it can hold a password). The proxy
 /// URLs of [`argus_core::outbound`] are read so that this does not happen.
@@ -90,7 +171,9 @@ pub(crate) fn cannot_use(proxy: &Proxy) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+    use std::time::Instant;
 
     fn with_proxy() -> Outbound {
         let env = |name: &str| (name == "HTTPS_PROXY").then(|| "http://dev:pw@proxy.example.com:8080".to_string());
@@ -224,6 +307,88 @@ mod tests {
         let url = "https://192.0.2.1/v1";
         assert!(client.to(url).config().proxy().is_some());
         assert!(client.to(url).get(url).call().is_err());
+    }
+
+    /// A provider that answers in chunks, each when `next` says so.
+    fn speaks_in_pieces() -> (String, mpsc::Sender<&'static str>, std::thread::JoinHandle<usize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (say, next) = mpsc::channel::<&str>();
+        let served = std::thread::spawn(move || {
+            let (mut to, _) = listener.accept().unwrap();
+            let mut calls = 0;
+            // One connection for all of them: an answer read to its end leaves it whole.
+            while to.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {
+                calls += 1;
+                to.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .unwrap();
+                while let Ok(piece) = next.recv() {
+                    write!(to, "{:x}\r\n{piece}\r\n", piece.len()).unwrap();
+                    if piece.is_empty() {
+                        break;
+                    }
+                }
+            }
+            calls
+        });
+        (url, say, served)
+    }
+
+    #[test]
+    fn a_read_in_turns_comes_back_and_loses_nothing() {
+        let (url, say, served) = speaks_in_pieces();
+        let client = Client::with(&Outbound::default(), |c| {
+            c.timeout_global(Some(Duration::from_secs(20)))
+        });
+        let turn = Duration::from_millis(60);
+        for _ in 0..2 {
+            let mut body = client.to(&url).get(&url).call().unwrap().into_body().into_reader();
+            let (mut text, mut waits, mut buf) = (String::new(), 0, [0u8; 64]);
+            say.send("one ").unwrap();
+            loop {
+                match in_turns(turn, || body.read(&mut buf)) {
+                    Ok(0) => break,
+                    Ok(n) => text.push_str(std::str::from_utf8(&buf[..n]).unwrap()),
+                    Err(e) => {
+                        assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+                        waits += 1;
+                        if waits == 2 {
+                            say.send("two").unwrap();
+                        } else if waits == 4 {
+                            say.send("").unwrap();
+                        }
+                    }
+                }
+            }
+            assert_eq!((text.as_str(), waits), ("one two", 4));
+        }
+        // Outside of it a read waits as long as it takes.
+        let mut body = client.to(&url).get(&url).call().unwrap().into_body().into_reader();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            ["late", ""].iter().for_each(|piece| say.send(piece).unwrap());
+        });
+        let mut text = String::new();
+        body.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "late");
+        late.join().unwrap();
+        drop((body, client));
+        assert_eq!(served.join().unwrap(), 3, "all on one connection");
+    }
+
+    #[test]
+    fn a_limit_of_the_client_that_is_nearer_than_the_turn_is_no_turn() {
+        let (url, say, served) = speaks_in_pieces();
+        let client = Client::with(&Outbound::default(), |c| {
+            c.timeout_global(Some(Duration::from_millis(200)))
+        });
+        let mut body = client.to(&url).get(&url).call().unwrap().into_body().into_reader();
+        let started = Instant::now();
+        let e = in_turns(Duration::from_secs(5), || body.read(&mut [0; 8])).unwrap_err();
+        assert_ne!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        drop((body, client, say));
+        served.join().unwrap();
     }
 
     #[test]

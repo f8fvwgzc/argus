@@ -69,6 +69,11 @@ impl Job {
         self.task.ran.pick.provider
     }
 
+    /// What Argus counted for the thread `id` until now.
+    pub(crate) fn counted(&self, id: &str) -> Tokens {
+        self.host.upgrade().map(|host| host.counted(id)).unwrap_or_default()
+    }
+
     /// Show `text` as what the model does now.
     pub(crate) fn note(&self, text: &str) {
         self.shared.runs.set_last(&self.task.issue, text);
@@ -110,12 +115,13 @@ impl Job {
     /// The thread has the prompt now, and with it what was said before. Returns
     /// what the thread had used until here. From now on that is not known, until
     /// the CLI counts again: a run that is cut off never says what it used.
-    pub(crate) fn has_read(&self, told: Told) -> Option<Tokens> {
+    pub(crate) fn has_read(&self, told: Told, named: bool) -> Option<Tokens> {
         let asked = lock(&self.steps).asked;
         let mut used = None;
         self.change_thread("the prompt", |thread| {
             thread.told = Some(told);
             thread.seen = asked;
+            thread.named = Some(named);
             used = thread.used.take();
         });
         used

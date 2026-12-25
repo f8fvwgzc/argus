@@ -157,6 +157,28 @@ pub fn model_reviews(dir: &Path) -> bool {
     own(dir, "approvals_reviewer").is_some_and(|who| who.as_str() != Some("user"))
 }
 
+/// The model and the level of reasoning that Codex's settings name, each `None` where
+/// they leave it to Codex: `config.toml` in the Codex home, and before it what `project`
+/// sets itself, for one that Codex trusts.
+pub fn own_model(home: &Path, project: Option<&Path>) -> (Option<String>, Option<String>) {
+    let users = settings(&home.join("config.toml")).unwrap_or_default();
+    // Versions that still have profiles in this file go by the chosen one first.
+    let chosen = users.get("profile").and_then(toml::Value::as_str);
+    let profile = chosen.and_then(|name| users.get("profiles")?.get(name)?.as_table().cloned());
+    let projects = project.into_iter().flat_map(own_settings);
+    let layers: Vec<toml::Table> = profile.into_iter().chain(projects).chain([users]).collect();
+    let named = |key: &str| {
+        let name = layers.iter().find_map(|layer| layer.get(key))?.as_str()?;
+        Some(name.to_string()).filter(|name| !name.is_empty())
+    };
+    (named("model"), named("model_reasoning_effort"))
+}
+
+/// Whether the project of `dir` sets anything for Codex itself.
+pub fn has_own_settings(dir: &Path) -> bool {
+    own_settings(dir).any(|settings| !settings.is_empty())
+}
+
 /// What the project of `dir` sets itself for `key`. What Codex is started with
 /// would win over it.
 fn own(dir: &Path, key: &str) -> Option<toml::Value> {
@@ -305,6 +327,36 @@ mod tests {
             assert_eq!(own(config), None, "{config}");
         }
         assert_eq!(own_model_provider(Path::new("/nonexistent-argus")), None);
+    }
+
+    #[test]
+    fn the_model_is_the_one_that_codex_goes_by() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, repo) = (temp.path().join("codex"), temp.path().join("repo"));
+        for folder in [&home, &repo.join(".git"), &repo.join(".codex")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let write = |file: PathBuf, text: &str| std::fs::write(file, text).unwrap();
+        let of = |project: Option<&Path>| {
+            let (model, effort) = own_model(&home, project);
+            (model.unwrap_or_default(), effort.unwrap_or_default())
+        };
+        let is = |model: &str, effort: &str| (model.to_string(), effort.to_string());
+        assert_eq!(of(Some(&repo)), is("", ""), "no settings");
+        assert!(!has_own_settings(&repo));
+        write(
+            home.join("config.toml"),
+            "model = \"a\"\nmodel_reasoning_effort = \"low\"\n",
+        );
+        assert_eq!(of(None), is("a", "low"));
+        write(repo.join(".codex/config.toml"), "model = \"b\"\n");
+        assert_eq!((of(None), of(Some(&repo))), (is("a", "low"), is("b", "low")));
+        assert!(has_own_settings(&repo));
+        let work = "profile = \"work\"\nmodel = \"a\"\n[profiles.work]\nmodel = \"c\"\n";
+        write(home.join("config.toml"), work);
+        assert_eq!(of(None), is("c", ""));
+        write(home.join("config.toml"), "model = 7\n[x\n");
+        assert_eq!(of(None), is("", ""), "not TOML");
     }
 
     #[test]

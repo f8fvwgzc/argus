@@ -270,8 +270,9 @@ cannot help.
 **Begin one** with ⌘N or **New chat**. You can do it without the mouse: Tab goes to the next part, and
 the arrow keys choose in it.
 
-- **Ask Codex in** is where it works: a project, or any other folder. In your home folder itself Codex
-  may only read.
+- **Ask Codex in** is where it works: a project, or any other folder. In your home folder itself a new
+  chat may only read. One that you began there in a terminal keeps the rights it has, and you can give
+  it fewer.
 - Write what you want. Pictures can be pasted, dropped or chosen (PNG, JPEG, GIF, WebP). Here Return adds
   a line and ⌘Return starts the chat. In an open chat Return sends your message and ⇧Return adds a line.
 - **Where it works**: in the folder, or in a new git worktree, where other work in the folder goes on
@@ -289,14 +290,17 @@ the arrow keys choose in it.
 - The model and its reasoning level are the ones set in Codex, unless you choose others. They stay
   until you change them, which you can do between two messages. Codex then reads the chat again once
   without the prompt cache, which costs more the longer the chat is.
-- You can also change what it may do between two messages, for its agents too. A command that an
-  agent left running can end with that.
+- You can also change what it may do between two messages, for its agents too. A command that the
+  chat or an agent left running can end with that. Fewer rights also take back what you allowed for the
+  rest of the chat. When the chat has agents, or you allowed something so, Codex opens it anew: its MCP
+  servers and your own hooks for the start of a session run again, and an agent forgets what Codex told
+  it to do later.
 
 **While Codex works** you can read along: its answers, and between them the commands, searches and
 edits folded into one line that opens. An edit shows its lines, and a plan shows how far it got. A link
 in an answer opens a web page in your browser and shows a file in the Finder; it never opens a file or
 another app. A message you send now goes into the work under way: Codex reads it after the step it is
-at, and a line under it says so until then. **Stop** ends that work; what is already changed stays. A command that
+at, and a line under it says so until then. What Codex may do stays the same until the work is done. **Stop** ends that work; what is already changed stays. A command that
 goes on after the answer, such as a server that Codex or one of its agents started, is named over the
 message box with a **Stop** of its own. A chat goes on while you look at something else, and also when you close the
 window or quit the app. What you typed and did not send waits in its chat until you quit the app, with
@@ -329,7 +333,8 @@ worktree that the folder is in, in the project's [Review](#5-projects), where yo
 a pull request. When that worktree is gone, Review says so and does not show another one.
 
 **Go on another day.** The list has the chats that wait for you, those at work, and then all others by
-day, also the ones you began with Codex in a terminal or an editor. Open one and write. Only one Codex
+day, also the ones you began with Codex in a terminal or an editor. The search over it finds a chat by
+its name and by what you or Codex said in it; one or two letters are looked for in the names only. Open one and write. Only one Codex
 at a time can have a chat open. When it is another one, the page says so and offers to go on in a copy.
 The "…" menu of a chat can rename and archive it (the list's own menu shows the archive), show its folder
 and copy its id, and has:
@@ -339,10 +344,12 @@ and copy its id, and has:
 - **Continue in Terminal**: Argus lets go of the chat and copies the command that opens it there,
   `codex resume <id>`. For a chat with **Read only** it is `codex resume <id> --sandbox read-only`, so
   that it stays that way. Argus also lets go by itself after ten quiet minutes, unless a command of the
-  chat still runs, or one of its agents answered too late for the last turn: Codex reads that with your
-  next message, and Argus waits an hour for it. Other programs that open a chat with **Read only**, such
-  as Codex's own list of sessions or its desktop app, can ask you for the level first when Codex is
-  newer (0.180.0): the profile that Argus gave the chat is not in your Codex settings.
+  chat still runs, or one of its agents answered too late for the last turn: Codex reads that while it
+  works on your next message, and Argus waits an hour for it. For a chat that another Codex has
+  open, the entry only copies the command. A newer Codex (seen in 0.180.0) does not open a chat with **Read only** from its own
+  list of sessions or with `codex resume <id>` alone. It says "Could not load saved permission profile
+  `argus-read-only`", because the profile that Argus gave the chat is not in your Codex settings. The
+  command that Argus copies opens it.
 - **Compact now**: Codex summarizes the conversation before it has to.
 
 An update or a restart of Argus stops a chat that is at work. Write to it, and it goes on.
@@ -366,11 +373,17 @@ An update or a restart of Argus stops a chat that is at work. Write to it, and i
   or in a terminal. One exception: where the rules of your company leave Codex no way to begin with
   reading, it trusts a project that brings no such settings as soon as you start a chat there.
 - Codex runs Argus's hook, which shortens what its commands print, only after you trust it. Until then
-  the page says how.
+  the page says how. When a hook of your own does not let a message or a command through, the chat says so
+  in the hook's words.
+- What the model thought is in a chat only when Codex's settings ask for a summary of it, with
+  `model_reasoning_summary = "auto"` at the top of `~/.codex/config.toml`. Codex's terminal app asks for
+  one by itself (seen in 0.180.0); Argus does not, because OpenAI does not say what that costs.
+- Update Codex when no chat and no issue is at work: Codex can fail to run a command when its program is
+  replaced under it. Argus takes the new version as soon as nothing runs any more, and says so until then.
 - A command that the sandbox refuses at once is not in the chat, because Codex does not report it.
 - What you type is a message, also when it starts with a slash. **Compact now** is in the "…" menu.
 - Chats use Codex's app server, which OpenAI still calls experimental. They were tested with Codex
-  0.160.0 and a stand-in for the model. A newer Codex can change something there before Argus knows
+  0.160.0 and 0.180.0 and a stand-in for the model. A newer Codex can change something there before Argus knows
   it. Codex in a terminal works through Argus either way.
 
 **What Codex's own app has and Argus does not**, by OpenAI's documentation of December 2026:
@@ -411,7 +424,8 @@ graph). The last two use the width of the list too; it comes back with the other
    branch, and the state or the day of the last update. The "…" menu of the list can add Codex's own
    background threads (titles, reviews, compaction) and side chats (`/side`). A click opens the session to read: your
    requests, Codex's messages, and between them the commands with exit codes and durations, patches
-   with their files, tool and web calls. A running session is followed every second while it is open.
+   with their files, tool and web calls. When you edited an earlier message, what was said before that
+   stays, and a line says where Codex went on. A running session is followed every second while it is open.
    To write in one, open it under [Chat](#chat); a chat of Argus has **Open in Chat** in its "…" menu.
 2. **Worktrees.** A map of the main checkout and every worktree branching off it, and one
    row per worktree: folder, lock, "● N changed" (uncommitted files), branch or detached
@@ -478,7 +492,8 @@ to a branch. Link it to an issue and the model reads it with that issue.
 **An issue** opens as a page: what it is on the left, the conversation about it on the right.
 It is one conversation, whichever model answers: Codex, Claude or a model over an API, as set
 up under [AI providers](#ai-providers). A quiet line before each answer says which model it
-was, how long it took, how many tokens it used and why it was chosen. Three buttons:
+was, how long it took, how many tokens it used (with the summaries of its compactions and its agents)
+and why it was chosen. Three buttons:
 
 - **Ask** sends your question. The model reads the code and answers; it can change nothing.
 - **Make plan** lets it write the issue's plan, also without changing anything. You can
@@ -491,7 +506,9 @@ was, how long it took, how many tokens it used and why it was chosen. Three butt
 
 The button under the message box shows the model: **Auto** follows your rules, and its tooltip
 says for each button which model that is now and why. Choose another one and this issue keeps it.
-You can change the model in the middle of a conversation: the next one knows what was said.
+You can change the model in the middle of a conversation: the next one knows what was said. With
+**Codex's own setting** it is the model that Codex's settings name at that moment, also after a plan by
+another one. When they name none, Codex begins a conversation of its own again and is told everything.
 
 Before the model begins, the issue says what is prepared: "Reading the code" (only the first time,
 for up to 15 seconds) and "Making the worktree". **Stop** works then too, and puts your message back
@@ -507,8 +524,9 @@ address, it keeps that one, and the conversation says so once.
 
 For **Start work** Codex runs as `codex exec` does in a terminal, without questions. Codex 0.160 trusts
 the project from then on, and the project's own settings for Codex, in `.codex`, count; a
-[chat](#4-chat) asks you before that. Newer versions leave them out until you trust the project, in a
-chat or in a terminal.
+[chat](#4-chat) asks you before that. Newer versions (0.169 and later) leave them out until you trust the
+project, in a chat or in a terminal, and the conversation says so. What Codex itself warns about stands there
+too, each thing once.
 
 **To start over**, or when you removed the folder, open the "…" next to the worktree:
 
@@ -596,8 +614,9 @@ data folder has moved from its name before 0.1.0; the move takes the file along)
 Every request sends the whole conversation again, so a long one gets expensive. At this length Codex
 writes a summary and goes on from that. Too low a length makes it read files again. Choose it in
 Settings → **Tokens**: 150,000 tokens at first, or 120,000, 200,000, 250,000, or **Leave it to Codex**.
-It counts from the next message you type once Codex has asked for its list of models again, which takes
-up to five minutes. Codex asks for that list only with a ChatGPT login; with an API key the limit holds
+A conversation that is open learns of a change with the next answer it gets, and the new length counts
+from your message after that. (The terminal app of Codex 0.160.0 needs `codex app-server daemon restart` when
+it ran before you connected it.) Codex takes it only with a ChatGPT login; with an API key the limit holds
 in Argus's chats and on the Board. The line under it says what holds now: a limit in your own
 `~/.codex/config.toml`, or one that your company sets, wins.
 
@@ -686,9 +705,11 @@ opens directly. A company's Mac can have rules for programs that are built on it
 | Settings says "The installed argus tool is too old" | `~/.local/bin/argus` (or `lge`) is from before 0.1.0, which has no `daemon`, `codex` or `update` commands. Install the current version: Argus > Set Up Argus… in the menu bar, or `scripts/install-macos.sh`. |
 | "The Argus engine is older than this app" | The daemon that answers is older than the app, and a restart alone does not change that. With an app from the disk image, choose Argus > Set Up Argus… in the menu bar and press **Update** (or **Install again**). From a checkout, run `scripts/install-macos.sh` again. |
 | Chat says "Codex is not ready" | The sentence below it says why: the Codex command-line tool is missing or older than 0.160.0 (`npm install -g @openai/codex@latest`), or nobody is signed in to it (`codex login` in a terminal). Then press **Try again**. |
+| "Codex cannot read its own sign-in" | The file in which Codex keeps your sign-in is damaged. Run `codex login` in a terminal, then press **Check again** or **Try again**. |
+| Argus uses another Codex than your terminal | With several installed in the usual folders (`~/.local/bin`, Homebrew, npm under nvm, …), Argus takes the one that a new terminal finds. One that only your shell knows (fnm, asdf, mise, pnpm) is taken when none lies there: remove the other one. When you chose another default while Argus runs (`nvm alias default`, for example), run `argus daemon restart`. A Codex that you install where none was before is found within a minute, or at once with **Check again** in Settings. |
 | A chat says "Missing environment variable" | Codex's settings take a key from a variable that is not set. Argus reads the variables that a new terminal has: set it in the start file of your shell, such as `~/.zshrc`, not only in one terminal. Then send the message again. |
 | A chat says "The MCP server … did not start" | Codex goes on without the tools of that server, and the sentence says why. Often its program is not on the `PATH` of a new terminal, or nobody is signed in to it (`codex mcp login <name>`). A server that is slow to start gets more time with `startup_timeout_sec` in Codex's settings. |
-| "This chat is open in another Codex" | Codex has it open in a terminal, in an editor or in its own app, and only one can write in it. Close it there, or press **Go on in a copy**. |
+| "This chat is open in another Codex" | Codex has it open in a terminal, in an editor or in its own app, and only one can write in it. Close it there, or press **Go on in a copy**. After a terminal is closed, Codex keeps the chat for about a minute more. When it was closed while Codex waited for your answer, Codex keeps the chat until it has one: **Continue in Terminal** in the "…" menu copies the command that brings the question back. |
 | **Create pull request** is grey | Its tooltip says why: GitHub's `gh` command is missing (`brew install gh`) or signed out (`gh auth login`), or GitHub did not answer. ⌘R asks again. |
 | A commit or a push "took longer than 120 s and was stopped" | A hook that runs for long, or a signing key that asks for its password, needs a terminal: do that step there. |
 | Start work says "there is no folder …" or "… has no branch …" | The worktree or the branch of the issue was removed. Open the "…" next to it and choose a new one: see [Board](#6-board). |

@@ -134,6 +134,34 @@ impl Test {
             .collect()
     }
 
+    /// Put another file in the place of Codex, as an update does.
+    pub fn install_again(&self) {
+        let program = self.host.codex.join("codex");
+        std::fs::copy(&program, program.with_extension("new")).unwrap();
+        std::fs::rename(program.with_extension("new"), &program).unwrap();
+    }
+
+    /// Put a program in the place of Codex that does `first` and starts it, as Volta does. It
+    /// counts in `versions` how often it was asked for the version.
+    pub fn behind_a_starter(&self, first: &str) {
+        let (program, real) = (self.host.codex.join("codex"), self.host.codex.join("real"));
+        if real.exists() {
+            std::fs::remove_file(&program).unwrap();
+        } else {
+            std::fs::rename(&program, &real).unwrap();
+        }
+        let starter = self.dir.with_file_name("starter");
+        let counts = format!(
+            "[ \"$1\" = --version ] && echo asked >> '{}/versions'",
+            self.host.codex.display()
+        );
+        write_program(
+            &starter,
+            &format!("#!/bin/sh\n{counts}\n{first}\nexec '{}' \"$@\"\n", real.display()),
+        );
+        std::os::unix::fs::symlink(starter, program).unwrap();
+    }
+
     /// How often the server was started.
     pub fn starts(&self) -> usize {
         self.read("started").lines().filter(|line| *line == "start").count()

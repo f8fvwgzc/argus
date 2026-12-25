@@ -22,6 +22,7 @@ used() {
 }
 ended() {
   rm -f "$here/turn.$thread"
+  [ "$(sed 's/ .*//' "$here/asked" 2>/dev/null)" = "$thread" ] && rm "$here/asked"
   tell turn/completed "\"turn\":{\"id\":\"$turn\",\"status\":\"$1\",\"error\":${2:-null},\"completedAt\":1766570009,\"durationMs\":476}"
 }
 waits() { while [ -e "$here/not-yet" ]; do sleep 0.02; done; }
@@ -94,7 +95,7 @@ status() { say "{\"method\":\"thread/status/changed\",\"params\":{\"threadId\":\
 works() (thread=$1; status "$1" active; begun; tell turn/started "\"turn\":{\"id\":\"$turn\"}")
 agent() { status "$1" idle; named "$1" "$2"; works "$1"; }
 asks() (
-  thread=$1; running; echo "$1" > "$here/asker"
+  thread=$1; running; echo "$1" > "$here/asker"; echo "$1 c1 make" > "$here/asked"
   item started "{\"type\":\"commandExecution\",\"id\":\"c1\",\"command\":\"make\",\"status\":\"inProgress\",\"commandActions\":[]}"
   say "{\"id\":0,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"$1\",\"turnId\":\"$turn\",\"itemId\":\"c1\",\"command\":\"make\"}}"
 )
@@ -109,12 +110,45 @@ act() {
       review started inProgress; review completed approved
       say "{\"method\":\"guardianWarning\",\"params\":{\"threadId\":\"$thread\",\"message\":\"Automatic approval review approved (risk: low).\"}}"
       ended completed ;;
+    # The reviewer says no, fails, says no to an agent, and Codex has had enough.
+    denied*)
+      review() { tell item/autoApprovalReview/completed "\"reviewId\":\"$1\",\"targetItemId\":\"c1\",\"review\":{\"status\":\"denied\",\"riskLevel\":\"high\",\"rationale\":\"$2\"},\"action\":{\"type\":\"command\",\"source\":\"shell\",\"command\":\"/bin/zsh -lc 'npm install'\",\"cwd\":\"/w\"}"; }
+      review r1 "Nobody asked for that."
+      review r2 'Automatic approval review failed: {\"error\": {\"message\": \"The usage limit has been reached\"}}'
+      agent agent-1 helper; (thread=agent-1; running; review r3 "Not in the task."
+        say "{\"method\":\"guardianWarning\",\"params\":{\"threadId\":\"agent-1\",\"message\":\"Automatic approval review rejected too many approval requests for this turn (3 consecutive); interrupting the turn.\"}}"
+        ended interrupted); status agent-1 idle
+      say "{\"method\":\"guardianWarning\",\"params\":{\"threadId\":\"$thread\",\"message\":\"Automatic approval review rejected too many approval requests for this turn (3 consecutive, 3 in the last 50 reviews); interrupting the turn.\"}}"
+      ended interrupted ;;
     never*)
       item started "{\"type\":\"commandExecution\",\"id\":\"c1\",\"processId\":\"90\",\"command\":\"rm x\",\"status\":\"inProgress\",\"commandActions\":[]}"
       ended completed ;;
     ask*)
+      echo "$thread c1 npm test" > "$here/asked"
       item started "{\"type\":\"commandExecution\",\"id\":\"c1\",\"command\":\"/bin/zsh -lc 'npm test'\",\"status\":\"inProgress\",\"commandActions\":[]}"
       say "{\"id\":0,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"itemId\":\"c1\",\"command\":\"/bin/zsh -lc 'npm test'\",\"cwd\":\"/w\",\"reason\":\"May I?\",\"availableDecisions\":[\"accept\",{\"acceptWithExecpolicyAmendment\":{\"execpolicy_amendment\":[\"npm\",\"test\"]}},\"cancel\"]}}" ;;
+    # A server that has to ask first. Codex names its process only in the list.
+    allow*)
+      process=$(number processes); echo "$thread p$process npm run dev" > "$here/asked"
+      item started "{\"type\":\"commandExecution\",\"id\":\"p$process\",\"processId\":null,\"command\":\"/bin/zsh -lc 'npm run dev'\",\"status\":\"inProgress\",\"commandActions\":[]}"
+      say "{\"id\":0,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"itemId\":\"p$process\",\"command\":\"/bin/zsh -lc 'npm run dev'\"}}" ;;
+    # An MCP server asks, and Codex goes on whatever the answer is.
+    form*)
+      say "{\"id\":0,\"method\":\"mcpServer/elicitation/request\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"serverName\":\"demo\",\"mode\":\"form\",\"message\":\"Which one?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}}" ;;
+    # A tool of an MCP server that has to ask first, and its turn ends before anybody answers.
+    wipe*)
+      item started '{"type":"mcpToolCall","id":"t1","server":"demo","tool":"wipe","status":"inProgress","arguments":{"text":"all of it"}}'
+      say "{\"id\":0,\"method\":\"mcpServer/elicitation/request\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"serverName\":\"demo\",\"mode\":\"form\",\"_meta\":{\"codex_approval_kind\":\"mcp_tool_call\",\"tool_params\":{\"text\":\"all of it\"}},\"message\":\"Allow it?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}}"
+      ended completed ;;
+    # A tool of an MCP server is slower than the turn, which a message ended.
+    slow*)
+      item started '{"type":"mcpToolCall","id":"t1","server":"demo","tool":"look","status":"inProgress","arguments":{}}'
+      ended completed ;;
+    # A hook lets the message through or not, refuses a command, and has Codex go on.
+    hooked*)
+      hook() { tell hook/completed "\"run\":{\"id\":\"$1:0\",\"eventName\":\"$1\",\"status\":\"$2\",\"startedAt\":1766570000,\"entries\":[$3]}"; }
+      hook preToolUse completed; hook preToolUse blocked '{"kind":"feedback","text":"Not this command."}'
+      hook stop blocked '{"kind":"feedback","text":"Look at the tests too."}'; words "Hello."; ended completed ;;
     edit*)
       item started "{\"type\":\"fileChange\",\"id\":\"e1\",\"status\":\"inProgress\",\"changes\":[{\"path\":\"$(cat "$here/cwd.$thread")/app.py\",\"kind\":{\"type\":\"update\"},\"diff\":\"@@ -1 +1 @@\\n-a\\n+b\\n\"}]}"
       say "{\"id\":0,\"method\":\"item/fileChange/requestApproval\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"itemId\":\"e1\"}}" ;;
@@ -158,6 +192,10 @@ act() {
       item completed "{\"type\":\"collabAgentToolCall\",\"id\":\"s1\",\"tool\":\"spawnAgent\",\"status\":\"completed\",\"receiverThreadIds\":[\"agent-1\"],\"prompt\":\"look at the tests\"}"
       : > "$here/older.agent-1"; works agent-1; (thread=agent-1; running; words "Done."; ended completed)
       words "Done."; ended completed ;;
+    # The model closes it.
+    shut*)
+      item completed "{\"type\":\"collabAgentToolCall\",\"id\":\"s4\",\"tool\":\"closeAgent\",\"status\":\"completed\",\"receiverThreadIds\":[\"agent-1\"],\"prompt\":null}"
+      status agent-1 notLoaded; words "It is closed."; ended completed ;;
     # One that was closed is opened again.
     reopen*)
       item started "{\"type\":\"collabAgentToolCall\",\"id\":\"s3\",\"tool\":\"resumeAgent\",\"status\":\"inProgress\",\"receiverThreadIds\":[\"agent-1\"],\"prompt\":null}"
@@ -216,6 +254,8 @@ while IFS= read -r line; do
     thread/read) if [ -e "$here/cwd.$thread" ]; then answer "{\"thread\":$(described "$thread")}"; else refuse "thread not loaded: $thread"; fi ;;
     thread/turns/list) answer "{\"data\":[$(cat "$here/turns.$thread" 2>/dev/null)],\"nextCursor\":null}" ;;
     thread/list) answer "{\"data\":[$(cat "$here/list" 2>/dev/null)],\"nextCursor\":$(cat "$here/next" 2>/dev/null || echo null)}" ;;
+    # In `found` stand the chats with the word that is looked for.
+    thread/search) if [ -e "$here/found" ]; then answer "{\"data\":[$(cat "$here/found")],\"nextCursor\":null}"; else refuse "unknown method $method"; fi ;;
     thread/backgroundTerminals/terminate)
       process=$(field processId)
       if [ -e "$here/process.$process" ]; then over "$process" failed -1; answer '{"terminated":true}'; else answer '{"terminated":false}'; fi ;;
@@ -257,6 +297,15 @@ while IFS= read -r line; do
       thread=$(cat "$here/asker" 2>/dev/null || ls "$here" | sed -n 's/^turn\.//p' | head -1); running
       printf '%s\n' "$line" >> "$here/answers"
       say "{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"$thread\",\"requestId\":0}}"
+      # What becomes of the command it was about: a server goes on.
+      if [ -e "$here/asked" ]; then
+        read -r one about command < "$here/asked"; rm "$here/asked"
+        case "$about $line" in
+          p*ccept*) echo "$thread $turn $command" > "$here/process.${about#p}" ;;
+          *ccept*) item completed "{\"type\":\"commandExecution\",\"id\":\"$about\",\"command\":\"$command\",\"status\":\"completed\",\"exitCode\":0,\"commandActions\":[]}" ;;
+          *) item completed "{\"type\":\"commandExecution\",\"id\":\"$about\",\"command\":\"$command\",\"status\":\"declined\",\"commandActions\":[]}" ;;
+        esac
+      fi
       words "Thank you."; used; ended completed ;;
     *) refuse "unknown method $method" ;;
   esac

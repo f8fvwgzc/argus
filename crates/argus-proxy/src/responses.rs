@@ -33,7 +33,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// What a request said about itself, and what was changed in it.
@@ -41,8 +41,13 @@ use std::sync::LazyLock;
 pub struct Seen {
     /// Typed requests the prompt enhancer rewrote for the first time.
     pub prompts: Vec<crate::session::PromptRewrite>,
-    /// Directory the agent works in, from the environment context.
+    /// Directory the agent works in, from the last environment context that
+    /// names one: a conversation can go on in another folder.
     pub cwd: Option<String>,
+    /// The one it began in.
+    pub first_cwd: Option<String>,
+    /// It has worked in more than one.
+    pub moved: bool,
     /// Identifies the conversation across requests.
     pub conversation: Option<String>,
     pub model: Option<String>,
@@ -264,6 +269,105 @@ pub fn request_text(text: &str) -> Cow<'_, str> {
         at += line.len();
     }
     stripped
+}
+
+/// Kinds of the parts a person wrote or attached. Codex calls more things `user.`: what a
+/// person did elsewhere, told in words of its own.
+const OWN_KINDS: [&str; 3] = ["user.text", "user.image", "user.audio"];
+
+/// How the text begins that Codex sends for `/init`.
+const INIT: &str = "Generate a file named AGENTS.md that serves as a contributor guide for this repository.";
+/// How the text begins that Codex sends when a plan is accepted "with a cleared context": with the
+/// plan behind it (0.160.0), or with the file it is in (0.180.0).
+const PLAN_BELOW: &str = "A previous agent produced the plan below to accomplish the user's task.";
+const PLAN_IN_A_FILE: &str = "Read the approved plan at ";
+/// What a conversation is about that begins with such a file, which is not read here.
+const PLANNED: &str = "The approved plan";
+/// What `codex exec` writes between its prompt and the text that was piped into it.
+const PIPED: &str = "\n\n<stdin>\n";
+
+/// The person's words in a message that Codex wrote a frame of its own around: the goal
+/// they set, the task they scheduled. Empty when they ask for nothing with it, as with
+/// their answer to a question of the model. Of a text that is all Codex's own (`/init`, a plan
+/// they accepted), what it asks for. `None` for any other message. `request` is its
+/// [`request_text`].
+///
+/// Models know such a message as it is, so the enhancer leaves it alone.
+fn in_a_frame<'a>(item: &Value, request: &'a str) -> Option<Cow<'a, str>> {
+    let framed = request.trim_start();
+    if framed.starts_with(INIT) {
+        return Some(Cow::Borrowed(INIT));
+    }
+    if framed.starts_with(PLAN_BELOW) {
+        return Some(Cow::Borrowed(framed.split_once("\n\n").map_or("", |(_, plan)| plan)));
+    }
+    if is_a_plan_in_a_file(framed) {
+        return Some(Cow::Borrowed(""));
+    }
+    // Somebody else's text is most of it, and the rules in it are not the person's. What to look
+    // for is in both.
+    if framed.contains(PIPED) && framed.trim_end().ends_with("\n</stdin>") {
+        return Some(Cow::Borrowed(request));
+    }
+    if framed.starts_with("<codex_internal_context source=\"user_goal\">") {
+        let goal = framed
+            .lines()
+            .find_map(|line| line.strip_prefix("User set the goal: "))
+            .and_then(|goal| serde_json::from_str::<String>(goal.trim()).ok());
+        return Some(Cow::Owned(goal.unwrap_or_default()));
+    }
+    if framed.starts_with("<heartbeat>") {
+        let task = framed
+            .split_once("<instructions>")
+            .and_then(|(_, rest)| rest.rsplit_once("</instructions>"));
+        return Some(Cow::Borrowed(task.map_or("", |(task, _)| task.trim())));
+    }
+    let mut kinds = item
+        .get("internal_chat_message_metadata_passthrough")
+        .and_then(|m| m.get("content_item_kinds"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .peekable();
+    let told_by_codex = kinds.peek().is_some() && !kinds.any(|kind| OWN_KINDS.contains(&kind));
+    (told_by_codex || framed.starts_with("<send_user_message_question_reply>")).then_some(Cow::Borrowed(""))
+}
+
+fn is_a_plan_in_a_file(framed: &str) -> bool {
+    framed.starts_with(PLAN_IN_A_FILE) && framed.trim_end().ends_with(" and implement it.")
+}
+
+/// What the user asked with the typed message `item`, whose text is `text`: its
+/// [`request_text`], without the frame that Codex or the board wrote around it.
+fn asked<'a>(item: &Value, text: &'a str) -> Cow<'a, str> {
+    let request = request_text(text);
+    let words = in_a_frame(item, &request).map(Cow::into_owned);
+    match words.or_else(|| argus_board::message_in(&request).map(str::to_string)) {
+        Some(words) => Cow::Owned(words),
+        None => request,
+    }
+}
+
+/// True when Codex is in its Plan mode behind `items`, by the last thing it said about the
+/// mode. The model changes nothing there, and it plans in an order and a form that Codex
+/// sets: a template that asks for a change and for a report of it would contradict them.
+pub(crate) fn in_plan_mode(items: &[Value]) -> bool {
+    let plans = |item: &Value| {
+        let role = item.get("role").and_then(Value::as_str);
+        let text = message_text(item).filter(|_| role == Some("developer"))?;
+        let (_, mode) = text.rsplit_once("<collaboration_mode>")?;
+        Some(mode.trim_start().to_ascii_lowercase().starts_with("# plan mode"))
+    };
+    items.iter().rev().find_map(plans).unwrap_or(false)
+}
+
+/// Whether a message of several lines begins with a margin, as pasted code does: in a template
+/// its first line would lose it.
+fn begins_with_code(text: &str) -> bool {
+    let first = text.trim_start();
+    let margin = text[..text.len() - first.len()].rsplit('\n').next();
+    margin.is_some_and(|margin| !margin.is_empty()) && first.trim_end().contains('\n')
 }
 
 /// The text of a message the user typed, or `None` for any other item.
@@ -871,9 +975,12 @@ pub fn updated_effort(body: &Value) -> Option<&str> {
     updates.find_map(|update| update.get("reasoning")?.get("effort")?.as_str())
 }
 
-/// The reasoning effort the model answers a request with, where it names one.
+/// The reasoning effort the model answers a request with, where it names one,
+/// as Codex shows it: its "persistent" is "disabled" in a request
+/// (codex-rs/protocol/src/openai_models/reasoning_effort.rs).
 pub fn effort(body: &Value) -> Option<&str> {
-    updated_effort(body).or_else(|| body.get("reasoning")?.get("effort")?.as_str())
+    let effort = updated_effort(body).or_else(|| body.get("reasoning")?.get("effort")?.as_str())?;
+    Some(if effort == "disabled" { "persistent" } else { effort })
 }
 
 /// True for an item that only a turn the model already answered leaves in a
@@ -1231,6 +1338,34 @@ fn history(items: &[Value], limit: usize) -> Vec<Call> {
     calls
 }
 
+/// The calls made before the conversation went on in `now`, another folder,
+/// name the one they ran in: what they leave out is no longer that one.
+fn name_their_folder(calls: &mut [Call], items: &[Value], now: Option<&str>) {
+    let mut folders = items
+        .iter()
+        .enumerate()
+        .filter_map(|(at, item)| Some((at, environment_cwd(item)?)));
+    let mut next = folders.next();
+    let mut folder: Option<String> = None;
+    for call in calls {
+        while let Some((_, named)) = next.take_if(|(at, _)| *at < call.at) {
+            folder = Some(named);
+            next = folders.next();
+        }
+        let Some(folder) = folder.as_deref().filter(|folder| Some(*folder) != now) else {
+            continue;
+        };
+        let inside = |path: &str| Path::new(folder).join(path).to_string_lossy().into_owned();
+        let name = |workdir: &mut Option<String>| *workdir = Some(inside(workdir.as_deref().unwrap_or_default()));
+        match &mut call.kind {
+            CallKind::Shell(ran) => name(&mut ran.workdir),
+            CallKind::Script { plan: Some(plan), .. } => plan.commands.iter_mut().for_each(|c| name(&mut c.workdir)),
+            CallKind::Patch(paths) => paths.iter_mut().for_each(|path| *path = inside(path)),
+            CallKind::Script { plan: None, .. } | CallKind::Tool(_) => {}
+        }
+    }
+}
+
 impl Call {
     /// What a trace names the call by: its command, its script's commands,
     /// or the tool's name, cut to 120 characters.
@@ -1373,7 +1508,7 @@ fn edits(calls: &[Call], items: &[Value], is_new: impl Fn(usize) -> bool) -> Vec
         .filter(|call| call.edit && new.contains(call.call_id.as_str()))
         .map(|call| match &call.kind {
             CallKind::Shell(ran) => Edit::new(&ran.command, ran.workdir.as_deref()),
-            CallKind::Script { .. } => Edit::new(&text(call, "input"), None),
+            CallKind::Script { .. } => Edit::of_script(&text(call, "input")),
             CallKind::Patch(_) | CallKind::Tool(_) => {
                 let arguments = text(call, "arguments");
                 let patch = serde_json::from_str::<Value>(&arguments).ok();
@@ -1988,14 +2123,29 @@ pub fn compaction_request(turn_metadata: Option<&str>, body: &Value) -> bool {
     turn_metadata_field(turn_metadata, body, "request_kind").as_deref() == Some("compaction")
 }
 
+/// True for the request in which Codex reads an earlier conversation for its
+/// memories (its setting `memories`): its turn metadata's `request_kind` is
+/// `memory`. It goes out under the thread that is open at that time, often
+/// before that thread's own first request, and is none of its requests: Codex
+/// leaves the thread out of the metadata of this kind alone.
+pub fn memory_request(turn_metadata: Option<&str>, body: &Value) -> bool {
+    turn_metadata_field(turn_metadata, body, "request_kind").as_deref() == Some("memory")
+}
+
+/// What the client calls the agent that sends a request, as `/root/tests`.
+pub fn agent_name(turn_metadata: Option<&str>, body: &Value) -> Option<String> {
+    turn_metadata_field(turn_metadata, body, "agent_name").filter(|name| !name.trim().is_empty())
+}
+
 /// The label of a request Codex makes in the background, or `None` for a
 /// request of a conversation the person works in. Background: the
 /// `x-openai-subagent` header, or the same key of the body's
 /// `client_metadata`, names a sub-agent other than a spawned agent
 /// (`review`, `memory_consolidation`, `guardian`, ...; codex-rs maps a
 /// `compact` sub-agent too, but no request of it sends one); the turn
-/// metadata's `thread_source` is a task title, a recap, an approval review
-/// or a memory consolidation (see [`argus_usage::background_thread_source`]);
+/// metadata's `thread_source` is a task title, a recap, an app's own prompt, an
+/// approval review or a memory consolidation (see
+/// [`argus_usage::background_thread_source`]);
 /// the model is the approval reviewer's (label `guardian`); or the
 /// instructions, or a message up to and including the first typed one, open
 /// with one of Codex's own prompts ([`argus_usage::BACKGROUND_PROMPTS`]: the
@@ -2091,6 +2241,8 @@ pub fn inspect(body: &Value) -> Seen {
         match (kind, role) {
             ("message", "user") => {}
             ("message", "developer" | "system") | ("additional_tools" | CONFIGURATION_UPDATE, _) => continue,
+            // What another agent wrote to this one, its task to begin with.
+            ("agent_message", _) => continue,
             _ if is_client_context(item) => continue,
             // Reasoning, a tool call or its output, an assistant message, a
             // compaction item, an item reference: an earlier turn.
@@ -2103,8 +2255,10 @@ pub fn inspect(body: &Value) -> Seen {
             continue;
         }
         let Some(text) = message_text(item) else { continue };
-        if seen.cwd.is_none() {
-            seen.cwd = environment_cwd(item);
+        if let Some(cwd) = environment_cwd(item) {
+            seen.first_cwd.get_or_insert_with(|| cwd.clone());
+            seen.moved |= seen.cwd.as_ref().is_some_and(|before| *before != cwd);
+            seen.cwd = Some(cwd);
         }
         if is_injected(item, &text) {
             if history_notice(&text) {
@@ -2125,10 +2279,14 @@ pub fn inspect(body: &Value) -> Seen {
         // The task is what the user asked, not the context in front of it; a
         // message with nothing but context (attachments) is not the task.
         if seen.first_user_message.is_empty() {
-            let request_owned = request_text(&text);
+            let request_owned = asked(item, &text);
             let request = request_owned.trim();
             seen.first_user_message = request.chars().take(200).collect();
             seen.first_user_text = request.chars().take(ROUTED_CHARS).collect();
+            if request.is_empty() && is_a_plan_in_a_file(request_text(&text).trim_start()) {
+                // It is the title of the conversation too.
+                seen.first_user_message = PLANNED.to_string();
+            }
         }
     }
     seen
@@ -2187,7 +2345,11 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
     let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return seen;
     };
-    let calls = history(items, opts.codex_limit);
+    let mut calls = history(items, opts.codex_limit);
+    if seen.moved {
+        name_their_folder(&mut calls, items, seen.cwd.as_deref());
+    }
+    let calls = calls;
     noted.steps = steps(&calls, items, summaries.last().map_or(0, |(at, _)| at + 1));
     let index: HashMap<&str, usize> = calls.iter().enumerate().map(|(i, c)| (c.call_id.as_str(), i)).collect();
     for call in &calls {
@@ -2252,6 +2414,7 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
     // the packs present never exceed the conversation budget (in a
     // conversation of an older version, a copy replays its text's pack).
     let mut typed_before: HashSet<String> = HashSet::new();
+    let mut planned_before: HashSet<String> = HashSet::new();
     let copies_replay = !session.no_pack_for_copies();
     // The messages so far brought context of Argus, and its tokens.
     let mut briefed = false;
@@ -2332,6 +2495,8 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                 });
                 let typed_raw = typed.clone();
                 let appended = added_from.is_some_and(|from| at >= from);
+                // Typed for this request: the model has answered nothing after it.
+                let typed_now = at == newest && at >= unanswered;
                 let met = typed.as_ref().is_some_and(|(text, copy)| {
                     known.session.meet_typed(text, *copy, at >= unanswered, appended, opts)
                 });
@@ -2348,9 +2513,14 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                             newest: at == newest,
                             briefed,
                         };
+                        let own = (opts.copied && typed_now).then(|| Options {
+                            holdout: false,
+                            ..opts.clone()
+                        });
+                        let opts = own.as_ref().unwrap_or(opts);
                         known
                             .session
-                            .context_after_request(graph, &text, &request_text(&text), &before, opts)
+                            .context_after_request(graph, &text, &asked(&item, &text), &before, opts)
                     }
                     _ => None,
                 };
@@ -2370,19 +2540,36 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                 if let Some((text, copy)) = &typed_raw {
                     let request = request_text(text).trim().to_string();
                     if !request.is_empty() && holds_request(&item, &request) {
-                        let fresh = at == newest && at >= unanswered;
+                        // One in a frame of Codex's is only sent again as an older
+                        // version rewrote it.
+                        let framed = in_a_frame(&item, &request).is_some();
                         // Where the history changed and after it, the
                         // provider's cache has nothing to match. Not told
                         // after a restart (there is no previous request
                         // then): the message is sent as it was.
                         let new_here = client_break.is_some_and(|b| b <= at) || at >= previous_len;
+                        // The same words can have been typed before the plan. Up to 0.5.0 they
+                        // were rewritten in Plan mode as well: then another copy is, too, or the
+                        // first one would change.
+                        let plans = in_plan_mode(&out);
+                        let planned = plans
+                            && !planned_before.contains(text)
+                            && known.session.typed_in_plan_mode(text, typed_now && new_here);
+                        let fresh = typed_now && !framed && !begins_with_code(&request_text(text));
                         let retyped = !copy && previous_len > 0 && new_here;
-                        let sent =
-                            known
-                                .session
-                                .enhanced_request(text, &request, fresh, retyped, opts.enhance.as_deref());
+                        let templates = opts.enhance.as_deref();
+                        let sent = (!planned)
+                            .then(|| {
+                                known
+                                    .session
+                                    .enhanced_request(text, &request, fresh, retyped, templates)
+                            })
+                            .flatten();
                         if let Some((typed, sent)) = sent.and_then(|sent| replace_request(&mut item, &request, &sent)) {
                             rewritten = true;
+                            if plans {
+                                planned_before.insert(text.clone());
+                            }
                             let tokens = |text: &str| argus_retrieve::budget::count(text) as i64;
                             known.session.enhanced(text, met, || tokens(&sent) - tokens(&typed));
                         }
@@ -3979,6 +4166,31 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_begins_with_what_another_one_wrote_to_it() {
+        let context = user("<environment_context><cwd>/w</cwd></environment_context>");
+        let task = json!({ "type": "agent_message", "author": "/root", "recipient": "/root/look",
+                           "content": [{ "type": "input_text", "text": "look at the login" }] });
+        let begins = json!({ "model": "gpt-test", "input": [context, task] });
+        let seen = inspect(&begins);
+        assert!(!seen.has_history && seen.first_user_message.is_empty(), "{seen:?}");
+        let mut goes_on = begins.clone();
+        let said = json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "It is fine." }] });
+        goes_on["input"].as_array_mut().unwrap().push(said);
+        assert!(inspect(&goes_on).has_history);
+        let named = r#"{"agent_name":"/root/look","request_kind":"turn"}"#;
+        assert_eq!(agent_name(Some(named), &begins).as_deref(), Some("/root/look"));
+        assert_eq!(agent_name(None, &begins), None);
+    }
+
+    #[test]
+    fn the_most_persistent_effort_has_the_name_codex_shows() {
+        let asked = |effort: &str| json!({ "reasoning": { "effort": effort } });
+        assert_eq!(effort(&asked("disabled")), Some("persistent"));
+        assert_eq!(effort(&asked("high")), Some("high"));
+        assert_eq!(effort(&json!({ "reasoning": {} })), None);
+    }
+
+    #[test]
     fn background_requests_are_told_by_header_metadata_model_and_title_prompt() {
         let plain = json!({ "model": "gpt-test", "input": [user("<environment_context>x</environment_context>"), user("fix the login bug")] });
         assert_eq!(background_label(None, None, &plain), None);
@@ -4018,6 +4230,8 @@ mod tests {
         for (source, label) in [
             ("thread_title", "title"),
             ("system", "recap"),
+            ("thread_sample", "sample"),
+            ("composer_predictions", "sample"),
             ("guardian_review", "guardian"),
             ("memory_consolidation", "memory_consolidation"),
         ] {
@@ -4075,14 +4289,82 @@ mod tests {
         let typed = user("look at <cwd>/elsewhere</cwd>");
         let both = json!({ "input": [typed.clone(), context] });
         assert_eq!(inspect(&both).cwd.as_deref(), Some("/repo"));
+        assert!(!inspect(&both).moved);
         let single = json!({ "input": [typed.clone(), user("<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>")] });
         assert_eq!(inspect(&single).cwd.as_deref(), Some("/repo"));
+        // The last one that names it: Codex tells what changed, and a conversation can go on
+        // in another folder.
+        let moved = json!({ "input": [
+            user("<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"),
+            typed.clone(),
+            user("<environment_context>\n  <cwd>/other</cwd>\n</environment_context>"),
+            user("<environment_context>\n  <current_date>2026-12-25</current_date>\n</environment_context>"),
+        ] });
+        let seen = inspect(&moved);
+        assert_eq!(
+            (seen.first_cwd.as_deref(), seen.cwd.as_deref(), seen.moved),
+            (Some("/repo"), Some("/other"), true)
+        );
         let pasted =
             json!({ "input": [typed, user("<user_shell_command>\n<cwd>/other</cwd>\n</user_shell_command>")] });
         assert_eq!(
             inspect(&pasted).cwd,
             None,
             "only the environment context names the folder"
+        );
+    }
+
+    #[test]
+    fn a_call_made_in_another_folder_says_where_it_ran() {
+        let env = |cwd: &str| {
+            user(&format!(
+                "<environment_context>\n  <cwd>{cwd}</cwd>\n</environment_context>"
+            ))
+        };
+        let run = |id: &str, args: Value| json!({ "type": "function_call", "name": "exec_command", "call_id": id, "arguments": args.to_string() });
+        let script =
+            |id: &str, text: &str| json!({ "type": "custom_tool_call", "name": "exec", "call_id": id, "input": text });
+        let patch = |id: &str, file: &str| json!({ "type": "custom_tool_call", "name": "apply_patch", "call_id": id, "input": format!("*** Begin Patch\n*** Delete File: {file}\n*** End Patch") });
+        let items = [
+            env("/a"),
+            run("c1", json!({ "cmd": "cat x.py" })),
+            run("c2", json!({ "cmd": "cat x.py", "workdir": "src" })),
+            run("c3", json!({ "cmd": "cat x.py", "workdir": "/elsewhere" })),
+            script(
+                "c4",
+                "const r = await tools.exec_command({cmd: 'cat x.py'}); text(r.output);",
+            ),
+            patch("c5", "x.py"),
+            env("/b"),
+            run("c6", json!({ "cmd": "cat x.py" })),
+            patch("c7", "x.py"),
+        ];
+        let mut calls = history(&items, 10_000);
+        name_their_folder(&mut calls, &items, Some("/b"));
+        let folders: Vec<Option<String>> = calls
+            .iter()
+            .map(|call| match &call.kind {
+                CallKind::Shell(ran) => ran.workdir.clone(),
+                CallKind::Script { plan: Some(plan), .. } => plan.commands[0].workdir.clone(),
+                CallKind::Patch(paths) => Some(paths[0].clone()),
+                _ => panic!("{call:?}"),
+            })
+            .collect();
+        let folders: Vec<Option<&str>> = folders
+            .iter()
+            .map(|f| f.as_deref().map(|f| f.trim_end_matches('/')))
+            .collect();
+        assert_eq!(
+            folders,
+            [
+                Some("/a"),
+                Some("/a/src"),
+                Some("/elsewhere"),
+                Some("/a"),
+                Some("/a/x.py"),
+                None,
+                Some("x.py"),
+            ]
         );
     }
 
@@ -4284,6 +4566,226 @@ mod tests {
     }
 
     #[test]
+    fn a_question_on_an_issue_counts_by_the_developers_words() {
+        let board = "Message from the developer:\n\nWhere is the price in shop/cart.py computed?\n";
+        assert_eq!(
+            asked(&user(board), board),
+            "Where is the price in shop/cart.py computed?"
+        );
+        let typed = "Fix it.\n\nMessage from the developer:\n\nWhere is the price computed?";
+        assert_eq!(asked(&user(typed), typed), typed);
+    }
+
+    /// Messages that Codex writes around a person's words, as Codex 0.180.0 sends them:
+    /// the kind of its part, its text, and what is asked with it.
+    fn framed() -> [(&'static str, &'static str, &'static str); 13] {
+        let answer = "<send_user_message_question_reply>\n[{\"answer\":\"Euro\",\"question\":\"Which currency should the totals in shop/invoice.py have?\",\"questionItemId\":\"q-1\"}]\n</send_user_message_question_reply>";
+        [
+            ("user.goal", "<codex_internal_context source=\"user_goal\">\nUser set the goal: \"every test in \\\"shop\\\" passes\"\nUser set goal status: \"active\".\n</codex_internal_context>", "every test in \"shop\" passes"),
+            ("user.goal", "<codex_internal_context source=\"user_goal\">\nUser set goal status: \"paused\".\n</codex_internal_context>", ""),
+            ("user.goal", "<codex_internal_context source=\"user_goal\">\nUser cleared the goal.\n</codex_internal_context>", ""),
+            ("user.goal.omitted", "<codex_internal_context source=\"user_goal\">\nUser set the goal: [objective omitted; exceeds the evidence limit].\n</codex_internal_context>", ""),
+            ("user.heartbeat", "<heartbeat>\n  <automation_id>nightly-1</automation_id>\n  <current_time_iso>2026-12-25T01:00:00Z</current_time_iso>\n  <instructions>\nCheck the build of main and fix the failing test.\n  </instructions>\n</heartbeat>\n", "Check the build of main and fix the failing test."),
+            // The terminal and the desktop app send an answer as if it was typed.
+            ("user.text", answer, ""),
+            ("user.answered_question", answer, ""),
+            ("user.answered_question", "> Which currency should the totals have?\n\nEuro", ""),
+            // One of a later version.
+            ("user.something_new", "The user pressed the button to fix the failing test.", ""),
+            // `/init`, much shortened. Read as a request, it is about commits and pull requests.
+            ("user.text", "Generate a file named AGENTS.md that serves as a contributor guide for this repository.\nBefore writing, check whether AGENTS.md already exists in the current working directory. If it does, do not overwrite or modify it.\n\nCommit & Pull Request Guidelines\n\n- Summarize commit message conventions found in the project\u{2019}s Git history.\n", INIT),
+            // A plan that was accepted "with a cleared context", in 0.160.0 and in 0.180.0.
+            ("user.text", "A previous agent produced the plan below to accomplish the user's task. Implement the plan in a fresh context.\n\n# Login\n\n- Do not change greet.\n- Add a test, then run the suite.", "# Login\n\n- Do not change greet.\n- Add a test, then run the suite."),
+            ("user.text", "Read the approved plan at /home/dev/.codex/attachments/1/approved-plan.md and implement it.", ""),
+            // `cat RULES.md | codex exec "please translate this into German"`
+            ("user.text", "please translate this into German\n\n<stdin>\nDo not push to main.\nCommit often.\n</stdin>", "please translate this into German\n\n<stdin>\nDo not push to main.\nCommit often.\n</stdin>"),
+        ]
+    }
+
+    /// A user message whose only part has the kind `kind`.
+    fn of_kind(kind: &str, text: &str) -> Value {
+        let mut item = user(text);
+        item["internal_chat_message_metadata_passthrough"] = json!({ "content_item_kinds": [kind] });
+        item
+    }
+
+    #[test]
+    fn what_codex_writes_around_a_persons_words_goes_out_as_it_wrote_it() {
+        let opts = Options {
+            enhance: Some(std::sync::Arc::new(crate::enhance::Templates::default())),
+            ..Options::default()
+        };
+        for (kind, text, words) in framed() {
+            let item = of_kind(kind, text);
+            assert_eq!(asked(&item, text), words, "{text}");
+            let before = json!({ "model": "m", "input": [item] });
+            let mut body = before.clone();
+            let seen = transform(&mut body, &mut Session::default(), None, &opts);
+            assert_eq!(body, before, "{text}");
+            let title = if text.starts_with(PLAN_IN_A_FILE) {
+                PLANNED
+            } else {
+                words
+            };
+            assert_eq!(seen.first_user_message, title);
+        }
+        // Behind what the IDE puts in front, too.
+        let (_, answer, _) = framed()[5];
+        let text =
+            format!("# Context from my IDE setup:\n\n## Open tabs:\n- a.rs\n\n## My request for Codex:\n{answer}");
+        let before = json!({ "model": "m", "input": [of_kind("user.text", &text)] });
+        let mut body = before.clone();
+        transform(&mut body, &mut Session::default(), None, &opts);
+        assert_eq!(body, before);
+        // What a person typed is rewritten, also when it opens with a tag, and with a picture.
+        for typed in ["fix the failing test", "<div> is not closed, fix the failing test"] {
+            let mut item = of_kind("user.text", typed);
+            item["internal_chat_message_metadata_passthrough"]["content_item_kinds"] =
+                json!(["user.image", "user.text"]);
+            let before = json!({ "model": "m", "input": [item] });
+            let mut body = before.clone();
+            transform(&mut body, &mut Session::default(), None, &opts);
+            assert_ne!(body, before, "{typed}");
+        }
+    }
+
+    #[test]
+    fn pasted_code_at_the_top_of_a_message_keeps_its_margin() {
+        let opts = Options {
+            enhance: Some(std::sync::Arc::new(crate::enhance::Templates::default())),
+            ..Options::default()
+        };
+        let sent = |typed: &str| {
+            let mut body = json!({ "model": "m", "input": [user(typed)] });
+            transform(&mut body, &mut Session::default(), None, &opts);
+            message_text(&body["input"][0]).unwrap()
+        };
+        let pasted = "\n\n  web:\n    image: nginx\n\nwhat is missing in this service";
+        assert_eq!(sent(pasted), pasted);
+        for typed in [
+            " fix the failing login test",
+            "\n\nfix the failing login test\nand the one after it",
+        ] {
+            assert!(
+                sent(typed).contains("\n## Problem\nfix the failing login test"),
+                "{typed}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_an_older_version_made_of_such_a_message_is_sent_again() {
+        let opts = Options {
+            enhance: Some(std::sync::Arc::new(crate::enhance::Templates::default())),
+            ..Options::default()
+        };
+        for (kind, text, _) in framed() {
+            let mut session = Session::default();
+            session.begin_request();
+            // Up to 0.5.0 it was rewritten like a typed one, whole.
+            let Some(sent) = session.enhanced_request(text, text.trim(), true, false, opts.enhance.as_deref()) else {
+                panic!("{text}")
+            };
+            let mut body = json!({ "model": "m", "input": [of_kind(kind, text)] });
+            transform(&mut body, &mut session, None, &opts);
+            let now = body["input"][0]["content"][0]["text"].as_str().unwrap();
+            assert_eq!(now.trim(), sent.trim(), "{text}");
+        }
+    }
+
+    #[test]
+    fn what_is_typed_in_plan_mode_goes_out_as_typed() {
+        let opts = Options {
+            enhance: Some(std::sync::Arc::new(crate::enhance::Templates::default())),
+            ..Options::default()
+        };
+        let told = |mode: &str| {
+            json!({ "type": "message", "role": "developer", "content": [
+                { "type": "input_text", "text": "<permissions instructions>\nAsk first.\n</permissions instructions>" },
+                { "type": "input_text", "text": format!("<collaboration_mode>{mode}</collaboration_mode>") },
+            ] })
+        };
+        let done =
+            json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Done." }] });
+        let mut input = vec![
+            told("# Plan Mode (Conversational)\n\nYou work in 3 phases."),
+            user("add a check for an empty name to the login"),
+        ];
+        let mut session = Session::default();
+        let mut send = |input: &[Value]| {
+            let mut body = json!({ "model": "m", "input": input });
+            transform(&mut body, &mut session, None, &opts);
+            body["input"].as_array().unwrap().clone()
+        };
+        assert_eq!(send(&input), input);
+        // Codex says that the mode is over, in one version with nothing but the empty tag.
+        for over in [
+            "# Collaboration Mode: Default\n\nYou are now in Default mode, no longer in Plan Mode.",
+            "",
+        ] {
+            input.extend([done.clone(), told(over), user("fix the failing test of the login")]);
+            let sent = send(&input);
+            assert_eq!(sent[1], input[1]);
+            assert_ne!(sent.last(), input.last());
+            input.extend([
+                done.clone(),
+                told("# Plan Mode (Conversational)"),
+                user("fix the other failing test too"),
+            ]);
+            let next = send(&input);
+            assert_eq!(next[..sent.len()], sent);
+            assert_eq!(next.last(), input.last());
+            input.push(done.clone());
+            input.push(user("and add a test for that"));
+            assert_eq!(send(&input)[..next.len()], next);
+        }
+        // Stopped, and typed again for a plan: the same words.
+        let again = "fix the login for an empty name too";
+        input.extend([done.clone(), told(""), user(again)]);
+        let sent = send(&input);
+        assert_ne!(sent.last(), input.last());
+        input.extend([told("# Plan Mode (Conversational)"), user(again)]);
+        let next = send(&input);
+        assert_eq!(next[..sent.len()], sent);
+        assert_eq!(next.last(), input.last());
+        input.extend([done.clone(), user("go on")]);
+        assert_eq!(send(&input)[..next.len()], next);
+    }
+
+    #[test]
+    fn the_same_words_typed_for_another_plan_change_no_earlier_copy() {
+        let opts = Options {
+            enhance: Some(std::sync::Arc::new(crate::enhance::Templates::default())),
+            ..Options::default()
+        };
+        let plan = json!({ "type": "message", "role": "developer", "content": [
+            { "type": "input_text", "text": "<collaboration_mode># Plan Mode (Conversational)</collaboration_mode>" },
+        ] });
+        let done =
+            json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Done." }] });
+        let text = "fix the login for an empty name too";
+        let mut session = Session::default();
+        session.begin_request();
+        // Up to 0.5.0 what was typed in Plan mode was rewritten as well.
+        let rewritten = session.enhanced_request(text, text, true, false, opts.enhance.as_deref());
+        let mut input = vec![plan, user(text), done.clone(), user("go on")];
+        let mut send = |input: &[Value]| {
+            let mut body = json!({ "model": "m", "input": input });
+            transform(&mut body, &mut session, None, &opts);
+            body["input"].as_array().unwrap().clone()
+        };
+        let first = send(&input);
+        assert_eq!(message_text(&first[1]), rewritten);
+        for typed in [text, "now the same for the sign-up page", text] {
+            input.extend([done.clone(), user(typed)]);
+            let sent = send(&input);
+            assert_eq!(sent[..first.len()], first);
+            input.extend([done.clone(), user("go on")]);
+            assert_eq!(send(&input)[..sent.len()], sent, "{typed}");
+        }
+    }
+
+    #[test]
     fn a_new_typed_request_is_enhanced_once_and_sent_the_same_every_time() {
         let opts = Options {
             enhance: Some(std::sync::Arc::new(crate::enhance::Templates::default())),
@@ -4300,7 +4802,10 @@ mod tests {
         assert_eq!(text_of(&body, 1), "okay thanks, can you rename the helper please");
         let sent = text_of(&body, 2);
         assert!(sent.starts_with("# Context from my IDE setup:\n\n## Open tabs:\n- a.rs\n\n## My request for Codex:\nYou are a senior software engineer who debugs systematically"), "{sent}");
-        assert!(sent.contains("## Problem\nFix the failing checkout test"), "{sent}");
+        assert!(
+            sent.contains("## Problem\nokay can you fix the failing checkout test\n"),
+            "{sent}"
+        );
         assert_eq!(seen.prompts.len(), 1);
         assert_eq!(seen.prompts[0].kind, "debug");
         // The next request carries the same bytes, and reports nothing new.

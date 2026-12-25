@@ -36,10 +36,10 @@ pub fn full(kind: Kind) -> &'static str {
 
 ## Method
 1. In each repository the request names: `git status`, the current branch, `git fetch`.
-2. Create or switch branches as asked; use the same branch name in every repository the request names, branched from the up-to-date default branch unless another base is named.
-3. Stage only the changes that belong to this request; review `git diff --staged` before committing.
-4. Commit with a message in the style of the repository (`git log --oneline -10`): an imperative subject under 72 characters, then what changed and why.
-5. Push the branch and set its upstream; open or update a pull request if asked.
+2. Of the steps below do only those the request asks for: no commit, no push and no pull request that it does not name.
+3. Branches: the same name in every repository the request names, from the up-to-date default branch unless another base is named.
+4. Commits: only the changes that belong to this request, seen in `git diff --staged` before; a message in the style of the repository (`git log --oneline -10`), with an imperative subject under 72 characters, then what changed and why.
+5. Pushes: set the branch's upstream. Pull requests: open a new one, or update the one there is.
 
 ## Output format
 For each repository:
@@ -83,7 +83,7 @@ For each repository:
 2. Stage only what belongs to this request (`git add -p` when a file mixes purposes).
 3. Read `git log --oneline -10` and match the repository's message style (for example a `type(scope):` prefix if it uses one).
 4. Write the message: an imperative subject under 72 characters; a body that says what changed and why, and any breaking change.
-5. Commit, then show `git show --stat HEAD`.
+5. Commit when the request asks for it, and show `git show --stat HEAD`; else give the message.
 
 ## Output format
 - **Commit:** hash and full message.
@@ -100,7 +100,7 @@ For each repository:
 {request}
 
 ## Method
-1. `git status`; commit or stash local changes first.
+1. `git status`; stash local changes first, and commit them only if the request says so.
 2. `git fetch --all --prune`; compare the branch with its upstream (`git log --oneline HEAD..@{u}` and `@{u}..HEAD`).
 3. Integrate the way the repository does (fast-forward, rebase, or merge).
 4. On a conflict, stop: show the conflicting files and both sides, and propose the resolution.
@@ -124,12 +124,12 @@ For each repository:
 2. Read everything: `gh pr view --comments`, and the inline review comments with `gh api repos/<owner>/<repo>/pulls/<number>/comments`.
 3. List each comment with its file:line and what it asks for.
 4. For each one: make the change, or explain why it should not be changed.
-5. Run the tests the changes touch; commit with a message that names the review.
+5. Run the tests the changes touch. Commit only if the request says to, with a message that names the review.
 6. Draft a short reply per comment; post them with `gh` only if the request says to.
 
 ## Output format
 A table: **Comment** (who, file:line) | **Asked for** | **Done** | **Reply**.
-Then the commit and the test result.
+Then the test result, and the commit if there is one.
 
 ## Principles
 - Address every comment; none silently skipped.

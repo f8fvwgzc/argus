@@ -73,8 +73,8 @@ pub fn notes(dir: &str, on: bool) -> [(&'static str, Segments); 3] {
         (
             "What happens",
             vec![plain(if on {
-                "Every request you type is cleaned of filler words and placed into the template of its kind, on this \
-                 machine, before it is sent."
+                "Every request you type is placed, word for word, into the template of its kind, on this machine, \
+                 before it is sent. One of a single line loses words such as please and thanks first."
             } else {
                 OFF_TEXT
             })],
@@ -633,7 +633,7 @@ mod tests {
     #[test]
     fn notes_say_what_the_web_page_says() {
         let [(_, happens), (_, as_typed), (_, templates)] = notes("", true);
-        assert!(joined(&happens).contains("cleaned of filler words and placed into the template of its kind"));
+        assert!(joined(&happens).contains("placed, word for word, into the template of its kind"));
         assert!(joined(&as_typed).contains("pasted material over 6,000 characters"));
         assert_eq!(
             joined(&templates),

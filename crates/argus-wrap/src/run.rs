@@ -632,7 +632,7 @@ fn ends(collected: &Collected) -> Vec<u8> {
     let mut out = start.to_vec();
     out.extend(
         format!(
-            "\n{} {} bytes left out here\n\n",
+            "\n{} {} bytes left out here, not searched for errors\n\n",
             names::note(),
             collected.total - (start.len() + tail.len()) as u64
         )

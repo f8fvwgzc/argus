@@ -531,6 +531,29 @@ fn a_reviewer_of_codex_leaves_a_row() {
 }
 
 #[test]
+fn a_refusal_of_codexs_reviewer_says_why() {
+    let test = Test::new();
+    let id = test.start("denied it is");
+    let chat = test.state(&id, "idle");
+    let notes: Vec<String> = rows(&chat)
+        .into_iter()
+        .filter_map(|(kind, text)| (kind == "note").then_some(text))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "Codex's own reviewer refused `npm install`: Nobody asked for that.",
+            "Codex's own reviewer gave no answer about `npm install`: The usage limit has been reached",
+            "Agent helper: Codex's own reviewer refused `npm install`: Not in the task.",
+            "Agent helper: Automatic approval review rejected too many approval requests for this turn (3 consecutive); \
+             interrupting the turn.",
+            "Automatic approval review rejected too many approval requests for this turn (3 consecutive, 3 in the last \
+             50 reviews); interrupting the turn.",
+        ]
+    );
+}
+
+#[test]
 fn codex_does_not_trust_a_folder_by_itself() {
     let test = Test::new();
     // Nobody has decided about the folder.
@@ -753,11 +776,15 @@ fn a_message_goes_into_the_running_turn_and_a_stop_ends_it() {
     let id = test.start("wait");
     let send = format!("chat/{id}/send");
     test.until(&id, |chat| chat["items"][1]["running"] == true);
-    let thread = test.post(&send, json!({ "text": "more", "access": "read", "model": "other" }));
+    // Another level cannot count for the turn that runs, so nothing is sent.
+    let why = "Codex still works in this chat. Stop it first, or wait until it is done.";
+    assert_eq!(test.refused(&send, json!({ "text": "more", "access": "read" })), why);
+    assert!(test.heard("turn/steer").is_empty());
+    let thread = test.post(&send, json!({ "text": "more", "access": "work", "model": "other" }));
     assert_eq!(
         (text(&thread["state"]), text(&thread["access"])),
         ("running", "work"),
-        "they stay in a turn"
+        "the model stays in a turn"
     );
     let steer = &test.heard("turn/steer")[0];
     assert_eq!(
@@ -844,6 +871,91 @@ fn a_command_outlives_its_turn() {
         let chat = test.get(&format!("chat/{id}"));
         assert_eq!(row(&chat, "npm run dev"), stopped, "{what}");
     }
+}
+
+#[test]
+fn a_command_that_had_to_ask_outlives_its_turn_as_well() {
+    let test = Test::new();
+    let answer = |id: &str, choice: &str| {
+        let chat = test.state(id, "waiting");
+        let answer = json!({ "question": chat["questions"][0]["id"], "choice": choice });
+        test.post(&format!("chat/{id}/answer"), answer);
+        test.state(id, "idle")
+    };
+    let row = |chat: &Value| {
+        let row = &chat["items"][1];
+        assert_eq!(row["args"], "npm run dev");
+        (
+            text(&row["text"]).to_string(),
+            row["running"] == true,
+            row["ok"] == true,
+        )
+    };
+    let (runs, stopped) = ((String::new(), true, true), ("stopped".to_string(), false, false));
+    let id = test.start("allow the server");
+    assert_eq!(row(&answer(&id, "accept")), runs, "it did not fail");
+    test.post(&format!("chat/{id}/stop"), json!({}));
+    let chat = test.until(&id, |chat| !row(chat).1);
+    assert_eq!(row(&chat), stopped);
+    let ended = &test.heard("thread/backgroundTerminals/terminate")[0];
+    assert_eq!(ended["processId"], "1", "the name that Codex has for it");
+    // One that was refused does not go on, and neither does one that nobody has answered.
+    let id = test.start("allow the server");
+    let (_, runs, ok) = row(&answer(&id, "decline"));
+    assert_eq!((runs, ok), (false, false));
+    let id = test.start("allow the server");
+    test.state(&id, "waiting");
+    test.post(&format!("chat/{id}/stop"), json!({}));
+    assert_eq!(row(&test.state(&id, "idle")), stopped);
+    assert_eq!(test.heard("thread/backgroundTerminals/terminate").len(), 1);
+}
+
+#[test]
+fn a_stop_in_the_question_of_an_mcp_server_stops_as_well() {
+    let test = Test::new();
+    for (choice, stops) in [("decline", 0), ("cancel", 1)] {
+        let id = test.start("form of a server");
+        let chat = test.state(&id, "waiting");
+        let question = &chat["questions"][0];
+        assert_eq!(text(&question["kind"]), "mcp");
+        let answer = json!({ "question": question["id"], "choice": choice });
+        test.post(&format!("chat/{id}/answer"), answer);
+        test.state(&id, "idle");
+        assert!(test.read("answers").contains(&format!(r#""action":"{choice}""#)));
+        assert_eq!(test.heard("turn/interrupt").len(), stops, "{choice}");
+    }
+}
+
+#[test]
+fn what_a_hook_refuses_is_said() {
+    let test = Test::new();
+    let id = test.start("hooked");
+    let chat = test.state(&id, "idle");
+    let said = [
+        ("user", "hooked"),
+        ("note", "A hook refused what Codex wanted to do: Not this command."),
+        ("note", "A hook had Codex go on: Look at the tests too."),
+        ("assistant", "Hello."),
+        ("run", ""),
+    ];
+    assert_eq!(
+        rows(&chat),
+        said.map(|(kind, text)| (kind.to_string(), text.to_string()))
+    );
+}
+
+#[test]
+fn a_tool_that_is_slower_than_its_turn_has_not_failed() {
+    let test = Test::new();
+    let id = test.start("slow tool");
+    let chat = test.state(&id, "idle");
+    let row = &chat["items"][1];
+    assert_eq!((text(&row["tool"]), &row["ok"]), ("demo look", &json!(true)), "{row}");
+    // One that nobody allowed never began.
+    let id = test.start("wipe it");
+    let row = &test.state(&id, "idle")["items"][1];
+    assert_eq!((text(&row["tool"]), &row["ok"]), ("demo wipe", &json!(false)), "{row}");
+    assert_eq!(text(&row["output"]), "Not done: nobody said yes.");
 }
 
 #[test]
@@ -1089,12 +1201,7 @@ fn a_new_setting_waits_until_nothing_runs() {
     assert_eq!(opened.len(), 1, "opened again in the new one");
     assert_eq!(opened[0]["config"]["model_auto_compact_token_limit"], 150_000);
     // Another Codex in the same place.
-    let install = || {
-        let program = test.host.codex.join("codex");
-        std::fs::copy(&program, program.with_extension("new")).unwrap();
-        std::fs::rename(program.with_extension("new"), &program).unwrap();
-    };
-    install();
+    test.install_again();
     test.page(|_| test.starts() == 3);
     test.page(|page| page["codex"]["ready"] == true);
     // With the server the answer of an agent would be lost, which waits for the next message.
@@ -1104,7 +1211,7 @@ fn a_new_setting_waits_until_nothing_runs() {
     };
     send("unasked, look");
     test.post(&format!("chat/{id}/name"), json!({ "title": "With an agent" }));
-    install();
+    test.install_again();
     for _ in 0..10 {
         test.get("chat");
     }
@@ -1166,6 +1273,22 @@ fn the_home_folder_is_not_for_writing() {
     test.state(id, "idle");
     let why = test.refused(&format!("chat/{id}/send"), json!({ "text": "hello", "access": "work" }));
     assert!(why.contains("too much to work in"), "{why}");
+    // One that began in a terminal goes on there with what it has, or with less.
+    test.settings(json!({ "approval_policy": "never", "sandbox_mode": "danger-full-access" }));
+    test.write("cwd.elsewhere", "/");
+    let send = |access: &str| {
+        let body = json!({ "text": "hello", "access": access });
+        let sent = test.try_call("POST", "chat/elsewhere/send", body);
+        test.state("elsewhere", "idle");
+        sent.map(|thread| text(&thread["access"]).to_string())
+    };
+    let context = json!({ "turn_id": "T1", "approval_policy": "never", "sandbox_policy": { "type": "danger-full-access" }, "model": "gpt-6.2-sol", "effort": "high" });
+    let line = json!({ "timestamp": "2026-12-24T07:02:57.000Z", "type": "turn_context", "payload": context });
+    test.write("rollout.elsewhere.jsonl", &format!("{line}\n"));
+    assert_eq!(test.get("chat/elsewhere")["thread"]["access"], "config");
+    assert!(send("work").unwrap_err().contains("too much to work in"));
+    assert_eq!(send("ask").unwrap(), "ask");
+    assert!(send("config").unwrap_err().contains("too much to work in"));
     for (body, why) in [
         (json!({ "text": "x" }), "say where Codex works"),
         (
@@ -1383,7 +1506,7 @@ fn a_stop_ends_what_the_agents_do_as_well() {
     test.post(&format!("chat/{id}/release"), json!({}));
     let closed = test.heard("thread/unsubscribe");
     let closed: Vec<&str> = closed.iter().map(|thread| text(&thread["threadId"])).collect();
-    assert_eq!(closed, [id.as_str(), "agent-1"]);
+    assert_eq!(closed, ["agent-1", id.as_str()], "its agent first");
 
     // One that has an agent of its own, and one whose turn Codex has not told of yet.
     for (message, agents) in [("team, look", 2), ("new agent, look", 1)] {
@@ -1472,16 +1595,29 @@ fn another_level_counts_for_the_agents_as_well() {
     test.post(&send, json!({ "text": "hello" }));
     test.state(&id, "idle");
     assert!(closed().is_empty(), "the level is the same");
-    // Codex opens the thread of an agent again with the rights that the chat has then.
+    // As long as Codex has the chat open, it gives an agent the rights again that it was started
+    // with, also when it was closed meanwhile.
     let thread = test.post(&send, json!({ "text": "hello", "access": "ask" }));
     assert_eq!(thread["access"], "ask");
     let chat = test.state(&id, "idle");
-    assert_eq!(closed(), ["agent-1"], "the chat itself stays open");
+    assert_eq!(closed(), ["agent-1", id.as_str()]);
     assert_eq!(chat["left"], json!([]), "with what the agent left");
-    assert_eq!(rights(&test, "turn/start")[2], three("on-request", "user", "readOnly"));
+    let opened = || rights(&test, "thread/resume");
+    assert_eq!(opened(), [three("on-request", "user", "read-only")]);
     test.post(&send, json!({ "text": "hello", "access": "work" }));
     test.state(&id, "idle");
-    assert_eq!(closed().len(), 1, "it is closed already");
+    assert_eq!(closed().len(), 2, "no agent was open since");
+    assert_eq!(
+        rights(&test, "turn/start")[3],
+        three("on-request", "user", "workspaceWrite")
+    );
+    // One that Codex closed by itself, to have its place for others, counts too.
+    test.post(&send, json!({ "text": "done-agent, look" }));
+    test.state(&id, "idle");
+    test.post(&send, json!({ "text": "hello", "access": "ask" }));
+    test.state(&id, "idle");
+    assert_eq!(closed()[2..], [id.as_str()], "the agent is closed already");
+    assert_eq!(opened()[1], three("on-request", "user", "read-only"));
     // One that works is not taken away under its work.
     let test = Test::new();
     let id = test.start("leave it to an agent");
@@ -1506,14 +1642,14 @@ fn agents_that_codex_opened_by_itself_are_closed_as_well() {
     let send = format!("chat/{id}/send");
     test.post(&send, json!({ "text": "hello", "access": "ask" }));
     test.state(&id, "idle");
-    let mut agents = closed();
-    agents.sort();
-    assert_eq!(agents, ["agent-1", "agent-2"], "the third one is not this chat's");
+    let mut all = closed();
+    all.sort();
+    assert_eq!(all, ["agent-1", "agent-2", &id], "the third one is not this chat's");
     // They go with the chat too: another Codex could not go on with one of them.
     test.post(&send, json!({ "text": "again" }));
     test.state(&id, "idle");
     test.post(&format!("chat/{id}/release"), json!({}));
-    let mut all = closed().split_off(2);
+    let mut all = closed().split_off(3);
     all.sort();
     assert_eq!(all, ["agent-1", "agent-2", &id]);
 }
@@ -1545,9 +1681,59 @@ fn an_older_agent_takes_another_level_while_it_is_open() {
     // Codex would count each closing as one more agent, until it had no place for another one.
     assert_eq!(told(), [agent("readOnly"), agent("workspaceWrite")]);
     assert!(closed().is_empty());
+    // One that the model has closed comes back with what the chat has then.
+    test.post(&format!("chat/{id}/send"), json!({ "text": "shut it" }));
+    test.state(&id, "idle");
+    send(&id, "ask");
+    assert_eq!((told().len(), closed().len()), (2, 0));
     // A chat that only reads is opened anew, with all that belongs to it.
+    test.post(&format!("chat/{id}/send"), json!({ "text": "reopen it" }));
+    test.state(&id, "idle");
     send(&id, "read");
-    assert_eq!((told().len(), closed()), (2, vec![id.clone(), "agent-1".to_string()]));
+    assert_eq!((told().len(), closed()), (2, vec!["agent-1".to_string(), id.clone()]));
+}
+
+#[test]
+fn a_yes_for_the_chat_ends_with_a_stricter_level() {
+    let test = Test::new();
+    let closed = || {
+        let closed = test.heard("thread/unsubscribe").into_iter();
+        let closed = closed.map(|thread| text(&thread["threadId"]).to_string());
+        closed.collect::<Vec<_>>()
+    };
+    let send = |id: &str, message: &str, access: &str| {
+        test.post(&format!("chat/{id}/send"), json!({ "text": message, "access": access }));
+    };
+    let choose = |id: &str, choice: &str| {
+        let question = test.state(id, "waiting")["questions"][0]["id"].clone();
+        let answer = json!({ "question": question, "choice": choice });
+        test.post(&format!("chat/{id}/answer"), answer);
+    };
+    // Codex goes on without a question as long as it has the chat open.
+    let id = test.start("edit it");
+    choose(&id, "accept_session");
+    test.state(&id, "idle");
+    send(&id, "hello", "work");
+    test.state(&id, "idle");
+    send(&id, "edit it", "ask");
+    assert_eq!(closed(), [id.as_str()]);
+    let ask = three("on-request", "user", "read-only");
+    assert_eq!(rights(&test, "thread/resume"), [ask]);
+    // It is forgotten now, and a yes for one time leaves nothing.
+    choose(&id, "accept");
+    test.state(&id, "idle");
+    send(&id, "hello", "work");
+    test.state(&id, "idle");
+    send(&id, "hello", "ask");
+    test.state(&id, "idle");
+    assert_eq!(closed().len(), 1);
+    // What an agent may do for the rest of the chat counts too.
+    let id = test.start("older, look");
+    choose(&id, "accept_session");
+    test.post(&format!("chat/{id}/stop"), json!({}));
+    send(&id, "hello", "ask");
+    test.state(&id, "idle");
+    assert_eq!(closed()[1..], ["agent-1", id.as_str()]);
 }
 
 #[test]
@@ -2023,10 +2209,11 @@ fn a_stored_chat_is_read_without_opening_it() {
     lock.try_lock().unwrap();
     test.write(&format!("busy.{id}"), "");
     assert_eq!(test.get(&format!("chat/{id}"))["thread"]["state"], "elsewhere");
-    let why = "This chat is open in another Codex. Close it there, or go on in a copy.";
-    assert_eq!(
-        test.refused(&format!("chat/{id}/send"), json!({ "text": "hello" })),
-        why
+    let why = test.refused(&format!("chat/{id}/send"), json!({ "text": "hello" }));
+    assert!(why.starts_with("This chat is open in another Codex. Close it there, or go on in a copy."));
+    assert!(
+        why.contains("codex resume"),
+        "a closed terminal leaves nothing to close: {why}"
     );
     let copy = test.post(&format!("chat/{id}/fork"), json!({}));
     let copy = test.get(&format!("chat/{}", text(&copy["id"])));
@@ -2095,6 +2282,90 @@ fn the_list_has_the_chats_of_a_project() {
         (&json!(true), "log in")
     );
     assert!(test.try_call("GET", "chat/threads?project=p9", Value::Null).is_err());
+
+    // What was said is searched as well, and the names in the ways they are likely to be written.
+    let found = [thread("d", &root, false), thread("a", &root, false)];
+    let found = found.map(|thread| json!({ "thread": thread, "snippet": "to log in" }).to_string());
+    test.write("found", &found.join(","));
+    let words = |from: usize| -> Vec<String> {
+        let asked = test.heard("thread/list").into_iter().skip(from);
+        asked.map(|asked| text(&asked["searchTerm"]).to_string()).collect()
+    };
+    let mut named = [
+        thread("a", &root, false),
+        thread("b", &root, false),
+        thread("c", &root, false),
+    ];
+    named[1]["name"] = json!("The iOS LOG In");
+    named[2]["preview"] = json!("Log IN fails");
+    test.write("list", &named.map(|thread| thread.to_string()).join(","));
+    std::fs::remove_file(test.host.codex.join("next")).unwrap();
+    let before = words(0).len();
+    // Codex also finds what it has put in front of a chat by itself.
+    let said = |event: Value| {
+        let rules = "# AGENTS.md instructions for /app\n\nUsers log in with a code.";
+        let rules = json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": rules }] });
+        let line = |kind: &str, payload: &Value| json!({ "type": kind, "payload": payload }).to_string();
+        line("response_item", &rules) + "\n" + &line("event_msg", &event) + "\n"
+    };
+    let item = |kind: &str, text: &str| {
+        let item = json!({ "type": kind, "content": [{ "type": "text", "text": text }] });
+        json!({ "type": "item_completed", "item": item })
+    };
+    let files = [
+        ("e", item("UserMessage", "Is the page ready?")),
+        ("f", item("UserMessage", "They cannot Log In")),
+        ("g", item("AgentMessage", "Now they log in.")),
+        (
+            "h",
+            json!({ "type": "item_completed", "item": { "type": "Plan", "text": "1. Let them log in" } }),
+        ),
+        ("i", json!({ "type": "agent_message", "message": "They log in" })),
+        ("j", json!({ "type": "user_message", "message": "Is it ready?" })),
+    ];
+    let mut found = vec![test.read("found")];
+    for (id, event) in files {
+        let file = test.host.data.join(format!("{id}.jsonl"));
+        std::fs::write(&file, said(event)).unwrap();
+        let mut thread = thread(id, &root, false);
+        thread["path"] = json!(file);
+        found.push(json!({ "thread": thread, "snippet": "Users log in with a code." }).to_string());
+    }
+    test.write("found", &found.join(","));
+    let list = test.get("chat/threads?search=log%20in");
+    let all = ["b", "c", "d", "a", "f", "g", "h", "i"];
+    assert_eq!(field(&list, "id"), all, "each once, and only where somebody said it");
+    assert_eq!(list["next"], Value::Null);
+    let asked = &test.heard("thread/list")[before..];
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        (&asked[0]["limit"], &asked[0]["searchTerm"], &asked[0]["useStateDbOnly"]),
+        (&json!(100), &Value::Null, &json!(true))
+    );
+    // Not without end, whatever Codex says of the next page.
+    test.write("next", "\"more\"");
+    let before = words(0).len();
+    test.get("chat/threads?search=log%20in");
+    assert!((2..=100).contains(&(words(0).len() - before)));
+    assert_eq!(
+        text(&test.heard("thread/search").last().unwrap()["searchTerm"]),
+        "log in"
+    );
+    let (before, searches) = (words(0).len(), test.heard("thread/search").len());
+    let list = test.get("chat/threads?search=log%20in&cursor=x");
+    assert_eq!(field(&list, "id")[..2], ["d", "a"]);
+    test.get("chat/threads?search=lo&cursor=x");
+    assert_eq!(words(before)[0], "lo");
+    // Such a short word stands everywhere, so only the names count.
+    std::fs::remove_file(test.host.codex.join("next")).unwrap();
+    let list = test.get("chat/threads?search=OS");
+    assert_eq!((field(&list, "id"), &list["next"]), (vec![json!("b")], &Value::Null));
+    assert_eq!(test.heard("thread/search").len(), searches + 1);
+    // Codex has no database, or cannot read it.
+    test.write("refuses", "thread/list\nno database");
+    let list = test.get("chat/threads?search=log%20in");
+    assert_eq!(field(&list, "id"), ["d", "a", "f", "g", "h", "i"]);
+    std::fs::remove_file(test.host.codex.join("refuses")).unwrap();
 
     // A chat of the project, in its folder.
     let thread = test.post("chat", json!({ "project_id": "p1", "text": "hello" }));

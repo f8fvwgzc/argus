@@ -348,9 +348,21 @@ pub fn reply(message: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<Strin
 /// Other clients do not say who asks, and what a code-mode script prints of an
 /// answer (Codex names its calls `exec-<uuid>`) nobody knows.
 pub fn thread(message: &Value) -> Option<&str> {
-    let meta = message.pointer("/params/_meta")?;
-    let from_script = meta["callId"].as_str().is_some_and(|id| id.starts_with("exec-"));
-    meta["threadId"].as_str().filter(|_| !from_script)
+    let call = message.pointer("/params/_meta/callId").and_then(Value::as_str);
+    asking_thread(message).filter(|_| !call.is_some_and(|id| id.starts_with("exec-")))
+}
+
+/// The Codex thread that makes a `tools/call`, by itself or in a script.
+pub fn asking_thread(message: &Value) -> Option<&str> {
+    message.pointer("/params/_meta/threadId")?.as_str()
+}
+
+/// The root of the git repository that thread works in, when Codex names one.
+pub fn workspace(message: &Value) -> Option<&str> {
+    let named = message.pointer("/params/_meta/x-codex-turn-metadata/workspaces")?;
+    let mut roots = named.as_object()?.keys();
+    let root = roots.next()?;
+    roots.next().is_none().then_some(root)
 }
 
 /// The tool a client means by `raw`: its name, also when it comes with the

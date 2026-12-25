@@ -57,9 +57,10 @@ pub mod trim;
 
 pub use codex::{
     background_record, background_session, background_task, background_thread_source, codex_home, find_rollout,
-    for_each_line, is_rollout_file_name, parse_codex_jsonl, parse_rollout_file, rollout_cwd, rollout_files,
-    rollout_items, rollout_requests, rollout_series, CompactionMark, ParsedSession, ReqKind, ReqUsage, RolloutItem,
-    RolloutSeries, TokenUsage, BACKGROUND_PROMPTS, GUARDIAN_PROMPT, MEMORY_PROMPT, REVIEWER_MODEL, TITLE_PROMPT,
+    for_each_line, has_usage_records, is_rollout_file_name, parse_codex_jsonl, parse_rollout_file, rollout_cwd,
+    rollout_files, rollout_items, rollout_part, rollout_requests, rollout_series, CompactionMark, ParsedSession,
+    ReqKind, ReqUsage, RolloutItem, RolloutSeries, TokenUsage, BACKGROUND_PROMPTS, GUARDIAN_PROMPT, MEMORY_PROMPT,
+    REVIEWER_MODEL, SAMPLE, TITLE_PROMPT,
 };
 pub use prices::{load_prices, Prices, Weights, CONFIG_FILE};
 pub use record::{apply_session, new_record, task_id};

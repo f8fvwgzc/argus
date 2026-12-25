@@ -396,7 +396,9 @@ then branch prefix, then a `/.codex/` path. `session` only when a session's `git
    "detail": "last lines of output…", "duration_ms": 5321, "exit_code": 0, "files": null, "tokens": null}]}
 ```
 `kind`: `turn_start`, `user`, `assistant`, `reasoning`, `plan`, `exec`, `patch`, `mcp`, `web_search`,
-`compaction`, `token`, `error`, `turn_end`. `detail` is cut to 4000 characters; at most 2000 events.
+`compaction`, `token`, `error`, `turn_end`, `note`. `detail` is cut to 4000 characters; at most 2000 events.
+A `note` is a line of Argus's own: an earlier message was edited there, and Codex went on from it in another
+file. It is drawn dim, like a compaction.
 Every event also carries `"seq": n` (0-based position in the session, stable across calls). With
 `?after=<seq>` only events with a larger `seq` are returned (plus the current `status`), so the Live
 window can stream a running session by polling once a second; the daemon re-reads only the new tail of the
@@ -596,7 +598,7 @@ success, 1 on failure (the JSON then has `"ok": false, "error": "…"`).
 | `argus daemon logs [--lines N]` | `{"ok":true,"log":"/abs","lines":["…"]}` |
 | `argus ask "<question>" [--target ID] [--repo DIR]` | the answer of `POST ask` (section 4). `"answered": false` is an answer, not a failure: exit code 0 |
 | `argus codex status` | `{"ok":true,"config":"/abs/config.toml","connected":bool,"base_url":"…"|null,"other_url":"…"|null,"mcp":bool,"backup":"/abs"|null,"lines":["# Model requests go through the local Argus proxy. Remove this line to stop.","openai_base_url = \"http://127.0.0.1:8787/v1\""]}` |
-| `argus codex connect [--port N] [--force]` / `disconnect` | status shape after the action. Uses `toml_edit`, atomic write, mode 600, one-time backup `config.toml.before-argus` (an existing `.before-lge` is kept) and one more (`config.toml.before-argus-2`, …) when `--force` replaces an address that is in no backup, recognises the old lge marker, `codex mcp add local_graph --url …/mcp` (the MCP key `local_graph` and tool names never change) |
+| `argus codex connect [--port N] [--force]` / `disconnect` | status shape after the action. Uses `toml_edit`, atomic write, mode 600, one-time backup `config.toml.before-argus` (an existing `.before-lge` is kept) and one more (`config.toml.before-argus-2`, …) when `--force` replaces an address that is in no backup, recognises the old lge marker, `codex mcp add local_graph --url …/mcp` (the MCP key `local_graph` and tool names never change). `"next"`: after `connect`, what to know now: that open sessions keep their address, and who answers approval questions, when that changes |
 | `argus codex wrap on` / `off` | status shape after the action, plus `"message"`. In every answer of `argus codex`: `"wrap":{"on":bool,"trusted":bool,"blocked":"why it has no effect","todo":"what is left to the person","beside":"other hooks around commands","file":"/abs/hooks.json"}`; `blocked`, `todo` and `beside` are missing when there is nothing to say, and `wrap` with a CLI before 0.4.0. `"warning"`: what the change left to look after |
 | `argus update check` | `{"ok":true,"current":"0.1.0","latest":"0.1.1"|null,"available":bool,"url":"release page","method":"download"|"source"|"none","source_dir":"/abs"|null}` |
 | `argus update apply` | `{"ok":bool,"from":"0.1.0","to":"0.1.1","restarted":bool,"message":"…"}`; download path verifies SHA-256, installs as new file + rename, keeps the signature it came with (ad hoc when none holds), keeps `.prev`, restarts the daemon and checks `/health` version, rolls back on failure; source path checks out the tag in `source_dir` and runs `scripts/install-macos.sh` |
@@ -1079,10 +1081,10 @@ interrupts the turns and ends Codex with its commands, within 4.5 s.
 | Endpoint (callers on this machine only) | Body → answer |
 |---|---|
 | `GET chat` | what Codex is, below, and the chats this daemon has open. From memory, for a page that asks every second |
-| `GET chat/threads?project=<id>&search=&archived=1&cursor=` | `{"threads":[Thread],"next":"…"\|null}`: Codex's own list, newest first, 50 at a time. With a project a page can be shorter although `next` is set |
+| `GET chat/threads?project=<id>&search=&archived=1&cursor=` | `{"threads":[Thread],"next":"…"\|null}`: Codex's own list, newest first, 50 at a time. With a project a page can be shorter although `next` is set. `search` finds names, in any capitals, and what the user or the model said; one or two letters only names |
 | `POST chat` | `{"project_id"\|"folder","place":"folder"\|"new_worktree","branch"?,"text","images"?:["/abs/a.png"],"access"?,"model"?,"effort"?,"trust"?}` → Thread, with its first turn running, or 400 with `"needs":"trust"`, below. When it is refused, the new worktree and its branch are taken back |
 | `GET chat/<id>?after=<rev>&epoch=<e>` | `{"thread":Thread,"items":[Item],"rev":41,"epoch":"…","questions":[Question],"left":[{"agent":"helper","command":"npm run dev"}],"plan":[{"step","status":"pending"\|"running"\|"done"}],"older":false}` |
-| `POST chat/<id>/send` | `{"text","images"?,"access"?,"model"?,"effort"?}` → Thread. A new turn, or a message into the one that runs; that one keeps its model and access |
+| `POST chat/<id>/send` | `{"text","images"?,"access"?,"model"?,"effort"?}` → Thread. A new turn, or a message into the one that runs; that one keeps its model, and another `access` is refused |
 | `POST chat/<id>/answer` | `{"question":"q7","choice":"accept"}` or `{"question":"q7","answers":{"<field>":["…"]}}` → Thread |
 | `POST chat/<id>/stop` | → Thread. Ends the running turn, the agents that work for it and the commands they began. When no turn runs: the commands that earlier turns left running |
 | `POST chat/<id>/compact` | → Thread, with the turn of the summary running. Not while another one runs |
@@ -1185,10 +1187,14 @@ has the `rev` of its last change, so `after` gives what changed since. With anot
 - **Another level in an open chat.** `ask` and `work` go with the next turn. For a change from or to `read` or a named profile the thread is
   opened anew, as a closed file stays closed in it and a tool stays allowed. An agent whose thread is open keeps the rights it was started
   with. One of an older model gets the new ones (`thread/settings/update`), because Codex counts each closing as one more agent and has no place
-  for another one after six. The others are let go, and when the model gives one more to do, Codex opens it with those of the chat. Which ones
-  are open Codex says when it is asked (`thread/loaded/list`), and by itself only when one begins a turn: a word to an agent opens it, and
-  with it those that work for it. So a command that such an agent left ends with each change, and so does what the model told it to do later;
-  a command that an earlier turn left ends when the thread is opened anew. While an agent works, a change is refused.
+  for another one after six. One of a newer model takes none, and since 0.180.0 Codex gives it the old ones again even when it was closed in
+  between, as long as the chat itself is open. So a chat that has such an agent is opened anew, with all that work for it, at each change. Which
+  ones are open Codex says when it is asked (`thread/loaded/list`), and by itself only when one begins a turn: a word to an agent opens it, and
+  with it those that work for it. What the chat or an agent left running ends when the thread is opened anew, and so does what the model told an
+  agent to do later. While an agent works, a change is refused.
+- **A yes for the chat ends with a stricter level.** Codex keeps each `accept_session` as long as the thread is open and asks nothing about what
+  it allows, so a chat with such a yes, its agents' included, is opened anew when it gets fewer rights.
+- **What opening anew does besides**: the MCP servers of the chat start again, and so does the user's own `SessionStart` hook.
 - **A copy finds the agents of its original**, when they are of an older model: their ids stand in what both have in common. So before each
   message in one of the two, the open agents of both get the level of that chat, or at most what both have while the other one works. One that
   works ends its turn with what it has. Of `read` it gets the sandbox then, and the rest when its thread is opened anew. One that was opened
@@ -1202,8 +1208,8 @@ has the `rev` of its last change, so `after` gives what changed since. With anot
   copies `codex resume <id> --sandbox read-only` (`resume_command` in `api/chat.rs`).
 - **When nothing says what a chat had**, it is `ask`.
 
-There is no switch for full access. A folder that is or holds the home folder is refused for all but `read`. Model and level go to Codex only
-when the user picked them, so a chat goes on with its own. The graph tools are given to a chat with its folder, unless Codex starts them itself,
+There is no switch for full access. For a new chat a folder that is or holds the home folder is refused for all but `read`. One that began there
+elsewhere keeps what it has and can be given less. Model and level go to Codex only when the user picked them, so a chat goes on with its own. The graph tools are given to a chat with its folder, unless Codex starts them itself,
 by the user's settings or by those of the project.
 
 **One writer.** Codex holds a lock on a thread as long as a process has it open. Argus asks the system whether somebody holds it and never takes

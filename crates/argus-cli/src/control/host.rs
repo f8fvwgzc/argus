@@ -511,7 +511,7 @@ mod tests {
         };
         let empty = std::ffi::OsString::from(home.path().join("nothing"));
         assert_eq!(find_program_in("codex-test-x", Some(&empty), Some(home.path())), None);
-        let old = home.path().join(".nvm/versions/node/v20.1.0/bin/codex-test-x");
+        let old = home.path().join(".nvm/versions/node/v9.11.2/bin/codex-test-x");
         let new = home.path().join(".nvm/versions/node/v22.12.0/bin/codex-test-x");
         make(&old);
         make(&new);

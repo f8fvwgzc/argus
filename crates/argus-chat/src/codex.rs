@@ -9,6 +9,7 @@ use crate::thread::Names;
 use crate::{lock, Host, Shared};
 use anyhow::{bail, ensure, Result};
 use argus_core::process::output;
+use argus_core::programs::{identity, is_starter};
 use argus_core::terminal;
 use argus_projects::COMPACT_LIMIT;
 use serde::Serialize;
@@ -45,11 +46,12 @@ const NOT_INSTALLED: &str =
 const NOT_SIGNED_IN: &str = "Codex is not signed in. Run `codex login` in a terminal.";
 const SLOW_START: &str =
     "Codex takes long to start. After an update it can read all of its past sessions first, which takes minutes with many.";
+const UPDATED: &str = "Codex was updated. The chats use the new version when the running work is over.";
 const READS_SESSIONS: &str = "Another Codex reads all past sessions right now, or was stopped while it did. No other one starts before that is done, or for 15 minutes. Argus tries again by itself.";
 /// Newer versions of Codex know this rule. A company can have it where Argus cannot read it.
 const PROVIDERS: &str =
     "Your company decides which model providers Codex may use, so its requests do not go through Argus.";
-const NOT_TRUSTED: &str = "Codex does not use Argus's command wrapper yet. Open `codex` in a terminal, type `/hooks` and approve the hook with `argus hook codex`.";
+const NOT_TRUSTED: &str = "Codex does not use Argus's command wrapper yet. Start `codex` in a terminal. When it asks \"Hooks need review\", choose Review hooks, then PreToolUse, then the hook with the command `argus hook codex`, and press `t`. When it does not ask, type `/hooks`.";
 
 /// What a server is started from. Another one is needed when any of it changes.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,22 +63,7 @@ struct From {
     file: Option<(u64, i64)>,
 }
 
-/// What another file in the place of this one does not share with it, nor the same
-/// one after it was written. Package managers give a new program the size and the
-/// time of the old one.
-fn identity(file: &Path) -> Option<(u64, i64)> {
-    let file = std::fs::metadata(file).ok()?;
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        (file.ino(), file.ctime() * 1_000_000_000 + file.ctime_nsec())
-    };
-    #[cfg(not(unix))]
-    let identity = (file.len(), 0);
-    Some(identity)
-}
-
-/// The same for the file in which Codex keeps who is signed in. Nothing here reads
+/// Which file it is in which Codex keeps who is signed in. Nothing here reads
 /// what is in it.
 fn sign_in(host: &dyn Host) -> Option<(u64, i64)> {
     identity(&host.codex_home().join("auth.json"))
@@ -131,7 +118,8 @@ pub(crate) struct About {
     pub account: String,
     /// What to do about it, in one sentence.
     pub error: String,
-    /// Why it is not ready yet, when it takes longer than usual.
+    /// Why it is not ready yet, when it takes longer than usual, or why it is still
+    /// the one before an update.
     pub note: &'static str,
 }
 
@@ -206,6 +194,8 @@ struct Desk {
     server: Option<Arc<Server>>,
     /// The file with the sign-in when it was started. Codex reads it only then.
     sign_in: Option<(u64, i64)>,
+    /// Whether somebody finds out where Codex is.
+    looking: bool,
     /// Since when it is being started.
     starting: Option<Instant>,
     /// When the last start was over.
@@ -213,6 +203,9 @@ struct Desk {
     /// A variable that its settings name was not set. Codex does not get it any
     /// more while it runs.
     lacks: bool,
+    /// The version that a program which only starts Codex named, when the server was
+    /// started again for it.
+    renewed_for: String,
     facts: Facts,
     /// When the facts were last asked for, and whether that goes on.
     asked: Option<Instant>,
@@ -378,9 +371,24 @@ impl Shared {
     }
 
     /// Somebody looks at the chats: start Codex's server when that makes sense,
-    /// or ask it again how it is. Nothing here is waited for.
+    /// or ask it again how it is. Nothing here is waited for, except the user's shell once a
+    /// minute while there is no Codex.
     pub(crate) fn wake(self: &Arc<Shared>, host: &Arc<dyn Host>) {
-        let from = From::now(&**host);
+        if terminal::is_heard() {
+            return self.wake_as(host, From::now(&**host));
+        }
+        // Where Codex is, the user's shell may have to say. Some take seconds to start.
+        if !std::mem::replace(&mut lock(&self.codex.desk).looking, true) {
+            let (shared, host) = (self.clone(), host.clone());
+            std::thread::spawn(move || {
+                let from = From::now(&*host);
+                lock(&shared.codex.desk).looking = false;
+                shared.wake_as(&host, from);
+            });
+        }
+    }
+
+    fn wake_as(self: &Arc<Shared>, host: &Arc<dyn Host>, from: Option<From>) {
         let mut desk = lock(&self.codex.desk);
         if desk.closed || desk.starting.is_some() {
             return;
@@ -396,17 +404,19 @@ impl Shared {
             return;
         };
         let same = desk.from.as_ref() == Some(&from);
+        let updated = desk.from.as_ref().is_some_and(|old| from.is_updated(old));
         let rested = desk.tried.is_none_or(|at| at.elapsed() >= REST);
         let start = match desk.server.is_some() {
             false => !same || rested,
             true => {
                 // It does not notice when somebody signs in.
-                let updated = desk.from.as_ref().is_some_and(|old| from.is_updated(old));
                 let changed = !same && !(updated && self.holds());
                 let useful = changed || (rested && !desk.facts.codex.signed_in);
                 useful && desk.users == 0 && !self.busy(true)
             }
         };
+        let waits = desk.server.is_some() && updated && !start;
+        desk.facts.codex.note = if waits { UPDATED } else { "" };
         let shared = self.clone();
         if start {
             (desk.starting, desk.sign_in) = (Some(Instant::now()), sign_in(&**host));
@@ -421,7 +431,25 @@ impl Shared {
                 let facts = ask_facts(&server, &from.start.dir, known);
                 shared.keep(&server, facts);
                 shared.ask_account(&server);
+                if is_starter(&from.start.program) {
+                    shared.compare(&server, version_of(&from.start));
+                }
             });
+        }
+    }
+
+    /// `version` is what a program that only starts Codex says now. When the server is of
+    /// another one, Codex was updated, which that file does not show.
+    fn compare(&self, server: &Arc<Server>, version: String) {
+        let mut desk = lock(&self.codex.desk);
+        let is_new = ![&desk.facts.codex.version, &desk.renewed_for, ""].contains(&&*version);
+        if desk.is(server) && is_new {
+            if let Some(from) = &mut desk.from {
+                // As if the file were another one.
+                from.file = None;
+            }
+            // Once: such a program can say another version than it starts.
+            desk.renewed_for = version;
         }
     }
 
@@ -504,8 +532,8 @@ impl Shared {
             Ok(hello) => hello,
             Err(failure) => {
                 server.end();
-                let version = version_of(program);
-                let why = match (too_old(&version), server.last_error().as_str(), failure) {
+                let version = version_of(&from.start);
+                let why = match (too_old(&version, program), server.last_error().as_str(), failure) {
                     (Some(why), ..) => why,
                     (None, "", Failure::Late) => "Codex did not start in time. Try again.".to_string(),
                     (None, "", failure) => format!("Codex did not start. {failure}"),
@@ -519,7 +547,7 @@ impl Shared {
         let agent = hello["userAgent"].as_str().unwrap_or("");
         let version = agent.split_once('/').map_or("", |(_, rest)| rest);
         let version = version.split_whitespace().next().unwrap_or("").to_string();
-        if let Some(why) = too_old(&version) {
+        if let Some(why) = too_old(&version, program) {
             server.end();
             return Err((version, why));
         }
@@ -723,22 +751,27 @@ fn wrap(list: &Value) -> Wrap {
 }
 
 /// The version `codex --version` prints ("codex-cli 0.160.0"), empty when it does not.
-fn version_of(program: &Path) -> String {
+fn version_of(Start { program, dir, .. }: &Start) -> String {
     let mut command = std::process::Command::new(program);
     terminal::start_in(terminal::variables().as_ref(), &mut command, program);
-    command.arg("--version");
+    command.arg("--version").current_dir(dir);
     let said = output(command, Duration::from_secs(5)).map(|said| said.stdout);
     let said = said.unwrap_or_default();
     said.split_whitespace().last().unwrap_or("").to_string()
 }
 
-/// What to say of a Codex that is older than chats need.
-fn too_old(version: &str) -> Option<String> {
+/// What to say of a Codex that is older than chats need. There can be another one, which is
+/// the one that an update reaches.
+fn too_old(version: &str, program: &Path) -> Option<String> {
     let mut parts = version.split(['.', '-']).map(|part| part.parse::<u64>());
     let mut next = || parts.next()?.ok();
     let numbers = [next()?, next()?, next().unwrap_or(0)];
     (numbers < OLDEST).then(|| {
-        format!("Codex {version} is too old for chats, they need 0.160.0 or newer. Update it with `npm install -g @openai/codex@latest`.")
+        format!(
+            "Codex {version} is too old for chats, they need 0.160.0 or newer. Update it with `npm install -g \
+             @openai/codex@latest`. Argus uses the one at {}.",
+            program.display()
+        )
     })
 }
 
@@ -801,8 +834,59 @@ mod tests {
             ("", false),
             ("dev", false),
         ] {
-            assert_eq!(too_old(version).is_some(), old, "{version}");
+            let why = too_old(version, Path::new("/opt/codex"));
+            assert_eq!(why.is_some(), old, "{version}");
+            assert!(why.is_none_or(|why| why.ends_with(" /opt/codex.")));
         }
+    }
+
+    #[test]
+    fn an_update_behind_a_program_that_starts_codex_is_noticed() {
+        let test = Test::new();
+        test.behind_a_starter("");
+        let asked = || test.read("versions").lines().count();
+        // As after a minute each time, until the program was asked `times` more.
+        let look = |times: usize| {
+            let before = asked();
+            test.page(|_| {
+                test.chats.shared.codex.forget();
+                test.get("chat");
+                asked() >= before + times
+            })
+        };
+        let id = test.start("hello");
+        test.state(&id, "idle");
+        look(3);
+        assert_eq!(test.starts(), 1);
+        test.write("version", "0.180.0");
+        look(1);
+        test.page(|page| page["codex"]["ready"] == true && page["codex"]["version"] == "0.180.0");
+        assert_eq!(test.starts(), 2);
+        test.post(&format!("chat/{id}/send"), json!({ "text": "hello again" }));
+        test.state(&id, "idle");
+        look(3);
+        assert_eq!(test.starts(), 2);
+
+        // One that says another version than it starts is no reason to go on like that.
+        test.behind_a_starter("[ \"$1\" = --version ] && { echo codex-cli 9.9.9; exit; }");
+        test.page(|page| page["codex"]["ready"] == true && test.starts() == 3);
+        look(1);
+        test.page(|page| page["codex"]["ready"] == true && test.starts() == 4);
+        look(3);
+        assert_eq!(test.starts(), 4);
+    }
+
+    #[test]
+    fn an_update_that_waits_for_the_running_work_is_said() {
+        let test = Test::new();
+        let id = test.start("wait");
+        assert_eq!(test.get("chat")["codex"]["note"], "");
+        test.install_again();
+        let codex = test.get("chat")["codex"].take();
+        assert_eq!((&codex["ready"], &codex["note"]), (&json!(true), &json!(UPDATED)));
+        test.post(&format!("chat/{id}/stop"), json!({}));
+        test.page(|page| page["codex"]["ready"] == true && test.starts() == 2);
+        assert_eq!(test.get("chat")["codex"]["note"], "");
     }
 
     #[test]

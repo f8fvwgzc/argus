@@ -39,7 +39,7 @@ use file::{Damage, Saved};
 use model::State;
 use secrets::Keys;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -92,6 +92,8 @@ struct Look {
     ended: Option<Instant>,
     /// Where the CLI is; `None` for an API and for a CLI that is not installed.
     program: Option<PathBuf>,
+    /// Which file that was: an update puts another one there.
+    file: Option<(u64, i64)>,
     /// `None` until the first look is over.
     seen: Option<Seen>,
 }
@@ -101,9 +103,15 @@ impl Look {
         Look {
             began: Instant::now(),
             ended: None,
+            file: program.as_deref().and_then(programs::identity),
             program,
             seen,
         }
+    }
+
+    /// Whether it was at the CLI that is there now.
+    fn is_of(&self, program: Option<&Path>) -> bool {
+        self.program.as_deref() == program && self.file == program.and_then(programs::identity)
     }
 
     /// Whether no new look at the CLI is due.
@@ -181,7 +189,8 @@ impl Providers {
         }
     }
 
-    /// Who does the work, and why. Answers at once.
+    /// Who does the work, and why. It waits for no provider, only for the user's shell when
+    /// nobody else knows where Codex is.
     pub fn route(&self, ask: &Ask) -> Route {
         // A copy, as `ask.name` is the caller's code: no lock is held for it.
         let kept = lock(&self.kept).clone();
@@ -206,6 +215,23 @@ impl Providers {
             false => None,
         };
         Ok(Cli { program, key })
+    }
+
+    /// The first two numbers of the CLI's version, as `(0, 180)`: from the last look at
+    /// it, else it is asked now. `None` when it does not say.
+    pub fn version(&self, id: ProviderId) -> Option<(u64, u64)> {
+        if !id.is_cli() {
+            return None;
+        }
+        let look = self.look_at_cli(id, false);
+        let version = match look.seen.and_then(|seen| seen.version) {
+            Some(version) => version,
+            None => {
+                let program = look.program?;
+                cli::version(id, &Cli { program, key: None })?
+            }
+        };
+        cli::major_minor(&version)
     }
 
     /// The API of `id` to ask.
@@ -301,12 +327,14 @@ impl Providers {
     fn look_at_cli(&self, id: ProviderId, again: bool) -> Look {
         let mut looks = lock(&self.looks);
         if let Some(look) = looks.get(&id) {
-            if !again && look.program.is_some() && look.holds() {
+            if !again && look.program.is_some() && look.is_of(look.program.as_deref()) && look.holds() {
                 return look.clone();
             }
         }
         let program = (self.find)(id.id());
-        let before = looks.remove(&id).filter(|look| !again && look.program == program);
+        let before = looks
+            .remove(&id)
+            .filter(|look| !again && look.is_of(program.as_deref()));
         let look = Look::begin(program.clone(), before.and_then(|look| look.seen));
         looks.insert(id, look.clone());
         if let Some(program) = program {

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod codex_setup;
+pub mod command_line;
 pub mod family;
 pub mod go;
 pub mod names;

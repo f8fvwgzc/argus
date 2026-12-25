@@ -143,6 +143,9 @@ wire! {
         /// What the person has to look after since the change that this answers: why Argus's hook
         /// stays, or hooks of theirs that Codex wants to have trusted again.
         pub warning: Option<String>,
+        /// What to know now that it is connected: about sessions that are open, and who answers
+        /// Codex's approval questions. Only the answer to `connect` has it.
+        pub next: Option<String>,
         pub error: Option<String>,
     }
 

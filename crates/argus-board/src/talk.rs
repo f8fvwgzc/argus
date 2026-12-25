@@ -22,6 +22,8 @@ const KEPT: usize = 16;
 const LOST: i64 = 1_000;
 /// The error of such a run.
 const CUT_OFF: &str = "Argus ended during this run. Start it again to go on.";
+/// How a note begins that passes on what Codex says beside its steps.
+pub(crate) const CODEX_SAYS: &str = "Codex says: ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -203,11 +205,23 @@ impl Talk {
         state.rows.iter().filter(wanted).map(|r| r.item.clone()).collect()
     }
 
-    /// Whether the last note of the conversation is `text`.
+    /// Whether the note `text` was made and holds: one of Argus's own until another one
+    /// takes its place, and what Codex says for good.
     pub(crate) fn noted(&self, text: &str) -> bool {
         let state = lock(&self.state);
-        let last = state.rows.iter().rev().find(|r| r.item.kind == Kind::Note);
-        last.is_some_and(|r| r.item.text == text)
+        let notes = state.rows.iter().rev().filter(|r| r.item.kind == Kind::Note);
+        let mut notes = notes.map(|r| r.item.text.as_str());
+        if text.starts_with(CODEX_SAYS) {
+            return notes.any(|note| note == text);
+        }
+        notes.find(|note| !note.starts_with(CODEX_SAYS)) == Some(text)
+    }
+
+    /// Whether a model or a level was chosen for a run of `provider` here.
+    pub(crate) fn chose(&self, provider: ProviderId) -> bool {
+        let state = lock(&self.state);
+        let mut picks = state.rows.iter().filter_map(|r| Some(&r.item.ran.as_ref()?.pick));
+        picks.any(|pick| pick.provider == provider && pick.is_named())
     }
 
     /// What was said after the row `seen`, without the runs of `own`, which
@@ -331,6 +345,35 @@ mod tests {
             ]
         );
         assert_eq!(texts(0, None).len(), 7, "one without a thread is told everything");
+    }
+
+    #[test]
+    fn a_note_is_made_once() {
+        let talk = Talk::default();
+        let note = |text: &str| {
+            let is_new = !talk.noted(text);
+            is_new.then(|| talk.add(Item::new(Kind::Note, text)));
+            is_new
+        };
+        let (long, other) = (
+            "Codex says: AGENTS.md is too long.",
+            "Codex says: Another model answers.",
+        );
+        assert!(note("Codex goes to A.") && note(long) && note(other));
+        // Codex says it in each run.
+        assert!(!note(long) && !note("Codex goes to A.") && !note(other));
+        assert!(note("Codex goes to B.") && !note(long) && note("Codex goes to A."));
+    }
+
+    #[test]
+    fn a_choice_is_found_in_the_runs() {
+        let talk = Talk::default();
+        exchange(&talk, ProviderId::Codex, "Why?", &["Because."]);
+        assert!(!talk.chose(ProviderId::Codex));
+        let mut chosen = ran(ProviderId::Codex);
+        chosen.pick.effort = "max".into();
+        talk.add(Item::run(Mode::Plan, chosen));
+        assert!(talk.chose(ProviderId::Codex) && !talk.chose(ProviderId::Claude));
     }
 
     #[test]

@@ -253,9 +253,10 @@ fn under_title(thought: &str) -> Option<String> {
     (!shown.is_empty()).then(|| shown.to_string())
 }
 
-/// The user said no to this step: the daemon's words for it.
+/// The user said no to this step, or nothing: the daemon's words for it.
 fn is_refused(item: &ReviewItem) -> bool {
-    item.output.as_deref() == Some("Not done: it was refused.")
+    let said = item.output.as_deref();
+    matches!(said, Some("Not done: it was refused." | "Not done: nobody said yes."))
 }
 
 /// "src/a.rs, src/b.rs and 3 more files".
@@ -617,6 +618,7 @@ mod tests {
         assert_eq!(of("", "no such file"), (true, "+3 −0".to_string()));
         assert_eq!(of("stopped", ""), (false, "stopped".to_string()));
         assert_eq!(of("", "Not done: it was refused."), (false, "refused".to_string()));
+        assert_eq!(of("", "Not done: nobody said yes."), (false, "refused".to_string()));
     }
 
     #[test]

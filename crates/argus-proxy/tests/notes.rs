@@ -2115,6 +2115,41 @@ fn a_background_request_forgets_no_note() {
     assert_eq!(again, last);
 }
 
+#[test]
+fn a_second_summary_before_the_work_goes_on_keeps_the_map() {
+    let (_dir, root, store) = repo();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let opts = notes_only(Trial::On);
+    let asks = Options {
+        asked: Asked::Summary,
+        ..opts.clone()
+    };
+    let map_after = |summaries: usize| {
+        let mut session = Session::default();
+        let mut items = worked(&root);
+        turn(&mut session, Some(&graph), &items, &opts);
+        for n in 0..summaries {
+            items.push(message("Write a summary."));
+            turn(&mut session, Some(&graph), &items, &asks);
+            items = compacted(&root, &format!("Half done, told {n} times."));
+        }
+        let (sent, _) = turn(&mut session, Some(&graph), &items, &opts);
+        // Work goes on, and the next summary has its map too.
+        items.extend(worked(&root).split_off(2));
+        let (later, _) = turn(&mut session, Some(&graph), &items, &opts);
+        assert_extends(&later, &sent);
+        let (next, _) = turn(&mut session, Some(&graph), &compacted(&root, "Next."), &opts);
+        [sent, next].map(|sent| sent.get(3).and_then(note_text).map(str::to_string))
+    };
+    let once = map_after(1);
+    assert!(once.iter().all(Option::is_some), "{once:?}");
+    assert_eq!(map_after(2), once);
+    assert_eq!(map_after(3), once);
+}
+
 /// The line of the map that names the last checks, after `command` ran.
 fn checks_named(graph: &Graph, root: &Path, command: &str) -> (String, String) {
     let mut session = Session::default();

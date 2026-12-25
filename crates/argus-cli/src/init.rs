@@ -239,12 +239,19 @@ pub fn run(places: &Places, opts: &InitOptions, out: &mut dyn Write) -> Result<(
                 } else {
                     writeln!(out, "   add --write to put it in {}.", agents.display())?;
                 }
-            } else if read(&agents)?.is_some_and(|t| has_terse_section(&t)) {
+            } else {
                 writeln!(
                     out,
-                    "   {} still has the terse-replies section; --terse=off removes it.",
-                    agents.display()
+                    "   To use it, write ${TERSE_SKILL_NAME} in a message. Codex 0.180 and newer shows the model only a \
+                     skill's name, so without that it seldom uses one; --terse=always makes every reply short."
                 )?;
+                if read(&agents)?.is_some_and(|t| has_terse_section(&t)) {
+                    writeln!(
+                        out,
+                        "   {} still has the terse-replies section; --terse=off removes it.",
+                        agents.display()
+                    )?;
+                }
             }
         }
         TerseMode::Off => {
@@ -369,6 +376,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(skill(&p)).unwrap(), TERSE_SKILL);
         assert!(printed.contains("skill written to"), "{printed}");
         assert!(printed.contains("model_verbosity") && printed.contains("Argus never sets it"));
+        assert!(printed.contains("write $terse-replies in a message"), "{printed}");
         assert_eq!(agents(&p), "# Mine\n", "on leaves AGENTS.md alone");
         assert!(init(&p, &opts(false, Some(TerseMode::On))).contains("already up to date"));
 

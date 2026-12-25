@@ -113,21 +113,23 @@ impl ChatListView {
     }
 
     fn more_button(&self, cx: &Context<Self>) -> AnyElement {
-        let data = self.data.clone();
         h_flex()
             .w_full()
             .justify_center()
             .py(theme::MD)
-            .child(
-                Button::new("chats-older")
-                    .label("Show older chats")
-                    .ghost()
-                    .small()
-                    .rounded(theme::RADIUS_BUTTON)
-                    .loading(self.data.read(cx).is_list_loading())
-                    .on_click(move |_, _, cx| data.update(cx, |d, cx| d.load_more(cx))),
-            )
+            .child(self.older(cx))
             .into_any_element()
+    }
+
+    fn older(&self, cx: &Context<Self>) -> Button {
+        let data = self.data.clone();
+        Button::new("chats-older")
+            .label("Show older chats")
+            .ghost()
+            .small()
+            .rounded(theme::RADIUS_BUTTON)
+            .loading(self.data.read(cx).is_list_loading())
+            .on_click(move |_, _, cx| data.update(cx, |d, cx| d.load_more(cx)))
     }
 
     fn header(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
@@ -195,6 +197,9 @@ impl ChatListView {
             ("The chats did not load", error.clone())
         } else if up && !data.is_list_loaded() {
             return loading_rows(p);
+        } else if data.has_more() {
+            action = Some(self.older(cx).into_any_element());
+            ("Nothing found yet", "Older chats were not looked at.".into())
         } else if !self.query.search.is_empty() {
             ("Nothing found", "No chat has these words.".into())
         } else if self.query.archived {

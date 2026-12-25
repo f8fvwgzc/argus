@@ -25,6 +25,17 @@ pub(crate) struct Seen {
     pub version: Option<String>,
 }
 
+/// What a CLI says about its sign-in.
+enum SignIn {
+    /// Somebody is signed in, in these words.
+    Is(String),
+    Nobody,
+    /// It has one that it cannot read.
+    Damaged,
+    /// It does not say.
+    Unknown,
+}
+
 /// What to run in Terminal to sign in to a CLI.
 pub fn sign_in_command(id: ProviderId) -> &'static str {
     match id {
@@ -60,12 +71,7 @@ pub(crate) fn look(id: ProviderId, program: &Path, variable: &crate::Variable) -
         program: program.to_path_buf(),
         key: None,
     };
-    let ask = |args: &[&str]| ask(id, &cli, args);
-    let version = match ask(&["--version"]) {
-        Ok(out) if out.ok => version_in(&out.stdout),
-        _ => None,
-    };
-    let Some(version) = version else {
+    let Some(version) = version(id, &cli) else {
         return Seen {
             state: State::Failed,
             detail: format!(
@@ -76,26 +82,33 @@ pub(crate) fn look(id: ProviderId, program: &Path, variable: &crate::Variable) -
             version: None,
         };
     };
-    let signed_in = match id {
-        ProviderId::Claude => ask(&["auth", "status"]).ok().and_then(|o| claude_sign_in(&o)),
-        _ => ask(&["login", "status"]).ok().and_then(|o| codex_sign_in(&o)),
+    let said = match id {
+        ProviderId::Claude => ask(id, &cli, &["auth", "status"]).map(|out| claude_sign_in(&out)),
+        _ => ask(id, &cli, &["login", "status"]).map(|out| codex_sign_in(&out)),
     };
-    let signed_in = signed_in.map(|how| how.map(str::to_string));
     // Claude Code counts a gateway as a sign-in, Codex says "not logged in".
-    let signed_in = match signed_in {
-        Some(None) if id == ProviderId::Codex => Some(own_provider_of_codex(variable)),
+    let signed_in = match said.unwrap_or(SignIn::Unknown) {
+        SignIn::Nobody if id == ProviderId::Codex => own_provider_of_codex(variable).map_or(SignIn::Nobody, SignIn::Is),
         said => said,
     };
     let (state, detail) = match signed_in {
-        Some(Some(how)) => (State::Ready, how),
-        Some(None) => (
+        SignIn::Is(how) => (State::Ready, how),
+        SignIn::Nobody => (
             State::NotSignedIn,
             format!(
                 "Nobody is signed in. Run `{}` in Terminal, then check again.",
                 sign_in_command(id)
             ),
         ),
-        None => (
+        SignIn::Damaged => (
+            State::Failed,
+            format!(
+                "{} cannot read its own sign-in. Run `{}` in Terminal, then check again.",
+                id.name(),
+                sign_in_command(id)
+            ),
+        ),
+        SignIn::Unknown => (
             State::Failed,
             format!(
                 "{} did not say whether somebody is signed in. Update it, then check again.",
@@ -110,6 +123,18 @@ pub(crate) fn look(id: ProviderId, program: &Path, variable: &crate::Variable) -
     }
 }
 
+/// Which version a CLI is, `None` when it cannot even say that.
+pub(crate) fn version(id: ProviderId, cli: &Cli) -> Option<String> {
+    let out = ask(id, cli, &["--version"]).ok()?;
+    version_in(&out.stdout).filter(|_| out.ok)
+}
+
+/// `(0, 180)` of `0.180.0`: what a CLI does differently goes by these two.
+pub(crate) fn major_minor(version: &str) -> Option<(u64, u64)> {
+    let mut numbers = version.split('.').map(|number| number.parse().ok());
+    Some((numbers.next()??, numbers.next()??))
+}
+
 /// `0.160.0` in `codex-cli 0.160.0`, `2.1.302` in `2.1.302 (Claude Code)`.
 fn version_in(text: &str) -> Option<String> {
     let version = text
@@ -118,23 +143,27 @@ fn version_in(text: &str) -> Option<String> {
     Some(argus_projects::one_line(version, 40))
 }
 
-/// How somebody is signed in, `Some(None)` for nobody, `None` when it is not said.
-/// That somebody is, the exit code says: of a key Codex 0.160 writes "Logged in using
-/// an API key", and 0.180 "API key configured".
-fn codex_sign_in(out: &Output) -> Option<Option<&'static str>> {
+/// What `codex login status` says. That somebody is signed in, the exit code says: of a
+/// key Codex 0.160 writes "Logged in using an API key", and 0.180 "API key configured".
+fn codex_sign_in(out: &Output) -> SignIn {
     let said = format!("{}{}", out.stdout, out.stderr);
     if said.contains("Not logged in") {
-        return Some(None);
+        return SignIn::Nobody;
     }
-    out.ok.then(|| {
-        Some(if said.contains("ChatGPT") {
-            "Signed in with ChatGPT"
-        } else if said.contains("API key") {
-            "Signed in with an API key"
-        } else {
-            "Signed in"
-        })
-    })
+    if !out.ok {
+        return match said.contains("Error checking login status") {
+            true => SignIn::Damaged,
+            false => SignIn::Unknown,
+        };
+    }
+    let how = if said.contains("ChatGPT") {
+        "Signed in with ChatGPT"
+    } else if said.contains("API key") {
+        "Signed in with an API key"
+    } else {
+        "Signed in"
+    };
+    SignIn::Is(how.to_string())
 }
 
 /// What Codex works with when nobody is signed in: another model provider in
@@ -153,23 +182,38 @@ fn own_provider_of_codex(variable: &crate::Variable) -> Option<String> {
 }
 
 /// The same of `claude auth status`, which prints JSON.
-fn claude_sign_in(out: &Output) -> Option<Option<&'static str>> {
-    let said: Value = serde_json::from_str(&out.stdout).ok()?;
-    if !said.get("loggedIn")?.as_bool()? {
-        return Some(None);
-    }
-    let how = said.get("authMethod").and_then(Value::as_str).unwrap_or("");
-    Some(Some(match how {
+fn claude_sign_in(out: &Output) -> SignIn {
+    let said: Value = serde_json::from_str(&out.stdout).unwrap_or_default();
+    let how = match said["loggedIn"].as_bool() {
+        None => return SignIn::Unknown,
+        Some(false) => return SignIn::Nobody,
+        Some(true) => said["authMethod"].as_str().unwrap_or(""),
+    };
+    let how = match how {
         "claude.ai" => "Signed in with a Claude account",
         how if how.contains("api_key") => "Signed in with an API key",
         _ => "Signed in",
-    }))
+    };
+    SignIn::Is(how.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Secret;
+
+    #[test]
+    fn a_version_is_read_by_its_first_two_numbers() {
+        for (said, version) in [
+            ("codex-cli 0.180.0\n", Some((0, 180))),
+            ("codex-cli 0.181.0-alpha.3", Some((0, 181))),
+            ("2.1.302 (Claude Code)", Some((2, 1))),
+            ("codex-cli 7", None),
+            ("codex", None),
+        ] {
+            assert_eq!(version_in(said).and_then(|v| major_minor(&v)), version, "{said}");
+        }
+    }
 
     #[test]
     fn a_cli_is_asked_with_the_key_a_run_gets_and_no_other() {

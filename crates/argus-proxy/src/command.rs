@@ -2112,8 +2112,8 @@ const MAX_TEMPLATE_DEPTH: usize = 16;
 
 /// A template literal whose backtick is at `s[*i - 1]`, `depth` templates
 /// deep. Its value, or `None` inside when it has a `${}`. The script text of
-/// each `${}` goes to `code`.
-fn template(s: &[char], i: &mut usize, code: &mut String, depth: usize) -> Option<Option<String>> {
+/// each `${}` goes to `code`. In a `raw` one (`String.raw`) a backslash is one.
+fn template(s: &[char], i: &mut usize, code: &mut String, depth: usize, raw: bool) -> Option<Option<String>> {
     if depth > MAX_TEMPLATE_DEPTH {
         return None;
     }
@@ -2124,6 +2124,10 @@ fn template(s: &[char], i: &mut usize, code: &mut String, depth: usize) -> Optio
         *i += 1;
         match c {
             '`' => return Some((!interpolated).then_some(out)),
+            '\\' if raw => {
+                out.extend(['\\', *s.get(*i)?]);
+                *i += 1;
+            }
             '\\' => read_escape(s, i, &mut out)?,
             '$' if s.get(*i) == Some(&'{') => {
                 interpolated = true;
@@ -2157,7 +2161,7 @@ fn skip_expression(s: &[char], i: &mut usize, code: &mut String, depth: usize) -
                 quoted(s, i, c)?;
             }
             '`' => {
-                template(s, i, code, depth + 1)?;
+                template(s, i, code, depth + 1, false)?;
             }
             _ => {}
         }
@@ -2202,6 +2206,48 @@ pub(crate) fn script_strings(script: &str, most: usize) -> Vec<String> {
         _ => None,
     });
     strings.take(most).collect()
+}
+
+/// The patches in the strings of a script, as the patch tool gets them. One in
+/// several strings is put together: a list of them holds its lines, and what a
+/// `+` adds goes on in the same line. One with anything else in it is left out: it is in
+/// what the script has beside those, which comes second.
+pub(crate) fn script_patches(script: &str) -> (Vec<String>, String) {
+    const ENDS: &str = "*** End Patch";
+    let chars: Vec<char> = script.chars().collect();
+    let (toks, _, places) = tokens_places(&chars, &mut String::new()).unwrap_or_default();
+    let (mut beside, mut from) = (String::new(), 0);
+    let string = |at: usize| match toks.get(at) {
+        Some(Tok::Str(Some(value))) => Some(value.as_str()),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < toks.len() {
+        if let Some(begins) = string(at).filter(|s| s.contains("*** Begin Patch")) {
+            let starts = places[at].start;
+            let mut patch = begins.to_string();
+            while !patch.contains(ENDS) {
+                let is = |p: &str| punct(toks.get(at + 1), p);
+                let Some(next) = string(at + 2).filter(|_| is(",") || is("+")) else {
+                    break;
+                };
+                if is(",") {
+                    patch.push('\n');
+                }
+                patch.push_str(next);
+                at += 2;
+            }
+            if patch.contains(ENDS) {
+                out.push(patch);
+                beside.extend(&chars[from..starts]);
+                from = places[at].end;
+            }
+        }
+        at += 1;
+    }
+    beside.extend(&chars[from..]);
+    (out, beside)
 }
 
 /// A line terminator, as JavaScript counts them.
@@ -2259,7 +2305,11 @@ fn tokens_places(s: &[char], code: &mut String) -> Option<Placed> {
                 }
             }
             '\'' | '"' => out.push(Tok::Str(Some(quoted(s, &mut i, c)?))),
-            '`' => out.push(Tok::Str(template(s, &mut i, code, 0)?)),
+            '`' => {
+                let raw = matches!(&out[..], [.., Tok::Ident(string), Tok::Punct(dot), Tok::Ident(raw)]
+                    if string == "String" && dot == "." && raw == "raw");
+                out.push(Tok::Str(template(s, &mut i, code, 0, raw)?));
+            }
             c if c.is_ascii_digit() || (c == '.' && s.get(i).is_some_and(char::is_ascii_digit)) => {
                 while i < s.len() && (is_ident_char(s[i]) || s[i] == '.') {
                     i += 1;
@@ -4128,6 +4178,55 @@ mod tests {
             "const a = await tools.exec_command({cmd: 'ls'});\nconst b = await tools.exec_command({cmd: 'pwd'});\nglobalThis['text'](a.output);\ntext(b.output);",
         ] {
             assert_eq!(plan(script), None, "{script}");
+        }
+    }
+
+    #[test]
+    fn the_patches_of_a_script_are_read_as_the_patch_tool_gets_them() {
+        let patch = "*** Begin Patch\n*** Add File: src/a.js\n+const greet = \"hi\\n\" + 'you';\n+\tgreet(`\\d`);\n*** End Patch";
+        let lines: Vec<String> = patch.lines().map(|l| serde_json::json!(l).to_string()).collect();
+        let quoted = serde_json::json!(patch).to_string();
+        let single = format!(
+            "'{}'",
+            quoted.trim_matches('"').replace("\\\"", "\"").replace('\'', "\\'")
+        );
+        let ticked = format!("`{}`", patch.replace('\\', "\\\\").replace('`', "\\`"));
+        let raw = patch.replace('`', "'");
+        for (script, expected) in [
+            (format!("text(await tools.apply_patch({quoted}));"), patch),
+            (format!("const p = {single};\ntext(await tools.apply_patch(p));"), patch),
+            (format!("const p = {ticked};"), patch),
+            (format!("const p = String.raw`{raw}`;"), raw.as_str()),
+            (
+                format!("const p = [\n  {},\n].join(\"\\n\");", lines.join(",\n  ")),
+                patch,
+            ),
+            (
+                format!(
+                    "const p = {} +\n  {};",
+                    lines[..2].join(" + \"\\n\" + "),
+                    lines[2..].join(" + '\\n' + ")
+                )
+                .replacen(" +\n  ", " + '\\n' +\n  ", 1),
+                patch,
+            ),
+        ] {
+            assert_eq!(script_patches(&script).0, [expected], "{script}");
+        }
+        // Two in one script, each its own.
+        let two = format!("await tools.apply_patch({quoted}); await tools.apply_patch({quoted});");
+        let (patches, beside) = script_patches(&two);
+        assert_eq!(patches, [patch, patch]);
+        assert_eq!(beside, "await tools.apply_patch(); await tools.apply_patch();");
+        // None, or one that only the script knows.
+        for script in [
+            "text('nothing')",
+            "const open = 'a",
+            "",
+            "`*** Begin Patch\n${lines}\n*** End Patch`",
+            "'*** Begin Patch\\n*** Add File: ' + name + '\\n+x\\n*** End Patch'",
+        ] {
+            assert_eq!(script_patches(script), (Vec::new(), script.to_string()), "{script}");
         }
     }
 

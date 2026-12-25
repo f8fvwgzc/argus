@@ -6,7 +6,7 @@
 
 use anyhow::bail;
 use argus_board::{Board, Brief, BriefAsk, Call, Host, ProjectInfo};
-use argus_providers::{Answer, ApiAsk, Heard, Providers};
+use argus_providers::{Answer, ApiAsk, Heard, Providers, Tokens};
 use argus_store::{GraphStore, Store};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -23,7 +23,7 @@ const CLI: &str = r#"#!/bin/sh
 here=$(cd "$(dirname "$0")" && pwd)
 name=$(basename "$0")
 case "$name $*" in
-  "codex --version") echo "codex-cli 0.160.0"; exit 0 ;;
+  "codex --version") echo "codex-cli $(cat "$here/version")"; exit 0 ;;
   "codex login status") echo "Logged in using ChatGPT"; exit 0 ;;
   "claude --version") echo "2.1.302 (Claude Code)"; exit 0 ;;
   "claude auth status") echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0 ;;
@@ -87,6 +87,8 @@ pub struct TestHost {
     pub codex_options: Mutex<Vec<(String, Value)>>,
     pub codex_model_reviews: AtomicBool,
     pub codex_elsewhere: Mutex<Option<String>>,
+    /// What Argus counted for each thread, one answer after the other; the last one stays.
+    pub counted: Mutex<Vec<Tokens>>,
     pub api: Mutex<Arc<Api>>,
     pub asked: Mutex<Vec<ApiAsk>>,
     clock: AtomicI64,
@@ -155,6 +157,15 @@ impl Host for TestHost {
 
     fn codex_elsewhere(&self) -> Option<String> {
         self.codex_elsewhere.lock().unwrap().clone()
+    }
+
+    fn counted(&self, _thread: &str) -> Tokens {
+        let mut counted = self.counted.lock().unwrap();
+        match counted.len() {
+            0 => Tokens::default(),
+            1 => counted[0],
+            _ => counted.remove(0),
+        }
     }
 
     fn mcp_url(&self) -> Option<String> {
@@ -269,6 +280,7 @@ impl Bench {
             codex_options: Mutex::default(),
             codex_model_reviews: AtomicBool::default(),
             codex_elsewhere: Mutex::default(),
+            counted: Mutex::default(),
             api: Mutex::new(Arc::new(|_, _| bail!("no API in this test"))),
             asked: Mutex::default(),
             dir,
@@ -282,6 +294,7 @@ impl Bench {
             host,
             board: Board::new(),
         };
+        bench.codex_is("0.160.0");
         bench.behave(ANSWER);
         bench.claude_does(CLAUDE_ANSWER);
         bench
@@ -289,6 +302,11 @@ impl Bench {
 
     pub fn repo(&self) -> PathBuf {
         self.host.dir.join("repo-a")
+    }
+
+    /// Which version the fake Codex says it is, before anything asks it.
+    pub fn codex_is(&self, version: &str) {
+        std::fs::write(self.host.dir.join("bin/version"), version).unwrap();
     }
 
     /// What the fake Codex does after it has read its input.

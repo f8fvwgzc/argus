@@ -311,7 +311,7 @@ fn a_changed_limit_counts_for_the_next_list() {
     assert_eq!(state, "waiting");
     assert_eq!(
         text,
-        "Codex gets this limit when it next asks Argus for its list of models, which it does only with a ChatGPT sign-in; \
+        "Codex gets this limit when it next asks Argus for its list of models, which it does with a ChatGPT sign-in; \
          with an API key, set `model_auto_compact_token_limit = 150000` in ~/.codex/config.toml. Chats and issues in \
          Argus have the limit either way."
     );
@@ -328,7 +328,8 @@ fn a_changed_limit_counts_for_the_next_list() {
         argus.compaction(),
         pair(
             "waiting",
-            "Codex gets the new limit with its next list of models: at its start, or within five minutes while it runs."
+            "Codex gets the new limit with its next list of models: after the next answer in an open conversation, at \
+             its start, or within five minutes while it runs."
         )
     );
     assert_eq!(argus.through(one), with("200000"));
@@ -342,8 +343,8 @@ fn a_changed_limit_counts_for_the_next_list() {
         argus.compaction(),
         pair(
             "off",
-            "No limit is set here. Codex goes back to 90% of the model's window with its next list of models: at its \
-             start, or within five minutes while it runs."
+            "No limit is set here. Codex goes back to 90% of the model's window with its next list of models: after \
+             the next answer in an open conversation, at its start, or within five minutes while it runs."
         )
     );
     assert_eq!(argus.through(one), one);
@@ -355,6 +356,107 @@ fn a_changed_limit_counts_for_the_next_list() {
         )
     );
     assert_eq!(argus.status()["compaction"]["models"][0]["limit"], Value::Null);
+}
+
+/// Codex asks for its list of models again when an answer names another one than it has.
+#[test]
+fn an_open_conversation_is_told_once_of_another_limit() {
+    let argus = argus();
+    let ask = |key: &str, more: &[(&str, &str)], input: &[Value]| {
+        let headers = [
+            &[("chatgpt-account-id", "acct_1"), ("content-type", "application/json")],
+            more,
+        ];
+        let body = json!({ "model": "gpt-6-luna", "prompt_cache_key": key, "input": input });
+        let (_, headers, _) = argus.call("POST", "/v1/responses", &headers.concat(), body.to_string().as_bytes());
+        let tags = headers.iter().filter(|(name, _)| name == "x-models-etag");
+        tags.map(|(_, tag)| tag.clone()).collect::<Vec<_>>().join(" and ")
+    };
+    let answers = |status: &str| {
+        let headers = "Content-Type: text/event-stream\r\nX-Models-Etag: list-1\r\n";
+        argus.provider.answers(status, headers, b"data: {}\n\n");
+    };
+    answers("200 OK");
+    argus.provider.lists(list(None).as_bytes());
+    // One that goes on since before Argus was started: nobody knows what its Codex has.
+    let old = [user("hello"), assistant("Hi."), user("go on")];
+    assert_eq!(ask("old", &[], &old), "argus-150000");
+    // One that begins has read the list. That can be five minutes old, from before the start.
+    assert_eq!(ask("first", &[], &[user("hello")]), "argus-150000");
+    argus.list();
+    for key in ["old", "first"] {
+        assert_eq!(ask(key, &[], &old), "list-1", "{key}");
+    }
+    assert_eq!(
+        ask("early", &[], &[user("hello")]),
+        "list-1",
+        "from here since the start"
+    );
+    argus.daemon.advance_clock(600);
+    assert_eq!(ask("late", &[], &[user("hello")]), "list-1");
+    // A terminal can stand open for long before the first word: the id says since when.
+    let before = "019c0000-0000-7000-8000-000000000001";
+    assert_eq!(ask(before, &[], &[user("hello")]), "argus-150000");
+
+    argus.set_limit(200_000);
+    argus.list();
+    assert_eq!(
+        ask("soon", &[], &[user("hello")]),
+        "argus-200000",
+        "it was changed just now"
+    );
+    argus.set_limit(150_000);
+    argus.list();
+    argus.set_limit(200_000);
+    let compaction = [("x-codex-turn-metadata", r#"{"request_kind":"compaction"}"#)];
+    assert_eq!(
+        ask("late", &compaction, &[user("hello")]),
+        "list-1",
+        "Codex does not look there"
+    );
+    answers("400 Bad Request");
+    assert_eq!(ask("late", &[], &[user("hello")]), "list-1", "nor there");
+    answers("200 OK");
+    // Stopped before that answer came: nobody asks for the list, so the next one says it again.
+    assert_eq!(ask("late", &[], &[user("hello")]), "argus-200000");
+    for key in ["late", "old", "early"] {
+        assert_eq!(ask(key, &[], &[user("hello")]), "argus-200000", "{key}");
+        argus.list();
+        assert_eq!(ask(key, &[], &[user("hello")]), "list-1", "{key}");
+    }
+    assert_eq!(ask("new", &[], &[user("hello")]), "argus-200000");
+    // They share a list. One has it again with the limit of before, which the other had.
+    argus.set_limit(150_000);
+    assert_eq!(ask("new", &[], &[user("hello")]), "argus-150000");
+    argus.list();
+    // It is told each time, however often that happens.
+    for _ in 0..4 {
+        argus.set_limit(200_000);
+        assert_eq!(ask("late", &[], &[user("hello")]), "argus-200000");
+        argus.list();
+        assert_eq!(ask("late", &[], &[user("hello")]), "list-1");
+        argus.set_limit(150_000);
+        argus.list();
+    }
+    argus.set_limit(200_000);
+    argus.list();
+    // An agent reads the list when it begins, whatever was said before in the conversation it works for.
+    let agent = [("x-openai-subagent", "collab_spawn")];
+    argus.daemon.advance_clock(600);
+    assert_eq!(ask("agent", &agent, &old), "list-1");
+    argus.set_limit(0);
+    assert_eq!(ask("agent", &agent, &old), "argus-0");
+    // One that does not ask here is not told for ever.
+    let told: Vec<String> = (0..5).map(|_| ask("late", &[], &[user("hello")])).collect();
+    assert_eq!(told, ["argus-0", "argus-0", "argus-0", "list-1", "list-1"]);
+
+    // With an API key Codex never asks for that list.
+    let key = |argus: &Argus| {
+        let body = json!({ "model": "gpt-6-luna", "prompt_cache_key": "key", "input": [user("hello")] });
+        let of = [("thread-id", "key")];
+        argus.call("POST", "/v1/responses", &of, body.to_string().as_bytes()).1
+    };
+    assert!(key(&argus).contains(&pair("x-models-etag", "list-1")));
 }
 
 fn pair(state: &str, text: &str) -> (String, String) {
@@ -621,6 +723,10 @@ const QUESTION: &str = "why is the refund rounded twice";
 
 fn user(text: &str) -> Value {
     json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] })
+}
+
+fn assistant(text: &str) -> Value {
+    json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": text }] })
 }
 
 /// The closing event of an answer that read a request without these items.

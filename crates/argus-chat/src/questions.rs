@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 
 const YES: &str = "Yes";
 const YES_HERE: &str = "Yes, and for this chat";
+const YES_HERE_ID: &str = "accept_session";
 const NO: &str = "No, go on without it";
 const STOP: &str = "No, and stop";
 /// Characters of the longest rule that is offered. The label has to show all of
@@ -147,6 +148,11 @@ impl Question {
         }
     }
 
+    /// Whether this answer is a yes for the rest of the chat.
+    pub(crate) fn is_for_the_chat(&self, body: &Value) -> bool {
+        body["choice"] == YES_HERE_ID
+    }
+
     /// What Codex gets for `body`: `{"choice": id}` or `{"answers": {field: [words]}}`.
     pub(crate) fn answer(&self, body: &Value) -> Result<Value> {
         if let Some(id) = body["choice"].as_str() {
@@ -245,7 +251,7 @@ fn decisions(offered: &[Value], own: &Own) -> Vec<Choice> {
     for decision in offered {
         let next = match decision.as_str() {
             Some("accept") => choice("accept", YES, decided(decision)),
-            Some("acceptForSession") => choice("accept_session", YES_HERE, decided(decision)),
+            Some("acceptForSession") => choice(YES_HERE_ID, YES_HERE, decided(decision)),
             Some(_) => continue,
             None => match always(decision, own) {
                 Some((id, label)) => choice(id, label, decided(decision)),
@@ -338,7 +344,7 @@ fn permissions(params: &Value) -> Question {
         reason: text(params, "reason"),
         choices: vec![
             choice("accept", YES, granted("turn")),
-            choice("accept_session", YES_HERE, granted("session")),
+            choice(YES_HERE_ID, YES_HERE, granted("session")),
             choice("decline", NO, json!({ "permissions": {}, "scope": "turn" })),
         ],
         ..Question::default()
@@ -449,7 +455,7 @@ fn mcp(params: &Value) -> Option<Question> {
                     persist => persist == scope,
                 };
                 if persist("session") {
-                    let here = choice("accept_session", YES_HERE, accepted(Some("session")));
+                    let here = choice(YES_HERE_ID, YES_HERE, accepted(Some("session")));
                     question.choices.push(here);
                 }
                 if persist("always") {

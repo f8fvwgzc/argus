@@ -5,10 +5,12 @@
 use crate::cli::{Dialect, Start, GRAPH};
 use crate::events::{error_text, is_thread_id, plain_values, shown_path, text_of, Event};
 use crate::model::Mode;
+use argus_core::command_line::Own;
 use argus_providers::{Heard, Tokens};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::LazyLock;
 
 pub(crate) const DIALECT: Dialect = Dialect {
     args,
@@ -20,17 +22,20 @@ pub(crate) const DIALECT: Dialect = Dialect {
     counts_thread: true,
 };
 
+/// Since this version the level of reasoning has an option of its own, and passing it as a
+/// setting is deprecated.
+const HAS_EFFORT: (u64, u64) = (0, 180);
+
 /// `codex exec --json -s <sandbox> -C <dir> [--skip-git-repo-check] [-m <model>]
-/// [-c model_reasoning_effort="<effort>"] [-c mcp_servers.local_graph.url="<url>"]
+/// [--effort <effort>] [-c mcp_servers.local_graph.url="<url>"]
 /// [-c <key>=<value>]... [resume <id>] -`.
 ///
-/// The options stand before `resume`, which has no such options itself; Codex
-/// applies them to the resumed thread (codex-rs/exec/src/lib.rs,
-/// `thread_resume_params_from_config`). Where no model or effort is chosen, a
-/// thread that goes on has the one of Codex's settings of now with Codex 0.160,
-/// and the one it had with 0.180. The graph tools are this daemon's, whether the
-/// user connected Codex to it, to another one, or to none; so is the address for
-/// the model, unless Codex's settings name one.
+/// The options stand before `resume`; Codex applies them to the resumed thread
+/// (codex-rs/exec/src/lib.rs, `thread_resume_params_from_config`). Where they name
+/// neither a model nor a level, a thread that goes on has those it had last (see
+/// `start::own_setting`). The graph tools are this daemon's, whether the user connected
+/// Codex to it, to another one, or to none; so is the address for the model, unless
+/// Codex's settings name one.
 fn args(start: &Start) -> Vec<OsString> {
     let sandbox = match start.mode {
         Mode::Discuss | Mode::Plan => "read-only",
@@ -45,8 +50,11 @@ fn args(start: &Start) -> Vec<OsString> {
         args.extend(["-m".into(), start.pick.model.clone().into()]);
     }
     if !start.pick.effort.is_empty() {
-        let effort = format!("model_reasoning_effort=\"{}\"", start.pick.effort);
-        args.extend(["-c".into(), effort.into()]);
+        let effort = &start.pick.effort;
+        args.extend(match start.version {
+            Some(version) if version >= HAS_EFFORT => ["--effort".into(), effort.into()],
+            _ => ["-c".into(), format!("model_reasoning_effort=\"{effort}\"").into()],
+        });
     }
     if let Some(url) = start.graph_url() {
         // Nothing in it has to be escaped in a TOML string: the folder is encoded.
@@ -105,7 +113,7 @@ fn item(item: &Value, complete: bool, dir: &Path) -> Option<Event> {
                 None | Some(0) => output,
                 Some(code) => format!("{}\nExit code {code}", output.trim_end()),
             };
-            ("shell".to_string(), inner_command(&text("command")).to_string(), output)
+            ("shell".to_string(), inner_command(&text("command")), output)
         }
         "file_change" => ("edit".to_string(), changed_files(&item["changes"], dir), String::new()),
         "mcp_tool_call" => {
@@ -116,6 +124,9 @@ fn item(item: &Value, complete: bool, dir: &Path) -> Option<Event> {
             (text("tool"), plain_values(&item["arguments"]), output)
         }
         "web_search" => ("web_search".to_string(), text("query"), String::new()),
+        // What the model does with other agents.
+        "collab_tool_call" => (text("tool"), text("prompt"), String::new()),
+        "error" if complete => return warning(&text("message")),
         _ => return None,
     };
     Some(Event::Heard(Heard::Tool {
@@ -128,20 +139,25 @@ fn item(item: &Value, complete: bool, dir: &Path) -> Option<Event> {
     }))
 }
 
-/// `cargo test` of `/bin/zsh -lc 'cargo test'`: Codex wraps each command in the
-/// user's shell.
-fn inner_command(command: &str) -> &str {
-    let Some((shell, rest)) = command.split_once(' ') else {
-        return command;
-    };
-    let inner = rest.strip_prefix("-lc ").or_else(|| rest.strip_prefix("-c "));
-    let Some(inner) = inner.filter(|_| shell.ends_with("sh")) else {
-        return command;
-    };
-    ['\'', '"']
-        .iter()
-        .find_map(|q| inner.strip_prefix(*q)?.strip_suffix(*q))
-        .unwrap_or(inner)
+/// What Codex says beside its steps: that another model answers, that only a part of an
+/// AGENTS.md was read. That a setting is out of date, its terminal says, that this run has
+/// another model than the last one is what somebody chose here, and that nobody is asked is
+/// what Argus sets, not the person whose company forbids it.
+fn warning(message: &str) -> Option<Event> {
+    const NO_NEWS: [&str; 3] = [
+        "deprecated",
+        "This session was recorded with model",
+        "Configured value for `approval_policy` is disallowed by requirements",
+    ];
+    let is_news = !message.trim().is_empty() && !NO_NEWS.iter().any(|known| message.contains(known));
+    is_news.then(|| Event::Warned(message.to_string()))
+}
+
+/// `cargo test` of `/bin/zsh -lc 'cargo test'`: Codex runs each command in the user's
+/// shell, and Argus's hook puts `argus wrap` in front of some.
+fn inner_command(command: &str) -> String {
+    static OWN: LazyLock<Own> = LazyLock::new(Own::of_this_program);
+    OWN.line(command)
 }
 
 /// `src/a.rs and 2 more files`.
@@ -193,6 +209,18 @@ mod tests {
             "exec|--json|-s|workspace-write|-C|/w t|-m|gpt-6-luna|-c|model_reasoning_effort=\"high\"|\
              -c|mcp_servers.local_graph.url=\"http://127.0.0.1:1/mcp?repo=/w%20t\"|resume|id-1|-"
         );
+        start.mcp_url = None;
+        for (version, effort) in [
+            ((0, 179), "-c|model_reasoning_effort=\"high\""),
+            ((0, 180), "--effort|high"),
+            ((1, 0), "--effort|high"),
+        ] {
+            start.version = Some(version);
+            assert_eq!(
+                arguments(&start),
+                format!("exec|--json|-s|workspace-write|-C|/w t|-m|gpt-6-luna|{effort}|resume|id-1|-")
+            );
+        }
         let mut start = codex(Mode::Discuss, Some("id-1"));
         start.options = vec![
             ("openai_base_url".into(), json!("http://127.0.0.1:1/v1")),
@@ -240,11 +268,23 @@ mod tests {
             one(json!({ "type": "error", "message": "Reconnecting" })),
             Event::Error("Reconnecting".into())
         );
+        let other = "model rerouted: gpt-6.2-sol -> gpt-5.2 (HighRiskCyberActivity)";
+        let warned = json!({ "type": "item.completed", "item": { "id": "i", "type": "error", "message": other } });
+        assert_eq!(one(warned), Event::Warned(other.into()), "no reason for a failure");
         for unknown in [
             json!({ "type": "thread.started", "thread_id": "--last" }),
             json!({ "type": "sub_agent.paused", "item": 3 }),
             json!({ "type": "item.completed", "item": { "type": "hologram" } }),
             json!({ "type": "item.started", "item": { "type": "agent_message", "text": "half" } }),
+            json!({ "type": "item.completed", "item": { "type": "error", "message": " " } }),
+            json!({ "type": "item.completed", "item": { "type": "error", "severity": "warning",
+                    "message": "`[features].multi_agent` is deprecated." } }),
+            json!({ "type": "item.completed", "item": { "type": "error", "severity": "warning",
+                    "message": "This session was recorded with model `a` but is resuming with `b`. Consider \
+                                switching back to `a` as it may affect Codex performance." } }),
+            json!({ "type": "item.completed", "item": { "type": "error", "severity": "warning",
+                    "message": "Configured value for `approval_policy` is disallowed by requirements; falling back \
+                                to required value OnRequest." } }),
             json!(7),
         ] {
             assert_eq!(read(&unknown, Path::new("/w")), [], "{unknown}");
@@ -274,7 +314,12 @@ mod tests {
             begun("/bin/zsh -lc 'cargo test'"),
             ("shell".into(), "cargo test".into(), None, true)
         );
-        assert_eq!(begun("bash -lc \"ls\nwc\"").1, "ls\nwc");
+        assert_eq!(begun("/bin/bash -lc \"ls\nwc\"").1, "ls\nwc");
+        // This test program stands for the one whose hook wraps commands.
+        let wrapper = argus_core::command_line::joined(&[std::env::current_exe().unwrap().to_str().unwrap()]);
+        let line = format!("cd app && {wrapper} wrap --nested --look 25000 pytest -v");
+        let joined = argus_core::command_line::joined(&["/bin/zsh", "-lc", &line]);
+        assert_eq!(begun(&joined).1, "cd app && pytest -v");
         assert_eq!(begun("git -c x=y status").1, "git -c x=y status");
         let failed = json!({ "type": "command_execution", "command": "cargo test", "aggregated_output": "1 failed\n",
                              "exit_code": 101, "status": "failed" });
@@ -316,6 +361,13 @@ mod tests {
         );
         let refused = json!({ "result": null, "error": { "message": "no graph" }, "status": "failed" });
         assert_eq!(call(refused).2.as_deref(), Some("no graph"));
+        let agent = json!({ "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "t",
+                            "receiver_thread_ids": [], "prompt": "Look around", "agents_states": {},
+                            "status": "in_progress" });
+        assert_eq!(
+            step("item.started", agent),
+            ("spawn_agent".into(), "Look around".into(), None, true)
+        );
         let said =
             json!({ "type": "item.completed", "item": { "id": "i", "type": "agent_message", "text": "Done.\nAll" } });
         assert_eq!(

@@ -206,16 +206,21 @@ pub(crate) fn agents(item: &Value) -> (Vec<&str>, &str, bool) {
     }
 }
 
+/// Whether an older model does something with its agents here.
+pub(crate) fn is_of_older(item: &Value) -> bool {
+    item["type"] == "collabAgentToolCall"
+}
+
 /// Whether the model gives work here to agents that are there already. Older models do that by
 /// their ids, which a copy of a chat has as well.
 pub(crate) fn gives_work(item: &Value) -> bool {
-    item["type"] == "collabAgentToolCall" && matches!(item["tool"].as_str(), Some("sendInput" | "resumeAgent"))
+    is_of_older(item) && matches!(item["tool"].as_str(), Some("sendInput" | "resumeAgent"))
 }
 
 /// Whether an older model has just opened agents here, new ones or some that were closed.
 pub(crate) fn opens(item: &Value) -> bool {
     let is_open = matches!(item["tool"].as_str(), Some("spawnAgent" | "resumeAgent"));
-    is_open && item["type"] == "collabAgentToolCall" && item["status"] == "completed"
+    is_open && is_of_older(item) && item["status"] == "completed"
 }
 
 /// Whether an agent is done with this, so that its answer waits for the one it works for.
@@ -246,9 +251,30 @@ fn agent_name(item: &Value) -> &str {
     path.strip_prefix("/root/").unwrap_or(path)
 }
 
+/// The answers in the frame that Codex puts around them when it asked something and went on
+/// meanwhile, each under its question, as Codex's terminal shows them. `None` for any other text.
+fn answers(text: &str) -> Option<String> {
+    let framed = text.trim().strip_prefix("<send_user_message_question_reply>")?;
+    let framed = framed.strip_suffix("</send_user_message_question_reply>")?;
+    let replies = match serde_json::from_str(framed.trim()).ok()? {
+        Value::Array(replies) => replies,
+        reply => vec![reply],
+    };
+    let shown = replies.iter().map(|reply| {
+        Some(format!(
+            "> {}\n\n{}",
+            reply["question"].as_str()?,
+            reply["answer"].as_str()?
+        ))
+    });
+    let shown = shown.collect::<Option<Vec<_>>>()?.join("\n\n");
+    (!shown.is_empty()).then_some(shown)
+}
+
 /// What the user sent: the words as typed, and the pictures.
 fn said(id: &str, content: &Value) -> Item {
-    let mut row = Item::new(Kind::User, id, texts(content));
+    let text = texts(content);
+    let mut row = Item::new(Kind::User, id, answers(&text).unwrap_or(text));
     let parts = content.as_array().into_iter().flatten();
     row.images = parts
         .filter(|part| part["type"] == "localImage")
@@ -591,6 +617,17 @@ mod tests {
         let user = of(json!({ "type": "userMessage", "id": "u", "content": content }));
         assert_eq!((user.kind, user.text.as_str()), (Kind::User, " Fix\nit "));
         assert_eq!(user.images, ["/tmp/a.png"]);
+        let reply = |answer: &str| json!({ "answer": answer, "question": "Delete it?", "questionItemId": "q" });
+        let framed = |replies: Value| {
+            let text = format!("<send_user_message_question_reply>\n{replies}\n</send_user_message_question_reply>");
+            of(json!({ "type": "userMessage", "id": "u", "content": [{ "type": "text", "text": text }] })).text
+        };
+        assert_eq!(framed(json!([reply("No\nkeep it")])), "> Delete it?\n\nNo\nkeep it");
+        assert_eq!(framed(json!(reply("Yes"))), "> Delete it?\n\nYes");
+        assert!(
+            framed(json!([{ "answer": 1 }])).starts_with("<send_user"),
+            "nothing is lost"
+        );
         let picture = json!([{ "type": "localImage", "path": "/tmp/a.png" }]);
         assert!(row(
             &json!({ "type": "userMessage", "id": "u", "content": picture }),

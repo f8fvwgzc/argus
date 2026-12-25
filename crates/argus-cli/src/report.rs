@@ -1362,7 +1362,7 @@ fn write_background(o: &mut String, s: &Value) {
     let Some(rows) = list(s, "/background") else { return };
     let _ = writeln!(
         o,
-        "\nCodex's background requests (approval reviews, reviews, titles, recaps, memory):"
+        "\nCodex's background requests (approval reviews, reviews, titles, recaps, memory, an app's own prompts):"
     );
     let mut t = Table::new(&[
         "Label",

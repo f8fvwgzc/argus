@@ -8,7 +8,7 @@ use crate::items::{Item, GRAPH};
 use crate::questions::Question;
 use crate::server::{Failure, Server};
 use crate::stored::{self, Tail};
-use crate::thread::{self, About, Chat, Names, Ran, State};
+use crate::thread::{self, is_of, About, Chat, Names, Ran, State};
 use crate::{lock, Host, Shared, NOT_HERE};
 use anyhow::{anyhow, bail, ensure, Result};
 use argus_core::process::output;
@@ -16,6 +16,7 @@ use argus_core::programs::clean_env;
 use argus_projects::{checkout, one_line, writer_locked, Call, ProjectInfo, COMPACT_LIMIT};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,6 +46,12 @@ const IS_OVER: [&str; 3] = ["active turn", "no longer accepting", "shut down bef
 /// only those of one project are wanted.
 const PAGE: usize = 50;
 const PAGES: usize = 10;
+/// How long pages are asked for when Codex reads all chats for a word.
+const FIND: Duration = Duration::from_secs(5);
+/// The same for the names, a hundred at once: some thousand chats. So many are shown at once.
+const NAMES: Duration = Duration::from_secs(2);
+const NAMES_PAGES: usize = 100;
+const NAMED: usize = 500;
 /// A thread nobody uses for this long is let go, so that another Codex can have it.
 const QUIET: Duration = Duration::from_secs(600);
 /// Most ends of files that are remembered for the list.
@@ -53,7 +60,7 @@ const TAILS: usize = 1_000;
 /// every session file, and the pages ask up to three times a second.
 const PLACES: Duration = Duration::from_secs(2);
 
-const ELSEWHERE: &str = "This chat is open in another Codex. Close it there, or go on in a copy.";
+const ELSEWHERE: &str = "This chat is open in another Codex. Close it there, or go on in a copy. After its terminal is closed, Codex keeps it for a minute more, and while a question waits there until `codex resume` answers it.";
 const COMPACTING: &str = "Codex is summarizing the conversation. Send your message again when it is done.";
 const ARCHIVED: &str = "This chat is archived. Take it out of the archive first.";
 const RUNNING: &str = "Codex still works in this chat. Stop it first, or wait until it is done.";
@@ -221,6 +228,16 @@ fn not_home(dir: &Path, access: Access) -> Result<()> {
         dir.display()
     );
     Ok(())
+}
+
+/// How Codex is asked for its chats: for the newest, and for those in which a word was said.
+const LIST: &str = "thread/list";
+const SEARCH: &str = "thread/search";
+
+/// Whether a word is worth looking for in all that was said. One or two letters stand everywhere,
+/// but can be a word in a script that has more of them.
+fn is_telling(word: &str) -> bool {
+    !word.is_ascii() || word.len() > 2
 }
 
 /// `text` as one value of a query.
@@ -405,7 +422,8 @@ impl Shared {
 
     fn list(self: &Arc<Shared>, host: &Arc<dyn Host>, call: &Call) -> Result<Value> {
         let project = call.param("project").filter(|id| !id.is_empty());
-        let search = call.param("search").filter(|text| !text.trim().is_empty());
+        let search = call.param("search").map(|text| text.trim().to_string());
+        let search = search.filter(|text| !text.is_empty());
         let archived = call.param("archived").is_some_and(|value| value == "1");
         let mut next = json!(call.param("cursor").filter(|cursor| !cursor.is_empty()));
         let places = self.places(&**host, PLACES);
@@ -414,26 +432,83 @@ impl Shared {
             ensure!(known, "there is no project {id}");
         }
         let server = self.server(host, Why::Look)?;
-        let mut threads = Vec::new();
-        for _ in 0..PAGES {
-            let limit = if project.is_some() { 2 * PAGE } else { PAGE };
-            let ask = json!({
-                "cursor": next, "limit": limit, "sortKey": "updated_at", "sortDirection": "desc",
-                "archived": archived, "searchTerm": search,
+        let ask = |how: &str, next: &Value, word: Option<&str>, has_names: bool| {
+            let some = project.is_none() && search.is_some() == word.is_some();
+            let mut ask = json!({
+                "cursor": next, "limit": if some { PAGE } else { 2 * PAGE }, "sortKey": "updated_at",
+                "sortDirection": "desc", "archived": archived, "searchTerm": word,
             });
-            let page = server.ask("thread/list", ask, READ)?;
-            for thread in page["data"].as_array().into_iter().flatten() {
+            if how == LIST && search.is_some() && has_names {
+                // For a word Codex opens every file else, though its database has the names.
+                ask["useStateDbOnly"] = json!(true);
+            }
+            server.ask(how, ask, READ)
+        };
+        let take = |threads: &mut Vec<Value>, page: &Value, is_wanted: &dyn Fn(&About) -> bool| {
+            for row in page["data"].as_array().into_iter().flatten() {
+                // Beside one that was found stand the words around what was looked for.
+                let thread = row.get("thread").unwrap_or(row);
                 let about = About::of(thread);
                 let id = thread["id"].as_str().unwrap_or("");
                 let of = places.find(&about.cwd, None).0.map(|project| &project.id);
-                if project.is_none() || project.as_ref() == of {
+                let is_new = threads.iter().all(|known| known["id"] != id);
+                if is_new && (project.is_none() || project.as_ref() == of) && is_wanted(&about) {
                     threads.push(self.listed(&places, id, about));
                 }
             }
+        };
+        let (mut threads, mut how, mut has_names) = (Vec::new(), LIST, true);
+        let word = search.as_deref().map(str::to_lowercase);
+        // Codex finds a word in what was said however it is written, but not in the names. There
+        // it looks only for the very letters, so they are read here.
+        if let Some(word) = word.as_deref().filter(|_| next.is_null()) {
+            let (mut names, until) = (Value::Null, Instant::now() + NAMES);
+            for _ in 0..NAMES_PAGES {
+                let Ok(page) = ask(LIST, &names, None, true) else {
+                    // The database cannot be read. What was said is searched all the same.
+                    has_names = false;
+                    break;
+                };
+                take(&mut threads, &page, &|about| about.is_named(word));
+                names = page["nextCursor"].clone();
+                if names.is_null() || threads.len() >= NAMED || Instant::now() >= until {
+                    break;
+                }
+            }
+        }
+        if search.as_deref().is_some_and(is_telling) {
+            how = SEARCH;
+        }
+        let until = Instant::now() + FIND;
+        let is_said = |about: &About| {
+            let (Some(file), Some(word)) = (&about.file, &word) else {
+                return true;
+            };
+            Instant::now() >= until || about.is_named(word) || stored::is_said(file, word).unwrap_or(true)
+        };
+        // A shorter word stands everywhere: only the names were looked at.
+        let pages = if how == LIST && word.is_some() && has_names && next.is_null() {
+            0
+        } else {
+            PAGES
+        };
+        for _ in 0..pages {
+            let mut page = ask(how, &next, search.as_deref(), has_names);
+            if page.is_err() && how == SEARCH {
+                // It is older than that, or has too many chats to read them all in time.
+                how = LIST;
+                page = ask(how, &next, search.as_deref(), has_names);
+            }
+            let page = page?;
+            take(&mut threads, &page, &|about| how != SEARCH || is_said(about));
             next = page["nextCursor"].clone();
-            if next.is_null() || threads.len() >= PAGE {
+            let late = how == SEARCH && Instant::now() >= until;
+            if next.is_null() || threads.len() >= PAGE || late {
                 break;
             }
+        }
+        if search.is_some() {
+            threads.sort_by_key(|thread| Reverse(thread["updated_at"].as_i64()));
         }
         Ok(json!({ "threads": threads, "next": next }))
     }
@@ -727,13 +802,22 @@ impl Shared {
         let chat = self.look(host, id)?;
         let _one = lock(&chat.gate);
         let server = self.signed_in(host)?;
+        {
+            // The turn that runs keeps its level, also for what is said now.
+            let state = lock(&chat.state);
+            let is_other = message
+                .access
+                .is_some_and(|access| access != state.access.unwrap_or_default());
+            ensure!(state.turn.is_none() || !is_other, RUNNING);
+        }
         if !self.steer(&server, &chat, &message)? {
             let (now, dir) = {
                 let state = lock(&chat.state);
                 (state.access.unwrap_or_default(), state.about.cwd.clone())
             };
             let access = message.access.unwrap_or(now);
-            if access != now {
+            // One that began elsewhere can have more than it would get here, and may have less.
+            if access > now || (access != now && access == Access::Work) {
                 not_home(&dir, access)?;
             }
             // One that is opened now gets its access with that.
@@ -741,15 +825,14 @@ impl Shared {
             if self.open(&**host, &server, &chat, access)? && access != now {
                 let around = around(&**host, &server, &dir)?;
                 self.meet_open(&server)?;
-                let mut agents = self.below(id);
-                agents.retain(|agent| lock(&agent.state).loaded);
-                if now.is_apart(&around) || access.is_apart(&around) {
-                    ensure!(self.quiet(&chat), RUNNING);
+                ensure!(self.quiet(&chat), RUNNING);
+                let is_apart = now.is_apart(&around) || access.is_apart(&around);
+                // What was allowed for the rest of the chat was allowed on the level it had.
+                let is_less = access < now && self.with_below(&chat).iter().any(|chat| lock(&chat.state).allowed);
+                if is_apart || is_less || !self.all_take(&server, &chat, access, &around) {
                     self.close_threads(&server, self.with_below(&chat))?;
                     self.open(&**host, &server, &chat, access)?;
                 } else {
-                    ensure!(agents.is_empty() || self.quiet(&chat), RUNNING);
-                    self.give(&server, agents, access, &around)?;
                     change = Some((access, access.of_turn(&around)));
                 }
             }
@@ -759,10 +842,26 @@ impl Shared {
         Ok(self.thread(&**host, &chat))
     }
 
-    /// Have agents go on with this level. One keeps the rights it was started with as long as
-    /// its thread is open, also when the model gives it more to do. An older one takes others
-    /// meanwhile, from its next turn on. Any other is closed, unless it works: Codex opens it
-    /// again with those of its chat.
+    /// Have the agents of a chat take this level, from their next turn on; false when one keeps
+    /// the rights it was started with. Only an older one takes others. A newer one has the same
+    /// ones again when Codex closed it meanwhile, as long as it has the chat itself open (0.180.0;
+    /// 0.160.0 gave it those of the chat).
+    fn all_take(&self, server: &Server, chat: &Chat, access: Access, around: &Around) -> bool {
+        let since = lock(&chat.state).since;
+        self.below(&chat.id).iter().all(|agent| {
+            let kept = {
+                let mut state = lock(&agent.state);
+                state.level = None;
+                (!state.loaded).then_some(!state.is_older && state.closed > since)
+            };
+            kept.map_or_else(|| takes(server, agent, access.of_turn(around)), |kept| !kept)
+        })
+    }
+
+    /// Have older agents go on with this level. One keeps the rights it was started with as long as
+    /// its thread is open, also when the model gives it more to do. It takes others meanwhile, from
+    /// its next turn on. For a level that no turn can have it is closed, unless it works: Codex
+    /// opens it again with those of its chat.
     fn give(&self, server: &Server, mut agents: Vec<Arc<Chat>>, access: Access, around: &Around) -> Result<()> {
         let is_apart = access.is_apart(around);
         agents.retain(|agent| {
@@ -938,9 +1037,17 @@ impl Shared {
         let answer = state.questions[at].answer(body)?;
         // Taken out at once: a second click finds nothing to say yes to.
         let question = state.questions.remove(at);
+        state.allowed |= question.is_for_the_chat(body);
         state.changed();
         server.answer(&question.asked, &answer);
+        // To an MCP server Codex says no and goes on, whichever no it was.
+        let stops = question.kind == "mcp" && answer["action"] == "cancel";
+        let turn = state.turn.as_ref().map(|turn| turn.id.clone()).filter(|_| stops);
         drop(state);
+        if let Some(turn) = turn {
+            self.interrupt(&server, &holder, &turn)?;
+            self.end_commands(&server, &holder, Some(&turn));
+        }
         Ok(self.thread(&**host, &chat))
     }
 
@@ -1028,8 +1135,23 @@ impl Shared {
     /// that it does not end goes on, and its row says so.
     fn end_commands(&self, server: &Server, chat: &Chat, turn: Option<&str>) {
         let commands = lock(&chat.state).commands(turn);
+        let is_unnamed = commands.iter().any(|(_, process)| process.is_empty());
+        let run = is_unnamed.then(|| processes(server, chat)).flatten();
         for (key, process) in commands {
-            self.end_command(server, chat, &key, &process);
+            let process = match &run {
+                _ if !process.is_empty() => Some(process),
+                Some(run) => run
+                    .iter()
+                    .find(|(item, _)| is_of(&key, item))
+                    .map(|(_, process)| process.clone()),
+                // Nobody knows what became of it.
+                None => continue,
+            };
+            match process {
+                Some(process) => self.end_command(server, chat, &key, &process),
+                // It never began, or it is over: nobody said yes to it.
+                None => lock(&chat.state).command_over(&key),
+            }
         }
     }
 
@@ -1056,7 +1178,7 @@ impl Shared {
         }
         let Some(run) = processes(server, chat) else { return };
         for (key, process) in commands {
-            if !run.iter().any(|(_, runs)| *runs == process) {
+            if !run.iter().any(|(item, runs)| *runs == process || is_of(&key, item)) {
                 lock(&chat.state).command_over(&key);
             }
         }
@@ -1246,10 +1368,11 @@ impl Shared {
         Ok(())
     }
 
-    /// Have Codex's server close these threads, with the commands they left.
+    /// Have Codex's server close these threads, with the commands they left: each agent before
+    /// the one it works for. Codex 0.180 closes one that lost its chat only after a second.
     fn close_threads(&self, server: &Server, chats: Vec<Arc<Chat>>) -> Result<()> {
         chats.iter().for_each(|chat| self.end_commands(server, chat, None));
-        for chat in chats {
+        for chat in chats.into_iter().rev() {
             if lock(&chat.state).loaded {
                 let answer = server.ask("thread/unsubscribe", json!({ "threadId": chat.id }), ASK)?;
                 if answer["status"] != "notLoaded" {
@@ -1427,6 +1550,11 @@ mod tests {
     }
 
     #[test]
+    fn one_or_two_letters_are_not_looked_for_in_all_that_was_said() {
+        assert_eq!(["ab", "abc", "検索"].map(is_telling), [false, true, true]);
+    }
+
+    #[test]
     fn a_quiet_chat_is_let_go_and_then_forgotten() {
         let test = Test::new();
         let host: Arc<dyn Host> = test.host.clone();
@@ -1435,6 +1563,12 @@ mod tests {
         test.state(&id, "idle");
         let server = shared.server(&host, Why::Look).unwrap();
         let tidy = || shared.tidy(&server, Duration::ZERO);
+        let answer = |id: &str, choice: &str| {
+            let chat = test.state(id, "waiting");
+            let answer = json!({ "question": chat["questions"][0]["id"], "choice": choice });
+            test.post(&format!("chat/{id}/answer"), answer);
+            test.state(id, "idle");
+        };
         let loaded = |id: &str| shared.chat(id).map(|chat| lock(&chat.state).loaded);
         tidy();
         assert_eq!(loaded(&id), Some(true), "its command would end with it");
@@ -1445,6 +1579,15 @@ mod tests {
         assert_eq!(loaded(&id), Some(false));
         tidy();
         assert_eq!(loaded(&id), None);
+        // The same for one that had to ask first, whose process Codex names only in its list.
+        let id = test.start("allow the server");
+        answer(&id, "accept");
+        tidy();
+        assert_eq!(loaded(&id), Some(true), "its command would end with it");
+        test.post(&format!("chat/{id}/stop"), json!({}));
+        assert_eq!(test.heard("thread/backgroundTerminals/terminate").len(), 2);
+        tidy();
+        assert_eq!(loaded(&id), Some(false));
         // Codex says nothing of a command that never began.
         let id = test.start("never do it");
         test.state(&id, "idle");

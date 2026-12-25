@@ -18,7 +18,7 @@ use super::beside::{Desk, Lane, ReadSchema};
 use super::{
     coin, reads_of, work_of, Around, Did, Note, Places, Request, Trial, Work, LINE_INTRO, MAX_SCRIPT_STRINGS, PATCH,
 };
-use crate::command::{patched_in, path_words, script_strings, statements};
+use crate::command::{patched_in, path_words, script_patches, script_strings, statements};
 use crate::responses::Ran;
 use crate::session::{same_path, without_context_tags, Graph, Options};
 use argus_core::names::Marker;
@@ -267,15 +267,31 @@ pub(crate) struct Edit {
 
 impl Edit {
     pub(crate) fn new(text: &str, workdir: Option<&str>) -> Edit {
-        // A patch inside a script's string has its line breaks written `\n`.
+        // A patch inside a string has its line breaks written `\n`.
         let text = match text {
             long if long.len() > EDIT_BYTES => "".into(),
-            script if script.contains("*** Begin Patch\\n") => script.replace("\\n", "\n").into(),
+            quoted if quoted.contains("*** Begin Patch\\n") => quoted.replace("\\n", "\n").into(),
             text => text.into(),
         };
         Edit {
             text,
             workdir: workdir.map(str::to_string),
+        }
+    }
+
+    /// Of a code-mode script: its patches, or all of it when it has none. One
+    /// that cannot be read is taken as the script has it.
+    pub(crate) fn of_script(script: &str) -> Edit {
+        if script.len() > EDIT_BYTES || !script.contains(PATCH) {
+            return Edit::new(script, None);
+        }
+        let (mut patches, beside) = script_patches(script);
+        if patches.is_empty() || beside.contains(PATCH) {
+            patches.push(Edit::new(&beside, None).text.to_string());
+        }
+        Edit {
+            text: patches.join("\n").into(),
+            workdir: None,
         }
     }
 

@@ -7,7 +7,8 @@ Codex desktop app / Codex CLI  ->  argus on 127.0.0.1:8787  ->  OpenAI
 `argus serve` is one local process (or one container) that is:
 
 - a **proxy** for the provider's Responses API: it forwards every request, shortens
-  what it understands, and relays the streamed answer untouched;
+  what it understands, and relays the streamed answer as it is (see "Failing open" for the two
+  things it may add);
 - the **owner of the graphs**: one database per folder you add, kept fresh;
 - the **graph tools** for the agent, over MCP on HTTP (`/mcp`);
 - a **page** (`/`) that shows input, cached, output and thinking tokens per session,
@@ -74,8 +75,13 @@ Only two kinds of item in the conversation, and nothing else in the body:
 
 - **a tool output**, which a rule may replace (below);
 - **a message the user typed**. The request in it is put into its template by the prompt
-  enhancer (`~/.argus/prompts`), and one context item may be added after it: the evidence
-  pack for that message, in `<argus_context>` tags, when it names a symbol or clearly
+  enhancer (`~/.argus/prompts`), word for word; only one of a single line loses a "please" or a
+  "thanks" around it, and swearing. A question ("should I commit this?", "why does the test fail?")
+  gets no template that orders a change; a request in the form of one ("can you fix it?", "can we
+  remove it?") does. The templates of Argus have Codex commit and push only what the request says.
+  "Rules I stated" in a template repeats what you forbade in the first paragraph ("never touch the
+  API"); what stands below it is often pasted. And one context item may be added after the
+  message: the evidence pack for it, in `<argus_context>` tags, when it names a symbol or clearly
   matches one (a search hit that shares at least two words with it). Small talk gets
   no pack, and Codex's background requests get neither a template nor a new pack (see
   "Codex's background requests"). When a pack is added, how large it is and how long it
@@ -121,6 +127,9 @@ A copy is put in its parent's arm of the holdout, since what Argus changed in th
 in its history; with `holdout_share` at 0 again, a copy of a held-out conversation is an
 ordinary one. A background session of Codex is never a parent. A history without a parent goes
 out exactly as Codex sends it.
+
+What you type behind such a history is new to the provider: it is rewritten and gets its pack like
+any other message. Up to version 0.5.0 the first message typed in a copy got no pack.
 
 Never touched: the system prompt, tool definitions, reasoning items, tool calls (code-mode
 scripts included), patches, and what the desktop app or an editor adds to a message by itself
@@ -260,7 +269,8 @@ its packs hundreds of times. The rules below bound that cost.
 The graph is that of the folder in Argus that holds the request's working folder: the
 `<cwd>` of Codex's environment context, read only from a message part that opens with
 `<environment_context>`. A `<cwd>` quoted in a typed message or in pasted output never
-decides it.
+decides it. When a conversation goes on in another folder (`/cd`, or `codex exec -C <folder>` before
+`resume`), the graph from then on is that of the new one.
 
 ### When a pack is added
 
@@ -323,8 +333,9 @@ unless its message is the newest typed message of the request and the pack still
 `pack_conversation_budget` with the packs before it.
 
 Codex's compacted history (codex-rs/core/src/compact.rs: the user messages it keeps, the
-initial context before the last of them, its summary) differs from its first item on, so
-a compaction retires every older pack. An edit of the last message, a rollback of the
+initial context before the last of them, its summary) differs from there on where something is
+missing, so a compaction retires the pack of every message behind that. The pack of the first message
+can stay when all before it does. An edit of the last message, a rollback of the
 last turns or a rewritten late output changes the history only from there: the packs of
 earlier messages keep being sent. Codex's compaction summary (it opens with "Another
 language model started to solve this problem") is not a typed message: it gets no pack
@@ -569,18 +580,26 @@ The reasons: `nothing_near` (no old table has a word in common), `no_table_befor
 ## Codex's background requests
 
 Codex makes requests that no one works in: the approval reviewer, `/review`, task titles
-and recaps, memory consolidation. Argus takes a request for one when
+and recaps, memory consolidation, and an app's own prompt in a copy of a conversation (as for
+what you may ask next). Argus takes a request for one when
 
 - its `x-openai-subagent` header (or the same key of the body's `client_metadata`) names
   a sub-agent other than `collab_spawn`: Codex sends `review`, `memory_consolidation`,
   and `guardian` for the approval reviewer (an empty value is labelled `subagent`). A
-  spawned agent, `collab_spawn`, does real work and is a conversation like any other;
+  spawned agent, `collab_spawn`, does real work and is a conversation like any other. Only what
+  another agent wrote to it goes out as it is: the templates are for what a person types;
 - the `thread_source` of its turn metadata (`client_metadata["x-codex-turn-metadata"]`
   or the `x-codex-turn-metadata` header, JSON) is `thread_title` (the TUI's task title,
-  label `title`), `system` (the TUI's recap, label `recap`), `guardian_review` (label
-  `guardian`) or `memory_consolidation`;
+  label `title`), `system` (the TUI's recap, label `recap`), `thread_sample` or
+  `composer_predictions` (an app's prompt in a copy, label `sample`: the history goes out with the
+  bytes of the conversation it copies), `guardian_review` (label `guardian`) or
+  `memory_consolidation`;
 - its model is `codex-auto-review` (any case), the reviewer's default model (label
-  `guardian`); or
+  `guardian`);
+- the `request_kind` of its turn metadata is `memory`: with Codex's setting `memories` on, Codex reads
+  an earlier conversation for its memories under the thread that is open at that time. The request is
+  counted as `memory_consolidation`, apart from that thread. (Up to version 0.5.0 it made a background
+  session of a new conversation when it came before that one's first request.); or
 - its instructions, or one of its messages up to and including the first one the user
   typed, open with one of Codex's own prompts: the desktop app's title prompt ("You are a
   helpful assistant. You will be presented with a user prompt, and your job is to provide
@@ -622,7 +641,9 @@ whose first `session_meta` names such a `thread_source`, a sub-agent source othe
 `thread_spawn` (`review`, `compact`, `memory_consolidation`, `guardian`, ...), or an
 internal source. It reads `rollout-*.jsonl` and the `rollout-*.jsonl.zst` files Codex keeps
 older sessions in (decompressed in memory), and reports how many it left out and how many
-it could not read (a damaged file, a `.zst` that does not decompress).
+it could not read (a damaged file, a `.zst` that does not decompress). A session that an import of before
+counted otherwise, because it went on since then, say, gets the new numbers. One that went through Argus
+keeps those of its requests.
 
 Codex's compactions are not background requests: codex-rs maps a `compact` sub-agent, but
 no request sends one. Codex asks for a compaction's summary within the conversation
@@ -647,6 +668,19 @@ pack decided from the whole message before this version is sent again as it was,
 conversation with no cache key and no thread header keeps its key (from the first 200
 characters of the whole message). The layout of the desktop app's file preamble is not
 public: until one is known, a message without the line is read whole.
+
+Codex marks more messages as yours than the ones you type: a goal (`/goal`), a task that you
+scheduled in the desktop app, and your answer to a question that the model asked while it works.
+It writes a frame of its own around those, which the models know. The enhancer leaves them as
+Codex wrote them. A pack goes by the goal or the task alone, and an answer gets none. The same holds
+for `/init`, whose text is all Codex's own, for a plan that you accept in Plan mode, and for a prompt
+of `codex exec` with a text piped into it, which Codex puts between `<stdin>` and `</stdin>` below the
+prompt. Up to version 0.5.0 they were rewritten like a typed message; one that was sent so stays so.
+
+What you type in Codex's Plan mode goes out as typed too, and it still gets its pack. The model
+changes nothing there, and Codex sets the order and the form of a plan; the templates ask for a
+change and a report of it. For the same reason a conversation that begins in Plan mode has no focus
+line, in either half of its test.
 
 ## Long sessions
 
@@ -673,7 +707,8 @@ and GPT-6.1 Terra have in newer versions of Codex. `compact_limit` (150,000 unle
 a lower one, and writes nothing into Codex's configuration.
 
 **How Codex gets it.** With a ChatGPT sign-in Codex asks for its list of models through Argus
-(`GET /v1/models`), when it starts and then every four and a half minutes. Each model in the list
+(`GET /v1/models`), when it starts, then every four and a half minutes, and when an answer of the
+provider names another list than the one it has. Each model in the list
 can have a limit, `auto_compact_token_limit`. Argus writes the number there on the way back:
 
 - only where the list has none, and only when it is below 90% of the model's window, where Codex
@@ -686,7 +721,13 @@ can have a limit, `auto_compact_token_limit`. Argus writes the number there on t
 A list that Argus cannot read goes through byte for byte: one that is compressed, broken or larger
 than 8 MiB, and the other kind of list that an API key gets.
 
-**What counts in the end** (Codex 0.160.0):
+**When you change it.** Argus remembers which limit the Codex of each conversation has. When that is
+another one, the next answer in the conversation carries `x-models-etag: argus-<limit>` in place of the
+provider's own: Codex takes that as a new list, asks for it, and has the new limit from your next
+message on. Nothing else in the answer changes. That is done once, and up to three times when Codex does
+not ask for the list. A conversation that was open when Argus started is told once as well.
+
+**What counts in the end** (Codex 0.160.0 and 0.180.0):
 
 - `model_auto_compact_token_limit` in a settings file of Codex wins over the list. Argus reads your
   `config.toml`, `/etc/codex/config.toml` and the files a company manages, and the page says which of
@@ -698,10 +739,14 @@ than 8 MiB, and the other kind of list that an API key gets.
   `config.toml` before your account has it, gets no limit from Argus;
   `model_auto_compact_token_limit` in `~/.codex/config.toml` counts for it too. The status says so when a
   conversation of the last day used such a model.
-- A list that your company keeps itself (`model_catalog_url` of a provider) does not come through Argus,
-  so its models get no limit from Argus either. The line in `config.toml` counts for them as well.
-- A new limit counts from the next message you type after Codex has fetched the list again: when it
-  starts, or within five minutes while it runs.
+- A list that your company keeps itself (`model_catalog_url` of a provider) comes through Argus only when
+  that address is Argus's own. From anywhere else its models get no limit from Argus. The line in
+  `config.toml` counts for them as well.
+- Codex keeps the list for five minutes on the disk. A `codex exec` that starts within that time after a
+  change can still run with the limit from before. The next one has the new one.
+- The terminal app of Codex works through a server that it keeps in the background. When that one is
+  older than the connection to Argus, Codex 0.160.0 asks OpenAI itself for the list and never gets a
+  limit from Argus. `codex app-server daemon restart` starts it anew.
 - Codex 0.160.0 compares the limit with what the conversation has so far. Newer versions (seen in
   0.180.0) count the message that waits too, so the summary can come one message earlier.
 - With an API key Codex behind Argus does not fetch this list: it knows only the models that are built
@@ -734,7 +779,8 @@ The status says how it stands (`compaction`):
 
 `models` is the last list Codex asked for: per model its window, the limit the list itself had
 (`own`) and the one Codex got (`limit`). `asked_at` is when that was. Both are empty after a restart of
-Argus, and once Codex works with an API key.
+Argus, and once Codex works with an API key. (When it had a provider of your own before that, they stay
+until Argus restarts.)
 
 ## Code mode
 
@@ -840,14 +886,16 @@ A line is left alone:
   one folder only is not seen;
 - when the line itself gives a name to something else (`alias`, `eval`), or loads a file (`. ./env.sh`)
   that does so for the program, or that Argus cannot follow. Such a file is read, never run;
-- for `docker`, `kubectl`, `gh` and others that talk to a server or a daemon, unless Codex has full
-  access;
+- for `docker`, `kubectl`, `gh` and others that talk to a server or a daemon, where Codex may have to
+  ask you first: not with full access, nor in a session that began with `codex exec` and in its agents,
+  where nobody is asked. One that you began in the terminal counts as such also when `codex exec resume`
+  goes on with it;
 - for a command in a pipe, a loop, a substitution, a subshell or the background, or whose output
-  goes to a file;
+  goes to a file, and in a line with a here-document (`<<EOF`);
 - in a code-mode script that does anything with an output but print it;
 - with `ARGUS_RAW=1` in front, or in Codex's environment: `ARGUS_RAW=1 codex --no-daemon` is a
   session without the wrapper. `--no-daemon` belongs to it: without it the terminal app of Codex
-  0.160 works through a server in the background, which has the environment of the `codex` that
+  works through a server in the background, which has the environment of the `codex` that
   started it, for all later sessions too;
 - when Codex keeps no file of the session, since then nobody can tell the policy;
 - when `~/.zshenv` prints something: Codex then cannot read what the hook answers;
@@ -866,8 +914,8 @@ A line is left alone:
 | `rg`, `grep`, `git grep` | nothing changes for a direct call, where `search_cap` puts the files of your task first; in a script, or when Codex would cut the output, the matches are capped the same way |
 | `tree` | a space per level in place of the drawn branches; a very large one only to some depth |
 | `ps` | with its usual columns: the 25 busiest processes (or the first 25 when it was told how to sort them), and the names of the others |
-| `docker logs`, `kubectl logs`, `journalctl` | of more than 7 entries that differ only in time and numbers the first two, the last, and how many there were. An entry is a line with the indented ones below it, or a whole stack trace. A number with few different values, such as a status or an exit code, makes another kind of entry. Errors are alike only when they differ in nothing but the time they were written at |
-| `gh run view --log` | each job and step named once, without the times, and entries alike counted within each step |
+| `docker logs`, `kubectl logs`, `journalctl` | of more than 7 entries that differ only in time and numbers the first two, the last, and how many there were. An entry is a line with the indented ones below it, or a whole stack trace. A number with few different values, such as a status or an exit code, makes another kind of entry. Errors are alike only when they differ in nothing but the time they were written at. What is still more than Codex shows is cut like a long output (`long_output`): its start, its end, and what went wrong in between |
+| `gh run view --log` | each job and step named once, without the times, and entries alike counted within each step; what is still too much is cut as the logs above are |
 | JSON (`gh api`, `--json`, ...) | without the whitespace |
 | `cat` of a lock file | its packages, `name@version` |
 | `docker build`, `terraform plan`, `pre-commit` | without progress lines, when it went well |
@@ -892,6 +940,9 @@ line, so Codex sees that it is alive; sooner when Codex said that it looks soone
 A shortened output ends with a line like this:
 
     argus: commits as name, day and subject; [+N lines] is a message left out; 710 of 6607 tokens shown, whole output: /tmp/argus-501/3f2a9c1b04.txt
+
+Of an output over 16 MB Argus looks only at the beginning and the end. The line between the two says how
+much is left out, and that nobody searched that for errors.
 
 The file has the output byte for byte, of a very large one the first 64 MB, and then the line says so.
 It is in `/tmp/argus-<uid>`, or in `$TMPDIR` when the sandbox closes `/tmp`; only the user can open the
@@ -1007,7 +1058,7 @@ page. The file's settings are left as written until settings are saved from the 
 - **The Configuration entry column** of the fixed-prefix table carries advice for the
   groups Codex has a switch for (all sub-agent tools: `[agents] enabled = false`;
   `request_user_input`; an MCP server or the plugin that declares it). Keys were checked
-  against Codex 0.160.0 and may differ in other versions; a tool with no known switch has an
+  against Codex 0.160.0 and 0.180.0 and may differ in other versions; a tool with no known switch has an
   empty cell. Argus never writes the file.
 - **Task labels.** On the page, a mention link such as `[$name](path)` shows as `$name`.
   Image and audio label lines of an attachment are left out of the text the task and the
@@ -1426,7 +1477,8 @@ the pack's text while it is inserted, a hash of the client's items up to the mes
 pack was last inserted, and whether it was retired; and the text an enhanced request was sent with). After the daemon restarts, an item the ledger names is decided
 again with exactly those rules, whatever the settings say by then, and is not counted
 again; a pack is sent with its stored text. The result is the same unless what an item
-is built from changed in between (the file for a skeleton; for a pack of a ledger that
+is built from changed in between (the file for a skeleton, or the folder of the conversation;
+for a pack of a ledger that
 keeps no text, its files, the remembered facts, the indexed commit and
 `context_budget`); then that conversation pays one uncached turn. A ledger written by
 v0.0.2 still loads: its packs are built again without a size cap, as they were then, a
@@ -1437,8 +1489,12 @@ older keeps its packs opening with the message.
 
 If the body cannot be read, parsed or rewritten, for any reason, the original bytes are
 forwarded with the original headers. The response is relayed as it arrives; the proxy
-only reads out of the stream what was used and which reasoning was withheld. The one answer it
-changes is Codex's list of models (see "The compaction limit"). If the provider cannot be reached,
+only reads out of the stream what was used and which reasoning was withheld. It changes Codex's list
+of models and one header after a change of the limit (see "The compaction limit"). And while the
+provider says nothing for half a second, for example while the model thinks, it puts an empty comment
+(`:`) between two events of the stream, which readers of such a stream pass over: only by writing
+can Argus tell that Codex is gone. It then ends the request to the provider at once, so a request that
+you stop does not think on. If the provider cannot be reached,
 the client gets a 502 with a message that names the proxy. If the provider's answer breaks off, the
 client's breaks off at once too, so that Codex asks again and does not wait for the rest.
 
@@ -1585,28 +1641,56 @@ openai_base_url = "http://127.0.0.1:8787/v1"
 
 Remove the line to stop using the proxy.
 
-How this works with Codex 0.160 (from its source):
+How this works with Codex 0.160 to 0.180 (from its source, and tried):
 
 - Codex first tries a WebSocket to the provider. The proxy answers `426`, and Codex uses
   HTTP streaming for the rest of the session. A plain HTTP request is what the proxy can
-  read and rewrite.
+  read and rewrite. Codex's log then has a line such as `failed to connect to Responses WebSocket`, and
+  `codex doctor` calls the connection "degraded". Both are harmless here.
 - With a ChatGPT login Codex sends `chatgpt-account-id`; the proxy forwards those requests
   to `https://chatgpt.com/backend-api/codex`, and API-key requests to
   `https://api.openai.com/v1`. Credentials pass through and are never stored.
+- Some company workspaces of ChatGPT have an address of their own, for data that has to stay in one
+  region. Codex sends its requests there only when no other address is set, so not through Argus. If
+  your workspace is one of those, `ARGUS_UPSTREAM_CHATGPT=<address>` in the daemon's environment names it,
+  but a header that Codex would add (`x-openai-account-routing-override`) is still missing. Ask your IT
+  before you connect Codex there.
 - With a ChatGPT login Codex compresses request bodies with zstd; the proxy decodes them
   and forwards plain JSON.
 - If you set `HTTP_PROXY` or `ALL_PROXY` in your shell, add `127.0.0.1` to `NO_PROXY`, or
   Codex sends the local requests to that proxy.
 - Newer versions of Codex (seen in 0.180.0) let an automatic reviewer answer approval questions by
   default, but only when Codex talks to OpenAI directly. Through Argus, Codex asks you. To have the
-  reviewer here too, choose `/permissions` and then "Approve for me"; Codex keeps that as
-  `approvals_reviewer = "auto_review"` in `config.toml`. Argus never writes that setting.
+  reviewer here too, choose `/permissions` and then "Approve for me", which counts for that session, or
+  put `approvals_reviewer = "auto_review"` at the top of `~/.codex/config.toml` for all of them.
+  `codex exec` has nobody to ask, so it refuses what needs more rights: for one run,
+  `codex exec --approvals-reviewer auto-review` has the reviewer decide (in 0.160.0
+  `codex exec --approve-for-me`). Argus never writes that setting.
 - If the daemon is stopped while the line is set, Codex keeps retrying. Start the daemon or
   remove the line.
+- A session of Codex keeps the address it began with. After connecting or disconnecting, type `/new`
+  in one that is open, or quit it and go on with `codex resume`. A new terminal has the new address at
+  once, also when the server that the terminal app of Codex keeps in the background is older than the
+  change.
 
 Optional, for the graph tools:
 
     codex mcp add local_graph --url http://127.0.0.1:8787/mcp
+
+`/mcp` answers from the graph of the folder that the conversation which asks works in. Codex says with
+every call which conversation that is, so two that work in two projects at the same time each get
+the answers of their own. A call that names a file by its absolute path is about the project of that
+file. For a client that does not say who asks, it is the folder of the newest conversation.
+
+A conversation can also work in a folder that holds several projects. Then the answer is about the
+project that it last named a file of, or else about the one last worked in, and begins with a line that
+says which, and how to ask about another. A fact is kept for the first of these two only.
+
+Argus may also not know where a conversation works: its requests go to another provider, say, and it is
+in no git repository. Then the graph says that it has no answer, until the conversation names a file by
+its absolute path. With only one project in Argus, that one answers, and the line says so. The graph has
+no answer either in a folder that Argus does not index by itself (outside of a git repository, or with
+`auto_index` off).
 
 `/mcp?repo=<folder>` (percent-encoded) answers for that folder, or for the indexed folder
 that holds it. The issue board names the folder of its run this way. A checkout that is not
@@ -1614,7 +1698,8 @@ indexed yet is indexed then (with `auto_index` on) when it belongs to a project 
 or was made for an issue; any other folder is not. Until its graph is ready, a tool is
 answered from another checkout of the same project, and the answer says so; with no such
 graph it says that the folder is still being indexed. A graph of another project is never
-used, and a fact to remember always waits for the folder's own graph.
+used, and a fact to remember always waits for the folder's own graph. The list of the tools does
+not wait: Codex leaves out a server that has not named its tools one second after a turn began.
 
 An answer, or the source of a function, that the same conversation already got and that did
 not change is answered with one line that says so. This needs to know that the first answer
@@ -1657,7 +1742,11 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
 
 ## What is not verified
 
-- `argus wrap` is tested with the app server of Codex 0.160.0 (what the Codex desktop app runs
+- Argus is tested with Codex 0.160.0 and 0.180.0 and a stand-in for the model: the terminal app,
+  `codex exec`, Argus's chats and Board, agents, reviews and goals, and an update from one version to
+  the other. Nothing of it was run against OpenAI's models or in the Codex desktop app, and the versions
+  between are known from their source and release notes.
+- `argus wrap` is tested with the app server of Codex 0.160.0 and 0.180.0 (what the Codex desktop app runs
   underneath) against a stand-in for the model: approvals, sandboxes, rules, scripts and long
   runs. The desktop app's page for trusting a hook, and older versions of Codex, are not. What it
   saves on whole sessions is not measured.
@@ -1666,10 +1755,10 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
   Codex 0.160 sessions for the v0.0.1 behaviour. The several-command code-mode layout,
   the JSON exec lines, the place of the base instructions and the MCP tool names are
   built from Codex's source; they need a real Codex 0.160 capture.
-- The compaction limit is tried with Codex 0.160.0 and a stand-in for OpenAI: Codex compacts at the
-  limit that only Argus set, and at its own when `config.toml` has one. Whether OpenAI's real list
-  arrives in a form Argus can read is not tried; `compaction` says so when it does not. What the limit
-  saves is not measured.
+- The compaction limit is tried with Codex 0.160.0 and 0.180.0 and a stand-in for OpenAI: Codex compacts at the
+  limit that only Argus set, and at its own when `config.toml` has one. OpenAI's real list for a ChatGPT
+  sign-in arrives in a form Argus can read (seen in December 2026); `compaction` says so when it does not.
+  No real conversation was watched up to its limit. What the limit saves is not measured.
 - A reasoning level that is changed inside a conversation, and reasoning that the provider withheld,
   are read as OpenAI's documentation and the source of Codex 0.180.0 describe them, and tried with a
   stand-in only.

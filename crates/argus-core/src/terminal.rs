@@ -15,9 +15,15 @@ use std::time::{Duration, Instant};
 /// Names and values, as a child gets them.
 pub type Variables = Vec<(String, OsString)>;
 
-/// The last answer of the shell, and when it was asked. It takes a second or more.
-static KNOWN: Mutex<Option<(Instant, Option<Variables>)>> = Mutex::new(None);
+/// The last answer of the shell, and when that was.
+type Known = Option<(Instant, Option<Variables>)>;
+static KNOWN: Mutex<Known> = Mutex::new(None);
+/// Held while the shell is asked, which takes a second or more. Who only needs the last
+/// answer does not wait for it.
+static ASKS: Mutex<()> = Mutex::new(());
 const KEPT: Duration = Duration::from_secs(600);
+/// The same while a program is missing, which the user may just install.
+const KEPT_WHILE_MISSING: Duration = Duration::from_secs(60);
 
 /// Some start files take seconds.
 const LIMIT: Duration = Duration::from_secs(15);
@@ -37,30 +43,77 @@ const NOT_TAKEN: [&str; 7] = [
 /// Where a request to an `http` address goes instead.
 const PROXIES: [&str; 4] = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
 
-fn known() -> MutexGuard<'static, Option<(Instant, Option<Variables>)>> {
-    KNOWN.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What a new terminal of the user's has set. `None` when this process has it
 /// already, as a shell started it, or when the shell does not say.
 pub fn variables() -> Option<Variables> {
+    heard_within(KEPT)
+}
+
+fn heard_within(kept: Duration) -> Option<Variables> {
     if std::env::var_os("SHLVL").is_some() {
         return None;
     }
-    let mut known = known();
-    match &*known {
-        Some((at, all)) if at.elapsed() < KEPT => all.clone(),
-        _ => {
-            let shell = std::env::var_os("SHELL");
-            let all = shell.and_then(|shell| ask(Path::new(&shell), LIMIT));
-            known.insert((Instant::now(), all)).1.clone()
-        }
+    let shell = || ask(Path::new(&std::env::var_os("SHELL")?), LIMIT);
+    renewed(&KNOWN, &ASKS, kept, shell)
+}
+
+/// What is `known`, asked for again after a while, by one at a time. What was heard before still
+/// holds when the shell does not say it this time.
+fn renewed(
+    known: &Mutex<Known>,
+    asks: &Mutex<()>,
+    kept: Duration,
+    ask: impl FnOnce() -> Option<Variables>,
+) -> Option<Variables> {
+    let last = || {
+        let known = lock(known);
+        let (_, all) = known.as_ref().filter(|(at, _)| at.elapsed() < kept)?;
+        Some(all.clone())
+    };
+    if let Some(all) = last() {
+        return all;
     }
+    let _asks = lock(asks);
+    // Somebody else may have asked meanwhile.
+    if let Some(all) = last() {
+        return all;
+    }
+    let said = ask();
+    let mut known = lock(known);
+    let before = known.take().and_then(|(_, all)| all);
+    known.insert((Instant::now(), said.or(before))).1.clone()
+}
+
+fn path_in(all: Option<&Variables>) -> Option<OsString> {
+    all?.iter().find(|one| one.0 == "PATH").map(|one| one.1.clone())
+}
+
+/// The PATH of the user's terminal as it was last heard. The shell is asked only when nothing
+/// is known yet. `None` as for [`variables`].
+pub fn path() -> Option<OsString> {
+    let last = lock(&KNOWN).as_ref().map(|(_, all)| path_in(all.as_ref()));
+    last.unwrap_or_else(|| path_in(variables().as_ref()))
+}
+
+/// The same for a program that is not there: the shell is asked again soon.
+pub fn path_now() -> Option<OsString> {
+    path_in(heard_within(KEPT_WHILE_MISSING).as_ref())
 }
 
 /// Something was missing: the user may set it before the next try.
 pub fn forget() {
-    *known() = None;
+    // An answer that is on its way is from before.
+    let _asks = lock(&ASKS);
+    *lock(&KNOWN) = None;
+}
+
+/// Whether [`path`] answers at once.
+pub fn is_heard() -> bool {
+    std::env::var_os("SHLVL").is_some() || lock(&KNOWN).is_some()
 }
 
 /// Whether Codex failed because a variable is not set that its settings name.
@@ -127,6 +180,7 @@ fn ask(shell: &Path, limit: Duration) -> Option<Variables> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Barrier;
 
     /// A shell with `start` as its start files.
     fn shell(dir: &Path, start: &str) -> std::path::PathBuf {
@@ -150,6 +204,52 @@ mod tests {
         assert!(value("PATH").unwrap().starts_with("/opt/tools:"));
         assert_eq!(value("TWO").as_deref(), Some("a\nb=c"));
         assert_eq!((value("NAME"), value("PWD"), value("GIT_DIR")), (None, None, None));
+    }
+
+    #[test]
+    fn a_shell_that_does_not_answer_again_takes_nothing_back() {
+        let all = |value: &str| Some(vec![("PATH".to_string(), OsString::from(value))]);
+        let (known, asks) = (Mutex::new(None), Mutex::new(()));
+        let ago = |time: Duration, said| *lock(&known) = Some((Instant::now().checked_sub(time).unwrap(), said));
+        let again = |said: Option<Variables>| renewed(&known, &asks, KEPT, || said);
+        let unasked = |kept| renewed(&known, &asks, kept, || panic!("asked again at once"));
+        assert_eq!(again(None), None);
+        assert_eq!(unasked(KEPT), None);
+        ago(KEPT, None);
+        assert_eq!(again(all("/a")), all("/a"));
+        ago(KEPT, all("/a"));
+        assert_eq!(again(None), all("/a"));
+        assert_eq!(unasked(KEPT), all("/a"));
+        ago(KEPT, all("/a"));
+        assert_eq!(again(all("/b")), all("/b"));
+        // Sooner while a program is missing.
+        assert_eq!(unasked(KEPT_WHILE_MISSING), all("/b"));
+        ago(KEPT_WHILE_MISSING, all("/b"));
+        assert_eq!(unasked(KEPT), all("/b"));
+        assert_eq!(renewed(&known, &asks, KEPT_WHILE_MISSING, || all("/c")), all("/c"));
+    }
+
+    #[test]
+    fn who_needs_the_last_answer_does_not_wait_for_the_next() {
+        let all = |value: &str| Some(vec![("PATH".to_string(), OsString::from(value))]);
+        let old = Instant::now().checked_sub(KEPT).unwrap();
+        let (known, asks) = (Mutex::new(Some((old, all("/a")))), Mutex::new(()));
+        let (is_asked, goes_on) = (Barrier::new(2), Barrier::new(2));
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                renewed(&known, &asks, KEPT, || {
+                    is_asked.wait();
+                    goes_on.wait();
+                    all("/b")
+                })
+            });
+            is_asked.wait();
+            assert_eq!(path_in(lock(&known).as_ref().unwrap().1.as_ref()).unwrap(), "/a");
+            // One who asks as well gets the same answer.
+            let second = scope.spawn(|| renewed(&known, &asks, KEPT, || panic!("asked twice")));
+            goes_on.wait();
+            assert_eq!([first.join().unwrap(), second.join().unwrap()], [all("/b"), all("/b")]);
+        });
     }
 
     #[test]

@@ -118,9 +118,11 @@ pub fn current(listed: &[Thread], open: &[Thread], query: &ThreadsQuery) -> Vec<
 }
 
 /// A page that was asked for again, and the older ones behind it: those before the last of the new
-/// page. What is missing from the page although it is newer is gone, or in the archive.
-pub fn renewed(page: Vec<Thread>, before: &[Thread]) -> Vec<Thread> {
-    let oldest = page.last().map_or(i64::MAX, |t| t.updated_at);
+/// page. What is missing from the page although it is newer is gone, or in the archive. For a
+/// `search` that is not so: a chat found by its name stands on the first page, however old it is.
+pub fn renewed(page: Vec<Thread>, before: &[Thread], search: &str) -> Vec<Thread> {
+    let last = page.last().filter(|_| search.is_empty());
+    let oldest = last.map_or(i64::MAX, |t| t.updated_at);
     let older = before
         .iter()
         .filter(|t| t.updated_at < oldest && !page.iter().any(|p| p.id == t.id));
@@ -220,16 +222,23 @@ pub fn token_use(t: &ChatTokens) -> TokenUse {
 
 /// The tokens at which Codex summarizes this chat; `None` where it goes by the window alone. The
 /// limit of its project counts first, then the one of Codex's own settings, then the one that Argus
-/// gives its chats (`status.compaction`), and last what Codex's list has for the model.
+/// gives its chats (`status.compaction`), and last what Codex's list has for the model. Never later
+/// than at 90% of the model's window.
 pub fn compacts_at(status: Option<&Value>, chat: &Thread) -> Option<i64> {
     let compaction = status.and_then(|status| status.get("compaction"));
     let set = |key: &str| compaction?[key].as_i64();
-    let of_model = || {
+    let of_model = |key: &str| {
         let mut models = compaction?["models"].as_array()?.iter();
-        models.find(|m| m["id"].as_str() == Some(&chat.model))?["own"].as_i64()
+        models.find(|m| m["id"].as_str() == Some(&chat.model))?[key].as_i64()
     };
-    let limits = [chat.compact_limit, set("config_limit"), set("limit"), of_model()];
-    limits.into_iter().flatten().find(|limit| *limit > 0)
+    let limits = [chat.compact_limit, set("config_limit"), set("limit"), of_model("own")];
+    let limit = limits.into_iter().flatten().find(|limit| *limit > 0)?;
+    // The chat has the window that Codex goes by, also one set in its config: it calls 95% of it
+    // so. Before the first answer there is the one of the list.
+    let own = chat.tokens.as_ref().map(|tokens| tokens.window * 18 / 19);
+    let own = own.filter(|most| *most > 0);
+    let most = own.or_else(|| of_model("window").map(|window| window * 9 / 10));
+    Some(most.filter(|most| *most > 0).map_or(limit, |most| limit.min(most)))
 }
 
 /// How full a chat is, and what happens when it is.
@@ -300,8 +309,13 @@ pub fn argus_did(row: &SessionRow) -> Option<String> {
     })
 }
 
+/// Under a chat that another Codex has open.
+pub const ELSEWHERE: &str = "This chat is open in another Codex. Close it there, or go on in a copy. After its \
+                             terminal is closed, Codex keeps it for about a minute more.";
+
 /// What keeps Argus from helping, each with what to do about it: Codex's requests do not go through
-/// it, or its hook is not trusted yet. Codex skips such a hook without a word.
+/// it, or its hook is not trusted yet. Codex skips such a hook without a word. And what is to be
+/// known of a Codex that runs, such as an update that waits for the running work.
 pub fn obstacles(status: &ChatStatus) -> Vec<String> {
     let said = |text: &str, otherwise: &str| match text.trim() {
         "" => otherwise.to_string(),
@@ -316,10 +330,13 @@ pub fn obstacles(status: &ChatStatus) -> Vec<String> {
     let untrusted = (status.wrap.state == "untrusted").then(|| {
         said(
             &status.wrap.text,
-            "Command output is not shortened yet: open codex in a terminal, type /hooks and approve the hook of Argus.",
+            "Command output is not shortened yet: start codex in a terminal, type /hooks and trust the hook of Argus.",
         )
     });
-    around.into_iter().chain(untrusted).collect()
+    // While it is not ready, the note says why, and stands at the message box.
+    let codex = &status.codex;
+    let note = (codex.ready && !codex.note.trim().is_empty()).then(|| said(&codex.note, ""));
+    around.into_iter().chain(untrusted).chain(note).collect()
 }
 
 /// How many steps of a plan are done, and that in words with the step Codex is at.
@@ -474,11 +491,12 @@ mod tests {
         ];
         // "c" was written in, "b" went to the archive.
         let page = vec![chat("c", "idle", 10), chat("a", "idle", 9)];
-        assert_eq!(ids(&renewed(page, &before)), ["c", "a", "b", "d"]);
+        assert_eq!(ids(&renewed(page, &before, "")), ["c", "a", "b", "d"]);
         let page = vec![chat("c", "idle", 10), chat("a", "idle", 7)];
-        assert_eq!(ids(&renewed(page, &before)), ["c", "a", "d"]);
+        assert_eq!(ids(&renewed(page.clone(), &before, "")), ["c", "a", "d"]);
+        assert_eq!(ids(&renewed(page, &before, "word")), ["c", "a", "b", "d"]);
         assert!(
-            renewed(Vec::new(), &before).len() == before.len(),
+            renewed(Vec::new(), &before, "").len() == before.len(),
             "nothing new says nothing"
         );
     }
@@ -589,6 +607,37 @@ mod tests {
             Some(90_000)
         );
         assert_eq!(at(json!({"state": "off", "limit": 0, "models": []}), None), None);
+        let models = json!([{"id": "gpt-6-luna", "window": 272_000, "own": null}]);
+        let high = json!({"state": "argus", "limit": 250_000, "models": models});
+        assert_eq!(at(high.clone(), None), Some(244_800), "90% of the window");
+        // With an API key Argus sees no list. Then the chat itself says it, once it has an answer.
+        let unlisted = |window: i64| {
+            let chat = Thread {
+                model: "gpt-6.2-sol".into(),
+                tokens: Some(ChatTokens {
+                    window,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            compacts_at(Some(&json!({ "compaction": high })), &chat)
+        };
+        assert_eq!((unlisted(258_400), unlisted(0)), (Some(244_800), Some(250_000)));
+        // `model_context_window` in Codex's config makes it another one than the list has.
+        let widened = |window: i64, limit: i64| {
+            let chat = Thread {
+                model: "gpt-6-luna".into(),
+                tokens: Some(ChatTokens {
+                    window,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let config = json!({"state": "config", "config_limit": limit, "models": models});
+            compacts_at(Some(&json!({ "compaction": config })), &chat)
+        };
+        assert_eq!(widened(828_400, 600_000), Some(600_000));
+        assert_eq!(widened(190_000, 250_000), Some(180_000));
         assert_eq!(
             compacts_at(Some(&json!({})), &Thread::default()),
             None,
@@ -644,6 +693,9 @@ mod tests {
         assert!(around.contains("without Argus") && untrusted.contains("/hooks"));
         let said = status(json!({"wrap": {"state": "untrusted", "text": "Type `/hooks` in `codex`."}}));
         assert_eq!(obstacles(&said), ["Type /hooks in codex."]);
+        let codex = |ready: bool| json!({"through": true, "codex": {"ready": ready, "note": "Codex was updated."}});
+        assert_eq!(obstacles(&status(codex(true))), ["Codex was updated."]);
+        assert!(obstacles(&status(codex(false))).is_empty());
     }
 
     #[test]

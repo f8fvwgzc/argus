@@ -182,6 +182,8 @@ pub struct SessionRequest {
     /// Without `argus wrap`: `ARGUS_RAW=1` in the agent's environment, where
     /// Argus's hook looks for it.
     pub raw: bool,
+    /// The agent's own settings have a model answer its approval requests.
+    pub model_reviews: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -199,6 +201,10 @@ pub trait SessionRunner {
     /// True when the runner can take [`SessionRequest::approve_for_me`]. None
     /// can by default.
     fn approve_for_me_available(&self) -> bool {
+        false
+    }
+    /// What [`SessionRequest::model_reviews`] is for its sessions.
+    fn model_reviews(&self) -> bool {
         false
     }
 }
@@ -224,6 +230,8 @@ pub fn help_lists_approve_for_me(help: &str) -> bool {
 /// `codex exec --json`, with the prompt on stdin.
 pub struct CodexRunner {
     pub bin: String,
+    /// See [`SessionRequest::model_reviews`].
+    pub model_reviews: bool,
     /// What `codex exec --help` said about `--approve-for-me`, asked once.
     approve_for_me: OnceLock<bool>,
 }
@@ -232,6 +240,7 @@ impl CodexRunner {
     pub fn new(bin: impl Into<String>) -> CodexRunner {
         CodexRunner {
             bin: bin.into(),
+            model_reviews: false,
             approve_for_me: OnceLock::new(),
         }
     }
@@ -319,8 +328,15 @@ pub fn codex_args(request: &SessionRequest) -> Vec<String> {
     }
     if request.approve_for_me {
         args.push("--approve-for-me".to_string());
-    } else if let Some(s) = &request.sandbox {
-        args.extend(["-s".to_string(), s.clone()]);
+    } else {
+        if let Some(s) = &request.sandbox {
+            args.extend(["-s".to_string(), s.clone()]);
+        }
+        // Nobody is there to answer a question, unless a model does. Since 0.174 Codex has to
+        // be told, else the model hears only that its request failed.
+        if !request.model_reviews {
+            args.extend(["-c".to_string(), "approval_policy=\"never\"".to_string()]);
+        }
     }
     args.push("-".to_string());
     args
@@ -335,6 +351,10 @@ impl SessionRunner for CodexRunner {
         *self
             .approve_for_me
             .get_or_init(|| codex_has_approve_for_me(&self.bin, HELP_TIMEOUT))
+    }
+
+    fn model_reviews(&self) -> bool {
+        self.model_reviews
     }
 
     fn run(&self, request: &SessionRequest) -> Result<SessionResult> {
@@ -529,6 +549,7 @@ pub fn run_task(
             sandbox: sandbox.clone(),
             approve_for_me,
             raw: false,
+            model_reviews: runner.model_reviews(),
         };
         let result = runner.run(&request)?;
         let mut parsed = parse_codex_jsonl(&result.events);

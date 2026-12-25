@@ -32,6 +32,8 @@ pub(crate) enum Event {
     Failed(String),
     /// An error on the way; the CLI may try again.
     Error(String),
+    /// Something the developer should know that is no reason for a failure.
+    Warned(String),
 }
 
 /// An id that can go back on the command line.

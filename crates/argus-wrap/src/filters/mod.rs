@@ -188,9 +188,16 @@ fn by_family(family: &Family, words: &[String], text: &str, before: usize, ended
         Family::Paths => listing::paths(clean),
         Family::Tree => listing::tree(clean),
         Family::Processes { sorted } => listing::processes(clean, *sorted),
-        Family::Logs => logs::similar(clean),
-        Family::RunLog => logs::run_log(clean),
-        Family::Json => minify_json(text).map(|t| Short::new(t, "JSON without the spaces between its parts")),
+        Family::Logs => log(logs::similar(clean), words, text),
+        Family::RunLog => log(logs::run_log(clean), words, text),
+        Family::Json => minify_json(text).map(|t| {
+            let more = if fits(&t, CODEX_CUT) {
+                ""
+            } else {
+                ", still longer than Codex shows"
+            };
+            Short::new(t, format!("JSON without the spaces between its parts{more}"))
+        }),
         Family::Lockfile(path) => {
             let summary = lockfile_summary(path, text)?;
             // Its first line says what the list is; the closing line says it too.
@@ -240,6 +247,19 @@ fn unread(family: &Family, words: &[String], whole: &str, ended: Ended) -> Optio
     };
     let (text, what) = long::shorten(whole, Some(said)).or_else(any)?;
     Some(Short::new(text, what))
+}
+
+/// A log with few entries alike, as when each has an id of its own, is still long after they were
+/// counted. Codex would cut its middle out, whatever is said there: it is cut as the proxy cuts a
+/// long output, which keeps what went wrong. The lines left out are named by their numbers in `whole`.
+fn log(counted: Option<Short>, words: &[String], whole: &str) -> Option<Short> {
+    if fits(counted.as_ref().map_or(whole, |short| &short.text), CODEX_CUT) {
+        return counted;
+    }
+    let said = long::Words::of_command(&crate::family::line(words));
+    // It is known to be a log, also when its lines have neither a time nor a level.
+    let cut = long::shorten(whole, Some(said)).or_else(|| long::shorten(whole, None));
+    cut.map(|(text, what)| Short::new(text, what)).or(counted)
 }
 
 /// What a run that failed says of its failures, in about half of what Codex would show.
@@ -601,6 +621,64 @@ mod tests {
         let run = format!("============================= test session starts ==============================\ncollected 700 items\n\n{passed}\n============================= 700 passed in 9.87s ==============================\n");
         let short = shortened("make check", &run, 0).unwrap();
         assert_eq!(short.what, "the result, without the progress");
+    }
+
+    #[test]
+    fn a_long_log_with_an_id_in_every_line_keeps_its_errors() {
+        // An id of letters and digits is no number that varies: no two lines are alike.
+        let id = |n: usize| format!("{:x}", n * 7_919 + 0xabcde);
+        let error = "ERROR worker-3 cannot reach the payment service: connection refused (attempt 4)";
+        let line = |n: usize| match n {
+            1_500 => error.to_string(),
+            _ => format!(
+                "INFO  worker-{} handled job {} of customer {}",
+                n % 7,
+                id(n),
+                id(n * 31)
+            ),
+        };
+        let time = |n: usize| format!("2026-12-25T09:{:02}:{:02}Z ", n / 60 % 60, n % 60);
+        let logged = |n: usize| format!("{}{}\n", time(n), line(n));
+        let plain = |n: usize| format!("{}\n", line(n));
+        let of_a_run = |n: usize| {
+            format!(
+                "test\tRun make check\t{}{}\n",
+                time(n).replace("Z ", ".1234567Z "),
+                line(n)
+            )
+        };
+        let kinds: [(&str, &dyn Fn(usize) -> String); 4] = [
+            ("docker logs web", &logged),
+            ("kubectl logs web-0", &plain),
+            ("journalctl -u web", &logged),
+            ("gh run view 12 --log", &of_a_run),
+        ];
+        for (command, line) in kinds {
+            let text: String = (0..3_000).map(line).collect();
+            assert!(count(&text) > CODEX_CUT);
+            let short = shortened(command, &text, 0).unwrap();
+            assert!(short.text.contains(error), "{command}: {}", short.text);
+            assert!(
+                short.text.starts_with(&line(0)) && short.text.ends_with(&line(2_999)),
+                "{command}"
+            );
+            assert!(
+                short.text.contains("argus: lines ") && count(&short.text) < 2_700,
+                "{command}"
+            );
+            assert!(closed(&short, count(&text), Some("/tmp/argus-501/3f2a9c1b04.txt")).is_some());
+        }
+        // What Codex shows whole is left to the proxy.
+        let few: String = (0..200).map(logged).collect();
+        assert_eq!(shortened("docker logs web", &few, 0), None);
+        // Of entries that are alike some are shown, and the others counted.
+        let alike: String = (0..3_000)
+            .map(|n| format!("{}GET /orders/{n} 200\n", time(n)))
+            .collect();
+        assert!(shortened("docker logs web", &alike, 0)
+            .unwrap()
+            .what
+            .contains("repeat others"));
     }
 
     #[test]

@@ -264,7 +264,7 @@ pub fn blocks(events: &[TraceEvent]) -> Vec<Block> {
                 text: "The context was compacted here.".into(),
                 tone: Tone::Dim,
             },
-            "turn_end" => Block::Note {
+            "turn_end" | "note" => Block::Note {
                 id,
                 text: event.title.clone().into(),
                 tone: Tone::Dim,
@@ -473,6 +473,20 @@ mod tests {
         for typed in ["And then?", "See this.\n\nMessage from the developer:\n\nhello"] {
             assert_eq!(own_words(typed), typed);
         }
+    }
+
+    #[test]
+    fn a_note_of_argus_stands_between_the_messages() {
+        let events = [
+            event(0, "assistant", "Done."),
+            event(1, "note", "An earlier message was edited."),
+            event(2, "user", "fix it otherwise"),
+        ];
+        let blocks = blocks(&events);
+        let [Block::Text { .. }, Block::Note { id: 1, text, .. }, Block::User { .. }] = &blocks[..] else {
+            panic!("{blocks:?}");
+        };
+        assert_eq!(text.as_ref(), "An earlier message was edited.");
     }
 
     #[test]

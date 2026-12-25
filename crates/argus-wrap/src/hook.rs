@@ -198,9 +198,13 @@ pub fn answer(input: &str, exe: &str, places: &Places, managed: &dyn Fn() -> Vec
     folders.extend(told.folder.as_deref());
     let version = began["cli_version"].as_str();
     shells.ask(places, &noted, &call.turn_id, &folders, version, names_shell)?;
+    // Nobody is asked in a session that began with `codex exec`, nor in an agent of one. Codex
+    // 0.180 no longer says so in the mode, as 0.160 did.
+    let is_agent = began["source"]["subagent"].is_object();
+    let is_exec = began["source"] == "exec" || is_agent && began["originator"] == "codex_exec";
     let conditions = Conditions {
         rules: &rules,
-        network: call.permission_mode == FULL_ACCESS,
+        network: call.permission_mode == FULL_ACCESS || is_exec,
         is_program: &|name| shells.is_program(name),
     };
     let wrapped = line.wrapped(exe, &told.options, &conditions)?;
@@ -703,6 +707,30 @@ mod tests {
             let home = Home::new(vec![turn(json!("on-request")), call("c1", more.clone())]);
             assert_eq!(home.ask("c1", "ls -la"), None, "{more}");
             assert_eq!(home.ask_as(FULL_ACCESS, "c1", "ls -la"), None, "{more}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_may_have_to_be_allowed_is_wrapped_where_nobody_can_be_asked() {
+        let ask = |mode: &str, source: Value, by: &str| {
+            let meta = json!({"cwd": "/", "source": source, "originator": by});
+            let records = vec![
+                json!({"timestamp": "t", "type": "session_meta", "payload": meta}),
+                turn(json!("on-request")),
+                call("c1", json!({"cmd": "docker logs web"})),
+            ];
+            Home::new(records).ask_as(mode, "c1", "docker logs web")
+        };
+        let agent = json!({"subagent": {"thread_spawn": {"depth": 1}}});
+        for source in [json!("cli"), json!("vscode"), agent.clone(), Value::Null] {
+            assert_eq!(ask("default", source.clone(), "argus"), None, "{source}");
+            assert!(ask(FULL_ACCESS, source, "argus").is_some());
+        }
+        for source in [json!("exec"), agent] {
+            assert_eq!(
+                ask("default", source, "codex_exec").as_deref(),
+                Some("/home/me/.local/bin/argus wrap docker logs web")
+            );
         }
     }
 

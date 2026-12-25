@@ -11,7 +11,7 @@ use crate::talk::Ran;
 use crate::{ask, end_of, follow, lock, project, Board, Brief, BriefAsk, Call, Host};
 use anyhow::{bail, Result};
 use argus_projects::{checkout, ProjectInfo};
-use argus_providers::{ApiAsk, ProviderId};
+use argus_providers::{ApiAsk, ProviderId, Use};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,6 +19,17 @@ use std::time::{Duration, Instant};
 
 /// How long a run waits for the first index of its project.
 const INDEX_WAIT: Duration = Duration::from_secs(15);
+
+/// Since this version of Codex a thread that goes on keeps the model and the level it had
+/// last. Before, it went by Codex's settings of now.
+const KEEPS_MODEL: (u64, u64) = (0, 178);
+/// Since this version a run leaves the settings of a project out until somebody trusts the
+/// project. Before, Codex did so by itself with a new thread that may write.
+const WAITS_FOR_TRUST: (u64, u64) = (0, 169);
+/// The note to a run whose project has settings that do not count.
+const LEFT_OUT: &str = "This project has settings of its own for Codex (.codex/config.toml). They do not count \
+here until you trust the project: Codex asks when you start `codex` in its folder, and so does a new chat that \
+may change files.";
 
 /// The words of a button that was clicked without a message.
 fn words(mode: Mode) -> &'static str {
@@ -101,6 +112,19 @@ fn thread_brief(
         brief.text = None;
     }
     Ok(Some(brief))
+}
+
+/// Codex's own setting for a thread that goes on, where Codex would keep what the thread had:
+/// into `pick` what its settings name now, a model, which brings their level with it, or only
+/// a level, which brings their model. Whether that is enough: where they name neither and
+/// somebody did for the last run, only a new thread has what Codex takes by itself.
+fn own_setting(pick: &mut Use, own: (Option<String>, Option<String>), was_named: bool) -> bool {
+    match own {
+        (Some(model), _) => pick.model = model,
+        (None, Some(effort)) => pick.effort = effort,
+        (None, None) => return !was_named,
+    }
+    true
 }
 
 fn check_length(prompt: &str) -> Result<()> {
@@ -199,9 +223,25 @@ impl Board {
         asked: Question,
         mut task: Task,
     ) -> Result<()> {
-        let pick = task.ran.pick.clone();
+        // What the Board shows stays in `task`, and what the CLI is told is this one.
+        let mut pick = task.ran.pick.clone();
         let cli = host.providers().cli(pick.provider)?;
-        let thread = asked.issue.threads.get(&pick.provider).cloned().unwrap_or_default();
+        let mut thread = asked.issue.threads.get(&pick.provider).cloned().unwrap_or_default();
+        let codex = pick.provider == ProviderId::Codex;
+        let version = codex.then(|| host.providers().version(pick.provider)).flatten();
+        let mut named = pick.is_named();
+        if codex && !named {
+            let home = host.codex_home();
+            let trusted = argus_projects::trusts(&home, &task.dir) == Some(true);
+            let own = argus_projects::own_model(&home, trusted.then_some(&*task.dir));
+            named = own.0.is_some() || own.1.is_some();
+            if thread.id.is_some() && version.is_none_or(|version| version >= KEEPS_MODEL) {
+                let was_named = thread.named.unwrap_or_else(|| task.talk.chose(pick.provider));
+                if !own_setting(&mut pick, own, was_named) {
+                    thread = Default::default();
+                }
+            }
+        }
         // What the thread has it is not told again.
         let brief = thread_brief(&**host, &slot, project, &asked, thread.told.as_ref())?;
         let reads = thread.told.is_some();
@@ -216,15 +256,14 @@ impl Board {
         check_length(&prompt.text)?;
         // Last, as it is the only step before the start that changes anything.
         task.dir = self.place(&**host, &slot, project, asked.issue, task.mode)?;
-        let codex = pick.provider == ProviderId::Codex;
         let mut tells = !codex || !host.codex_starts_graph_tools();
         let mut options = Vec::new();
         if codex {
             options = host.codex_options();
-            // Codex goes by the settings of a project that it trusts. When nobody has decided,
-            // 0.160 does so by itself with a new thread that may write.
+            // Codex goes by the settings of a project that it trusts.
             let trusts = argus_projects::trusts(&host.codex_home(), &task.dir);
-            let counts = trusts.unwrap_or(task.mode == Mode::Work && thread.id.is_none());
+            let waits = version.is_none_or(|version| version >= WAITS_FOR_TRUST);
+            let counts = trusts.unwrap_or(!waits && task.mode == Mode::Work && thread.id.is_none());
             tells &= !(counts && argus_projects::project_starts_graph_tools(&task.dir));
             if counts && argus_projects::compact_limit(&task.dir).is_some() {
                 options.retain(|(key, _)| key != argus_projects::COMPACT_LIMIT);
@@ -234,11 +273,15 @@ impl Board {
             if !host.codex_model_reviews() && !(counts && argus_projects::model_reviews(&task.dir)) {
                 options.push(("approval_policy".to_string(), json!("never")));
             }
-            task.note = host.codex_elsewhere();
+            let left_out = trusts.is_none() && waits && argus_projects::has_own_settings(&task.dir);
+            let left_out = left_out.then(|| LEFT_OUT.to_string());
+            task.note = host.codex_elsewhere().or(left_out);
         }
         let start = Start {
             cli,
+            version,
             pick,
+            named,
             mode: task.mode,
             dir: task.dir.clone(),
             project: project.root.clone(),

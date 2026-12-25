@@ -9,6 +9,7 @@
 
 use crate::util::{cut, cut_middle, first_line, iso_ms, one_line, tail};
 use anyhow::{Context, Result};
+use argus_core::command_line::Own;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -135,6 +136,15 @@ impl Tokens {
         self.input.saturating_add(self.output)
     }
 
+    fn and(self, other: Tokens) -> Tokens {
+        Tokens {
+            input: self.input.saturating_add(other.input),
+            cached: self.cached.saturating_add(other.cached),
+            output: self.output.saturating_add(other.output),
+            reasoning: self.reasoning.saturating_add(other.reasoning),
+        }
+    }
+
     pub(crate) fn json(&self) -> Value {
         json!({ "input": self.input, "cached": self.cached, "output": self.output, "reasoning": self.reasoning, "total": self.total() })
     }
@@ -185,6 +195,12 @@ pub(crate) fn command_text(command: &Value) -> String {
     }
 }
 
+/// The command as the model wrote it, without the wrapper that Argus's hook puts in front.
+fn plain(command: &str) -> String {
+    static OWN: OnceLock<Own> = OnceLock::new();
+    OWN.get_or_init(Own::of_this_program).line(command)
+}
+
 /// A duration as Codex writes it: `{"secs": 1, "nanos": 5}`, seconds, or `"1.5s"`.
 fn duration_ms(v: Option<&Value>) -> Option<i64> {
     match v? {
@@ -230,7 +246,18 @@ pub(crate) struct Summary {
     pub end: End,
     /// Unix seconds of the last finished turn.
     pub ended_at: i64,
-    pub tokens: Tokens,
+    /// Codex's own count of the thread. Of a file that goes on from another one it has
+    /// what was used before, see [`Summary::tokens`].
+    pub thread_tokens: Tokens,
+    /// The sum of the requests written in this file.
+    pub own_tokens: Tokens,
+    /// What was used in the thread's files before this one.
+    pub earlier_tokens: Tokens,
+    /// It goes on from another file: the one of the conversation it is a copy of, or the one
+    /// before an edit of an earlier message.
+    pub goes_on: bool,
+    /// See [`argus_usage::has_usage_records`].
+    pub has_records: bool,
     pub last_total: Option<i64>,
     pub context_window: Option<i64>,
     pub first_request: Option<String>,
@@ -249,12 +276,45 @@ impl Summary {
         Some(((used as f64 / window as f64) * 1000.0).round().clamp(0.0, 1000.0) / 1000.0)
     }
 
+    /// What the session used itself.
+    pub(crate) fn tokens(&self) -> Tokens {
+        let here = match self.goes_on && (self.has_records || self.own_tokens.total() > 0) {
+            true => self.own_tokens,
+            false => self.thread_tokens,
+        };
+        here.and(self.earlier_tokens)
+    }
+
     fn tokens_seen(&mut self, usage: &Value) {
         if let Some(t) = Tokens::of(usage) {
-            if t.total() >= self.tokens.total() {
-                self.tokens = t;
+            if t.total() >= self.thread_tokens.total() {
+                self.thread_tokens = t;
             }
         }
+    }
+
+    /// Add what an earlier file of the same thread holds: all of it was done and paid for,
+    /// also what the model no longer knows since the edit.
+    pub(crate) fn add_earlier(&mut self, earlier: &Summary) {
+        self.earlier_tokens = self.earlier_tokens.and(earlier.tokens());
+        self.turns += earlier.turns;
+        self.files.extend(earlier.files.iter().cloned());
+        self.commits += earlier.commits;
+        self.commit_shas.extend(earlier.commit_shas.iter().cloned());
+        // How it began.
+        self.created_at = earlier.created_at;
+        self.first_request = earlier.first_request.clone().or(self.first_request.take());
+        self.git_sha = earlier.git_sha.clone().or(self.git_sha.take());
+        // How it stands, when nothing was asked since the edit.
+        if self.model.is_empty() {
+            self.model = earlier.model.clone();
+            self.effort = earlier.effort.clone();
+        }
+        if self.end == End::None && !self.turn_open {
+            (self.end, self.ended_at) = (earlier.end, earlier.ended_at);
+        }
+        self.last_total = self.last_total.or(earlier.last_total);
+        self.context_window = self.context_window.or(earlier.context_window);
     }
 
     fn command_done(&mut self, command: &Value, exit_code: Option<i64>, output: &str) {
@@ -329,6 +389,8 @@ impl Lines for Summary {
                 // A chat of `/side`, next to the one it came from: Codex's own lists have none of them.
                 let beside = p["attached_thread"] == true || s(p, "thread_source") == "tui_side_chat";
                 self.background = argus_usage::background_session(p).or(beside.then(|| "side chat".to_string()));
+                self.goes_on = !p["history_base"].is_null() || opt_s(p, "forked_from_id").is_some();
+                self.has_records = argus_usage::has_usage_records(p);
                 self.parent_id = opt_s(p, "parent_thread_id")
                     .or_else(|| opt_s(p, "forked_from_id"))
                     .or_else(|| {
@@ -356,7 +418,13 @@ impl Lines for Summary {
                     self.effort = Some(e);
                 }
             }
-            "token_usage_record" => self.tokens_seen(&p["thread_token_usage"]),
+            "token_usage_record" => {
+                self.tokens_seen(&p["thread_token_usage"]);
+                // A copy can hold the lines of the other conversation too.
+                if let Some(used) = Tokens::of(&p["usage"]).filter(|_| [&self.id, ""].contains(&s(p, "thread_id"))) {
+                    self.own_tokens = self.own_tokens.and(used);
+                }
+            }
             "event_msg" => match s(p, "type") {
                 "task_started" => {
                     self.turns += 1;
@@ -497,6 +565,9 @@ fn exit_and_duration(text: &str) -> (Option<i64>, Option<i64>, String) {
     (exit, dur, text.to_string())
 }
 
+/// Between what was done before an edit and what was done after it.
+const EDITED: &str = "An earlier message was edited. Codex went on from there and no longer knows what came after it.";
+
 /// Shell tools whose calls are drawn as commands while they run.
 const SHELL_TOOLS: [&str; 6] = [
     "exec_command",
@@ -553,9 +624,17 @@ pub(crate) struct Trace {
     open: HashMap<String, usize>,
     /// A command closed by its tool output before its item arrived.
     closed_unfilled: Option<usize>,
+    /// The lines that come next are of another file.
+    edited: bool,
 }
 
 impl Trace {
+    /// What comes next is of the file that Codex began when an earlier message was edited.
+    pub(crate) fn next_file(&mut self) {
+        self.close_open();
+        self.edited = true;
+    }
+
     fn push(&mut self, kind: &'static str, at: i64, title: String) -> usize {
         self.events.push(Event {
             kind,
@@ -587,7 +666,7 @@ impl Trace {
         let title = if title.trim().is_empty() {
             "command".to_string()
         } else {
-            first_line(&title, TITLE_CHARS)
+            first_line(&plain(&title), TITLE_CHARS)
         };
         let i = self.push("exec", at, title);
         self.events[i].running = true;
@@ -634,7 +713,7 @@ impl Trace {
         let line = self.line;
         let e = &mut self.events[i];
         if !title.trim().is_empty() {
-            e.title = first_line(&title, TITLE_CHARS);
+            e.title = first_line(&plain(&title), TITLE_CHARS);
         }
         e.detail = (!output.trim().is_empty()).then(|| tail(output.trim_end(), DETAIL_CHARS));
         e.exit_code = exit;
@@ -956,6 +1035,10 @@ impl Lines for Trace {
         let at = v.get("timestamp").and_then(Value::as_str).and_then(iso_ms).unwrap_or(0);
         let p = &v["payload"];
         match s(v, "type") {
+            "session_meta" if self.edited => {
+                self.edited = false;
+                self.push("note", at, EDITED.to_string());
+            }
             "session_meta" if self.cwd.is_empty() => self.cwd = s(p, "cwd").to_string(),
             "compacted" if self.events.last().is_none_or(|e| e.kind != "compaction") => {
                 self.push("compaction", at, "Context compacted".to_string());
@@ -995,6 +1078,69 @@ mod tests {
             "1a2b3c4"
         );
         assert_eq!(duration_ms(Some(&json!({"secs": 2, "nanos": 500_000_000}))), Some(2500));
+    }
+
+    #[test]
+    fn a_command_is_shown_without_the_wrapper() {
+        let argus = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let wrapped = format!("{} wrap git status", argus.display());
+        assert_eq!(plain(&wrapped), "git status");
+        let mut t = Trace::default();
+        let done = json!({ "type": "event_msg", "payload": { "type": "item_completed", "item": {
+            "type": "CommandExecution", "command": ["/bin/zsh", "-lc", wrapped], "exit_code": 0 } } });
+        lines(&mut t, &done.to_string());
+        assert_eq!(t.events[0].title, "git status");
+        assert_eq!(
+            plain("argus wrap git status"),
+            "argus wrap git status",
+            "another program"
+        );
+    }
+
+    #[test]
+    fn a_copy_counts_what_it_used_itself() {
+        let meta = |more: Value| {
+            let mut payload = json!({ "id": "copy", "cwd": "/r" });
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            json!({ "type": "session_meta", "payload": payload }).to_string()
+        };
+        let record = |thread: &str, used: i64, total: i64| {
+            json!({ "type": "token_usage_record", "payload": { "thread_id": thread,
+                "usage": { "input_tokens": used, "output_tokens": 1 },
+                "thread_token_usage": { "input_tokens": total, "output_tokens": 9 } } })
+            .to_string()
+        };
+        let used = |first: String| {
+            let mut s = Summary::default();
+            let text = [
+                first,
+                record("origin", 50, 50),
+                record("copy", 60, 110),
+                record("copy", 70, 180),
+            ];
+            lines(&mut s, &text.join("\n"));
+            (s.tokens().input, s.tokens().output)
+        };
+        assert_eq!(used(meta(json!({ "forked_from_id": "origin" }))), (130, 2));
+        assert_eq!(
+            used(meta(json!({ "history_base": { "thread_id": "origin" } }))),
+            (130, 2)
+        );
+        assert_eq!(used(meta(json!({}))), (180, 9), "Codex's own count");
+
+        // Its only request was refused, and Codex wrote the other's total once more.
+        let refused = |version: &str| {
+            let mut s = Summary::default();
+            let first = meta(json!({ "cli_version": version, "forked_from_id": "origin", "history_base": {} }));
+            let total = json!({ "total_token_usage": { "input_tokens": 50, "output_tokens": 9 } });
+            let count = json!({ "type": "event_msg", "payload": { "type": "token_count", "info": total } });
+            lines(&mut s, &format!("{first}\n{count}"));
+            s.tokens().total()
+        };
+        assert_eq!((refused("0.180.0"), refused("0.150.0")), (0, 59));
     }
 
     #[test]
@@ -1039,7 +1185,7 @@ mod tests {
         assert_eq!(s.first_request.as_deref(), Some("Fix the login form"));
         assert_eq!(s.repo_url.as_deref(), Some("https://github.com/o/r"));
         assert_eq!((s.turns, s.turn_open, s.end), (1, false, End::Done));
-        assert_eq!(s.tokens.total(), 110);
+        assert_eq!(s.tokens().total(), 110);
         assert_eq!(s.context_fill(), Some(0.25));
         assert_eq!((s.commits, s.commit_shas.clone()), (1, vec!["1234abc".to_string()]));
         assert_eq!(s.ended_at, 1_767_225_605);

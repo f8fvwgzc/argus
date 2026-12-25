@@ -45,7 +45,12 @@ off and on, and a share of conversations can be held out: they go out without Ar
 outputs, packs and notes. "Does Argus save?" on the page says what your own conversations prove
 so far, with the range the answer may lie in, or that they do not prove anything yet.
 
-What 0.5.0 adds (every version is in [CHANGELOG.md](CHANGELOG.md)):
+0.5.1 was tried out with Codex 0.180.0, the newest version, and repairs what that showed. The most important:
+an agent keeps to what its chat may do now, what you type goes out as you typed it, a question is not
+turned into an order, and the graph answers from the project that asks. All of it, and every other
+version, is in [CHANGELOG.md](CHANGELOG.md).
+
+What 0.5.0 added:
 
 - **Chats with Codex in Argus.app.** Give Codex work, see its commands and its edits, say yes or no
   when it asks, send a message into work under way, stop it, go on another day, then commit, push
@@ -302,12 +307,16 @@ openai_base_url = "http://127.0.0.1:8787/v1"
 ```
 
 The chats in Argus.app, the CLI and Codex's own app all read this file, and both your ChatGPT
-login and an API key keep working. Remove the line to stop.
+login and an API key keep working. Remove the line to stop. A session of Codex that is open keeps the
+address it began with, both ways: type `/new` in it, or quit it and go on with `codex resume`.
 
 Newer versions of Codex (seen in 0.180.0) let an automatic reviewer answer approval questions by
 default, but only when Codex talks to OpenAI directly. Through Argus, Codex asks you. To have the
-reviewer here too, choose `/permissions` and then "Approve for me"; Codex keeps that as
-`approvals_reviewer = "auto_review"` in `config.toml`. Argus never writes that setting.
+reviewer here too, choose `/permissions` and then "Approve for me", which counts for that session, or
+put `approvals_reviewer = "auto_review"` at the top of `~/.codex/config.toml` for all of them.
+`codex exec` has nobody to ask, so it refuses what needs more rights; for one run,
+`codex exec --approvals-reviewer auto-review` has the reviewer decide (in 0.160.0
+`codex exec --approve-for-me`). Argus never writes that setting.
 
 Optional, the graph tools for the agent:
 
@@ -358,9 +367,11 @@ argus codex wrap off     # takes it out again
 In the app it is the third step of **Set up Argus**, and a switch in Settings → Codex.
 
 **One step is left to you:** Codex runs a new hook only after you trust it. In the Codex app open
-Settings > Hooks; in a terminal start `codex` and type `/hooks`. Then trust the one that runs
-`argus hook codex`. `argus codex status` says whether you have. Turning it off works at once, also
-in a session that is open.
+Settings > Hooks and trust the one that runs `argus hook codex`. In a terminal start `codex`: it asks
+"Hooks need review" by itself. Choose **Review hooks**, then **PreToolUse**, then the hook with the
+command `argus hook codex`, and press `t`. When it does not ask, `/hooks` opens the same list.
+`argus codex status` says whether you have. Turning it off works at once, also in a session that is
+open.
 
 What it did on this repository, in tokens:
 
@@ -412,6 +423,9 @@ argus init --terse=always --write  # the skill, and a short section in AGENTS.md
 argus init --terse=off             # removes the skill and the section, where argus wrote them
 ```
 
+To use the skill, write `$terse-replies` in a message: Codex 0.180 and newer shows the model only a
+skill's name, not when to use it. `--terse=always` needs no word from you.
+
 The batch line and the terse-replies skill are opt-in and unmeasured: compare with
 `argus ab --variant batch` and `--variant terse` before keeping them. A skill file Argus did not
 write is never overwritten or removed. Codex's own `model_verbosity` setting also changes
@@ -461,7 +475,7 @@ something: how many outputs, and what they lost, over every stored session. The 
 share that was cached, output and reasoning tokens, what Argus removed from tool output,
 what graph context it added, and the tokens not sent, over every request whose usage is known,
 net of Argus's own packs. Codex's background requests (the approval reviewer, reviews, task titles and
-recaps, memory) are tagged, get no pack and are counted by label with their input
+recaps, memory, an app's own prompts) are tagged, get no pack and are counted by label with their input
 tokens; sessions of an `argus ab` run are tagged with their arm and kept out of the cards.
 A session recorded before v0.0.2 shows "–" for its requests. Under the table, a line
 counts the packs (added, already known, not added for lack of room or as too large for a
@@ -493,7 +507,8 @@ re-send a very large input on every request, with when each last ran. Below that
 - **Past sessions replayed**: every rule run over your Codex sessions of the last 30 days,
   in memory;
 - **Before and after**: "Import past Codex sessions" reads the token counts of your earlier
-  sessions from `~/.codex` (no conversation text), leaving out Codex's background threads.
+  sessions from `~/.codex` (no conversation text), leaving out Codex's background threads. Click it
+  again when you like: a session that went on since then is counted anew, and none is counted twice.
 
 ### Long sessions
 
@@ -504,8 +519,10 @@ reads the same files over and over.
 
 **Argus sets the point**: 150,000 tokens, unless you choose another one or "Leave it to Codex"
 (`compact_limit`). It puts the number into the list of models that Codex asks for through Argus.
-Nothing is written into Codex's config, and a `model_auto_compact_token_limit` of your own there wins. A change
-reaches a running Codex within about five minutes and counts from your next message. Codex asks for this list only with a
+Nothing is written into Codex's config, and a `model_auto_compact_token_limit` of your own there wins. A
+conversation that is open learns of a change with the next answer it gets, and the new length counts
+from your message after that ([one case](docs/PROXY.md#the-compaction-limit) needs a restart of Codex's
+background server). Codex asks for this list only with a
 ChatGPT login; with an API key it knows only the models built into it. The limit then holds in Argus's own chats and
 on its Board, and anywhere else only when you write it into Codex's config yourself. The same goes for a model that is
 not in Codex's list, such as one you wrote into its config; Settings then says so. Never more than 90% of the model's
@@ -855,7 +872,7 @@ Argus reads the request Codex sends, changes only what it understands, and forwa
 | Search matches of hundreds of characters (minified code) | 300 characters around the match, with the `sed -n` for the whole line | `line_clip`, measured in shadow |
 | Progress lines of installs, downloads and builds that exited 0 | The rest of the output, with lines about errors and warnings always kept | `noise`, measured in shadow |
 | A lock file read whole | Its package list | `lockfile`, measured in shadow |
-| A request you typed | The request in the template for its kind (`~/.argus/prompts`). Slash commands, requests over 6,000 characters and the board's own instructions go out as typed; a short reply only loses its filler words | "Rewrite each request you type", on. Never for Codex's background requests |
+| A request you typed | The request, word for word, in the template for its kind (`~/.argus/prompts`). A request of one line loses its politeness (a "please" or "thanks" around it) and swearing first. A question gets no template that orders a change (a request in the form of one, such as "can you fix it?", does), and none orders a commit or a push that you did not ask for. Short replies, slash commands, what you type in Codex's Plan mode, requests over 6,000 characters and the board's own instructions go out as they are | "Rewrite each request you type", on. Never for Codex's background requests |
 | A message you typed about the code | That, followed by the graph's context for it (600 tokens for a one-file question, up to 1,500 when the change spans files; the packs in one request share 3,000, and a later pack is at most 600 and only for a file nothing before it named) | "Add graph context", on. When it names a symbol or clearly matches one; never for Codex's background requests |
 | The summary of a compaction | That, followed by a map of the work before it: first the files Codex changed, with the components, functions, types and tables it made or changed there and their lines, then the files it read, who uses them, their tests and the last two check commands; at most 500 tokens, no file contents | `working_map`, on Test: sent after half of the compactions, by a coin |
 | Your first message in a conversation | That, followed by a line of at most 80 tokens that asks Codex to read several things in one step | `batch_reads`, off. Test sends it in half of the new conversations |
@@ -1038,7 +1055,7 @@ each, and what was left out on purpose, is in `docs/PRIOR_ART.md`.
 | Codex compacts at | `compact_limit` | 150,000 | The length, in tokens, at which Codex goes on from a summary of the conversation: 0, or 100,000 to 2,000,000. Argus puts it into the list of models that Codex reads through it; Codex's own `model_auto_compact_token_limit` wins. 0 leaves it to Codex. More under [Long sessions](#long-sessions) |
 | Map after a compaction | `working_map` | trial | `off`; `shadow` counts what Codex looks up again after a compaction and sends nothing; `trial` sends a small map of what it made and read after half of the compactions, by a coin; `on` after every one. Needs "Add graph context" on |
 | Focus line | `focus_line` | trial | One short line after your first message: go by what the tools have shown, and do not go over a settled question again. `off`; `trial` sends it in half of the new conversations, by a coin; `on` in every new one. Needs "Add graph context" and the prompt enhancer on |
-| Rewrite each request you type with the prompt templates | `enhance_prompts` | on | Each new message you type loses its filler words and goes into the template of its kind before it is sent. Off, what you type is sent as you typed it. Messages already sent keep their text, so the cache is not broken. `argus ab` sets it for its two arms and puts yours back at the end |
+| Rewrite each request you type with the prompt templates | `enhance_prompts` | on | Each new message you type goes into the template of its kind before it is sent. A message of one line loses words such as "please" and "thanks" first; every other word, path and line stays as you typed it. Off, what you type is sent as you typed it. Messages already sent keep their text, so the cache is not broken. `argus ab` sets it for its two arms and puts yours back at the end |
 | Read several things in one step | `batch_reads` | off | `off`; `trial` sends one line that asks for it in half of the new conversations, by a coin; `on` in every new one. Not in a conversation whose `AGENTS.md` asks for it already (`argus init --batch`). Needs "Add graph context" and the prompt enhancer on |
 | Where the time goes | `profile_notes` | shadow | What a recorded profile of the folder says to a message about speed. `off`; `shadow` works it out, counts it and sends nothing; `trial` sends it to half of these messages, by a coin; `on` to every one. Needs "Add graph context" on and a profile (`argus profile import`) |
 | Tables that exist already | `table_notes` | shadow | After Codex added a table: the old tables closest to it, by name and columns. At its first look at a file of the database: the names of all tables. `off`; `shadow` works it out, counts it and sends nothing; `trial` sends it in half of the conversations, by a coin; `on` in every one. Needs "Add graph context" on |
@@ -1110,9 +1127,11 @@ Docker: `docker compose down` (add `-v` to delete the data volume).
 
 | Symptom | Cause and fix |
 |---|---|
-| Codex hangs or keeps retrying | The line is in `~/.codex/config.toml` but Argus is not running. Start it (`argus daemon start`; `argus daemon install` starts it at every login, too), or use Codex without it (`argus codex disconnect`) |
+| Codex hangs or keeps retrying | The line is in `~/.codex/config.toml` but Argus is not running. Start it (`argus daemon start`; `argus daemon install` starts it at every login, too), or use Codex without it (`argus codex disconnect`; a session that is open still asks Argus until you quit it and go on with `codex resume`) |
 | `The '<model>' model is not supported when using Codex with a ChatGPT account` | This comes from OpenAI, not argus: the model in your config is not available to your account in this Codex version. Pick one from `~/.codex/models_cache.json`, e.g. `codex -m <model>` |
-| Log shows `failed to connect to websocket: 426` | Expected: Argus declines the WebSocket and Codex switches to HTTP, which Argus can read |
+| Log shows `failed to connect to websocket: 426` or `failed to connect to Responses WebSocket`, or `codex doctor` says "degraded" | Expected: Argus declines the WebSocket and Codex switches to HTTP, which Argus can read |
+| `/model` in Codex says "OpenAI base URL is overridden to http://127.0.0.1:8787/v1" | Expected: that is the line that connects Codex to Argus |
+| Codex in a terminal behaves as before an update or a change of its settings | Its terminal app works through a server in the background, which goes on after you close the terminal. After a change of the settings, `codex app-server daemon restart` starts it anew. That server is a copy of Codex of its own: after an update, `codex app-server daemon update` brings it up to date |
 | Codex still reads whole outputs after `argus codex wrap on` | Run `argus codex status`: it says when Codex does not run the hook yet (trust it under Settings > Hooks in the Codex app, or with `/hooks` in a terminal) and when a setting or a rule file is in the way. Commands that [stay as they are](#shorter-command-output-argus-codex-wrap-on) are not meant to change |
 | Requests go to another proxy | `HTTP_PROXY` or `ALL_PROXY` is set in your shell: add `127.0.0.1` to `NO_PROXY` |
 | Codex gets `502` from Argus on a company network | Argus could not reach OpenAI. Look for the line `argus: outbound: …` in `~/.argus/serve.log`: it says which certificates and which proxy Argus uses. See [On a company network](#on-a-company-network) below |
@@ -1193,12 +1212,15 @@ Not covered yet:
   output by 90% saves far less than 90% of the whole cost, because most of a request is
   the conversation itself.
 - **Chats with Codex** use Codex's app server, which OpenAI still calls experimental. They were
-  tested with Codex 0.160.0 and a stand-in for the model; a newer Codex can change something
+  tested with Codex 0.160.0 and 0.180.0 and a stand-in for the model; a newer Codex can change something
   there before Argus knows it. Codex in the terminal works through Argus either way. What the
   Codex desktop app has and Argus does not is listed in [docs/DESKTOP.md](docs/DESKTOP.md#chat).
-- **Shorter command output** was tested with Codex 0.160.0: with its app server, which the Codex
+- **Shorter command output** was tested with Codex 0.160.0 and 0.180.0: with its app server, which the Codex
   desktop app also uses, and a stand-in for the model. The desktop app's own page for trusting
   hooks was not. It runs on macOS and Linux.
+- **A ChatGPT workspace with an address of its own** (some companies have one, so that their data stays in
+  one region): Codex does not use that address through Argus. See "Connect Codex" in
+  [docs/PROXY.md](docs/PROXY.md#connect-codex).
 - **Edges marked inferred or unresolved are not verified.** Argus says so in every answer.
 - **One process owns each database.** While the daemon runs, use its page, API and MCP
   tools rather than `argus index` on the same repository.

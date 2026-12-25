@@ -97,7 +97,7 @@ fn a_talk_starts_a_thread_and_goes_on_in_it() {
     let call = b.called(2);
     assert_eq!(call.args, args("read-only", &b.repo(), &["resume", "thread-1", "-"]));
     assert_eq!(call.cwd, b.repo());
-    assert_eq!(call.stdin, "And now?\n");
+    assert_eq!(call.stdin, "Message from the developer:\n\nAnd now?\n");
 }
 
 #[test]
@@ -530,6 +530,18 @@ fn a_failure_is_explained() {
     );
     assert_eq!(error_after("exit 3\n"), "Codex ended with exit code 3");
     assert_eq!(error_after("kill -9 $$\n"), "Codex was ended by another program");
+    // Its log is no reason, what it says of a conversation that is open elsewhere is one.
+    let log = "echo 'ERROR codex_api::endpoint::responses_websocket: failed to connect' >&2\n";
+    assert_eq!(
+        error_after(&format!("{log}kill -9 $$\n")),
+        "Codex was ended by another program"
+    );
+    let open = "echo 'ERROR codex_core::session: thread-store conflict: thread x already has an active writer' >&2\n\
+                echo 'Error: thread/resume: thread x already has an active writer (code -32600)' >&2\nexit 1\n";
+    assert_eq!(
+        error_after(open),
+        "This issue's conversation is open in another Codex. Close it there and try again in a minute."
+    );
     assert_eq!(
         error_after(
             "echo '{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}'\n\
@@ -547,7 +559,7 @@ fn a_failure_is_explained() {
         (&issue["run"]["state"], &issue["run"]["error"]),
         (&json!("idle"), &Value::Null)
     );
-    assert!(b.called(5).stdin.contains("Issue #1: Fail"));
+    assert!(b.called(7).stdin.contains("Issue #1: Fail"));
 
     // The user deleted the thread: the next run starts another.
     let gone = error_after("echo 'Error: thread/resume: no rollout found for thread id thread-1' >&2\nexit 1\n");
@@ -556,8 +568,171 @@ fn a_failure_is_explained() {
     b.behave(ANSWER);
     b.run(&id, talk);
     b.ended(&id);
-    assert_eq!(b.called(7).args, args("read-only", &b.repo(), &["-"]));
-    assert!(b.called(7).stdin.contains("Issue #1: Fail"));
+    assert_eq!(b.called(9).args, args("read-only", &b.repo(), &["-"]));
+    assert!(b.called(9).stdin.contains("Issue #1: Fail"));
+}
+
+/// Settings for Codex, of the user or of a project.
+fn settings(folder: &Path, text: &str) {
+    std::fs::create_dir_all(folder).unwrap();
+    std::fs::write(folder.join("config.toml"), text).unwrap();
+}
+
+/// How Codex 0.180 is called in the main folder: `model` are the options for the model, and
+/// `rest` what follows the others.
+fn args_of_180(b: &Bench, model: &[&str], rest: &[&str]) -> Vec<String> {
+    let mut all = args("read-only", &b.repo(), rest);
+    all.splice(6..6, model.iter().map(|s| s.to_string()));
+    all
+}
+
+#[test]
+fn codexs_own_setting_is_the_one_of_now() {
+    let b = Bench::new();
+    b.codex_is("0.180.0");
+    let (home, resume) = (b.host.codex_home(), ["resume", "thread-1", "-"]);
+    settings(&home, "model = \"gpt-a\"\nmodel_reasoning_effort = \"low\"\n");
+    let id = b.issue("One");
+    let own = |id: &str| b.post(&format!("board/issues/{id}"), json!({ "use": null }));
+
+    // A new thread goes by the settings itself.
+    b.discuss(&id, "Why?");
+    assert_eq!(b.called(1).args, args_of_180(&b, &[], &["-"]));
+    b.choose(&id, "codex", "gpt-dear");
+    b.discuss(&id, "Make a plan");
+    let dear = ["-m", "gpt-dear", "--effort", "high"];
+    assert_eq!(b.called(2).args, args_of_180(&b, &dear, &resume));
+    // One that goes on keeps what it had last: it is told what the settings name.
+    own(&id);
+    b.discuss(&id, "And now?");
+    assert_eq!(b.called(3).args, args_of_180(&b, &["-m", "gpt-a"], &resume));
+    let runs = b.items(&id).into_iter().filter(|item| item["kind"] == "run");
+    let shown: Vec<Value> = runs.map(|run| run["use"]["model"].clone()).collect();
+    assert_eq!(shown, ["", "gpt-dear", ""], "the Board says what was chosen");
+    settings(&home, "model_reasoning_effort = \"low\"\n");
+    b.discuss(&id, "And now?");
+    assert_eq!(b.called(4).args, args_of_180(&b, &["--effort", "low"], &resume));
+
+    // A project's own settings count more, once Codex trusts the project.
+    settings(&b.repo().join(".codex"), "model = \"gpt-p\"\n");
+    b.discuss(&id, "And here?");
+    assert_eq!(b.called(5).args, args_of_180(&b, &["--effort", "low"], &resume));
+    trust(&b, "trusted");
+    b.discuss(&id, "And here?");
+    assert_eq!(b.called(6).args, args_of_180(&b, &["-m", "gpt-p"], &resume));
+
+    // Nothing names a model any more: only a new thread has the one of Codex. It is told
+    // everything, and goes on from there.
+    std::fs::remove_dir_all(b.repo().join(".codex")).unwrap();
+    b.discuss(&id, "Which one now?");
+    let call = b.called(7);
+    assert_eq!(call.args, args_of_180(&b, &[], &["-"]));
+    for part in ["Issue #1: One", "Make a plan", "Which one now?"] {
+        assert!(call.stdin.contains(part), "{part} is missing in {}", call.stdin);
+    }
+    b.discuss(&id, "And then?");
+    let call = b.called(8);
+    assert_eq!(call.args, args_of_180(&b, &[], &resume));
+    assert_eq!(call.stdin, "Message from the developer:\n\nAnd then?\n");
+}
+
+#[test]
+fn an_older_codex_goes_by_its_settings_itself() {
+    let b = Bench::new();
+    b.codex_is("0.177.1");
+    settings(&b.host.codex_home(), "model = \"gpt-a\"\n");
+    let id = b.issue("One");
+    b.choose(&id, "codex", "gpt-dear");
+    b.discuss(&id, "Why?");
+    b.post(&format!("board/issues/{id}"), json!({ "use": null }));
+    b.discuss(&id, "And now?");
+    let resume = ["resume", "thread-1", "-"];
+    assert_eq!(b.called(2).args, args("read-only", &b.repo(), &resume));
+}
+
+#[test]
+fn settings_of_a_project_wait_for_trust() {
+    for (version, waits) in [("0.168.0", false), ("0.169.0", true)] {
+        let b = Bench::new();
+        b.codex_is(version);
+        let limit = ("model_auto_compact_token_limit".to_string(), json!(150_000));
+        *b.host.codex_options.lock().unwrap() = vec![limit];
+        std::fs::create_dir(b.repo().join(".codex")).unwrap();
+        commit(
+            &b.repo(),
+            ".codex/config.toml",
+            "model_auto_compact_token_limit = 100000\n",
+        );
+        let id = b.issue("One");
+        let work = |n: usize| {
+            b.run(&id, json!({ "mode": "work" }));
+            b.ended(&id);
+            b.called(n)
+                .args
+                .iter()
+                .any(|arg| arg.starts_with("model_auto_compact_token_limit"))
+        };
+        let notes = || b.talk(&id).into_iter().filter(|row| row.starts_with("note: ")).count();
+        // Until 0.168 Codex trusts the project with the first work, and its limit counts then.
+        assert_eq!(work(1), waits, "{version}");
+        assert_eq!(notes(), usize::from(waits), "{version}");
+        // It is said once, and no more when somebody has decided.
+        assert!(work(2), "{version}: the fake Codex trusts nothing");
+        assert_eq!(notes(), usize::from(waits), "{version}");
+        if waits {
+            let told = b.talk(&id).into_iter().find(|row| row.starts_with("note: ")).unwrap();
+            assert!(told.contains("until you trust the project"), "{told}");
+        }
+        trust(&b, "trusted");
+        assert!(!work(3), "{version}");
+        assert_eq!(notes(), usize::from(waits), "{version}");
+    }
+}
+
+#[test]
+fn what_codex_says_beside_its_steps_is_shown_once() {
+    let b = Bench::new();
+    let id = b.issue("One");
+    let say = |event: &str| format!("echo '{event}'\n");
+    let done = |item: &str| say(&format!("{{\"type\":\"item.completed\",\"item\":{item}}}"));
+    let started = |item: &str| say(&format!("{{\"type\":\"item.started\",\"item\":{item}}}"));
+    let script = [
+        say(r#"{"type":"thread.started","thread_id":"thread-1"}"#),
+        say(r#"{"type":"turn.started"}"#),
+        done(r#"{"id":"i0","type":"error","message":"Loaded only 32768 of 42000 bytes from AGENTS.md."}"#),
+        done(r#"{"id":"i1","type":"error","message":"`x` is deprecated.","severity":"warning"}"#),
+        // From a script Codex starts a search before it says what it looks for.
+        started(r#"{"id":"i2","type":"web_search","query":"","action":{"type":"other"}}"#),
+        done(r#"{"id":"i2","type":"web_search","query":"python login","action":{"type":"search"}}"#),
+        started(r#"{"id":"i3","type":"collab_tool_call","tool":"spawn_agent","prompt":"Look","status":"in_progress"}"#),
+        done(r#"{"id":"i3","type":"collab_tool_call","tool":"spawn_agent","prompt":"Look","status":"completed"}"#),
+        done(r#"{"id":"i4","type":"agent_message","text":"Fine."}"#),
+        say(r#"{"type":"turn.completed","usage":{}}"#),
+    ];
+    b.behave(&script.concat());
+    let done = b.discuss(&id, "Why?");
+    assert_eq!(
+        (&done["run"]["state"], &done["run"]["error"]),
+        (&json!("idle"), &Value::Null)
+    );
+    let steps = [
+        "tool: web_search python login",
+        "tool: spawn_agent Look",
+        "assistant: Fine.",
+    ];
+    let first = [
+        &[
+            "user: Why?",
+            "run: discuss",
+            "note: Codex says: Loaded only 32768 of 42000 bytes from AGENTS.md.",
+        ][..],
+        &steps,
+    ];
+    assert_eq!(b.talk(&id), first.concat());
+    assert!(b.items(&id).iter().all(|item| item["ok"] == true));
+    b.discuss(&id, "And now?");
+    let second = [&["user: And now?", "run: discuss"][..], &steps];
+    assert_eq!(b.talk(&id)[first.concat().len()..], second.concat());
 }
 
 /// Like Codex, this runs its command in a group of its own (`set -m`), with
@@ -787,7 +962,10 @@ fn a_run_that_cannot_start_leaves_no_trace() {
     let error = b.refused("POST", &run, talk.clone());
     assert!(error.contains("Codex could not be started"), "{error}");
     std::fs::remove_dir(&codex).unwrap();
-    let error = b.refused("POST", &run, talk.clone());
+    // Another provider would take its place, unless the issue names it.
+    let named = b.issue("Two");
+    b.choose(&named, "codex", "");
+    let error = b.refused("POST", &format!("board/issues/{named}/run"), talk.clone());
     assert!(error.contains("Codex is not installed"), "{error}");
     std::fs::rename(&away, &codex).unwrap();
     assert_eq!(b.read(&id), before);

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["desktop"]
+exclude = ["desktop", "vendor"]
 members = [
     "crates/argus-core",
     "crates/argus-index",
@@ -25,8 +25,12 @@ members = [
     "crates/argus-cli",
 ]
 
+# The web server with one fault repaired, see vendor/tiny_http/Cargo.toml.
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }
+
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.94.1"

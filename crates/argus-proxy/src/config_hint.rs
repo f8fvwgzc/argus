@@ -1,9 +1,9 @@
 //! The "Configuration entry" column of the page: what to add to Codex's
 //! `config.toml` to turn a group of tools off. Advice only: Argus never writes
 //! the file, and every entry changes what the agent can do. Entries were
-//! checked against Codex 0.160.0 (source commit 9f2b874); a key that no
-//! version is known to read is never invented, so a tool without a switch gets
-//! an empty cell.
+//! checked against Codex 0.160.0 (source commit 9f2b874) and 0.180.0; a key
+//! that no version is known to read is never invented, so a tool without a
+//! switch gets an empty cell.
 use std::path::Path;
 
 /// Tools of the multi-agent groups: version 2 (namespace `collaboration`),
@@ -32,6 +32,7 @@ const AGENTS_NOTE: &str = "turns off every sub-agent tool: the agent can no long
 const ASK_KEY: &str = "[tools.experimental_request_user_input] enabled = false";
 const ASK_NOTE: &str =
     "the agent can no longer ask you structured questions (Plan mode choices); applies to new sessions only";
+const ASK_LATER_NOTE: &str = "with Codex 0.180.0 or newer: the agent can no longer ask you something while it works on; applies to new sessions only";
 
 fn is_tool(name: &str, wanted: &str) -> bool {
     // A tool is named by its namespace and its name, joined without a separator.
@@ -65,6 +66,9 @@ pub fn config_hint(group: &str, tool: Option<&str>, mcp: bool, tool_names: &[Str
     }
     match tool {
         Some(t) if is_tool(t, "request_user_input") => format!("{ASK_KEY} ({ASK_NOTE})"),
+        Some(t) if is_tool(t, "request_user_input_async") => format!("{ASK_KEY} ({ASK_LATER_NOTE})"),
+        // It stands outside of the group.
+        Some(t) if is_tool(t, "list_agent_models") => format!("{AGENTS_KEY} ({AGENTS_NOTE})"),
         _ => String::new(),
     }
 }
@@ -180,6 +184,18 @@ mod tests {
                 .contains("[tools.experimental_request_user_input] enabled = false")
         );
         assert_eq!(config_hint("built-in", None, false, &built_in, None), "");
+        // Two that came with 0.180.0.
+        let newer = names(&["functionsrequest_user_input_async", "functionslist_agent_models"]);
+        for (tool, says) in [
+            (
+                &newer[0],
+                ["experimental_request_user_input] enabled = false", "0.180.0"],
+            ),
+            (&newer[1], ["[agents] enabled = false", "new sessions only"]),
+        ] {
+            let hint = config_hint("built-in", Some(tool), false, &newer, None);
+            assert!(says.iter().all(|part| hint.contains(part)), "{tool}: {hint}");
+        }
         assert_eq!(
             config_hint(
                 "clock",

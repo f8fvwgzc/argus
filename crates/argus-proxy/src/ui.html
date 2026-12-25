@@ -127,7 +127,7 @@
       <div class="bottom">
         <div class="pane">
           <h2>Codex's background requests</h2>
-          <div class="note dim">Approval reviews, reviews, titles, recaps, memory: no pack, left out of the holdout comparison and of before and after. Requests for a compaction's summary are counted under compaction and stay in their session (each re-sends the history: its input is counted per request).</div>
+          <div class="note dim">Approval reviews, reviews, titles, recaps, memory, an app's own prompts: no pack, left out of the holdout comparison and of before and after. Requests for a compaction's summary are counted under compaction and stay in their session (each re-sends the history: its input is counted per request).</div>
           <div class="fill"><table id="background"></table></div>
           <div class="foot dim" id="guardian_line"></div>
         </div>
@@ -318,7 +318,7 @@
   <div class="dbody">
     <label class="switch"><input type="checkbox" id="s_inject"> Add graph context after a message about the code</label>
     <label class="switch"><input type="checkbox" id="s_enhance"> Rewrite each request you type with the prompt templates</label>
-    <div class="dim">Each new request you type loses its filler words and goes into the template of its kind; off, it is sent as you typed it, and messages already sent keep their text, so the cache is not broken.</div>
+    <div class="dim">Each new request you type goes, word for word, into the template of its kind; one of a single line loses words such as please and thanks first. Off, it is sent as you typed it, and messages already sent keep their text, so the cache is not broken.</div>
     <label class="switch"><input type="checkbox" id="s_shorten"> Apply the rules to tool output (each rule's own switch is on the Rules tab)</label>
     <label class="switch"><input type="checkbox" id="s_auto"> Index a git repository the first time the agent works in it</label>
     <div class="row"><span>Tokens of graph context in one request at most (every pack is re-sent on every later request):</span>
@@ -492,7 +492,7 @@ function render(s, seq) {
     ? ` · packs: ${n(x.packs_added)} added, ${n(x.packs_known)} already known, ${n(x.packs_over_budget)} no room, ${n(x.packs_too_large)} too large, ${n(x.packs_retired)} retired after a rewrite of the history` : '';
   const pr = s.prompts || { recent: [] };
   shownPrompts = pr.recent || [];
-  $('prompts_note').innerHTML = (s.settings.enhance_prompts === false ? 'Rewriting is off in Settings: what you type now is sent as you typed it. ' : '') + `Every request you type is cleaned of filler words and placed into the template of its kind (git, debug, review, refactor, test, docs, api, performance, security, sql, diagram, cloud, architecture, research, feature, explain, general) on this machine, before it is sent. Short replies (yes, go on) and pasted material over 6,000 characters are sent as typed. The templates are files you can edit: <span class="mono">${esc(pr.dir || '~/.argus/prompts')}</span> (<span class="mono">{request}</span> is where your text goes). The newest ${n(shownPrompts.length)} rewrites since Argus started:`;
+  $('prompts_note').innerHTML = (s.settings.enhance_prompts === false ? 'Rewriting is off in Settings: what you type now is sent as you typed it. ' : '') + `Every request you type is placed, word for word, into the template of its kind (git, debug, review, refactor, test, docs, api, performance, security, sql, diagram, cloud, architecture, research, feature, explain, general) on this machine, before it is sent. One of a single line loses words such as please and thanks first. Short replies (yes, go on) and pasted material over 6,000 characters are sent as typed. The templates are files you can edit: <span class="mono">${esc(pr.dir || '~/.argus/prompts')}</span> (<span class="mono">{request}</span> is where your text goes). The newest ${n(shownPrompts.length)} rewrites since Argus started:`;
   table('prompts', ['When', 'Kind', 'You typed', 'Sent'], shownPrompts.map((p, i) =>
     `<tr class="click" data-p="${i}"><td class="n">${esc(when(p.at))}</td><td><span class="tag">${esc(p.kind)}</span></td><td class="clip" style="width:35%">${esc(p.original)}</td><td class="clip" style="width:45%">${esc((p.sent || '').replace(/\n+/g, ' · '))}</td></tr>`),
     s.settings.enhance_prompts === false ? 'No request rewritten since Argus started. Rewriting is off in Settings.' : 'No request rewritten since Argus started. Type one in Codex.');

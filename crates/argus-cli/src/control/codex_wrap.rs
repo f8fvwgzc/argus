@@ -73,21 +73,22 @@ impl Done {
 /// What a person has to do before Codex runs the hook. Where Codex asks for it is in its own guide
 /// (learn.chatgpt.com/docs/hooks) and, for the terminal, on its start screen.
 fn todo(trust: Trust) -> Option<String> {
-    let (why, what) = match trust {
+    let why = match trust {
         Trust::Given => return None,
-        Trust::Missing => (
-            "One step is left to you: Codex runs a new hook only after you trust it.",
-            "trust",
-        ),
-        Trust::ForAnother => (
-            "Argus's hook is not the one you trusted in Codex before, so Codex does not run it.",
-            "trust",
-        ),
-        Trust::SwitchedOff => ("Argus's hook is switched off in Codex.", "switch on"),
+        Trust::Missing => "One step is left to you: Codex runs a new hook only after you trust it.",
+        Trust::ForAnother => "Argus's hook is not the one you trusted in Codex before, so Codex does not run it.",
+        Trust::SwitchedOff => {
+            return Some(
+                "Argus's hook is switched off in Codex. In a terminal start codex and type /hooks, or open Settings > \
+                 Hooks in the Codex app. Then switch on the one that runs \"argus hook codex\"."
+                    .to_string(),
+            );
+        }
     };
     Some(format!(
-        "{why} In the Codex app open Settings > Hooks; in a terminal start codex and type /hooks. Then {what} the one \
-         that runs \"argus hook codex\"."
+        "{why} Start codex in a terminal. When it asks \"Hooks need review\", choose Review hooks, then PreToolUse, \
+         then the hook with the command \"argus hook codex\", and press t. When it does not ask, type /hooks. In the \
+         Codex app that is under Settings > Hooks."
     ))
 }
 
@@ -283,7 +284,7 @@ impl Codex<'_> {
         let unread = || {
             let why = hooks::refused(&text)?;
             Some(format!(
-                "Codex (0.160) cannot read {}, so it runs no hook in it: {why}.",
+                "Codex cannot read {}, so it runs no hook in it: {why}.",
                 self.paths.hooks.display()
             ))
         };

@@ -1,0 +1,30 @@
+# tiny_http 0.12.0 as it is on crates.io, without its examples, tests, benches and TLS, and with one
+# change: see `TaskPool::spawn` in src/util/task_pool.rs. The workspace's Cargo.toml takes it from here.
+[package]
+name = "tiny_http"
+version = "0.12.0"
+edition = "2018"
+authors = ["pierre.krieger1708@gmail.com", "Corey Farwell <coreyf@rwell.org>"]
+description = "Low level HTTP server library"
+repository = "https://github.com/tiny-http/tiny-http"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+ascii = "1.0"
+chunked_transfer = "1"
+httpdate = "1.0.2"
+log = "0.4.4"
+
+# As in the original, but for what they need: TLS is not copied.
+[features]
+default = []
+ssl-openssl = []
+ssl-rustls = []
+
+# It is kept as it was written.
+[lints.rust]
+warnings = "allow"
+
+[lints.clippy]
+all = "allow"

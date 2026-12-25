@@ -132,6 +132,9 @@ pub(crate) struct Thread {
     /// known: a run goes on or was cut off, or the record is from before this
     /// was kept.
     pub used: Option<Tokens>,
+    /// Whether anybody named a model or a level for its last run: the choice for the issue,
+    /// or Codex's settings. `None` in a record from before this was kept.
+    pub named: Option<bool>,
 }
 
 /// A named note of a project, as stored.

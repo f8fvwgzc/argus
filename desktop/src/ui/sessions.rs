@@ -78,7 +78,7 @@ pub const WHATIF_SUMMARY: &str = "What if Codex compacted sooner? (an estimate, 
 /// Title of the background card.
 pub const BACKGROUND_TITLE: &str = "Codex's background requests";
 /// Its note, verbatim.
-pub const BACKGROUND_NOTE: &str = "Approval reviews, reviews, titles, recaps, memory: no pack, left out of the holdout \
+pub const BACKGROUND_NOTE: &str = "Approval reviews, reviews, titles, recaps, memory, an app's own prompts: no pack, left out of the holdout \
      comparison and of before and after. Requests for a compaction's summary are counted under compaction and stay \
      in their session (each re-sends the history: its input is counted per request).";
 /// The background table without rows.

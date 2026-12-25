@@ -956,6 +956,7 @@ fn run_arm(
         },
         approve_for_me: plan.approve_for_me,
         raw: opts.variant == Variant::Features && arm == Arm::Off,
+        model_reviews: false,
     });
     out.seconds = started.elapsed().as_secs_f64();
     let session = session.with_context(|| format!("the {} session could not run", env.runner.name()))?;

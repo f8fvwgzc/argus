@@ -1,5 +1,93 @@
 # Changelog
 
+## v0.5.1 (2026-12-25)
+
+Argus with Codex 0.180.0, the newest version: tried out with the real program, and repaired where something was
+wrong. Much of it was wrong with 0.160.0 too.
+
+- **An agent keeps to what its chat may do now.** With Codex 0.180.0, an agent that a chat had started under
+  "Work in the folder" could go on writing files without a question after you had changed the chat to "Ask
+  before changes". Another choice now counts for the chat's agents too, from your next message on, and fewer
+  rights also end each "Yes, and for this chat". For that Argus closes such a chat and opens it again, which
+  takes about a second and ends the commands that it left running.
+- **What you type goes out as you typed it.** The step that drops filler words also damaged messages:
+  `run ./deploy.sh` became `run./deploy.sh`, pasted YAML lost its indentation, and "remove the useless imports"
+  lost a word. Now only a request of a single line loses its politeness ("please", ", thanks") and swearing.
+  "Rules I stated" repeats what you forbid in the first paragraph, and nothing of a text pasted below it. What a
+  conversation has sent already is sent again as it was.
+- **A question is answered.** One that only mentioned a commit or a push could get a template that told Codex to
+  commit and push. A question ("should I commit this?", "why does the test fail?") now gets no template that
+  orders a change; a request in the form of one ("can you fix it?", "can we remove it?") still does. None has
+  Codex commit or push what you did not ask for, and "the tests pass, commit it" is about the commit, not about
+  the tests. The templates in `~/.argus/prompts` that you did not change are renewed.
+- **What Codex itself writes stays as Codex wrote it**: `/init` (Argus took it for a git task and told Codex to
+  commit and push), a plan that you accept, the goal of `/goal`, a scheduled task, your answer to a question of
+  the model, a text piped into `codex exec`, and what one agent tells another. What you type in Plan mode is no
+  longer turned into an order to change code.
+- **The graph tools answer from the project that asks.** With two projects open at the same time, a search
+  could be answered from the other one. Argus now goes by the conversation, also after you moved to another
+  folder (`/cd`, or `codex exec -C <folder> resume`). Where it cannot be sure, the answer says which project it
+  is about. Several calls at once are all answered at once; some had to wait for up to three minutes.
+- **A command that you allowed and that runs on**, such as a development server, was shown as failed in the
+  chat and ended without a word after ten minutes. It is now shown as running, with its Stop.
+- **When you stop Codex, or write while the model thinks, the thinking ends at OpenAI too.** Argus noticed only
+  with the next word of the answer that nobody was waiting any more.
+- **A changed compaction limit reaches the conversations that are open**, with the next answer that each one
+  gets. A Codex that ran before you connected it did not learn of it at all. (With Codex 0.160.0 that is still so
+  for its terminal app, until you run `codex app-server daemon restart`.) The map also comes when Codex summarized
+  twice in a row, and a chat names the right number when the limit is above 90% of the model's window.
+- **The Board**
+  - With Codex 0.180.0 the first work on an issue began without Argus's graph tools: Codex waits one second
+    for them, and they were named only once the new worktree was indexed.
+  - "Codex's own setting" is the model that your settings name now. With Codex 0.178 or later, an issue stayed
+    with the model chosen for an earlier step, such as a dear one for the plan, and did not say so.
+  - The tokens of a run include the summaries of its compactions and its agents, and a run that was stopped or
+    failed has a number too.
+  - A second question about an issue goes out as you asked it.
+  - The conversation says when the project's own settings for Codex do not count because nobody trusted the
+    project yet, and it shows Codex's warnings (each once), its agents, and what was searched for on the web.
+  - Clear words when the conversation of an issue is open in another Codex, when Codex's sign-in is damaged,
+    and when Codex was ended from outside.
+- **Chats**
+  - "No, and stop" stops Codex also when an MCP server had asked.
+  - The search finds a chat by what you or Codex said in it, and capitals do not matter.
+  - A chat in your home folder can be given fewer rights.
+  - A hook that does not let a message or a command through is named, with its reason. So is the reason of
+    Codex's own reviewer, also for an agent.
+  - A slow tool of an MCP server is not shown as failed while it still works.
+  - What you type first in a copy of a conversation gets its places from the graph.
+- **Projects**
+  - A session keeps its past when you edit an earlier message: a line shows where Codex went on. Before, only
+    the part after the edit was shown.
+  - Copies and edited conversations count what they used themselves. "Import past Codex sessions" counted the
+    beginning again for each. Import once more, and the numbers from before are corrected. It counts the
+    sessions that you archived too.
+  - Commands are shown without Argus's own words around them, and sessions typed in a terminal are called
+    "Terminal" again.
+- **Who answers Codex's questions.** Behind Argus, newer versions of Codex ask you, where a model would answer
+  when Codex talks to OpenAI directly. The way back was described wrongly: "Approve for me" in `/permissions`
+  counts for that one session. For all of them it is the line `approvals_reviewer = "auto_review"` at the top of
+  `~/.codex/config.toml`, for one run `codex exec --approvals-reviewer auto-review` (in 0.160.0
+  `codex exec --approve-for-me`). Argus never writes that line.
+- **With Codex's memories switched on** (they are off by default), a new chat could go without any help from
+  Argus for its whole life, because Codex reads an older conversation under the new one's name.
+- **The cache holds in one more case**: when Argus ends or restarts while the model thinks.
+- **Shorter output**: long logs of `docker`, `kubectl` and `journalctl` that have an id in every line are cut
+  too and keep their errors; `docker`, `kubectl`, `curl`, `gh` and `terraform` are shortened in your own
+  `codex exec` again, and in its agents; the note on code that exists already also reads a patch that the model
+  writes in a script.
+- **With several Codex installed in the usual folders**, Argus takes the one that a new terminal finds. One that
+  you install where none was before is found within a minute. An update is noticed behind Volta, mise and pnpm too,
+  within five minutes; a chat says when an update waits for running work.
+- In `argus run` the model is told at once that it gets no more rights, as nobody is there to say yes. The check
+  of `hooks.json` knows what 0.180.0 added. The Cache page and `argus report` say how to switch off two new tools
+  that cost tokens.
+- Argus answers Codex's question how to sign in to the graph tools (`/.well-known/…`) itself. It went to OpenAI.
+
+**Not tried**: the Codex desktop app with this version, and OpenAI itself, as the tests ran against a stand-in.
+In a company's ChatGPT workspace that has an address of its own, Codex does not use that address through Argus;
+see "Limits" in the [README](README.md#10-limits).
+
 ## v0.5.0 (2026-12-25)
 
 Develop with Codex in Argus.app itself, and let Argus decide when a long conversation is summarized.

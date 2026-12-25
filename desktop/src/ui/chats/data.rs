@@ -33,8 +33,10 @@ use crate::ui::widgets::Tone;
 const EVERY: Duration = Duration::from_secs(2);
 const STARTING: Duration = Duration::from_millis(500);
 const UNSUPPORTED: Duration = Duration::from_secs(60);
-/// How often the list is asked for while it is shown.
+/// How often the list is asked for while it is shown, and what was searched for: for that Codex
+/// reads all chats.
 const LIST_EVERY: Duration = Duration::from_secs(15);
+const SEARCH_EVERY: Duration = Duration::from_secs(60);
 /// How long the search waits for the next letter.
 const TYPING: Duration = Duration::from_millis(200);
 
@@ -271,7 +273,12 @@ impl ChatData {
 
     /// Asks for the list when it is shown and old.
     fn keep_list(&mut self, cx: &mut Context<Self>) {
-        let due = self.list_at.is_none_or(|at| at.elapsed() >= LIST_EVERY);
+        let every = if self.query.search.is_empty() {
+            LIST_EVERY
+        } else {
+            SEARCH_EVERY
+        };
+        let due = self.list_at.is_none_or(|at| at.elapsed() >= every);
         if due && self.is_ready() && self.is_list_shown(cx) {
             self.ask_list(None, cx);
         }
@@ -317,13 +324,15 @@ impl ChatData {
             return;
         }
         let size = page.threads.len();
+        // Nothing was found up to there either, and the way on is behind that.
+        let is_behind = same && size == 0 && page.next.is_some();
         self.listed = if same && page.next.is_some() {
-            words::renewed(page.threads, &self.listed)
+            words::renewed(page.threads, &self.listed, &self.query.search)
         } else {
             page.threads
         };
         // With older pages behind it, the way on is behind the last of those.
-        if self.listed.len() == size {
+        if self.listed.len() == size && !is_behind {
             self.next = page.next;
         }
     }

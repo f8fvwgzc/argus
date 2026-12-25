@@ -12,14 +12,27 @@
 //!
 //! The limit is all that is written: every other byte stays, and so does the
 //! list's tag. Codex compares that tag with the one that comes with every answer
-//! of a model and asks for the list again when they differ, so a tag of Argus's
-//! own would cost a request each time.
+//! of a model ([`NAMES_THE_LIST`]) and asks for the list again when they differ, so a
+//! tag of Argus's own in the list would cost a request each time. A conversation that
+//! is open does not ask by itself. So the first answer it gets after the limit changed
+//! names a list that Codex does not have, and only that one: the next one does it again
+//! only when nobody has asked for the list since.
 
 use crate::responses::{element_spans, top_level_spans};
 use argus_core::codex_setup::{CodexRoute, CodexSetup};
 use argus_usage::REVIEWER_MODEL;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+/// The header of an answer that names the provider's list of models of now, by its tag.
+pub(crate) const NAMES_THE_LIST: &str = "x-models-etag";
+
+/// Codex can begin a conversation with a list that is up to five minutes old
+/// (codex-rs/models-manager/src/manager.rs). Some seconds more are for its way here.
+pub(crate) const KEPT_SECONDS: i64 = 330;
+
+/// So many answers in a row name a list that Codex does not have, when it does not ask for it.
+pub(crate) const TOLD_AT_MOST: u32 = 3;
 
 /// The longest list that is read. A longer one goes through as it comes.
 pub(crate) const MAX_LIST: usize = 8 * 1024 * 1024;
@@ -74,6 +87,8 @@ pub(crate) struct Sent {
     pub at: i64,
     /// The limit that was set here then.
     pub limit: u64,
+    /// It was asked for with a ChatGPT login, not for a provider of the user's own.
+    pub chatgpt: bool,
     /// `None` when Argus could not read the list.
     pub models: Option<Vec<Listed>>,
 }
@@ -173,8 +188,8 @@ fn in_words<'a>(
     }
     if set == 0 {
         let text = if sent.is_some_and(|s| s.limit > 0) {
-            "No limit is set here. Codex goes back to 90% of the model's window with its next list of models: at its \
-             start, or within five minutes while it runs."
+            "No limit is set here. Codex goes back to 90% of the model's window with its next list of models: after \
+             the next answer in an open conversation, at its start, or within five minutes while it runs."
         } else {
             "No limit is set here, so Codex compacts at 90% of the model's window."
         };
@@ -198,15 +213,15 @@ fn in_words<'a>(
     }
     let Some(sent) = sent else {
         let text = format!(
-            "Codex gets this limit when it next asks Argus for its list of models, which it does only with a ChatGPT \
+            "Codex gets this limit when it next asks Argus for its list of models, which it does with a ChatGPT \
              sign-in; with an API key, set {line} in ~/.codex/config.toml. Chats and issues in Argus have the limit \
              either way."
         );
         return ("waiting", text);
     };
     if sent.limit != set {
-        let text = "Codex gets the new limit with its next list of models: at its start, or within five minutes while \
-                    it runs.";
+        let text = "Codex gets the new limit with its next list of models: after the next answer in an open \
+                    conversation, at its start, or within five minutes while it runs.";
         return ("waiting", text.to_string());
     }
     let Some(models) = &sent.models else {

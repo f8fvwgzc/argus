@@ -145,7 +145,7 @@ fn a_thread_that_began_without_the_code_gets_it_once() {
     assert!(b.called(1).stdin.contains("Earlier work."), "that needs no graph");
     // Still no code: nothing is said twice, and nothing new is known.
     b.discuss(id, "And?");
-    assert_eq!(b.called(2).stdin, "And?\n");
+    assert_eq!(b.called(2).stdin, "Message from the developer:\n\nAnd?\n");
 
     knows(&b, CODE, true);
     b.discuss(id, "Is warm_cache slow?");
@@ -158,7 +158,7 @@ fn a_thread_that_began_without_the_code_gets_it_once() {
     assert!(argus_board::is_board_prompt(&told), "the proxy leaves it alone");
     assert!(!told.contains("It forgets."), "the thread has the issue");
     b.discuss(id, "Good.");
-    assert_eq!(b.called(4).stdin, "Good.\n");
+    assert_eq!(b.called(4).stdin, "Message from the developer:\n\nGood.\n");
     let first = "Fix\n\nIt forgets.";
     let late = |message: &str| format!("{message}\n\n{first}");
     assert_eq!(asked(&b), [first.into(), late("And?"), late("Is warm_cache slow?")]);
@@ -183,7 +183,7 @@ fn a_run_that_never_read_the_code_is_told_again() {
     record.data = record.data.replace(r#","no_code":false"#, "");
     store.put_records(&[record]).unwrap();
     b.discuss(&id, "Good.");
-    assert_eq!(b.called(4).stdin, "Good.\n");
+    assert_eq!(b.called(4).stdin, "Message from the developer:\n\nGood.\n");
 }
 
 #[test]

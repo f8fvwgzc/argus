@@ -24,8 +24,16 @@ use std::time::{Duration, Instant};
 /// behind can hold the pipe open. Of a stopped run nobody needs the answer.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 const STOPPED_DRAIN: Duration = Duration::from_millis(300);
+/// How long Argus's own count of a run may come behind that of Codex.
+const COUNT_GRACE: Duration = Duration::from_secs(1);
 /// The end of stderr kept for an error, in bytes.
 const STDERR_KEPT: usize = 8 * 1024;
+/// What Codex says of a thread that another Codex has open. It holds one for a minute more
+/// after somebody left it.
+const OPEN_ELSEWHERE: &str = "already has an active writer";
+/// Part of the lines that Codex logs in each run behind Argus, which speaks no WebSocket:
+/// Codex goes on without it.
+const NO_WEBSOCKET: &str = "endpoint::responses_websocket";
 
 /// To the thread that follows a process.
 pub(crate) enum Message {
@@ -64,6 +72,7 @@ pub(crate) fn start(
     // be another one there. Before the launch, as the shell can take seconds.
     let codex = start.pick.provider == ProviderId::Codex;
     let terminal = codex.then(terminal::variables).flatten();
+    let counted = start.thread.as_deref().map(|thread| host.counted(thread));
     let (mut child, sender, messages) = slot.launch(&task.dir, || {
         let child = start.command(terminal.as_ref()).spawn();
         let child = child.with_context(|| format!("{name} could not be started"))?;
@@ -87,7 +96,8 @@ pub(crate) fn start(
             let _ = sender.send(Message::Output(report));
         });
     }
-    std::thread::spawn(move || follow(&job, &start, child, &messages, &stderr, began));
+    let counted = counted.unwrap_or_default();
+    std::thread::spawn(move || follow(&job, &start, child, &messages, &stderr, began, counted));
     Ok(())
 }
 
@@ -107,7 +117,12 @@ fn read(job: &Job, start: &Start, stdout: impl BufRead, told: Told) -> Report {
         for event in (dialect.read)(&line, &start.dir) {
             match event {
                 Event::Thread(id) if report.thread.as_ref() != Some(&id) => {
+                    let begins = start.thread.is_none() && report.thread.is_none();
                     job.change_thread("the thread", |thread| {
+                        if begins {
+                            // It has read nothing yet, whatever the one before it had.
+                            *thread = Default::default();
+                        }
                         if thread.id.as_ref() != Some(&id) {
                             thread.id = Some(id.clone());
                             thread.used = Some(Tokens::default());
@@ -119,7 +134,7 @@ fn read(job: &Job, start: &Start, stdout: impl BufRead, told: Told) -> Report {
                 Event::Turn => {
                     // Only now the prompt is part of the thread.
                     if let Some(told) = told.take() {
-                        before = job.has_read(told);
+                        before = job.has_read(told, start.named);
                     }
                 }
                 Event::Heard(heard) => {
@@ -146,6 +161,7 @@ fn read(job: &Job, start: &Start, stdout: impl BufRead, told: Told) -> Report {
                     job.note(&error);
                     report.error = Some(error);
                 }
+                Event::Warned(warning) => job.with_steps(|steps, host| steps.warn(host, &warning)),
             }
         }
         // A CLI says a message in one piece.
@@ -167,7 +183,30 @@ fn since(before: Tokens, now: Tokens) -> Tokens {
     }
 }
 
+/// What the run used. Argus counts all of its requests, and had counted `before` when the run
+/// began. Codex's own count, `own`, leaves out the summaries of its compactions and its agents,
+/// has in it what a terminal used in the thread since the last run, and is missing when the run
+/// did not end well: it is only for a Codex whose requests go elsewhere.
+fn used(job: &Job, thread: Option<&str>, before: Tokens, own: Option<Tokens>) -> Option<Tokens> {
+    let least = own.unwrap_or_default();
+    let until = Instant::now() + COUNT_GRACE;
+    while let Some(thread) = thread {
+        let counted = since(before, job.counted(thread));
+        if counted.total() == 0 {
+            break;
+        }
+        // The last answer is counted a moment after Codex has it.
+        let is_all = counted.input >= least.input && counted.output >= least.output;
+        if is_all || Instant::now() >= until {
+            return Some(counted);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    own
+}
+
 /// Wait for the process, stop it when asked, and record how it ended.
+/// `counted`: what Argus had counted for its thread before it.
 fn follow(
     job: &Job,
     start: &Start,
@@ -175,6 +214,7 @@ fn follow(
     messages: &Receiver<Message>,
     stderr: &Receiver<String>,
     began: Instant,
+    counted: Tokens,
 ) {
     let mut report: Option<Report> = None;
     let mut ending: Option<Ending> = None;
@@ -240,8 +280,8 @@ fn follow(
         stopped,
         Outcome {
             error,
+            tokens: used(job, report.thread.as_deref(), counted, report.tokens),
             answer: report.answer,
-            tokens: report.tokens,
         },
     );
 }
@@ -252,8 +292,13 @@ fn failure(job: &Job, start: &Start, code: Option<i32>, report: &Report, stderr:
     let dialect = dialect(start.pick.provider);
     let name = start.pick.provider.name();
     let error = error_of(name, job.task.mode, code, report, stderr)?;
-    let lost = [&error, stderr].iter().any(|said| said.contains(dialect.lost));
-    if report.thread.is_none() && start.thread.is_some() && lost {
+    let says = |words: &str| [&error, stderr].iter().any(|said| said.contains(words));
+    if says(OPEN_ELSEWHERE) {
+        return Some(format!(
+            "This issue's conversation is open in another {name}. Close it there and try again in a minute."
+        ));
+    }
+    if report.thread.is_none() && start.thread.is_some() && says(dialect.lost) {
         // The user deleted the thread: the next run starts a new one.
         job.change_thread("the lost thread", |thread| *thread = Default::default());
         return Some(format!(
@@ -289,7 +334,9 @@ fn error_of(name: &str, mode: Mode, code: Option<i32>, report: &Report, stderr: 
         let silent = mode == Mode::Discuss && report.answer.is_none();
         return silent.then(|| format!("{name} ended without an answer, ask again"));
     }
-    let stderr = tail(stderr);
+    let is_reason = |line: &&str| !line.contains(NO_WEBSOCKET) && !is_no_error(line);
+    let log: Vec<&str> = stderr.lines().filter(is_reason).collect();
+    let stderr = tail(&log.join("\n"));
     Some(match (&report.failed, &report.error) {
         (Some(error), _) | (None, Some(error)) => error.clone(),
         (None, None) if !stderr.is_empty() => stderr,
@@ -299,6 +346,15 @@ fn error_of(name: &str, mode: Mode, code: Option<i32>, report: &Report, stderr: 
             None => format!("{name} was ended by another program"),
         },
     })
+}
+
+/// A line of Codex's own log that tells of no error: the time, which may be cut off, the
+/// level, and where it is from.
+fn is_no_error(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    let is_time = |word: &&str| word.ends_with('Z') && word.contains('T');
+    let level = words.find(|word| !is_time(word));
+    matches!(level, Some("WARN" | "INFO" | "DEBUG" | "TRACE"))
 }
 
 /// Read a pipe to its end in a thread and keep the last [`STDERR_KEPT`] bytes.
@@ -340,6 +396,20 @@ mod tests {
             "bad flag"
         );
         assert_eq!(says(Some(2), &none, "").unwrap(), "Codex ended with exit code 2");
+        let log = "2026-12-25T03:30:36Z ERROR codex_api::endpoint::responses_websocket: failed to connect to \
+                   Responses WebSocket stage=Unknown\n";
+        assert_eq!(says(None, &none, log).unwrap(), "Codex was ended by another program");
+        let both = format!("bad flag\n{log}");
+        assert_eq!(says(Some(2), &none, &both).unwrap(), "bad flag");
+        let place = "codex_mcp_startup: MCP server unavailable server_name=\"docs\"";
+        let warned = format!("{log}  WARN {place}\n2026-12-25T05:55:19.927054Z  WARN {place}\n");
+        assert_eq!(
+            says(None, &none, &warned).unwrap(),
+            "Codex was ended by another program"
+        );
+        let error = "2026-12-25T05:55:20Z ERROR codex_core: no space left";
+        let failed = format!("{warned}{error}\n");
+        assert_eq!(says(None, &none, &failed).unwrap(), error);
         assert_eq!(says(Some(0), &none, "").unwrap(), "Codex ended without an answer");
         let retried = Report {
             error: Some("reconnecting".into()),

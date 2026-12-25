@@ -365,6 +365,59 @@ fn a_key_in_codex_counts_in_the_words_of_each_version() {
 }
 
 #[test]
+fn a_sign_in_that_codex_cannot_read_is_given_anew() {
+    let home = Home::new();
+    let status = "Error checking login status: failed to deserialize CLI auth from file: EOF while parsing\n";
+    let files = [("version", "codex-cli 0.180.0"), ("status", status), ("signed-out", "")];
+    home.install("codex", &files);
+    let codex = home.open().looked_at("codex");
+    let detail = "Codex cannot read its own sign-in. Run `codex login` in Terminal, then check again.";
+    assert_eq!((&codex["state"], &codex["detail"]), (&json!("failed"), &json!(detail)));
+}
+
+#[test]
+fn a_version_is_known_before_the_first_look_is_over() {
+    let home = Home::new();
+    let open = home.open();
+    assert_eq!(open.0.version(ProviderId::Codex), None, "not installed");
+    home.install(
+        "codex",
+        &[("version", "codex-cli 0.180.0"), ("status", "Logged in using ChatGPT")],
+    );
+    assert_eq!(open.0.version(ProviderId::Codex), Some((0, 180)));
+    open.looked_at("codex");
+    let asked = home.read("codex", "calls").lines().count();
+    assert_eq!(open.0.version(ProviderId::Codex), Some((0, 180)));
+    assert_eq!(
+        home.read("codex", "calls").lines().count(),
+        asked,
+        "nobody is asked again"
+    );
+    assert_eq!(open.0.version(ProviderId::Openai), None, "no program");
+}
+
+#[test]
+fn a_cli_that_was_updated_is_looked_at_again_at_once() {
+    let home = Home::new();
+    let install = |version: &str| {
+        let status = ("status", "Logged in using ChatGPT\n");
+        home.install("codex", &[("version", version), status]);
+    };
+    install("codex-cli 0.160.0\n");
+    let open = home.open();
+    assert_eq!(open.looked_at("codex")["version"], "0.160.0");
+    // The same file: what was seen holds.
+    home.write("codex", "version", "codex-cli 0.170.0\n");
+    assert_eq!(open.provider("codex")["version"], "0.160.0");
+    // An update puts another one there.
+    std::fs::remove_file(home.bin().join("codex")).unwrap();
+    install("codex-cli 0.180.0\n");
+    assert_eq!(open.provider("codex")["state"], "checking");
+    assert_eq!(open.looked_at("codex")["version"], "0.180.0");
+    assert_eq!(open.0.version(ProviderId::Codex), Some((0, 180)));
+}
+
+#[test]
 fn a_cli_that_does_not_answer_failed() {
     let home = Home::new();
     home.install("codex", &[("version", "")]);

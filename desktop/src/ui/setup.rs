@@ -189,12 +189,9 @@ fn codex_stands(installed: Option<bool>, codex: Option<&CodexStatus>, busy: bool
             return Step::new(DotState::Idle, "Not through Argus", format!("{why} {then}"), None);
         }
         if c.through_argus() {
-            return Step::new(
-                DotState::Up,
-                "Connected",
-                "Codex's model requests go through Argus.",
-                None,
-            );
+            let more = c.next.as_ref().map(|more| format!(" {more}"));
+            let text = format!("Codex's model requests go through Argus.{}", more.unwrap_or_default());
+            return Step::new(DotState::Up, "Connected", text, None);
         }
     }
     if installed == Some(false) {
@@ -837,6 +834,16 @@ mod tests {
         };
         let step = codex_step(true, Some(true), Some(&effective), false, false);
         assert_eq!((step.word, step.button), ("Connected", None));
+        // Right after connecting it says what that changes about approval questions.
+        let fresh = CodexStatus {
+            next: Some("Through Argus, Codex asks you.".into()),
+            ..effective
+        };
+        let step = codex_step(true, Some(true), Some(&fresh), false, false);
+        assert_eq!(
+            step.text,
+            "Codex's model requests go through Argus. Through Argus, Codex asks you."
+        );
     }
 
     #[test]

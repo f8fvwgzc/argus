@@ -236,6 +236,7 @@ fn request(sandbox: Option<&str>, approve_for_me: bool) -> SessionRequest {
         sandbox: sandbox.map(str::to_string),
         approve_for_me,
         raw: false,
+        model_reviews: false,
     }
 }
 
@@ -252,6 +253,8 @@ fn approve_for_me_takes_the_place_of_the_sandbox_on_the_command_line() {
             "gpt-x",
             "-s",
             "workspace-write",
+            "-c",
+            "approval_policy=\"never\"",
             "-"
         ]
     );
@@ -273,6 +276,18 @@ fn approve_for_me_takes_the_place_of_the_sandbox_on_the_command_line() {
     let args = codex_args(&request(Some("read-only"), true));
     assert!(!args.iter().any(|a| a == "-s" || a == "--sandbox"), "{args:?}");
     assert!(!codex_args(&request(None, false)).iter().any(|a| a == "-s"));
+}
+
+#[test]
+fn a_model_that_answers_what_codex_asks_is_asked() {
+    let asked = SessionRequest {
+        model_reviews: true,
+        ..request(None, false)
+    };
+    assert_eq!(
+        codex_args(&asked),
+        ["exec", "--json", "-C", "/work/copy", "-m", "gpt-x", "-"]
+    );
 }
 
 #[test]
