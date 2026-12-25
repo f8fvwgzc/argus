@@ -86,7 +86,7 @@ impl IssueView {
             if issue.updated_at > issue.created_at {
                 dates = format!("{dates} · Updated {}", widgets::when_long(issue.updated_at));
             }
-            meta.push(parts::meta_item(icons::calendar(), dates));
+            meta.push(reader::fact("issue-dates", icons::calendar(), dates));
         }
         parts::ReaderHeader {
             id: "issue-header",

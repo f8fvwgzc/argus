@@ -144,14 +144,12 @@ const OPTIONS: &[&str] = &[
     "lines",
     "range",
 ];
-/// MCP sessions remembered at once; the oldest is forgotten first.
+/// Sessions remembered at once; the oldest is forgotten first.
 const MAX_SESSIONS: usize = 64;
 /// Answers remembered per session for [`Server::dedup`].
 const MAX_ANSWERS: usize = 256;
-/// The session of the stdio transport: one client per process.
-pub const STDIO_SESSION: &str = "stdio";
 
-/// What one MCP session (one client connection) has received.
+/// What a session (see [`Server::call_in`]) has received.
 #[derive(Debug, Default)]
 struct McpSession {
     /// Symbol id -> hash of the source already returned whole.
@@ -346,6 +344,15 @@ pub fn reply(message: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<Strin
     }
 }
 
+/// The Codex thread whose conversation gets the answer to a `tools/call`.
+/// Other clients do not say who asks, and what a code-mode script prints of an
+/// answer (Codex names its calls `exec-<uuid>`) nobody knows.
+pub fn thread(message: &Value) -> Option<&str> {
+    let meta = message.pointer("/params/_meta")?;
+    let from_script = meta["callId"].as_str().is_some_and(|id| id.starts_with("exec-"));
+    meta["threadId"].as_str().filter(|_| !from_script)
+}
+
 /// The tool a client means by `raw`: its name, also when it comes with the
 /// server's name in front (`local_graph.search_code_context`,
 /// `mcp__local_graph__search_code_context`), in other case or with dashes.
@@ -443,10 +450,7 @@ pub struct Server {
     root: PathBuf,
     index: IndexOptions,
     refresh: Arc<Refresh>,
-    /// What each MCP session received, by session id. A call without a
-    /// session (an HTTP client that sent no `Mcp-Session-Id`) is answered
-    /// in full, with nothing remembered: one client is never told that it
-    /// already has what another one received.
+    /// What each session received, by its name (see [`Server::call_in`]).
     sessions: HashMap<String, McpSession>,
     session_order: VecDeque<String>,
     /// The session of the call being answered.
@@ -947,14 +951,18 @@ impl Server {
         Some(self.sessions.entry(id).or_default())
     }
 
-    /// Run one tool for the stdio client and return its text.
+    /// Run one tool for the client on stdio and return its text. Nothing says
+    /// here when that client drops an earlier answer, so each one is whole.
     pub fn call(&mut self, name: &str, args: &Value) -> Result<String> {
-        self.call_in(Some(STDIO_SESSION), name, args)
+        self.call_in(None, name, args)
     }
 
-    /// Run one tool for an MCP session (`None`: a client without one) and
-    /// return its text. The name and the arguments are taken as
-    /// [`tool_name`] and [`arguments`] read them.
+    /// Run one tool and return its text. An answer may point to an earlier one
+    /// of the same `session`, so that is a name for as long as nothing leaves
+    /// the conversation of the one who asks: after a compaction it is another.
+    /// `None`: the caller cannot tell, and every answer is whole. The tool's
+    /// name and the arguments are taken as [`tool_name`] and [`arguments`]
+    /// read them.
     pub fn call_in(&mut self, session: Option<&str>, name: &str, args: &Value) -> Result<String> {
         let name = tool_name(name);
         let args = arguments(&json!({ "arguments": args }));
@@ -963,16 +971,6 @@ impl Server {
         self.passing = false;
         let text = self.run(&name, &args)?;
         Ok(self.dedup(&name, &args, text))
-    }
-
-    /// Forget the answer a call got: the client never received it (it had
-    /// gone before the answer was written), so the same call again must get
-    /// the answer whole, not a pointer to it.
-    pub fn forget(&mut self, session: Option<&str>, name: &str, args: &Value) {
-        let key = format!("{} {}", tool_name(name), arguments(&json!({ "arguments": args })));
-        if let Some(s) = session.and_then(|id| self.sessions.get_mut(id)) {
-            s.answers.remove(&key);
-        }
     }
 
     /// The same call with the same answer as earlier in the session gets a

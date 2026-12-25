@@ -29,7 +29,7 @@ use argus_retrieve::near_tables;
 use argus_retrieve::same::{self, Level, Same, SameOptions};
 use argus_store::GraphStore;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -301,6 +301,19 @@ impl Edit {
         self.files().iter().any(|written| same_path(written, file))
     }
 
+    /// The lines a patch adds, under the file it adds them to, as written there.
+    pub(super) fn added(&self) -> Vec<(String, Vec<&str>)> {
+        let mut out: Vec<(String, Vec<&str>)> = Vec::new();
+        for line in self.text.lines() {
+            if let Some((added, (_, lines))) = line.strip_prefix('+').zip(out.last_mut()) {
+                lines.push(added);
+            } else if line.starts_with("*** ") {
+                out.extend(patched_in(line).pop().map(|file| (file, Vec::new())));
+            }
+        }
+        out
+    }
+
     /// `word` stands in what it wrote: the added lines of a patch, or all of
     /// any other text.
     fn wrote(&self, word: &str) -> bool {
@@ -313,7 +326,7 @@ impl Edit {
 }
 
 /// `word` stands in `text` whole, in any case.
-fn has_word(text: &str, word: &str) -> bool {
+pub(super) fn has_word(text: &str, word: &str) -> bool {
     let of_a_name = |c: char| c.is_alphanumeric() || c == '_';
     let (text, word) = (text.to_lowercase(), word.to_lowercase());
     !word.is_empty()
@@ -445,14 +458,7 @@ impl Request {
                 ..Kept::default()
             };
         }
-        let desk = match opts.beside.as_ref().filter(|beside| beside.root() == graph.root) {
-            Some(beside) => Desk::Beside(beside),
-            None => Desk::Here {
-                store: graph.store,
-                root: graph.root,
-                until,
-            },
-        };
+        let desk = desk_of(graph, opts, until);
         // A request waits for this work only as long as a note it sends may
         // take; one that sends none of the kind does not wait at all.
         let wait = |kind: Kind| if kind.is_sent(opts) { until } else { Instant::now() };
@@ -499,7 +505,7 @@ impl Request {
         if !compare && new_tables.is_empty() && looked_at.is_none() && (!settled || b.kept.waiting.is_empty()) {
             return None;
         }
-        let work = work_of(&self.steps, &mut places, until);
+        let work = work_of(&self.steps, &HashMap::new(), &mut places, until);
         let mut sent: Option<Ready> = None;
         let mut unsent: Option<Ready> = None;
         for kind in [Kind::Tables, Kind::Same, Kind::Names] {
@@ -546,6 +552,7 @@ impl Request {
         b.kept.remember(&ready, true);
         Some(Note {
             text: ready.text,
+            role: "developer",
             about: ready.things.into_iter().map(|t| t.about).collect(),
             ..Note::default()
         })
@@ -591,6 +598,26 @@ impl Request {
         }
         read
     }
+}
+
+/// Where the slow work on `graph` is done, which may take until `until` when
+/// it is done here.
+fn desk_of<'a>(graph: &Graph<'a>, opts: &'a Options, until: Instant) -> Desk<'a> {
+    match opts.beside.as_ref().filter(|beside| beside.root() == graph.root) {
+        Some(beside) => Desk::Beside(beside),
+        None => Desk::Here {
+            store: graph.store,
+            root: graph.root,
+            until,
+        },
+    }
+}
+
+/// The schema of `graph` as it is now, when it is there by `until`.
+pub(super) fn schema_of(graph: &Graph, opts: &Options, until: Instant) -> Option<Arc<Schema>> {
+    let run = argus_retrieve::finished_run(graph.store).ok().flatten()?;
+    let read = desk_of(graph, opts, until).schema(&run.id, opts.read_schema, until)?;
+    read.schema.as_ref().clone().ok().filter(|_| read.run == run.id)
 }
 
 impl Kept {
@@ -1186,7 +1213,7 @@ fn added_by(edits: &[Edit], function: &NodeRec, lines: Option<&BTreeSet<String>>
 
 /// A line of code without the space around it, when it says more than a
 /// bracket: `}` stands in every function.
-fn telling(line: &str) -> Option<&str> {
+pub(super) fn telling(line: &str) -> Option<&str> {
     let line = line.trim();
     line.contains(|c: char| c.is_alphanumeric()).then_some(line)
 }

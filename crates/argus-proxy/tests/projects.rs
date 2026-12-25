@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -76,11 +77,19 @@ fn serve(daemon: Arc<Daemon>) -> Served {
     }
 }
 
-fn get(agent: &ureq::Agent, base: &str, path: &str) -> (u16, Value) {
-    let response = agent.get(format!("{base}{path}")).call().unwrap();
+fn agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder().http_status_as_error(false);
+    ureq::Agent::new_with_config(config.timeout_global(Some(Duration::from_secs(60))).build())
+}
+
+fn read(response: ureq::http::Response<ureq::Body>) -> (u16, Value) {
     let status = response.status().as_u16();
     let body = response.into_body().read_to_vec().unwrap();
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+fn get(agent: &ureq::Agent, base: &str, path: &str) -> (u16, Value) {
+    read(agent.get(format!("{base}{path}")).call().unwrap())
 }
 
 #[test]
@@ -135,7 +144,7 @@ fn projects_routes_answer_the_contract() {
     cfg.codex_home = Some(home.clone());
     let daemon = Daemon::open(cfg).unwrap();
     let served = serve(daemon);
-    let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build());
+    let agent = agent();
     let base = served.base.clone();
 
     let (status, list) = get(&agent, &base, "/argus/api/projects");
@@ -259,4 +268,85 @@ fn projects_routes_answer_the_contract() {
         assert_eq!(status, 400, "{path}: {body}");
         assert!(body["error"].is_string(), "{path}: {body}");
     }
+}
+
+/// Works like a click on Commit and on Push does.
+#[test]
+fn a_worktree_is_committed_and_pushed_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (repo, remote) = (root.join("repo"), root.join("remote.git"));
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+    git(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    // The daemon's git reads the settings of this computer, these win over them.
+    let hooks = repo.join(".git/hooks");
+    for (name, value) in [
+        ("user.name", "Dev"),
+        ("user.email", "dev@example.com"),
+        ("commit.gpgSign", "false"),
+        ("core.hooksPath", hooks.to_str().unwrap()),
+    ] {
+        git(&repo, &["config", name, value]);
+    }
+    std::fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+    let day = root.join("codex/sessions/2026/01/01");
+    std::fs::create_dir_all(&day).unwrap();
+    let meta = json!({ "id": "thread-1", "timestamp": "2026-01-01T00:00:00.000Z", "cwd": repo,
+                       "originator": "codex_cli_rs", "source": "cli" });
+    let rollout = "rollout-2026-01-01T00-00-00-00000000-0000-0000-0000-000000000001.jsonl";
+    std::fs::write(day.join(rollout), line("session_meta", meta)).unwrap();
+    let mut cfg = Config::new(root.join("data"));
+    cfg.port = 0;
+    cfg.codex_home = Some(root.join("codex"));
+    let served = serve(Daemon::open(cfg).unwrap());
+    let agent = agent();
+
+    let (_, list) = get(&agent, &served.base, "/argus/api/projects");
+    let id = list["projects"][0]["id"].as_str().unwrap();
+    let path = format!("/argus/api/projects/{id}/git");
+    let look = |worktree: &str| get(&agent, &served.base, &format!("{path}?worktree={}", enc(worktree)));
+    let post = |path: &str, headers: &[(&str, &str)], body: Value| {
+        let mut request = agent.post(format!("{}{path}", served.base));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        read(request.send(body.to_string()).unwrap())
+    };
+    let json_type = ("Content-Type", "application/json");
+    let step = |body: Value| post(&path, &[json_type], body);
+
+    let commit = json!({ "worktree": repo, "do": "commit", "message": "Add a" });
+    for headers in [&[][..], &[json_type, ("Origin", "https://evil.example")]] {
+        assert_eq!(post(&path, headers, commit.clone()).0, 403);
+    }
+    let (status, state) = look(repo.to_str().unwrap());
+    assert_eq!(
+        (status, &state["branch"], &state["changed"], &state["error"]),
+        (200, &json!("main"), &json!(1), &json!("")),
+        "{state}"
+    );
+    let (status, done) = step(commit.clone());
+    let made = git(&repo, &["rev-parse", "--short", "HEAD"]);
+    let text = format!("Committed 1 file as {made} on main.");
+    assert_eq!((status, done), (200, json!({ "ok": true, "text": text, "url": "" })));
+    let (_, done) = step(json!({ "worktree": repo, "do": "push" }));
+    assert_eq!(done["text"], "Pushed main to origin.", "{done}");
+    assert_eq!(git(&remote, &["rev-parse", "--short", "main"]), made);
+    let (_, state) = look(repo.to_str().unwrap());
+    assert_eq!((&state["changed"], &state["unpushed"]), (&json!(0), &json!(0)));
+
+    let (status, refused) = step(commit);
+    assert_eq!(
+        (status, refused),
+        (400, json!({ "error": "there is nothing to commit" }))
+    );
+    assert_eq!(step(json!({ "worktree": root, "do": "push" })).0, 400);
+    assert_eq!(look(root.to_str().unwrap()).0, 400);
+    // The other paths of a project only read.
+    assert_eq!(
+        post(&path.replace("/git", "/review"), &[json_type], json!({})),
+        (400, json!({ "error": "no such endpoint" }))
+    );
 }

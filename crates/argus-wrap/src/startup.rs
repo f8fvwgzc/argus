@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, LazyLock};
@@ -148,7 +149,18 @@ impl Shells {
     /// shell itself (`names_shell`): once a `turn`, and when a start file
     /// changes or Codex's copy of the user's terminal comes. `None` when one of
     /// them does not say; that one is waited for once more, in the next turn.
-    pub fn ask(&mut self, places: &Places, noted: &Noted, turn: &str, project: &Path, names_shell: bool) -> Option<()> {
+    /// The answer is for all commands of the turn, so `project` has every folder
+    /// that counts as the project, not only the one this command starts in.
+    /// `version` is the one of Codex.
+    pub fn ask(
+        &mut self,
+        places: &Places,
+        noted: &Noted,
+        turn: &str,
+        project: &[&Path],
+        version: Option<&str>,
+        names_shell: bool,
+    ) -> Option<()> {
         for shell in to_ask(places.shell.as_deref(), names_shell) {
             let files = start_files(&shell, places.home.as_deref());
             let texts: Vec<String> = files.iter().filter_map(|file| text_of(file)?).collect();
@@ -167,7 +179,7 @@ impl Shells {
                 noted.keep(about);
                 before.said
             } else {
-                let said = Question::new(&shell, places, noted.session(), project).ask(LIMIT);
+                let said = Question::new(&shell, places, noted.session(), project, version).ask(LIMIT);
                 let mut turns = before.turns;
                 turns.push(turn.to_string());
                 turns.drain(..turns.len().saturating_sub(TURNS));
@@ -269,7 +281,7 @@ impl Question {
     /// have, and then a plain shell reads `~/.zshenv` with all of it. That one
     /// takes the first one's place (`exec`), which so never does what the user
     /// wants done when a terminal ends.
-    fn new(shell: &Path, places: &Places, session: &str, project: &Path) -> Question {
+    fn new(shell: &Path, places: &Places, session: &str, project: &[&Path], version: Option<&str>) -> Question {
         let ask = if kind(shell) == "zsh" { ZSH } else { BASH };
         let path = |path: &Path| quoted(&path.to_string_lossy());
         // The terminals may have had a folder of the project's on their path.
@@ -285,7 +297,7 @@ impl Question {
             shell: shell.to_path_buf(),
             command: format!("{ask}; {load}exec {} -c {}", path(shell), quoted(ask)),
             folder: places.home.clone().unwrap_or_else(|| "/".into()),
-            variables: variables(places, session, project),
+            variables: variables(places, session, project, version),
         }
     }
 
@@ -348,31 +360,62 @@ fn snapshot(codex_home: &Path, session: &str) -> Option<PathBuf> {
 }
 
 /// Whether a program of this folder may run while a shell is asked. One of the project's
-/// would run outside of Codex's sandbox, as its files would. Where the whole home is the
-/// project the start files are too, and Codex's own shells read those.
-fn is_safe(folder: &Path, places: &Places, project: &Path) -> bool {
-    let home_is_in_it = places.home.as_ref().is_some_and(|home| home.starts_with(project));
-    folder.is_absolute() && (home_is_in_it || !folder.starts_with(project))
+/// would run outside of Codex's sandbox, as its files would. Where the folder is on the disk
+/// decides, and so does each folder on the way to it: a link or `..` may lead into the
+/// project, and a link of the project leads where the model lets it. One that is not there
+/// has no programs. Where the whole home is in a folder of the project the start files are
+/// too, and Codex's own shells read those: that folder closes nothing, and the others do.
+fn is_safe(folder: &Path, closed: &[&Path]) -> bool {
+    let is_open = |step: &Path| {
+        let real = fs::canonicalize(step);
+        real.is_ok_and(|real| !closed.iter().any(|closed| is_in(&real, closed)))
+    };
+    folder.is_absolute() && folder.ancestors().all(is_open)
 }
 
-/// [`is_safe`] for the shell: what takes all other folders off its path.
-fn off_the_path(places: &Places, project: &Path) -> String {
-    if is_safe(project, places, project) {
+/// The folders of the project whose programs do not run.
+fn closed<'a>(places: &'a Places, project: &'a [&Path]) -> impl Iterator<Item = &'a Path> {
+    let home = places.home.as_ref().and_then(|home| fs::canonicalize(home).ok());
+    let has_the_home = move |folder: &Path| home.as_ref().is_some_and(|home| is_in(home, folder));
+    project.iter().copied().filter(move |folder| !has_the_home(folder))
+}
+
+/// Whether `real`, a path without links, is `folder` or below it, however that is written.
+fn is_in(real: &Path, folder: &Path) -> bool {
+    let id = |path: &Path| fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()));
+    id(folder).is_some_and(|folder| real.ancestors().any(|above| id(above) == Some(folder)))
+}
+
+/// [`is_safe`] for the shell: what takes all other folders off its path. It looks at each
+/// folder on the way to one, and from a link or `..` at all above the place that leads to.
+fn off_the_path(places: &Places, project: &[&Path]) -> String {
+    let closed = closed(places, project).map(|folder| {
+        let folder = quoted(&folder.to_string_lossy());
+        format!("$argus_up -ef {folder}")
+    });
+    let closed: Vec<String> = closed.collect();
+    if closed.is_empty() {
         return String::new();
     }
-    let project = quoted(&project.to_string_lossy());
     format!(
         "argus_all=$PATH:; PATH=; while [[ -n $argus_all ]]; do \
-         argus_one=${{argus_all%%:*}}; argus_all=${{argus_all#*:}}; \
-         case $argus_one in {project}|{project}/*) ;; /*) PATH=$PATH${{PATH:+:}}$argus_one ;; esac; done; "
+         argus_one=${{argus_all%%:*}}; argus_all=${{argus_all#*:}}; argus_by=$argus_one/; \
+         if [[ $argus_one != /* ]]; then continue; fi; \
+         while [[ -n $argus_by ]]; do argus_by=${{argus_by%/*}}; argus_up=$argus_by/; \
+         while :; do if [[ ! -d $argus_up || {} ]]; then continue 3; fi; \
+         if [[ $argus_up -ef / || ! -L $argus_by && $argus_by != */.. ]]; then break; fi; \
+         argus_up=$argus_up../; done; done; \
+         PATH=$PATH${{PATH:+:}}$argus_one; done; ",
+        closed.join(" || ")
     )
 }
 
 /// See [`Question::variables`].
-fn variables(places: &Places, session: &str, project: &Path) -> [Variables; 2] {
+fn variables(places: &Places, session: &str, project: &[&Path], version: Option<&str>) -> [Variables; 2] {
     let given = |all: &[(&str, &str)]| -> Variables { all.iter().map(|(n, v)| (n.into(), v.into())).collect() };
     let mut of_a_command = given(&OF_A_COMMAND);
     of_a_command.extend(given(&[("CODEX_SESSION_ID", session), ("CODEX_THREAD_ID", session)]));
+    of_a_command.extend(version.map(|version| ("CODEX_VERSION".into(), version.into())));
     of_a_command.extend(places.home.iter().map(|home| ("HOME".into(), home.into())));
     of_a_command.extend(set_by_user(places));
     let now: Variables = std::env::vars_os().collect();
@@ -384,7 +427,8 @@ fn variables(places: &Places, session: &str, project: &Path) -> [Variables; 2] {
     let mut fresh: Variables = now.iter().filter(|(name, _)| is_fresh(name)).cloned().collect();
     fresh.extend(given(&[("PATH", FIRST_PATH)]));
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::split_paths(&path).filter(|folder| is_safe(folder, places, project));
+    let closed: Vec<&Path> = closed(places, project).collect();
+    let path = std::env::split_paths(&path).filter(|folder| is_safe(folder, &closed));
     let mut all = now;
     all.extend(std::env::join_paths(path).map(|path| ("PATH".into(), path)));
     all.extend(given(&OF_A_SANDBOX));
@@ -633,7 +677,7 @@ mod tests {
     }
 
     fn question(shell: &Path, home: &Path) -> Question {
-        Question::new(shell, &places(home, shell), SESSION, Path::new("/nowhere"))
+        Question::new(shell, &places(home, shell), SESSION, &[Path::new("/nowhere")], None)
     }
 
     fn said(shell: &Path, home: &Path) -> Said {
@@ -799,7 +843,7 @@ mod tests {
             let runs_npx = |session: &str, turn: &str| {
                 let noted = Noted::of(&places.noted, session).unwrap();
                 let mut shells = Shells::default();
-                let said = shells.ask(&places, &noted, turn, Path::new("/nowhere"), false);
+                let said = shells.ask(&places, &noted, turn, &[Path::new("/nowhere")], None, false);
                 said.map(|()| shells.is_program("npx"))
             };
             let write = |more: &str| fs::write(home.path().join(file), format!("{count}{more}")).unwrap();
@@ -852,7 +896,7 @@ mod tests {
             let runs_npx = |turn: &str| {
                 let noted = Noted::of(&places.noted, SESSION).unwrap();
                 let mut shells = Shells::default();
-                let said = shells.ask(&places, &noted, turn, Path::new("/nowhere"), false);
+                let said = shells.ask(&places, &noted, turn, &[Path::new("/nowhere")], None, false);
                 said.map(|()| shells.is_program("npx"))
             };
             for turn in 1..=9 {
@@ -879,7 +923,7 @@ mod tests {
             said(&shell, home.path());
             assert!(!home.path().join("ended").exists(), "{}", shell.display());
             // A start file that finds no agent for the keys starts one, which stays.
-            for variables in variables(&places(home.path(), &shell), SESSION, Path::new("/nowhere")) {
+            for variables in variables(&places(home.path(), &shell), SESSION, &[Path::new("/nowhere")], None) {
                 for name in ["SSH_AUTH_SOCK", "HOME"] {
                     let is_there = variables.iter().any(|(n, _)| n == name);
                     assert_eq!(is_there, name == "HOME" || std::env::var_os(name).is_some(), "{name}");
@@ -901,7 +945,9 @@ mod tests {
             let places = places(home.path(), &shell);
             let mut shells = Shells::default();
             let noted = Noted::of(&places.noted, SESSION).unwrap();
-            shells.ask(&places, &noted, "1", Path::new("/nowhere"), false).unwrap();
+            shells
+                .ask(&places, &noted, "1", &[Path::new("/nowhere")], None, false)
+                .unwrap();
             assert!(!shells.said.names.contains("npx"));
             assert!(!shells.is_program("npx"));
             // It is where only the start file says it is.
@@ -923,14 +969,17 @@ mod tests {
             // Nor with its programs.
             let path = std::env::var_os("PATH").unwrap();
             let project = std::env::split_paths(&path).find(|f| f.is_absolute()).unwrap();
-            let [all, fresh] = variables(&places(home.path(), &shell), SESSION, &project);
             let last = |all: &Variables, name: &str| {
                 let value = all.iter().rev().find(|(n, _)| n == name).map(|(_, value)| value);
                 value.unwrap().clone()
             };
-            let folders: Vec<PathBuf> = std::env::split_paths(&last(&all, "PATH")).collect();
-            assert!(!folders.contains(&project) && !folders.is_empty());
-            assert_eq!(last(&fresh, "PATH"), FIRST_PATH);
+            for command_in in [&project, home.path(), Path::new("/")] {
+                let places = places(home.path(), &shell);
+                let [all, fresh] = variables(&places, SESSION, &[&project, command_in], None);
+                let folders: Vec<PathBuf> = std::env::split_paths(&last(&all, "PATH")).collect();
+                assert!(!folders.contains(&project) && !folders.is_empty());
+                assert_eq!(last(&fresh, "PATH"), FIRST_PATH);
+            }
         }
     }
 
@@ -971,9 +1020,21 @@ mod tests {
             for shell in here(&["zsh", "bash"]) {
                 let of_zsh = kind(&shell) == "zsh";
                 let places = places(home.path(), &shell);
-                let ask = |project: &Path| Question::new(&shell, &places, SESSION, project).ask(LONG).unwrap();
+                let ask = |project: &[&Path]| {
+                    Question::new(&shell, &places, SESSION, project, None)
+                        .ask(LONG)
+                        .unwrap()
+                };
                 let ran = |file: &str| fs::remove_file(home.path().join(file)).is_ok();
-                let said = ask(&project);
+                // The other folders of the project take nothing back.
+                for other in [project.join("src/"), "/tmp".into(), "/".into(), home.path().into()] {
+                    for folders in [[&*project, &*other], [&*other, &*project]] {
+                        ask(&folders);
+                        assert!(!ran("ran"), "{}: {folders:?}", shell.display());
+                        assert_eq!(ran("ran-its-own"), of_zsh, "{folders:?}");
+                    }
+                }
+                let said = ask(&[&project]);
                 assert!(!ran("ran"), "{}", shell.display());
                 assert_eq!(ran("ran-its-own"), of_zsh);
                 // The plain shell had the terminal's variables all the same, and that a
@@ -982,11 +1043,78 @@ mod tests {
                 assert!(said.path.contains(&project.join(".venv/bin")));
                 assert!(said.path.contains(&home.path().join("shop-tools")));
                 // Where the home is the project it makes no difference.
-                ask(home.path());
+                ask(&[home.path()]);
                 assert_eq!(ran("ran"), of_zsh, "{}", shell.display());
                 ran("ran-its-own");
             }
         }
+    }
+
+    #[test]
+    fn a_folder_of_the_project_is_known_however_it_is_written() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let home = home(&[
+            (".zshenv", "which_system"),
+            (".bash_profile", "export BASH_ENV=~/start.sh"),
+            ("start.sh", "which_system"),
+            ("shop/src/a.txt", ""),
+            ("shop/.venv/bin/which_system", "#!/bin/sh\necho >> ~/ran\n"),
+            ("elsewhere/which_system", "#!/bin/sh\necho >> ~/ran\n"),
+            ("tools/which_system", "#!/bin/sh\necho >> ~/ran-its-own\n"),
+        ]);
+        let at = |file: &str| home.path().join(file);
+        for folder in ["shop/.venv/bin", "elsewhere", "tools"] {
+            let program = format!("{folder}/which_system");
+            fs::set_permissions(at(&program), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink(at("shop"), at("link")).unwrap();
+        symlink(at("link/.venv/bin"), at("programs")).unwrap();
+        symlink(home.path(), at("home")).unwrap();
+        // The model can let this one lead to any folder it writes.
+        symlink(at("elsewhere"), at("shop/out")).unwrap();
+        let snapshots = at("codex/shell_snapshots");
+        fs::create_dir_all(&snapshots).unwrap();
+        let mut ways = vec![
+            "shop/.venv/bin/",
+            "/shop//.venv/./bin",
+            "shop/src/../.venv/bin",
+            "tools/../shop/.venv/bin",
+            "link/.venv/bin",
+            "programs",
+            "home/link/src/../.venv/bin",
+            "shop/out",
+            "link/src/../out",
+        ];
+        // Where a file has the same name in small and in capital letters.
+        ways.extend(at("SHOP").exists().then_some("Shop/.venv/bin"));
+        let places = |shell: &Path| places(home.path(), shell);
+        for project in [["shop", "shop/src"], ["link", "tools/.."]] {
+            let project = project.map(at);
+            let project = [&*project[0], &*project[1]];
+            for way in &ways {
+                let one = format!("{}/{way}", home.path().display());
+                for shell in here(&["zsh", "bash"]) {
+                    assert!(!is_safe(Path::new(&one), &project), "{one}");
+                    let copy = format!("export PATH={one}:{}/tools:/usr/bin:/bin\n", home.path().display());
+                    fs::write(snapshots.join(format!("{SESSION}.1.sh")), copy).unwrap();
+                    let question = Question::new(&shell, &places(&shell), SESSION, &project, None);
+                    question.ask(LONG).unwrap();
+                    assert!(fs::remove_file(at("ran-its-own")).is_ok(), "{}: {one}", shell.display());
+                    assert!(!at("ran").exists(), "{}: {one}", shell.display());
+                }
+            }
+        }
+        // The user's own folders stay, also when a link leads to them.
+        for own in ["tools", "elsewhere/../tools/", "home/tools"] {
+            assert!(is_safe(&at(own), &[&at("shop")]), "{own}");
+        }
+        assert!(!is_safe(&at("none"), &[]) && !is_safe(Path::new("tools"), &[]));
+        // The home is the project, however it is written.
+        let (places, all) = (
+            places(Path::new("/bin/zsh")),
+            [&at("home"), home.path(), Path::new("/")],
+        );
+        assert_eq!(closed(&places, &all).count(), 0);
     }
 
     #[test]

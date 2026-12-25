@@ -30,9 +30,10 @@
 //! file wins over it), `/etc/codex/managed_config.toml` and `/etc/codex/requirements.toml`, and
 //! the managed preferences `com.openai.codex` a company's device management sets (keys
 //! `config_toml_base64` and `requirements_toml_base64`, read with `plutil`). A file that cannot
-//! be read is skipped. When the line has no effect, `connect` refuses without `--force`. A list
-//! of approved MCP servers in the requirements that leaves out `local_graph`, or approves it only
-//! at another address than Argus's, is reported too.
+//! be read is skipped. When the line has no effect, `connect` refuses without `--force`. It has
+//! none either where the requirements list the providers that Codex may use. A list of approved
+//! MCP servers in the requirements that leaves out `local_graph`, or approves it only at another
+//! address than Argus's, is reported too.
 //!
 //! The graph tools are registered with Codex's own command (`codex mcp add local_graph --url
 //! http://127.0.0.1:<port>/mcp`), and removed on disconnect when they point at this daemon.
@@ -43,6 +44,7 @@ use super::daemon::{Daemon, Places};
 use super::host::{write_atomic, Host, System, PLUTIL};
 use super::{finish, Failure, Outcome};
 use argus_bench::ab::codex_points_at;
+use argus_core::codex_setup::{CodexRoute, CodexSetup};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -59,6 +61,14 @@ pub const MCP_KEY: &str = "local_graph";
 const KEY: &str = "openai_base_url";
 /// Codex's built-in provider, the one `openai_base_url` changes the address of.
 const OPENAI: &str = "openai";
+/// The `approvals_reviewer` that is the user; every other one is a model.
+const PERSON: &str = "user";
+/// What connecting changes for somebody who has chosen no `approvals_reviewer`. It stays their
+/// choice: Argus never writes that setting.
+const WHO_APPROVES: &str = "Newer versions of Codex (seen in 0.180.0) let an automatic reviewer answer approval \
+                            questions by default, but only when Codex talks to OpenAI directly. Through Argus, Codex \
+                            asks you. To have the reviewer here too, choose /permissions and then \"Approve for me\"; \
+                            Codex keeps that as approvals_reviewer = \"auto_review\" in config.toml.";
 
 #[derive(clap::Args)]
 pub struct CodexArgs {
@@ -589,6 +599,9 @@ pub(super) struct Says {
     /// `base_url` of each `[model_providers.<id>]`.
     provider_urls: BTreeMap<String, String>,
     openai_base_url: Option<String>,
+    /// In requirements: the ids in `allowed_model_providers`, after the provider that a
+    /// `[gateway]` adds to them.
+    allowed_providers: Option<Vec<String>>,
     /// The names under `mcp_servers` (in requirements: the approved list); `None` without it.
     mcp_servers: Option<Vec<String>>,
     /// In requirements: `[mcp_servers.local_graph.identity]`, the only server Codex then allows
@@ -598,6 +611,14 @@ pub(super) struct Says {
     pub(super) hooks: Option<bool>,
     /// By `approval_policy`, Codex asks before commands also where its sandbox would do.
     pub(super) asks_first: Option<bool>,
+    /// `model_auto_compact_token_limit`.
+    compact_limit: Option<u64>,
+    /// `approvals_reviewer`: who answers Codex's questions, [`PERSON`] or a model.
+    reviewer: Option<String>,
+    /// `approvals_reviewer` of each `[profiles.<name>]`.
+    profile_reviewers: BTreeMap<String, String>,
+    /// In requirements: `allowed_approvals_reviewers`.
+    reviewers: Option<Vec<String>>,
 }
 
 /// How requirements name the one MCP server they approve under a name.
@@ -641,12 +662,23 @@ fn says(text: &str) -> Option<Says> {
             })
             .collect()
     };
+    let list = |key: &str| -> Option<Vec<String>> {
+        let items = top.get(key)?.as_array()?.iter();
+        Some(items.filter_map(|item| item.as_str()).map(str::to_string).collect())
+    };
+    let mut allowed_providers = list("allowed_model_providers");
+    if top.contains_key("gateway") {
+        allowed_providers
+            .get_or_insert_default()
+            .insert(0, "gateway".to_string());
+    }
     Some(Says {
         profile: string("profile"),
         model_provider: string("model_provider"),
         profile_providers: each("profiles", "model_provider"),
         provider_urls: each("model_providers", "base_url"),
         openai_base_url: string(KEY),
+        allowed_providers,
         mcp_servers: top
             .get("mcp_servers")
             .and_then(|t| t.as_table_like())
@@ -656,6 +688,12 @@ fn says(text: &str) -> Option<Says> {
         asks_first: top
             .get("approval_policy")
             .map(|policy| !matches!(policy.as_str(), Some("on-request" | "on-failure" | "never"))),
+        compact_limit: top
+            .get("model_auto_compact_token_limit")
+            .and_then(|limit| u64::try_from(limit.as_integer()?).ok()),
+        reviewer: string("approvals_reviewer"),
+        profile_reviewers: each("profiles", "approvals_reviewer"),
+        reviewers: list("allowed_approvals_reviewers"),
     })
 }
 
@@ -733,10 +771,15 @@ fn other_identity(layer: &Layer, registered: Option<&Mcp>, ours: &str) -> Option
 
 /// Where Codex's requests go to: `layers` in the order Codex reads them and `requirements`, the
 /// last one of each wins. Codex's provider is the one the requirements enforce, else the one of
-/// the selected profile, else `model_provider`, else `openai`. `registered`: how the user's
-/// config registers the graph tools.
+/// the selected profile, else `model_provider`, else the first that the requirements allow, else
+/// `openai`. `registered`: how the user's config registers the graph tools.
 fn route(layers: &[Layer], requirements: &[Layer], daemon: &str, registered: Option<&Mcp>) -> Route {
     let at_argus = |url: &str| norm(url) == norm(&format!("{daemon}/v1"));
+    // With a list of the providers that are allowed, newer versions of Codex take an address
+    // only from the requirements. 0.160 passes over the list, but to say "not through Argus"
+    // there is the smaller mistake.
+    let allowed = last_set(requirements, |s| s.allowed_providers.as_ref());
+    let addresses: &[Layer] = if allowed.is_some() { &[] } else { layers };
     let profile = last_set(layers, |s| s.profile.as_ref()).map(|(name, _)| name);
     let provider = last_set(requirements, |s| s.model_provider.as_ref())
         .map(|(id, layer)| (id, layer, None))
@@ -744,11 +787,12 @@ fn route(layers: &[Layer], requirements: &[Layer], daemon: &str, registered: Opt
             let name = profile?;
             last_set(layers, |s| s.profile_providers.get(name)).map(|(id, layer)| (id, layer, Some(name)))
         })
-        .or_else(|| last_set(layers, |s| s.model_provider.as_ref()).map(|(id, layer)| (id, layer, None)));
+        .or_else(|| last_set(layers, |s| s.model_provider.as_ref()).map(|(id, layer)| (id, layer, None)))
+        .or_else(|| allowed.and_then(|(ids, layer)| Some((ids.first()?, layer, None))));
     let mut route = Route::default();
     if let Some((id, layer, profile)) = provider.filter(|(id, ..)| id.as_str() != OPENAI) {
         let url = last_set(requirements, |s| s.provider_urls.get(id))
-            .or_else(|| last_set(layers, |s| s.provider_urls.get(id)));
+            .or_else(|| last_set(addresses, |s| s.provider_urls.get(id)));
         route.through_argus = url.is_some_and(|(url, _)| at_argus(url));
         if !route.through_argus {
             route.blocked = Some(format!(
@@ -762,7 +806,7 @@ fn route(layers: &[Layer], requirements: &[Layer], daemon: &str, registered: Opt
             company: layer.kind != Kind::User,
             profile: profile.cloned(),
         });
-    } else if let Some((url, layer)) = last_set(layers, |s| s.openai_base_url.as_ref()) {
+    } else if let Some((url, layer)) = last_set(addresses, |s| s.openai_base_url.as_ref()) {
         route.through_argus = at_argus(url);
         if layer.kind == Kind::Company && !route.through_argus {
             route.blocked = Some(format!(
@@ -777,6 +821,12 @@ fn route(layers: &[Layer], requirements: &[Layer], daemon: &str, registered: Opt
                 profile: None,
             });
         }
+    }
+    if let Some((_, layer)) = allowed.filter(|_| !route.through_argus) {
+        route.blocked = Some(format!(
+            "Your company decides which model providers Codex uses ({}), so its requests do not go through Argus.",
+            layer.source
+        ));
     }
     route.mcp_blocked = match last_set(requirements, |s| s.mcp_servers.as_ref()) {
         Some((names, layer)) if names.is_empty() => Some(format!(
@@ -793,6 +843,25 @@ fn route(layers: &[Layer], requirements: &[Layer], daemon: &str, registered: Opt
         None => None,
     };
     route
+}
+
+/// Who answers Codex's questions by its settings: `approvals_reviewer` of the chosen profile,
+/// else the one at the top.
+fn reviewer(layers: &[Layer]) -> Option<&String> {
+    let profile = last_set(layers, |s| s.profile.as_ref()).map(|(name, _)| name);
+    let chosen = profile
+        .and_then(|name| last_set(layers, |s| s.profile_reviewers.get(name)))
+        .or_else(|| last_set(layers, |s| s.reviewer.as_ref()));
+    chosen.map(|(reviewer, _)| reviewer)
+}
+
+/// Whether a model answers Codex's questions in place of the user: the settings choose one, or
+/// the company allows nobody else.
+fn model_reviews(layers: &[Layer], requirements: &[Layer]) -> bool {
+    let is_model = |reviewer: &String| reviewer != PERSON;
+    let allowed = last_set(requirements, |s| s.reviewers.as_ref());
+    let allows = |model: bool| allowed.is_none_or(|(all, _)| all.iter().any(|one| is_model(one) == model));
+    allows(true) && (reviewer(layers).is_some_and(is_model) || !allows(false))
 }
 
 /// Standard base64, as a managed preference holds TOML; spaces and line ends are skipped.
@@ -957,6 +1026,33 @@ impl Codex<'_> {
         self.report(&self.read_text()?)
     }
 
+    /// What the daemon has to know before it starts Codex itself. A config that
+    /// cannot be read says nothing: Codex then does not start with it either.
+    pub fn setup(&self) -> CodexSetup {
+        let text = self.read_text().unwrap_or_default();
+        let (layers, requirements) = self.layers(&text);
+        let limit = last_set(&layers, |s| s.compact_limit.as_ref());
+        let compact_limit = limit.map(|(tokens, layer)| (*tokens, layer.source.clone()));
+        let route = match self.report(&text) {
+            Ok(status) if status.effective => CodexRoute::Through,
+            Ok(CodexStatus { blocked: Some(why), .. }) => CodexRoute::Elsewhere(why),
+            Ok(CodexStatus {
+                other_url: Some(url),
+                other_argus: false,
+                config,
+                ..
+            }) => CodexRoute::Elsewhere(format!(
+                "Codex's model address is {url} ({config}), so its requests do not go through Argus."
+            )),
+            _ => CodexRoute::Open,
+        };
+        CodexSetup {
+            route,
+            compact_limit,
+            model_reviews: model_reviews(&layers, &requirements),
+        }
+    }
+
     /// Copy the config, which holds `text`, to `config.toml.before-argus` unless a backup exists
     /// (or there is no config). When an address is `replaced`, a backup with other text is not
     /// enough: the copy then gets the next free name.
@@ -1096,7 +1192,14 @@ impl Codex<'_> {
                 .as_ref()
                 .map(|why| why.trim_end_matches('.').to_string()),
         );
-        status.message = Some(notes.join("; "));
+        let mut message = notes.join("; ");
+        let is_new = matches!(what, Connected::Added { replaced: None, .. }) && blocked.is_none();
+        let (layers, requirements) = self.layers(&new);
+        let allowed = last_set(&requirements, |s| s.reviewers.as_ref());
+        if is_new && reviewer(&layers).is_none() && allowed.is_none() {
+            message = format!("{message}. {WHO_APPROVES}");
+        }
+        status.message = Some(message);
         Ok(status)
     }
 
@@ -1220,6 +1323,11 @@ pub fn render(s: &CodexStatus) -> String {
 impl Codex<'static> {
     /// Codex on this machine, for the daemon on `port`.
     pub fn here(places: &Places, port: u16) -> Codex<'static> {
+        Codex::with_home(places, &argus_usage::codex_home(), port)
+    }
+
+    /// The same with its home at `codex_home`.
+    pub fn with_home(places: &Places, codex_home: &Path, port: u16) -> Codex<'static> {
         // The user's own managed preferences are under their login name.
         let user = std::env::var("USER")
             .ok()
@@ -1227,7 +1335,7 @@ impl Codex<'static> {
             .or_else(|| places.home.file_name().map(|n| n.to_string_lossy().to_string()));
         Codex {
             host: &System,
-            paths: CodexPaths::new(&argus_usage::codex_home()),
+            paths: CodexPaths::new(codex_home),
             company: CompanyPaths::this_machine(user.as_deref()),
             port,
             program: codex_wrap::program(&places.home, &places.binary),
@@ -1335,6 +1443,41 @@ mod tests {
             // The registration was by another command; Codex's own file holds none here.
             assert_eq!(host.calls().len(), 1);
         }
+    }
+
+    #[test]
+    fn connecting_says_who_answers_codex_s_questions_from_now_on() {
+        let says_it = |config: &str, managed: &str, requirements: &str, force: bool| {
+            let home = tempfile::tempdir().unwrap();
+            let host = host();
+            let c = codex(&host, home.path());
+            std::fs::create_dir_all(c.company.requirements.parent().unwrap()).unwrap();
+            std::fs::write(&c.paths.config, config).unwrap();
+            std::fs::write(&c.company.managed, managed).unwrap();
+            std::fs::write(&c.company.requirements, requirements).unwrap();
+            let message = c.connect(force).unwrap().message.unwrap();
+            let written = std::fs::read_to_string(&c.paths.config).unwrap();
+            assert_eq!(
+                written.contains("approvals_reviewer"),
+                config.contains("approvals_reviewer")
+            );
+            // Not again when it is connected already.
+            assert!(!c.connect(false).unwrap().message.unwrap().contains(WHO_APPROVES));
+            assert!(!message.contains(WHO_APPROVES) || message.ends_with(&format!(". {WHO_APPROVES}")));
+            message.contains(WHO_APPROVES)
+        };
+        assert!(says_it("", "", "", false) && says_it(ORIGINAL, "", "", false));
+        for chosen in ["user", "auto_review"] {
+            let chosen = format!("approvals_reviewer = \"{chosen}\"\n");
+            assert!(!says_it(&chosen, "", "", false) && !says_it("", &chosen, "", false));
+            // The profile that is chosen counts, and no other one.
+            let profile = |name: &str| format!("profile = \"{name}\"\n[profiles.work]\n{chosen}");
+            assert!(!says_it(&profile("work"), "", "", false) && says_it(&profile("home"), "", "", false));
+        }
+        assert!(!says_it("", "", "allowed_approvals_reviewers = [\"user\"]\n", false));
+        // Codex asked there already, as it did not talk to OpenAI directly.
+        let gateway = "openai_base_url = \"https://gateway.example.com/v1\"\n";
+        assert!(!says_it(gateway, "", "", true));
     }
 
     #[test]
@@ -1947,6 +2090,75 @@ mod tests {
     }
 
     #[test]
+    fn the_daemon_hears_where_codex_sends_its_requests_and_when_it_compacts() {
+        let home = tempfile::tempdir().unwrap();
+        let host = host();
+        let c = codex(&host, home.path());
+        std::fs::create_dir_all(c.company.requirements.parent().unwrap()).unwrap();
+        let setup = |text: &str| {
+            std::fs::write(&c.paths.config, text).unwrap();
+            c.setup()
+        };
+        assert_eq!(c.setup(), CodexSetup::default(), "no file: nothing is set");
+        assert_eq!(setup(ORIGINAL), CodexSetup::default());
+        assert_eq!(setup("model = \n[x"), CodexSetup::default(), "not TOML");
+        assert_eq!(setup(&format!("{MARK}\n{LINE}\n")).route, CodexRoute::Through);
+        let other_port = LINE.replace("8787", "9999");
+        assert_eq!(setup(&format!("{MARK}\n{other_port}\n")).route, CodexRoute::Open);
+
+        let elsewhere = |text: &str| match setup(text).route {
+            CodexRoute::Elsewhere(why) => why,
+            route => panic!("{text}: {route:?}"),
+        };
+        let own = elsewhere("openai_base_url = \"https://gateway.example.com/v1\"\n");
+        assert!(
+            own.starts_with("Codex's model address is https://gateway.example.com/v1 ("),
+            "{own}"
+        );
+        assert!(elsewhere("model_provider = \"acme\"\n").starts_with("Codex uses the provider 'acme' "));
+
+        let limit = "model_auto_compact_token_limit = 120000\n";
+        let config = c.paths.config.display().to_string();
+        assert_eq!(setup(limit).compact_limit, Some((120_000, config)));
+        std::fs::write(&c.company.managed, limit.replace("120000", "90000")).unwrap();
+        let managed = c.company.managed.display().to_string();
+        assert_eq!(
+            setup(limit).compact_limit,
+            Some((90_000, managed)),
+            "the company's wins"
+        );
+    }
+
+    #[test]
+    fn the_daemon_hears_whether_a_model_answers_codex_s_questions() {
+        let home = tempfile::tempdir().unwrap();
+        let host = host();
+        let c = codex(&host, home.path());
+        std::fs::create_dir_all(c.company.requirements.parent().unwrap()).unwrap();
+        let of = |own: &str, managed: &str, requirements: &str| {
+            std::fs::write(&c.paths.config, own).unwrap();
+            std::fs::write(&c.company.managed, managed).unwrap();
+            std::fs::write(&c.company.requirements, requirements).unwrap();
+            c.setup().model_reviews
+        };
+        let [person, model, older] =
+            ["user", "auto_review", "guardian_subagent"].map(|who| format!("approvals_reviewer = \"{who}\"\n"));
+        assert!(!of("", "", "") && !of(&person, "", ""));
+        assert!(of(&model, "", "") && of(&older, "", ""));
+        // The company's file wins.
+        assert!(!of(&model, &person, "") && of(&person, &model, ""));
+        // So does the profile that is chosen.
+        let profile = |name: &str| format!("profile = \"{name}\"\n{person}[profiles.work]\n{model}");
+        assert!(of(&profile("work"), "", "") && !of(&profile("home"), "", ""));
+        // Where the company allows only one of them, it is that one.
+        let allows = |who: &str| format!("allowed_approvals_reviewers = [{who}]\n");
+        let [one, other, both] = ["\"user\"", "\"auto_review\"", "\"user\", \"auto_review\""].map(allows);
+        assert!(!of("", "", &one) && !of(&model, "", &one));
+        assert!(of("", "", &other) && of(&person, "", &other));
+        assert!(!of("", "", &both) && of(&model, "", &both));
+    }
+
+    #[test]
     fn company_files_win_over_the_users_file() {
         let home = tempfile::tempdir().unwrap();
         let host = host();
@@ -2015,6 +2227,60 @@ mod tests {
         std::fs::write(&c.paths.config, "").unwrap();
         let s = c.status().unwrap();
         assert!(s.blocked.is_some() && !s.effective);
+    }
+
+    #[test]
+    fn the_companys_list_of_providers_leaves_out_the_addresses_of_other_files() {
+        let home = tempfile::tempdir().unwrap();
+        let host = host();
+        let c = codex(&host, home.path());
+        std::fs::create_dir_all(c.company.requirements.parent().unwrap()).unwrap();
+        let set = |requirements: &str, config: &str| {
+            std::fs::write(&c.company.requirements, requirements).unwrap();
+            std::fs::write(&c.paths.config, config).unwrap();
+            c.status().unwrap()
+        };
+        let why = format!(
+            "Your company decides which model providers Codex uses ({}), so its requests do not go through Argus.",
+            c.company.requirements.display()
+        );
+        let connected = format!("{MARK}\n{LINE}\n\n{ORIGINAL}");
+        let provider = |id: &str, port| format!("[model_providers.{id}]\nbase_url = \"http://127.0.0.1:{port}/v1\"\n");
+        let own = format!("model_provider = \"local\"\n{}", provider("local", 8787));
+        for requirements in [
+            "allowed_model_providers = [\"openai\"]\n",
+            "allowed_model_providers = [\"local\", \"openai\"]\n",
+            "allowed_model_providers = []\n",
+            "[gateway]\nbase_url = \"https://gateway.example.com\"\n",
+            "allowed_model_providers = [\"openai\"]\n[gateway]\nbase_url = \"https://gateway.example.com\"\n",
+            &format!("allowed_model_providers = [\"acme\"]\n{}", provider("acme", 9999)),
+        ] {
+            for config in [&connected, &own] {
+                let s = set(requirements, config);
+                assert_eq!(
+                    (s.effective, s.blocked),
+                    (false, Some(why.clone())),
+                    "{requirements}{config}"
+                );
+                assert_eq!(c.setup().route, CodexRoute::Elsewhere(why.clone()));
+                let refused = c.connect(false).unwrap_err().error;
+                assert!(refused.starts_with(&why) && refused.contains("--force"), "{refused}");
+                assert_eq!(&std::fs::read_to_string(&c.paths.config).unwrap(), config);
+            }
+        }
+        // The company's own file may send them here, for the first provider or the one it chooses.
+        let here = provider("acme", 8787);
+        for requirements in [
+            format!("allowed_model_providers = [\"acme\", \"openai\"]\n{here}"),
+            format!("model_provider = \"acme\"\nallowed_model_providers = [\"openai\", \"acme\"]\n{here}"),
+        ] {
+            let s = set(&requirements, ORIGINAL);
+            assert_eq!((s.effective, s.blocked), (true, None), "{requirements}");
+            assert!(s.provider.is_some_and(|p| p.value == "acme" && p.company));
+        }
+        // In a file that is not the company's they mean nothing.
+        let ours = format!("allowed_model_providers = [\"acme\"]\n{connected}[gateway]\n");
+        assert!(set("", &ours).effective);
     }
 
     #[test]

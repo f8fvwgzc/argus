@@ -112,8 +112,8 @@ impl Step {
 const ENGINE_TEXT: &str = "The engine sits between Codex and its model and gives every model the graph of your code. \
                            It is copied to ~/.local/bin, and it starts when you log in.";
 /// What replacing a running engine does, after "The update", "Installing it again" or "This".
-pub const STOPS: &str = "pauses Codex's requests for a few seconds and stops the work on issues and the reviews that run \
-                     now.";
+pub const STOPS: &str = "pauses Codex's requests for a few seconds and stops the chats, the work on issues and the \
+                     reviews that run now.";
 const CODEX_TEXT: &str = "Codex's model requests then go through Argus, which shortens them and adds what the graph \
                           knows. Argus writes these lines into Codex's config.toml and keeps a backup:";
 const WRAP_TEXT: &str = "Codex reads everything its commands print. Argus can run them for Codex and hand it a short \
@@ -755,7 +755,11 @@ mod tests {
             text(Engine::VERSION, false, false),
         ] {
             assert!(step.text.contains(" is installed"), "{}", step.text);
-            assert!(step.text.contains("stops the work on issues"), "{}", step.text);
+            assert!(
+                step.text.contains("stops the chats, the work on issues"),
+                "{}",
+                step.text
+            );
         }
         let same_version = text(Engine::VERSION, true, false);
         assert_eq!(

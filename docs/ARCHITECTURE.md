@@ -34,11 +34,12 @@ argus-session   prompt builder and session runner              -> core, store, r
 argus-mcp       rmcp stdio server, six tools, watcher          -> core, store, retrieve
 argus-bench     benchmark runner, argus ab, AGENTS.md texts       -> core, store, retrieve, router, session, usage
 argus-memory    long-term memory: retain, recall, pages, episodes -> core, store, retrieve, index
-argus-projects  Codex sessions, worktrees, branches, traces      -> core, usage
+argus-projects  Codex sessions, worktrees, traces, git steps   -> core, usage
 argus-providers AI providers: settings, keys, models, routes     -> core, projects
 argus-board     issue board and its runs on every provider       -> core, store, projects, providers, memory
 argus-agent     Reviewer agent and the loop for an API provider  -> core, store, projects, providers, memory
-argus-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router, projects, providers, board, agent, profile
+argus-chat      chats with Codex through its own server          -> core, projects
+argus-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router, projects, providers, board, agent, chat, profile
 argus-wrap      `argus wrap` and the Codex hook                  -> core, filter, retrieve, proxy
 argus-cli       the `argus` binary                               -> everything
 ```
@@ -373,8 +374,10 @@ arm (`MIN_ARM_SESSIONS`); `bootstrap_interval` is the same resampling for any st
 which `argus ab` uses for its interval clustered by task. `proof.rs` answers "Does Argus save?"
 from the stored records, without a database: it compares conversations (with their copies and
 sub-agents) that a coin put into two groups, within the same model and the same share held out,
-measures what Codex looks up again after a compaction (`working_map`) and adds up what Argus
-removed and added (`calculated`). It also writes the sentences of every answer, so the page, the
+measures what Codex looks up again after a compaction (`working_map`), does the same for the lines
+that are tested (`focus_line`, `batch_reads`), says what thinking costs (`thinking`) and adds up what
+Argus removed and added (`calculated`). `prices.rs` has what a cached and an output token cost against a
+new one, by model, for the thinking and the what-if tables. `proof.rs` also writes the sentences of every answer, so the page, the
 app and `argus report` say the same. `compare_arms` is kept for the status of older apps. Sessions
 of Codex's background requests (`proxy-background`) are in neither arm, and `background_session` and
 `background_thread_source` tell such threads apart in rollouts and turn metadata.
@@ -517,7 +520,7 @@ The issues of a project, their contexts, and the runs of a model on them
 | `lib.rs`, `model.rs`, `rows.rs` | The endpoints, the checks of what they are given, the records |
 | `route.rs`, `start.rs`, `prompt.rs` | Which model does a run, what it is told (brief, issue, what was said since with another provider) and where it works |
 | `cli.rs`, `codex.rs`, `claude.rs`, `events.rs` | How each CLI is called, and its output lines read as one kind of event |
-| `process.rs`, `run.rs`, `follow.rs`, `ask.rs` | A CLI's process, the runs that are going on and their stop, following a CLI's run, asking an API through `Host::ask` |
+| `run.rs`, `follow.rs`, `ask.rs` | The runs that are going on and their stop (a CLI's process with its family: `family.rs` of `argus-core`), following a CLI's run, asking an API through `Host::ask` |
 | `steps.rs`, `talk.rs`, `job.rs` | The run as rows of the issue's conversation, and what is kept at its end: the answer, the plan, the thread, the episode |
 
 A conversation has one row per message, reasoning, tool call and run, written when it is
@@ -535,6 +538,27 @@ text are counted as `not_looked_at`.
 a change adds (`Host::nearby`), and puts those that stand in the version under review into the
 first message, as candidates to judge. Without a graph, or when it fails, the review starts without.
 
+## argus-chat
+
+Chats with Codex (`desktop/DESIGN.md` section 14): one `codex app-server` for the daemon, and what is known of
+each chat, in memory. What it needs of the daemon comes through its `Host` trait.
+
+| Module | Role |
+|---|---|
+| `lib.rs` | `Host`, `Chats` with its endpoints, and which chat hears what Codex says by itself |
+| `server.rs` | The process: lines of JSON to and from it, a time limit for every request, whether it is there at all when an answer is missing, its end |
+| `codex.rs` | Which process there is: when one is started, again or not, and what it says of itself (sign-in, models, settings, the hook) |
+| `api.rs` | The endpoints. What changes a chat goes one after the other; no lock is held while Codex is asked |
+| `thread.rs`, `items.rs` | The state of a chat, and Codex's items as rows |
+| `questions.rs`, `command.rs` | What Codex asks, with the answer it gets for each choice; a command as the user may trust it |
+| `access.rs` | What Codex may do: a level of Argus in the words of Codex, with the user's settings and a company's rules; the level that Codex's answer stands for; and what settings in a folder would do that nobody has decided about |
+| `stored.rs` | What is read of a chat that is not open here, and whether another Codex has it open |
+
+An event of a process that was replaced does not count any more. A turn that was started, a message into a turn and its
+end can cross on the way: the row of a message is found by the id it was sent with, and a turn that Codex says is over is over.
+An agent has a thread of its own, which Codex names only in an item of the thread it works for, at times after its first turn has
+begun. So every thread with a turn is kept, and that item says whose it is.
+
 ## argus-proxy
 
 The daemon (`server.rs`) and the decisions it makes on each Responses request.
@@ -543,18 +567,26 @@ The daemon (`server.rs`) and the decisions it makes on each Responses request.
 |---|---|
 | `server.rs` | HTTP: the proxy, the page and its API, MCP over HTTP. Settings and `daemon.json`, conversations and their usage records (restored after a restart), the holdout bucket, the retry after a refused request, cold restarts, the periodic recovery check and demotion, the fixed-prefix tool registry, request traces in memory |
 | `responses.rs` | One request body: the history of tool calls (shell, code-mode script, patch, other tool; whether each may change files), the frames around an output (`Exit code:`, `Wall time ... Output:`, a JSON object, exec results as JSON lines), and `transform`, which rewrites tool outputs and adds packs in conversation order |
+| `models.rs` | Codex's list of models on its way back: `with_limit` writes the compaction limit into the bytes of the list where a model takes it, `status` says how it stands and in which words |
 | `session.rs` | What one conversation remembers: each item's decision, replayed first; the rule chain for a new item; follow-up judging (`judge`); the cache-break comparison (`compare_prefix`); the ledger of hash prefixes and rule ids, and the text of each pack still inserted, kept with the record; `begin_request` and `revert_new` for the retry; `shadow_decide` for replays |
-| `notes.rs` | The two notes Argus can add besides packs, with their settings (`working_map`, `batch_reads`): the map of the files worked on, right behind the summary of a compaction, and the line that asks to read several things in one step, behind the first message. Each is decided once, at its anchor, and replayed from the ledger. Also the windows: what Codex reads and searches again in the 20 requests after a compaction, with and without a map |
+| `notes.rs` | The three notes Argus can add besides packs, with their settings (`working_map`, `focus_line`, `batch_reads`): the map of the work, right behind the summary of a compaction, and two lines behind the first message, which come again behind each summary. Each is decided once, at its anchor, and replayed from the ledger. Also the windows: what Codex reads and searches again in the 20 requests after a compaction, and how much it thinks, with and without a map |
 | `notes/behind.rs` | The notes behind a tool output (`table_notes`, `duplicate_notes`): the old tables closest to one an edit just added, the names of all tables at the first look at a database, and functions written twice. What is new is told by comparing the schema after the last index run with the one before it; nothing is read while the run id of the graph stays the same. Also what became of it (`Told`), looked at again with every new state of the graph. |
+| `notes/made.rs` | What the patches of a conversation made or changed, for the map: the names the graph has at the lines they added, and the tables of a file, whether SQL, a model class or a migration makes them |
+| `notes/beside.rs` | The slow part of the notes behind a tool output, worked out beside the requests: a request takes only what is ready |
 | `profiles.rs` | Recorded profiles a person imported: reading the file, what is taken out of it before it is stored (folders, arguments, the computer), the two records of a profile and their limits, the boxes of the flame graph, and what Codex is told about where the time goes, or why nothing (`Why`). The heads are in memory, so a request never waits for the usage store. `session.rs` decides whether a message hears of it (`profile_notes`) and puts it into the message's pack |
+| `caller.rs` | Which program sent a request. What has a model work, answers its question, changes a repository or spends money is refused to a program that runs in macOS's sandbox, and to Codex itself, whose network proxy passes on what a command asks for: a command of Codex reaches the daemon when the user gave it the network, and must not say yes to itself |
 | `brief.rs` | What a run on an issue is told first: evidence pack, remembered facts and earlier runs, in the frame of a pack, which nothing inside it can end; a message that holds that frame gets no pack, and the next one at most a follow-up |
-| `rules.rs` | The twelve rule ids, their kinds (lossy, lossless, measure-only), modes and defaults, per-rule and per-cohort counters, and the fixed thresholds (`FOLLOW_UP_CALLS` 3, `SKELETON_FOLLOW_UP_CALLS` 5, `MIN_JUDGED` 200, `DEMOTE_ABOVE` 0.15, `HEALTHY_BELOW` 0.05) |
+| `rules.rs` | The fourteen rule ids, their kinds (lossy, lossless, measure-only), modes and defaults, per-rule and per-cohort counters, and the fixed thresholds (`FOLLOW_UP_CALLS` 3, `SKELETON_FOLLOW_UP_CALLS` 5, `MIN_JUDGED` 200, `DEMOTE_ABOVE` 0.15, `HEALTHY_BELOW` 0.05) |
 | `command.rs` | What a shell command was for (`purpose`): normalisation (leading statements that print nothing, wrappers, `ARGUS_RAW=1` wherever it stands, `rtk`), whether it is one producer and whether its exit status is masked, subcommand allowlists, read forms, read-only commands, patch paths; `script_plan` for code-mode scripts with one or several commands |
 | `shorten.rs` | The pure shorteners: skeleton, search cap, `check_run` (the pass rules), long-line clip, `inert`, `terminal_only`, `minify_json`, RTK marker detection, `worth_it` (at least 400 tokens, at most 70% after) |
 | `fold.rs` | Path lists folded by folder and unfolded again; a fold is sent only when unfolding gives back the input |
 | `noise.rs` | The table of progress lines per command, with the lines that are always kept |
+| `long.rs` | The rule for a long output that no other rule reads: what a program says while it runs is cut to its beginning, its end and, of what is between them, the failures with what follows them, errors, totals and the lines unlike all others; source, documents, patches and JSON stay whole |
+| `entries.rs` | What a program prints as entries: a line with the ones that belong below it, where and when it was written, and whether it says that something went wrong |
+| `keep.rs` | The file that has the whole of an output that was cut, in a folder only its user can open; it goes after two days |
 | `wrapped.rs` | Outputs that `argus wrap` shortened before Codex read them: their closing line (`line`, `marks`), how much of an output Codex passes on (`Cut`), and the counts of a conversation (`Counts`). No lossy rule touches such an output |
 | `lockfile.rs` | Package lists of Cargo, npm, pnpm and yarn lock files |
+| `above.rs` | The rule `repeat_lines`: what commands printed so far in a request, as far as it is shown there (`Above`), the longest runs of lines of a new output that stand in it, and the line that names their place. Pure: what it makes of a text follows from the text and what stands before it |
 | `delta.rs` | Argus's own Myers line diff; `rerun_delta` and `read_delta`, measured only |
 | `discover.rs` | Replays past Codex sessions through `shadow_decide`, in memory: totals per rule and command family, code-mode scripts, requests per session, commands corrected after a usage error |
 
@@ -576,18 +608,24 @@ For each tool output of a request, in conversation order:
 5. **The rule chain for its purpose** (see `docs/PROXY.md`): the `inert` pre-pass for
    everything but reads, diffs and JSON, then `check`, or `line_clip` and `search_cap`, or
    `path_fold`, `json_minify`, `lockfile`, `skeleton`, or for any other command `check` by
-   content and `noise` after an exit code of 0. Each `on` rule's result is the next one's
-   input; a `shadow` rule is counted and changes nothing. The final text is sent only when
+   content (not for one that only shows files, whatever they hold), `noise` after an exit code
+   of 0, and `long_output` when nothing made it shorter. Each `on` rule's result is the next
+   one's input; a `shadow` rule is counted and changes nothing. The final text is sent only when
    it is worth it, else `inert` alone when that is worth it, else the original. An output
    with no known command goes through the content-only chain instead (escape codes,
    `check` by content, numbered `search_cap`, `json_minify` for tools that are not shells
-   or file readers).
+   or file readers, `long_output` for what commands printed).
 6. **Repeat pointer.** An output still sent whole (a re-run recovery too), of 2,000 bytes
    or more, identical to a copy sent whole earlier in the request, becomes a pointer to
    that copy.
-7. **Measured deltas.** For an output still sent whole, what `rerun_delta` or
+7. **Lines that stand further up.** An output of commands still sent whole, that is no re-run
+   recovery, is marked as one for `repeat_lines`. Which lines are left out is worked out again
+   wherever it stands, also when it is replayed (`without_repeats`), from the items before it:
+   that is the same in every later request, and different only where the client changed its
+   history.
+8. **Measured deltas.** For an output still sent whole, what `rerun_delta` or
    `read_delta` would save is counted.
-8. **Commit.** The decision is cached for the conversation, recorded in the ledger,
+9. **Commit.** The decision is cached for the conversation, recorded in the ledger,
    counted once per rule, and a lossy or measure-only rule's item is watched for its
    follow-up calls.
 
@@ -611,7 +649,6 @@ daemon.
 | `rewrite.rs` | A command line with `argus wrap` in front of the commands it can go in front of, and everything else byte for byte |
 | `family.rs` | Which commands have an output that can be shortened (`Family`). The hook and the filters both ask it, so they never disagree |
 | `run.rs` | Runs the command: its exit code, its signals, how much of the output is held in memory, a word now and then while it takes long |
-| `keep.rs` | The file with the whole output of a shortened one: only its user can open it, and it goes after two days |
 | `filters/` | What each kind of output becomes, and whether that is worth it (at least 200 tokens before, at most 70% after). What a filter does not understand it shows, or it leaves the whole output as it is |
 
 What the crate promises:

@@ -1,0 +1,6 @@
+{
+ "refused": {
+  "status": 400,
+  "error": "no such endpoint"
+ }
+}

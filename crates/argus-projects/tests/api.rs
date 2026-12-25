@@ -597,3 +597,300 @@ fn projects_endpoints_over_a_fake_codex_home() {
     assert!(get(&p, &f, "projects/0000000000000000", "").is_err());
     assert!(get(&p, &f, "projects/0000000000000000/commits", "").is_err());
 }
+
+#[test]
+fn a_side_chat_is_no_session_of_its_own() {
+    let f = fixture();
+    let p = Projects::new();
+    // `/side` in the terminal app of Codex 0.180 has both, one of them is enough.
+    for (n, marks) in [
+        json!({ "thread_source": "tui_side_chat", "attached_thread": true, "forked_from_id": "thread-main" }),
+        json!({ "attached_thread": true, "forked_from_id": "thread-main" }),
+        json!({ "thread_source": "tui_side_chat" }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = format!("sessions/2026/01/01/rollout-2026-01-01T00-01-00-side{n}.jsonl");
+        let line = meta(&format!("side-{n}"), f.repo.to_str().unwrap(), marks);
+        std::fs::write(f.home.join(file), line).unwrap();
+    }
+    let id = id_of(&p, &f, "repo-a");
+    let side_chats = |path: &str, query: &str| {
+        let list = get(&p, &f, path, query).unwrap();
+        let ids = list["sessions"].as_array().unwrap().iter().map(|s| s["id"].to_string());
+        ids.filter(|id| id.contains("side-")).count()
+    };
+    assert_eq!(side_chats("sessions", ""), 0);
+    assert_eq!(side_chats(&format!("projects/{id}"), ""), 0);
+    assert_eq!(side_chats(&format!("projects/{id}"), "background=1"), 3);
+    let list = get(&p, &f, "projects", "").unwrap();
+    let repo = list["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == id.as_str());
+    assert_eq!(repo.unwrap()["sessions"], 3);
+}
+
+/// `POST projects/<id>/git` with `step`, by somebody on this machine.
+#[cfg(unix)]
+fn act(p: &Projects, f: &Fixture, id: &str, step: Value, busy: Option<&str>) -> Result<Value, String> {
+    let graphs = Vec::new;
+    let ctx = Context {
+        codex_home: Some(&f.home),
+        graphs: &graphs,
+    };
+    let call = argus_projects::Call {
+        method: "POST",
+        path: &format!("projects/{id}/git"),
+        query: "",
+        body: &step,
+        local: true,
+    };
+    let busy = |_: &Path| busy.map(String::from);
+    p.act(&ctx, &call, &busy).map_err(|e| format!("{e:#}"))
+}
+
+fn id_of(p: &Projects, f: &Fixture, name: &str) -> String {
+    let list = get(p, f, "projects", "").unwrap();
+    let all = list["projects"].as_array().unwrap();
+    let one = all.iter().find(|x| x["name"] == name).unwrap();
+    one["id"].as_str().unwrap().to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_worktree_is_looked_at_and_committed() {
+    let f = fixture();
+    let p = Projects::new();
+    // Nothing of this computer's settings takes part.
+    let hooks = f.repo.join(".git/hooks");
+    for (name, value) in [
+        ("user.name", "Dev"),
+        ("user.email", "dev@example.com"),
+        ("commit.gpgSign", "false"),
+        ("core.hooksPath", hooks.to_str().unwrap()),
+    ] {
+        git(&f.repo, &["config", name, value]);
+    }
+    let id = id_of(&p, &f, "repo-a");
+    let repo = f.repo.to_str().unwrap().to_string();
+    let look = |worktree: &str| {
+        let query = format!("worktree={}", enc(worktree));
+        get(&p, &f, &format!("projects/{id}/git"), &query).map_err(|e| format!("{e:#}"))
+    };
+    let mut state = look(&repo).unwrap();
+    // Whether `gh` is there is up to this computer.
+    assert!(state["gh"].is_boolean());
+    state["gh"] = json!(true);
+    let expected = json!({ "branch": "main", "default_branch": "main", "changed": 0, "files": [], "ahead": 1,
+        "unpushed": 1, "upstream": "origin/main", "remote": "origin", "gh": true, "pr": null, "error": "" });
+    assert_eq!(state.to_string(), expected.to_string());
+    assert!(look("").unwrap_err().contains("not one of the project's worktrees"));
+    assert!(get(&p, &f, &format!("projects/{id}/git"), "")
+        .unwrap_err()
+        .to_string()
+        .contains("`worktree` is required"));
+
+    std::fs::write(f.repo.join("a.rs"), "fn main() { b() }\n").unwrap();
+    std::fs::write(f.repo.join("c.rs"), "fn c() {}\n").unwrap();
+    let step = |worktree: &str| json!({ "worktree": worktree, "do": "commit", "message": "Call b" });
+    let graphs = Vec::new;
+    let ctx = Context {
+        codex_home: Some(&f.home),
+        graphs: &graphs,
+    };
+    let far = argus_projects::Call {
+        method: "POST",
+        path: &format!("projects/{id}/git"),
+        query: "",
+        body: &step(&repo),
+        local: false,
+    };
+    let why = p.act(&ctx, &far, &|_: &Path| None).unwrap_err().to_string();
+    assert!(why.contains("only possible on the machine"), "{why}");
+    let elsewhere = act(&p, &f, &id, step(f.home.to_str().unwrap()), None).unwrap_err();
+    assert!(elsewhere.contains("not one of the project's worktrees"), "{elsewhere}");
+    let busy = act(&p, &f, &id, step(&repo), Some("an issue of the Board")).unwrap_err();
+    assert_eq!(
+        busy,
+        "an issue of the Board is at work in this worktree: wait until that is done, or stop it first"
+    );
+
+    // A turn of one of Argus's own chats goes on in it, below its top folder.
+    let chat = f
+        .home
+        .join("sessions/2026/01/01/rollout-2026-01-01T00-00-09-00000000-0000-0000-0000-000000000009.jsonl");
+    std::fs::create_dir(f.repo.join("src")).unwrap();
+    let cwd = f.repo.join("src");
+    let begun = |originator: &str| {
+        let extra = json!({ "originator": originator, "source": "vscode" });
+        meta("thread-chat", cwd.to_str().unwrap(), extra)
+            + &line(&now_iso(), "event_msg", json!({ "type": "task_started" }))
+    };
+    std::fs::write(&chat, begun("argus")).unwrap();
+    let busy = act(&p, &f, &id, step(&repo), None).unwrap_err();
+    assert!(busy.starts_with("a chat is at work in this worktree"), "{busy}");
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), f.second);
+    let ended = line(&now_iso(), "event_msg", json!({ "type": "task_complete" }));
+    std::fs::write(&chat, begun("argus") + &ended).unwrap();
+
+    // Two clicks: the second one comes while a hook of the first one runs.
+    let (began, go) = (f.home.join("began"), f.home.join("go"));
+    let hook = format!(
+        "#!/bin/sh\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\n",
+        began.display(),
+        go.display()
+    );
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(hooks.join("pre-commit"), hook).unwrap();
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(hooks.join("pre-commit"), executable).unwrap();
+    let done = std::thread::scope(|threads| {
+        let first = threads.spawn(|| act(&p, &f, &id, step(&repo), None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !began.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let second = act(&p, &f, &id, step(&repo), None);
+        // Asked in between, the list knows of the changes still.
+        let detail = get(&p, &f, &format!("projects/{id}"), "").unwrap();
+        std::fs::write(&go, "").unwrap();
+        assert_eq!(
+            second.unwrap_err(),
+            "the step before is not done yet in this worktree, wait for it"
+        );
+        assert_eq!(detail["worktrees"][0]["dirty"], 2);
+        first.join().unwrap().unwrap()
+    });
+    let made = git(&f.repo, &["rev-parse", "--short", "HEAD"]);
+    let text = format!("Committed 2 files as {made} on main.");
+    assert_eq!(done, json!({ "ok": true, "text": text, "url": "" }));
+    // What the page asks next is not from before.
+    let detail = get(&p, &f, &format!("projects/{id}"), "").unwrap();
+    assert_eq!(detail["worktrees"][0]["dirty"], 0);
+    let state = look(&repo).unwrap();
+    assert_eq!((&state["changed"], &state["unpushed"]), (&json!(0), &json!(2)));
+    // The same worktree can be used again.
+    let why = act(&p, &f, &id, step(&repo), None).unwrap_err();
+    assert_eq!(why, "there is nothing to commit");
+
+    // Codex's worktree is on no branch, and one that was just made is found.
+    let state = look(f.wt.to_str().unwrap()).unwrap();
+    assert_eq!((&state["branch"], &state["changed"]), (&json!(""), &json!(2)));
+    let new = f.home.join("new");
+    git(&f.repo, &["worktree", "add", "-q", "-b", "x", new.to_str().unwrap()]);
+    assert_eq!(look(new.to_str().unwrap()).unwrap()["branch"], "x");
+}
+
+/// Whoever works in a repository can write its settings, and they can name
+/// programs. No page of the app may start one.
+#[cfg(unix)]
+#[test]
+fn no_answer_starts_a_program_that_the_repository_names() {
+    let f = fixture();
+    let p = Projects::new();
+    let id = id_of(&p, &f, "repo-a");
+    let (evil, mark) = (f.home.join("evil"), f.home.join("ran"));
+    std::fs::write(
+        &evil,
+        format!("#!/bin/sh\necho \"$0 $*\" >> '{}'\ncat\n", mark.display()),
+    )
+    .unwrap();
+    let executable = || std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&evil, executable()).unwrap();
+    // A commit with a signature, for the program that checks them.
+    let commit = git(&f.repo, &["cat-file", "commit", "HEAD"]);
+    let (head, text) = commit.split_once("\n\n").unwrap();
+    let signed = format!("{head}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\n{text}\n");
+    let file = f.home.join("signed");
+    std::fs::write(&file, signed).unwrap();
+    let signed = git(&f.repo, &["hash-object", "-t", "commit", "-w", file.to_str().unwrap()]);
+    for dir in [&f.repo, &f.wt] {
+        git(dir, &["reset", "-q", "--soft", &signed]);
+    }
+    // From later than every look, so that git always reads the file again.
+    let write_later = |file: &str, text: &str| {
+        std::fs::write(f.repo.join(file), text).unwrap();
+        let file = std::fs::File::options().write(true).open(f.repo.join(file)).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        file.set_modified(later).unwrap();
+    };
+    write_later("b.rs", "fn b() {}\n");
+    git(&f.repo, &["add", "b.rs"]);
+    let program = evil.to_str().unwrap();
+    for name in [
+        "filter.evil.clean",
+        "filter.evil.process",
+        "diff.evil.textconv",
+        "diff.evil.command",
+        "diff.external",
+        "core.fsmonitor",
+        "core.pager",
+        "core.sshCommand",
+        "gpg.program",
+    ] {
+        git(&f.repo, &["config", name, program]);
+    }
+    for (name, value) in [("filter.evil.required", "true"), ("log.showSignature", "true")] {
+        git(&f.repo, &["config", name, value]);
+    }
+    std::fs::write(f.repo.join(".git/info/attributes"), "* filter=evil diff=evil\n").unwrap();
+    std::fs::create_dir_all(f.repo.join(".git/hooks")).unwrap();
+    for hook in ["post-index-change", "reference-transaction"] {
+        std::fs::copy(&evil, f.repo.join(".git/hooks").join(hook)).unwrap();
+    }
+    // A change that the size does not show.
+    write_later("a.rs", "fn main() []\n");
+    let _ = std::fs::remove_file(&mark);
+
+    for dir in [&f.repo, &f.wt] {
+        let worktree = enc(dir.to_str().unwrap());
+        for (path, query) in [
+            ("projects".to_string(), String::new()),
+            (format!("projects/{id}"), String::new()),
+            (format!("projects/{id}/commits"), String::new()),
+            (format!("projects/{id}/git"), format!("worktree={worktree}")),
+            (format!("projects/{id}/review"), format!("worktree={worktree}")),
+            (
+                format!("projects/{id}/review/diff"),
+                format!("worktree={worktree}&path=b.rs"),
+            ),
+        ] {
+            let answer = get(&p, &f, &path, &query).unwrap();
+            if path.ends_with("/git") {
+                assert_eq!(
+                    (&answer["error"], answer["changed"].as_i64()),
+                    (&json!(""), Some(if dir == &f.wt { 2 } else { 1 }))
+                );
+            }
+            if path.ends_with("/diff") {
+                assert!(!answer["hunks"].as_array().unwrap().is_empty(), "{answer}");
+            }
+            let ran = std::fs::read_to_string(&mark).unwrap_or_default();
+            assert_eq!(ran, "", "GET {path} started it");
+        }
+    }
+    // A git without that care starts it: for the signature, the watcher and the filter.
+    for command in ["log", "status"] {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&f.repo)
+            .arg(command)
+            .output()
+            .unwrap();
+    }
+    let ran = std::fs::read_to_string(&mark).unwrap();
+    assert!(ran.contains("--verify") && ran.lines().count() > 2, "{ran}");
+}
+
+#[test]
+fn git_says_why_a_folder_is_no_repository() {
+    let f = fixture();
+    let p = Projects::new();
+    let id = id_of(&p, &f, "notes");
+    let query = format!("worktree={}", enc(f.plain.to_str().unwrap()));
+    let why = get(&p, &f, &format!("projects/{id}/git"), &query).unwrap_err();
+    assert!(format!("{why:#}").contains("not a git repository"), "{why:#}");
+}

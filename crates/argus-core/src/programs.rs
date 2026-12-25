@@ -11,6 +11,16 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
     find_program_in(name, std::env::var_os("PATH").as_deref(), home.as_deref())
 }
 
+/// Where the Codex CLI is. pnpm and some version managers of Node (fnm, mise, asdf) put it
+/// where only the user's shell knows, which is asked when it is nowhere else.
+pub fn find_codex() -> Option<PathBuf> {
+    find_program("codex").or_else(|| {
+        let all = crate::terminal::variables()?;
+        let path = all.iter().find(|one| one.0 == "PATH")?;
+        find_program_in("codex", Some(&path.1), None)
+    })
+}
+
 /// `name` on `path`, else in the folders package managers put programs in. An app started
 /// from Finder gets only the system folders on PATH, and Codex usually lives elsewhere
 /// (Homebrew, npm under nvm, `~/.local/bin`).
@@ -57,13 +67,17 @@ fn is_executable(path: &Path) -> bool {
 /// process's PATH. Codex from npm is a script that starts `node` from PATH, and
 /// a daemon started by launchd has only the system folders there.
 pub fn path_for(program: &Path) -> OsString {
+    path_with(program, std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// The folder of `program`, then those of `path`.
+pub(crate) fn path_with(program: &Path, path: OsString) -> OsString {
     let mut dirs: Vec<PathBuf> = program.parent().map(Path::to_path_buf).into_iter().collect();
-    dirs.extend(
-        std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-            .unwrap_or_default(),
-    );
-    std::env::join_paths(dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
+    // An empty one stands for the folder the child runs in.
+    if !path.is_empty() {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    std::env::join_paths(dirs).unwrap_or(path)
 }
 
 /// What a git hook sets: it must not lead a child to that repository.
@@ -71,11 +85,15 @@ const GIT_VARIABLES: [&str; 4] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", 
 /// What Codex and Claude Code set for the programs they start, by name and by
 /// the start of the name. The user's own settings (`CODEX_HOME`,
 /// `CLAUDE_CONFIG_DIR`) are not among them.
-const SESSION_VARIABLES: [&str; 5] = [
+const SESSION_VARIABLES: [&str; 9] = [
     "CLAUDECODE",
     "CLAUDE_PID",
     "CLAUDE_EFFORT",
+    "CODEX_SESSION_ID",
     "CODEX_THREAD_ID",
+    "CODEX_TOOL_CALL_ID",
+    "CODEX_PERMISSION_PROFILE",
+    "CODEX_VERSION",
     "CODEX_CI",
 ];
 const SESSION_PREFIXES: [&str; 4] = ["CLAUDE_CODE_", "CLAUDE_AGENT_SDK_", "CODEX_SANDBOX", "CODEX_INTERNAL_"];
@@ -131,7 +149,11 @@ mod tests {
         let sessions = [
             "GIT_DIR",
             "GIT_INDEX_FILE",
+            "CODEX_SESSION_ID",
             "CODEX_THREAD_ID",
+            "CODEX_TOOL_CALL_ID",
+            "CODEX_PERMISSION_PROFILE",
+            "CODEX_VERSION",
             "CODEX_SANDBOX_NETWORK_DISABLED",
             "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_AGENT_SDK_VERSION",

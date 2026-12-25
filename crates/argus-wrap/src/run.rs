@@ -19,9 +19,9 @@
 
 use crate::family::{family, Family};
 use crate::filters::{closed, shorten, Ended, CODEX_CUT};
-use crate::keep::Keep;
 use crate::rewrite::Options;
 use argus_core::names;
+use argus_proxy::keep::Keep;
 use argus_proxy::wrapped;
 use argus_retrieve::budget::count;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};

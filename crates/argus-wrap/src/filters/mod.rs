@@ -14,9 +14,10 @@ use crate::family::{basename, Family};
 use argus_proxy::command::normalise;
 use argus_proxy::lockfile::lockfile_summary;
 use argus_proxy::shorten::{
-    cap_search_parts, check_parts, clip_match_lines, inert, minify_json, terminal_only, CheckDecision, RunStatus,
+    cap_search_parts, check_parts, clip_match_lines, inert, looked_for, minify_json, terminal_only, with_odd_ones,
+    CheckDecision, RunStatus,
 };
-use argus_proxy::{noise, wrapped};
+use argus_proxy::{long, noise, wrapped};
 use argus_retrieve::budget::count;
 use regex::Regex;
 use std::borrow::Cow;
@@ -60,6 +61,22 @@ pub struct Ended {
     /// The proxy cannot tell such an output's command, so what it would do
     /// (put the task's files first in a long search) is done here.
     pub nested: bool,
+}
+
+impl Ended {
+    fn failed(self) -> bool {
+        self.exit.is_some_and(|code| code != 0)
+    }
+
+    /// The same for the readers of a check's output.
+    fn status(self) -> RunStatus {
+        RunStatus {
+            exit: self.exit,
+            running: false,
+            // Ended by a signal: what was printed is not all of it, never a pass.
+            masked: self.exit.is_none(),
+        }
+    }
 }
 
 /// Whether a command runs other programs. Its output may then have one in it
@@ -111,6 +128,9 @@ pub fn shorten(family: &Family, words: &[String], text: &str, ended: Ended) -> O
     if text.len() < MIN_BYTES || (runs_others(family) && argus_proxy::shorten::condensed_upstream(text)) {
         return None;
     }
+    if let Some(short) = unread(family, words, text, ended) {
+        return Some(short);
+    }
     let program = words.first().map_or("", |w| basename(w));
     let (text, notes) = match family {
         // What a log or a file has in it is what was asked for.
@@ -159,7 +179,7 @@ fn by_family(family: &Family, words: &[String], text: &str, before: usize, ended
             }
             let clipped = clip_match_lines(clean, args);
             let lines = clipped.as_deref().unwrap_or(clean);
-            match cap_search_parts(lines, &|_| false) {
+            match cap_search_parts(lines, &|_| false, looked_for(lines, args).as_ref()) {
                 Some((text, closing)) => Some(Short::new(text, closing)),
                 None => clipped.map(|text| Short::new(text, "very long lines clipped")),
             }
@@ -189,16 +209,53 @@ fn by_family(family: &Family, words: &[String], text: &str, before: usize, ended
     })
 }
 
+/// A long output of a runner that no parser reads, cut as the proxy cuts one; and one of
+/// a check that failed, too long for Codex, in which no parser finds what failed. The lines
+/// left out are named by their numbers in the whole output.
+fn unread(family: &Family, words: &[String], whole: &str, ended: Ended) -> Option<Short> {
+    let tool = match family {
+        Family::Check(tool) => tool,
+        Family::Runner => "",
+        _ => return None,
+    };
+    let said = long::Words::of_command(&crate::family::line(words));
+    let cleaned = inert(whole);
+    let clean = cleaned.as_deref().unwrap_or(whole);
+    if said.secret || fits(clean, long::MIN_TOKENS) {
+        return None;
+    }
+    let too_long = ended.failed() && !fits(clean, CODEX_CUT);
+    let is_read = match check_parts(tool, clean, ended.status()) {
+        Err(CheckDecision::NotACheck) if *family == Family::Runner => progress(words, clean, ended).is_some(),
+        Err(_) if too_long => !failures(tool, clean).failures.is_empty(),
+        _ => true,
+    };
+    if is_read {
+        return None;
+    }
+    // Not surely what the run itself says, but more than its end alone.
+    let any = || {
+        let only_its_end = too_long && !argus_filter::has_errors_above_its_end(&failures(tool, clean).text);
+        only_its_end.then(|| long::shorten(whole, None)).flatten()
+    };
+    let (text, what) = long::shorten(whole, Some(said)).or_else(any)?;
+    Some(Short::new(text, what))
+}
+
+/// What a run that failed says of its failures, in about half of what Codex would show.
+fn failures(tool: &str, text: &str) -> argus_filter::ProxyFiltered {
+    let opts = argus_filter::FilterOptions {
+        passed: Some(false),
+        max_bytes: 2 * argus_filter::MAX_FILTERED_BYTES,
+        keep_warnings: true,
+    };
+    argus_filter::filter_for_proxy(tool, text, &opts)
+}
+
 /// A run of a tool that checks or builds: its result, all the failures and
 /// warnings it listed, and what it printed that no parser reads.
 fn check(tool: &str, words: &[String], text: &str, ended: Ended) -> Option<Short> {
-    let status = RunStatus {
-        exit: ended.exit,
-        running: false,
-        // Ended by a signal: what was printed is not all of it, never a pass.
-        masked: ended.exit.is_none(),
-    };
-    match check_parts(tool, text, status) {
+    match check_parts(tool, text, ended.status()) {
         Ok((result, warnings)) => {
             let listed = match warnings {
                 0 => "",
@@ -217,17 +274,15 @@ fn check(tool: &str, words: &[String], text: &str, ended: Ended) -> Option<Short
         // Failed, and no parser can say all that did. Codex would cut a long
         // output in the middle; the failures that were read, the lines around
         // the errors and the end are the better part.
-        Err(_) if ended.exit.is_some_and(|code| code != 0) && count(text) > CODEX_CUT => {
-            let opts = argus_filter::FilterOptions {
-                passed: Some(false),
-                // About half of what Codex would show.
-                max_bytes: 2 * argus_filter::MAX_FILTERED_BYTES,
-                keep_warnings: true,
-            };
-            let read = argus_filter::filter_for_proxy(tool, text, &opts);
+        Err(_) if ended.failed() && count(text) > CODEX_CUT => {
+            let read = failures(tool, text);
             let (kept, what) = if !read.failures.is_empty() && !read.cut {
+                let all = match tool {
+                    "" => with_odd_ones(&read),
+                    _ => read.with_others(),
+                };
                 (
-                    read.with_others(),
+                    all,
                     "the failures the tool listed, and of the rest the errors and the end",
                 )
             } else if read.cut {
@@ -260,20 +315,8 @@ pub fn closed(short: &Short, before: usize, file: Option<&str>) -> Option<String
     if before < MIN_TOKENS {
         return None;
     }
-    let mut out = short.text.trim_end().to_string();
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    let shown = count(&out);
-    // The line says how long the output is, itself included: its own length
-    // does not change with the number in it by more than a token or two.
-    let shown = shown + count(&wrapped::line(&short.what, shown, before, file)) + 1;
-    if shown as f64 > before as f64 * MAX_SHARE {
-        return None;
-    }
-    out.push_str(&wrapped::line(&short.what, shown, before, file));
-    out.push('\n');
-    Some(out)
+    let (out, shown) = wrapped::closed(&short.text, &short.what, before, file);
+    (shown as f64 <= before as f64 * MAX_SHARE).then_some(out)
 }
 
 /// Whether `text` has at most `most` tokens. A very long one is not counted,
@@ -497,6 +540,166 @@ mod tests {
         }
     }
 
+    /// What a tool prints that no parser knows.
+    fn packing() -> String {
+        let steps = |n: std::ops::Range<usize>| -> String {
+            n.map(|n| format!("[{n}/900] Packing panel_{n}.bin from {} parts\n", n % 17 + 2))
+                .collect()
+        };
+        format!(
+            "{}error: panel_412 does not fit: 3 parts are left over\n{}Packed 899 of 900 panels\n",
+            steps(1..413),
+            steps(413..901)
+        )
+    }
+
+    #[test]
+    fn a_long_run_that_nobody_reads_keeps_its_start_its_end_and_its_errors() {
+        let text = packing();
+        // Also with lines of macOS in front: the numbers are those of the whole output.
+        for whole in [
+            text.clone(),
+            format!("{}{text}", NOTES_OF_GIT.replace("git: ", "make: ")),
+        ] {
+            for (command, exit) in [("make check", 0), ("make check", 2), ("npm test", 1)] {
+                let short = shortened(command, &whole, exit).unwrap();
+                assert_eq!(
+                    short.what,
+                    "the first and the last lines of a long output, and those in between that look like an error, a warning or a total, or are unlike the rest"
+                );
+                assert!(count(&short.text) < 2_700, "{}", count(&short.text));
+                assert!(short.text.starts_with(&whole[..200]), "{}", short.text);
+                assert!(short
+                    .text
+                    .ends_with("[900/900] Packing panel_900.bin from 18 parts\nPacked 899 of 900 panels\n"));
+                let before_the_error = |text: &str| -> Vec<String> {
+                    let before = text
+                        .lines()
+                        .take_while(|line| !line.starts_with("error: panel_412 does not fit"));
+                    before.map(str::to_string).collect()
+                };
+                // The start, and then the one line for the gap.
+                let (shown, last) = (before_the_error(&short.text), before_the_error(&whole).len());
+                let start = shown.len() - 1;
+                assert_eq!(
+                    shown[start],
+                    format!("argus: lines {}-{last} left out ({} lines)", start + 1, last - start)
+                );
+                assert!(closed(&short, count(&whole), Some("/tmp/argus-501/3f2a9c1b04.txt")).is_some());
+            }
+        }
+        // One that names a secret stays as it was, and so does what a runner was asked to show.
+        assert_eq!(shortened("npm test -- --token=x", &text, 0), None);
+        let source: String = (0..400)
+            .map(|n| format!("pub fn settle_{n}(order: &Order) -> Money {{\n    order.lines[{n}].price\n}}\n\n"))
+            .collect();
+        assert_eq!(shortened("make check", &source, 0), None);
+        // A parser that reads it comes first.
+        let passed: String = (0..700)
+            .map(|n| format!("tests/test_orders.py::test_case_number_{n} PASSED [{:3}%]\n", n / 7))
+            .collect();
+        let run = format!("============================= test session starts ==============================\ncollected 700 items\n\n{passed}\n============================= 700 passed in 9.87s ==============================\n");
+        let short = shortened("make check", &run, 0).unwrap();
+        assert_eq!(short.what, "the result, without the progress");
+    }
+
+    #[test]
+    fn a_failure_of_another_kind_is_shown_beside_the_one_a_parser_reads() {
+        let tsc = "src/app.ts(41,9): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+        let rustc = "error[E0425]: cannot find value `rate` in this scope\n  --> src/main.rs:3:5\n   |\n3  |     rate\n   |     ^^^^ not found in this scope\n\n";
+        // More was printed below its last line: nobody can say that it is all.
+        let mypy = "src/app.py:41: error: Name \"rate\" is not defined  [name-defined]\nFound 1 error in 1 file (checked 12 source files)\n";
+        for (read, says, exits) in [
+            (tsc, "41: TS2322: Type 'string'", vec![1, 0]),
+            (rustc, "cannot find value `rate`", vec![1, 0]),
+            (mypy, "Name \"rate\" is not defined", vec![1]),
+        ] {
+            for other in [
+                "CONFLICT (content): Merge conflict in src/refund.py\n",
+                "migration 0042 did not run\n",
+            ] {
+                let text = packing()
+                    .replace("error: panel_412 does not fit: 3 parts are left over\n", read)
+                    .replace("[700/900]", &format!("{other}[700/900]"));
+                for exit in &exits {
+                    let short = shortened("npm run build", &text, *exit).unwrap().text;
+                    assert!(short.contains(says) && short.contains(other), "{other}: {short}");
+                    assert!(count(&short) < 300, "{}: {short}", count(&short));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_check_that_no_parser_reads_says_why_it_failed() {
+        // Each line has the task in front, and one test in eight an error in its name.
+        let parts = ["total", "price", "label", "order", "shelf", "ledger", "queue", "rate"];
+        let does = |n: usize| match n % 8 {
+            3 => "returns an error without the",
+            _ => "keeps the",
+        };
+        let passed = |tests: std::ops::Range<usize>| -> String {
+            tests
+                .map(|n| {
+                    let (package, first, last) = (["web", "api"][n % 2], parts[n / 8 % 8], parts[n / 64 % 8]);
+                    format!(
+                        "{package}:test:     \u{2713} {first} {n} {} {last} ({} ms)\n",
+                        does(n),
+                        n % 90
+                    )
+                })
+                .collect()
+        };
+        let why = "web:test:     expect(received).toBe(expected) // Object.is equality\nweb:test:\n\
+            web:test:     Expected: 12.30\nweb:test:     Received: 12.31\nweb:test:\n\
+            web:test:       41 |   expect(total).toBe(12.30)\nweb:test:       at Object.<anonymous> (src/refund.test.ts:41:17)\n";
+        let text = format!(
+            "turbo 2.6.1\n\n\u{2022} Packages in scope: api, web\n\u{2022} Running test in 2 packages\n{}web:test:     \u{2715} refund total (3 ms)\nweb:test:\n\
+             web:test:   \u{25cf} refund \u{203a} refund total\nweb:test:\n{why}{}web:test: Tests:       1 failed, 899 passed, 900 total\n\
+             web:test: ERROR: command finished with error: command (/srv/web) npm run test exited (1)\n\n Tasks:    1 successful, 2 total\n\
+             Cached:    0 cached, 2 total\n  Time:    4.1s\nFailed:    web#test\n",
+            passed(1..600),
+            passed(600..900)
+        );
+        assert!(count(&text) > CODEX_CUT);
+        for command in ["pnpm test", "npx jest"] {
+            let short = shortened(command, &text, 1).unwrap();
+            assert!(short.text.contains(why), "{command}: {}", short.text);
+            assert!(short.text.contains("1 failed, 899 passed") && count(&short.text) < 2_700);
+        }
+    }
+
+    #[test]
+    fn a_failed_run_with_no_line_that_looks_like_an_error_shows_more_than_its_end() {
+        // The log of a program that has a number for the level, and a list: neither is
+        // surely what a run says. In both one line in the middle tells what is wrong.
+        let log = |n: usize| {
+            let (level, said) = match n {
+                700 => (50, "the price is negative".to_string()),
+                _ => (30, format!("order {n} packed")),
+            };
+            format!(
+                "{{\"level\": {level}, \"time\": {}, \"msg\": \"{said}\"}}\n",
+                1_766_600_000_000 + n * 731
+            )
+        };
+        let list = |n: usize| match n {
+            700 => "shelf_700: 11 checks, the price is negative\n".to_string(),
+            _ => format!("shelf_{n}: {} checks, all right\n", n % 20 + 2),
+        };
+        let texts: [&dyn Fn(usize) -> String; 2] = [&log, &list];
+        for line in texts {
+            let text: String = (0..1_400).map(line).collect();
+            assert!(count(&text) > CODEX_CUT);
+            let short = shortened("npm test", &text, 1).unwrap();
+            assert!(short.text.contains("the price is negative"), "{}", short.text);
+            assert!(short.text.starts_with(&line(0)) && short.text.ends_with(&line(1_399)));
+            assert!(count(&short.text) < 2_700);
+            // One that went well stays whole.
+            assert_eq!(shortened("npm test", &text, 0), None);
+        }
+    }
+
     #[test]
     fn a_long_run_of_the_same_lines_is_counted() {
         let same = "waiting for the database\n".repeat(20_000);
@@ -590,6 +793,33 @@ mod tests {
         let short = shortened("git grep -n total", &format!("{found}{lines}"), 0).unwrap();
         assert_eq!(short.what, "8 macOS lines about a cache file left out");
         assert_eq!(short.text, format!("{}{lines}", NOTES_OF_GIT.repeat(4)));
+    }
+
+    #[test]
+    fn a_search_in_a_script_shows_first_what_defines_the_name() {
+        let uses: String = (0..60)
+            .map(|n| format!("src/shop_{}.py:{n}:    order = create_order(payload, {n})\n", n / 6))
+            .collect();
+        let text = format!("{uses}src/zones.py:9:def create_order(payload, at):\n");
+        let words: Vec<String> = "rg -n create_order src".split(' ').map(str::to_string).collect();
+        let family = crate::family::family(&words).unwrap();
+        let ended = Ended {
+            exit: Some(0),
+            nested: true,
+        };
+        let short = shorten(&family, &words, &text, ended).unwrap();
+        assert!(
+            short.text.starts_with("src/zones.py:9:def create_order("),
+            "{}",
+            short.text
+        );
+        assert!(
+            short
+                .what
+                .starts_with("25 of 61 matching lines shown, from 9 of 11 files."),
+            "{}",
+            short.what
+        );
     }
 
     #[test]

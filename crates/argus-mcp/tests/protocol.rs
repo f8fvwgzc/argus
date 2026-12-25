@@ -148,14 +148,13 @@ fn what_every_session_pays_for_the_tools_stays_small() {
 #[test]
 fn code_tools_answer_compactly_and_end_with_the_commit() {
     let (_dir, mut server) = server();
-    let (pack, err) = call(
-        &mut server,
-        1,
+    let mut in_session = |tool: &str, args: Value| server.call_in(Some("s"), tool, &args).unwrap();
+    let pack = in_session(
         "search_code_context",
         json!({ "question": "create_order must validate the payload" }),
     );
     assert!(
-        !err && pack.contains("## Start here") && pack.contains("def create_order(payload: dict):"),
+        pack.contains("## Start here") && pack.contains("def create_order(payload: dict):"),
         "{pack}"
     );
     assert!(
@@ -165,42 +164,22 @@ fn code_tools_answer_compactly_and_end_with_the_commit() {
     );
 
     // The source was just shown: asking for it again costs one line.
-    let (again, _) = call(
-        &mut server,
-        2,
-        "get_relevant_source",
-        json!({ "symbols": ["create_order"] }),
-    );
+    let again = in_session("get_relevant_source", json!({ "symbols": ["create_order"] }));
     assert!(
         again.contains("orders_api.routes.create_order  (source returned earlier in this session, unchanged"),
         "{again}"
     );
     assert!(!again.contains("def create_order"), "{again}");
     // Another symbol is returned in full, once.
-    let (first, _) = call(
-        &mut server,
-        3,
-        "get_relevant_source",
-        json!({ "symbols": ["insert_order"] }),
-    );
+    let first = in_session("get_relevant_source", json!({ "symbols": ["insert_order"] }));
     assert!(first.contains("orders_api/repo.py:13-20  function orders_api.repo.insert_order\n```\ndef insert_order(customer_id, total):"), "{first}");
-    let (second, _) = call(
-        &mut server,
-        4,
-        "get_relevant_source",
-        json!({ "symbols": ["insert_order"] }),
-    );
+    let second = in_session("get_relevant_source", json!({ "symbols": ["insert_order"] }));
     assert!(
         second.contains("returned earlier in this session") && !second.contains("def insert_order"),
         "{second}"
     );
     // Asked once more, the client evidently no longer has it: sent whole.
-    let (third, _) = call(
-        &mut server,
-        41,
-        "get_relevant_source",
-        json!({ "symbols": ["insert_order"] }),
-    );
+    let third = in_session("get_relevant_source", json!({ "symbols": ["insert_order"] }));
     assert!(third.contains("def insert_order(customer_id, total):"), "{third}");
 
     let (lines, _) = call(
@@ -312,7 +291,7 @@ fn what_a_session_received_is_remembered_per_session_only() {
     // Another session never received it: it gets the source.
     let b1 = server.call_in(Some("b"), "get_relevant_source", &ask).unwrap();
     assert!(b1.contains("def insert_order"), "{b1}");
-    // A client without a session is never told it has something.
+    // One that nobody can say more of is never told it has something.
     for _ in 0..2 {
         let none = server.call_in(None, "get_relevant_source", &ask).unwrap();
         assert!(none.contains("def insert_order"), "{none}");
@@ -1022,17 +1001,53 @@ fn a_slow_refresh_runs_beside_the_call_which_answers_from_the_graph_as_it_is() {
 }
 
 #[test]
-fn an_answer_the_client_never_received_is_sent_whole_again() {
+fn a_client_on_stdio_gets_every_answer_whole() {
     let (_dir, mut server) = server();
-    let args = json!({ "target": "insert_order" });
-    let first = server.call_in(Some("s1"), "analyze_change_impact", &args).unwrap();
-    assert!(first.starts_with("# Impact of changing"), "{first}");
-    // The transport could not deliver it (the client had gone).
-    server.forget(Some("s1"), "local_graph.analyze_change_impact", &args);
-    let again = server.call_in(Some("s1"), "analyze_change_impact", &args).unwrap();
-    assert_eq!(again, first);
-    let third = server.call_in(Some("s1"), "analyze_change_impact", &args).unwrap();
-    assert!(third.starts_with("Same answer as call"), "{third}");
+    for (tool, args, code) in [
+        (
+            "analyze_change_impact",
+            json!({ "target": "insert_order" }),
+            "# Impact of changing",
+        ),
+        (
+            "get_relevant_source",
+            json!({ "symbols": ["insert_order"] }),
+            "def insert_order",
+        ),
+        (
+            "search_code_context",
+            json!({ "question": "create_order must validate the payload" }),
+            "def create_order",
+        ),
+    ] {
+        let (first, _) = call(&mut server, 1, tool, args.clone());
+        assert!(first.contains(code), "{tool}: {first}");
+        assert_eq!(call(&mut server, 2, tool, args).0, first, "{tool}");
+    }
+}
+
+#[test]
+fn a_call_says_which_codex_thread_it_comes_from() {
+    let of = |params: Value| {
+        let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
+        argus_mcp::thread(&message).map(str::to_string)
+    };
+    let meta = json!({ "callId": "c1", "threadId": "thread-1", "windowId": "thread-1:2" });
+    assert_eq!(
+        of(json!({ "name": "search_symbols", "_meta": meta })),
+        Some("thread-1".to_string())
+    );
+    for other in [
+        json!({ "name": "search_symbols" }),
+        json!({ "_meta": { "progressToken": 3 } }),
+        json!({ "_meta": { "threadId": 7 } }),
+        json!({ "_meta": "thread-1" }),
+        Value::Null,
+        // From a script: what it prints of the answer nobody knows.
+        json!({ "_meta": { "callId": "exec-0f8b0a52-7d0e-4c62-9f5e-1c1f6a7e2b11", "threadId": "thread-1" } }),
+    ] {
+        assert_eq!(of(other.clone()), None, "{other}");
+    }
 }
 
 #[test]
@@ -1322,10 +1337,7 @@ fn a_graph_that_is_being_rebuilt_gives_no_answer_made_of_edges() {
         "analyze_change_impact",
         json!({ "target": "insert_order" }),
     );
-    assert!(
-        text.starts_with("# Impact of changing") || text.starts_with("Same answer as call 1"),
-        "{text}"
-    );
+    assert!(text.starts_with("# Impact of changing"), "{text}");
     let (text, _) = call(&mut server, 6, "search_symbols", json!({ "query": "insert_order" }));
     assert!(!text.contains("note:"), "{text}");
 }

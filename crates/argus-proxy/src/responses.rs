@@ -9,10 +9,12 @@
 //!
 //! Each output is decided once per conversation and replayed byte for byte on
 //! every later request ([`Session`]). What a decision may depend on beyond the
-//! item itself (a pointer to an identical earlier copy, a re-run sent whole
-//! after a shortened one) is read from the earlier items of the request, which
-//! never change, so the same request always gives the same bytes.
+//! item itself (a pointer to an identical earlier copy, lines that stand in an
+//! earlier output, a re-run sent whole after a shortened one) is read from the
+//! earlier items of the request, which never change, so the same request always
+//! gives the same bytes.
 
+use crate::above::Above;
 use crate::command::{
     is_read_only, names_raw, normalise, only_reads, patch_paths, purpose, script_edits, script_plan, Purpose,
     ScriptPlan,
@@ -21,14 +23,16 @@ use crate::notes::behind::Edit;
 use crate::notes::{self, Did, NewOutput, Step};
 use crate::rules::{Mode, RuleId};
 use crate::session::{
-    output_key, producer_of, same_path, Before, CallView, Draft, Graph, ItemKind, Options, Session, Unknown, What,
+    output_key, producer_of, same_path, Before, CallView, Draft, Graph, ItemKind, Options, Printed, Session, Unknown,
+    What,
 };
 use crate::shorten::RunStatus;
 use crate::wrapped;
+use argus_core::stable_id;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -54,11 +58,12 @@ pub struct Seen {
     /// The first typed message is the prompt of a run of the issue board.
     pub board_run: bool,
     /// The request carries a conversation already under way: an item other
-    /// than a user, developer or system message (reasoning, a tool call or
-    /// its output, a compaction item, an item reference), an assistant
-    /// message, more than one typed message, Codex's compaction summary or a
-    /// turn-aborted notice, or a `previous_response_id`. False only for a
-    /// conversation's genuine first request.
+    /// than a user, developer or system message and the tools and settings
+    /// that come with one (reasoning, a tool call or its output, a compaction
+    /// item, an item reference), an assistant message, more than one typed
+    /// message, Codex's compaction summary or a turn-aborted notice, or a
+    /// `previous_response_id`. False only for a conversation's genuine first
+    /// request.
     pub has_history: bool,
     /// Tool outputs replaced in this request (old and new decisions alike).
     pub outputs_replaced: usize,
@@ -122,7 +127,7 @@ pub(crate) struct Ran {
 }
 
 /// An output smaller than this is cheaper to repeat than to point at.
-const REPEAT_MIN_BYTES: usize = 2000;
+pub(crate) const REPEAT_MIN_BYTES: usize = 2000;
 
 const SHELLS: [&str; 6] = ["bash", "zsh", "sh", "/bin/bash", "/bin/zsh", "/bin/sh"];
 
@@ -318,16 +323,14 @@ fn mentioned_in(items: &[Value], path: &str) -> bool {
             "function_call" => item.get("arguments").and_then(Value::as_str).is_some_and(named),
             "custom_tool_call" => item.get("input").and_then(Value::as_str).is_some_and(named),
             "local_shell_call" => item.get("action").is_some_and(|a| named(&a.to_string())),
-            "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
-                match item.get("output") {
-                    Some(Value::String(text)) => named(text),
-                    Some(Value::Array(parts)) => parts
-                        .iter()
-                        .filter_map(|p| p.get("text").and_then(Value::as_str))
-                        .any(named),
-                    _ => false,
-                }
-            }
+            _ if is_output(item) => match item.get("output") {
+                Some(Value::String(text)) => named(text),
+                Some(Value::Array(parts)) => parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .any(named),
+                _ => false,
+            },
             "message" if item.get("role").and_then(Value::as_str) == Some("user") => {
                 message_text(item).is_some_and(|t| crate::session::context_in(&t).is_some() && named(&t))
             }
@@ -511,7 +514,7 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
 
 /// The byte spans of the values of a JSON object's top-level keys, in order.
 /// `None` when `s` is not exactly one JSON object.
-fn top_level_spans(s: &str) -> Option<Vec<(String, std::ops::Range<usize>)>> {
+pub(crate) fn top_level_spans(s: &str) -> Option<Vec<(String, std::ops::Range<usize>)>> {
     let b = s.as_bytes();
     let mut i = skip_ws(b, 0);
     if b.get(i) != Some(&b'{') {
@@ -543,6 +546,32 @@ fn top_level_spans(s: &str) -> Option<Vec<(String, std::ops::Range<usize>)>> {
         }
     }
     (skip_ws(b, i) == b.len()).then_some(out)
+}
+
+/// The byte spans of the elements of a JSON array, in order. `None` when `s` is
+/// not exactly one JSON array.
+pub(crate) fn element_spans(s: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    let b = s.as_bytes();
+    let mut i = skip_ws(b, 0);
+    if b.get(i) != Some(&b'[') {
+        return None;
+    }
+    i = skip_ws(b, i + 1);
+    let mut out = Vec::new();
+    if b.get(i) == Some(&b']') {
+        return (skip_ws(b, i + 1) == b.len()).then_some(out);
+    }
+    loop {
+        let end = value_end(b, i)?;
+        out.push(i..end);
+        i = skip_ws(b, end);
+        match b.get(i) {
+            Some(b',') => i = skip_ws(b, i + 1),
+            Some(b']') => break,
+            _ => return None,
+        }
+    }
+    (skip_ws(b, i + 1) == b.len()).then_some(out)
 }
 
 /// A line that is an exec result printed as JSON: it starts with `{"`, ends
@@ -722,28 +751,86 @@ fn hash_of(parts: &[&Value]) -> u64 {
         bytes.extend_from_slice(serde_json::to_string(v).unwrap_or_default().as_bytes());
         bytes.push(b'\n');
     }
-    u64::from_str_radix(&argus_core::content_hash(&bytes)[..16], 16).unwrap_or(0)
+    short_hash(&bytes)
+}
+
+fn short_hash(bytes: &[u8]) -> u64 {
+    u64::from_str_radix(&argus_core::content_hash(bytes)[..16], 16).unwrap_or(0)
+}
+
+/// What Codex keeps for itself about an item. The model never sees it, and the
+/// first items of a copied conversation get a new `id`.
+const OF_THE_CLIENT: [&str; 2] = ["id", "internal_chat_message_metadata_passthrough"];
+
+/// The hash of an input item by what the model gets of it (`without_ids`), or
+/// as older versions took it, with everything the client wrote.
+fn item_hash(item: &Value, without_ids: bool) -> u64 {
+    let Some(fields) = item.as_object().filter(|_| without_ids) else {
+        return hash_of(&[item]);
+    };
+    let mut bytes = Vec::new();
+    for (name, value) in fields
+        .iter()
+        .filter(|(name, _)| !OF_THE_CLIENT.contains(&name.as_str()))
+    {
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(serde_json::to_string(value).unwrap_or_default().as_bytes());
+        bytes.push(b'\n');
+    }
+    short_hash(&bytes)
 }
 
 /// One hash per input item of a request body, as the client sent it: what
-/// [`Seen::client_hashes`] holds after [`transform`].
-pub fn client_hashes(body: &Value) -> Vec<u64> {
+/// [`Seen::client_hashes`] holds after [`transform`]. `without_ids`: as the
+/// conversation it is compared with takes them ([`crate::session::Ledger::without_ids`]).
+pub fn client_hashes(body: &Value, without_ids: bool) -> Vec<u64> {
     body.get("input")
         .and_then(Value::as_array)
-        .map(|items| items.iter().map(|item| hash_of(&[item])).collect())
+        .map(|items| items.iter().map(|item| item_hash(item, without_ids)).collect())
         .unwrap_or_default()
 }
 
-/// Where a request's typed part and its history start: the index of its first
-/// typed message, and of the first item that only a turn the model answered
-/// leaves (the number of items when there is none).
+/// Where a request's typed part starts, and what no other conversation has: the
+/// index of its first typed message, and of the first item of a turn the model
+/// answered that tells it from others (the number of items when there is none).
 pub fn opening(body: &Value) -> (usize, usize) {
     let items = body
         .get("input")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let first = |of: &dyn Fn(&Value) -> bool| items.iter().position(of).unwrap_or(items.len());
-    (first(&|item| typed_text(item).is_some()), first(&of_an_earlier_turn))
+    (first(&|item| typed_text(item).is_some()), first(&tells_from_others))
+}
+
+/// True for an item of an answered turn that two conversations with the same
+/// first words do not both have by chance, as they can have the same short answer
+/// or the notice of an interrupted turn: one with the id of a call or what only the
+/// provider reads, a summary, or an answer of more than a line or two.
+fn tells_from_others(item: &Value) -> bool {
+    const LONG: usize = 200;
+    let has = |name: &str| {
+        item.get(name)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    };
+    has("call_id")
+        || has("encrypted_content")
+        || match item_kind(item).what {
+            What::Summary => true,
+            What::Assistant => item
+                .get("content")
+                .is_some_and(|content| content.to_string().len() >= LONG),
+            _ => false,
+        }
+}
+
+/// How many items stand before the last typed message of a request.
+pub fn before_last_typed(body: &Value) -> usize {
+    body.get("input")
+        .and_then(Value::as_array)
+        .and_then(|items| items.iter().rposition(|item| typed_text(item).is_some()))
+        .unwrap_or(0)
 }
 
 /// True when the message opens like the summary a compaction leaves, or like
@@ -755,22 +842,50 @@ fn history_notice(text: &str) -> bool {
 
 /// The output of a tool call.
 fn is_output(item: &Value) -> bool {
+    let kind = item.get("type").and_then(Value::as_str);
     matches!(
-        item.get("type").and_then(Value::as_str),
+        kind,
         Some("function_call_output" | "custom_tool_call_output" | "local_shell_call_output")
-    )
+    ) && !is_client_context(item)
+}
+
+/// What the client itself adds to a turn, as a selection or a goal. Newer versions of
+/// Codex send it as the output of a function that nobody called: it names no call. It is
+/// context, like a developer message.
+fn is_client_context(item: &Value) -> bool {
+    let has = |field: &str| item.get(field).and_then(Value::as_str).unwrap_or("");
+    has("type") == "function_call_output" && has("call_id").is_empty()
+}
+
+/// The type of the item that changes the settings of a conversation from its place
+/// on: newer versions of Codex send the reasoning effort in one, behind the typed
+/// message it came with, from the first request on.
+const CONFIGURATION_UPDATE: &str = "configuration_update";
+
+/// The reasoning effort the last [`CONFIGURATION_UPDATE`] of a request sets. The
+/// request's own `reasoning.effort` then keeps the value it had first, for the
+/// provider's cache.
+pub fn updated_effort(body: &Value) -> Option<&str> {
+    let items = body.get("input")?.as_array()?.iter().rev();
+    let mut updates = items.filter(|item| item.get("type").and_then(Value::as_str) == Some(CONFIGURATION_UPDATE));
+    updates.find_map(|update| update.get("reasoning")?.get("effort")?.as_str())
+}
+
+/// The reasoning effort the model answers a request with, where it names one.
+pub fn effort(body: &Value) -> Option<&str> {
+    updated_effort(body).or_else(|| body.get("reasoning")?.get("effort")?.as_str())
 }
 
 /// True for an item that only a turn the model already answered leaves in a
-/// request: anything but a user, developer or system message and the tools
-/// added to it, and Codex's own notices of such a turn.
+/// request: anything but a user, developer or system message, the tools,
+/// settings and context that come with one, and Codex's own notices of such a turn.
 fn of_an_earlier_turn(item: &Value) -> bool {
     let kind = item.get("type").and_then(Value::as_str).unwrap_or("message");
     let role = item.get("role").and_then(Value::as_str).unwrap_or("");
     match (kind, role) {
         ("message", "user") => message_text(item).is_some_and(|t| is_injected(item, &t) && history_notice(&t)),
-        ("message", "developer" | "system") | ("additional_tools", _) => false,
-        _ => true,
+        ("message", "developer" | "system") | ("additional_tools" | CONFIGURATION_UPDATE, _) => false,
+        _ => !is_client_context(item),
     }
 }
 
@@ -788,6 +903,7 @@ fn item_kind(item: &Value) -> ItemKind {
         ("message", _) => What::Context,
         ("reasoning", _) => What::Reasoning,
         (k, _) if k.contains("compaction") => What::Summary,
+        _ if is_client_context(item) => What::Context,
         (k, _) if k.ends_with("_output") => What::Output,
         (k, _) if k.ends_with("_call") => What::Call,
         _ => What::Other,
@@ -820,7 +936,7 @@ fn prefix_hashes(client: &[u64]) -> Vec<u64> {
         .map(|h| {
             let mut bytes = acc.to_le_bytes().to_vec();
             bytes.extend_from_slice(&h.to_le_bytes());
-            acc = u64::from_str_radix(&argus_core::content_hash(&bytes)[..16], 16).unwrap_or(0);
+            acc = short_hash(&bytes);
             acc
         })
         .collect()
@@ -860,6 +976,11 @@ struct Call {
     raw: bool,
     /// It takes a command, so it can be asked that way.
     takes_command: bool,
+    /// What it says of the commands whose output it gives: its command, its
+    /// script, or the line it types for one that ran on. Empty for other tools.
+    said: String,
+    /// The calls that started what it goes on with, or typed something into it.
+    goes_on: Vec<usize>,
 }
 
 /// The commands and scripts that ran on when their call answered, by the number
@@ -870,11 +991,13 @@ struct RunOn {
     raw: HashSet<String>,
     /// Sessions of a shell in which the last line typed asks for it.
     typed: HashSet<String>,
+    /// The calls each was started by and went on with.
+    calls: HashMap<String, Vec<usize>>,
 }
 
 impl RunOn {
-    /// Reads the answer `output` of `call`.
-    fn answered(&mut self, output: &Value, call: &Call) {
+    /// Reads the answer `output` of `call`, the request's call number `at`.
+    fn answered(&mut self, output: &Value, call: &Call, at: usize) {
         // As Codex gives it: a cell's number is `3`, or `g2:3`.
         static GIVEN: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r#"(?:Process|Script) running with (session|cell) ID ([\w:]+)"#).expect("valid regex")
@@ -883,6 +1006,10 @@ impl RunOn {
         for text in wrapped::texts(output) {
             let given = GIVEN.captures(&text[..text.floor_char_boundary(300)]);
             let given = given.map(|n| format!("{} {}", &n[1], &n[2]));
+            if let Some(id) = &given {
+                let calls = call.goes_on.iter().copied().chain([at]);
+                self.calls.insert(id.clone(), calls.collect());
+            }
             if !call.raw {
                 // The number may have been a raw one's before.
                 given.map(|id| self.raw.remove(&id));
@@ -898,15 +1025,30 @@ impl RunOn {
         }
     }
 
-    /// Whether what a call with these arguments prints comes from a raw one.
-    fn goes_on_raw(&mut self, args: &Value) -> bool {
+    /// What a call with these arguments goes on with.
+    fn named(args: &Value) -> Option<String> {
         let named = [("session", "session_id"), ("cell", "cell_id")];
-        let id = named.iter().find_map(|(kind, key)| {
+        named.iter().find_map(|(kind, key)| {
             let id = args[*key].as_str().map(String::from);
             let id = id.or_else(|| args[*key].as_u64().map(|n| n.to_string()))?;
             Some(format!("{kind} {id}"))
-        });
-        let Some(id) = id else { return false };
+        })
+    }
+
+    /// The calls before number `at` that say what it prints: it goes on with what
+    /// they started. Empty when none of them is in the request.
+    fn goes_on_with(&mut self, args: &Value, at: usize) -> Vec<usize> {
+        let calls = Self::named(args).and_then(|id| self.calls.get_mut(&id));
+        calls.map_or_else(Vec::new, |calls| {
+            let before = calls.clone();
+            calls.push(at);
+            before
+        })
+    }
+
+    /// Whether what a call with these arguments prints comes from a raw one.
+    fn goes_on_raw(&mut self, args: &Value) -> bool {
+        let Some(id) = Self::named(args) else { return false };
         let typed = args["chars"].as_str().unwrap_or_default();
         if names_raw(typed) {
             self.typed.insert(id.clone());
@@ -977,10 +1119,11 @@ fn history(items: &[Value], limit: usize) -> Vec<Call> {
             continue;
         };
         if is_output(item) {
-            let call = calls.iter().rev().find(|call| call.call_id == call_id);
             // `write_stdin` names the session it goes on with itself.
-            if let Some(call) = call.filter(|call| call.prints_commands() && call.name != "write_stdin") {
-                run_on.answered(&item["output"], call);
+            if let Some(at) = calls.iter().rposition(|call| call.call_id == call_id) {
+                if calls[at].prints_commands() && calls[at].name != "write_stdin" {
+                    run_on.answered(&item["output"], &calls[at], at);
+                }
             }
             continue;
         }
@@ -997,12 +1140,17 @@ fn history(items: &[Value], limit: usize) -> Vec<Call> {
         let said = said.and_then(Value::as_str).unwrap_or("");
         let mut raw = names_raw(said);
         let mut takes_command = false;
+        let mut typed = None;
+        let mut goes_on = Vec::new();
         let kind = match item_type {
             "function_call" => {
                 let args = serde_json::from_str::<Value>(said).ok();
                 cut = args.as_ref().map_or(cut, |args| wrapped::Cut::of_call(args, limit));
-                raw |= matches!(name, "write_stdin" | "wait")
-                    && args.as_ref().is_some_and(|args| run_on.goes_on_raw(args));
+                if let Some(args) = args.as_ref().filter(|_| matches!(name, "write_stdin" | "wait")) {
+                    raw |= run_on.goes_on_raw(args);
+                    goes_on = run_on.goes_on_with(args, calls.len());
+                    typed = args["chars"].as_str().map(str::to_string);
+                }
                 takes_command = ["command", "cmd"]
                     .iter()
                     .any(|key| args.as_ref().is_some_and(|args| args.get(key).is_some()));
@@ -1043,8 +1191,14 @@ fn history(items: &[Value], limit: usize) -> Vec<Call> {
         let opens_kept = match &kind {
             CallKind::Shell(ran) => wrapped::opens_kept(&ran.command),
             CallKind::Script { plan: Some(plan), .. } => plan.commands.iter().any(|c| wrapped::opens_kept(&c.cmd)),
-            CallKind::Script { plan: None, .. } => wrapped::names_kept(said),
+            CallKind::Script { plan: None, .. } => wrapped::mentions_kept(said),
             _ => false,
+        };
+        let said = match &kind {
+            CallKind::Shell(ran) => ran.command.clone(),
+            CallKind::Script { .. } => said.to_string(),
+            CallKind::Tool(_) => typed.unwrap_or_default(),
+            CallKind::Patch(_) => String::new(),
         };
         let edit = match &kind {
             CallKind::Shell(ran) => !is_read_only(&ran.command),
@@ -1070,6 +1224,8 @@ fn history(items: &[Value], limit: usize) -> Vec<Call> {
             opens_kept,
             raw,
             takes_command,
+            said,
+            goes_on,
         });
     }
     calls
@@ -1098,6 +1254,32 @@ impl Call {
         match &self.kind {
             CallKind::Shell(_) | CallKind::Script { .. } => true,
             CallKind::Tool(name) => matches!(name.as_str(), "write_stdin" | "wait"),
+            CallKind::Patch(_) => false,
+        }
+    }
+
+    /// The text that says which commands printed its output, one of `calls`: its own
+    /// and that of what it goes on with. `None` when no command printed it, or when
+    /// it is not known which one.
+    fn printed_by<'a>(&'a self, calls: &'a [Call]) -> Option<Cow<'a, str>> {
+        match &self.kind {
+            CallKind::Shell(_) | CallKind::Script { .. } => Some(Cow::from(&self.said)),
+            CallKind::Tool(_) if self.goes_on.is_empty() => None,
+            CallKind::Tool(_) => {
+                let before = self.goes_on.iter().map(|at| calls[*at].said.as_str());
+                let all: Vec<&str> = before.chain([self.said.as_str()]).collect();
+                Some(all.join("\n").into())
+            }
+            CallKind::Patch(_) => None,
+        }
+    }
+
+    /// It reads a file `long_output` keeps a whole output in. Not when it only names it.
+    fn opens_long(&self) -> bool {
+        match &self.kind {
+            CallKind::Shell(ran) => wrapped::opens_long(&ran.command),
+            CallKind::Script { plan: Some(plan), .. } => plan.commands.iter().any(|c| wrapped::opens_long(&c.cmd)),
+            CallKind::Script { plan: None, .. } | CallKind::Tool(_) => wrapped::mentions_long(&self.said),
             CallKind::Patch(_) => false,
         }
     }
@@ -1138,6 +1320,8 @@ impl Call {
             call_id: self.call_id.clone(),
             edit: self.edit,
             commands: self.commands(),
+            script: matches!(self.kind, CallKind::Script { .. }).then(|| self.said.clone()),
+            opens: self.opens_long().then(|| self.said.clone()),
             patched: match &self.kind {
                 CallKind::Patch(paths) => paths.clone(),
                 _ => Vec::new(),
@@ -1250,6 +1434,8 @@ struct Known<'s, 'g> {
     /// Normalised command -> (run, text) of its latest output sent whole.
     last_whole: HashMap<String, (usize, String)>,
     reads: Vec<ReadCopy>,
+    /// What commands printed so far, as far as it goes out unchanged.
+    above: Above,
 }
 
 impl<'s, 'g> Known<'s, 'g> {
@@ -1289,6 +1475,7 @@ impl<'s, 'g> Known<'s, 'g> {
             by_command: HashMap::new(),
             last_whole: HashMap::new(),
             reads: Vec::new(),
+            above: Above::default(),
         }
     }
 
@@ -1318,6 +1505,21 @@ impl<'s, 'g> Known<'s, 'g> {
         false
     }
 
+    /// Whether call `at` asks once more for what `long_output` or `repeat_lines` left
+    /// out: it reads the file with a whole output, also one of `argus wrap`, or it is
+    /// the same script again with no edit in between.
+    fn asks_again(&self, at: usize) -> bool {
+        let call = &self.calls[at];
+        let same = |before: &Call| before.said == call.said && self.session.has_cut(&before.call_id);
+        call.opens_kept
+            || call.opens_long()
+            || (matches!(call.kind, CallKind::Script { .. })
+                && (0..at)
+                    .rev()
+                    .take_while(|before| self.edits_between(*before, at) == 0)
+                    .any(|before| same(&self.calls[before])))
+    }
+
     /// What to send instead of one text that command `j` of call `at`
     /// printed, or `None` to send it as it is. `id` names the text (its call
     /// id, its part and line): decided once for it, and replayed after.
@@ -1327,15 +1529,34 @@ impl<'s, 'g> Known<'s, 'g> {
         let present = &self.present;
         let replayed = self.session.replay(&key, &|target| present.contains(target));
         let result = match replayed {
-            Some(known) => known,
+            Some(known) => {
+                self.session.keep_again(&key, text, self.opts);
+                known
+            }
             None => self.decide(at, ran, &key, &command, text, status),
         };
-        self.present.insert(key.clone());
+        let printed = self.printed(at, ran);
+        let result = result.or_else(|| self.session.without_repeats(&key, text, &mut self.above, &printed));
         if result.is_none() {
+            // Only what goes out whole may be pointed at.
+            self.present.insert(key.clone());
             self.keep_whole(at, j, ran, &key, &command, text);
         }
         self.by_command.entry(command).or_default().push((at, key));
         result
+    }
+
+    /// `ran`, a command of call `at`, as what printed an output.
+    fn printed<'r>(&self, at: usize, ran: &'r Ran) -> Printed<'r>
+    where
+        's: 'r,
+    {
+        let calls: &'s [Call] = self.calls;
+        Printed {
+            call: &calls[at].call_id,
+            command: Some(&ran.command),
+            script: None,
+        }
     }
 
     /// Remember an output sent whole: later identical copies point at it, and
@@ -1375,7 +1596,8 @@ impl<'s, 'g> Known<'s, 'g> {
     }
 
     /// The first decision for an output: the rules for its purpose, else a
-    /// pointer to an identical earlier copy, else the measured deltas.
+    /// pointer to an identical earlier copy, else one for the lines that stand in
+    /// earlier outputs, else the measured deltas.
     #[allow(clippy::too_many_arguments)]
     fn decide(
         &mut self,
@@ -1396,7 +1618,11 @@ impl<'s, 'g> Known<'s, 'g> {
         let pinned = self.session.pinned(key).map(|mask| self.opts.pinned(mask));
         let opts = pinned.as_ref().unwrap_or(self.opts);
         let active = opts.shorten_outputs && p != Purpose::Raw;
-        let recovery = active && self.recovery(at, command);
+        // What is read in the file with a whole output is never shortened. Decided
+        // before that was so, it stays as it was sent.
+        let call = &self.calls[at];
+        let opens = !opts.decided_before && (call.opens_kept || call.opens_long());
+        let recovery = active && (opens || self.recovery(at, command));
         let mut draft: Draft =
             self.session
                 .draft_known(self.graph, &ran.command, dir.as_deref(), text, status, opts, recovery);
@@ -1425,7 +1651,12 @@ impl<'s, 'g> Known<'s, 'g> {
                 }
             }
         }
-        if draft.text.is_none() && active && !draft.pinned {
+        let printed = self.printed(at, ran);
+        let repeats = (active || draft.pinned)
+            && self
+                .session
+                .repeat_lines(&mut draft, key, text, &mut self.above, &printed, opts);
+        if draft.text.is_none() && active && !draft.pinned && !repeats {
             self.deltas(&mut draft, &p, command, text);
         }
         let producer = normalise(&ran.command).map(|n| producer_of(&n));
@@ -1488,6 +1719,13 @@ impl<'s, 'g> Known<'s, 'g> {
     ) -> usize {
         match unframe(raw, json_lines) {
             Framed::JsonLines { head, lines } => {
+                let call = &self.calls[at];
+                let about = Unknown {
+                    raw: call.raw,
+                    printed_by: Some(&call.said),
+                    again: !single && self.asks_again(at),
+                    ..Unknown::default()
+                };
                 let skip = head.matches('\n').count();
                 let mut new: Vec<Option<String>> = Vec::with_capacity(lines.len());
                 let mut replaced = 0;
@@ -1497,12 +1735,9 @@ impl<'s, 'g> Known<'s, 'g> {
                             let line_id = format!("{id}#{}", skip + k);
                             self.text(at, j, ran, &line_id, &e.output, e.status)
                         } else {
-                            let about = Unknown {
-                                raw: self.calls[at].raw,
-                                ..Unknown::default()
-                            };
+                            let above = &mut self.above;
                             self.session
-                                .decide_content(&self.calls[at].call_id, &e.output, e.status, about, self.opts)
+                                .decide_content(&call.call_id, &e.output, e.status, about, above, self.opts)
                         }
                     });
                     replaced += usize::from(decided.is_some());
@@ -1641,9 +1876,9 @@ fn pointer_text(first: &Whole, text: &str) -> String {
 }
 
 /// Shorten the texts of an output whose command is not known, each judged by
-/// its content. Returns how many were replaced. The JSON type of `output` and
-/// the number of its parts never change. `code_mode`: a script's result, whose
-/// parts may hold exec results as JSON lines.
+/// its content and by what stands `above` it. Returns how many were replaced. The
+/// JSON type of `output` and the number of its parts never change. `code_mode`: a
+/// script's result, whose parts may hold exec results as JSON lines.
 fn rewrite_by_content(
     item: &mut Value,
     session: &mut Session,
@@ -1651,6 +1886,7 @@ fn rewrite_by_content(
     call: &str,
     code_mode: bool,
     about: Unknown,
+    above: &mut Above,
 ) -> usize {
     let mut one = |raw: &mut String, outer: RunStatus| -> usize {
         match unframe(raw, code_mode) {
@@ -1660,7 +1896,7 @@ fn rewrite_by_content(
                     .map(|(_, exec)| {
                         let about = Unknown { minify: false, ..about };
                         exec.as_ref()
-                            .and_then(|e| session.decide_content(call, &e.output, e.status, about, opts))
+                            .and_then(|e| session.decide_content(call, &e.output, e.status, about, above, opts))
                     })
                     .collect();
                 let replaced = new.iter().filter(|n| n.is_some()).count();
@@ -1679,7 +1915,7 @@ fn rewrite_by_content(
                     running: status.running || outer.running,
                     masked: false,
                 };
-                match session.decide_content(call, &text, status, about, opts) {
+                match session.decide_content(call, &text, status, about, above, opts) {
                     Some(new) => {
                         *raw = reframe(framed, new);
                         1
@@ -1854,7 +2090,8 @@ pub fn inspect(body: &Value) -> Seen {
         let role = item.get("role").and_then(Value::as_str).unwrap_or("");
         match (kind, role) {
             ("message", "user") => {}
-            ("message", "developer" | "system") | ("additional_tools", _) => continue,
+            ("message", "developer" | "system") | ("additional_tools" | CONFIGURATION_UPDATE, _) => continue,
+            _ if is_client_context(item) => continue,
             // Reasoning, a tool call or its output, an assistant message, a
             // compaction item, an item reference: an earlier turn.
             _ => {
@@ -1933,7 +2170,9 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
     };
     session.begin_request();
     // What a note may be decided from, read while the request is whole.
-    let client: Vec<u64> = items.iter().map(|item| hash_of(&[item])).collect();
+    let (without_ids, knows_context) = (session.ledger().without_ids, session.ledger().knows_context);
+    let hash = |item: &Value| item_hash(item, without_ids);
+    let client: Vec<u64> = items.iter().map(hash).collect();
     let kinds: Vec<ItemKind> = items.iter().map(item_kind).collect();
     let summaries: Vec<(usize, u64)> = (0..items.len())
         .filter(|at| kinds[*at].what == What::Summary && !asks_to_compact(&items[*at]))
@@ -2024,12 +2263,12 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
     for mut item in std::mem::take(items) {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("").to_string();
         match kind.as_str() {
-            "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
+            _ if is_output(&item) => {
                 let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("").to_string();
                 let at = index.get(call_id.as_str()).copied();
                 // A new item's size, read before it is rewritten.
-                let hash = client[forwarded.len()];
-                let fresh = !previous.contains(&hash);
+                let came = client[forwarded.len()];
+                let fresh = !previous.contains(&came);
                 let mut tokens = 0;
                 if fresh {
                     let parts = new_output(&item, &call_id);
@@ -2039,7 +2278,7 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                 if let Some(at) = at {
                     // Read before a rule rewrites it.
                     let count = || calls[at].came_shorter(&item["output"]);
-                    known.session.came_shorter(hash, opts.first_request, count);
+                    known.session.came_shorter(came, opts.first_request, count);
                 }
                 let replaced = at.and_then(|at| known.output(&mut item, &kind, at));
                 // No command to go by (another tool, a script this cannot read), or an
@@ -2053,13 +2292,17 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                             ..
                         })
                     );
+                    let printed_by = call.and_then(|call| call.printed_by(&calls));
                     let about = Unknown {
                         minify: matches!(call.map(|c| &c.kind), Some(CallKind::Tool(name)) if name != "write_stdin" && !file_tool(name)),
                         unread: matches!(call.map(|c| &c.kind), Some(CallKind::Script { .. })),
                         no_command: call.is_some_and(|c| !(c.prints_commands() || c.takes_command)),
                         raw: call.is_some_and(|c| c.raw),
+                        printed_by: printed_by.as_deref(),
+                        again: at.is_some_and(|at| known.asks_again(at)),
                     };
-                    rewrite_by_content(&mut item, known.session, opts, &call_id, code_mode, about)
+                    let above = &mut known.above;
+                    rewrite_by_content(&mut item, known.session, opts, &call_id, code_mode, about, above)
                 });
                 seen.outputs_replaced += replaced;
                 if fresh {
@@ -2071,7 +2314,7 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                 }
                 // An item left as it was has the client's hash.
                 forwarded.push(if replaced > 0 {
-                    hash_of(&[&item])
+                    hash(&item)
                 } else {
                     client[forwarded.len()]
                 });
@@ -2148,20 +2391,36 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                 match context {
                     Some(context) => {
                         let added = context_item("user", &context);
-                        forwarded.push(hash_of(&[&item, &added]));
+                        forwarded.push(hash_of(&[&Value::from(hash(&item)), &added]));
                         out.push(item);
                         out.push(added);
                         seen.contexts_present += 1;
                     }
                     None => {
                         forwarded.push(if rewritten {
-                            hash_of(&[&item])
+                            hash(&item)
                         } else {
                             client[forwarded.len()]
                         });
                         out.push(item);
                     }
                 }
+            }
+            // Decided in a version before 0.5.0, it goes out as it did there. Nothing new is
+            // decided about it.
+            _ if is_client_context(&item) && !knows_context => {
+                let opts = Options {
+                    shorten_outputs: false,
+                    ..opts.clone()
+                };
+                let about = Unknown::default();
+                let replaced = rewrite_by_content(&mut item, known.session, &opts, "", false, about, &mut known.above);
+                forwarded.push(if replaced > 0 {
+                    hash(&item)
+                } else {
+                    client[forwarded.len()]
+                });
+                out.push(item);
             }
             _ => {
                 forwarded.push(client[forwarded.len()]);
@@ -2249,16 +2508,65 @@ pub struct Usage {
     pub reasoning_tokens: i64,
 }
 
-/// Usage from one server-sent event's data, when it is the closing event of a
-/// response (`response.completed`, or a failed or incomplete one that still
-/// reports what was used).
-pub fn usage_of_event(data: &str) -> Option<Usage> {
-    let event: Value = serde_json::from_str(data).ok()?;
+/// A reasoning item of the request that the provider kept from the model, and
+/// why: an entry of the response's `input_transformations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Withheld {
+    pub id: String,
+    pub reason: String,
+}
+
+/// The reason of a [`Withheld`] item whose history is not the one it was
+/// written in.
+const PREFIX_MISMATCH: &str = "prefix_mismatch";
+
+/// The reasoning items of a conversation that the provider kept from the model:
+/// by reason, a short hash of the id of each. The provider names an item again
+/// with every later request that has it, so each counts once, under the reason
+/// it was first given.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct WithheldItems(BTreeMap<String, BTreeSet<String>>);
+
+impl WithheldItems {
+    /// Count those of `items` that are new. Returns how many are, and how many
+    /// of them for a history that changed.
+    pub fn add(&mut self, items: &[Withheld]) -> (usize, usize) {
+        let (mut new, mut changed) = (0, 0);
+        for item in items {
+            let id = stable_id(&["reasoning", &item.id])[..12].to_string();
+            if self.0.values().any(|ids| ids.contains(&id)) {
+                continue;
+            }
+            new += 1;
+            changed += usize::from(item.reason == PREFIX_MISMATCH);
+            self.0.entry(item.reason.clone()).or_default().insert(id);
+        }
+        (new, changed)
+    }
+
+    /// The counts as the status shows them; `None` when there are none.
+    pub fn counts(&self) -> Option<Value> {
+        let reasons: BTreeMap<&String, usize> = self.0.iter().map(|(reason, ids)| (reason, ids.len())).collect();
+        let items: usize = reasons.values().sum();
+        (items > 0).then(|| json!({ "items": items, "reasons": reasons }))
+    }
+}
+
+/// The response in one server-sent event's data, when it is the closing event of
+/// one (`response.completed`, or a failed or incomplete one that still reports
+/// what was used).
+fn closed_response(data: &str) -> Option<Value> {
+    let mut event: Value = serde_json::from_str(data).ok()?;
     let kind = event.get("type").and_then(Value::as_str)?;
     if !matches!(kind, "response.completed" | "response.incomplete" | "response.failed") {
         return None;
     }
-    let usage = event.get("response")?.get("usage")?;
+    event.get_mut("response").map(Value::take)
+}
+
+fn usage_of(response: &Value) -> Option<Usage> {
+    let usage = response.get("usage")?;
     let n = |v: Option<&Value>| v.and_then(Value::as_i64).unwrap_or(0);
     Some(Usage {
         input_tokens: n(usage.get("input_tokens")),
@@ -2270,14 +2578,38 @@ pub fn usage_of_event(data: &str) -> Option<Usage> {
     })
 }
 
-/// Finds usage in a stream of server-sent events fed in arbitrary chunks.
+fn withheld_of(response: &Value) -> Vec<Withheld> {
+    let items = response.get("input_transformations").and_then(Value::as_array);
+    let withheld = items.into_iter().flatten().enumerate().filter_map(|(n, item)| {
+        let word = |key: &str| item.get(key).and_then(Value::as_str);
+        let is_name = |reason: &&str| reason.len() <= 40 && reason.bytes().all(|b| b == b'_' || b.is_ascii_lowercase());
+        (word("type") == Some("reasoning") && word("action") == Some("removed")).then(|| Withheld {
+            // Without an id, its place says which one it is: they come in the order of the input.
+            id: word("id").map_or_else(|| n.to_string(), str::to_string),
+            reason: word("reason").filter(is_name).unwrap_or("other").to_string(),
+        })
+    });
+    withheld.collect()
+}
+
+/// Reads what the closing event of a response says in a stream of server-sent
+/// events fed in arbitrary chunks: what was used, and the reasoning that was
+/// kept from the model.
 #[derive(Default)]
 pub struct UsageScanner {
     pending: Vec<u8>,
     pub usage: Option<Usage>,
+    pub withheld: Vec<Withheld>,
 }
 
 impl UsageScanner {
+    /// Read a finished `response`: that of the closing event, or the body of one
+    /// that was not streamed.
+    pub fn read(&mut self, response: &Value) {
+        self.usage = usage_of(response).or(self.usage);
+        self.withheld = withheld_of(response);
+    }
+
     /// Feed the next bytes of the stream.
     pub fn feed(&mut self, chunk: &[u8]) {
         self.pending.extend_from_slice(chunk);
@@ -2290,8 +2622,8 @@ impl UsageScanner {
                     || data.contains("\"response.incomplete\"")
                     || data.contains("\"response.failed\"")
                 {
-                    if let Some(u) = usage_of_event(data.trim_start()) {
-                        self.usage = Some(u);
+                    if let Some(response) = closed_response(data.trim_start()) {
+                        self.read(&response);
                     }
                 }
             }
@@ -3109,7 +3441,7 @@ mod tests {
             parts[3]["text"]
                 .as_str()
                 .unwrap()
-                .contains("argus: 60 of 200 matching lines shown"),
+                .contains("argus: 25 of 200 matching lines shown"),
             "{}",
             parts[3]
         );
@@ -3173,7 +3505,10 @@ mod tests {
             call("c2", "pip install -r requirements.txt"), output("c2", &framed),
         ] });
         let mut session = Session::default();
-        let seen = transform(&mut body, &mut session, None, &Options::default());
+        let mut opts = Options::default();
+        // It would cut the long list of the install.
+        opts.rules.long_output = Mode::Off;
+        let seen = transform(&mut body, &mut session, None, &opts);
         let folded = body["input"][1]["output"].as_str().unwrap();
         assert!(folded.starts_with(&crate::fold::header()), "{folded}");
         assert_eq!(crate::fold::unfold_paths(folded), paths, "lossless");
@@ -3181,7 +3516,7 @@ mod tests {
         let noise = session.saved.by_rule.get("noise").copied().unwrap_or_default();
         assert_eq!(noise.items, 0, "noise is in shadow by default");
         assert_eq!(noise.shadow_items, 1, "{:?}", session.saved.by_rule);
-        let mut on = Options::default();
+        let mut on = opts.clone();
         on.rules.noise = Mode::On;
         let mut again = json!({ "input": [call("c9", "pip install -r requirements.txt"), output("c9", &framed)] });
         transform(&mut again, &mut Session::default(), None, &on);
@@ -3221,14 +3556,17 @@ mod tests {
         ] });
         let before = body.clone();
         let mut session = Session::default();
-        transform(&mut body, &mut session, None, &Options::default());
+        let mut opts = Options::default();
+        // It would leave out what the second ones have in common with the first.
+        opts.rules.repeat_lines = Mode::Off;
+        transform(&mut body, &mut session, None, &opts);
         assert_eq!(body, before, "measured only");
         assert_eq!(session.saved.by_rule["rerun_delta"].shadow_items, 1);
         assert_eq!(session.saved.by_rule["read_delta"].shadow_items, 1);
         let r = session.saved.by_rule["read_delta"];
         assert!(r.shadow_tokens_after * 5 < r.shadow_tokens_before, "{r:?}");
         // Switched off, nothing is measured.
-        let mut off = Options::default();
+        let mut off = opts;
         off.rules.rerun_delta = Mode::Off;
         off.rules.read_delta = Mode::Off;
         let mut quiet = Session::default();
@@ -3754,11 +4092,16 @@ mod tests {
         let developer =
             json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": "rules" }] });
         let tools = json!({ "type": "additional_tools", "tools": [] });
+        // Context of the client names no call.
+        let context =
+            json!({ "type": "function_call_output", "name": "selection", "namespace": "agent", "output": "ok" });
+        let mut empty = context.clone();
+        empty["call_id"] = json!("");
         let long = format!(
             "rename shout_text {} then update every caller in the billing service",
             "x".repeat(300)
         );
-        let first = json!({ "input": [tools, developer, env.clone(), user(&long)] });
+        let first = json!({ "input": [tools, developer, env.clone(), context, user(&long), empty] });
         let seen = inspect(&first);
         assert!(!seen.has_history, "{seen:?}");
         assert_eq!(seen.first_user_message.chars().count(), 200);
@@ -3804,11 +4147,12 @@ mod tests {
             }
             assert_eq!(scanner.usage, Some(want), "chunk size {size}");
         }
-        assert_eq!(usage_of_event("{\"type\":\"response.created\",\"response\":{}}"), None);
-        assert_eq!(usage_of_event("not json"), None);
         let mut none = UsageScanner::default();
         none.feed(b"data: [DONE]\n\n");
-        assert_eq!(none.usage, None);
+        // An event that only names the closing one, or is no JSON.
+        none.feed(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"response.completed\",\"usage\":{\"input_tokens\":1}}}\n\n");
+        none.feed(b"data: \"response.completed\" not json\n\n");
+        assert_eq!((none.usage, none.withheld), (None, Vec::new()));
     }
 
     #[test]

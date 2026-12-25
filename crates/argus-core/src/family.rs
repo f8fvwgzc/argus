@@ -1,14 +1,14 @@
-//! The processes of a run: whether it ended, and ending it with everything it
-//! started.
+//! A child process with everything it started: whether it ended, and ending all
+//! of it.
 
-use argus_core::process::{output, signal_group, Signal};
+use crate::process::{output, signal_group, Signal};
 use std::collections::BTreeSet;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 /// Whether `child` has ended. It is not reaped yet, so its process id, which
 /// is also its group's, cannot become another process's before the last signal.
-pub(crate) fn has_exited(child: &mut Child) -> bool {
+pub fn has_exited(child: &mut Child) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: an all-zero siginfo_t is a valid value of that plain C struct.
@@ -29,7 +29,7 @@ pub(crate) fn has_exited(child: &mut Child) -> bool {
 /// The process groups of a child and everything below it. Codex starts each
 /// command in a session of its own, which a signal to its group misses.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Family {
+pub struct Family {
     groups: BTreeSet<i32>,
 }
 
@@ -87,7 +87,7 @@ fn groups_below(leader: i32, all: &[Process]) -> BTreeSet<i32> {
 impl Family {
     /// The family of `child`, which leads its group, as it is now: take it
     /// before the first signal, an orphan no longer shows where it came from.
-    pub(crate) fn of(child: &Child) -> Family {
+    pub fn of(child: &Child) -> Family {
         let leader = i32::try_from(child.id()).unwrap_or(0);
         Family {
             groups: groups_below(leader, &processes().unwrap_or_default()),
@@ -96,43 +96,43 @@ impl Family {
 
     /// Add what `child` started since. Only for a child that still runs: from
     /// an ended one nothing leads to what it left behind.
-    pub(crate) fn update(&mut self, child: &Child) {
+    pub fn update(&mut self, child: &Child) {
         self.groups.extend(Family::of(child).groups);
     }
 
-    pub(crate) fn signal(&self, signal: Signal) {
+    pub fn signal(&self, signal: Signal) {
         for group in &self.groups {
             signal_group(*group, signal);
         }
     }
 
     /// Whether any of it still runs; true when that cannot be told.
-    pub(crate) fn lives(&self) -> bool {
+    pub fn lives(&self) -> bool {
         processes().is_none_or(|all| all.iter().any(|p| !p.zombie && self.groups.contains(&p.group)))
     }
 }
 
-/// How long each step of ending a run may take before the next, harder one.
+/// How long each step of an [`Ending`] may take before the next, harder one.
 #[derive(Clone, Copy)]
-pub(crate) struct Patience {
+pub struct Patience {
     interrupt: Duration,
     term: Duration,
 }
 
 /// The steps of a stop somebody asked for.
-pub(crate) const ASKED: Patience = Patience {
+pub const ASKED: Patience = Patience {
     interrupt: Duration::from_secs(3),
     term: Duration::from_secs(5),
 };
 /// The steps when the daemon itself is ending. launchd kills a job 5 s after it
-/// asked it to end, so all of it has to fit in the time [`crate::run::Runs::close`] waits.
-pub(crate) const CLOSING: Patience = Patience {
+/// asked it to end, so all of it has to fit in the 4.5 s the daemon waits.
+pub const CLOSING: Patience = Patience {
     interrupt: Duration::from_secs(2),
     term: Duration::from_millis(1_500),
 };
 
-/// A run being ended, in three steps: SIGINT, SIGTERM, SIGKILL.
-pub(crate) struct Ending {
+/// A child being ended, in three steps: it is asked, then SIGTERM, then SIGKILL.
+pub struct Ending {
     family: Family,
     step: Signal,
     since: Instant,
@@ -143,19 +143,25 @@ impl Ending {
     /// Interrupt a CLI as Ctrl-C does. Both end their own commands then and
     /// close the turn in the thread; a SIGTERM, which `codex exec` does not
     /// handle, leaves a turn that looks like it never ended.
-    pub(crate) fn begin(child: &Child, patience: Patience) -> Ending {
-        let family = Family::of(child);
+    pub fn begin(child: &Child, patience: Patience) -> Ending {
+        let ending = Ending::of(child, patience);
         signal_group(i32::try_from(child.id()).unwrap_or(0), Signal::Interrupt);
+        ending
+    }
+
+    /// For a child the caller asks in its own way right after this, such as by
+    /// closing its input.
+    pub fn of(child: &Child, patience: Patience) -> Ending {
         Ending {
-            family,
+            family: Family::of(child),
             step: Signal::Interrupt,
             since: Instant::now(),
             patience,
         }
     }
 
-    /// Take the next step when it is due. True once nothing of the run is left.
-    pub(crate) fn is_over(&mut self, child: &mut Child) -> bool {
+    /// Take the next step when it is due. True once nothing of the child is left.
+    pub fn is_over(&mut self, child: &mut Child) -> bool {
         let exited = has_exited(child);
         if exited && (self.step == Signal::Kill || !self.family.lives()) {
             return true;

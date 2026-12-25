@@ -6,7 +6,6 @@
 //! * [`filters`]: what each kind of output becomes.
 //! * [`run`]: running the command, with its exit code, its signals and a word
 //!   now and then while it takes long.
-//! * [`keep`]: the file that holds the whole output of a shortened one.
 //! * [`rewrite`]: a command line with `argus wrap` in the places where it is safe.
 //! * [`noted`]: what is written down about a session of Codex's.
 //! * [`rules`]: the command rules of Codex and of a company, which a wrapped
@@ -22,7 +21,6 @@
 pub mod family;
 pub mod filters;
 pub mod hook;
-pub mod keep;
 pub mod noted;
 pub mod rewrite;
 pub mod rules;

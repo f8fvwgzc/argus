@@ -6,7 +6,7 @@
 //! script is never changed.
 use argus_proxy::responses::transform;
 use argus_proxy::rules::{Mode, RuleId};
-use argus_proxy::session::{Options, Session};
+use argus_proxy::session::{Ledger, Options, Session};
 use serde_json::{json, Value};
 
 const HEADER: &str = "Script completed\nWall time 0.1 seconds\nOutput:\n";
@@ -121,9 +121,9 @@ fn a_search_run_from_a_script_is_capped_and_the_script_is_untouched() {
     // Every file left out is named, with its number of matching lines.
     let mut hidden: Vec<String> = (0..40).map(|f| format!("src/services/svc_{f}/orders.ts")).collect();
     hidden.sort();
-    let hidden: Vec<String> = hidden[10..].iter().map(|p| format!("{p} (8)")).collect();
+    let hidden: Vec<String> = hidden[9..].iter().map(|p| format!("{p} (8)")).collect();
     assert!(
-        short.ends_with(&format!("argus: 60 of 320 matching lines shown, from 10 of 40 files. Not shown: {}. Narrow the pattern or search one file to see the rest, or run the same search again before changing anything to see it whole.\n", hidden.join(", "))),
+        short.ends_with(&format!("argus: 25 of 320 matching lines shown, from 9 of 40 files. Not shown: {}. Narrow the pattern or search one file to see the rest, or run the same search again before changing anything to see it whole.\n", hidden.join(", "))),
         "{short}"
     );
     assert!(short.len() * 3 < rg.len());
@@ -320,6 +320,47 @@ fn the_same_items_get_the_same_bytes_on_every_turn_and_are_counted_once() {
 }
 
 #[test]
+fn context_of_the_client_stays_whole_unless_an_older_version_shortened_it() {
+    // Newer versions of Codex send what the client adds to a message like this.
+    let context = |text: &str| json!({ "type": "function_call_output", "name": "selection", "namespace": "agent", "output": text });
+    let of_a_call = json!({ "type": "function_call_output", "call_id": "c1", "output": pytest_run() });
+    let sent = |session: &mut Session, items: &[Value]| {
+        let mut req = body(items.to_vec());
+        let seen = transform(&mut req, session, None, &Options::default());
+        assert_eq!(seen.proxy_break_item, None);
+        (req["input"].as_array().unwrap()[2..].to_vec(), seen)
+    };
+    let items = [context(&pytest_run()), of_a_call.clone(), context(&cargo_run())];
+    let mut session = Session::default();
+    let (first, seen) = sent(&mut session, &items);
+    assert_eq!((&first[0], &first[2]), (&items[0], &items[2]));
+    assert_ne!(first[1], items[1], "the output of a call is shortened");
+    assert_eq!(seen.largest_new_outputs.len(), 1);
+    assert_eq!(sent(&mut session, &items).0, first);
+
+    // To a version before 0.5.0 that context was the output of a call it does not know.
+    let mut old = Session::default();
+    let short = sent(&mut old, &[of_a_call]).0[0]["output"].clone();
+    let mut ledger = serde_json::to_value(old.ledger()).unwrap();
+    for field in ["knows_context", "without_ids"] {
+        ledger.as_object_mut().unwrap().remove(field).unwrap();
+    }
+    let ledger: Ledger = serde_json::from_value(ledger).unwrap();
+    let mut updated = Session::default();
+    updated.restore(ledger.clone());
+    let mut copy = Session::for_copy_of(ledger);
+    for session in [&mut updated, &mut copy] {
+        let (first, _) = sent(session, &items);
+        assert_eq!((&first[0]["output"], &first[2]), (&short, &items[2]));
+        session.keep_used();
+        let mut again = Session::default();
+        again.restore(session.ledger().clone());
+        assert_eq!(sent(session, &items).0, first);
+        assert_eq!(sent(&mut again, &items).0, first);
+    }
+}
+
+#[test]
 fn a_request_with_nothing_to_shorten_is_left_exactly_as_it_was() {
     let mut req = body(vec![
         exec("s1", &script("'git status'")),
@@ -512,7 +553,7 @@ fn each_printed_part_of_a_three_command_script_gets_its_own_decision() {
     assert_eq!(seen.outputs_replaced, 2);
     assert_eq!(part(&req, 3, 1), part(&before, 3, 1), "the sed read stays whole");
     let search = part(&req, 3, 2);
-    assert!(search.contains("argus: 60 of 320 matching lines shown"), "{search}");
+    assert!(search.contains("argus: 25 of 320 matching lines shown"), "{search}");
     let tests = part(&req, 3, 3);
     assert!(tests.starts_with("ok: 300 passed"), "{tests}");
     assert!(
@@ -548,7 +589,7 @@ fn each_printed_part_of_a_three_command_script_gets_its_own_decision() {
 
 const LOOP_SCRIPT: &str = "const cmds = [\"rg -n x src\", \"git status --short\"];\nfor (let i = 0; i < cmds.length; i++) { const r = await tools.exec_command({cmd: cmds[i], workdir: \"/repo\"}); text(`STEP ${i+1}: ${cmds[i]}\\n${r.output}`); }";
 
-/// About `lines * 12` tokens of ordinary text.
+/// About `lines * 17` tokens of ordinary text. Of more than 4,000 `long_output` would cut it.
 fn prose(lines: usize) -> String {
     (0..lines)
         .map(|i| format!("STEP 1: entry {i} describes the order flow through the checkout service and its retries\n"))
@@ -557,7 +598,7 @@ fn prose(lines: usize) -> String {
 
 #[test]
 fn a_loop_script_that_runs_a_command_per_array_element_is_counted_as_an_unread_script() {
-    let big = prose(300);
+    let big = prose(180);
     let tokens = argus_retrieve::budget::count(&big) as u64;
     assert!(tokens > 2000, "{tokens}");
     let opts = Options::default();
@@ -583,7 +624,7 @@ fn a_loop_script_that_runs_a_command_per_array_element_is_counted_as_an_unread_s
 #[test]
 fn a_script_that_runs_one_command_is_not_counted_as_unread() {
     let mut session = Session::default();
-    let mut request = body(vec![exec("s1", &script("\"rg -n x src\"")), result("s1", &prose(300))]);
+    let mut request = body(vec![exec("s1", &script("\"rg -n x src\"")), result("s1", &prose(180))]);
     transform(&mut request, &mut session, None, &Options::default());
     assert_eq!(session.saved.unread_script_outputs, 0);
     assert_eq!(session.saved.unread_script_tokens, 0);
@@ -599,7 +640,7 @@ fn an_unread_script_output_below_four_hundred_tokens_is_not_counted() {
 
 #[test]
 fn counting_an_unread_script_changes_no_byte_of_the_request() {
-    let big = prose(300);
+    let big = prose(180);
     let mut counted = body(vec![exec("s1", LOOP_SCRIPT), result("s1", &big)]);
     let mut options = Options::default();
     for rule in RuleId::ALL {

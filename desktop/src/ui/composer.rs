@@ -2,11 +2,13 @@
 //! what the agent may do, and the buttons its owner gives it. Enter sends, Shift+Enter adds a line.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Entity, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Window, div, px,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, DragMoveEvent, Entity, ExternalPaths,
+    InteractiveElement as _, IntoElement, ParentElement as _, PlatformInput, SharedString, Styled as _, Window, div,
+    px,
 };
 use gpui_component::button::Button;
 use gpui_component::input::{Textarea, TextareaState};
@@ -16,15 +18,26 @@ use super::chat::column;
 use super::icons;
 use crate::theme::{self, Palette};
 
+/// The most rows of the text area.
+const ROWS: usize = 10;
+/// The same where something over the box needs the room.
+const FEW_ROWS: usize = 4;
+
 /// The text area of a composer.
 pub fn input(placeholder: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> Entity<TextareaState> {
     let placeholder = placeholder.into();
     cx.new(|cx| {
         TextareaState::new(window, cx)
-            .auto_grow(1, 10)
+            .auto_grow(1, ROWS)
             .submit_on_enter(true)
             .placeholder(placeholder)
     })
+}
+
+/// Leaves room for what stands over the box, or takes it again.
+pub fn leave_room(input: &Entity<TextareaState>, leave: bool, cx: &mut App) {
+    let rows = if leave { FEW_ROWS } else { ROWS };
+    input.update(cx, |input, cx| input.set_auto_grow(1, rows, cx));
 }
 
 /// The text written so far, trimmed.
@@ -37,8 +50,13 @@ pub fn clear(input: &Entity<TextareaState>, window: &mut Window, cx: &mut App) {
     put(input, String::new(), window, cx);
 }
 
-fn put(input: &Entity<TextareaState>, text: String, window: &mut Window, cx: &mut App) {
-    input.update(cx, |input, cx| input.set_value(text, window, cx));
+/// Gives the text area another text, with the cursor behind it: there the user goes on writing.
+pub fn put(input: &Entity<TextareaState>, text: String, window: &mut Window, cx: &mut App) {
+    let end = text.len();
+    input.update(cx, |input, cx| {
+        input.set_value(text, window, cx);
+        input.set_selected_range(end..end, cx);
+    });
 }
 
 /// Two texts of one box, the older one first.
@@ -62,7 +80,7 @@ pub fn stop_button(id: &'static str, on_stop: impl Fn(&mut App) + 'static) -> Bu
 }
 
 /// Not the second half of a double click, which was meant for the button that was there before.
-fn is_own_click(event: &ClickEvent) -> bool {
+pub fn is_own_click(event: &ClickEvent) -> bool {
     event.click_count() < 2
 }
 
@@ -114,9 +132,26 @@ impl Drafts {
 /// A text area without a frame whose text starts at the edge of its box: the component pads its
 /// text by 10 px, which would not line up with what is above and below it.
 pub fn text_area(input: &Entity<TextareaState>) -> impl IntoElement {
-    div()
-        .mx(px(-10.))
-        .child(Textarea::new(input).appearance(false).bordered(false))
+    framed(Textarea::new(input))
+}
+
+fn framed(area: Textarea) -> gpui::Div {
+    // As a row the component is asked for its smallest width, and wraps all of its text for the
+    // answer: with 2,000 pasted lines every letter took half a second.
+    let area = area.flex_col().items_stretch();
+    div().mx(px(-10.)).child(area.appearance(false).bordered(false))
+}
+
+/// Takes what is pasted; false leaves it to the text area.
+type OnPaste = Box<dyn Fn(&ClipboardItem, &mut Window, &mut App) -> bool>;
+type OnDrop = Box<dyn Fn(&[PathBuf], &mut Window, &mut App)>;
+
+/// What a box has besides its text: files that are pasted or dropped on it.
+pub struct Extras {
+    /// Over the text.
+    pub shown: Option<AnyElement>,
+    pub on_paste: OnPaste,
+    pub on_drop: OnDrop,
 }
 
 /// The box, in the reading column. `note` is drawn on the left of the buttons; with controls on
@@ -128,39 +163,84 @@ pub fn composer(
     actions: Vec<AnyElement>,
     p: &Palette,
 ) -> AnyElement {
+    column(boxed(text_area(input).into_any_element(), note, left, actions, p)).into_any_element()
+}
+
+/// [`composer`] for a message that can have files.
+pub fn composer_with(
+    input: &Entity<TextareaState>,
+    extras: Extras,
+    note: Option<SharedString>,
+    left: Vec<AnyElement>,
+    actions: Vec<AnyElement>,
+    p: &Palette,
+) -> AnyElement {
+    let Extras {
+        shown,
+        on_paste,
+        on_drop,
+    } = extras;
+    let area = v_flex()
+        .gap(theme::SM)
+        .children(shown)
+        .child(framed(Textarea::new(input).on_paste(on_paste)))
+        .into_any_element();
+    let accent = p.accent;
+    column(
+        boxed(area, note, left, actions, p)
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(accent))
+            .on_drag_move(point_again)
+            .on_drop(move |files: &ExternalPaths, window, cx| on_drop(files.paths(), window, cx)),
+    )
+    .into_any_element()
+}
+
+/// After a key GPUI takes nothing to be under the pointer until the mouse moves. A file that is dragged
+/// into the window does not count as that, and the box would not take it.
+fn point_again(files: &DragMoveEvent<ExternalPaths>, window: &mut Window, cx: &mut App) {
+    if window.last_input_was_keyboard() {
+        let moved = PlatformInput::MouseMove(files.event.clone());
+        window.defer(cx, |window, cx| _ = window.dispatch_event(moved, cx));
+    }
+}
+
+fn boxed(
+    area: AnyElement,
+    note: Option<SharedString>,
+    left: Vec<AnyElement>,
+    actions: Vec<AnyElement>,
+    p: &Palette,
+) -> gpui::Div {
     let note = div()
         .min_w_0()
-        .truncate()
         .text_size(theme::LABEL)
         .text_color(p.dim)
         .when_some(note, |s, note| s.child(note));
     let controls = if left.is_empty() {
-        h_flex().gap(theme::SM).child(note.flex_1()).children(actions)
+        let note = note.flex_1().truncate();
+        h_flex().gap(theme::SM).child(note).children(actions)
     } else {
         v_flex().gap(theme::SM).child(note).child(
             h_flex()
                 .w_full()
                 .flex_wrap()
                 .gap(theme::SM)
-                .child(h_flex().min_w_0().gap(theme::SM).children(left))
+                .child(h_flex().min_w_0().flex_wrap().gap(theme::SM).children(left))
                 .child(h_flex().flex_none().ml_auto().gap(theme::SM).children(actions)),
         )
     };
-    column(
-        v_flex()
-            .mb(theme::LG)
-            .px(theme::MD)
-            .pt(px(10.))
-            .pb(theme::SM)
-            .gap(theme::SM)
-            .rounded(theme::RADIUS_CARD)
-            .border_1()
-            .border_color(p.line_strong)
-            .bg(p.surface)
-            .child(text_area(input))
-            .child(controls),
-    )
-    .into_any_element()
+    v_flex()
+        .mb(theme::LG)
+        .px(theme::MD)
+        .pt(px(10.))
+        .pb(theme::SM)
+        .gap(theme::SM)
+        .rounded(theme::RADIUS_CARD)
+        .border_1()
+        .border_color(p.line_strong)
+        .bg(p.surface)
+        .child(area)
+        .child(controls)
 }
 
 #[cfg(test)]

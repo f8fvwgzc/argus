@@ -7,17 +7,22 @@
 //! made for an item is made once and remembered: the same item is rewritten
 //! the same way in every later request, whatever the settings say by then.
 //! Settings, rule modes and the holdout flag apply only to items seen for the
-//! first time.
+//! first time. What `repeat_lines` leaves out of an item follows from the items
+//! before it, so it is the same while those are ([`crate::above`]).
 
-use crate::command::{normalise, purpose, Normalised, Purpose};
+use crate::above::{self, Above, Shorter};
+use crate::command::{names_raw, normalise, only_shows, purpose, Normalised, Purpose};
+use crate::keep::Keep;
+use crate::long::{self, Words};
 use crate::notes::behind::{BehindCounts, SameCode, Told};
 use crate::notes::beside::Beside;
 use crate::notes::{self, Asked, StoredNote, Trial, Window};
 use crate::profiles::{Measured, Shelf};
+use crate::responses::Usage;
 use crate::rules::{cohort_key, CohortStats, Mode, RuleId, RuleModes, RuleStats};
 use crate::shorten::{
-    cap_numbered_search, cap_search, check_run, check_unknown, clip_match_lines, condensed_upstream, inert,
-    minify_json, skeleton, terminal_only, worth_it, CheckDecision, RunStatus,
+    cap_numbered_search, cap_search, check_content, check_run, clip_match_lines, condensed_upstream, inert, looked_for,
+    minify_json, skeleton, terminal_only, worth_it, Again, CheckDecision, RunStatus,
 };
 use crate::wrapped;
 use argus_core::names::{self, Marker};
@@ -27,7 +32,8 @@ use argus_retrieve::{dependents_of, evidence_pack, find_seeds, PackOptions, Seed
 use argus_store::GraphStore;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 /// The graph of the repository a conversation works in.
@@ -50,7 +56,8 @@ pub struct Options {
     pub holdout: bool,
     /// Tokens of one injected pack.
     pub context_budget: usize,
-    /// Packs added per conversation at most.
+    /// Packs in the conversation at most: one that a compaction took away
+    /// makes room for another.
     pub max_contexts: usize,
     /// Tokens of the packs present in one request together at most. A pack
     /// is re-sent on every later request, so this bounds what packs add to
@@ -63,15 +70,17 @@ pub struct Options {
     /// with `inject_context`, and never in a held-out conversation.
     pub working_map: Trial,
     /// This conversation gets the line that asks to read several things in
-    /// one step, under the same conditions.
+    /// one step, and the one against thinking about what is settled, under the
+    /// same conditions.
     pub batch_line: bool,
+    pub focus_line: bool,
     /// Who asks with this request. Only the work itself decides a note.
     pub asked: Asked,
     /// The tokens of one output Codex passes on at most for this model (see
     /// [`crate::codex_limit`]).
     pub codex_limit: usize,
     /// This is the conversation's first request, counted over restarts too.
-    /// Only it can bring the first message the batch line stands behind: a
+    /// Only it can bring the first message the lines stand behind: a
     /// restarted daemon has seen none, and would take the same request sent
     /// again for the first.
     pub first_request: bool,
@@ -104,6 +113,17 @@ pub struct Options {
     /// Where their slow part is worked out: beside the requests, as the daemon
     /// does it for each graph, or without one on the request's own thread.
     pub beside: Option<Arc<Beside>>,
+    /// Where an output that `long_output` cut is kept whole. `None`: nowhere, and
+    /// its closing line says how to have it printed again.
+    pub keep: Option<Keep>,
+    /// These decide an item again that was decided before a restart (see
+    /// [`Options::pinned`]).
+    pub decided_before: bool,
+    /// A search that is capped shows the lines first that define what it looked for. One
+    /// that a script printed is ranked by its text alone. A check that no command names
+    /// shows what else stands out. Not one that was cut by a version before 0.5.0: it
+    /// keeps its bytes.
+    pub definitions_first: bool,
 }
 
 /// How the schema of a graph is read.
@@ -122,6 +142,7 @@ impl Default for Options {
             enhance: None,
             working_map: Trial::Shadow,
             batch_line: false,
+            focus_line: false,
             asked: Asked::Work,
             codex_limit: wrapped::CODEX_CUT,
             first_request: true,
@@ -136,6 +157,9 @@ impl Default for Options {
             same_code: SameCode::default(),
             read_schema: |store| store.schema(),
             beside: None,
+            keep: Keep::for_proxy(),
+            decided_before: false,
+            definitions_first: true,
         }
     }
 }
@@ -172,6 +196,13 @@ impl Options {
             shorten_outputs: true,
             holdout: false,
             rules,
+            // The place is the one of then, also when nothing new is kept by now.
+            keep: match mask & NAMES_FILE {
+                0 => None,
+                _ => self.keep.clone().or_else(Keep::for_proxy),
+            },
+            decided_before: true,
+            definitions_first: mask & DEFINITIONS_FIRST != 0,
             ..self.clone()
         }
     }
@@ -231,19 +262,17 @@ pub struct Saved {
     pub unread_script_outputs: usize,
     pub unread_script_tokens: u64,
     /// Typed messages with a strong starting point that got no pack because
-    /// the conversation was at its limit of packs (retired ones count).
+    /// the conversation was at its limit of packs.
     pub contexts_at_limit: usize,
-    /// Of those, the ones a limit counting live packs only would have let
-    /// through (shadow: nothing is sent).
-    pub contexts_at_limit_live_would_add: usize,
     /// Typed messages first seen with no graph for their folder (no pack, for good).
     pub contexts_no_graph: usize,
     /// Tokens of every tool output decided (the base of the unread share).
     pub output_tokens_seen: u64,
-    /// Working maps and batch lines added (see [`crate::notes`]), their tokens,
-    /// and the maps that were built and not sent.
+    /// Working maps, batch lines and focus lines added (see [`crate::notes`]),
+    /// their tokens, and the maps that were built and not sent.
     pub maps_added: usize,
     pub batch_lines: usize,
+    pub focus_lines: usize,
     pub note_tokens: usize,
     pub maps_would_add: usize,
     /// What the profiles of the folder had to say.
@@ -303,11 +332,19 @@ impl ProfileNotes {
     }
 }
 
-/// The bit of `rule` in a [`Ledger`] mask: its place in [`RuleId::ALL`].
+/// The bit of `rule` in a [`Ledger`] mask: its place in [`RuleId::ALL`]. The one of
+/// `repeat_lines` stands for [`Decision::by_place`], whether lines were left out or not.
 fn rule_bit(rule: RuleId) -> u16 {
     let at = RuleId::ALL.iter().position(|r| *r == rule).unwrap_or(0);
     1 << at
 }
+
+/// The bit in such a mask that says that the closing line of `long_output` names
+/// a file.
+const NAMES_FILE: u16 = 1 << 14;
+/// The bit that says that `search_cap` knew what was looked for, or ranked the search of
+/// a script; or that `check` shows what else stands out (see [`Options::definitions_first`]).
+const DEFINITIONS_FIRST: u16 = 1 << 15;
 
 /// Characters of an item's key kept in the [`Ledger`].
 const LEDGER_KEY_CHARS: usize = 12;
@@ -327,8 +364,9 @@ fn ledger_key(id: &str) -> String {
 #[serde(default)]
 pub struct Ledger {
     /// The first 12 hex characters of a tool output's key -> the rules whose
-    /// result was sent, one bit per rule in [`RuleId::ALL`] order; 0 = sent as
-    /// it was, or a mark ([`Session::mark`]).
+    /// result was sent, one bit per rule in [`RuleId::ALL`] order, and what else
+    /// its bytes depend on ([`NAMES_FILE`], [`DEFINITIONS_FIRST`]); 0 = sent as it
+    /// was, or a mark ([`Session::mark`]).
     pub outputs: BTreeMap<String, u16>,
     /// The first 12 hex characters of a typed message's key -> a pack was
     /// added after it.
@@ -344,11 +382,22 @@ pub struct Ledger {
     /// The same hash again means the history kept its prefix up to the
     /// message, after a restart too. Missing for packs of older versions.
     pub anchors: BTreeMap<String, u64>,
+    /// The hashes in `anchors` and in the keys of `notes` are over what the
+    /// model gets of an item, without the ids: Codex gives the first items of
+    /// a copied conversation new ones. False in a ledger of an older version,
+    /// whose hashes have them: such a conversation goes on with those.
+    #[serde(default)]
+    pub without_ids: bool,
     /// A copy of a message typed earlier in the same request gets no pack.
     /// False in a ledger of an older version, where a copy got its text's
     /// pack: such a conversation keeps doing so, so its bytes replay.
     #[serde(default)]
     pub no_pack_for_copies: bool,
+    /// An output that names no call is context of the client and goes out as it came.
+    /// False in a ledger of an older version, which took it for the output of a tool: what
+    /// that one sent of it goes out again, in a copy too.
+    #[serde(default)]
+    pub knows_context: bool,
     /// The same key -> the starting points the pack was built with, when not
     /// [`PACK_SEEDS`]; a missing entry (every pack of an older version) is
     /// [`PACK_SEEDS`].
@@ -416,6 +465,17 @@ pub struct StoredPack {
     pub files: Vec<String>,
 }
 
+impl Ledger {
+    /// True when an item went out other than the client had it, or may have:
+    /// what `repeat_lines` did is not in here.
+    pub fn changed_something(&self) -> bool {
+        self.outputs.values().any(|rules| *rules != 0)
+            || self.contexts.values().any(|added| *added)
+            || self.prompts.values().any(Option::is_some)
+            || self.notes.iter().any(|note| !note.text.is_empty())
+    }
+}
+
 impl Default for Ledger {
     /// The ledger of a new conversation.
     fn default() -> Self {
@@ -425,7 +485,9 @@ impl Default for Ledger {
             pack_caps: BTreeMap::new(),
             retired: BTreeSet::new(),
             anchors: BTreeMap::new(),
+            without_ids: true,
             no_pack_for_copies: true,
+            knows_context: true,
             pack_seeds: BTreeMap::new(),
             pack_texts: BTreeMap::new(),
             pack_format: 1,
@@ -450,6 +512,11 @@ pub struct Decision {
     pub lossy: bool,
     /// The file whose skeleton is in `text`.
     pub file: Option<String>,
+    /// The file `text` names as the one that has the whole output.
+    pub kept: Option<PathBuf>,
+    /// Decided with `repeat_lines` on, and no other rule made it shorter: the lines that
+    /// stand further up are left out wherever it stands (see [`Above`]).
+    pub by_place: bool,
 }
 
 /// Cache breaks seen in a conversation: requests whose forwarded prefix
@@ -656,6 +723,8 @@ pub(crate) struct Facts {
     files: Vec<String>,
     /// The file it is a read of (skeleton, lock file).
     read_file: Option<String>,
+    /// The name of the file that has the whole output.
+    kept: Option<String>,
 }
 
 /// An item a rule shortened, or would have, waiting for its follow-up calls.
@@ -665,7 +734,8 @@ struct Pending {
     shadow: bool,
     /// The call the item is the output of.
     call_id: String,
-    /// The normalised producer that printed it, when known.
+    /// What printed it, as a later call that asks for the same has it: the
+    /// normalised producer, or the script.
     producer: Option<String>,
     facts: Facts,
     /// The skeleton cohort of the read.
@@ -680,6 +750,10 @@ pub(crate) struct CallView {
     pub edit: bool,
     /// The shell commands it ran: one for a shell call, each of a script's.
     pub commands: Vec<String>,
+    /// The text of a script.
+    pub script: Option<String>,
+    /// The text of a call that reads a file `long_output` keeps an output in.
+    pub opens: Option<String>,
     /// The paths an `apply_patch` named.
     pub patched: Vec<String>,
 }
@@ -703,6 +777,12 @@ struct RequestLog {
     /// Items judged in this request, with their entry as it was pending.
     judged_added: Vec<(String, Pending)>,
     pending_added: Vec<String>,
+    /// Outputs first met in this request since a restart, by their ledger entry: not new.
+    restored: HashSet<String>,
+    /// Outputs some lines of which `repeat_lines` leaves out of this request.
+    repeated: HashSet<String>,
+    /// Of those, each new place of a text that an earlier request had from another call.
+    places_added: Vec<String>,
     files_added: Vec<String>,
     shadow_files_added: Vec<String>,
     shadow_profiles_added: Vec<String>,
@@ -714,18 +794,20 @@ struct RequestLog {
     packs_present: i64,
     notes_present: i64,
     prompts_present: i64,
-    /// What this request's packs added to what the conversation is about.
-    symbols_added: Vec<String>,
-    relevant_files_added: Vec<String>,
     /// Ledger keys of the packs this request retired.
     retired_added: Vec<String>,
     /// Ledger keys whose anchor this request set, with the anchor before.
     anchors_before: Vec<(String, Option<u64>)>,
     /// Stored packs this request retired, to put back on a revert.
     texts_retired: Vec<(String, StoredPack)>,
-    /// Starting points of the packs inserted so far in this request: what the
-    /// items before the next message already show.
+    /// The packs inserted so far in this request, and the ones a held-out
+    /// conversation would have there: how many, their starting points (what
+    /// the items before the next message already show) and their files. Of
+    /// this request alone, so an output behind them is made from the same
+    /// after a restart, when a pack that a compaction took is forgotten.
+    packs: usize,
     present_seeds: BTreeSet<String>,
+    present_files: BTreeSet<String>,
     /// Keys of the notes present in this request, the empty ones too, and of
     /// those first sent in it; what its end made room of, each with its place;
     /// and the window it is in.
@@ -734,6 +816,14 @@ struct RequestLog {
     notes_evicted: Vec<(usize, StoredNote)>,
     window: Option<u64>,
     memory_before: notes::Memory,
+}
+
+impl RequestLog {
+    /// A pack about this stands in the request.
+    fn shows(&mut self, about: &About) {
+        self.present_seeds.extend(about.seeds.iter().cloned());
+        self.present_files.extend(about.files.iter().cloned());
+    }
 }
 
 /// What comes before a typed message in its request: what the decision about
@@ -784,6 +874,13 @@ struct Decided {
     files: Vec<String>,
 }
 
+/// What a pack is about: the ids of its starting points, and the files it names.
+#[derive(Debug, Default)]
+struct About {
+    seeds: Vec<String>,
+    files: Vec<String>,
+}
+
 /// The tokens a new pack may have.
 struct PackRoom {
     /// Left in the budget of the conversation.
@@ -821,6 +918,9 @@ pub struct Session {
     /// Item key -> (key of the earlier copy it points at, the pointer text).
     /// Replayed only while that copy is in the request.
     pointers: HashMap<String, (String, String)>,
+    /// (Item key, [`Above::state`] before it) -> what `repeat_lines` makes of it there. What
+    /// it would be worked out to again, so no more than a cache.
+    places: HashMap<(String, u64), Option<Repeated>>,
     /// Hash of a user message -> the context added after it; `None` = none.
     contexts: HashMap<String, Option<String>>,
     /// Files a skeleton was sent for. The next read of such a file is sent
@@ -831,13 +931,10 @@ pub struct Session {
     /// for twice), so the shadow total says what `on` would save. Kept in
     /// memory only: a restart can count a file once more.
     shadow_files: BTreeSet<String>,
-    /// Symbols and files the conversation is about, from the packs so far.
-    relevant_symbols: BTreeSet<String>,
-    relevant_files: BTreeSet<String>,
-    /// Message key -> the starting points of the pack added after it. A
-    /// message whose starting points are all in packs inserted before it in
-    /// the request gets none: the same pack is not added twice.
-    pack_seeds: HashMap<String, Vec<String>>,
+    /// Message key -> what the pack added after it is about. A message whose
+    /// starting points are all in packs inserted before it in the request
+    /// gets none: the same pack is not added twice.
+    packs_about: HashMap<String, About>,
     /// Words of what the user typed, lower-cased.
     words: BTreeSet<String>,
     /// Items sent whole because they re-ran a shortened command with nothing
@@ -866,6 +963,8 @@ pub struct Session {
     used: Option<(HashSet<String>, HashSet<String>)>,
     /// Keys first decided in the current request (outputs, pointers, contexts).
     new_this_request: Vec<String>,
+    /// How many requests have begun.
+    begun: u64,
     request: RequestLog,
     pub saved: Saved,
     /// Every item's decision by hash, for a restart (see [`Ledger`]).
@@ -879,14 +978,9 @@ pub struct Session {
     /// Ledger key of an enhanced request -> the tokens the enhancer added to
     /// its message. Counted once while the daemon runs.
     prompt_added: HashMap<String, i64>,
-    /// Packs the conversation added before the daemon restarted, from the
-    /// ledger, retired ones included: not counted again, but they count
-    /// towards [`Options::max_contexts`].
-    pinned_contexts: usize,
-    /// Packs a held-out conversation would have added before the daemon
-    /// restarted: they count towards [`Options::max_contexts`] and make the
-    /// next one a follow-up, and are not counted again.
-    pinned_would_add: usize,
+    /// A held-out conversation would have added a pack before the daemon
+    /// restarted: its next one is a follow-up.
+    pinned_would_add: bool,
 }
 
 fn key(parts: &[&str]) -> String {
@@ -911,7 +1005,7 @@ pub(crate) fn output_key(id: &str, command: &str, text: &str) -> String {
 
 /// What is known of an output whose command is not.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Unknown {
+pub(crate) struct Unknown<'a> {
     /// JSON in it may be minified: it is from a tool that is neither a shell
     /// nor a file reader.
     pub minify: bool,
@@ -922,6 +1016,11 @@ pub(crate) struct Unknown {
     pub no_command: bool,
     /// It was asked for with `ARGUS_RAW=1`: it is sent whole.
     pub raw: bool,
+    /// The text of the call that had it printed by commands: a script, or what a
+    /// `write_stdin` or a `wait` goes on with.
+    pub printed_by: Option<&'a str>,
+    /// The call asks once more for something that `long_output` or `repeat_lines` left out.
+    pub again: bool,
 }
 
 /// The key of an output judged by content alone.
@@ -933,6 +1032,58 @@ fn content_key(text: &str, status: RunStatus, about: Unknown) -> String {
         _ => "shell",
     };
     key(&["text", kind, &status, text])
+}
+
+/// The place of the output `id`, judged by its content alone, in the output of `call`: other
+/// calls can have given the same text.
+fn place_of(call: &str, id: &str) -> String {
+    format!("{call} {id}")
+}
+
+/// What printed an output: a call, with its command, or else with the text that says which
+/// commands it runs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Printed<'a> {
+    pub call: &'a str,
+    pub command: Option<&'a str>,
+    pub script: Option<&'a str>,
+}
+
+impl Printed<'_> {
+    /// As [`Pending::producer`].
+    fn producer(&self) -> Option<String> {
+        match self.command {
+            Some(command) => normalise(command).map(|n| producer_of(&n)),
+            None => self.script.map(long::asked_for),
+        }
+    }
+
+    /// The lines of a file among those `left_out` of `text`: whatever command reads them
+    /// next asks for them again.
+    fn facts(&self, text: &str, left_out: &[Range<usize>]) -> Facts {
+        let (path, first) = match self.command.map(purpose) {
+            Some(Purpose::ReadWhole { path, .. }) => (path, 1),
+            Some(Purpose::ReadRange { path, start, .. }) => (path, start),
+            _ => return Facts::default(),
+        };
+        let lines = |bytes: Range<usize>| text[bytes].lines().count();
+        let ranges = left_out.iter().map(|gap| {
+            let from = first + lines(0..gap.start);
+            (path.clone(), from, from + lines(gap.clone()) - 1)
+        });
+        Facts {
+            ranges: ranges.collect(),
+            ..Facts::default()
+        }
+    }
+}
+
+/// An output without the lines that stand further up at its place, and the tokens that
+/// takes out.
+#[derive(Debug, Clone)]
+struct Repeated {
+    sent: Shorter,
+    removed: i64,
 }
 
 /// The string two calls share when they ran the same producer, whatever was
@@ -1105,8 +1256,15 @@ pub(crate) struct Draft {
     shadow_file: Option<String>,
     /// The skeleton cohort of an eligible first read, and what it would save.
     cohort: Option<(String, u64)>,
+    /// The file that has the whole output, when `text` names it.
+    kept: Option<PathBuf>,
+    /// What a search looked for was known when it was capped, or a script printed it; or a
+    /// check was judged by its content.
+    definitions_first: bool,
     condensed: bool,
     raw_call: bool,
+    /// See [`Decision::by_place`].
+    by_place: bool,
     /// The output of a script Argus could not read (counted, nothing more).
     pub unread: bool,
     /// Decided again from the ledger after a restart: counted before, so not
@@ -1195,6 +1353,62 @@ impl<'o> Chain<'o> {
         Some(mode)
     }
 
+    /// The last stage of what commands printed, for an output that no rule before
+    /// it made shorter. `words` is `None` for one that was cut before. The lines
+    /// left out are named by their numbers in the file, so it is read as it came.
+    fn cut_long(&mut self, words: Option<Words>) {
+        let shorter = self.draft.on.iter().any(|(rule, _, _)| *rule != RuleId::Inert);
+        // The clean-up may have made a short one of it.
+        let is_short =
+            |chain: &mut Self| chain.input().len() <= long::MIN_TOKENS || chain.input_tokens() <= long::MIN_TOKENS;
+        if shorter || (words.is_some() && is_short(self)) {
+            return;
+        }
+        let (opts, original) = (self.opts, self.original);
+        let sent = opts.mode(RuleId::LongOutput) == Mode::On;
+        let mut kept = None;
+        let file = |whole: &str| {
+            let keep = opts.keep.as_ref()?;
+            let whole = whole.as_bytes();
+            // Only what is sent names a file that has to be there. One named before
+            // is named again, whether it can still be written or not.
+            let file = match sent {
+                true => keep
+                    .save(whole)
+                    .or_else(|| opts.decided_before.then(|| keep.name(whole))),
+                false => Some(keep.name(whole)),
+            };
+            if sent {
+                keep.tidy();
+                kept = file.clone();
+            }
+            file
+        };
+        self.stage(RuleId::LongOutput, |_| long::closed(original, words, file));
+        let name = kept
+            .as_ref()
+            .and_then(|file| Some(file.file_name()?.to_str()?.to_string()));
+        self.amend(RuleId::LongOutput, |facts| {
+            *facts = Facts {
+                kept: name,
+                ..Facts::default()
+            }
+        });
+        self.draft.kept = kept;
+    }
+
+    /// The decision for an output that `long_output` cut before the daemon
+    /// restarted: it is cut the same way again, whatever its command or its text is
+    /// taken for by now.
+    fn cut_again(opts: &'o Options, original: &'o str) -> Option<Draft> {
+        let was_cut = opts.decided_before && opts.mode(RuleId::LongOutput) == Mode::On;
+        was_cut.then(|| {
+            let mut chain = Chain::new(opts, original);
+            chain.cut_long(None);
+            chain.finish(|_| true)
+        })
+    }
+
     /// Add facts to the follow-up entry of the last stage of `rule`.
     fn amend(&mut self, rule: RuleId, f: impl FnOnce(&mut Facts)) {
         if let Some((_, _, facts)) = self.draft.follow.iter_mut().rev().find(|(r, _, _)| *r == rule) {
@@ -1256,12 +1470,14 @@ impl Session {
             .filter_map(|(id, text)| Some((id, text.clone()?)))
             .collect();
         let pack_tokens = present.iter().map(|(_, t)| count(t)).sum();
-        self.request.present_seeds = present
-            .iter()
-            .filter_map(|(id, _)| self.pack_seeds.get(*id))
-            .flatten()
-            .cloned()
-            .collect();
+        self.request.packs = present.len();
+        self.request.present_seeds.clear();
+        self.request.present_files.clear();
+        for (id, _) in &present {
+            if let Some(about) = self.packs_about.get(*id) {
+                self.request.shows(about);
+            }
+        }
         let texts: Vec<String> = present.into_iter().map(|(_, t)| t).collect();
         let mentioned = |path: &str| texts.iter().any(|t| mentions(t, path));
         let before = Before {
@@ -1310,11 +1526,18 @@ impl Session {
         opts: &Options,
     ) -> Option<String> {
         let id = key(&["context", user_text]);
+        // A held-out conversation counts what it would have added the same
+        // way, and what a compaction would have retired no more.
+        if opts.holdout && before.rewritten && !before.newest {
+            self.packs_about.remove(&id);
+        }
         let kept = self.context_of(graph, &id, user_text, request, before, opts);
-        // A held-out conversation counts what it would have added the same way.
-        if kept.is_some() || opts.holdout {
-            let seeds = self.pack_seeds.get(&id).cloned().unwrap_or_default();
-            self.request.present_seeds.extend(seeds);
+        let about = self.packs_about.get(&id);
+        if kept.is_some() || opts.holdout && about.is_some() {
+            self.request.packs += 1;
+            if let Some(about) = about {
+                self.request.shows(about);
+            }
         }
         kept
     }
@@ -1334,10 +1557,6 @@ impl Session {
         if let Some(known) = self.contexts.get(id).cloned() {
             return self.keep_or_retire(lk, known?, before, opts);
         }
-        // A message decided before the restart keeps the words and the text
-        // it was decided with; a new one is read from its request.
-        let decided_before = self.ledger.contexts.contains_key(lk);
-        let request = if decided_before { user_text } else { request };
         let words: BTreeSet<String> = split_words(request).into_iter().collect();
         self.words.extend(words.iter().cloned());
         // Decided before the daemon restarted: the same bytes, counted once.
@@ -1347,11 +1566,9 @@ impl Session {
             let live = had && !self.ledger.retired.contains(lk);
             let again = match (self.ledger.pack_texts.get(lk).cloned(), graph) {
                 _ if !live => None,
-                (Some(stored), _) => {
-                    self.pack_seeds.insert(id.to_string(), stored.seeds.clone());
-                    self.relevant_symbols.extend(stored.seeds.iter().cloned());
-                    self.relevant_files.extend(stored.files.iter().cloned());
-                    Some(stored.text)
+                (Some(StoredPack { text, seeds, files }), _) => {
+                    self.packs_about.insert(id.to_string(), About { seeds, files });
+                    Some(text)
                 }
                 (None, Some(graph)) => {
                     let cap = self.ledger.pack_caps.get(lk).copied();
@@ -1478,17 +1695,13 @@ impl Session {
                 files: Vec::new(),
             },
         };
-        let mark = profile_mark(&measured);
-        self.pack_seeds.entry(id.to_string()).or_default().push(mark.clone());
-        decided.seeds.push(mark);
+        decided.seeds.push(profile_mark(&measured));
         for file in measured.files {
-            if self.relevant_files.insert(file.clone()) {
-                self.request.relevant_files_added.push(file.clone());
-            }
             if !decided.files.contains(&file) {
                 decided.files.push(file);
             }
         }
+        self.remember_pack(id, &decided.seeds, &decided.files);
         Some(decided)
     }
 
@@ -1555,7 +1768,7 @@ impl Session {
         if self.request.present_seeds.contains(&mark) || self.ledger.shadow_profiles.contains(&mark) {
             return Err("said_before");
         }
-        if self.packs() >= opts.max_contexts {
+        if self.request.packs >= opts.max_contexts {
             return Err("limit");
         }
         let room = self.room_for_pack(before, opts);
@@ -1572,17 +1785,12 @@ impl Session {
         format!("{open}{body}\n{close}")
     }
 
-    /// Packs of this conversation so far, the ones a held-out one would have got too.
-    fn packs(&self) -> usize {
-        self.saved.contexts_added + self.saved.contexts_would_add + self.pinned_contexts + self.pinned_would_add
-    }
-
     fn room_for_pack(&self, before: &Before, opts: &Options) -> PackRoom {
         let room = opts.pack_conversation_budget.saturating_sub(before.pack_tokens);
         let follow_up = before.briefed
             || self.ledger.contexts.values().any(|added| *added)
             || self.saved.contexts_would_add > 0
-            || self.pinned_would_add > 0;
+            || self.pinned_would_add;
         let cap = if follow_up {
             room.min(FOLLOW_UP_PACK_TOKENS)
         } else {
@@ -1615,8 +1823,6 @@ impl Session {
         opts: &Options,
         measured: Option<&str>,
     ) -> Option<Decided> {
-        let packs = self.packs();
-        let at_limit = packs >= opts.max_contexts;
         let seeds = find_seeds(graph.store, user_text, &SeedOptions::default()).ok()?;
         let strong = seeds.iter().any(|s| {
             s.exact || {
@@ -1630,15 +1836,8 @@ impl Session {
         if !strong {
             return None;
         }
-        if at_limit {
-            // A message that would have got a pack, declined for the limit.
-            // The limit counts retired packs too; shadow-count the ones a
-            // limit on live packs only would have let through (retired
-            // since this daemon started: a measure, nothing is sent).
+        if self.request.packs >= opts.max_contexts {
             self.saved.contexts_at_limit += 1;
-            if packs.saturating_sub(self.saved.contexts_retired) < opts.max_contexts {
-                self.saved.contexts_at_limit_live_would_add += 1;
-            }
             return None;
         }
         // Nothing new to say: the packs before the message give these starting
@@ -1696,7 +1895,7 @@ impl Session {
             }
             return None;
         };
-        self.remember_pack(id, &built);
+        self.remember_pack(id, &built.seeds, &built.files);
         Some(Decided {
             text: built.text.clone()?,
             cap,
@@ -1727,7 +1926,7 @@ impl Session {
         }
         let built = self.build_pack(graph, user_text, opts, cap, seeds, false, None)?;
         let text = built.text.clone()?;
-        self.remember_pack(id, &built);
+        self.remember_pack(id, &built.seeds, &built.files);
         self.ledger.pack_texts.insert(
             lk.to_string(),
             StoredPack {
@@ -1823,20 +2022,13 @@ impl Session {
         })
     }
 
-    /// What a pack that is kept adds to what the conversation is about, and
-    /// the starting points of the message `id`'s pack.
-    fn remember_pack(&mut self, id: &str, built: &Built) {
-        self.pack_seeds.insert(id.to_string(), built.seeds.clone());
-        for seed in &built.seeds {
-            if self.relevant_symbols.insert(seed.clone()) {
-                self.request.symbols_added.push(seed.clone());
-            }
-        }
-        for file in &built.files {
-            if self.relevant_files.insert(file.clone()) {
-                self.request.relevant_files_added.push(file.clone());
-            }
-        }
+    /// What the pack of the message `id`, which is kept, is about.
+    fn remember_pack(&mut self, id: &str, seeds: &[String], files: &[String]) {
+        let about = About {
+            seeds: seeds.to_vec(),
+            files: files.to_vec(),
+        };
+        self.packs_about.insert(id.to_string(), about);
     }
 
     /// What to send in place of the output of a shell command, or `None` to
@@ -1914,7 +2106,8 @@ impl Session {
     /// distinct text and repeated exactly afterwards.
     pub fn rewrite_text(&mut self, output: &str, opts: &Options) -> Option<String> {
         names::with_marker(self.marker(), || {
-            self.decide_content("", output, RunStatus::default(), Unknown::default(), opts)
+            let nothing = &mut Above::default();
+            self.decide_content("", output, RunStatus::default(), Unknown::default(), nothing, opts)
         })
     }
 
@@ -1922,6 +2115,7 @@ impl Session {
     /// what is needed to undo this one ([`Session::revert_new`]).
     /// [`crate::responses::transform`] calls it first.
     pub fn begin_request(&mut self) {
+        self.begun += 1;
         self.new_this_request.clear();
         self.request = RequestLog {
             saved_before: self.saved.clone(),
@@ -2017,7 +2211,8 @@ impl Session {
                 let note = request.decide(at, &key, earlier, &around)?;
                 self.saved.maps_added += usize::from(note.map == Some(true));
                 self.saved.maps_would_add += usize::from(note.map == Some(false));
-                self.saved.batch_lines += usize::from(note.line);
+                self.saved.batch_lines += usize::from(note.lines.batch);
+                self.saved.focus_lines += usize::from(note.lines.focus);
                 if !note.text.is_empty() {
                     self.saved.note_tokens += count(&note.text);
                     self.request.notes_added.push(key.clone());
@@ -2025,13 +2220,15 @@ impl Session {
                 let stored = StoredNote {
                     key: key.clone(),
                     text: note.text,
-                    role: if note.about.is_empty() { "" } else { "developer" }.to_string(),
+                    role: note.role.to_string(),
                     about: note.about,
+                    changed: note.changed,
                 };
                 self.ledger.notes.push(stored.clone());
                 stored
             }
         };
+        request.has_note(&note);
         self.mark_used(&note_id(&key));
         self.request.notes_used.insert(key);
         if note.text.is_empty() {
@@ -2106,9 +2303,9 @@ impl Session {
 
     /// Add the usage of a response to the window of its request, also when
     /// the next request, which may still be reverted, has already started.
-    pub fn charge_window(&mut self, window: u64, input: i64, cached: i64, output: i64) {
-        self.notes.charge(window, input, cached, output);
-        self.request.memory_before.charge(window, input, cached, output);
+    pub fn charge_window(&mut self, window: u64, usage: &Usage) {
+        self.notes.charge(window, usage);
+        self.request.memory_before.charge(window, usage);
     }
 
     /// The request of a typed message as it is sent, or `None` when it is
@@ -2174,6 +2371,12 @@ impl Session {
         &self.request.prompts
     }
 
+    /// Which request is the current one: another number later says that a new one has begun,
+    /// and [`Session::revert_new`] would undo that one.
+    pub(crate) fn current(&self) -> u64 {
+        self.begun
+    }
+
     /// Keys of the items first decided in the current request.
     pub fn new_this_request(&self) -> &[String] {
         &self.new_this_request
@@ -2188,10 +2391,12 @@ impl Session {
             .iter()
             .filter(|id| {
                 self.outputs.get(*id).is_some_and(|d| d.text.is_some())
+                    || self.request.repeated.contains(*id)
                     || self.pointers.contains_key(*id)
                     || self.contexts.get(*id).is_some_and(Option::is_some)
             })
             .count()
+            + self.request.places_added.len()
             + self.request.prompt_keys.len()
             + self.request.notes_added.len()
     }
@@ -2264,7 +2469,7 @@ impl Session {
                 self.ledger.pack_seeds.remove(&lk);
                 self.ledger.pack_texts.remove(&lk);
                 self.ledger.anchors.remove(&lk);
-                self.pack_seeds.remove(&id);
+                self.packs_about.remove(&id);
                 continue;
             }
             self.pointers.remove(&id);
@@ -2273,6 +2478,10 @@ impl Session {
             self.outputs.insert(id, Decision::default());
         }
         let log = std::mem::take(&mut self.request);
+        // The same text further up keeps the bytes that it went out with before.
+        for place in &log.places_added {
+            self.mark("raw", place);
+        }
         // An enhanced request the provider did not take is sent as typed.
         for lk in &log.prompt_keys {
             self.ledger.prompts.insert(lk.clone(), None);
@@ -2288,12 +2497,6 @@ impl Session {
                 note.text.clear();
                 note.about.clear();
             }
-        }
-        for symbol in &log.symbols_added {
-            self.relevant_symbols.remove(symbol);
-        }
-        for file in &log.relevant_files_added {
-            self.relevant_files.remove(file);
         }
         for (k, pending) in &log.judged_added {
             self.judged.remove(k);
@@ -2392,9 +2595,138 @@ impl Session {
         self.ledger.outputs.contains_key(&ledger_key(&key(&[what, id])))
     }
 
-    /// True when the item's decision sent a lossy rule's result.
+    /// True when a lossy rule's result goes out for the item, in this request where
+    /// that is a matter of its place. Decided before a restart and not come again yet, it
+    /// is what its rules say.
     pub(crate) fn lossy(&self, id: &str) -> bool {
-        self.outputs.get(id).is_some_and(|d| d.lossy)
+        let by_rule = |mask: u16| {
+            let lossy = |rule: &RuleId| rule.is_lossy() && *rule != RuleId::RepeatLines;
+            RuleId::ALL
+                .iter()
+                .filter(|rule| lossy(rule))
+                .any(|rule| mask & rule_bit(*rule) != 0)
+        };
+        match self.outputs.get(id) {
+            Some(decided) => decided.lossy || self.request.repeated.contains(id),
+            None => self.pinned(id).is_some_and(by_rule),
+        }
+    }
+
+    /// The step of `repeat_lines` in the first decision for what commands printed: after
+    /// the other rules, and only where none of them made it shorter. True when lines of
+    /// it are left out here.
+    pub(crate) fn repeat_lines(
+        &mut self,
+        draft: &mut Draft,
+        id: &str,
+        text: &str,
+        above: &mut Above,
+        printed: &Printed,
+        opts: &Options,
+    ) -> bool {
+        // Decided before a restart, it is not asked again whether it is one for this.
+        let may =
+            draft.pinned || (opts.shorten_outputs && !draft.raw_call && !draft.condensed && above::long_enough(text));
+        if draft.text.is_some() || !may {
+            return false;
+        }
+        match opts.mode(RuleId::RepeatLines) {
+            Mode::Off => false,
+            Mode::Shadow => {
+                if let Some(would) = above.shorten(text) {
+                    let before = draft.original_tokens(text);
+                    draft.shadow.push((RuleId::RepeatLines, before, count(&would.text)));
+                    let facts = printed.facts(text, &would.left_out);
+                    draft.follow.push((RuleId::RepeatLines, true, facts));
+                }
+                false
+            }
+            Mode::On => {
+                draft.by_place = true;
+                if draft.pinned {
+                    self.request.restored.insert(id.to_string());
+                }
+                self.at_place(id, text, above, printed).is_some()
+            }
+        }
+    }
+
+    /// What goes out for the output `id` of commands that no other rule made shorter, or
+    /// `None` when all of it does. From then on it is one of those `above`.
+    pub(crate) fn without_repeats(
+        &mut self,
+        id: &str,
+        text: &str,
+        above: &mut Above,
+        printed: &Printed,
+    ) -> Option<String> {
+        let by_place = self.outputs.get(id).is_some_and(|decided| decided.by_place);
+        let repeated = by_place.then(|| self.at_place(id, text, above, printed)).flatten();
+        let left_out = repeated
+            .as_ref()
+            .map_or(&[][..], |repeated| &repeated.sent.left_out[..]);
+        above.show(id, text, left_out, printed.command);
+        let repeated = repeated?;
+        self.request.removed_present += repeated.removed;
+        self.request.repeated.insert(id.to_string());
+        Some(repeated.sent.text)
+    }
+
+    /// What `repeat_lines` makes of the output `id` behind what stands `above`, worked out
+    /// once for each place.
+    fn at_place(&mut self, id: &str, text: &str, above: &mut Above, printed: &Printed) -> Option<Repeated> {
+        let place = (id.to_string(), above.state());
+        if let Some(known) = self.places.get(&place) {
+            return known.clone();
+        }
+        let repeated = above.shorten(text).map(|sent| {
+            let (before, after) = (count(text), count(&sent.text));
+            self.count_repeated(id, (before, after), printed, || printed.facts(text, &sent.left_out));
+            Repeated {
+                removed: before as i64 - after as i64,
+                sent,
+            }
+        });
+        self.places.insert(place, repeated.clone());
+        repeated
+    }
+
+    /// Count an output that goes out without some of its lines, its tokens `before` and
+    /// `after`, and watch it for follow-ups: once for each call, and not again for what
+    /// a restart brings back or for one that was a pointer. `facts` as in [`Pending`].
+    fn count_repeated(
+        &mut self,
+        id: &str,
+        (before, after): (usize, usize),
+        printed: &Printed,
+        facts: impl FnOnce() -> Facts,
+    ) {
+        let rule = RuleId::RepeatLines;
+        let key = format!("{rule}:{id}:{}", printed.call);
+        let counted = self.pending.contains_key(&key) || self.judged.contains(&key);
+        if counted || self.request.restored.contains(id) || self.pointers.contains_key(id) {
+            return;
+        }
+        self.count_sent(rule, before, after);
+        self.saved.outputs_shortened += 1;
+        self.saved.tokens_before += before;
+        self.saved.tokens_after += after;
+        if self.outputs.contains_key(id) && !self.new_this_request.iter().any(|new| new == id) {
+            match printed.command {
+                Some(_) => self.new_this_request.push(id.to_string()),
+                // The same text of another call was decided before: only this place of it is new.
+                None => self.request.places_added.push(place_of(printed.call, id)),
+            }
+        }
+        let pending = Pending {
+            rule,
+            shadow: false,
+            call_id: printed.call.to_string(),
+            producer: printed.producer(),
+            facts: facts(),
+            cohort: None,
+        };
+        self.watch(key, pending);
     }
 
     /// The first decision for the output `text` of `command`, before the
@@ -2414,6 +2746,9 @@ impl Session {
     ) -> Draft {
         if !opts.shorten_outputs {
             return Draft::default();
+        }
+        if let Some(draft) = Chain::cut_again(opts, text) {
+            return draft;
         }
         let p = purpose(command);
         if p == Purpose::Raw {
@@ -2463,10 +2798,11 @@ impl Session {
             Purpose::Search(args) => {
                 accept_search = true;
                 chain.stage(RuleId::LineClip, |t| clip_match_lines(t, args));
-                let files = &self.relevant_files;
-                chain.stage(RuleId::SearchCap, |t| {
-                    cap_search(t, &|path| files.contains(path.trim_start_matches("./")))
-                });
+                let files = &self.request.present_files;
+                let relevant = |path: &str| files.contains(path.trim_start_matches("./"));
+                let asked = looked_for(chain.input(), args).filter(|_| opts.definitions_first);
+                chain.draft.definitions_first = asked.is_some();
+                chain.stage(RuleId::SearchCap, |t| cap_search(t, &relevant, asked.as_ref()));
             }
             Purpose::Paths => {
                 chain.stage(RuleId::PathFold, crate::fold::fold_paths);
@@ -2502,13 +2838,26 @@ impl Session {
             // print a test or lint run it recognises: judge that by its content.
             // Progress lines go only when the command certainly succeeded.
             Purpose::Other => {
-                let decision = check_run("", "", chain.input(), status);
+                let words = Words::of_command(command);
+                chain.draft.definitions_first = opts.definitions_first;
+                let check = |reads| check_content(chain.input(), status, Again::Same, reads, opts.definitions_first);
+                let decision = match opts.decided_before {
+                    // What was sent comes again: a check's result, or what another rule left.
+                    true if opts.mode(RuleId::Check) == Mode::Off => CheckDecision::NotACheck,
+                    true => check(false),
+                    // A file that is read is no run, whatever it holds.
+                    false if only_shows(command) => CheckDecision::NotACheck,
+                    false => check(words.reads),
+                };
                 let not_a_check = decision == CheckDecision::NotACheck;
                 chain.stage(RuleId::Check, |_| decision.shorter());
                 if not_a_check && status.exit == Some(0) {
                     if let Some(n) = &norm {
                         chain.stage(RuleId::Noise, |t| crate::noise::apply(n, t).map(|(_, out)| out));
                     }
+                }
+                if not_a_check {
+                    chain.cut_long(Some(words));
                 }
             }
             Purpose::Condensed | Purpose::Raw => {}
@@ -2584,7 +2933,7 @@ impl Session {
             return None;
         }
         let symbols: Vec<NodeRec> = graph.store.symbols_in_file(&rel).ok()?;
-        let relevant = &self.relevant_symbols;
+        let relevant = &self.request.present_seeds;
         let words = &self.words;
         let keep = |s: &NodeRec| relevant.contains(&s.id) || split_words(&s.name).iter().all(|w| words.contains(w));
         let short = skeleton(&rel, output, 1, &symbols, &keep, numbered);
@@ -2593,12 +2942,16 @@ impl Session {
 
     /// The first decision for an output judged by its content alone: terminal
     /// clean-up, a recognised check run, a list of numbered search matches,
-    /// and (for a tool that is not a shell or a file reader) JSON minified.
+    /// (for a tool that is not a shell or a file reader) JSON minified, and a long
+    /// output of commands cut.
     /// Nothing is left out of what a tool that takes no command gave: it could
     /// not be asked for the whole.
     pub(crate) fn draft_content(&self, text: &str, status: RunStatus, about: Unknown, opts: &Options) -> Draft {
         if !opts.shorten_outputs {
             return Draft::default();
+        }
+        if let Some(draft) = Chain::cut_again(opts, text) {
+            return draft;
         }
         let mut chain = Chain::new(opts, text);
         chain.stage(RuleId::Inert, terminal_only);
@@ -2607,15 +2960,21 @@ impl Session {
             draft.condensed = true;
             return draft;
         }
-        let decision = match about.no_command {
+        let words = about.printed_by.and_then(Words::of_call);
+        let shows_files = !opts.decided_before && words.is_some_and(|words| words.reads);
+        let sent_otherwise = opts.decided_before && opts.mode(RuleId::Check) == Mode::Off;
+        let decision = match about.no_command || sent_otherwise {
             true => CheckDecision::NotACheck,
-            false => check_unknown(chain.input(), status),
+            false => check_content(chain.input(), status, Again::Raw, shows_files, opts.definitions_first),
         };
+        chain.draft.definitions_first = opts.definitions_first;
         let not_a_check = decision == CheckDecision::NotACheck;
         let checked = chain.stage(RuleId::Check, |_| decision.shorter());
         if not_a_check {
-            let files = &self.relevant_files;
-            let relevant = |path: &str| files.contains(path.trim_start_matches("./"));
+            // Whichever call prints this text, behind whichever packs, has this decision: so
+            // what they name does not count, as it did in a version before 0.5.0.
+            let files = &self.request.present_files;
+            let relevant = |path: &str| !opts.definitions_first && files.contains(path.trim_start_matches("./"));
             let capped = match about.no_command {
                 true => None,
                 false => chain.stage(RuleId::SearchCap, |t| cap_numbered_search(t, &relevant)),
@@ -2623,18 +2982,23 @@ impl Session {
             if about.minify && checked.is_none() && capped.is_none() {
                 chain.stage(RuleId::JsonMinify, minify_json);
             }
+            if words.is_some() {
+                chain.cut_long(words);
+            }
         }
         chain.finish(|_| true)
     }
 
     /// [`Session::draft_content`] decided once per distinct text and status,
-    /// and replayed afterwards. `call` is the call the output belongs to.
+    /// and replayed afterwards. `call` is the call the output belongs to, and `above`
+    /// what stands before it.
     pub(crate) fn decide_content(
         &mut self,
         call: &str,
         text: &str,
         status: RunStatus,
         about: Unknown,
+        above: &mut Above,
         opts: &Options,
     ) -> Option<String> {
         // What was sent whole for its `ARGUS_RAW=1` stays whole, also when the call
@@ -2644,21 +3008,86 @@ impl Session {
             self.mark("raw", call);
         }
         let key = |raw| content_key(text, status, Unknown { raw, ..about });
-        // Cut down for a command that gave the same text, it stays whole for a tool that takes
-        // none: nobody could ask that one for the rest.
-        raw |= about.no_command && self.lossy(&key(raw));
-        let id = key(raw);
-        if let Some(known) = self.replay(&id, &|_| false) {
-            return known;
+        // Asked for again, it is sent whole: not when this call's own output was sent
+        // cut, or was decided by another rule. That is said of this text alone: another
+        // part of the same output may have gone out shorter before it.
+        let part = place_of(call, &key(false));
+        let before = self.ledger.outputs.get(&ledger_key(&key(false))).copied();
+        let cuts = rule_bit(RuleId::LongOutput) | rule_bit(RuleId::RepeatLines);
+        let cut_for_another = |mask| mask & cuts != 0 && !self.has_cut(call);
+        if self.is_marked("raw", &part) || about.again && before.is_none_or(cut_for_another) {
+            self.mark("raw", &part);
+            raw = true;
         }
-        let pinned = self.pinned(&id).map(|mask| opts.pinned(mask));
-        let mut draft = match raw {
-            true => Draft::default(),
-            false => self.draft_content(text, status, about, pinned.as_ref().unwrap_or(opts)),
+        // Cut down for a command that gave the same text, it stays whole for a tool that takes
+        // none: nobody could ask that one for the rest. A copy of the conversation may not
+        // have the command any more.
+        if about.no_command && self.lossy(&key(raw)) {
+            self.mark("raw", &part);
+            raw = true;
+        }
+        let id = key(raw);
+        let of_commands = about.printed_by.is_some_and(long::only_commands);
+        let printed = Printed {
+            call,
+            command: None,
+            script: about.printed_by,
         };
-        draft.pinned = pinned.is_some();
-        draft.unread = about.unread;
-        self.commit(id, draft, text, call, None)
+        let mut sent = match self.replay(&id, &|_| false) {
+            Some(known) => known,
+            None => {
+                let pinned = self.pinned(&id).map(|mask| opts.pinned(mask));
+                let opts = pinned.as_ref().unwrap_or(opts);
+                let mut draft = match raw {
+                    true => Draft::default(),
+                    false => self.draft_content(text, status, about, opts),
+                };
+                draft.pinned = pinned.is_some();
+                draft.unread = about.unread;
+                if of_commands && !raw {
+                    self.repeat_lines(&mut draft, &id, text, above, &printed, opts);
+                } else if draft.pinned && draft.text.is_none() && opts.mode(RuleId::RepeatLines) == Mode::On {
+                    // Not from commands here, it is still a matter of its place where it is.
+                    draft.by_place = true;
+                    self.request.restored.insert(id.clone());
+                }
+                // The same script once more asks for what was cut.
+                let cuts = [RuleId::LongOutput, RuleId::RepeatLines];
+                let cut = draft.follow.iter().any(|(rule, _, _)| cuts.contains(rule));
+                let script = about.printed_by.filter(|_| cut).map(long::asked_for);
+                self.commit(id.clone(), draft, text, call, script)
+            }
+        };
+        let mut cut = self
+            .outputs
+            .get(&id)
+            .is_some_and(|d| d.rule == Some(RuleId::LongOutput));
+        if sent.is_none() && of_commands {
+            sent = self.without_repeats(&id, text, above, &printed);
+            cut = sent.is_some();
+        }
+        if cut {
+            self.mark("cut", call);
+        }
+        self.keep_again(&id, text, opts);
+        sent
+    }
+
+    /// Whether `long_output` or `repeat_lines` cut an output of `call`, whose command is not
+    /// known.
+    pub(crate) fn has_cut(&self, call: &str) -> bool {
+        self.is_marked("cut", call)
+    }
+
+    /// The file the text sent for an output names is there as long as the
+    /// conversation goes on: one that was cleared away is written again.
+    pub(crate) fn keep_again(&self, id: &str, original: &str, opts: &Options) {
+        let named = self.outputs.get(id).and_then(|decided| decided.kept.as_ref());
+        if let (Some(file), Some(keep)) = (named, &opts.keep) {
+            if !file.exists() {
+                keep.save(original.as_bytes());
+            }
+        }
     }
 
     /// Keep a first decision: count it, cache it, and watch it for follow-ups.
@@ -2674,6 +3103,7 @@ impl Session {
         let redo = self.pointers.remove(&id).is_some();
         let text = draft.text.take();
         let file = draft.shortened_file.clone();
+        let kept = draft.kept.take().filter(|_| text.is_some());
         if draft.pinned {
             // Counted before the restart; a skeleton still makes the next read whole.
             if let Some(file) = draft.shortened_file.take() {
@@ -2685,9 +3115,16 @@ impl Session {
             }
             let mask = if text.is_some() {
                 draft.on.iter().fold(0, |m, (rule, _, _)| m | rule_bit(*rule))
+            } else if draft.by_place {
+                rule_bit(RuleId::RepeatLines)
             } else {
                 0
             };
+            let mut mask = mask | kept.as_ref().map_or(0, |_| NAMES_FILE);
+            let of_these = rule_bit(RuleId::SearchCap) | rule_bit(RuleId::Check);
+            if draft.definitions_first && mask & of_these != 0 {
+                mask |= DEFINITIONS_FIRST;
+            }
             self.ledger.outputs.insert(ledger_key(&id), mask);
         }
         if let Some(t) = &text {
@@ -2705,6 +3142,8 @@ impl Session {
                 rule: draft.rule,
                 lossy: draft.lossy,
                 file,
+                kept,
+                by_place: draft.by_place,
             },
         );
         if !draft.pinned {
@@ -2758,10 +3197,7 @@ impl Session {
         producer: Option<String>,
     ) {
         for (rule, before, after) in &draft.on {
-            let s = self.saved.rule(*rule);
-            s.items += 1;
-            s.tokens_before += *before as u64;
-            s.tokens_after += *after as u64;
+            self.count_sent(*rule, *before, *after);
         }
         for (rule, before, after) in &draft.shadow {
             let s = self.saved.rule(*rule);
@@ -2800,23 +3236,33 @@ impl Session {
         }
         let cohort = draft.cohort.as_ref().map(|(c, _)| c.clone());
         for (rule, shadow, facts) in std::mem::take(&mut draft.follow) {
-            let k = format!("{rule}:{id}");
-            if self.judged.contains(&k) || call.is_empty() {
-                continue;
-            }
-            self.pending.insert(
-                k.clone(),
-                Pending {
-                    rule,
-                    shadow,
-                    call_id: call.to_string(),
-                    producer: producer.clone(),
-                    facts,
-                    cohort: if rule == RuleId::Skeleton { cohort.clone() } else { None },
-                },
-            );
-            self.request.pending_added.push(k);
+            let pending = Pending {
+                rule,
+                shadow,
+                call_id: call.to_string(),
+                producer: producer.clone(),
+                facts,
+                cohort: if rule == RuleId::Skeleton { cohort.clone() } else { None },
+            };
+            self.watch(format!("{rule}:{id}"), pending);
         }
+    }
+
+    /// Count an output that goes out as `rule` made it.
+    fn count_sent(&mut self, rule: RuleId, before: usize, after: usize) {
+        let s = self.saved.rule(rule);
+        s.items += 1;
+        s.tokens_before += before as u64;
+        s.tokens_after += after as u64;
+    }
+
+    /// Wait for the calls that follow an item, unless it was judged before.
+    fn watch(&mut self, key: String, pending: Pending) {
+        if self.judged.contains(&key) || pending.call_id.is_empty() {
+            return;
+        }
+        self.pending.insert(key.clone(), pending);
+        self.request.pending_added.push(key);
     }
 
     /// Judge the items waiting for their follow-up calls, against the calls
@@ -2824,7 +3270,8 @@ impl Session {
     /// after its own include as many as its rule watches (3, 5 for a
     /// skeleton); it is recovered when one of them re-runs its producer with
     /// no edit in between, reads a range a marker named, searches or reads a
-    /// file a note listed, or (skeleton) patches the read file.
+    /// file a note listed or the one with the whole output, or (skeleton)
+    /// patches the read file.
     pub(crate) fn judge(&mut self, calls: &[CallView]) {
         let index: HashMap<&str, usize> = calls.iter().enumerate().map(|(i, c)| (c.call_id.as_str(), i)).collect();
         // What each later call ran, read once per call: (producer, purpose, args).
@@ -2845,6 +3292,7 @@ impl Session {
             let mut edited = false;
             for (offset, call) in calls[at + 1..=at + window].iter().enumerate() {
                 let ran = read_calls.entry(at + 1 + offset).or_insert_with(|| {
+                    let script = |s: &String| (Some(long::asked_for(s)), Purpose::Other, Vec::new(), names_raw(s));
                     call.commands
                         .iter()
                         .map(|c| {
@@ -2856,13 +3304,22 @@ impl Session {
                                 n.is_some_and(|n| n.raw),
                             )
                         })
+                        .chain(call.script.iter().map(script))
                         .collect()
                 });
+                if let (Some(text), Some(kept)) = (&call.opens, &p.facts.kept) {
+                    // Without a name it is for all of them: `/tmp/argus-501/long-*.txt`.
+                    recovered |= text.contains(kept) || !wrapped::names_long(text);
+                }
                 for (producer, purpose, args, raw) in ran.iter() {
                     // A re-run after an edit checks the change; asking for the
                     // output whole (ARGUS_RAW=1) is a recovery either way.
                     if (!edited || *raw) && producer.is_some() && *producer == p.producer {
                         recovered = true;
+                    }
+                    // Lines read again after an edit are read for what is new in them.
+                    if edited && p.rule == RuleId::RepeatLines {
+                        continue;
                     }
                     let listed = |path: &str| p.facts.files.iter().any(|f| same_path(f, path));
                     recovered |= match purpose {
@@ -3016,24 +3473,43 @@ impl Session {
             work_items: pairs,
             outputs: self.outputs.clone(),
             pointers: self.pointers.clone(),
+            places: self.places.clone(),
             removed: self.removed.clone(),
             raw_calls: self.raw_calls.clone(),
-            pinned_contexts: self.ledger.contexts.values().filter(|added| **added).count(),
             ledger: self.ledger.clone(),
             used: Some((HashSet::new(), HashSet::new())),
             ..Session::default()
         }
     }
 
+    /// The same for a parent that is not in memory: `ledger`, from its record,
+    /// says what was decided there, as it does for the parent itself after a
+    /// restart. Where the ledger of an older version put its notes cannot be
+    /// told in a copy, whose first items have other ids: they are left out.
+    /// Its packs are found by their message.
+    pub fn for_copy_of(mut ledger: Ledger) -> Session {
+        if !ledger.without_ids {
+            ledger.without_ids = true;
+            ledger.anchors.clear();
+            ledger.notes.clear();
+        }
+        let mut copy = Session {
+            used: Some((HashSet::new(), HashSet::new())),
+            ..Session::default()
+        };
+        copy.restore(ledger);
+        copy
+    }
+
     /// After the first request of a conversation that started as a copy:
     /// forget the decisions the request did not use (what the parent did
-    /// after the copy was made), so they neither count towards the copy's
-    /// limits nor grow its record. Returns the packs it took over, or `None`
-    /// when there is nothing to do.
+    /// after the copy was made), so they do not grow its record. Returns the
+    /// packs it took over, or `None` when there is nothing to do.
     pub fn keep_used(&mut self) -> Option<usize> {
         let (ids, prompts) = self.used.take()?;
         self.outputs.retain(|id, _| ids.contains(id));
         self.pointers.retain(|id, _| ids.contains(id));
+        self.places.retain(|(id, _), _| ids.contains(id));
         self.removed.retain(|id, _| ids.contains(id));
         self.raw_calls.retain(|id| ids.contains(id));
         self.shortened_files = self.outputs.values().filter_map(|d| d.file.clone()).collect();
@@ -3050,8 +3526,7 @@ impl Session {
         ledger.prompts.retain(|k, _| prompts.contains(k));
         ledger.prompt_full.retain(|k, _| prompts.contains(k));
         let added = ledger.contexts.values().filter(|added| **added).count();
-        self.pinned_contexts = added.saturating_sub(self.saved.contexts_added);
-        Some(self.pinned_contexts)
+        Some(added.saturating_sub(self.saved.contexts_added))
     }
 
     fn mark_used(&mut self, id: &str) {
@@ -3067,9 +3542,7 @@ impl Session {
 
     /// Start from the decisions a daemon made before it restarted: an item
     /// they cover is decided again with the rules it got then, and is not
-    /// counted again. Every pack the conversation added, retired ones and
-    /// ones whose message left the history included, counts towards
-    /// [`Options::max_contexts`] as it did before the restart.
+    /// counted again.
     ///
     /// A ledger of an older version recorded an enhanced request that went
     /// out only when the same request carried a shortened output or a pack
@@ -3089,16 +3562,16 @@ impl Session {
             }
             ledger.prompts_on_wire = true;
         }
-        self.pinned_contexts = ledger.contexts.values().filter(|added| **added).count();
         self.ledger = ledger;
     }
 
     /// The packs a held-out conversation would have added before the daemon
-    /// restarted: they count towards [`Options::max_contexts`] and make its
-    /// next would-be pack a follow-up, as if the daemon had kept running. Not
-    /// counted in [`Saved`] again.
+    /// restarted: they make its next would-be pack a follow-up, as if the
+    /// daemon had kept running. Which of their messages are still there is not
+    /// known, so they take no place under [`Options::max_contexts`]. Not counted
+    /// in [`Saved`] again.
     pub fn restore_would_add(&mut self, packs: usize) {
-        self.pinned_would_add = packs;
+        self.pinned_would_add = packs > 0;
     }
 
     /// True when a pack decided before a restart is still inserted and the
@@ -3147,6 +3620,7 @@ impl Session {
     pub(crate) fn forget_outputs(&mut self) {
         self.outputs.clear();
         self.pointers.clear();
+        self.places.clear();
         self.ledger = Ledger::default();
     }
 
@@ -3176,18 +3650,30 @@ impl CheckDecision {
 
 /// What every rule would do to `output` of `command` if it were `on`: the
 /// rules whose result would be sent, each with its tokens before and after.
-/// Without a graph, without the conversation (no repeat pointer, no
-/// re-run recovery) and without the measured deltas. An empty `command`
-/// judges the output by its content alone. For replaying past sessions.
-pub fn shadow_decide(command: &str, output: &str, status: RunStatus) -> Vec<(RuleId, usize, usize)> {
+/// Without a graph, without the conversation (no repeat pointer, no lines that
+/// stand further up, no re-run recovery) and without the measured deltas. An
+/// empty `command` judges the output by its content alone, and by the text of the
+/// `script` that printed it. For replaying past sessions.
+pub fn shadow_decide(
+    command: &str,
+    script: Option<&str>,
+    output: &str,
+    status: RunStatus,
+) -> Vec<(RuleId, usize, usize)> {
     let session = Session::default();
     let opts = Options {
         inject_context: false,
         rules: RuleModes::all(Mode::On),
+        // Nothing is sent, so nothing is written.
+        keep: None,
         ..Options::default()
     };
     let draft = if command.trim().is_empty() {
-        session.draft_content(output, status, Unknown::default(), &opts)
+        let about = Unknown {
+            printed_by: script,
+            ..Unknown::default()
+        };
+        session.draft_content(output, status, about, &opts)
     } else {
         session.draft_known(None, command, None, output, status, &opts, false)
     };
@@ -3366,6 +3852,96 @@ mod tests {
         assert_eq!(session.saved.outputs_shortened, 0);
     }
 
+    /// Two files a loop prints: the helpers of a test for a linter's reader, whose
+    /// texts look like the linter's own output.
+    fn two_files() -> String {
+        let mut out = String::from("=== lib.py\n");
+        out.push_str(
+            r#"MYPY = "src/cart.py:14: error: Incompatible return value type (got \"str\", expected \"int\")  [return-value]\nFound 1 error in 1 file (checked 12 source files)\n""#,
+        );
+        out.push('\n');
+        for i in 0..90 {
+            out.push_str(&format!(
+                "def reply_{i}(binary, command, output, exit=0): return binary, command, output, exit, {i}\n"
+            ));
+        }
+        out + "=== t_two.py\nfrom lib import *\n"
+    }
+
+    #[test]
+    fn a_file_that_is_read_is_no_check_run_whatever_it_holds() {
+        let (text, opts) = (two_files(), Options::default());
+        let ended = RunStatus {
+            exit: Some(0),
+            ..RunStatus::default()
+        };
+        let sent = |command: &str, opts: &Options| {
+            Session::default()
+                .draft_known(None, command, None, &text, ended, opts, false)
+                .text
+        };
+        // Printed by a program nobody knows, it is the linter's run.
+        let reduced = sent("./tools/lint.sh", &opts).expect("a run");
+        assert!(reduced.contains("reduced to its result"), "{reduced}");
+        assert!(!reduced.contains("def reply_40("), "{reduced}");
+        for command in [
+            "cd tests && for f in lib.py t_two.py; do echo \"=== $f\"; cat $f; done",
+            "cat lib.py | head -200; rg -n lib t_two.py",
+            // Something else ran as well, but the result has no room for the files.
+            "sed -n 1,200p lib.py; ./tools/lint.sh",
+        ] {
+            assert_eq!(sent(command, &opts), None, "{command}");
+        }
+        // A script that Argus cannot read, with a reader in it.
+        let script = "for (const f of files) { text((await tools.exec_command({cmd: `cat ${f}`})).output) }";
+        let of_script = |opts: &Options, printed_by| {
+            let about = Unknown {
+                printed_by,
+                ..Unknown::default()
+            };
+            Session::default().draft_content(&text, ended, about, opts).text
+        };
+        assert_eq!(of_script(&opts, Some(script)), None);
+        let unread = of_script(&opts, None).expect("a run");
+        // What an older version sent for the same commands comes again after a restart: the
+        // result without what is unlike the rest.
+        let pinned = opts.pinned(rule_bit(RuleId::Check));
+        let of_then = |now: String| now.replace("also printed, unlike the rest:\n=== lib.py\n", "");
+        assert_ne!(of_then(reduced.clone()), reduced);
+        assert_eq!(sent("cat lib.py t_two.py; ls", &pinned), Some(of_then(reduced)));
+        assert_eq!(of_script(&pinned, Some(script)), Some(of_then(unread)));
+    }
+
+    #[test]
+    fn a_log_that_is_read_is_cut_the_same_way_after_a_restart() {
+        // The log of a run, in the middle of more: a check's result by its content.
+        let mut text = String::from("== a.log\n");
+        for i in 0..900 {
+            text.push_str(&format!(
+                "2026-12-24T10:{:02}:{:02}Z INFO worker {} took job {i} from the queue\n",
+                i / 60 % 60,
+                i % 60,
+                i % 7
+            ));
+        }
+        text.push_str("src/cart.py:14: error: Incompatible return value type  [return-value]\nFound 1 error in 1 file (checked 12 source files)\n");
+        let command = "cd logs; echo '== a.log'; cat a.log; cat b.log";
+        let ended = RunStatus {
+            exit: Some(0),
+            ..RunStatus::default()
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let opts = Options {
+            keep: Some(Keep::for_proxy_in(folder.path().to_path_buf())),
+            ..Options::default()
+        };
+        let draft = |opts: &Options| Session::default().draft_known(None, command, None, &text, ended, opts, false);
+        let first = draft(&opts);
+        assert_eq!(first.rule, Some(RuleId::LongOutput), "{:?}", first.text);
+        let again = draft(&opts.pinned(rule_bit(RuleId::LongOutput) | NAMES_FILE));
+        assert_eq!(again.text, first.text);
+    }
+
     #[test]
     fn a_raw_prefix_is_never_shortened() {
         let opts = Options::default();
@@ -3415,6 +3991,7 @@ mod tests {
                     edit,
                     commands,
                     patched,
+                    ..CallView::default()
                 }
             })
             .collect()
@@ -3505,17 +4082,32 @@ mod tests {
     }
 
     #[test]
+    fn a_file_named_before_a_restart_is_named_again_when_nothing_new_is_kept() {
+        let nowhere = Options {
+            keep: None,
+            ..Options::default()
+        };
+        let cut = rule_bit(RuleId::LongOutput);
+        assert!(nowhere.pinned(cut).keep.is_none());
+        // In a container there is no place, and none was named.
+        let place = Keep::for_proxy().map(|keep| keep.name(b"some output\n"));
+        let again = nowhere.pinned(cut | NAMES_FILE).keep;
+        assert_eq!(again.map(|keep| keep.name(b"some output\n")), place);
+    }
+
+    #[test]
     fn shadow_decide_says_what_each_rule_would_remove() {
-        let fired = shadow_decide("pytest -v", &passing_run(), RunStatus::default());
+        let fired = shadow_decide("pytest -v", None, &passing_run(), RunStatus::default());
         assert_eq!(fired.len(), 1, "{fired:?}");
         assert_eq!(fired[0].0, RuleId::Check);
         assert!(fired[0].2 * 10 < fired[0].1);
-        let search = shadow_decide("rg -n create_order", &matches(), RunStatus::default());
+        let search = shadow_decide("rg -n create_order", None, &matches(), RunStatus::default());
         assert_eq!(search.last().map(|f| f.0), Some(RuleId::SearchCap));
-        let content = shadow_decide("", &passing_run(), RunStatus::default());
+        let content = shadow_decide("", None, &passing_run(), RunStatus::default());
         assert_eq!(content.first().map(|f| f.0), Some(RuleId::Check));
         assert!(shadow_decide(
             "pytest -v",
+            None,
             &passing_run(),
             RunStatus {
                 exit: Some(1),
@@ -3524,6 +4116,6 @@ mod tests {
             }
         )
         .is_empty());
-        assert!(shadow_decide("cat a.py", "x\n", RunStatus::default()).is_empty());
+        assert!(shadow_decide("cat a.py", None, "x\n", RunStatus::default()).is_empty());
     }
 }

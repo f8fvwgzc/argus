@@ -1,0 +1,110 @@
+{
+ "now": 1797480000,
+ "rev": 6,
+ "epoch": "e1",
+ "older": false,
+ "questions": [
+  {
+   "id": "q-command",
+   "title": "Run this command?",
+   "command": "npm test -- --watch=false test/retry.test.ts",
+   "cwd": "/Users/dev/src/payments-api",
+   "reason": "The tests need the network to load the time zone data.",
+   "files": [],
+   "diff": "",
+   "choices": [
+    {
+     "id": "accept",
+     "label": "Yes"
+    },
+    {
+     "id": "accept_session",
+     "label": "Yes, and for this chat"
+    },
+    {
+     "id": "accept_always",
+     "label": "Yes, and always for `npm test`"
+    },
+    {
+     "id": "decline",
+     "label": "No, go on without it"
+    },
+    {
+     "id": "cancel",
+     "label": "No, and stop"
+    }
+   ],
+   "fields": [],
+   "url": "",
+   "at": 1797479960000,
+   "kind": "command"
+  }
+ ],
+ "plan": [],
+ "items": [
+  {
+   "seq": 1,
+   "rev": 1,
+   "at": 1797479802000,
+   "kind": "user",
+   "text": "The retry test fails now and then. Find out why and fix it.",
+   "running": false
+  },
+  {
+   "seq": 2,
+   "rev": 2,
+   "at": 1797479804000,
+   "kind": "reasoning",
+   "text": "I look at what is there first.",
+   "running": false,
+   "ms": 2100
+  },
+  {
+   "seq": 3,
+   "rev": 3,
+   "at": 1797479806000,
+   "kind": "tool",
+   "text": "",
+   "running": false,
+   "tool": "search_code",
+   "args": "retry",
+   "output": "test/retry.test.ts:14",
+   "ms": 60,
+   "ok": true
+  },
+  {
+   "seq": 4,
+   "rev": 4,
+   "at": 1797479808000,
+   "kind": "tool",
+   "text": "",
+   "running": false,
+   "tool": "read_file",
+   "args": "test/retry.test.ts",
+   "output": "",
+   "ms": 10,
+   "ok": true
+  },
+  {
+   "seq": 5,
+   "rev": 5,
+   "at": 1797479810000,
+   "kind": "assistant",
+   "text": "The test waits for real time. I will run it a few times to see how often it fails.",
+   "running": false
+  },
+  {
+   "seq": 6,
+   "rev": 6,
+   "at": 1797479812000,
+   "kind": "tool",
+   "text": "",
+   "running": true,
+   "tool": "shell",
+   "args": "npm test -- --watch=false test/retry.test.ts",
+   "output": "",
+   "ms": 0,
+   "ok": true
+  }
+ ]
+}

@@ -30,10 +30,11 @@ Research behind this plan, with sources: `desktop/.notes/research_phase3-4.md`.
 5. **The cost goal holds.** Argus exists to cut Codex tokens at a fixed model and reasoning
    level. No always-on prompt text is added for these features; skills are opt-in; every
    multi-agent action shows its expected token cost (from Argus's own usage records) before
-   it runs. A note that Argus adds for every conversation starts switched off or in shadow,
-   is tested by a coin on the user's own conversations, and becomes a default only when "Does
-   Argus save?" shows that it saves (so far the map after a compaction and the batch line;
-   neither is measured yet).
+   it runs. A note that Argus adds for every conversation starts switched off, in shadow,
+   or as a test in which a coin gives it to half of the user's own conversations or
+   compactions. It goes to all of them only when "Does Argus save?" shows that it saves (so
+   far the map after a compaction and the focus line, both on test as installed since 0.5.0,
+   and the batch line, off; none is measured yet).
 6. **Licences.** pstack (MIT) and AI-DLC (MIT-0) ideas are rewritten in our own words;
    Graphiti and Graphify (Apache-2.0) code is ported only with their NOTICE kept in
    `THIRD_PARTY_NOTICES.md`; nothing from Omnigraph Studio (GPL-3.0) or the `forceatlas2`

@@ -3,12 +3,13 @@
 
 use crate::follow::Message;
 use crate::model::{brief, Mode};
-use crate::process::{ASKED, CLOSING};
 use crate::{lock, Shared};
 use anyhow::{bail, Result};
+use argus_core::family::{ASKED, CLOSING};
 use argus_providers::Use;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
@@ -74,6 +75,8 @@ struct Entry {
     launching: bool,
     /// There once it was started, until it has ended.
     stopper: Option<Stopper>,
+    /// Where it was started, without symbolic links.
+    dir: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -110,6 +113,17 @@ impl Runs {
 
     pub(crate) fn running(&self, issue: &str) -> bool {
         self.shown(issue).state == State::Running
+    }
+
+    /// Whether a run does the work in `dir` right now.
+    pub(crate) fn work_in(&self, dir: &Path) -> bool {
+        let Ok(dir) = dir.canonicalize() else {
+            return false;
+        };
+        let works = |e: &Entry| e.shown.state == State::Running && e.shown.mode == Some(Mode::Work);
+        let table = lock(&self.table);
+        let mut entries = table.entries.values();
+        entries.any(|e| works(e) && e.dir.as_ref() == Some(&dir))
     }
 
     /// Forget an issue that was deleted.
@@ -251,9 +265,11 @@ impl Slot {
         }
     }
 
-    /// Start the run with `start`, which gives what it made and how to end it.
-    /// With an error nothing was started, and the slot is given back.
-    pub(crate) fn launch<T>(mut self, start: impl FnOnce() -> Result<(T, Stopper)>) -> Result<T> {
+    /// Start the run, which works in `dir`, with `start`, which gives what it
+    /// made and how to end it. With an error nothing was started, and the slot is
+    /// given back.
+    pub(crate) fn launch<T>(mut self, dir: &Path, start: impl FnOnce() -> Result<(T, Stopper)>) -> Result<T> {
+        let dir = dir.canonicalize().ok();
         // Said before it happens, as the lock is not held meanwhile: a daemon
         // that closes now waits for this run and ends it.
         {
@@ -267,6 +283,7 @@ impl Slot {
                     bail!("{STOPPED}");
                 }
                 entry.launching = true;
+                entry.dir = dir;
             }
         }
         let (made, stopper) = start()?;

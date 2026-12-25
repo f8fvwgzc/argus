@@ -1,0 +1,24 @@
+{
+ "now": 1797480000,
+ "codex": {
+  "path": "/opt/homebrew/bin/codex",
+  "version": "",
+  "ready": false,
+  "signed_in": false,
+  "account": "",
+  "error": ""
+ },
+ "through": true,
+ "route_note": "",
+ "wrap": {
+  "state": "on",
+  "text": ""
+ },
+ "models": [],
+ "defaults": {
+  "model": "",
+  "effort": "",
+  "access": ""
+ },
+ "open": []
+}

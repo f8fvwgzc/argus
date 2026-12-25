@@ -1,34 +1,35 @@
 # Argus.app: the desktop app
 
 Argus.app is the native macOS app for Argus. It lives in the menu bar, shows what the
-proxy is doing, and opens a window with everything the browser page at
-`http://127.0.0.1:8787` has, plus a view of every Codex project on this Mac (sessions,
+proxy is doing, and opens a window with chats to develop with Codex, everything the browser
+page at `http://127.0.0.1:8787` has, a view of every Codex project on this Mac (sessions,
 worktrees, branches and a review of uncommitted work), the running Codex sessions as they
 work, an issue board for each project, and an agent that reviews code.
 
 The app is a window onto the daemon. It never opens a database file and never edits launchd
 or Codex files itself: numbers come from the daemon over HTTP on `127.0.0.1`, and start,
 stop, connect and update go through the `argus` command (`argus daemon …`, `argus codex …`,
-`argus update …`). Quitting the app does not stop the proxy.
+`argus update …`). Quitting the app stops neither the proxy nor a chat that is at work.
 
 Contents:
 
 1. [Install](#1-install)
 2. [The menu bar](#2-the-menu-bar)
 3. [The main window](#3-the-main-window)
-4. [Projects](#4-projects)
-5. [Board](#5-board)
-6. [Code review](#6-code-review)
-7. [Settings](#7-settings) and [AI providers](#ai-providers)
-8. [Updates](#8-updates)
-9. [Troubleshooting](#9-troubleshooting)
-10. [For developers](#10-for-developers)
+4. [Chat](#chat)
+5. [Projects](#5-projects)
+6. [Board](#6-board)
+7. [Code review](#7-code-review)
+8. [Settings](#8-settings) and [AI providers](#ai-providers)
+9. [Updates](#9-updates)
+10. [Troubleshooting](#10-troubleshooting)
+11. [For developers](#11-for-developers)
 
 ---
 
 ## 1. Install
 
-### From the download to the first issue
+### From the download to the first chat
 
 1. **Download** `Argus-<version>-arm64.dmg` from the
    [releases](https://github.com/f8fvwgzc/argus/releases), open it, drag Argus to Applications
@@ -38,19 +39,23 @@ Contents:
    message about Argus, click **Open Anyway** and confirm. Older versions of macOS, and Macs that a
    company manages: see [Gatekeeper](#gatekeeper-says-the-app-cannot-be-opened).
 3. **Set up Argus** opens by itself. Press **Install** in the first step and wait until it says
-   "Installed". Press **Connect** in the second step when Codex's own requests should go through
-   Argus too. The board and the reviews work without it. **Turn on** in the third step gives Codex a
-   short version of what its commands print.
+   "Installed". Press **Connect** in the second step when Codex in a terminal and in other apps
+   should go through Argus too. The chats, the board and the reviews work without it. **Turn on** in
+   the third step gives Codex a short version of what its commands print.
 4. **Connect the AI.** Press **Open Settings** in the last step and open a row. Codex and Claude
    are ready when you are signed in to them on this Mac; OpenAI API and Anthropic API need a key.
    Press **Add a model**, choose one, and press **Make default** on the one that should do the
    work. More in [AI providers](#ai-providers).
-5. **Write the first issue.** Press **Done** on the set-up page, open the Board (⌘4) and choose a
-   project on the left. A folder Codex never worked in appears once you add it under Overview →
-   Folders. Press **+** in Todo, type a title, Enter, and click the card. Write what should change,
-   then ask about it, press **Make plan**, or press **Start work**. Work needs a git repository with
-   at least one commit: it happens in a folder of its own, a git worktree, and your checkout stays as
-   it is. **Show the changes** has the result, and committing it is up to you.
+5. **Start the first chat.** Press **Done** on the set-up page, then ⌘N. Choose the project or a
+   folder, write what Codex should do and press ⌘Return. It needs the Codex command-line tool,
+   signed in. More in [Chat](#chat).
+6. **Or write an issue**, for work that you want to discuss and plan first, also with another model.
+   Open the Board (⌘5) and choose a project on the left. A folder Codex never worked in appears once
+   you add it under Overview → Folders. Press **+** in Todo, type a title, Enter, and click the card.
+   Write what should change, then ask about it, press **Make plan**, or press **Start work**. Work
+   needs a git repository with at least one commit: it happens in a folder of its own, a git
+   worktree, and your checkout stays as it is. **Show the changes** has the result; you commit and
+   push it there, or in a terminal.
 
 ### From the disk image (recommended)
 
@@ -66,8 +71,8 @@ changed before you press it:
 
 1. **Install the engine**: copies `argus` to `~/.local/bin`, starts it and has it start at login.
    An update leaves the start at login as you have it, pauses Codex's requests for a few seconds
-   and stops the work on issues and the reviews that run at that moment. When the new one does not
-   answer, the old one comes back.
+   and stops the chats, the work on issues and the reviews that run at that moment. When the new one
+   does not answer, the old one comes back.
 2. **Connect Codex** (optional): shows the lines it writes into Codex's `config.toml`, and keeps
    a backup of the file. It is not offered when Codex is not installed. When `config.toml`
    already sends Codex to another address, such as a company gateway, the button reads **Replace
@@ -142,8 +147,11 @@ bar's light or dark look. There is no Dock icon while only the menu-bar item is 
   less those it added to them. A session counts whole, with the days before today too. When Argus
   added more than it kept out, the label says "Added in today's sessions". Next to it, the sessions
   finished today;
-- the five most recently active projects, each with its state dot; a click opens the main
-  window on that project (projects load once the main window has been opened);
+- a chat that waits for your answer, when there is one (chats load once you have opened Chat); a
+  click opens it;
+- the five most recently active projects, or three under a chat that waits, each with its state
+  dot; a click opens the main window on that project (projects load once the main window has been
+  opened);
 - **Open Argus**, an "Update <version>" row when a newer release exists, and a "…" menu with
   Settings and Quit.
 
@@ -159,7 +167,7 @@ when it cannot tell where the icon is (for example while the menu bar is hidden)
 | Dot | Meaning |
 |---|---|
 | accent, breathing | a Codex session of the project is working |
-| warning colour | a session waits for you (an approval or an answer) |
+| warning colour | a session or a chat waits for you (an approval or an answer) |
 | accent, solid | a session finished since you last opened the project |
 | hollow ring | idle |
 
@@ -176,15 +184,15 @@ when it starts at login).
 
 The window has three parts. The **sidebar** on the left lists what belongs to the section you
 are in; the icons at its bottom (rest the pointer on one to see its name) switch the section
-and with it the list: the pages of the Overview, your projects, the running sessions, the
-boards, the reviews. The gear opens Settings in a window of its own. The **list** beside it has
-the sessions or reviews of what you chose; a click on the chosen project shows everything
+and with it the list: the pages of the Overview, the chats, your projects, the running sessions,
+the boards, the reviews. The gear opens Settings in a window of its own. The **list** beside it has
+the chats, sessions or reviews of what you chose; a click on the chosen project shows everything
 again. The **page** on the right is what you read. The app name is never drawn in the window.
 The layout follows [Wake](https://github.com/iAmCorey/Wake); a dark version is in
 Settings → Appearance.
 
 Next to the traffic lights are three buttons: hide or show the sidebar, and `‹` `›`, which go
-back to what you looked at before and forward again, down to the session, issue or review.
+back to what you looked at before and forward again, down to the chat, session, issue or review.
 They stay there while the sidebar is hidden.
 
 **Search** (⌘K) finds sessions, issues, reviews and projects by name. Its last tab, **Ask the
@@ -205,7 +213,8 @@ More: [ONTOLOGY.md](ONTOLOGY.md).
 
 | Key | Action |
 |---|---|
-| ⌘1 … ⌘5 | Overview, Projects, Live, Board, Code review |
+| ⌘1 … ⌘6 | Overview, Chat, Projects, Live, Board, Code review |
+| ⌘N | a new chat |
 | ⌘K | search, and ask the code |
 | ⌘[ and ⌘] | back and forward (also the side buttons of a mouse) |
 | ⌘B | hide or show the sidebar |
@@ -226,10 +235,10 @@ and actions, after a dashboard of the app's own:
 
 | Page | What it shows and does |
 |---|---|
-| **Dashboard** | For the last 24 hours, 7 days or 30 days: tokens saved, cached input, input, output and requests. Under them, what the saved tokens come to in cost ("about 1.8% of cost in the last 30 days, calculated"): a calculation over 30 days, whatever range you chose, and not a measurement. As long as some conversations were recorded by an older version, the same line says how many of them do not count all templates for your requests, so that the real saving is smaller. Then a map of the last year day by day, tokens week by week and in the chosen range, the last 7 days against the 7 before, where the tokens went (cached input, fresh input, output, reasoning), your projects, the models, and what runs now. |
-| **Sessions** | Sessions through the proxy, Codex's background requests, and the before-and-after table. A click on a row opens the session panel with every field and the request trace. **Import past Codex sessions** reads Codex's own session files. |
-| **Savings** | The prompt-cache numbers. **Does Argus save?**: the setting **Share held out**, the answer in one sentence, what it rests on, and four measures per conversation with Argus and held out. **Tests**: ideas that may help, each with its switch and its answer so far: **Map after a compaction**, **Read several things in one step**, **Where the time goes**, **Tables that exist already** and **Code that exists already**. Measure counts and sends nothing; Test gives the idea to half of the cases, by a coin; all need "Add graph context" in Settings. An idea your Argus does not have yet has no row. Then the conversations whose cache broke, and "What if Codex compacted sooner?" (computed when you open it). How to read the answers: "Does Argus save?" in [PROXY.md](PROXY.md). |
-| **Rules** | The twelve rules with their mode (`off`, `shadow`, `on`), what each removed and would remove, and its health. A rule the daemon moved to shadow by itself shows why, with a Re-enable button that asks first. |
+| **Dashboard** | For the last 24 hours, 7 days or 30 days: tokens saved, cached input, input, output and requests. Under them, what the saved tokens come to in cost ("about 1.8% of cost in the last 30 days, calculated"): a calculation over 30 days, whatever range you chose, and not a measurement. As long as some conversations were recorded by an older version, the same line says how many of them do not count all templates for your requests, so that the real saving is smaller. Then a map of the last year day by day, tokens week by week and in the chosen range, the last 7 days against the 7 before, where the tokens went (cached input, fresh input, output, thinking), your projects, the models, and what runs now. |
+| **Sessions** | Sessions through the proxy, Codex's background requests, and the before-and-after table. Under the output stands how much of it was thinking. A click on a row opens the session panel with every field and the request trace. When OpenAI did not give the model all of its earlier thinking back, the panel says how often and why; the model then has to think again about what is missing. **Import past Codex sessions** reads Codex's own session files. |
+| **Savings** | The prompt-cache numbers. **Does Argus save?**: the setting **Share held out**, the answer in one sentence, what it rests on, and five measures per conversation with Argus and held out: cost, requests and thinking for each message you type, cost and tool output for each request. **Tests**: ideas that may help, each with its switch and its answer so far: **Map after a compaction**, **Read several things in one step**, **Focus line**, **Where the time goes**, **Tables that exist already** and **Code that exists already**. Measure counts and sends nothing; Test gives the idea to half of the cases, by a coin; all need "Add graph context" in Settings, and the two lines, which ask Codex to read several things in one step and to go by what its tools have shown, also "Rewrite each request you type". An idea your Argus does not have yet has no row. **Thinking**: the tokens Codex used to think in the last 30 days, for each message you typed, and their share of the output and of the cost (that one is calculated). Then the conversations whose cache broke, and "What if Codex compacted sooner?" (computed when you open it). How to read the answers: "Does Argus save?" in [PROXY.md](PROXY.md). |
+| **Rules** | The fourteen shortening rules by name (rest the pointer on one to read what it does), with their mode (`off`, `shadow`, `on`), what each removed and would remove, and its health. A rule the daemon moved to shadow by itself shows why, with a Re-enable button that asks first. |
 | **Cache** | The fixed prefix of every request (instructions and tool groups, with the config entry that turns each off) and the tools Codex never called since the daemon started. |
 | **Folders** | The folders in the graph with their state, Re-index and Remove; add a folder by path or with Browse; the graph folders on disk with their size, Delete for unlisted ones, and the automatic clean-up after N days. |
 | **Replay** | Replays your past Codex sessions through every rule and shows what each rule would have removed, per command family. |
@@ -237,16 +246,155 @@ and actions, after a dashboard of the app's own:
 
 **Live** shows the Codex sessions that run, wait for you or just finished, in every project.
 The selected one reads like a chat while it works: your request, Codex's messages, and the
-commands and edits between them folded into one line that opens. It is read-only.
+commands and edits between them folded into one line that opens. It is read-only. When it is a chat
+of Argus, **Open in Chat** in its "…" menu leads to where you can answer Codex and go on.
 
 ---
 
-## 4. Projects
+<a id="chat"></a>
+
+## 4. Chat
+
+Develop with Codex without leaving Argus. The Codex command-line tool does the work, with your
+sign-in and your settings: its MCP servers, its skills and your `AGENTS.md` count here as in a
+terminal, and it has the variables that a new terminal has. Codex's own app is not needed for it.
+
+It needs the engine of Argus 0.5.0 or later (with an older one the page says how to update it) and
+Codex 0.160.0 or later (`npm install -g @openai/codex`), signed in with `codex login`. When you sign in
+there with another account, the next message uses it, as soon as nothing runs in your chats. A chat goes
+through Argus also when you have not connected Codex, so shorter outputs, places from the code graph
+and the limit under [Codex compacts at](#codex-compacts-at) work in it too. Only when Codex's settings
+name another address, such as a company gateway, does it keep that one. The page then says that Argus
+cannot help.
+
+**Begin one** with ⌘N or **New chat**. You can do it without the mouse: Tab goes to the next part, and
+the arrow keys choose in it.
+
+- **Ask Codex in** is where it works: a project, or any other folder. In your home folder itself Codex
+  may only read.
+- Write what you want. Pictures can be pasted, dropped or chosen (PNG, JPEG, GIF, WebP). Here Return adds
+  a line and ⌘Return starts the chat. In an open chat Return sends your message and ⇧Return adds a line.
+- **Where it works**: in the folder, or in a new git worktree, where other work in the folder goes on
+  undisturbed. The worktree is made at `~/.argus/worktrees/<repository>/chat-<first words>`, on a new
+  branch `argus/chat-<first words>` that starts from the branch you choose.
+- **What it may do**: **Read only** (it changes nothing and never asks), **Ask before changes** (what
+  you allowed for always runs without asking), **Work in the folder**, or **As set in Codex**, which
+  is what Codex does in a terminal with its own settings. With **Work in the folder** Codex changes
+  files there and runs commands in its sandbox: they can read all files, and write only in the folder
+  and in the temporary folders. It asks before anything that needs more. This is chosen at first,
+  unless Codex's own settings name a sandbox, approvals or a permission profile: then it is the choice
+  that fits those, which can be full access without a question. Argus has no switch for full access:
+  who wants that sets it in Codex. When the rules of your company allow less than you picked, the chat
+  says what it has instead. What you chose stands once more over **Start**.
+- The model and its reasoning level are the ones set in Codex, unless you choose others. They stay
+  until you change them, which you can do between two messages. Codex then reads the chat again once
+  without the prompt cache, which costs more the longer the chat is.
+- You can also change what it may do between two messages, for its agents too. A command that an
+  agent left running can end with that.
+
+**While Codex works** you can read along: its answers, and between them the commands, searches and
+edits folded into one line that opens. An edit shows its lines, and a plan shows how far it got. A link
+in an answer opens a web page in your browser and shows a file in the Finder; it never opens a file or
+another app. A message you send now goes into the work under way: Codex reads it after the step it is
+at, and a line under it says so until then. **Stop** ends that work; what is already changed stays. A command that
+goes on after the answer, such as a server that Codex or one of its agents started, is named over the
+message box with a **Stop** of its own. A chat goes on while you look at something else, and also when you close the
+window or quit the app. What you typed and did not send waits in its chat until you quit the app, with
+its pictures and what you chose for it.
+
+**When Codex asks for something**, a card over the message box shows the whole command, or the files
+it wants to change. A long one scrolls: a line over the answers then says how much more there is, for
+example "4 more lines", and a click on it shows the next part. You can say yes, yes for the rest of the
+chat, yes always for commands that begin the same way (the button shows the rule, and Codex keeps it
+among its own), no, or no and stop. A command that you allow for always then runs in every chat, and in
+a terminal, without a question and outside the sandbox. In a chat with **Read only** it stays in the
+sandbox, unless your company names the permission profiles that Codex can use. A tool that you allowed
+for always is refused in every chat with **Read only**, unless its server says that it only reads, or
+that it only adds something and reaches nothing outside.
+
+Codex can also ask you something, with answers to choose from (Tab and the arrow keys do it too) or a
+field to type in. Nothing counts as a yes by accident: it takes a click, or the number of the answer
+while the card has the focus. While there is more to read, the number of a yes shows it first. Return
+sends only an answer that you typed. An answer you began stays in the card until you send it, also when
+you read another chat or close the window. A chat that waits for you is marked in the list, on the icon
+of Chat and in the menu-bar panel.
+
+Codex can give parts of the work to agents. What an agent asks comes up in the same card, which says
+which agent it is. The chat is at work until the last one is done, and **Stop** ends them too.
+
+**Under the title** are the model, the tokens with the share of thinking, and how full the chat is:
+at the second number in "82K of 150K" Codex summarizes the conversation and goes on from the summary.
+Then the folder, and what Argus did for this chat. **3 files changed** opens the changes of the
+worktree that the folder is in, in the project's [Review](#5-projects), where you commit, push and open
+a pull request. When that worktree is gone, Review says so and does not show another one.
+
+**Go on another day.** The list has the chats that wait for you, those at work, and then all others by
+day, also the ones you began with Codex in a terminal or an editor. Open one and write. Only one Codex
+at a time can have a chat open. When it is another one, the page says so and offers to go on in a copy.
+The "…" menu of a chat can rename and archive it (the list's own menu shows the archive), show its folder
+and copy its id, and has:
+
+- **Go on in a copy**: a second chat that starts with everything said so far. What you typed and did
+  not send goes along.
+- **Continue in Terminal**: Argus lets go of the chat and copies the command that opens it there,
+  `codex resume <id>`. For a chat with **Read only** it is `codex resume <id> --sandbox read-only`, so
+  that it stays that way. Argus also lets go by itself after ten quiet minutes, unless a command of the
+  chat still runs, or one of its agents answered too late for the last turn: Codex reads that with your
+  next message, and Argus waits an hour for it. Other programs that open a chat with **Read only**, such
+  as Codex's own list of sessions or its desktop app, can ask you for the level first when Codex is
+  newer (0.180.0): the profile that Argus gave the chat is not in your Codex settings.
+- **Compact now**: Codex summarizes the conversation before it has to.
+
+An update or a restart of Argus stops a chat that is at work. Write to it, and it goes on.
+
+**Good to know**
+
+- The app adds nothing to what you write. What Argus shortens and adds is the same as in every other
+  conversation that goes through it: [PROXY.md](PROXY.md#what-it-changes-in-a-request).
+- Only you can say yes. A command that Codex runs in its sandbox can reach Argus when you gave it the
+  network. Argus then refuses it everything that you do in a chat, on the Board, in a code review and
+  with the git buttons. Only with **As set in Codex** can a model of Codex answer for you, when
+  Codex's settings say so (`approvals_reviewer`). A line in the chat then says what it allowed or
+  refused.
+- A project can bring its own settings for Codex, in a folder `.codex`: programs that start with each
+  chat, commands that run without a question, another sandbox. They count when you trust the project.
+  When you have not decided about it yet, a chat that may change files does not start at once. The page
+  says what these settings do, and you choose: **Start without them**, or **Trust this folder and
+  start**, which lets them count in Codex itself as well. Until you decide, **Read only** and **Ask
+  before changes** leave them out.
+- A chat in a project that is new to Codex does not make Codex trust it. That stays your decision, here
+  or in a terminal. One exception: where the rules of your company leave Codex no way to begin with
+  reading, it trusts a project that brings no such settings as soon as you start a chat there.
+- Codex runs Argus's hook, which shortens what its commands print, only after you trust it. Until then
+  the page says how.
+- A command that the sandbox refuses at once is not in the chat, because Codex does not report it.
+- What you type is a message, also when it starts with a slash. **Compact now** is in the "…" menu.
+- Chats use Codex's app server, which OpenAI still calls experimental. They were tested with Codex
+  0.160.0 and a stand-in for the model. A newer Codex can change something there before Argus knows
+  it. Codex in a terminal works through Argus either way.
+
+**What Codex's own app has and Argus does not**, by OpenAI's documentation of December 2026:
+
+- a built-in browser, where you comment on a page and Codex checks its own work, and the control of
+  other apps and of your own browser (Computer Use);
+- scheduled tasks, cloud tasks, and control from a phone;
+- moving a chat from its worktree to your checkout, and setup scripts for new worktrees;
+- comments on the lines of a diff, and staging or reverting single parts of it;
+- a terminal in the window, voice, a small window that stays on top, and previews of files such as PDFs;
+- notifications of macOS when a chat waits or is done, commands with a slash such as `/review`, and
+  menus that find files (`@`) and skills (`$`) while you type.
+
+You can use both: they read the same Codex settings.
+
+---
+
+## 5. Projects
 
 Projects needs a daemon of version 0.1.0 or later (with an older one the page says how to
-update it). The daemon reads Codex's session files under `~/.codex` read-only and runs `git`
-read-only (`GIT_OPTIONAL_LOCKS=0`); it never takes Codex's locks and never changes a
-repository or its index.
+update it). Looking at a project changes nothing: the daemon reads Codex's session files under
+`~/.codex` and never takes Codex's locks, and it runs `git` without touching the repository or its
+index (`GIT_OPTIONAL_LOCKS=0`). Only **Commit**, **Push** and **Create pull request** in Review do
+something, each when you click it.
 
 **What a project is.** Sessions are grouped by git repository (all worktrees of one
 repository are one project), else by folder. A folder that no longer exists stays listed,
@@ -258,12 +406,13 @@ Selecting a project lists its sessions and shows its page: name, folder, remote,
 branch, graph size, last activity, and five tabs (Worktrees, Branches, Review, Tables, Flame
 graph). The last two use the width of the list too; it comes back with the other tabs.
 
-1. **Sessions**, in the list. The Codex sessions of the project, newest first: title, client
-   (desktop, CLI, exec, IDE), branch, and the state or the day of the last update. The "…" menu
-   of the list can add Codex's own background threads (titles, reviews, compaction). A click
-   opens the session as a chat: your requests, Codex's messages, and between them the commands
-   with exit codes and durations, patches with their files, tool and web calls. A running
-   session is followed every second while it is open.
+1. **Sessions**, in the list. The Codex sessions of the project, newest first: title, where it was
+   started (Argus, the Codex app, a terminal, `codex exec`, an editor: rest the pointer on the icon),
+   branch, and the state or the day of the last update. The "…" menu of the list can add Codex's own
+   background threads (titles, reviews, compaction) and side chats (`/side`). A click opens the session to read: your
+   requests, Codex's messages, and between them the commands with exit codes and durations, patches
+   with their files, tool and web calls. A running session is followed every second while it is open.
+   To write in one, open it under [Chat](#chat); a chat of Argus has **Open in Chat** in its "…" menu.
 2. **Worktrees.** A map of the main checkout and every worktree branching off it, and one
    row per worktree: folder, lock, "● N changed" (uncommitted files), branch or detached
    HEAD, ahead and behind its upstream and the default branch, and the Codex session that
@@ -279,6 +428,22 @@ graph). The last two use the width of the list too; it comes back with the other
    get the commits, the changed files with +/− counts (generated files folded), and a diff per
    file. Tick files as viewed; a file that changes again shows as unviewed. The marks are kept
    in `~/.argus/desktop.json`.
+
+   At the end of the card are **Commit**, **Push** and **Create pull request**, each as long as there is
+   something to do for it. A click opens a sheet with the folder, the branch (it says so when that is
+   the default branch), what git will do, and what stays out. Only the button of the sheet does it.
+
+   - **Commit** takes all changed and new files of the worktree and commits them as in a terminal,
+     with your name, your hooks and your signing. The message is filled in with the title of the issue
+     or the chat that worked there; change it as you like.
+   - **Push** sends the commits to the branch of the same name on the remote, and never forces it.
+   - **Create pull request** uses GitHub's `gh` command (`brew install gh`, then `gh auth login`), and
+     pushes first when that is needed. It can be a draft. Once the branch has a pull request, the card
+     links to it. To know that, Argus asks GitHub through `gh` while the page is shown.
+
+   When git or `gh` refuses, the sheet shows its words. What you wrote is there again until the step is
+   done, also after you closed the sheet or the window, but not after you quit the app. While a chat or a
+   run of the Board works in the folder, the button waits. Argus never merges.
 5. **Tables.** The databases your project's files describe: migrations, schema files and classes
    that stand for tables. Argus does not open a database, so the real one can be different; a
    table or column that is not certain says so. The list shows each table with what it refers to
@@ -296,11 +461,12 @@ graph). The last two use the width of the list too; it comes back with the other
    change.
 
 Paths, prompts and diffs stay on this Mac: they travel only between the daemon and the app on
-`127.0.0.1`, and neither writes them to a log.
+`127.0.0.1`, and neither writes them to a log. What you push, and the text of a pull request, go to
+your remote and to GitHub, as from a terminal.
 
 ---
 
-## 5. Board
+## 6. Board
 
 One board per project, and "All projects" for a look at all of them. The columns are
 **Contexts, Backlog, Todo, In progress, Hold, Canceled, Done**. Choose a project on the left,
@@ -331,9 +497,18 @@ Before the model begins, the issue says what is prepared: "Reading the code" (on
 for up to 15 seconds) and "Making the worktree". **Stop** works then too, and puts your message back
 into the box of this issue. What you write and do not send stays with its issue while you look at others.
 
-Argus never commits, merges or pushes for you. **Show the changes** opens the worktree in the
-project's Review. Up to four runs go at once, one per issue; Stop ends one. Deleting an issue
-leaves its worktree and its branch alone.
+Argus never commits or pushes on its own, and it never merges. **Show the changes** opens the worktree
+in the project's [Review](#5-projects), where a click commits it, pushes it or opens a pull request. Up
+to four runs go at once, one per issue; Stop ends one. Deleting an issue leaves its worktree and its
+branch alone.
+
+Codex works through Argus here also when you have not connected it. When Codex's settings name another
+address, it keeps that one, and the conversation says so once.
+
+For **Start work** Codex runs as `codex exec` does in a terminal, without questions. Codex 0.160 trusts
+the project from then on, and the project's own settings for Codex, in `.codex`, count; a
+[chat](#4-chat) asks you before that. Newer versions leave them out until you trust the project, in a
+chat or in a terminal.
 
 **To start over**, or when you removed the folder, open the "…" next to the worktree:
 
@@ -354,7 +529,7 @@ conversations are kept in the daemon's database in `~/.argus`.
 
 ---
 
-## 6. Code review
+## 7. Code review
 
 An agent that reviews a change and then answers your questions about it. It is one agent,
 written for Argus in Rust, and talks to the OpenAI or the Anthropic API with **your own API
@@ -395,7 +570,7 @@ you press Post.
 
 ---
 
-## 7. Settings
+## 8. Settings
 
 The gear, ⌘, and **Argus > Settings…** open them, at first on AI providers. A window that is already
 open stays on its page.
@@ -405,8 +580,8 @@ open stays on its page.
 | **AI providers** | The connections, their models, and [which one does the work](#ai-providers). |
 | **Proxy** | Running or not, version, address and process; Start, Restart, Stop (asks first); "Start Argus when you log in" (installs or removes the LaunchAgent `io.github.f8fvwgzc.argus.daemon`; turning it off asks first); the program, log file and the last 200 lines of the log. |
 | **Codex** | Whether Codex sends its requests through Argus; Connect, or "Connect anyway" when `config.toml` points somewhere else (asks first, and Disconnect puts that address back when it fits in one line); Connect without a question when it is Argus's own line for another port; Disconnect (asks first); the config file, model address, graph tools and backup file; the exact lines Argus writes, with a copy button; and how to connect by hand. When Codex uses another provider or your company's settings decide where its requests go, it says "Not through Argus" with the reason and offers no Connect (only Disconnect, when Argus's line is there and does nothing). A company list of MCP servers without `local_graph`, or with it only at another address, is shown too. The switch "Shorten what commands print" is `argus codex wrap on` and `off`; under it are how many outputs were shortened and by how much, and what is left to do when Codex has not run the hook yet. Disconnect takes the hook out too. |
-| **Code review** | Which model reviews now and why, the token limit of the [review agent](#6-code-review), and whether the GitHub CLI is signed in. |
-| **Tokens** | The page's four switches (add graph context, rewrite each request you type with the prompt templates, shorten tool outputs, index a git repository the first time Codex works in it), the per-conversation pack budget, the way to the tests on the Savings page, and when the router may lower the reasoning effort (`router_apply`, off by default). |
+| **Code review** | Which model reviews now and why, the token limit of the [review agent](#7-code-review), and whether the GitHub CLI is signed in. |
+| **Tokens** | The page's four switches (add graph context, rewrite each request you type with the prompt templates, shorten tool outputs, index a git repository the first time Codex works in it), the length at which [Codex compacts](#codex-compacts-at), the per-conversation pack budget, the way to the tests on the Savings page, and when the router may lower the reasoning effort (`router_apply`, off by default). |
 | **Appearance** | System, Light or Dark (light is the default). Also the app's own settings: the daemon address (local addresses only, used from the next start), the path of the `argus` command if it is not at `~/.local/bin/argus`, and what a left click on the menu-bar icon opens (panel or menu). |
 | **Updates** | Installed and latest version, Check now, Update now (asks first), the release page, and how an update would be installed. |
 
@@ -415,6 +590,19 @@ groups say so and their buttons are disabled; everything else keeps working.
 
 The app's own preferences are in `~/.argus/desktop.json` (`~/.lge/desktop.json` until the
 data folder has moved from its name before 0.1.0; the move takes the file along).
+
+### Codex compacts at
+
+Every request sends the whole conversation again, so a long one gets expensive. At this length Codex
+writes a summary and goes on from that. Too low a length makes it read files again. Choose it in
+Settings → **Tokens**: 150,000 tokens at first, or 120,000, 200,000, 250,000, or **Leave it to Codex**.
+It counts from the next message you type once Codex has asked for its list of models again, which takes
+up to five minutes. Codex asks for that list only with a ChatGPT login; with an API key the limit holds
+in Argus's chats and on the Board. The line under it says what holds now: a limit in your own
+`~/.codex/config.toml`, or one that your company sets, wins.
+
+That 150,000 is a good length is calculated from prices and from what sessions had to read again, not
+measured. More: [The compaction limit](PROXY.md#the-compaction-limit).
 
 ### AI providers
 
@@ -447,7 +635,7 @@ page says so at the top, with what holds now. A damaged `providers.json` is copi
 
 ---
 
-## 8. Updates
+## 9. Updates
 
 The app runs `argus update check` 5 s after it starts and every 6 hours after that. When a
 newer release exists, the window shows an arrow above the gear, and the panel "Update <version>". **Update now** in
@@ -459,15 +647,15 @@ Settings → Updates runs `argus update apply`:
 - without one, it builds the release tag in the checkout you installed from, and refuses
   when that checkout has local changes.
 
-This updates the `argus` command and the daemon, and stops the work on issues and the reviews
-that run at that moment. Argus.app itself is updated from the disk image of the new release:
+This updates the `argus` command and the daemon, and stops the chats, the work on issues and the
+reviews that run at that moment. Argus.app itself is updated from the disk image of the new release:
 quit Argus, drag the new one to Applications over the old one and open it. When it brings a newer
 `argus`, it shows **Set up Argus**: press **Update**. From a checkout, run
 `scripts/install-macos.sh --desktop` again.
 
 ---
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 ### Gatekeeper says the app cannot be opened
 
@@ -497,7 +685,13 @@ opens directly. A company's Mac can have rules for programs that are built on it
 | "Argus is not running." and Start does nothing | The `argus` command was not found or failed: the message line says which. Choose Argus > Set Up Argus… in the menu bar (an app from the disk image), run `scripts/install-macos.sh`, or set the command's path in Settings → Appearance. `argus daemon status` in a terminal shows the same facts. |
 | Settings says "The installed argus tool is too old" | `~/.local/bin/argus` (or `lge`) is from before 0.1.0, which has no `daemon`, `codex` or `update` commands. Install the current version: Argus > Set Up Argus… in the menu bar, or `scripts/install-macos.sh`. |
 | "The Argus engine is older than this app" | The daemon that answers is older than the app, and a restart alone does not change that. With an app from the disk image, choose Argus > Set Up Argus… in the menu bar and press **Update** (or **Install again**). From a checkout, run `scripts/install-macos.sh` again. |
-| Start work says "there is no folder …" or "… has no branch …" | The worktree or the branch of the issue was removed. Open the "…" next to it and choose a new one: see [Board](#5-board). |
+| Chat says "Codex is not ready" | The sentence below it says why: the Codex command-line tool is missing or older than 0.160.0 (`npm install -g @openai/codex@latest`), or nobody is signed in to it (`codex login` in a terminal). Then press **Try again**. |
+| A chat says "Missing environment variable" | Codex's settings take a key from a variable that is not set. Argus reads the variables that a new terminal has: set it in the start file of your shell, such as `~/.zshrc`, not only in one terminal. Then send the message again. |
+| A chat says "The MCP server … did not start" | Codex goes on without the tools of that server, and the sentence says why. Often its program is not on the `PATH` of a new terminal, or nobody is signed in to it (`codex mcp login <name>`). A server that is slow to start gets more time with `startup_timeout_sec` in Codex's settings. |
+| "This chat is open in another Codex" | Codex has it open in a terminal, in an editor or in its own app, and only one can write in it. Close it there, or press **Go on in a copy**. |
+| **Create pull request** is grey | Its tooltip says why: GitHub's `gh` command is missing (`brew install gh`) or signed out (`gh auth login`), or GitHub did not answer. ⌘R asks again. |
+| A commit or a push "took longer than 120 s and was stopped" | A hook that runs for long, or a signing key that asks for its password, needs a terminal: do that step there. |
+| Start work says "there is no folder …" or "… has no branch …" | The worktree or the branch of the issue was removed. Open the "…" next to it and choose a new one: see [Board](#6-board). |
 | Projects is empty | The daemon found no Codex sessions. It reads `~/.codex`, or the folder in `ARGUS_CODEX_HOME` / `CODEX_HOME` of the daemon's environment. |
 | The numbers are not those of the browser page | The app talks to another daemon: check the address in Settings → Appearance (`ARGUS_DAEMON` overrides it when set in the app's environment). |
 | The app looks stuck on "Connecting…" | Nothing answers at the address. `argus daemon status` in a terminal says where Argus runs, or that it does not. |
@@ -512,7 +706,7 @@ opens directly. A company's Mac can have rules for programs that are built on it
 
 ---
 
-## 10. For developers
+## 11. For developers
 
 The app's source is `desktop/`, its own Cargo workspace pinned to Rust 1.100.1, so GPUI's
 crates never enter the root build. The design and the API contracts are in
@@ -526,10 +720,11 @@ HOME=$(mktemp -d) ARGUS_DAEMON=http://127.0.0.1:8890 target/debug/argus-desktop 
 cargo test && cargo clippy --all-targets -- -D warnings
 ```
 
-`ARGUS_DESKTOP_FIXTURES=1` (debug builds only) answers every Projects call from
-`desktop/fixtures/projects/*.json`, so the project views can be worked on without a daemon
-that has the endpoints; release builds ignore it. `ARGUS_DESKTOP_SELFTEST=projects` opens the
-most recent project and walks through its views, logging one line per view.
+`ARGUS_DESKTOP_FIXTURES=1` (debug builds only) answers the calls of Chat, Projects, Board and Code
+review from `desktop/fixtures/projects/*.json`, so these views can be worked on without a daemon that
+has the endpoints; release builds ignore it. `ARGUS_DESKTOP_FIXTURES_DIR` names another folder of
+samples. Nothing can be changed then. `ARGUS_DESKTOP_SELFTEST=projects` opens the most recent project
+and walks through its views, logging one line per view.
 
 ### Sign and notarize a release
 

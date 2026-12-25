@@ -19,6 +19,7 @@
 //! or when the saving is too small to be worth a changed output.
 
 use crate::command::SearchArgs;
+use crate::long;
 use argus_core::{kind, names, NodeLabel, NodeRec};
 use argus_retrieve::budget::count;
 use regex::{Regex, RegexBuilder};
@@ -200,12 +201,34 @@ pub fn skeleton(
 // Search results
 // ---------------------------------------------------------------------------
 
-/// Lines kept from one search.
-const MAX_SEARCH_LINES: usize = 60;
+/// From how many matching lines on a search is capped, and how many it keeps.
+#[derive(Debug, Clone, Copy)]
+struct Cap {
+    from: usize,
+    in_all: usize,
+    per_file: usize,
+}
+
+/// A search of which it is not known what it looked for. Before version 0.5.0
+/// every search was capped so.
+const FIRST_LINES: Cap = Cap {
+    from: 60,
+    in_all: 60,
+    per_file: 6,
+};
+/// A search that shows the lines first that define what it looked for. They have
+/// the room of the others too, and of more of them as many stay as with
+/// [`FIRST_LINES`].
+const DEFINITIONS_FIRST: Cap = Cap {
+    from: 40,
+    in_all: 25,
+    per_file: 3,
+};
+/// In so many files at most a search has all the room of [`FIRST_LINES`]: it was
+/// narrowed down before, and who has to ask twice for one file saves nothing.
+const NARROW: usize = 2;
 /// Tokens the list of files left out of a capped search may take.
 const NOT_SHOWN_BUDGET: usize = 1000;
-/// Lines kept per file.
-const MAX_PER_FILE: usize = 6;
 
 /// The file a `path:line:text` or `path:text` match line belongs to. With
 /// `numbered_only`, only a `path:line:text` line is a match. A path with a
@@ -232,7 +255,7 @@ fn match_path(line: &str, numbered_only: bool) -> Option<&str> {
 /// (original token count: N)`, `Total output lines: M`, `…N tokens truncated…`,
 /// `…N chars truncated…`). It says what is missing, so it is never a match and
 /// always stays.
-fn is_note(line: &str) -> bool {
+pub(crate) fn is_note(line: &str) -> bool {
     line.contains("tokens truncated")
         || line.contains("chars truncated")
         || line.contains("truncated output")
@@ -361,26 +384,142 @@ fn roles<'a>(lines: &[&'a str], numbered_only: bool) -> (Vec<Role>, Vec<&'a str>
     (role, files)
 }
 
+/// A line that gives something a name, and that name: a function, a type, a
+/// table, a constant. In a search for the name it is the line that is wanted most.
+static DEFINES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        // A function of C: its type would be taken for a type that is defined.
+        r"^(?:(?:static|inline|extern|const|unsigned|signed)\s+)*(?:(?:struct|enum|union)\s+\w+|void|int|char|long|short|float|double|bool|\w+_t|[A-Z]\w*)\b[\s*]+(?:\w+::)*(\w+)\s*\([^;]*$",
+        r"|^\s*(?:(?:export|default|declare|pub(?:\([^)]*\))?|public|private|protected|internal|abstract|final|sealed|static|async|unsafe|extern|open|override|partial|data|const|inline|virtual|suspend|case)\s+)*",
+        r"(?:def|defp|defmodule|class|fn|struct|enum|union|trait|type|function\*?|interface|func(?:\s*\([^)]*\))?|fun|sub|protocol|record|module|mod|namespace|object|macro_rules!|model|message|service)\s+(?:[\w$]+\.)*([\w$]+)",
+        // A constant, also one that holds a function. Inside of a function it is a local.
+        r"|^(?:(?:export|default|declare|pub(?:\([^)]*\))?)\s+)*(?:const|static|let|var|val)\s+(?:mut\s+)?([\w$]+)",
+        r"|^([\w$]+)\s*(?::[^=]*)?=[^=>]",
+        r"|^\s*#\s*define\s+(\w+)",
+        // A field, and a method, with what says who sees it.
+        r"|^\s*(?:(?:pub(?:\([^)]*\))?|public|private|protected|internal|static|readonly)\s+)+([\w$]+)\??\s*:\s",
+        r"|^\s*(?:(?:public|private|protected|internal|static|final|abstract|override|virtual|async|synchronized)\s+)+(?:[\w<>\[\],.?]+\s+){0,4}([\w$]+)\s*\(",
+        // A method of a script, with its body.
+        r"|^\s*(?:(?:get|set)\s+)?([\w$]+)\s*\([^;]*\)\s*(?::\s*[^{;=]+)?\{\s*$",
+        r"|^\s*(?i:create)\s+(?i:or\s+replace\s+)?(?i:table|view|function|procedure|type|index)\s+(?i:if\s+not\s+exists\s+)?(?:[\x22`\[]?\w+[\x22`\]]?\.)*[\x22`\[]?(\w+)",
+    ))
+    .expect("the pattern is a valid regex")
+});
+
+/// Tests, fixtures and what tools write: in a search they come last.
+static ASIDE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:^|/)(?:[Tt]ests?|__tests__|specs?|e2e|testdata|fixtures?|__fixtures__|__mocks__|__snapshots__|node_modules|vendor|generated|__generated__)/",
+        r"|(?:^|/)(?:test_[^/]*|tests?\.\w+|conftest\.py)$",
+        r"|[_.-](?:tests?|spec|min|bundle|generated|pb|g)\.\w+$|[a-z0-9]Tests?\.\w+$",
+        r"|\.(?:snap|map|lock|d\.ts)$|(?:^|/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|go\.sum)$",
+    ))
+    .expect("the pattern is a valid regex")
+});
+
+/// The text of a matching line: behind its path, its number and its column.
+fn found_text<'a>(line: &'a str, role: Role, files: &[&str]) -> &'a str {
+    let mut text = match role {
+        Role::Flat(f) => line.get(files[f].len() + 1..).unwrap_or(line),
+        _ => line,
+    };
+    for _ in 0..2 {
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        match text[digits..].strip_prefix(':') {
+            Some(rest) if digits > 0 => text = rest,
+            _ => break,
+        }
+    }
+    text
+}
+
+/// Whether a matching line defines what was looked for: the pattern covers the
+/// whole of the name it gives.
+fn defines(text: &str, asked: &Regex) -> bool {
+    let Some(found) = DEFINES.captures(text) else {
+        return false;
+    };
+    let name = found.iter().skip(1).flatten().next();
+    name.is_some_and(|name| {
+        asked
+            .find_iter(text)
+            .any(|m| m.start() <= name.start() && m.end() >= name.end())
+    })
+}
+
+/// The pattern of a `grep` without `-E` as other programs write it: there `\|` and
+/// `\(` are the signs, and `|` and `(` stand for themselves.
+fn from_basic(pattern: &str) -> String {
+    const SIGNS: &str = "|(){}+?";
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match (c, SIGNS.contains(c)) {
+            ('\\', _) => match chars.next() {
+                Some(sign) if SIGNS.contains(sign) => out.push(sign),
+                next => {
+                    out.push(c);
+                    out.push(next.unwrap_or(c));
+                }
+            },
+            (_, true) => out.extend(['\\', c]),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// What a search looked for, when the arguments say it and most of its matching
+/// lines have it: only then can the lines that define it be told from the others.
+pub fn looked_for(text: &str, args: &SearchArgs) -> Option<Regex> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (role, files) = roles(&lines, false);
+    let found: Vec<&str> = role
+        .iter()
+        .zip(&lines)
+        .filter(|(r, _)| r.is_match())
+        .map(|(r, line)| found_text(line, *r, &files))
+        .collect();
+    let basic = SearchArgs {
+        pattern: args.pattern.as_deref().map(from_basic),
+        ..args.clone()
+    };
+    [args.clone(), basic].iter().find_map(|args| {
+        let asked = search_regex(args)?;
+        let have_it = found.iter().filter(|text| asked.is_match(text)).count();
+        (have_it * 2 > found.len()).then_some(asked)
+    })
+}
+
 /// Cap a long search result. Lines that are not matches (notes, headers,
 /// separators, `Binary file .. matches`) stay where they are; only the
-/// matches are capped: files the task is about first, then the files with
-/// the most matches, at most a few lines per file and about sixty in all.
-/// Each capped file says how many of its lines were left out, and the closing
-/// line says what was left out and how to see it.
+/// matches are capped. Files the task is about come first, then the files with
+/// the most matches, with at most a few lines per file. When it is known what
+/// was looked for (`asked`, see [`looked_for`]), the files that define it come
+/// before all others and tests last, and no line that defines it is left out for
+/// one that does not. Each capped file says how many of its lines were left out,
+/// and the closing line says what was left out and how to see it.
+///
+/// Both forms have to stay as they are, with `asked` and without: a
+/// conversation's later requests begin with the same bytes, also after a restart.
 ///
 /// Matches may come as `path:line:text` or `path:text` lines or in rg's
 /// heading layout (a path line followed by `123:text` and `123-text` lines).
 /// For the output of a command known to be a search. `None` when the output
 /// is not mostly matches or capping saves too little.
-pub fn cap_search(text: &str, relevant: &dyn Fn(&str) -> bool) -> Option<String> {
-    cap_noted(text, relevant, false)
+pub fn cap_search(text: &str, relevant: &dyn Fn(&str) -> bool, asked: Option<&Regex>) -> Option<String> {
+    cap_noted(text, relevant, asked, false)
 }
 
 /// [`cap_search`] in two parts, for a caller that closes the output with its
 /// own line: the kept lines, and what was left out. The caller decides whether
 /// the result is worth sending.
-pub fn cap_search_parts(text: &str, relevant: &dyn Fn(&str) -> bool) -> Option<(String, String)> {
-    let (lines, closing) = cap(text, relevant, false)?;
+pub fn cap_search_parts(
+    text: &str,
+    relevant: &dyn Fn(&str) -> bool,
+    asked: Option<&Regex>,
+) -> Option<(String, String)> {
+    let (lines, closing, _) = cap(text, relevant, asked, false)?;
     Some((lines.join("\n") + "\n", closing))
 }
 
@@ -389,18 +528,27 @@ pub fn cap_search_parts(text: &str, relevant: &dyn Fn(&str) -> bool) -> Option<(
 /// test listings whose lines merely start with `name:` are never taken for a
 /// search.
 pub fn cap_numbered_search(text: &str, relevant: &dyn Fn(&str) -> bool) -> Option<String> {
-    cap_noted(text, relevant, true)
+    cap_noted(text, relevant, None, true)
 }
 
 /// A capped search with the line that says what was left out and how to see it.
-fn cap_noted(text: &str, relevant: &dyn Fn(&str) -> bool, numbered_only: bool) -> Option<String> {
-    let (mut out, closing) = cap(text, relevant, numbered_only)?;
+fn cap_noted(
+    text: &str,
+    relevant: &dyn Fn(&str) -> bool,
+    asked: Option<&Regex>,
+    numbered_only: bool,
+) -> Option<String> {
+    let (mut out, closing, files) = cap(text, relevant, asked, numbered_only)?;
+    let narrower = match asked {
+        Some(_) if files == 1 => "Narrow the pattern",
+        _ => "Narrow the pattern or search one file",
+    };
     let again = match numbered_only {
         false => "run the same search again before changing anything",
         true => "run it with ARGUS_RAW=1 in front",
     };
     out.push(format!(
-        "{} {closing} Narrow the pattern or search one file to see the rest, or {again} to see it whole.",
+        "{} {closing} {narrower} to see the rest, or {again} to see it whole.",
         names::note()
     ));
     let out = out.join("\n") + "\n";
@@ -441,59 +589,125 @@ fn not_shown(skipped: &[usize], files: &[&str], matches: &[usize]) -> String {
     out
 }
 
-/// The kept lines, and the sentences that say what was left out.
-fn cap(text: &str, relevant: &dyn Fn(&str) -> bool, numbered_only: bool) -> Option<(Vec<String>, String)> {
+/// The kept lines, the sentences that say what was left out, and in how many files
+/// there were matches.
+fn cap(
+    text: &str,
+    relevant: &dyn Fn(&str) -> bool,
+    asked: Option<&Regex>,
+    numbered_only: bool,
+) -> Option<(Vec<String>, String, usize)> {
     let lines: Vec<&str> = text.lines().collect();
     let (role, files) = roles(&lines, numbered_only);
+    // Which matching lines define what was looked for, and how many of them and of
+    // the others each file has.
+    let mut is_definition = vec![false; lines.len()];
+    let mut definitions = vec![0usize; files.len()];
     let mut matches = vec![0usize; files.len()];
-    for r in role.iter().filter(|r| r.is_match()) {
+    for (i, r) in role.iter().enumerate().filter(|(_, r)| r.is_match()) {
         if let Some(f) = r.file() {
+            is_definition[i] = asked.is_some_and(|asked| defines(found_text(lines[i], *r, &files), asked));
+            definitions[f] += usize::from(is_definition[i]);
             matches[f] += 1;
         }
     }
     let total: usize = matches.iter().sum();
+    let is_narrow = matches.iter().filter(|n| **n > 0).count() <= NARROW;
+    let most = match asked {
+        None => FIRST_LINES,
+        Some(_) if is_narrow => Cap {
+            per_file: DEFINITIONS_FIRST.per_file,
+            ..FIRST_LINES
+        },
+        Some(_) => DEFINITIONS_FIRST,
+    };
     let non_blank = lines.iter().filter(|l| !l.trim().is_empty()).count();
-    if total < MAX_SEARCH_LINES || total * 2 < non_blank {
+    if total < most.from || total * 2 < non_blank {
         return None;
     }
 
     // Which files get room, best first; ties go by path so the order is fixed.
     let mut order: Vec<usize> = (0..files.len()).filter(|f| matches[*f] > 0).collect();
-    order.sort_by_key(|f| (!relevant(files[*f]), std::cmp::Reverse(matches[*f]), files[*f]));
+    order.sort_by_cached_key(|f| {
+        let path = files[*f];
+        let last = asked.is_some() && ASIDE.is_match(path);
+        (
+            definitions[*f] == 0,
+            !relevant(path),
+            last,
+            std::cmp::Reverse(matches[*f]),
+            path,
+        )
+    });
     let mut rank = vec![usize::MAX; files.len()];
+    // Of each file, how many lines that define it stay, and how many others.
+    let mut left = vec![[0usize; 2]; files.len()];
     let mut take = vec![0usize; files.len()];
     let mut shown = 0usize;
+    for f in &order {
+        left[*f][0] = definitions[*f].min(FIRST_LINES.in_all - shown);
+        shown += left[*f][0];
+    }
     for (pos, f) in order.iter().enumerate() {
         rank[*f] = pos;
-        take[*f] = matches[*f].min(MAX_PER_FILE).min(MAX_SEARCH_LINES - shown);
-        shown += take[*f];
+        left[*f][1] = (matches[*f] - definitions[*f])
+            .min(most.per_file)
+            .min(most.in_all.saturating_sub(shown));
+        shown += left[*f][1];
+    }
+    // The room that is left goes to the same files, a line to each in turn.
+    let mut more = asked.is_some();
+    while more {
+        more = false;
+        for f in &order {
+            if shown < most.in_all && left[*f][1] < matches[*f] - definitions[*f] {
+                left[*f][1] += 1;
+                shown += 1;
+                more = true;
+            }
+        }
+    }
+    for f in &order {
+        take[*f] = left[*f].iter().sum();
     }
 
-    // Which lines stay. A file keeps its first matches; in the heading
-    // layout, the lines up to its last kept match and that match's context.
+    // Which lines stay: the first matches of a file. In the heading layout also
+    // the lines in front of a match that stays, and those right behind it.
     let mut keep = vec![false; lines.len()];
-    let mut seen = vec![0usize; files.len()];
     for i in 0..lines.len() {
         keep[i] = match role[i] {
             Role::Keep => true,
             Role::Flat(f) | Role::Line { file: f, matched: true } => {
-                seen[f] += 1;
-                seen[f] <= take[f]
+                let left = &mut left[f][usize::from(!is_definition[i])];
+                let stays = *left > 0;
+                *left -= usize::from(stays);
+                stays
             }
-            Role::Line {
-                file: f,
-                matched: false,
-            } => {
-                seen[f] < take[f]
-                    || (seen[f] == take[f]
-                        && take[f] > 0
-                        && keep[i - 1]
-                        && matches!(role[i - 1], Role::Line { file, .. } if file == f))
-            }
-            Role::Sep(f) => seen[f] < take[f],
-            // Decided below, once the group's lines are.
-            Role::Head(_) | Role::Tail(_) => false,
+            // Decided below, once the matches are.
+            _ => false,
         };
+    }
+    let mut next_stays = vec![false; files.len()];
+    for i in (0..lines.len()).rev() {
+        match role[i] {
+            Role::Flat(f) | Role::Line { file: f, matched: true } => next_stays[f] = keep[i],
+            Role::Line { file: f, .. } | Role::Sep(f) => keep[i] = next_stays[f],
+            _ => {}
+        }
+    }
+    // Nothing is separated from the heading.
+    let mut after_a_line = false;
+    for i in 0..lines.len() {
+        match role[i] {
+            Role::Head(_) => after_a_line = false,
+            Role::Line { file: f, .. } => {
+                keep[i] |=
+                    !role[i].is_match() && keep[i - 1] && matches!(role[i - 1], Role::Line { file, .. } if file == f);
+                after_a_line |= keep[i];
+            }
+            Role::Sep(_) => keep[i] &= after_a_line,
+            _ => {}
+        }
     }
     // A heading and its closing blank line stay when a line of the group does.
     for i in 0..lines.len() {
@@ -586,7 +800,7 @@ fn cap(text: &str, relevant: &dyn Fn(&str) -> bool, numbered_only: bool) -> Opti
         closing.push_str(&not_shown(&skipped, &files, &matches));
         closing.push('.');
     }
-    Some((out, closing))
+    Some((out, closing, order.len()))
 }
 
 // ---------------------------------------------------------------------------
@@ -622,7 +836,7 @@ pub enum CheckDecision {
 
 /// How an output that was cut down can be had whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Again {
+pub(crate) enum Again {
     /// Its command is known: the same one again, with nothing changed in between, is sent whole.
     Same,
     /// It is not: it is in a script, or the output is what came after the call had answered.
@@ -647,17 +861,35 @@ enum Again {
 /// that continues after the tool's result (`cargo run`, `pytest && script`)
 /// is always sent as it is.
 pub fn check_run(tool: &str, label: &str, text: &str, status: RunStatus) -> CheckDecision {
-    checked(tool, label, text, status, Again::Same)
+    checked(tool, label, text, status, Again::Same, false, false)
 }
 
-/// [`check_run`] for an output whose command is not known.
-pub fn check_unknown(text: &str, status: RunStatus) -> CheckDecision {
-    checked("", "", text, status, Again::Raw)
+/// [`check_run`] for an output whose tool no command names. `shows_files`: what
+/// printed it also prints files (`sed -n 1,90p a.py; pytest`). That was asked for, and
+/// a test's source or a saved log looks like a run itself: when the result has no room
+/// for all that no parser read, the output is no check. `odd_ones`: see [`with_odd_ones`].
+pub(crate) fn check_content(
+    text: &str,
+    status: RunStatus,
+    again: Again,
+    shows_files: bool,
+    odd_ones: bool,
+) -> CheckDecision {
+    checked("", "", text, status, again, shows_files, odd_ones)
 }
 
-fn checked(tool: &str, label: &str, text: &str, status: RunStatus, again: Again) -> CheckDecision {
-    let (result, warnings) = match check_parts(tool, text, status) {
-        Ok(parts) => parts,
+fn checked(
+    tool: &str,
+    label: &str,
+    text: &str,
+    status: RunStatus,
+    again: Again,
+    shows_files: bool,
+    odd_ones: bool,
+) -> CheckDecision {
+    let (result, warnings) = match reduced(tool, text, status, shows_files) {
+        Ok(read) if odd_ones => (with_odd_ones(&read), read.warnings),
+        Ok(read) => (read.with_others(), read.warnings),
         Err(decision) => return decision,
     };
     let label = match (label, tool) {
@@ -691,6 +923,39 @@ fn checked(tool: &str, label: &str, text: &str, status: RunStatus, again: Again)
 /// decides itself whether it is worth sending. `Err` when the output is not a
 /// run Argus recognises, or one that is sent as it is.
 pub fn check_parts(tool: &str, text: &str, status: RunStatus) -> Result<(String, usize), CheckDecision> {
+    let read = reduced(tool, text, status, false)?;
+    let result = match tool {
+        "" => with_odd_ones(&read),
+        _ => read.with_others(),
+    };
+    Ok((result, read.warnings))
+}
+
+/// What the parsers read of an output that no command names a tool for, and what else was
+/// printed; also those of the lines left out that failed or are unlike all the others. A
+/// script can run `tsc` and then a merge with a conflict, which no parser reads.
+pub fn with_odd_ones(read: &argus_filter::ProxyFiltered) -> String {
+    let shown = read.with_others();
+    if !read.leaves_out() {
+        return shown;
+    }
+    let lines: Vec<&str> = read.others.iter().map(|line| line.trim_end()).collect();
+    let odd = long::odd_ones(&lines, &shown);
+    if odd.is_empty() {
+        return shown;
+    }
+    // In front of the heading of the others.
+    let ends = shown[read.text.len()..].starts_with('\n');
+    let (of_tools, others) = shown.split_at(read.text.len() + usize::from(ends));
+    format!("{of_tools}also printed, unlike the rest:\n{odd}{others}")
+}
+
+fn reduced(
+    tool: &str,
+    text: &str,
+    status: RunStatus,
+    shows_files: bool,
+) -> Result<argus_filter::ProxyFiltered, CheckDecision> {
     let opts = argus_filter::FilterOptions {
         passed: None,
         keep_warnings: true,
@@ -698,7 +963,7 @@ pub fn check_parts(tool: &str, text: &str, status: RunStatus) -> Result<(String,
     };
     let filtered = argus_filter::filter_for_proxy(tool, text, &opts);
     let failed = !filtered.failures.is_empty();
-    if !filtered.recognised && !failed {
+    if !filtered.recognised && !failed || shows_files && filtered.leaves_out() {
         return Err(CheckDecision::NotACheck);
     }
     // Lines that look like errors were left out: a run that passed may have had them.
@@ -717,7 +982,7 @@ pub fn check_parts(tool: &str, text: &str, status: RunStatus) -> Result<(String,
     if !failed && (!exit_ok || status.masked || !filtered.closed || status.running || filtered.unparsed > 0) {
         return Err(CheckDecision::AsIs);
     }
-    Ok((filtered.with_others(), filtered.warnings))
+    Ok(filtered)
 }
 
 /// [`check_run`] for a finished run of `tool` whose exit code is not known:
@@ -1069,6 +1334,263 @@ mod tests {
             out.matches("left out").count(),
             1,
             "the nested function is inside the method that was shortened"
+        );
+    }
+
+    /// What is made of a search of which it is not known what it looked for.
+    fn cap_search(text: &str, relevant: &dyn Fn(&str) -> bool) -> Option<String> {
+        super::cap_search(text, relevant, None)
+    }
+
+    /// What is made of the output of `rg -n <pattern>`.
+    fn capped(text: &str, pattern: &str, relevant: &dyn Fn(&str) -> bool) -> String {
+        let asked = looked_for(text, &args(pattern)).expect("the lines have the pattern");
+        super::cap_search(text, relevant, Some(&asked)).expect("it is capped")
+    }
+
+    const DEFINITION: &str = "src/orders/store.py:90:    async def create_order(self, payload, request_id=None):\n";
+
+    /// 20 modules and a test use a function, and so does the file that defines it.
+    fn uses_and_the_definition() -> String {
+        let uses = |file: &str, n: usize| -> String { (0..n).map(|l| flat(file, l * 7 + 3)).collect() };
+        let modules: String = (0..20).map(|f| uses(&module(f), 10)).collect();
+        uses("tests/test_orders.py", 30) + &modules + &uses("src/orders/store.py", 4) + DEFINITION
+    }
+
+    #[test]
+    fn what_defines_the_thing_looked_for_comes_first_and_tests_last() {
+        let text = uses_and_the_definition();
+        let task = |path: &str| path == "src/module_17/handlers.py";
+        let out = capped(&text, "create_order", &task);
+        let first: String = [3, 10, 17].iter().map(|l| flat("src/orders/store.py", *l)).collect();
+        let more = "src/orders/store.py: (+1 more matching lines in this file)\n";
+        assert!(
+            out.starts_with(&format!("{first}{DEFINITION}{more}src/module_17/handlers.py:3:")),
+            "{out}"
+        );
+        assert!(
+            out.contains("src/module_17/handlers.py: (+7 more matching lines in this file)\n"),
+            "{out}"
+        );
+        assert!(!out.contains("tests/test_orders.py:"), "{out}");
+        assert!(
+            out.contains("argus: 25 of 235 matching lines shown, from 8 of 22 files. Not shown: src/module_14/handlers.py (10), "),
+            "{out}"
+        );
+        assert!(
+            out.contains(", tests/test_orders.py (30). Narrow the pattern"),
+            "named last: {out}"
+        );
+        // Without the pattern the file with the fewest matches is only named.
+        let unknown = cap_search(&text, &task).unwrap();
+        assert!(
+            unknown.contains("tests/test_orders.py:3:") && !unknown.contains(DEFINITION),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn a_line_that_defines_it_is_not_left_out_for_one_that_does_not() {
+        let text: String = (0..80)
+            .map(|f| {
+                let file = format!("src/part_{f:02}.rs");
+                let uses: String = (0..12)
+                    .map(|l| format!("{file}:{l}:        let part = Part::new(store, limit, {l});\n"))
+                    .collect();
+                format!("{uses}{file}:40:    pub fn new(store: Store, limit: usize, at: usize) -> Self {{\n")
+            })
+            .collect();
+        let out = capped(&text, "new", &|_| false);
+        let shown = |what: &str| out.lines().filter(|line| line.contains(what)).count();
+        assert_eq!((shown("pub fn new("), shown("Part::new(")), (60, 0), "{out}");
+        assert!(
+            out.contains("argus: 60 of 1040 matching lines shown, from 60 of 80 files."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_definition_in_the_heading_layout_keeps_what_is_around_it() {
+        let rest: String = (41..60).map(|l| format!("{l}:create_order(payload, {l})\n")).collect();
+        let group = format!("3:create_order(a)\n4:create_order(b)\n5:create_order(c)\n6:create_order(d)\n--\n20-class Store:\n21:    def create_order(self):\n22-        pass\n--\n40-# the rest\n{rest}");
+        let text: String = (0..12).map(|f| format!("src/m{f:02}.py\n{group}\n")).collect();
+        let out = capped(&text, "create_order", &|_| false);
+        assert!(
+            out.starts_with("src/m00.py\n3:create_order(a)\n4:create_order(b)\n5:create_order(c)\n--\n20-class Store:\n21:    def create_order(self):\n22-        pass\nsrc/m00.py: (+20 more matching lines in this file)\n\nsrc/m01.py\n"),
+            "{out}"
+        );
+        // 12 definitions, and 13 others in the first files.
+        assert!(
+            out.contains("argus: 25 of 288 matching lines shown, from 12 of 12 files."),
+            "{out}"
+        );
+        assert!(
+            out.contains("\nsrc/m11.py\n20-class Store:\n21:    def create_order(self):\n22-        pass\nsrc/m11.py: (+23 more matching lines in this file)\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_line_that_defines_a_name_is_told_from_one_that_uses_it() {
+        let is_definition = |pattern: &str, line: &str| defines(line, &Regex::new(pattern).unwrap());
+        for (pattern, line) in [
+            ("create_order", "def create_order(payload):"),
+            ("create_order", "    async def create_order(self):"),
+            ("create_order", "pub(crate) fn create_order(a: u8) -> Order {"),
+            ("fn create_order", "    pub async unsafe fn create_order() {"),
+            (r"create_\w+", "  def self.create_order(payload)"),
+            (
+                "CreateOrder",
+                "func (s *Store) CreateOrder(ctx context.Context) error {",
+            ),
+            ("createOrder", "export default async function createOrder(req) {"),
+            ("createOrder", "export const createOrder = async (req) => {"),
+            ("createOrder", "  createOrder(req: Request): Promise<Order> {"),
+            (
+                "createOrder",
+                "    public static Map<String, Order> createOrder(Request request) {",
+            ),
+            ("create_order", "static struct order *create_order(struct shop *shop)"),
+            ("create_order", "create_order() {"),
+            ("Order", "export abstract class Order extends Base {"),
+            ("Order", "data class Order(val id: Int)"),
+            ("orders", "CREATE TABLE IF NOT EXISTS shop.orders ("),
+            ("orders?", "create table \"orders\" ("),
+            ("MAX_ORDERS", "MAX_ORDERS = 25"),
+            ("MAX_ORDERS", "#define MAX_ORDERS 25"),
+            ("MAX_ORDERS", "pub const MAX_ORDERS: usize = 25;"),
+            ("max_orders", "    pub max_orders: usize,"),
+        ] {
+            assert!(is_definition(pattern, line), "{line}");
+        }
+        for (pattern, line) in [
+            ("create_order", "    result = create_order(payload)"),
+            ("create_order", "return create_order(payload)"),
+            ("create_order", "from orders import create_order"),
+            ("create_order", "# create_order is called twice"),
+            // The name of something else has it in it.
+            ("create_order", "def test_create_order():"),
+            ("create", "def create_order(payload):"),
+            ("createOrder", "const order = await createOrder(req);"),
+            ("createOrder", "createOrder(req).then((order) => {"),
+            ("createOrder", "  if (createOrder(req)) {"),
+            ("order", "    const order = orders[0];"),
+            ("order", "order => order.id"),
+        ] {
+            assert!(!is_definition(pattern, line), "{line}");
+        }
+    }
+
+    #[test]
+    fn tests_fixtures_and_what_tools_write_are_told_by_their_path() {
+        for path in [
+            "tests/orders.rs",
+            "app/src/test/java/shop/OrderFlow.java",
+            "web/__tests__/orders.tsx",
+            "src/orders/tests.rs",
+            "src/orders_test.go",
+            "src/orders.spec.ts",
+            "test_orders.py",
+            "src/OrderStoreTests.cs",
+            "db/fixtures/orders.json",
+            "web/dist/app.min.js",
+            "gen/orders.pb.go",
+            "Cargo.lock",
+        ] {
+            assert!(ASIDE.is_match(path), "{path}");
+        }
+        for path in [
+            "src/orders.rs",
+            "src/latest.py",
+            "src/attestation/orders.go",
+            "src/contests.rs",
+            "app/testing.py",
+            "src/lockfile.rs",
+        ] {
+            assert!(!ASIDE.is_match(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn what_was_looked_for_is_known_only_when_the_lines_have_it() {
+        let text: String = (0..60).map(|f| flat(&module(f), 3)).collect();
+        let known = |pattern: &str| looked_for(&text, &args(pattern)).is_some();
+        assert!(known("create_order") && known("create_order|cancel_order"));
+        // As `grep` reads them.
+        assert!(known("create_order(payload") && known(r"cancel_order(\|create_order("));
+        assert!(known(r"\(create\|cancel\)_order(payload,\ request") && !known(r"\(create\|cancel_order"));
+        assert_eq!(
+            from_basic(r"a\|b(c)\(d\)\+ e+ \. \\| f\"),
+            r"a|b\(c\)(d)+ e\+ \. \\\| f\\"
+        );
+        // The lines of `-v` and of `-r`, a pattern that Rust does not read, and none.
+        assert!(!known("cancel_order") && !known("(?<=x)create") && !known(""));
+        assert!(looked_for(&text, &SearchArgs::default()).is_none());
+        assert!(looked_for("", &args("create_order")).is_none());
+    }
+
+    #[test]
+    fn the_columns_of_a_search_are_not_taken_for_its_text() {
+        let text = uses_and_the_definition();
+        let columns: String = text
+            .lines()
+            .map(|line| line.replacen(":    ", ":5:    ", 1) + "\n")
+            .collect();
+        let out = capped(&columns, "create_order", &|_| false);
+        assert!(
+            out.contains("src/orders/store.py:90:5:    async def create_order("),
+            "{out}"
+        );
+    }
+
+    /// A conversation's later requests begin with the same bytes, also after an
+    /// update of Argus: these may never change (see [`cap_search`]).
+    #[test]
+    fn a_capped_search_is_the_same_in_every_version() {
+        let text = uses_and_the_definition();
+        let hash = |out: &str| blake3::hash(out.as_bytes()).to_hex()[..10].to_string();
+        let task = |path: &str| path == "src/module_3/handlers.py";
+        let sent = [
+            hash(&cap_search(&text, &task).unwrap()),
+            hash(&cap_numbered_search(&text, &task).unwrap()),
+            hash(&capped(&text, "create_order", &task)),
+        ];
+        assert_eq!(sent, ["b61a1e8ed4", "f529a9b08c", "f9a78f7029"]);
+    }
+
+    #[test]
+    fn a_search_in_few_files_has_the_whole_room_for_them() {
+        let uses = |file: &str, n: usize| -> String { (0..n).map(|l| flat(file, l * 7 + 3)).collect() };
+        let asked = looked_for(&uses("a.py", 3), &args("create_order")).unwrap();
+        let cap = |text: &str| super::cap_search(text, &|_| false, Some(&asked));
+        // Narrowed down to one file: up to 60 lines are all there.
+        assert_eq!(cap(&uses("a.py", 60)), None);
+        let out = cap(&uses("a.py", 200)).unwrap();
+        assert_eq!(
+            out.lines()
+                .filter(|l| l.starts_with("a.py:") && l.contains("create_order("))
+                .count(),
+            60
+        );
+        assert!(
+            out.ends_with("a.py: (+140 more matching lines in this file)\nargus: 60 of 200 matching lines shown, from 1 of 1 files. Narrow the pattern to see the rest, or run the same search again before changing anything to see it whole.\n"),
+            "{out}"
+        );
+        // Two share the room, and what one does not need the other has.
+        let shown = |out: &str, file: &str| {
+            out.lines()
+                .filter(|l| l.starts_with(file) && l.contains("create_order("))
+                .count()
+        };
+        let out = cap(&(uses("a.py", 100) + &uses("b.py", 90))).unwrap();
+        assert_eq!((shown(&out, "a.py"), shown(&out, "b.py")), (30, 30));
+        let out = cap(&(uses("a.py", 180) + &uses("b.py", 5))).unwrap();
+        assert_eq!((shown(&out, "a.py"), shown(&out, "b.py")), (55, 5));
+        // Of more files 25 lines are shown, and none of the room is left over.
+        let out = cap(&(uses("a.py", 40) + &uses("b.py", 40) + &uses("c.py", 2))).unwrap();
+        assert_eq!(
+            (shown(&out, "a.py"), shown(&out, "b.py"), shown(&out, "c.py")),
+            (12, 11, 2)
         );
     }
 
@@ -1585,7 +2107,7 @@ mod tests {
                 "Running the same command again before changing anything prints it whole.\n",
             ),
             (
-                check_unknown(&raw, RunStatus::default()),
+                check_content(&raw, RunStatus::default(), Again::Raw, false, true),
                 "Running it again with ARGUS_RAW=1 in front of the command prints it whole.\n",
             ),
         ] {
@@ -1594,6 +2116,52 @@ mod tests {
             };
             let closing = format!("argus: output of the command reduced to its result. {again}");
             assert!(out.ends_with(&closing), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_result_shows_a_failure_of_another_kind_too() {
+        let types = |n: usize| {
+            format!("src/app.ts({n},9): error TS2322: Type 'Shelf{n}' is not assignable to type 'number'.\n")
+        };
+        let run = |read: usize, other: &str| -> String {
+            let step = |n: usize| format!("[{n}/900] Packing panel_{n}.bin from {} parts\n", n % 17 + 2);
+            let (first, then) = ((1..400).map(step), (400..901).map(step));
+            let read = (1..=read).map(types);
+            let head = ["Packing 900 panels for release 4\n".to_string()];
+            let all = head.into_iter().chain(first).chain(read);
+            all.chain([other.to_string()]).chain(then).collect()
+        };
+        let unread = "CONFLICT (content): Merge conflict in src/refund.py\n";
+        for read in [1, 40] {
+            let text = run(read, unread);
+            for status in [exited(1), RunStatus::default()] {
+                let (result, _) = check_parts("", &text, status).unwrap();
+                let odd = format!(
+                    "\nalso printed, unlike the rest:\nPacking 900 panels for release 4\n{unread}also printed:\n[... "
+                );
+                assert!(result.contains(&odd), "{result}");
+                assert!((1..=read).all(|n| result.contains(&format!("'Shelf{n}'"))), "{result}");
+            }
+        }
+        // Many of them have as much room as in a long output.
+        let steps = (0..40).map(|n| format!("migration {n:04} did not run\n"));
+        let (result, _) = check_parts("", &run(1, &steps.collect::<String>()), exited(1)).unwrap();
+        let shown = result.matches(" did not run\n").count();
+        assert!((10..40).contains(&shown), "{shown}");
+        // One that is shown anyway is not told twice.
+        let missing = "cp: label.png: No such file or directory\n";
+        let (result, _) = check_parts("", &run(1, missing), exited(1)).unwrap();
+        assert_eq!(result.matches(missing).count(), 1, "{result}");
+        // The output of a tool that is known stays as it is, and what was decided before.
+        let text = run(1, unread);
+        let (result, _) = check_parts("tsc", &text, exited(1)).unwrap();
+        assert!(!result.contains(unread), "{result}");
+        for odd_ones in [true, false] {
+            let CheckDecision::Shorter(result) = check_content(&text, exited(1), Again::Raw, false, odd_ones) else {
+                panic!("a run")
+            };
+            assert_eq!(result.contains(unread), odd_ones, "{result}");
         }
     }
 

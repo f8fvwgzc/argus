@@ -5,11 +5,11 @@ coding agent and the model. It builds a graph of your code and gives
 the model the code that matters for your request:
 
 ```
-Codex (desktop app or CLI)  ──►  argus on 127.0.0.1:8787  ──►  OpenAI
-                                  │
-                                  ├─ code graph of your repositories (LadybugDB)
-                                  ├─ long-term project memory
-                                  └─ page with tokens per session
+Codex (Argus's chats, CLI, app)  ──►  argus on 127.0.0.1:8787  ──►  OpenAI
+                                       │
+                                       ├─ code graph of your repositories (LadybugDB)
+                                       ├─ long-term project memory
+                                       └─ page with tokens per session
 ```
 
 - The model stays what you chose, and so does the reasoning level unless you switch on
@@ -19,10 +19,10 @@ Codex (desktop app or CLI)  ──►  argus on 127.0.0.1:8787  ──►  OpenA
 - Argus, its graph and its memory run on your machine: one Rust binary, one embedded
   database. What a model needs for its work goes to the provider you chose: your request or
   issue, the conversation, code, and facts from the memory.
-- **Argus.app** (new in 0.1.0, optional): a native macOS menu-bar app with the page's
-  numbers, every Codex project on the Mac (sessions, worktrees, branches), running sessions
-  as they work, an issue board per project that plans and works with Codex or Claude, a code
-  review agent, and start, stop, connect and update buttons. See
+- **Argus.app** (optional): a native macOS menu-bar app with chats to develop with Codex, the
+  page's numbers, every Codex project on the Mac (sessions, worktrees, branches), running
+  sessions as they work, an issue board per project that plans and works with Codex or Claude,
+  a code review agent, and start, stop, connect and update buttons. See
   [docs/DESKTOP.md](docs/DESKTOP.md).
 
 **Install on a Mac** (Apple silicon, macOS 13.3 or later): download the `.dmg` of the
@@ -31,7 +31,7 @@ Applications, open it and follow "Set up Argus". Nothing else is needed, neither
 Rust: [section 2](#2-install-on-macos). Product page: <https://f8fvwgzc.github.io/>.
 
 **Renamed in 0.1.0.** Argus was called lge (token-reasoner, the Local Graph Intelligence
-Engine) before. The old names keep working until at least 0.5.0: the `lge` command (a link
+Engine) before. The old names still work and will until at least 0.7.0: the `lge` command (a link
 to `argus` that prints a one-line notice), the `LGE_*` environment variables, the
 `/lge/api/` page API, a repository's `.lge` folder and `lge.toml`. The daemon's data
 folder `~/.lge` moves to `~/.argus` the first time `argus serve` (or `argus migrate`) starts
@@ -45,7 +45,21 @@ off and on, and a share of conversations can be held out: they go out without Ar
 outputs, packs and notes. "Does Argus save?" on the page says what your own conversations prove
 so far, with the range the answer may lie in, or that they do not prove anything yet.
 
-What 0.4.0 adds (every version is in [CHANGELOG.md](CHANGELOG.md)):
+What 0.5.0 adds (every version is in [CHANGELOG.md](CHANGELOG.md)):
+
+- **Chats with Codex in Argus.app.** Give Codex work, see its commands and its edits, say yes or no
+  when it asks, send a message into work under way, stop it, go on another day, then commit, push
+  and open a pull request with a click. The Codex CLI works underneath, with your login; Codex's own app is
+  not needed for it. [What it does and what it does not](docs/DESKTOP.md#chat).
+- **Codex summarizes a long conversation sooner.** Argus has it compact at 150,000 tokens, with no
+  line in Codex's config. A limit that you set there still wins. [How](#long-sessions).
+- **Long outputs that no rule knows** are cut once, before Codex reads them the first time: the
+  start and the end stay and, as far as there is room, what failed and what is unlike the rest. The
+  whole text waits in a file.
+- **What thinking costs**: its tokens, its share of the output and of the cost, and whether what Argus
+  adds makes it more or less. [What to expect](#thinking-tokens).
+
+What 0.4.0 added:
 
 - **Shorter command output, like RTK.** `argus codex wrap on` has Argus run the commands Codex asks
   for and hand it a short version: the tests that failed, one line per commit, a list by folder. The
@@ -197,7 +211,9 @@ Requirements: macOS 13.3 or later on Apple silicon.
    - **Connect your AI** opens the settings of the AI providers: your own Codex or Claude with the
      sign-in they have, or the OpenAI or Anthropic API with your key. Add a model and press **Make
      default** on the one that should do the work.
-4. Write the first issue: open the Board (⌘4), choose a project, press **+** in Todo, type a title,
+4. Start the first chat: ⌘N, choose a project, type what Codex should do and send it. The Codex
+   command-line tool has to be installed and signed in for that.
+5. Or write an issue: open the Board (⌘5), choose a project, press **+** in Todo, type a title,
    Enter, and click the card. Ask about it, let the model make a plan, then press **Start work**.
 
 [docs/DESKTOP.md](docs/DESKTOP.md#1-install) has the same steps in more detail.
@@ -285,8 +301,15 @@ Add one line at the top of `~/.codex/config.toml`, before any `[section]`:
 openai_base_url = "http://127.0.0.1:8787/v1"
 ```
 
-The desktop app and the CLI both read this file, and both your ChatGPT login and an API
-key keep working. Remove the line to stop. Optional, the graph tools for the agent:
+The chats in Argus.app, the CLI and Codex's own app all read this file, and both your ChatGPT
+login and an API key keep working. Remove the line to stop.
+
+Newer versions of Codex (seen in 0.180.0) let an automatic reviewer answer approval questions by
+default, but only when Codex talks to OpenAI directly. Through Argus, Codex asks you. To have the
+reviewer here too, choose `/permissions` and then "Approve for me"; Codex keeps that as
+`approvals_reviewer = "auto_review"` in `config.toml`. Argus never writes that setting.
+
+Optional, the graph tools for the agent:
 
 ```bash
 codex mcp add local_graph --url http://127.0.0.1:8787/mcp
@@ -296,7 +319,8 @@ codex mcp add local_graph --url http://127.0.0.1:8787/mcp
 no effect when `config.toml` chooses another provider (`model_provider = "..."`, also in the
 `[profiles.<name>]` that `profile = "<name>"` picks), or when your company sets Codex up for you:
 files in `/etc/codex` (`managed_config.toml`, `requirements.toml`) or managed preferences for
-`com.openai.codex` from its device management. Those win over your own file. `argus codex
+`com.openai.codex` from its device management. Those win over your own file, and a list of the
+model providers that Codex may use is enough for that. `argus codex
 status` reads them (it never changes them) and says so in plain words, for example "Codex uses
 the provider 'acme-gateway' set by your company (/etc/codex/requirements.toml), so its requests
 do not go through Argus." Then `argus codex connect` refuses and writes nothing, the install
@@ -412,7 +436,7 @@ Tools the agent gets over MCP:
 | `analyze_change_impact` | What a change to a symbol or file affects: code, tests, APIs, services |
 | `trace_execution_flow` | The call path from or to a symbol or endpoint, across services and queues |
 | `find_dependencies` | The direct edges of a symbol, file, service, endpoint, table or queue |
-| `get_relevant_source` | The exact source of symbols or a line range, never sent twice in one session |
+| `get_relevant_source` | The exact source of symbols or a line range |
 | `get_file_outline` | A file's symbols with line ranges and signatures, without the whole file |
 | `search_symbols` | Symbols whose name matches a word or part of a name, with file and lines |
 | `get_architecture_context` | Services and what connects them |
@@ -432,11 +456,11 @@ The cards at the top count two ways, and say so: sessions, input and output cove
 stored session; "Removed from tool output" and "Graph context added" cover the
 conversations live in this daemon since it started, each change counted once (the cards
 "Kept out of requests" and "Added to requests" give the stored totals, on every request that
-carried them). "Shortened before Codex" appears once `argus codex wrap on` has shortened
+carried them and whose usage is known). "Shortened before Codex" appears once `argus codex wrap on` has shortened
 something: how many outputs, and what they lost, over every stored session. The page shows, per session: requests and input tokens per request, input tokens, the
 share that was cached, output and reasoning tokens, what Argus removed from tool output,
-what graph context it added, and the tokens not sent over every request net of Argus's own
-packs. Codex's background requests (the approval reviewer, reviews, task titles and
+what graph context it added, and the tokens not sent, over every request whose usage is known,
+net of Argus's own packs. Codex's background requests (the approval reviewer, reviews, task titles and
 recaps, memory) are tagged, get no pack and are counted by label with their input
 tokens; sessions of an `argus ab` run are tagged with their arm and kept out of the cards.
 A session recorded before v0.0.2 shows "–" for its requests. Under the table, a line
@@ -448,15 +472,18 @@ re-send a very large input on every request, with when each last ran. Below that
   its recovery rate and whether it is healthy or was demoted (with a Re-enable button),
   and the skeleton counts by language and file size;
 - **Does Argus save?**: the setting "Share held out", the answer in one sentence,
-  and the numbers behind it: cost per message you type and per request, requests per message
-  and tool output per request, with Argus and held out, each difference with its 95%
+  and the numbers behind it: cost per message you type and per request, requests per message,
+  tool output per request and thinking per message, with Argus and held out, each difference with its 95%
   interval. Below it, what the tokens Argus removed and added (the templates for your requests
   included) come to when they are only calculated. How to read it: "Does Argus save?" in
   [docs/PROXY.md](docs/PROXY.md);
-- **Tests**: two ideas that may save more, a small map after a compaction and a line that
-  asks Codex to read several things in one step. Neither is sent to the model unless you
-  choose Test or On; Test gives the idea to half of the cases, by a coin, and compares the
-  halves. Both need "Add graph context" on, and say so when it is off;
+- **Tests**: ideas that may save more: a small map after a compaction, a line against thinking that
+  leads nowhere, and a line that asks Codex to read several things in one step. Test gives an idea
+  to half of the cases, by a coin, and compares the halves; Off sends nothing, On sends it always. The
+  first two are on Test as installed. All need "Add graph context" on, and the two lines also "Rewrite
+  each request you type"; the page says so when one is off;
+- **Thinking**: its tokens, their share of the output and of the cost, and the tokens per message
+  you type;
 - **Prompt cache**: cache breaks caused by Argus (a bug), breaks caused by Codex changing its
   own history, what changed at each break (a compaction, an image, an edited message, ...)
   and how much input was not read from the cache then, and cold restarts after an idle gap;
@@ -468,11 +495,26 @@ re-send a very large input on every request, with when each last ran. Below that
 - **Before and after**: "Import past Codex sessions" reads the token counts of your earlier
   sessions from `~/.codex` (no conversation text), leaving out Codex's background threads.
 
-**Long sessions.** Every request re-sends the whole conversation, so a long session costs
-its input again on every request. The page names the sessions (background ones and
-`argus ab` runs aside) with at least 50 requests and more than 150,000 input tokens per
-request on average, the latest first, with when each last ran. What to do about it is
-your choice; Argus only reports it and never edits Codex's configuration.
+### Long sessions
+
+Every request sends the whole conversation again, so a long session pays for its input again and
+again. Codex answers that with a compaction: it writes a summary, goes on from there, and reads
+again what it still needs. When it does so is a trade: too late and every request is large, too soon and it
+reads the same files over and over.
+
+**Argus sets the point**: 150,000 tokens, unless you choose another one or "Leave it to Codex"
+(`compact_limit`). It puts the number into the list of models that Codex asks for through Argus.
+Nothing is written into Codex's config, and a `model_auto_compact_token_limit` of your own there wins. A change
+reaches a running Codex within about five minutes and counts from your next message. Codex asks for this list only with a
+ChatGPT login; with an API key it knows only the models built into it. The limit then holds in Argus's own chats and
+on its Board, and anywhere else only when you write it into Codex's config yourself. The same goes for a model that is
+not in Codex's list, such as one you wrote into its config; Settings then says so. Never more than 90% of the model's
+window: that is Codex's own rule, and where it compacts without a limit. It is 244,800 tokens of a window of 272,000,
+and 450,000 of the 500,000 that GPT-6.2 Sol, GPT-6.1 Sol and GPT-6.1 Terra have in newer versions of Codex.
+
+150,000 is worked out from prices and from how often sessions had to read things again, not
+measured as a saving. The page names the sessions (background ones and `argus ab` runs aside) with
+at least 50 requests and more than 150,000 input tokens per request on average, the latest first.
 `argus usage compact-whatif [--days 30] [--limits 100000,120000,150000,200000] [--session <id>] [--json] [--explain]`,
 and the collapsed "What if Codex compacted sooner?" block on the page, replay the sessions of
 `~/.codex` with at least 50 requests and more than 60,000 input tokens each on average at other
@@ -480,17 +522,7 @@ limits, and count what each session had to read again after its compactions: an 
 measured saving (see docs/PROXY.md).
 `argus usage trim-whatif [--days 30] [--session <id>] [--json]` replays the same sessions as if Argus
 stubbed old, bulky tool outputs once the input passed a threshold: also an estimate, nothing is trimmed.
-Two options:
-
-- Start a new session per task.
-- Lower Codex's compaction threshold: `model_auto_compact_token_limit = <tokens>` in
-  `~/.codex/config.toml`. Codex compacts a conversation when its context reaches this
-  limit (unset, the model's own limit), at most 90% of the model's context window, so a
-  lower value compacts sooner and keeps later requests smaller. The trade-off: after a
-  compaction Codex works from its summary and the messages it kept, not the whole
-  history, so it may have to read files again; each compaction is one more model request
-  over the whole history; and the compacted history is new to the provider's cache.
-  Remove the line to go back to Codex's default.
+A new session for a new task makes each request smaller as well.
 
 Under each folder the page also warns about folders that searches would wade through:
 build output, dependencies, logs or archives that `.gitignore` does not exclude (such as
@@ -649,13 +681,18 @@ and your most active Codex projects; the main window has every tab of the page, 
   graph of its branches with Codex's commits marked, and a review of a worktree's work
   against the default branch, file by file.
 
-Two more work with your projects:
+Three more work with your projects:
 
+- **Chat** (⌘2): develop with Codex. A chat works in the project's folder or in a git worktree of its
+  own. You see its commands, each edit with its diff and the plan; Codex asks before it does what you
+  did not allow, and nothing counts as a yes by accident: it takes a click, or the number of an
+  answer while its card has the focus. The Codex CLI does the work, with its own
+  sign-in and settings, so the same chat goes on in a terminal (`codex resume`) and the other way round.
 - **Board**: contexts and issues in columns. Discuss an issue with Codex, Claude or a model over
   an API, let it write a plan, and let Codex or Claude work in a git worktree of that issue.
   It stays one conversation when you change the model: every model gets the same brief from the
-  graph and the memory, and what it did is remembered for the next one. Argus never commits,
-  merges or pushes.
+  graph and the memory, and what it did is remembered for the next one. Argus commits, pushes
+  and opens a pull request only when you click it, and never merges.
 - **Code review**: one agent, part of Argus, that reviews a pull request, two branches, two
   commits or a worktree through the code graph, across repositories, and answers questions
   about it. It needs your own OpenAI or Anthropic API key, and posts to GitHub only when you
@@ -672,7 +709,7 @@ for start, stop, connect and update; quitting it leaves the proxy running. Insta
 a release's `.dmg`, which also brings the `argus` command, or with
 `scripts/install-macos.sh --desktop` ([section 2](#2-install-on-macos)).
 Guide: [docs/DESKTOP.md](docs/DESKTOP.md). The Projects data is also served to any client:
-`GET /argus/api/projects`, `projects/<id>`, `…/commits`, `…/review`,
+`GET /argus/api/projects`, `projects/<id>`, `…/commits`, `…/review`, `…/git`,
 `sessions/<id>/trace`, `live` and `usage/series` (contracts in
 [desktop/DESIGN.md](desktop/DESIGN.md), section 4).
 
@@ -783,22 +820,23 @@ each is awaited once at the top level and printed once with its own `text()` cal
 exec results the script prints as JSON lines. The script itself is never changed. Anything
 it cannot read with certainty is judged by its content or left alone.
 
-### Why reasoning tokens drop too
+### Thinking tokens
 
-With `router_apply` off, the model and its reasoning level do not change, but the model reasons again on every
-turn, over everything in front of it. Argus lowers that in four ways:
+A model that reasons writes tokens you do not see, and they are billed as output. With `router_apply` off, Argus
+changes neither the model nor its level, so it does not make the model think less by itself. What
+it can do, and what is only hoped for:
 
-- **Fewer turns.** Every search or file read the context replaces is one round of
-  reasoning that never happens.
-- **Conclusions, not raw material.** What a change affects, who calls it and which tests
-  cover it are computed by the graph and stated first, so the model does not derive them.
-- **No re-checking.** Edges resolved from the source are marked as such; the model is
-  told that only the edges marked inferred or unresolved need checking.
-- **No re-deciding.** Decisions and conventions stored in earlier sessions come with the
-  context instead of being worked out again.
+- **It shows them**: per session, as a share of the output, and as a share of the cost. In a long coding
+  session most of the cost is the conversation that every request sends again; thinking is often the smaller part.
+- **It aims at fewer requests.** Each search or file read that the graph's context spares is one round
+  of thinking less. Whether that happens in your work is measured, not promised: "Does Argus
+  save?" compares thinking per message you type, with Argus and held out.
+- **It tests a line against thinking that leads nowhere** (`focus_line`): half of the new conversations are told to go by
+  what the tools have shown, not to go over a settled question again, and to check again only what has changed
+  since. The page compares the halves. Nothing tells the model to be less careful, or to search less.
 
-How much this saves depends on the task; the page shows reasoning tokens per session next
-to your sessions from before Argus, so you can see it on your own work.
+Until your own numbers say otherwise, expect Argus to lower what goes in, not what the model thinks. The level is
+yours: a lower one saves thinking for certain, and may cost quality.
 
 ### What Argus does with each request
 
@@ -807,8 +845,9 @@ Argus reads the request Codex sends, changes only what it understands, and forwa
 | In the conversation | What Argus sends instead | Rule, default |
 |---|---|---|
 | Output of a test, lint, type-check or build run | Every failure and every warning with its locations, or one line when it certainly passed | `check`, on. Formats it recognises: pytest, jest, vitest, cargo (and nextest), tsc, eslint, ruff, flake8, mypy, pyright, go, golangci-lint, Maven, Gradle, gcc, clang |
-| A search with 60 or more matching lines that make up at least half of the output | The matches capped (6 per file, 60 in all), the files the task is about first, every other line kept in place, and a line naming every file left out | `search_cap`, on. `rg`, `grep`, `git grep`, `ag`, also inside Codex's code-mode scripts |
+| A search with 40 or more matching lines that make up at least half of the output | The lines that define what was searched for, then 3 more per file and 25 in all (60 when only one or two files have matches), tests last, every other line kept in place, and a line naming the files left out (up to about 1,000 tokens of names, then how many more) | `search_cap`, on. `rg`, `grep`, `git grep`, `ag`, also inside Codex's code-mode scripts |
 | The same large output a second time | One line naming the earlier run it repeats | `repeat_pointer`, on. While the first copy is still in the request |
+| 20 lines or more that an earlier output has already, such as the unchanged parts of a file read again after an edit | One line naming the place further up; what is new stays whole | `repeat_lines`, on. While the first copy is still in the request. Only for what commands and scripts print |
 | Escape codes, progress redraws, runs of identical lines | The text as a terminal shows it, each run once with its count | `inert`, on |
 | A long list of paths | Each folder written once (`dir/ a b c`); unfolding gives back every byte | `path_fold`, on |
 | JSON output | The same JSON without whitespace between its tokens | `json_minify`, on |
@@ -818,15 +857,18 @@ Argus reads the request Codex sends, changes only what it understands, and forwa
 | A lock file read whole | Its package list | `lockfile`, measured in shadow |
 | A request you typed | The request in the template for its kind (`~/.argus/prompts`). Slash commands, requests over 6,000 characters and the board's own instructions go out as typed; a short reply only loses its filler words | "Rewrite each request you type", on. Never for Codex's background requests |
 | A message you typed about the code | That, followed by the graph's context for it (600 tokens for a one-file question, up to 1,500 when the change spans files; the packs in one request share 3,000, and a later pack is at most 600 and only for a file nothing before it named) | "Add graph context", on. When it names a symbol or clearly matches one; never for Codex's background requests |
-| The summary of a compaction | That, followed by a map of the files Codex worked on before it: at most 10 files with the lines it read, who uses them, their tests and the last two check commands; at most 500 tokens, no file contents | `working_map`, measured only: the map is built and counted, not sent. Test sends it after half of the compactions |
+| The summary of a compaction | That, followed by a map of the work before it: first the files Codex changed, with the components, functions, types and tables it made or changed there and their lines, then the files it read, who uses them, their tests and the last two check commands; at most 500 tokens, no file contents | `working_map`, on Test: sent after half of the compactions, by a coin |
 | Your first message in a conversation | That, followed by a line of at most 80 tokens that asks Codex to read several things in one step | `batch_reads`, off. Test sends it in half of the new conversations |
+| Your first message in a conversation | That, followed by a line of at most 60 tokens against thinking that leads nowhere | `focus_line`, on Test: in half of the new conversations, by a coin |
+| An output of more than 4,000 tokens that no rule knows, from a script or a command | Its start, its end and, of what is between them, what failed and why, other errors, and lines unlike all the others, at most about 2,500 tokens; and a line that names a file with all of it. Code, documents, diffs, JSON, answers of MCP tools (the graph's too) and the output of a command that names a secret (token, password, …) stay whole | `long_output`, on. [Details](docs/PROXY.md) |
 | The output of an edit that added a table, a first look at a file of the database, or the first other output after an edit that wrote a function a second time | That, followed by a note of at most 220 tokens: the old tables closest to the new one, the names of all tables, or both places of the function. At most three in a conversation | `table_notes` and `duplicate_notes`, measured only: worked out and counted, not sent |
 | Anything else | Exactly the same bytes | Always |
 
-Never touched: the system prompt, tool definitions, reasoning, tool calls, patches, diffs,
-and any output Argus cannot classify with certainty. Every `argus:` line says what was left out
-and how to get it back, and running the same command again with nothing changed in between
-returns the output whole (so does `ARGUS_RAW=1 <command>`).
+Never touched: the system prompt, tool definitions, reasoning, tool calls and patches. Of a diff
+only lines that stand further up already are left out; of an output Argus cannot classify with
+certainty only those, and the middle of a very long one. Every `argus:` line says what was left out
+and where it is or how to get it back, and running the same command again with nothing changed in
+between returns the output whole (so does `ARGUS_RAW=1 <command>`).
 
 **Modes and measurement.** In `shadow` a rule runs and its would-be saving is counted, but
 the output is sent as it is; switch a rule to `on` on the page once its counts look right.
@@ -864,12 +906,14 @@ started before v0.0.5 it opens with the message you typed), the text of each not
 after a compaction can name up to two check commands that were run), and each request you typed as
 Argus sent it, so that a restart sends the same bytes. For the windows after a compaction it stores
 counts only. A copy of a conversation (a fork, a
-side chat) stores those of the history it shares. No tool output of these conversations is
-stored; the board and the review agent keep the start of each tool output in their own
-conversations. With `argus codex wrap on`, the whole output of each command that was shortened is
-kept in `/tmp/argus-<your user number>/`, readable only by you, for two days and at most 512 MB in
-all. `codex-sessions` in the data folder has the command rules each Codex session has had and the
-names of your shell's functions and aliases.
+side chat) stores those of the history it shares. Of tool outputs two kinds are kept: the whole
+text of each long output that the rule `long_output` cut and, with `argus codex wrap on`, the whole
+output of each command that was shortened. Both are files in `/tmp/argus-<your user number>/`,
+readable only by you, for two days and at most 512 MB in all. The board and the review agent keep
+the start of each tool output in their own conversations. `codex-sessions` in the data folder has the command rules each Codex session has had and the
+names of your shell's functions and aliases. A picture that you paste into a chat becomes a file in
+`~/Library/Caches/io.github.f8fvwgzc.argus/pictures`, because Codex reads pictures from files; when you
+paste another one, those older than 30 days go.
 Settings go to `daemon.json`, and `serve.log` gets one line per model request
 without any content.
 Request traces, the replay of past sessions and the fixed-prefix report stay in memory.
@@ -989,9 +1033,11 @@ each, and what was left out on purpose, is in `docs/PRIOR_ART.md`.
 |---|---|---|---|
 | Add graph context | `inject_context` | on | The evidence pack after a typed message about the code; never for Codex's background requests |
 | Apply the rules to tool output | `shorten_outputs` | on | The master switch of every rule below; off, new outputs get no rule, not even in shadow |
-| Rules | `rules` | `check`, `search_cap`, `repeat_pointer`, `inert`, `path_fold`, `json_minify` on; `skeleton`, `line_clip`, `noise`, `lockfile` shadow; `rerun_delta`, `read_delta` measured only | The mode of each rule: off, shadow or on |
+| Rules | `rules` | `check`, `search_cap`, `repeat_pointer`, `inert`, `path_fold`, `json_minify`, `long_output`, `repeat_lines` on; `skeleton`, `line_clip`, `noise`, `lockfile` shadow; `rerun_delta`, `read_delta` measured only | The mode of each rule: off, shadow or on |
 | Share held out | `holdout_share` | 0 | The share of new conversations (0 to 1) that go out without Argus's shortened outputs, packs and notes, for comparison. The templates for your requests are used in both groups, or in neither with `enhance_prompts` off; what `argus wrap` shortens is short in both |
-| Map after a compaction | `working_map` | shadow | `off`; `shadow` counts what Codex looks up again after a compaction and sends nothing; `trial` sends a small map of the files it worked on after half of the compactions, by a coin; `on` after every one. Needs "Add graph context" on |
+| Codex compacts at | `compact_limit` | 150,000 | The length, in tokens, at which Codex goes on from a summary of the conversation: 0, or 100,000 to 2,000,000. Argus puts it into the list of models that Codex reads through it; Codex's own `model_auto_compact_token_limit` wins. 0 leaves it to Codex. More under [Long sessions](#long-sessions) |
+| Map after a compaction | `working_map` | trial | `off`; `shadow` counts what Codex looks up again after a compaction and sends nothing; `trial` sends a small map of what it made and read after half of the compactions, by a coin; `on` after every one. Needs "Add graph context" on |
+| Focus line | `focus_line` | trial | One short line after your first message: go by what the tools have shown, and do not go over a settled question again. `off`; `trial` sends it in half of the new conversations, by a coin; `on` in every new one. Needs "Add graph context" and the prompt enhancer on |
 | Rewrite each request you type with the prompt templates | `enhance_prompts` | on | Each new message you type loses its filler words and goes into the template of its kind before it is sent. Off, what you type is sent as you typed it. Messages already sent keep their text, so the cache is not broken. `argus ab` sets it for its two arms and puts yours back at the end |
 | Read several things in one step | `batch_reads` | off | `off`; `trial` sends one line that asks for it in half of the new conversations, by a coin; `on` in every new one. Not in a conversation whose `AGENTS.md` asks for it already (`argus init --batch`). Needs "Add graph context" and the prompt enhancer on |
 | Where the time goes | `profile_notes` | shadow | What a recorded profile of the folder says to a message about speed. `off`; `shadow` works it out, counts it and sends nothing; `trial` sends it to half of these messages, by a coin; `on` to every one. Needs "Add graph context" on and a profile (`argus profile import`) |
@@ -1028,15 +1074,18 @@ output_per_mtok = 0.0
 
 ```bash
 ~/argus/scripts/install-macos.sh --uninstall           # keeps ~/.argus
-~/argus/scripts/install-macos.sh --uninstall --purge   # also deletes ~/.argus (and ~/.lge)
+~/argus/scripts/install-macos.sh --uninstall --purge   # also deletes ~/.argus (and ~/.lge), see below
 ```
 
 This stops Argus, removes the start-at-login entry, removes the Argus line and the
 `local_graph` tool from `~/.codex/config.toml` and Argus's hook from `~/.codex/hooks.json`, and
 deletes `~/.local/bin/argus` and the `lge` link beside it. When `hooks.json` cannot be changed, the
 script says so; without Argus the hook does nothing. An address that Argus replaced (`--force`, for
-example a company gateway) is put back where it was. `--purge` also deletes the kept command outputs
-(`/tmp/argus-<your user number>`), which otherwise go when `/tmp` is cleaned. The programs from before
+example a company gateway) is put back where it was. `--purge` deletes what Argus kept: `~/.argus`
+with the graphs, the usage log, the issues, the reviews and the worktrees that Argus made for chats
+and issues, the kept command outputs (`/tmp/argus-<your user number>`) and the pictures you pasted
+into chats. When one of those worktrees has changes that are not committed, or commits on no branch,
+the worktrees stay and the script names it. The programs from before
 (`argus.prev` and `lge.prev` in `~/.local/bin`) stay, to go back to. lge cannot read the graphs that
 Argus made: `scripts/install-macos.sh --help` has the steps back to lge. Your config from before Argus stays at
 `~/.codex/config.toml.before-argus` (or `config.toml.before-lge`, from an install before
@@ -1133,7 +1182,9 @@ Not covered yet:
 - **Savings are not measured yet.** The page shows real counts per session; judge from
   your own numbers, or measure with `argus ab` and the holdout arm. The terse-replies skill
   is unmeasured until `argus ab --variant terse` measures it; the batch line until
-  `--variant batch` or the page's test does; the map after a compaction until its test does.
+  `--variant batch` or the page's test does; the map after a compaction and the focus line
+  until their tests do. That 150,000 tokens is a good length to compact at is a calculation
+  (`argus usage compact-whatif` does it for your own sessions), not a measurement.
   What "Does Argus save?" cannot tell you: whether the work was as good. The code-mode
   layouts for several commands and JSON exec lines are built from Codex's source, not from
   a real capture, and so is how Codex's background requests, its compacted history and a
@@ -1141,6 +1192,10 @@ Not covered yet:
   titles and memory may change wording. Both Headroom and RTK report that shrinking tool
   output by 90% saves far less than 90% of the whole cost, because most of a request is
   the conversation itself.
+- **Chats with Codex** use Codex's app server, which OpenAI still calls experimental. They were
+  tested with Codex 0.160.0 and a stand-in for the model; a newer Codex can change something
+  there before Argus knows it. Codex in the terminal works through Argus either way. What the
+  Codex desktop app has and Argus does not is listed in [docs/DESKTOP.md](docs/DESKTOP.md#chat).
 - **Shorter command output** was tested with Codex 0.160.0: with its app server, which the Codex
   desktop app also uses, and a stand-in for the model. The desktop app's own page for trusting
   hooks was not. It runs on macOS and Linux.
@@ -1170,8 +1225,9 @@ Not covered yet:
 | argus-profile | Recorded profiles (flame graphs): reads the common formats, ties frames to symbols, writes the short text for an agent (no database) |
 | argus-mcp | MCP server |
 | argus-proxy | The daemon: proxy, rules, page, folder API, MCP over HTTP, replay of past sessions |
-| argus-projects | The Projects API: Codex sessions, worktrees, branches, traces and reviews per project (read-only; no database) |
+| argus-projects | The Projects API: Codex sessions, worktrees, branches, traces and reviews per project, and commit, push and pull request on a click (no database) |
 | argus-providers | The AI providers (Codex, Claude, OpenAI API, Anthropic API): settings, keys, state, models, and which one does a piece of work |
+| argus-chat | The chats with Codex: one `codex app-server` for all of them, their messages, questions and answers (no database) |
 | argus-board | The issue board: issues, contexts, the conversation of an issue, and the runs (Codex, Claude or an API) that discuss, plan and do it |
 | argus-agent | The code review agent: its loop, prompt, read-only tools, checks of its findings, memory and GitHub access |
 | argus-bench | Benchmark runner, `argus ab`, and the AGENTS.md texts `argus init` writes |

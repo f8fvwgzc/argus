@@ -5,7 +5,7 @@
 use crate::model::State;
 use crate::{key_variable, Cli, ProviderId};
 use argus_core::process::{output, Output};
-use argus_core::programs::{clean_env, path_for};
+use argus_core::terminal::{self, start_in};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,8 +42,10 @@ pub(crate) fn ask(id: ProviderId, cli: &Cli, args: &[&str]) -> std::io::Result<O
 /// not for a run with the sign-in, so it must not count as one here.
 fn command(id: ProviderId, cli: &Cli, args: &[&str]) -> Command {
     let mut command = Command::new(&cli.program);
-    clean_env(&mut command);
-    command.args(args).env("PATH", path_for(&cli.program));
+    // Claude Code's sign-in could be another one there.
+    let terminal = (id == ProviderId::Codex).then(terminal::variables).flatten();
+    start_in(terminal.as_ref(), &mut command, &cli.program);
+    command.args(args);
     match &cli.key {
         Some((name, key)) => command.env(name, key.expose()),
         None => command.env_remove(key_variable(id)),
@@ -117,12 +119,14 @@ fn version_in(text: &str) -> Option<String> {
 }
 
 /// How somebody is signed in, `Some(None)` for nobody, `None` when it is not said.
+/// That somebody is, the exit code says: of a key Codex 0.160 writes "Logged in using
+/// an API key", and 0.180 "API key configured".
 fn codex_sign_in(out: &Output) -> Option<Option<&'static str>> {
     let said = format!("{}{}", out.stdout, out.stderr);
     if said.contains("Not logged in") {
         return Some(None);
     }
-    (out.ok && said.contains("Logged in")).then(|| {
+    out.ok.then(|| {
         Some(if said.contains("ChatGPT") {
             "Signed in with ChatGPT"
         } else if said.contains("API key") {

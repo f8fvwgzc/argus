@@ -17,8 +17,8 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{
-    ActivationPolicy, App, AppContext as _, Bounds, Entity, Global, KeyBinding, Menu, MenuItem, Pixels, QuitMode,
-    TitlebarOptions, WeakEntity, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
+    ActivationPolicy, App, AppContext as _, Bounds, Entity, Global, KeyBinding, Menu, MenuItem, NoAction, Pixels,
+    QuitMode, TitlebarOptions, WeakEntity, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
     WindowingRequest, actions, point, px, size,
 };
 use gpui_component::{Root, TitleBar};
@@ -27,6 +27,7 @@ use crate::cli::DaemonAction;
 use crate::log::{self, info};
 use crate::state::{AppState, Connection, Rail, Section};
 use crate::tray::{Tray, TrayCommand};
+use crate::ui::chats::ChatData;
 use crate::ui::reviewer::ReviewData;
 use crate::ui::search::{self, SearchDown, SearchNextTab, SearchPreviousTab, SearchUp};
 use crate::ui::settings::SettingsView;
@@ -44,10 +45,12 @@ actions!(
         OpenSetup,
         Refresh,
         ShowOverview,
+        ShowChat,
         ShowProjects,
         ShowLive,
         ShowBoard,
         ShowReviews,
+        NewChat,
         ToggleSearch,
         ToggleSidebar,
         ToggleList,
@@ -62,6 +65,8 @@ struct Argus {
     state: Entity<AppState>,
     /// The reviews and the reviewer's settings, shown by both windows.
     reviews: Entity<ReviewData>,
+    /// The chats, shown by the main window and the menu-bar panel.
+    chats: Entity<ChatData>,
     main_window: Option<WindowHandle<Root>>,
     /// What the main window shows, for the menu's commands.
     shell: Option<WeakEntity<Shell>>,
@@ -80,6 +85,11 @@ impl Global for TrayGlobal {}
 /// The shared state entity.
 pub fn app_state(cx: &App) -> Entity<AppState> {
     cx.global::<Argus>().state.clone()
+}
+
+/// The shared chats.
+pub fn chats(cx: &App) -> Entity<ChatData> {
+    cx.global::<Argus>().chats.clone()
 }
 
 /// Opens the main window, or brings it to the front if it is open.
@@ -291,16 +301,26 @@ fn run_self_test(cx: &mut App) {
     .detach();
 }
 
+/// Return belongs to what has the focus in a dialog. The library takes it for the whole dialog: it would
+/// say yes to a question while "Cancel" has the focus, and close a form as if it had been sent.
+fn return_in_dialogs() -> KeyBinding {
+    KeyBinding::new("enter", NoAction, Some("Dialog"))
+}
+
 /// What every window needs: the components, the colours and the shared state. It opens nothing and asks
 /// nothing, so a page can also be drawn into a picture after it.
 pub fn install(cx: &mut App) -> (Entity<AppState>, Entity<ReviewData>) {
     gpui_component::init(cx);
+    // After the library's own keys: of two for the same place the later one counts.
+    cx.bind_keys([return_in_dialogs()]);
     let state = cx.new(AppState::new);
     theme::init(state.read(cx).prefs.appearance, cx);
     let reviews = cx.new(|cx| ReviewData::new(state.clone(), cx));
+    let chats = cx.new(|cx| ChatData::new(state.clone(), cx));
     cx.set_global(Argus {
         state: state.clone(),
         reviews: reviews.clone(),
+        chats,
         main_window: None,
         shell: None,
         settings_window: None,
@@ -337,10 +357,12 @@ pub fn run() {
             KeyBinding::new("cmd-r", Refresh, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-1", ShowOverview, None),
-            KeyBinding::new("cmd-2", ShowProjects, None),
-            KeyBinding::new("cmd-3", ShowLive, None),
-            KeyBinding::new("cmd-4", ShowBoard, None),
-            KeyBinding::new("cmd-5", ShowReviews, None),
+            KeyBinding::new("cmd-2", ShowChat, None),
+            KeyBinding::new("cmd-3", ShowProjects, None),
+            KeyBinding::new("cmd-4", ShowLive, None),
+            KeyBinding::new("cmd-5", ShowBoard, None),
+            KeyBinding::new("cmd-6", ShowReviews, None),
+            KeyBinding::new("cmd-n", NewChat, None),
             KeyBinding::new("cmd-k", ToggleSearch, None),
             KeyBinding::new("up", SearchUp, Some(search::KEY_CONTEXT)),
             KeyBinding::new("down", SearchDown, Some(search::KEY_CONTEXT)),
@@ -360,6 +382,11 @@ pub fn run() {
         cx.on_action(|_: &ToggleSearch, cx| toggle_search(cx));
         cx.on_action(|_: &Refresh, cx| app_state(cx).update(cx, |s, cx| s.refresh(cx)));
         cx.on_action(|_: &ShowOverview, cx| show(Rail::Overview, cx));
+        cx.on_action(|_: &ShowChat, cx| show(Rail::Chat, cx));
+        cx.on_action(|_: &NewChat, cx| {
+            app_state(cx).update(cx, |s, cx| s.new_chat(cx));
+            open_main_window(cx);
+        });
         cx.on_action(|_: &ShowProjects, cx| show(Rail::Projects, cx));
         cx.on_action(|_: &ShowLive, cx| show(Rail::Live, cx));
         cx.on_action(|_: &ShowBoard, cx| show(Rail::Board, cx));
@@ -395,9 +422,15 @@ pub fn run() {
                 disabled: false,
             },
             Menu {
+                name: "File".into(),
+                items: vec![MenuItem::action("New Chat", NewChat)],
+                disabled: false,
+            },
+            Menu {
                 name: "View".into(),
                 items: vec![
                     MenuItem::action("Overview", ShowOverview),
+                    MenuItem::action("Chat", ShowChat),
                     MenuItem::action("Projects", ShowProjects),
                     MenuItem::action("Live", ShowLive),
                     MenuItem::action("Board", ShowBoard),
@@ -474,4 +507,33 @@ pub fn run() {
             run_self_test(cx);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{KeyContext, Keymap, Keystroke};
+
+    use super::*;
+
+    #[test]
+    fn return_in_a_dialog_is_left_to_what_has_the_focus() {
+        // The library's keys, in its order: a field has its own Return, and passes it on.
+        let mut keys = Keymap::new(vec![
+            KeyBinding::new("escape", CloseWindow, Some("Dialog")),
+            KeyBinding::new("enter", Quit, Some("Dialog")),
+            KeyBinding::new("enter", Refresh, Some("Input")),
+        ]);
+        let does = |keys: &Keymap, key: &'static str, place: &[&str]| -> Vec<&'static str> {
+            let place: Vec<_> = place.iter().map(|p| KeyContext::parse(p).unwrap()).collect();
+            let (found, _) = keys.bindings_for_input(&[Keystroke::parse(key).unwrap()], &place);
+            found.iter().map(|binding| binding.action().name()).collect()
+        };
+        assert_eq!(does(&keys, "enter", &["Dialog"]), ["argus::Quit"]);
+
+        keys.add_bindings([return_in_dialogs()]);
+        assert!(does(&keys, "enter", &["Dialog"]).is_empty());
+        assert_eq!(does(&keys, "enter", &["Dialog", "Input"]), ["argus::Refresh"]);
+        assert_eq!(does(&keys, "escape", &["Dialog"]), ["argus::CloseWindow"]);
+        assert!(does(&keys, "enter", &[]).is_empty());
+    }
 }

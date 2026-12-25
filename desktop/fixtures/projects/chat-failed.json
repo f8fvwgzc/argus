@@ -1,0 +1,65 @@
+{
+ "now": 1797480000,
+ "rev": 5,
+ "epoch": "e1",
+ "older": false,
+ "questions": [],
+ "plan": [],
+ "items": [
+  {
+   "seq": 1,
+   "rev": 1,
+   "at": 1797474302000,
+   "kind": "user",
+   "text": "Replace moment with date-fns.",
+   "running": false
+  },
+  {
+   "seq": 2,
+   "rev": 2,
+   "at": 1797474304000,
+   "kind": "tool",
+   "text": "",
+   "running": false,
+   "tool": "shell",
+   "args": "rg -l moment src",
+   "output": "src/part0.ts\nsrc/part1.ts\nsrc/part2.ts\nsrc/part3.ts\nsrc/part4.ts\nsrc/part5.ts\nsrc/part6.ts\nsrc/part7.ts\nsrc/part8.ts\nsrc/part9.ts\nsrc/part10.ts\nsrc/part11.ts",
+   "ms": 40,
+   "ok": true
+  },
+  {
+   "seq": 3,
+   "rev": 3,
+   "at": 1797474306000,
+   "kind": "assistant",
+   "text": "Twelve files use it. I start with the small ones.",
+   "running": false
+  },
+  {
+   "seq": 4,
+   "rev": 4,
+   "at": 1797474308000,
+   "kind": "error",
+   "text": "The connection to OpenAI was lost and did not come back. Send your message again to go on.",
+   "running": false
+  },
+  {
+   "seq": 5,
+   "rev": 5,
+   "at": 1797474310000,
+   "kind": "run",
+   "text": "",
+   "running": false,
+   "provider": "Codex",
+   "label": "GPT-6.2 Sol · high",
+   "ms": 31000,
+   "ok": false,
+   "tokens": {
+    "input": 120000,
+    "cached": 90000,
+    "output": 1500,
+    "reasoning": 600
+   }
+  }
+ ]
+}

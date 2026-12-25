@@ -1,0 +1,383 @@
+{
+  "version": "0.5.0",
+  "uptime_seconds": 15996,
+  "listen": "127.0.0.1:8787",
+  "settings": {
+    "inject_context": true,
+    "shorten_outputs": true,
+    "shorten_reads": true,
+    "context_budget": 1200,
+    "pack_conversation_budget": 4000,
+    "auto_index": true,
+    "holdout_share": 0.1,
+    "router_apply": "off",
+    "ab_arm": "",
+    "working_map": "trial",
+    "batch_reads": "off",
+    "focus_line": "trial",
+    "compact_limit": 150000,
+    "enhance_prompts": true,
+    "profile_notes": "shadow",
+    "table_notes": "shadow",
+    "duplicate_notes": "shadow"
+  },
+  "annuity": {
+    "removed_tokens_sent": 941890,
+    "added_tokens_sent": 346340,
+    "net_tokens": 595550
+  },
+  "holdout": {
+    "proxy": {
+      "arm": "proxy",
+      "sessions": 212,
+      "medians": {
+        "input_tokens": 48211,
+        "cached_input_tokens": 39400,
+        "uncached_input_tokens": 8811,
+        "output_tokens": 1204,
+        "reasoning_tokens": 512,
+        "requests": 1,
+        "removed_tokens_sent": 0
+      }
+    },
+    "holdout": {
+      "arm": "proxy-holdout",
+      "sessions": 18,
+      "medians": {
+        "input_tokens": 51020,
+        "cached_input_tokens": 41200,
+        "uncached_input_tokens": 9820,
+        "output_tokens": 1180,
+        "reasoning_tokens": 498,
+        "requests": 1,
+        "removed_tokens_sent": 0
+      }
+    },
+    "differences": [],
+    "note": "not enough sessions",
+    "left_out": 3,
+    "left_out_note": "3 sessions without a stored request count left out",
+    "share": 0.1
+  },
+  "monitor": {
+    "raw_retries": 4,
+    "cold_restarts": 12,
+    "cold_tokens": 1204300,
+    "proxy_breaks": 0,
+    "client_breaks": 21,
+    "causes": [
+      {
+        "cause": "client: compaction",
+        "breaks": 11,
+        "uncached_tokens": 812400
+      },
+      {
+        "cause": "client: images removed from the history",
+        "breaks": 6,
+        "uncached_tokens": 240100
+      },
+      {
+        "cause": "client: edit of a message",
+        "breaks": 4,
+        "uncached_tokens": 98020
+      }
+    ],
+    "copies": {
+      "from_parent": {
+        "sessions": 34,
+        "input_tokens": 2310400,
+        "cached_input_tokens": 2148700
+      },
+      "no_parent": {
+        "sessions": 5,
+        "input_tokens": 410200,
+        "cached_input_tokens": 102000
+      }
+    }
+  },
+  "prefix": {
+    "proxy_breaks": 0,
+    "client_breaks": 21,
+    "conversations": [
+      {
+        "id": "s1",
+        "task": "Group the trace events by turn and add a retry budget to the client",
+        "proxy_breaks": 0,
+        "client_breaks": 9,
+        "cold_restarts": 4,
+        "causes": {
+          "client: compaction": {
+            "breaks": 7,
+            "uncached_tokens": 600000
+          },
+          "client: images removed from the history": {
+            "breaks": 2,
+            "uncached_tokens": 90000
+          }
+        }
+      },
+      {
+        "id": "s2",
+        "task": "Round prices up in the checkout",
+        "proxy_breaks": 0,
+        "client_breaks": 12,
+        "cold_restarts": 8,
+        "causes": {
+          "client: compaction": {
+            "breaks": 4,
+            "uncached_tokens": 212400
+          }
+        }
+      }
+    ]
+  },
+  "proof": {
+    "weights": {
+      "cached": 0.1,
+      "uncached": 1.0,
+      "output": 8.0
+    },
+    "window_days": 30,
+    "argus": {
+      "verdict": "saves",
+      "headline": "Argus saves 8.1% per message you type (between 3.0% and 13.0%).",
+      "detail": "214 conversations with Argus against 31 held out, placed by a coin and compared on the same model. Per request: 6.2% less (between 8.9% less and 3.2% less). Both groups get the templates for your requests, or neither does, and what argus wrap shortens is short in both: this does not show what the templates cost or what argus wrap saves. Left out: 18 recorded by an older version of Argus, 12 not placed by the coin, 4 partly in each group, 7 without a count of requests or tokens, 2 on a model without a conversation in the other group. 96 with fewer than 10 requests count in the cost per message, not in the numbers per request.",
+      "treated": {
+        "families": 214,
+        "requests": 12840,
+        "messages": 1190,
+        "typical": {
+          "cost_per_message": 88120.4,
+          "cost_per_request": 9012.8,
+          "output_tokens_per_request": 1180.2,
+          "requests_per_message": 9.78,
+          "reasoning_per_message": 4980.4
+        }
+      },
+      "control": {
+        "families": 31,
+        "requests": 1902,
+        "messages": 171,
+        "typical": {
+          "cost_per_message": 95890.2,
+          "cost_per_request": 9604.9,
+          "output_tokens_per_request": 1311.0,
+          "requests_per_message": 9.98,
+          "reasoning_per_message": 5310.7
+        }
+      },
+      "effects": [
+        {
+          "metric": "cost_per_message",
+          "percent": -8.1,
+          "low": -13.0,
+          "high": -3.0
+        },
+        {
+          "metric": "cost_per_request",
+          "percent": -6.17,
+          "low": -8.9,
+          "high": -3.2
+        },
+        {
+          "metric": "requests_per_message",
+          "percent": -2.0,
+          "low": -9.4,
+          "high": 6.1
+        },
+        {
+          "metric": "output_tokens_per_request",
+          "percent": -9.98,
+          "low": -15.0,
+          "high": -4.6
+        },
+        {
+          "metric": "reasoning_per_message",
+          "percent": -5.9,
+          "low": -14.8,
+          "high": 3.9
+        }
+      ],
+      "effects_other_weights": [
+        {
+          "metric": "cost_per_message",
+          "percent": -7.4,
+          "low": -12.1,
+          "high": -2.2
+        },
+        {
+          "metric": "cost_per_request",
+          "percent": -5.8,
+          "low": -8.4,
+          "high": -2.9
+        }
+      ],
+      "left_out": {
+        "short": 96,
+        "mixed": 4,
+        "not_random": 12,
+        "no_count": 7,
+        "old": 18,
+        "no_partner": 2,
+        "no_partner_at_share": 0
+      },
+      "needed": 190,
+      "needed_per_request": 120,
+      "detect_percent": 10
+    },
+    "batch_reads": {
+      "verdict": "off",
+      "headline": "Off: the test is not running.",
+      "detail": "In the test a coin gives the line to half of the new conversations, and the two halves are compared.",
+      "treated": {
+        "families": 0,
+        "requests": 0,
+        "messages": 0,
+        "typical": {}
+      },
+      "control": {
+        "families": 0,
+        "requests": 0,
+        "messages": 0,
+        "typical": {}
+      },
+      "effects": [],
+      "effects_other_weights": [],
+      "left_out": {
+        "short": 0,
+        "mixed": 0,
+        "not_random": 0,
+        "no_count": 0,
+        "old": 0,
+        "no_partner": 0,
+        "no_partner_at_share": 0
+      },
+      "needed": null,
+      "needed_per_request": null,
+      "detect_percent": 10
+    },
+    "working_map": {
+      "verdict": "not_enough",
+      "headline": "Not proven yet: 0 compactions with the map and 0 without it.",
+      "detail": "At least 10 of each are needed. None of the 9 compactions counted so far was in the test: they came before it, were in held-out conversations, or no map could be built. Over 9 compactions, Codex read known files again with 6.2 calls (9,140 tokens) and searched with 4.1 calls (3,021 tokens) in up to 20 requests after each. The map has about 310 tokens. The map names the file of 58% of the known files that Codex read again.",
+      "compactions": 9,
+      "per_compaction": {
+        "again_calls": 6.2,
+        "again_tokens": 9140.4,
+        "search_calls": 4.1,
+        "search_tokens": 3020.5
+      },
+      "map_tokens": 310.2,
+      "named_share": 0.58,
+      "trial": null
+    },
+    "calculated": {
+      "window_days": 30,
+      "cost": 18400000.0,
+      "removed_once": 412000,
+      "removed_later": 1904000,
+      "added_once": 96000,
+      "added_later": 1420000,
+      "prompts_once": 12000,
+      "prompts_later": 260000,
+      "prompts_counted": true,
+      "conversations": 288,
+      "prompts_missing": 18,
+      "prompts_note": "18 of 288 conversations do not count all templates for your requests yet, so the real saving is smaller.",
+      "net": 364400.0,
+      "share": 0.01942,
+      "share_of_all": 0.017634
+    },
+    "calculated_today": {
+      "window_days": 1,
+      "cost": 610000.0,
+      "removed_once": 9000,
+      "removed_later": 52000,
+      "added_once": 4000,
+      "added_later": 31000,
+      "prompts_once": 900,
+      "prompts_later": 6000,
+      "prompts_counted": true,
+      "conversations": 5,
+      "prompts_missing": 0,
+      "prompts_note": "",
+      "net": 7100.0,
+      "share": 0.011505,
+      "share_of_all": 0.011505
+    },
+    "focus_line": {
+      "verdict": "not_enough",
+      "headline": "Not proven yet: 23 of about 140 conversations.",
+      "detail": "12 conversations with the line and 11 without it; a comparison needs at least 10 of each on the same model. About 117 more are needed to see a 10% change in the cost per message.",
+      "treated": {
+        "families": 12,
+        "requests": 610,
+        "messages": 61,
+        "typical": {
+          "cost_per_message": 90110.0,
+          "reasoning_per_message": 4802.0
+        }
+      },
+      "control": {
+        "families": 11,
+        "requests": 588,
+        "messages": 55,
+        "typical": {
+          "cost_per_message": 91240.0,
+          "reasoning_per_message": 5120.0
+        }
+      },
+      "effects": [],
+      "effects_other_weights": [],
+      "left_out": {
+        "short": 0,
+        "mixed": 0,
+        "not_random": 0,
+        "no_count": 0,
+        "old": 0,
+        "no_partner": 0,
+        "no_partner_at_share": 0
+      },
+      "needed": 140,
+      "needed_per_request": null,
+      "detect_percent": 10
+    },
+    "thinking": {
+      "window_days": 30,
+      "tokens": 6180400,
+      "output_tokens": 19936800,
+      "share_of_output": 0.31,
+      "share_of_cost": 0.05,
+      "per_message": 5193.6,
+      "text": "In the last 30 days Codex used 6,180,400 tokens to think in your conversations, about 5,194 for each message you typed. That is about 31% of what it wrote and about 5% of the cost (calculated, at the price of output). Argus makes no clear difference to its thinking so far: per message between 14.8% less and 3.9% more, compared with conversations held out from Argus."
+    }
+  },
+  "compaction": {
+    "limit": 150000,
+    "state": "argus",
+    "text": "Codex compacts at 150,000 tokens, as set here.",
+    "config_limit": null,
+    "config_source": "",
+    "asked_at": 1766570000,
+    "models": [
+      {
+        "id": "gpt-6.2-sol",
+        "window": 500000,
+        "own": null,
+        "limit": 150000
+      }
+    ]
+  },
+  "profile_notes": {
+    "headline": "No message about speed yet.",
+    "detail": ""
+  },
+  "table_notes": {
+    "headline": "2 edits added a table; 1 would have got a text.",
+    "detail": "Looking took 1.4 ms on average."
+  },
+  "duplicate_notes": {
+    "headline": "No function like an old one yet.",
+    "detail": ""
+  }
+}

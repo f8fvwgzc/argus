@@ -114,13 +114,13 @@ nothing whatever the file says. The report says which note was used.
    held out of 0, indexing on first use off and the arm's name; what differs is `AGENTS.md`
    (see "Variants"). Every other setting
    stays as it is, `router_apply` included, so with it on both arms of `features` differ
-   in the effort too. So do the two tests of the page: with "Add graph context" off the off
-   arm gets neither the map after a compaction (`working_map`) nor the line that asks for
-   several reads in one step (`batch_reads`), and the on arm gets them as you set them. The same
+   in the effort too. So do the tests of the page: with "Add graph context" off the off
+   arm gets neither the map after a compaction (`working_map`) nor the focus line (`focus_line`) nor the
+   line that asks for several reads in one step (`batch_reads`), and the on arm gets them as you set them. The same
    holds for what a recorded profile says about speed (`profile_notes`) and for what the project has
    already (`table_notes`, `duplicate_notes`). For a
    run that measures Argus without them, set them to Measure and Off first. The sessions of a
-   run are not counted in "Does Argus save?" or in the two tests. `ab_arm` tags the sessions of the run: the daemon lists them, and
+   run are not counted in "Does Argus save?" or in the tests. `ab_arm` tags the sessions of the run: the daemon lists them, and
    keeps them out of its cards, its long-session note and the proxy's row of "Before and
    after"; a daemon that restarts forgets it. The arm's switches are saved like any setting, so
    when the run could not put yours back (see below), they stay as the arm set them, the
@@ -309,12 +309,13 @@ These help read a result; none of them changes the `verdict:` line.
   reasoning; it is never added twice.
 - **Billed-equivalent tokens**: uncached input x `IN` + cached input x `CACHED` + output
   x `OUT`, with `--weights IN,CACHED,OUT` (default `1,0.1,8`). The default weights are the
-  ratios of the list prices of current OpenAI models: a cached input token costs a tenth
-  of an uncached one, an output token eight times as much. Total tokens count a cached
+  ratios of the list prices of OpenAI's models before GPT-5.4: a cached input token costs a tenth
+  of an uncached one, an output token eight times as much. For GPT-6.1 and later pass
+  `--weights 1,0.05,5`; "Thinking" in `docs/PROXY.md` has the others. Total tokens count a cached
   token like any other, so a change that only moves tokens into or out of the cache, or
   trades input for output, reads differently here. Each task gets a `billed chg` column,
   and a second reading against the same -25% target and success rule is printed before
-  the verdict, labelled as not the verdict. Pass other weights for other prices.
+  the verdict, labelled as not the verdict.
 - **Bootstrap interval**: a 95% interval of the median change in total tokens, clustered
   by task: each of 2,000 resamples (fixed seed, so the same results give the same
   interval) draws the compared tasks with replacement, then, within each drawn task, each

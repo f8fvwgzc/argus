@@ -176,7 +176,7 @@ pub fn numbers(s: &Status) -> [Number; 5] {
         number(
             "Output per request",
             nn(each(known_output, requests)),
-            share(known_reasoning, known_output, "reasoning"),
+            share(known_reasoning, known_output, "thinking"),
         ),
     ]
 }
@@ -245,8 +245,8 @@ pub fn session_cells(x: &SessionRow) -> Vec<NumCell> {
         NumCell::new(nn(x.requests)).dim(x.mean_input_tokens.map(|mean| format!("{} input each", n(mean)))),
         NumCell::new(n(x.input_tokens)).dim(share(x.cached_input_tokens, x.input_tokens, "cached")),
         NumCell::new(n(x.output_tokens))
-            .dim(share(x.reasoning_tokens, x.output_tokens, "reasoning"))
-            .tip((x.reasoning_tokens != 0).then(|| counted(x.reasoning_tokens, "reasoning token"))),
+            .dim(share(x.reasoning_tokens, x.output_tokens, "thinking"))
+            .tip((x.reasoning_tokens != 0).then(|| counted(x.reasoning_tokens, "thinking token"))),
         NumCell::new(n(x.removed_tokens_sent))
             .dim((x.added_tokens_sent != 0).then(|| format!("{} added", n(x.added_tokens_sent)))),
         NumCell::new(n(x.net_tokens)).dim((x.net_tokens != 0).then(|| rate(Some(x.net_share)))),
@@ -309,8 +309,8 @@ pub fn mode_cells(m: &ModeTotals) -> Vec<NumCell> {
         NumCell::new(n(m.sessions)),
         NumCell::new(n(mean(m.input_tokens))).dim(share(m.cached_input_tokens, m.input_tokens, "cached")),
         NumCell::new(n(mean(m.output_tokens)))
-            .dim(share(m.reasoning_tokens, m.output_tokens, "reasoning"))
-            .tip((m.reasoning_tokens != 0).then(|| format!("{} per session", counted(reasoning, "reasoning token")))),
+            .dim(share(m.reasoning_tokens, m.output_tokens, "thinking"))
+            .tip((m.reasoning_tokens != 0).then(|| format!("{} per session", counted(reasoning, "thinking token")))),
     ]
 }
 
@@ -343,9 +343,9 @@ pub fn long_note(ls: &LongSessions) -> Option<(String, Vec<Range<usize>>)> {
     Some((text, names))
 }
 
-/// `#packs_line`, verbatim.
+/// `#packs_line`, with what an older daemon counted against the limit of packs.
 pub fn packs_line(pk: &Packs) -> String {
-    format!(
+    let line = format!(
         "Packs (sessions not held out): {} added, {} not added as already known, {} not added: no room left in the \
          conversation budget, {} not added: larger than a follow-up pack may be (600 tokens), {} retired after the \
          history was rewritten (compaction, edit, rollback). {} tokens of packs, notes and (in newer \
@@ -354,9 +354,7 @@ pub fn packs_line(pk: &Packs) -> String {
          added (from their ledger), never as already known, no room or too large. Held-out sessions would have \
          added {}. {} typed messages were first seen while their folder had no graph yet (no pack, for good; see \
          the last index time of each folder). {} typed messages with a strong starting point got no pack because \
-         their conversation was at its limit of 6 packs (retired ones count); a limit on live packs only would have \
-         let {} of them through (a measure: nothing was changed, and retired packs are counted since the daemon \
-         started only).",
+         their conversation was at its limit of 6 packs.",
         n(pk.added),
         n(pk.known),
         n(pk.over_budget),
@@ -369,7 +367,13 @@ pub fn packs_line(pk: &Packs) -> String {
         n(pk.holdout_would_add),
         n(pk.no_graph),
         n(pk.at_limit),
-        n(pk.at_limit_live_would_add),
+    );
+    if pk.at_limit_live_would_add == 0 {
+        return line;
+    }
+    format!(
+        "{line} At least {} of them only because packs that a compaction had taken away still counted.",
+        n(pk.at_limit_live_would_add)
     )
 }
 
@@ -545,11 +549,7 @@ pub fn whatif_text(w: &CompactWhatIf, sessions: &[SessionRow]) -> WhatIfText {
         .collect();
     WhatIfText::Blocks {
         blocks,
-        footer: format!(
-            "{} Set model_auto_compact_token_limit in ~/.codex/config.toml yourself if you decide to: Argus never \
-             writes that file.",
-            w.caveats.join(" ")
-        ),
+        footer: w.caveats.join(" "),
     }
 }
 
@@ -1313,7 +1313,7 @@ mod tests {
                 "Requests: 30 (15 per session)",
                 "Input per request: 20,000 (tokens on average)",
                 "Cached input: 82% (of 600,000 tokens)",
-                "Output per request: 100 (25% reasoning)",
+                "Output per request: 100 (25% thinking)",
             ],
             "without the background session, and without those before Argus"
         );
@@ -1327,7 +1327,7 @@ mod tests {
                 "Requests: 30 (in 2 of 3 sessions)",
                 "Input per request: 20,000 (tokens on average)",
                 "Cached input: 49% (of 1,000,000 tokens)",
-                "Output per request: 100 (25% reasoning)",
+                "Output per request: 100 (25% thinking)",
             ]
         );
         assert_eq!(
@@ -1374,12 +1374,12 @@ mod tests {
             [
                 "12|180,724 input each",
                 "2,168,692|81% cached",
-                "4,000|25% reasoning",
+                "4,000|25% thinking",
                 "1,500|2,000 added",
                 "-500|-12.3%",
             ]
         );
-        assert_eq!(tip(&cells[2]), Some("1,000 reasoning tokens"));
+        assert_eq!(tip(&cells[2]), Some("1,000 thinking tokens"));
 
         assert_eq!(session_subline(&SessionRow::default()), "");
         assert_eq!(
@@ -1462,14 +1462,14 @@ mod tests {
             reasoning_tokens: 4,
         };
         let cells = mode_cells(&m);
-        assert_eq!(words(&cells), ["4", "3|50% cached", "2|67% reasoning"]);
-        assert_eq!(tip(&cells[2]), Some("1 reasoning token per session"));
+        assert_eq!(words(&cells), ["4", "3|50% cached", "2|67% thinking"]);
+        assert_eq!(tip(&cells[2]), Some("1 thinking token per session"));
         let none = ModeTotals {
             mode: "history".into(),
             output_tokens: 3,
             ..Default::default()
         };
-        assert_eq!(words(&mode_cells(&none)), ["0", "0", "3|0% reasoning"]);
+        assert_eq!(words(&mode_cells(&none)), ["0", "0", "3|0% thinking"]);
         assert_eq!(mode_label("history"), ("Past sessions", "before Argus"));
         assert_eq!(mode_label("ab"), ("argus ab runs", "both arms"));
         assert_eq!(mode_label("other"), ("other", ""));
@@ -1554,8 +1554,19 @@ mod tests {
         });
         assert!(line.starts_with("Packs (sessions not held out): 1,234 added, 0 not added as already known,"));
         assert!(line.contains("sent over all requests since \u{2013}, every version;"));
-        assert!(line.ends_with("retired packs are counted since the daemon started only)."));
+        assert!(line.ends_with("their conversation was at its limit of 6 packs."));
         assert!(!line.contains("  "), "no doubled spaces from the line continuations");
+        // An older daemon counted the packs that a compaction took away.
+        let older = packs_line(&Packs {
+            at_limit: 1254,
+            at_limit_live_would_add: 1010,
+            ..Default::default()
+        });
+        assert!(older.ends_with(
+            "1,254 typed messages with a strong starting point got no pack because their conversation was at its \
+             limit of 6 packs. At least 1,010 of them only because packs that a compaction had taken away still \
+             counted."
+        ));
 
         assert_eq!(
             unread_line(&UnreadScripts::default()),
@@ -1697,11 +1708,7 @@ mod tests {
             blocks[0].error_line,
             "The model at the current limit is off by -3.3% from your measured totals."
         );
-        assert_eq!(
-            footer,
-            "An estimate. Read only. Set model_auto_compact_token_limit in ~/.codex/config.toml yourself if you \
-             decide to: Argus never writes that file."
-        );
+        assert_eq!(footer, "An estimate. Read only.");
         let stored = SessionRow {
             id: "0123456789abcdef".into(),
             task: "port [@ui](x)".into(),

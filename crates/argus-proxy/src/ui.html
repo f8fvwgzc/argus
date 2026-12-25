@@ -62,7 +62,8 @@
   .dbody { padding:12px 14px; overflow:auto; display:grid; gap:12px; }
   .drawer { position:fixed; top:0; right:0; height:100vh; width:min(620px, 100vw); background:var(--card); border-left:1px solid var(--line); box-shadow:var(--shadow); transform:translateX(100%); transition:transform .18s ease; display:flex; flex-direction:column; z-index:10; }
   .drawer.open { transform:none; }
-  .drawer .dbody { flex:1; }
+  /* The table of requests scrolls in itself: it must not push the numbers over it out of view. */
+  .drawer .dbody { flex:1; grid-template-columns:minmax(0,1fr); align-content:start; }
   .kv td:first-child { color:var(--dim); width:42%; }
   /* Layouts of the panels */
   #p_sessions { grid-template-rows:minmax(0,1fr) minmax(0,34%); }
@@ -163,8 +164,12 @@
           <div class="idea"><div class="dim" id="proof_note"></div><div id="proof_calculated"></div></div>
         </div>
         <div class="pane">
+          <h2>Thinking</h2>
+          <div class="idea" id="thinking"></div>
+        </div>
+        <div class="pane">
           <h2>Tests</h2>
-          <div class="note dim">Ideas that may help, all unproven. Nothing of them is sent to the model until you choose Test or On. Test gives the idea to half of the cases, by a coin. Held-out conversations never get it. All need "Add graph context" in Settings.</div>
+          <div class="note dim">Ideas that may help, all unproven. Test gives the idea to half of the cases, by a coin, and compares them with the other half. The map and the focus line start on Test; the others send nothing to the model until you choose Test or On. Held-out conversations never get any of them. All need "Add graph context" in Settings, and the two lines also "Rewrite each request you type".</div>
           <div class="wide">
             <div class="idea">
               <div class="row"><b>Map after a compaction</b>
@@ -174,7 +179,7 @@
                   <option value="trial">Test (half of the compactions)</option>
                   <option value="on">On (every compaction)</option>
                 </select></div>
-              <div class="dim">After Codex shortens a conversation, Argus adds a small map of the files it worked on: at most 500 tokens, no file contents.</div>
+              <div class="dim">After Codex shortens a conversation, Argus adds a small map: the files that were changed, the components, functions and tables made there, and the files read most. At most 500 tokens, no file contents.</div>
               <div><b id="map_head"></b> <span id="map_detail"></span></div>
               <table id="map_numbers"></table>
             </div>
@@ -188,6 +193,17 @@
               <div class="dim">A line of at most 80 tokens after your first message asks Codex to read several things in one step, not one after the other.</div>
               <div><b id="batch_head"></b> <span id="batch_detail"></span></div>
               <table id="batch_numbers"></table>
+            </div>
+            <div class="idea">
+              <div class="row"><b>Focus line</b>
+                <select id="focus_line">
+                  <option value="off">Off</option>
+                  <option value="trial">Test (half of the new conversations)</option>
+                  <option value="on">On (every new conversation)</option>
+                </select></div>
+              <div class="dim">A line of at most 60 tokens after your first message asks Codex to go by what its tools have shown, and not to go over a settled question again.</div>
+              <div><b id="focus_head"></b> <span id="focus_detail"></span></div>
+              <table id="focus_numbers"></table>
             </div>
             <div class="idea">
               <div class="row"><b>Where the time goes</b>
@@ -307,6 +323,8 @@
     <label class="switch"><input type="checkbox" id="s_auto"> Index a git repository the first time the agent works in it</label>
     <div class="row"><span>Tokens of graph context in one request at most (every pack is re-sent on every later request):</span>
       <input type="number" id="pack_conversation_budget" min="0" step="100"> <button id="pack_budget_save">Save</button></div>
+    <div class="row"><span>Codex compacts at</span> <select id="compact_limit"></select></div>
+    <div class="dim">At this length Codex goes on from a summary of the conversation. <span id="compaction"></span></div>
     <div class="row"><span>Lower the reasoning effort when the router recommends it:</span>
       <select id="router_apply">
         <option value="off">off (log the recommendation only)</option>
@@ -324,6 +342,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const n = v => (v || 0).toLocaleString();
+const times = v => `${n(v)} ${v === 1 ? 'time' : 'times'}`;
 // A count that may be unknown (null): '–', not 0.
 const nn = v => v == null ? '–' : n(v);
 const when = t => t ? new Date(t * 1000).toLocaleString() : '–';
@@ -366,7 +385,7 @@ function say(text, cls = 'dim') { const m = $('msg'); m.className = cls; m.textC
 function clean_task(s) { return String(s == null ? '' : s).replace(/\[([$@][^\]\n]+)\]\([^)\n]+\)/g, (m, label) => label); }
 
 // The Savings tab. Its verdicts (headline, detail) are sentences the daemon makes; here are only the numbers.
-const METRICS = [['cost_per_message', 'Cost per message'], ['cost_per_request', 'Cost per request'], ['requests_per_message', 'Requests per message'], ['output_tokens_per_request', 'Tool output per request']];
+const METRICS = [['cost_per_message', 'Cost per message'], ['cost_per_request', 'Cost per request'], ['requests_per_message', 'Requests per message'], ['output_tokens_per_request', 'Tool output per request'], ['reasoning_per_message', 'Thinking per message']];
 // A change in percent, with its sign.
 const signed = p => { if (p == null) return '–'; const t = p.toFixed(1); return t === '0.0' || t === '-0.0' ? '0.0%' : (p > 0 ? '+' : '') + t + '%'; };
 // The typical conversation of both groups and the difference; no row while nothing is known.
@@ -391,6 +410,7 @@ function map_rows(m) {
     if ((t.effects || []).length) rows.push(row('Difference (95% interval)', cell('find_calls', one), cell('find_tokens', all)));
     // What decides the verdict: the map pays for itself only when this is below 0.
     if ((t.effects || []).some(e => e.metric === 'net_tokens')) rows.push(row("The map's own tokens counted", '–', cell('net_tokens', all)));
+    if ((t.effects || []).some(e => e.metric === 'reasoning_tokens')) rows.push(row('Difference in thinking', '–', cell('reasoning_tokens', all)));
   }
   return rows;
 }
@@ -428,13 +448,13 @@ function render(s, seq) {
   $('cards').innerHTML = [
     ['Sessions', n(proxy.sessions), 'all stored; background and argus ab runs apart'],
     ['Input tokens', n(proxy.input_tokens), `cached ${pct(proxy.cached_input_tokens, proxy.input_tokens)}`],
-    ['Output tokens', n(proxy.output_tokens), `reasoning ${pct(proxy.reasoning_tokens, proxy.output_tokens)}`],
+    ['Output tokens', n(proxy.output_tokens), `${n(proxy.reasoning_tokens)} of them for thinking (${pct(proxy.reasoning_tokens, proxy.output_tokens)})`],
     ['Removed from tool output', n(removed), `${n(sv.outputs_shortened)} outputs, ${pct(removed, sv.tokens_before)} smaller; since the daemon started ${since}, each change counted once`],
     ...(wr.commands ? [['Shortened before Codex', n(wr.tokens_before - wr.tokens_after), `${n(wr.commands)} outputs, ${pct(wr.tokens_before - wr.tokens_after, wr.tokens_before)} smaller, by argus wrap; all stored sessions, each output counted once, at most as much of it as Codex would have shown; whole output opened ${n(wr.opened)} times`]] : []),
     ['Graph context added', n(sv.context_tokens), `${n(sv.contexts_added)} packs, and the briefs of board runs; since the daemon started ${since}, each counted once`],
-    ['Kept out of requests', n(an.removed_tokens_sent), 'all stored sessions, on every request that carried the change'],
+    ['Kept out of requests', n(an.removed_tokens_sent), 'all stored sessions, on every answered request that carried the change'],
     // 'Packs sent' until 0.1.0: newer records count the templates too.
-    ['Added to requests', n(an.added_tokens_sent), 'packs, notes, briefs and (in newer records) the templates for your requests; all stored sessions that were not held out, on every request that carried them'],
+    ['Added to requests', n(an.added_tokens_sent), 'packs, notes, briefs and (in newer records) the templates for your requests; all stored sessions that were not held out, on every answered request that carried them'],
   ].map(([k, v, d]) => `<div class="card" title="${esc(String(d || '').replace(/<[^>]*>/g, ''))}"><div class="dim">${k}</div><div class="big">${v}</div><div class="dim">${d}</div></div>`).join('');
 
   const origin = location.origin;
@@ -477,10 +497,10 @@ function render(s, seq) {
     `<tr class="click" data-p="${i}"><td class="n">${esc(when(p.at))}</td><td><span class="tag">${esc(p.kind)}</span></td><td class="clip" style="width:35%">${esc(p.original)}</td><td class="clip" style="width:45%">${esc((p.sent || '').replace(/\n+/g, ' · '))}</td></tr>`),
     s.settings.enhance_prompts === false ? 'No request rewritten since Argus started. Rewriting is off in Settings.' : 'No request rewritten since Argus started. Type one in Codex.');
   shownSessions = s.sessions;
-  $('sessions').innerHTML = '<tr><th>Task</th><th class="n">Requests</th><th class="n">Input / request</th><th class="n">Input</th><th class="n">Cached</th><th class="n">Output</th><th class="n">Reasoning</th><th class="n">Kept out (all requests)</th><th class="n">Added</th><th class="n">Net</th><th class="n">Net share</th></tr>' +
-    (s.sessions.length ? s.sessions.map((x, i) => `<tr class="click" data-i="${i}"><td>${x.background ? `<span class="tag">background: ${esc(x.background)}</span> ` : ''}${esc(clean_task(x.task) || '(no typed message)')}<div class="dim">${esc(x.model || '')}${x.repo ? ' · ' + esc(x.repo.split('/').pop()) : ''}${x.recommended_level ? ' · router: ' + esc(x.recommended_level) + (x.applied_level ? ' (applied)' : '') : ''}${x.mode === 'proxy-holdout' ? ' · held out' : ''}${x.ab_arm ? ' · Argus ab arm ' + esc(x.ab_arm) : ''}${packsOf(x)}</div></td>
+  $('sessions').innerHTML = '<tr><th>Task</th><th class="n">Requests</th><th class="n">Input / request</th><th class="n">Input</th><th class="n">Cached</th><th class="n">Output</th><th class="n">Thinking</th><th class="n">Kept out (all requests)</th><th class="n">Added</th><th class="n">Net</th><th class="n">Net share</th></tr>' +
+    (s.sessions.length ? s.sessions.map((x, i) => `<tr class="click" data-i="${i}"><td>${x.background ? `<span class="tag">background: ${esc(x.background)}</span> ` : ''}${esc(clean_task(x.task) || '(no typed message)')}<div class="dim">${esc(x.model || '')}${x.repo ? ' · ' + esc(x.repo.split('/').pop()) : ''}${x.recommended_level ? ' · router: ' + esc(x.recommended_level) + (x.applied_level ? ' (applied)' : '') : ''}${x.mode === 'proxy-holdout' ? ' · held out' : ''}${x.ab_arm ? ' · Argus ab arm ' + esc(x.ab_arm) : ''}${left_out(x.withheld_reasoning) ? ` · OpenAI left out earlier thinking ${times(left_out(x.withheld_reasoning))}` : ''}${packsOf(x)}</div></td>
       <td class="n">${nn(x.requests)}</td><td class="n">${nn(x.mean_input_tokens)}</td><td class="n">${n(x.input_tokens)}</td><td class="n">${pct(x.cached_input_tokens, x.input_tokens)}</td>
-      <td class="n">${n(x.output_tokens)}</td><td class="n">${n(x.reasoning_tokens)}</td>
+      <td class="n">${n(x.output_tokens)}</td><td class="n">${n(x.reasoning_tokens)}<div class="dim">${pct(x.reasoning_tokens, x.output_tokens)}</div></td>
       <td class="n">${n(x.removed_tokens_sent)}</td><td class="n">${n(x.added_tokens_sent)}</td><td class="n">${n(x.net_tokens)}</td><td class="n">${rate(x.net_share)}</td></tr>`).join('')
       : '<tr><td colspan="11" class="dim">No session has gone through the proxy yet.</td></tr>');
   // Sessions whose every request re-sends a large input (a report: Argus never edits Codex's configuration).
@@ -491,7 +511,7 @@ function render(s, seq) {
   // Never while it is open: once it ran and found nothing, the daemon says so here too.
   $('whatif_box').hidden = !longList.length && !s.whatif_available && !$('whatif_box').open;
   const pk = s.packs || {};
-  $('packs_line').textContent = `Packs (sessions not held out): ${n(pk.added)} added, ${n(pk.known)} not added as already known, ${n(pk.over_budget)} not added: no room left in the conversation budget, ${n(pk.too_large)} not added: larger than a follow-up pack may be (600 tokens), ${n(pk.retired)} retired after the history was rewritten (compaction, edit, rollback). ${n(pk.tokens_sent)} tokens of packs, notes and (in newer records) templates for your requests sent over all requests since ${esc(when(pk.since))}, every version; ${n(pk.tokens_sent_uncounted)} of them in sessions whose records count no pack (recorded before v0.0.2: their packs are not counted above), ${n(pk.tokens_sent_background)} in Codex's background sessions. Sessions recorded by v0.0.2 count their packs as added (from their ledger), never as already known, no room or too large. Held-out sessions would have added ${n(pk.holdout_would_add)}. ${n(pk.no_graph)} typed messages were first seen while their folder had no graph yet (no pack, for good; see the last index time of each folder). ${n(pk.at_limit)} typed messages with a strong starting point got no pack because their conversation was at its limit of 6 packs (retired ones count); a limit on live packs only would have let ${n(pk.at_limit_live_would_add)} of them through (a measure: nothing was changed, and retired packs are counted since the daemon started only).`;
+  $('packs_line').textContent = `Packs (sessions not held out): ${n(pk.added)} added, ${n(pk.known)} not added as already known, ${n(pk.over_budget)} not added: no room left in the conversation budget, ${n(pk.too_large)} not added: larger than a follow-up pack may be (600 tokens), ${n(pk.retired)} retired after the history was rewritten (compaction, edit, rollback). ${n(pk.tokens_sent)} tokens of packs, notes and (in newer records) templates for your requests sent over all requests since ${esc(when(pk.since))}, every version; ${n(pk.tokens_sent_uncounted)} of them in sessions whose records count no pack (recorded before v0.0.2: their packs are not counted above), ${n(pk.tokens_sent_background)} in Codex's background sessions. Sessions recorded by v0.0.2 count their packs as added (from their ledger), never as already known, no room or too large. Held-out sessions would have added ${n(pk.holdout_would_add)}. ${n(pk.no_graph)} typed messages were first seen while their folder had no graph yet (no pack, for good; see the last index time of each folder). ${n(pk.at_limit)} typed messages with a strong starting point got no pack because 6 packs stood in their conversation already${pk.at_limit_live_would_add ? `, ${n(pk.at_limit_live_would_add)} of them only because Argus before v0.5.0 also counted packs that a compaction had taken away` : ''}.`;
   const us = s.unread_scripts || {};
   $('unread_line').textContent = us.outputs || us.tool_output_tokens ? `Scripts Argus could not read: ${n(us.outputs)} outputs, ${n(us.tokens)} tokens (${us.share == null ? '–' : (us.share * 100).toFixed(1) + '% of tool output'}; outputs of 400 tokens or more, counted once each). These are scripts that loop over commands, compute the command or merge several prints: their output is judged by its content only. A count, nothing was changed. Run \`Argus usage discover --days 3\` to see the same share in Codex's own rollouts.` : 'Scripts Argus could not read: none counted yet (outputs of 400 tokens or more, counted once each; a count, nothing was changed).';
   const bgInput = b => {
@@ -535,9 +555,9 @@ function render(s, seq) {
     (s.cohorts || []).map(c => `<tr><td class="mono">${esc(c.cohort)}</td><td class="n">${n(c.reads)}</td><td class="n">${n(c.would_save_tokens)}</td><td class="n">${n(c.patched_within_5)}</td></tr>`),
     'No first read of an indexed file of 16 KB or more yet.');
 
-  const pf = s.proof || {}, pa = pf.argus || {}, pb = pf.batch_reads || {}, pm = pf.working_map || {}, w = pf.weights || {};
-  for (const id of ['holdout_share', 'working_map', 'batch_reads', 'profile_notes', 'table_notes', 'duplicate_notes']) if (document.activeElement !== $(id)) $(id).value = s.settings[id];
-  for (const [id, p] of [['proof', pa], ['map', pm], ['batch', pb], ['profile', s.profile_notes || {}], ['tables', s.table_notes || {}], ['same', s.duplicate_notes || {}]]) { $(id + '_head').textContent = p.headline || ''; $(id + '_detail').textContent = p.detail || ''; }
+  const pf = s.proof || {}, pa = pf.argus || {}, pb = pf.batch_reads || {}, pl = pf.focus_line || {}, pm = pf.working_map || {}, w = pf.weights || {};
+  for (const id of ['holdout_share', 'working_map', 'batch_reads', 'focus_line', 'profile_notes', 'table_notes', 'duplicate_notes']) if (document.activeElement !== $(id)) $(id).value = s.settings[id];
+  for (const [id, p] of [['proof', pa], ['map', pm], ['batch', pb], ['focus', pl], ['profile', s.profile_notes || {}], ['tables', s.table_notes || {}], ['same', s.duplicate_notes || {}]]) { $(id + '_head').textContent = p.headline || ''; $(id + '_detail').textContent = p.detail || ''; }
   const rowsA = proof_rows(pa);
   // With nobody held out, the daemon's detail says what the share is.
   $('proof_about').hidden = pa.verdict === 'off';
@@ -545,9 +565,11 @@ function render(s, seq) {
   const other = (pa.effects_other_weights || []).map(e => `${signed(e.percent)} per ${e.metric === 'cost_per_message' ? 'message' : 'request'}`).join(', ');
   $('proof_note').textContent = `Conversations started in the last ${n(pf.window_days)} days, each with its copies and sub-agents. Cost counts an input token from the cache as ${w.cached}, any other as ${w.uncached} and an output token as ${w.output}; it is not money.${other ? ` With other price weights: ${other}.` : ''}${rowsA.length ? ' Cost per request and tool output per request count only conversations with at least 10 requests.' : ''}${rowsA.length && !(pa.effects || []).length ? ' Without a difference these values prove nothing: there are too few conversations.' : ''}${(pa.effects || []).length ? ' The difference compares conversations on the same model, so it is not exactly that of the two values. An interval is meant for one look: if you look every day, it will exclude 0 by chance more often than 1 time in 20.' : ''}`;
   $('proof_calculated').textContent = calculated_line(pf.calculated, pf.window_days);
+  $('thinking').textContent = (pf.thinking || {}).text || '';
   const small = (id, head, rows) => { if (rows.length) table(id, head, rows, ''); else $(id).innerHTML = ''; };
   small('map_numbers', [`Per compaction (${n(pm.compactions)} seen)`, '#Calls', '#Tokens'], map_rows(pm));
   small('batch_numbers', proof_head(pb, 'With the line', 'Without it'), proof_rows(pb));
+  small('focus_numbers', proof_head(pl, 'With the line', 'Without it'), proof_rows(pl));
 
   const m = s.monitor || {};
   $('monitor').innerHTML = [
@@ -569,7 +591,7 @@ function render(s, seq) {
   const cp = m.copies || {};
   const copyRow = (label, c) => c && c.sessions ? [`<tr><td>${label}</td><td class="n">${n(c.sessions)}</td><td class="n">${n(c.input_tokens)}</td><td class="n">${pct(c.cached_input_tokens, c.input_tokens)}</td></tr>`] : [];
   table('copies', ['Sessions that started with a history, first request', '#Sessions', '#Input', '#Cached'],
-    copyRow('a copy, sent as its parent was', cp.from_parent).concat(copyRow('no parent in memory that Argus had changed', cp.no_parent)),
+    copyRow('a copy, sent as its parent was', cp.from_parent).concat(copyRow('no parent known that Argus had changed', cp.no_parent)),
     'No session started with a history since v0.0.21.');
   const top = c => Object.entries(c.causes || {}).sort((a, b) => b[1].breaks - a[1].breaks).slice(0, 3).map(([k, v]) => `${esc(k)} ${n(v.breaks)}`).join(' · ');
   const conv = ((s.prefix || {}).conversations || []).filter(c => c.proxy_breaks || c.client_breaks || c.cold_restarts);
@@ -586,10 +608,10 @@ function render(s, seq) {
     (fixed.groups || []).length ? 'Every tool in the definitions was called.' : 'No request seen since the daemon started.');
 
   const label = { history: 'Past sessions (before Argus)', proxy: 'Through the proxy', 'proxy-holdout': 'Held out (rules in shadow)', ab: 'argus ab runs (both arms)' };
-  $('modes').innerHTML = '<tr><th></th><th class="n">Sessions</th><th class="n">Input / session</th><th class="n">Cached</th><th class="n">Output / session</th><th class="n">Reasoning / session</th></tr>' +
+  $('modes').innerHTML = '<tr><th></th><th class="n">Sessions</th><th class="n">Input / session</th><th class="n">Cached</th><th class="n">Output / session</th><th class="n">Thinking / session</th></tr>' +
     (s.modes.length ? s.modes.map(m => `<tr><td>${esc(label[m.mode] || m.mode)}</td><td class="n">${n(m.sessions)}</td>
       <td class="n">${n(Math.round(m.input_tokens / Math.max(1, m.sessions)))}</td><td class="n">${pct(m.cached_input_tokens, m.input_tokens)}</td>
-      <td class="n">${n(Math.round(m.output_tokens / Math.max(1, m.sessions)))}</td><td class="n">${n(Math.round(m.reasoning_tokens / Math.max(1, m.sessions)))}</td></tr>`).join('')
+      <td class="n">${n(Math.round(m.output_tokens / Math.max(1, m.sessions)))}</td><td class="n">${n(Math.round(m.reasoning_tokens / Math.max(1, m.sessions)))} <span class="dim">${pct(m.reasoning_tokens, m.output_tokens)}</span></td></tr>`).join('')
       : '<tr><td colspan="6" class="dim">Nothing measured yet.</td></tr>');
 
   if (!settingsDirty) {
@@ -599,6 +621,14 @@ function render(s, seq) {
   if (document.activeElement !== $('pack_conversation_budget')) $('pack_conversation_budget').value = s.settings.pack_conversation_budget;
   if (document.activeElement !== $('prune_graphs_days')) $('prune_graphs_days').value = s.settings.prune_graphs_days || 0;
   if (document.activeElement !== $('router_apply')) $('router_apply').value = s.settings.router_apply || 'off';
+  if (document.activeElement !== $('compact_limit')) show_limit(s.settings.compact_limit);
+  $('compaction').textContent = (s.compaction || {}).text || '';
+}
+// The limits to choose from, with the one that is set when it is another.
+function show_limit(limit) {
+  $('compact_limit').innerHTML = [...new Set([0, 120000, 150000, 200000, 250000, limit || 0])].sort((a, b) => a - b)
+    .map(v => `<option value="${v}">${v ? n(v) + ' tokens' : 'Leave it to Codex'}</option>`).join('');
+  $('compact_limit').value = limit || 0;
 }
 
 async function refresh() {
@@ -649,7 +679,7 @@ function whatif_html(w) {
       <div>${rows.map(esc).join('<br>')}</div>
       <div class="dim">The model at the current limit is off by ${a.error_pct.cost.toFixed(1)}% from your measured totals.</div></div>`;
   };
-  return w.sessions.map(one).join('') + `<div class="dim" style="margin-top:8px">${esc((w.caveats || []).join(' '))} Set model_auto_compact_token_limit in ~/.codex/config.toml yourself if you decide to: Argus never writes that file.</div>`;
+  return w.sessions.map(one).join('') + `<div class="dim" style="margin-top:8px">${esc((w.caveats || []).join(' '))}</div>`;
 }
 $('whatif_box').addEventListener('toggle', async () => {
   const box = $('whatif_box'); if (!box.open || box.dataset.loaded) return;
@@ -714,7 +744,12 @@ $('router_apply').onchange = async e => {
   }
   refresh();
 };
-for (const id of ['working_map', 'batch_reads', 'profile_notes', 'table_notes', 'duplicate_notes']) $(id).onchange = async e => {
+$('compact_limit').onchange = async e => {
+  try { await api('settings', 'POST', { compact_limit: Number(e.target.value) }); }
+  catch (err) { pending = null; say(err.message, 'bad'); show_limit(state && state.settings && state.settings.compact_limit); }
+  refresh();
+};
+for (const id of ['working_map', 'batch_reads', 'focus_line', 'profile_notes', 'table_notes', 'duplicate_notes']) $(id).onchange = async e => {
   try { await api('settings', 'POST', { [id]: e.target.value }); }
   catch (err) { pending = null; say(err.message, 'bad'); e.target.value = (state && state.settings && state.settings[id]) || 'off'; }
   refresh();
@@ -764,12 +799,27 @@ $('drawer_close').onclick = closeDrawer;
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
 const LABELS = { id: 'Conversation', task: 'Task', model: 'Model', repo: 'Folder', mode: 'Mode', requests: 'Requests',
   mean_input_tokens: 'Input per request', input_tokens: 'Input tokens', cached_input_tokens: 'Cached input tokens',
-  output_tokens: 'Output tokens', reasoning_tokens: 'Reasoning tokens', removed_tokens_sent: 'Kept out (all requests)',
+  output_tokens: 'Output tokens', reasoning_tokens: 'Thinking tokens', withheld_reasoning: 'Earlier thinking left out by OpenAI', removed_tokens_sent: 'Kept out (all requests)',
   added_tokens_sent: 'Added (all requests)', net_tokens: 'Net', net_share: 'Net share', started_at: 'Started', finished_at: 'Last request' };
+// How often OpenAI left out thinking that the model could have used. At a new turn it is
+// normal: some models never use the thinking of an earlier turn.
+function left_out(withheld) {
+  const { items = 0, reasons = {} } = withheld || {};
+  return items - (reasons.turn_boundary || 0);
+}
+
+function left_out_words(withheld) {
+  const why = { prefix_mismatch: 'the conversation before it had changed', model_mismatch: 'another model had written it',
+    turn_boundary: 'a new turn had begun, which is normal' };
+  const reasons = Object.entries(withheld.reasons || {}).map(([id, c]) => `${why[id] || id.replace(/_/g, ' ')} (${n(c)})`);
+  return times(withheld.items) + (reasons.length ? ': ' + reasons.join('; ') : '');
+}
+
 function kvValue(k, v) {
   if (v == null || v === '') return '–';
   if (k.endsWith('_at')) return esc(when(v));
   if (k === 'net_share') return rate(v);
+  if (k === 'withheld_reasoning') return esc(left_out_words(v));
   if (typeof v === 'number') return n(v);
   if (typeof v === 'object') return `<span class="mono">${esc(JSON.stringify(v))}</span>`;
   return esc(k === 'task' ? clean_task(v) : v);

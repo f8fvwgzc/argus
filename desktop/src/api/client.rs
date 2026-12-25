@@ -42,6 +42,8 @@ pub enum ApiError {
     Unreachable(String),
     /// The daemon answered with a non-2xx status; `message` is its `error` field or the body.
     Status { status: u16, message: String },
+    /// The user has to say first that a folder can be trusted; the daemon's words for why.
+    Untrusted(String),
     /// The answer was not the JSON we expected.
     Decode(String),
 }
@@ -62,7 +64,7 @@ impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             _ if self.is_missing_endpoint() => f.write_str(OLDER_ENGINE),
-            Self::BadAddress(why) | Self::Unreachable(why) => f.write_str(why),
+            Self::BadAddress(why) | Self::Unreachable(why) | Self::Untrusted(why) => f.write_str(why),
             Self::Status { message, .. } => f.write_str(message),
             Self::Decode(why) => write!(f, "unexpected answer from the daemon: {why}"),
         }
@@ -251,19 +253,25 @@ impl Client {
         if (200..300).contains(&status) {
             return Ok(bytes);
         }
-        let message = serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .map(|v| coerce::<ErrorBody>(&v).error)
-            .filter(|e| !e.is_empty())
-            .unwrap_or_else(|| {
-                let text: String = String::from_utf8_lossy(&bytes).chars().take(200).collect();
-                if text.trim().is_empty() {
-                    format!("Argus answered with HTTP {status}")
-                } else {
-                    text
-                }
-            });
-        Err(ApiError::Status { status, message })
+        Err(refused(status, &bytes))
+    }
+}
+
+/// What an answer with this status says.
+fn refused(status: u16, bytes: &[u8]) -> ApiError {
+    let said = serde_json::from_slice::<Value>(bytes).ok();
+    let said = said.map(|v| coerce::<ErrorBody>(&v)).unwrap_or_default();
+    let message = Some(said.error).filter(|e| !e.is_empty()).unwrap_or_else(|| {
+        let text: String = String::from_utf8_lossy(bytes).chars().take(200).collect();
+        if text.trim().is_empty() {
+            format!("Argus answered with HTTP {status}")
+        } else {
+            text
+        }
+    });
+    match said.needs.as_str() {
+        "trust" => ApiError::Untrusted(message),
+        _ => ApiError::Status { status, message },
     }
 }
 
@@ -399,6 +407,25 @@ mod tests {
         let error = agent(Duration::from_secs(5)).get(&base).call().unwrap_err();
         daemon.join().unwrap();
         assert_eq!(no_answer(&base, &error), "Argus stopped before it answered.");
+    }
+
+    #[test]
+    fn a_refusal_says_why_and_what_it_waits_for() {
+        let status = |message: &str| ApiError::Status {
+            status: 400,
+            message: message.into(),
+        };
+        assert_eq!(refused(400, br#"{"error":"No such chat."}"#), status("No such chat."));
+        let waits = br#"{"error":"This folder has settings.","needs":"trust"}"#;
+        assert_eq!(
+            refused(400, waits),
+            ApiError::Untrusted("This folder has settings.".into())
+        );
+        assert_eq!(refused(400, waits).to_string(), "This folder has settings.");
+        // A word this app does not know is no question it could ask.
+        assert_eq!(refused(400, br#"{"error":"Wait.","needs":"time"}"#), status("Wait."));
+        assert_eq!(refused(400, b"plain words"), status("plain words"));
+        assert_eq!(refused(400, b" "), status("Argus answered with HTTP 400"));
     }
 
     #[test]

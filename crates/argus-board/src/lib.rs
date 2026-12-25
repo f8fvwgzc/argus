@@ -8,9 +8,8 @@
 //! | `start`, `route` | a run begins: which model, what it is told, where it works |
 //! | `prompt`, `quote`, `talk` | what a model is told; the conversation, whoever answers |
 //! | `run`, `job`, `steps` | the table of runs; one run, its rows and its result |
-//! | `follow`, `cli`, `codex`, `claude`, `permissions`, `events`, `process` | a run of a CLI: its process and what it prints |
+//! | `follow`, `cli`, `codex`, `claude`, `permissions`, `events` | a run of a CLI: its process and what it prints |
 //! | `ask` | a run over an API |
-//! | `git` | the worktree and branch of an issue, where work happens |
 //!
 //! Nothing is logged but ids, modes, durations and exit codes.
 
@@ -20,11 +19,9 @@ mod cli;
 mod codex;
 mod events;
 mod follow;
-mod git;
 mod job;
 mod model;
 mod permissions;
-mod process;
 mod prompt;
 mod quote;
 mod route;
@@ -36,6 +33,7 @@ mod talk;
 
 use anyhow::{anyhow, bail, Result};
 use argus_memory::forget_episodes;
+use argus_projects::checkout;
 pub use argus_projects::{Call, ProjectInfo};
 use argus_providers::{Answer, ApiAsk, Heard, ProviderId, Providers};
 use argus_store::GraphStore;
@@ -60,8 +58,10 @@ pub trait Host: Send + Sync + 'static {
     fn now(&self) -> i64;
     /// The Codex CLI, as the board names it; `None` when it is not installed.
     fn codex(&self) -> Option<PathBuf> {
-        argus_core::programs::find_program("codex")
+        argus_core::programs::find_codex()
     }
+    /// The folder with Codex's settings.
+    fn codex_home(&self) -> PathBuf;
     /// Which model does the work, and how to reach it.
     fn providers(&self) -> &Providers;
     /// Start the index of the project in `root`, unless there is one or the user
@@ -79,6 +79,16 @@ pub trait Host: Send + Sync + 'static {
     fn codex_starts_graph_tools(&self) -> bool {
         false
     }
+    /// Settings for a Codex the board starts, as keys and values of its config:
+    /// this daemon's address where Codex's own settings name none, and the
+    /// compaction limit where they have none. The board leaves that one out where
+    /// Codex goes by one of the project's own.
+    fn codex_options(&self) -> Vec<(String, Value)>;
+    /// Whether Codex's settings have a model answer its questions in place of the user.
+    fn codex_model_reviews(&self) -> bool;
+    /// Why Codex's requests do not go through Argus, in one sentence; `None`
+    /// when they do.
+    fn codex_elsewhere(&self) -> Option<String>;
     /// Where a CLI finds the graph tools; `None` when the daemon cannot be
     /// reached from this machine.
     fn mcp_url(&self) -> Option<String>;
@@ -170,7 +180,7 @@ fn checked_worktree(host: &dyn Host, project_id: &str, sent: Option<&str>) -> Re
     let Some(path) = sent else {
         return Ok(None);
     };
-    let found = git::worktree_of(&project(host, project_id)?, &host.data_dir(), path)?;
+    let found = checkout::worktree_of(&project(host, project_id)?, &host.data_dir(), path)?;
     Ok(Some(found.to_string_lossy().into_owned()))
 }
 
@@ -219,6 +229,12 @@ impl Board {
     /// is what launchd gives a job it stops.
     pub fn close(&self) {
         self.shared.runs.close();
+    }
+
+    /// Whether a run changes files in the worktree `dir` right now. One that plans
+    /// or answers only reads there.
+    pub fn works_in(&self, dir: &Path) -> bool {
+        self.shared.runs.work_in(dir)
     }
 
     /// Answer one call. An error is the caller's (the daemon answers 400).

@@ -1,0 +1,130 @@
+{
+ "now": 1797480000,
+ "rev": 9,
+ "epoch": "e1",
+ "older": false,
+ "questions": [],
+ "plan": [],
+ "items": [
+  {
+   "seq": 1,
+   "rev": 1,
+   "at": 1797379402000,
+   "kind": "user",
+   "text": "Rename --out to --output in the CLI, and keep the old name working.",
+   "running": false
+  },
+  {
+   "seq": 2,
+   "rev": 2,
+   "at": 1797379404000,
+   "kind": "tool",
+   "text": "",
+   "running": false,
+   "tool": "search_code",
+   "args": "--out",
+   "output": "src/cli.rs:40",
+   "ms": 30,
+   "ok": true
+  },
+  {
+   "seq": 3,
+   "rev": 3,
+   "at": 1797379406000,
+   "kind": "tool",
+   "text": "",
+   "running": false,
+   "tool": "edit",
+   "args": "src/cli.rs",
+   "output": "--- a/src/api/trace.rs\n+++ b/src/api/trace.rs\n@@ -41,9 +41,14 @@ impl TraceEvent {\n     pub fn title(&self) -> &str {\n         &self.title\n     }\n \n-    pub fn failed(&self) -> bool {\n-        self.status == \"failed\"\n-    }\n+    /// The exit code of a command; `None` while it runs, and for every other step.\n+    pub fn exit_code(&self) -> Option<i32> {\n+        self.exit_code\n+    }\n+\n+    pub fn failed(&self) -> bool {\n+        self.exit_code.is_some_and(|code| code != 0)\n+    }\n }\n",
+   "ms": 20,
+   "ok": true,
+   "files": [
+    {
+     "path": "src/cli.rs",
+     "kind": "changed",
+     "added": 3,
+     "removed": 1
+    }
+   ]
+  },
+  {
+   "seq": 4,
+   "rev": 4,
+   "at": 1797379408000,
+   "kind": "assistant",
+   "text": "Renamed. `--out` still works, and says that it is the old name.",
+   "running": false
+  },
+  {
+   "seq": 5,
+   "rev": 5,
+   "at": 1797379410000,
+   "kind": "run",
+   "text": "",
+   "running": false,
+   "provider": "Codex",
+   "label": "GPT-6.2 Sol · high",
+   "ms": 21000,
+   "ok": true,
+   "tokens": {
+    "input": 90000,
+    "cached": 72000,
+    "output": 1100,
+    "reasoning": 300
+   }
+  },
+  {
+   "seq": 6,
+   "rev": 6,
+   "at": 1797379500000,
+   "kind": "user",
+   "text": "Run all tests of the workspace too.",
+   "running": false
+  },
+  {
+   "seq": 7,
+   "rev": 7,
+   "at": 1797379502000,
+   "kind": "tool",
+   "text": "",
+   "running": false,
+   "tool": "read_file",
+   "args": "Cargo.toml",
+   "output": "[workspace]",
+   "ms": 8,
+   "ok": true
+  },
+  {
+   "seq": 8,
+   "rev": 8,
+   "at": 1797379504000,
+   "kind": "tool",
+   "text": "stopped",
+   "running": false,
+   "tool": "shell",
+   "args": "cargo test --workspace",
+   "output": "running 412 tests",
+   "ms": 0,
+   "ok": false
+  },
+  {
+   "seq": 9,
+   "rev": 9,
+   "at": 1797379506000,
+   "kind": "run",
+   "text": "stopped",
+   "running": false,
+   "provider": "Codex",
+   "label": "GPT-6.2 Sol · high",
+   "ms": 48000,
+   "ok": false,
+   "tokens": {
+    "input": 120000,
+    "cached": 108000,
+    "output": 800,
+    "reasoning": 200
+   }
+  }
+ ]
+}

@@ -4,7 +4,8 @@
 //! is picked by it, so the two never disagree.
 
 use argus_proxy::command::{normalise, purpose, Normalised, Purpose, Rtk, SearchArgs};
-use argus_proxy::noise;
+use argus_proxy::long::names_secret;
+use argus_proxy::{noise, wrapped};
 
 /// The kind of output a command prints, as far as its words say.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,10 +92,6 @@ const ENDS: [&str; 14] = [
 
 /// Words in the name of a target that say it does not end by itself.
 const STAYS: [&str; 7] = ["dev", "start", "serve", "watch", "preview", "storybook", "studio"];
-
-/// Words that say an output holds a secret. It would be kept in a file, and it
-/// is not Argus's to keep.
-const SECRETS: [&str; 7] = ["secret", "token", "password", "passwd", "credential", "auth", "apikey"];
 
 /// The last part of a path.
 pub fn basename(word: &str) -> &str {
@@ -269,8 +266,14 @@ fn other(n: &Normalised) -> Option<Family> {
 
 /// The family of a command, from its program and arguments. `None` when its
 /// output is one Argus leaves as it is, or when it may not end by itself, asks
-/// for its output whole, or prints secrets.
+/// for its output whole, looks into the file with a whole one, or prints secrets.
 pub fn family(words: &[String]) -> Option<Family> {
+    if words
+        .iter()
+        .any(|word| wrapped::names_kept(word) || wrapped::names_long(word))
+    {
+        return None;
+    }
     let text = line(words);
     let n = normalise(&text)?;
     if !n.single || n.raw || n.rtk != Rtk::No || !n.stages.is_empty() || never_ends(&n) || by_words(&n) {
@@ -293,12 +296,8 @@ pub fn family(words: &[String]) -> Option<Family> {
         // program's own prints were asked for, or RTK has been here.
         _ => return None,
     };
-    let secret = |w: &String| {
-        let w = w.to_ascii_lowercase();
-        SECRETS.iter().any(|s| w.contains(s))
-    };
     let from_outside = matches!(found, Family::Json | Family::Logs | Family::RunLog | Family::Progress);
-    (!(from_outside && words.iter().any(secret))).then_some(found)
+    (!(from_outside && words.iter().any(|word| names_secret(word)))).then_some(found)
 }
 
 #[cfg(test)]
@@ -410,6 +409,9 @@ mod tests {
             "aws secretsmanager get-secret-value --secret-id x",
             "kubectl get secret db -o json",
             "curl -H 'Authorization: Bearer x' https://example.com",
+            // The whole output of a shortened one.
+            "rg -n error /tmp/argus-501/3f2a9c1b04.txt",
+            "grep -n error /tmp/argus-501/long-3f2a9c1b04.txt",
             // Not known.
             "node build.js",
             "echo hello",

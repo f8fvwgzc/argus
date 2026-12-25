@@ -317,6 +317,11 @@ impl ProxyFiltered {
         out.push_str(&generic::excerpt(&self.others.join("\n"), MAX_OTHER_BYTES));
         out
     }
+
+    /// `others` holds more than [`Self::with_others`] has room for.
+    pub fn leaves_out(&self) -> bool {
+        self.others.iter().map(|line| line.len() + 1).sum::<usize>() > MAX_OTHER_BYTES
+    }
 }
 
 /// Reduces the raw output of `tool` to its failures and their text form.

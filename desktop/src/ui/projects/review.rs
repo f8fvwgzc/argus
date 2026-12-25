@@ -1,8 +1,9 @@
 //! Project view, Review: "review its work" for one worktree before its pull request.
 //!
-//! - Worktree picker (chips); "Review its work" in the Worktrees view preselects one.
-//! - Banner: branch, base (merge-base with the default branch), N commits, M uncommitted, and
-//!   "X of Y viewed" with a progress bar.
+//! - Worktree picker (chips); "Review its work" in the Worktrees view preselects one, and a chat the
+//!   one that its folder is in. A folder that is in none shows no changes: they would be others.
+//! - Banner: branch, base (merge-base with the default branch), N commits, M uncommitted,
+//!   "X of Y viewed" with a progress bar, and what can be done with the work (`git.rs`).
 //! - File list: status letter, +/−, generated files (lockfiles, builds) folded, a Viewed mark per
 //!   file. Viewed marks live in `AppState`'s prefs (`review_viewed`), keyed by project and
 //!   worktree, and fingerprinted by status and +/− so a file that changes again reads unviewed.
@@ -12,14 +13,15 @@
 //! Spec: DESIGN.md §2 and §4 (`review`, `review/diff`), `.notes/research_adar.md` §3 and §5.
 
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window, div, px,
-    relative, uniform_list,
+    AnyElement, AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    UniformListScrollHandle, Window, div, px, relative, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
@@ -30,6 +32,7 @@ use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Map, Value};
 
 use super::data::{ProjectData, Remote, load};
+use super::git::GitView;
 use super::style::{self, icons, sp};
 use crate::api::projects::{FileDiff, Review, ReviewFile, Worktree, diff_path, review_path};
 use crate::log::info;
@@ -39,6 +42,8 @@ use crate::ui::widgets;
 
 /// Prefs key of the viewed marks.
 pub const VIEWED_KEY: &str = "review_viewed";
+/// Three lines of worktrees, and a part of the fourth to say that there are more.
+const PICKER: Pixels = px(116.);
 /// Width of the file list.
 const FILES_WIDTH: f32 = 300.;
 /// Width of a line-number column.
@@ -183,6 +188,23 @@ fn default_worktree(worktrees: &[Worktree]) -> Option<String> {
         .map(|w| w.path.clone())
 }
 
+/// The worktree that `folder` is in: the deepest one, since a worktree can lie in another. `None` when
+/// it is in none of them, or when that one is gone from the disk.
+fn worktree_of<'a>(worktrees: &'a [Worktree], folder: &str) -> Option<&'a Worktree> {
+    // Codex keeps the folder as it was typed, and git the real path: `/tmp` is a link on a Mac.
+    let real = |path: &str| Path::new(path).canonicalize().unwrap_or_else(|_| PathBuf::from(path));
+    let itself = worktrees.iter().find(|w| w.path == folder);
+    let found = itself.or_else(|| {
+        let folder = real(folder);
+        let paths = worktrees.iter().map(|w| (w, real(&w.path)));
+        let around = paths.filter(|(_, path)| folder.starts_with(path));
+        around
+            .max_by_key(|(_, path)| path.components().count())
+            .map(|(worktree, _)| worktree)
+    });
+    found.filter(|w| !w.missing)
+}
+
 /// Review view.
 pub struct ReviewView {
     state: Entity<AppState>,
@@ -193,6 +215,8 @@ pub struct ReviewView {
     worktree_sig: Option<(String, i64, i64)>,
     review: Remote<Review>,
     diff: Remote<FileDiff>,
+    /// Commit, Push and Create pull request, for the same worktree.
+    git: Entity<GitView>,
     file: Option<String>,
     show_generated: bool,
     entries: Rc<Vec<FileEntry>>,
@@ -216,6 +240,7 @@ impl ReviewView {
             }),
             cx.observe(&state, |_, _, cx| cx.notify()),
         ];
+        let git = cx.new(|cx| GitView::new(state.clone(), data.clone(), cx));
         let mut view = Self {
             state,
             data,
@@ -224,6 +249,7 @@ impl ReviewView {
             worktree_sig: None,
             review: Remote::default(),
             diff: Remote::default(),
+            git,
             file: None,
             show_generated: false,
             entries: Rc::new(Vec::new()),
@@ -256,28 +282,39 @@ impl ReviewView {
             self.worktree_sig = None;
             self.review.clear();
             self.diff.clear();
+            self.git.update(cx, |git, cx| git.show(None, None, cx));
             self.file = None;
         }
         let Some(worktrees) = worktrees else { return };
         let still_there = |path: &String| worktrees.iter().any(|w| &w.path == path && !w.missing);
-        let target = wanted
-            .filter(still_there)
-            .or_else(|| self.worktree.clone().filter(still_there))
-            .or_else(|| default_worktree(&worktrees));
-        let sig = target
-            .as_ref()
-            .and_then(|t| worktrees.iter().find(|w| &w.path == t))
-            .map(|w| (w.head.clone(), w.dirty, w.ahead_default));
+        let target = match &wanted {
+            Some(folder) => worktree_of(&worktrees, folder).map(|w| w.path.clone()),
+            None => {
+                let shown = self.worktree.clone().filter(still_there);
+                shown.or_else(|| default_worktree(&worktrees))
+            }
+        };
+        let row = target.as_ref().and_then(|t| worktrees.iter().find(|w| &w.path == t));
+        let project = self.project.clone();
+        self.git.update(cx, |git, cx| git.show(project, row, cx));
+        let sig = row.map(|w| (w.head.clone(), w.dirty, w.ahead_default));
         if target != self.worktree {
             self.worktree = target;
             self.worktree_sig = sig;
             self.file = None;
+            self.review.clear();
             self.diff.clear();
             self.load_review(cx);
         } else if sig != self.worktree_sig {
             self.worktree_sig = sig;
             self.load_review(cx);
         }
+    }
+
+    /// Asks for everything of the shown worktree again.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.load_review(cx);
+        self.git.update(cx, |git, cx| git.reload(cx));
     }
 
     fn load_review(&mut self, cx: &mut Context<Self>) {
@@ -301,6 +338,8 @@ impl ReviewView {
         };
         self.entries = Rc::new(file_entries(&review, self.show_generated));
         self.entries_from = Some(review.clone());
+        let subjects = review.commits.iter().map(|c| c.subject.clone()).collect();
+        self.git.update(cx, |git, _| git.set_commits(subjects));
         if !self.logged_review {
             self.logged_review = true;
             info!(
@@ -426,6 +465,7 @@ impl ReviewView {
                     let hover = p.hover;
                     h_flex()
                         .id(("review-generated", ix))
+                        .w_full()
                         .h(style::FILE_ROW)
                         .px(sp::S4)
                         .gap(sp::S3)
@@ -458,10 +498,6 @@ impl ReviewView {
 
     fn file_row(&self, ix: usize, file: &ReviewFile, viewed: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.file.as_deref() == Some(file.path.as_str());
-        let (dir, name) = match file.path.rsplit_once('/') {
-            Some((dir, name)) => (format!("{dir}/"), name.to_string()),
-            None => (String::new(), file.path.clone()),
-        };
         let letter = file.status.chars().next().unwrap_or('M');
         let letter_color = status_color(letter, p);
         let path = file.path.clone();
@@ -473,6 +509,7 @@ impl ReviewView {
         let (hover, accent_soft) = (p.hover, p.accent_soft);
         h_flex()
             .id(("review-file", ix))
+            .w_full()
             .h(style::FILE_ROW)
             .px(sp::S4)
             .gap(sp::S3)
@@ -502,22 +539,9 @@ impl ReviewView {
                     .child(letter.to_string()),
             )
             .child(
-                h_flex()
+                style::file_name(&file.path, p)
                     .flex_1()
-                    .min_w_0()
-                    .when(viewed, |s| s.opacity(0.55))
-                    .child(div().flex_none().max_w(px(150.)).truncate().child(name))
-                    .when(!dir.is_empty(), |s| {
-                        s.child(
-                            div()
-                                .min_w_0()
-                                .pl(sp::S2)
-                                .truncate()
-                                .text_size(theme::LABEL)
-                                .text_color(p.dim)
-                                .child(dir),
-                        )
-                    }),
+                    .when(viewed, |s| s.opacity(0.55)),
             )
             .child(changes(file, p))
             .into_any_element()
@@ -642,13 +666,13 @@ impl ReviewView {
             .id("review-picker")
             .flex_none()
             .w_full()
-            // Not `overflow_x_scrollbar`: its wrapper takes the whole height of the page.
-            .overflow_x_scroll()
-            .child(h_flex().gap(sp::S3).pb(sp::S1).children(chips))
+            .max_h(PICKER)
+            .overflow_y_scroll()
+            .child(h_flex().flex_wrap().gap(sp::S3).pb(sp::S1).children(chips))
             .into_any_element()
     }
 
-    fn banner(&self, review: &Review, viewed: usize, total: usize, p: &Palette) -> AnyElement {
+    fn banner(&self, review: &Review, viewed: usize, total: usize, p: &Palette, cx: &gpui::App) -> AnyElement {
         let branch = review
             .branch
             .clone()
@@ -668,8 +692,10 @@ impl ReviewView {
             review.commits.len(),
             if review.commits.len() == 1 { "commit" } else { "commits" }
         ));
-        if review.dirty > 0 {
-            facts.push(format!("{} uncommitted", review.dirty));
+        // The review counts a new folder once, the button below takes each file in it.
+        let uncommitted = self.git.read(cx).uncommitted().unwrap_or(review.dirty);
+        if uncommitted > 0 {
+            facts.push(format!("{uncommitted} uncommitted"));
         }
         let agent = review
             .commits
@@ -703,6 +729,8 @@ impl ReviewView {
                         div()
                             .w(px(96.))
                             .min_w(px(32.))
+                            // It gives way before the name of the branch is cut.
+                            .flex_shrink(100.)
                             .h(px(4.))
                             .rounded_full()
                             .bg(p.hairline)
@@ -725,6 +753,7 @@ impl ReviewView {
                         .child("Uncommitted work is compared as a snapshot; the agent's index is untouched."),
                 )
             })
+            .child(self.git.clone())
             .into_any_element()
     }
 
@@ -745,13 +774,12 @@ impl ReviewView {
             .border_b_1()
             .border_color(p.hairline)
             .child(
-                div()
+                style::file_name(&path, p)
+                    .id("review-path")
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
                     .font_family(theme::mono(cx))
                     .text_size(theme::MONO)
-                    .child(path.clone()),
+                    .tooltip(widgets::wide_tip(path.clone())),
             )
             .when_some(file.clone(), |s, f| s.child(changes(&f, p)))
             .when_some(file.clone(), |s, f| {
@@ -857,6 +885,19 @@ impl Render for ReviewView {
             );
         }
         let picker = self.picker(&worktrees, &p, cx);
+        let wanted = self.data.read(cx).review_worktree.clone();
+        if let (None, Some(folder)) = (&self.worktree, wanted) {
+            let text = format!(
+                "No worktree of this project has the folder {}. Choose a worktree to see its changes.",
+                style::tilde(&folder)
+            );
+            return v_flex()
+                .size_full()
+                .gap(sp::S4)
+                .child(picker)
+                .child(widgets::empty_state(IconName::Folder, "Nothing to review", text, &p))
+                .into_any_element();
+        }
         let Some(review) = self.review.value.clone() else {
             let body = match self.review.error.clone() {
                 Some(error) => {
@@ -885,7 +926,7 @@ impl Render for ReviewView {
             let viewed = review.files.iter().filter(|f| is_viewed(marks, &scope, f)).count();
             (viewed, review.files.len())
         };
-        let banner = self.banner(&review, viewed, total, &p);
+        let banner = self.banner(&review, viewed, total, &p, cx);
         if review.files.is_empty() {
             let base = review.base_ref.clone().unwrap_or_else(|| "the default branch".into());
             return v_flex()
@@ -1070,6 +1111,49 @@ mod tests {
         };
         assert_eq!((*kind, text.as_ref()), (LineKind::Del, "    old();"));
         assert!(matches!(rows[4], DiffRow::Note(_)));
+    }
+
+    #[test]
+    fn a_folder_opens_the_worktree_it_is_in() {
+        let wt = |path: &str, missing: bool| Worktree {
+            path: path.into(),
+            missing,
+            ..Default::default()
+        };
+        let list = vec![
+            wt("/src/app", false),
+            wt("/src/app/.worktrees/fix", false),
+            wt("/src/app/.worktrees/gone", true),
+            wt("/src/app-feature", false),
+        ];
+        let found = |folder: &str| worktree_of(&list, folder).map(|w| w.path.as_str());
+        assert_eq!(found("/src/app"), Some("/src/app"));
+        assert_eq!(found("/src/app/pkg/ui"), Some("/src/app"));
+        assert_eq!(found("/src/app-feature/pkg"), Some("/src/app-feature"));
+        assert_eq!(
+            found("/src/app/.worktrees/fix/pkg"),
+            Some("/src/app/.worktrees/fix"),
+            "not the one around it"
+        );
+        assert_eq!(found("/src/app/.worktrees/gone/pkg"), None);
+        assert_eq!(found("/src/app/.worktrees/gone"), None);
+        assert_eq!(found("/src/app-other"), None, "names that begin the same way");
+        assert_eq!(found("/notes"), None);
+    }
+
+    #[test]
+    fn a_folder_behind_a_link_is_in_its_worktree() {
+        let dir = std::env::temp_dir().join(format!("argus-review-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real/app/pkg")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let path = dir.join("real/app").canonicalize().unwrap();
+        let list = [Worktree {
+            path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        }];
+        let found = worktree_of(&list, &dir.join("link/app/pkg").to_string_lossy()).is_some();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(found);
     }
 
     #[test]

@@ -182,12 +182,15 @@ wire! {
         pub claims: Option<Claims>,
     }
 
-    /// One step of a conversation, of a review or of an issue. `at` is in milliseconds.
+    /// One step of a conversation, of a review, of an issue or of a chat. `at` is in milliseconds.
     pub struct ReviewItem {
         pub seq: i64,
+        /// Of a chat: when it last changed, as a number that only grows.
+        pub rev: i64,
         pub at: i64,
         /// `"user" | "assistant" | "reasoning" | "tool" | "finding" | "verdict" | "error"`, of an
-        /// issue also `"run"`: which model did the work, from `use` to `tokens`.
+        /// issue and of a chat also `"run"`: which model did the work, from `use` to `tokens`, and
+        /// of a chat `"note"`: what Codex says about the chat itself.
         pub kind: String,
         pub text: String,
         #[serde(rename = "use")]
@@ -203,8 +206,21 @@ wire! {
         pub ms: Option<i64>,
         pub ok: Option<bool>,
         pub running: bool,
+        /// What an edit in a chat changed.
+        pub files: Vec<ChangedFile>,
+        /// Pictures sent with a message, as paths on this Mac.
+        pub images: Vec<String>,
         /// The claims of an answer.
         pub claims: Option<Claims>,
+    }
+
+    /// A file an edit changed, with its lines.
+    pub struct ChangedFile {
+        pub path: String,
+        /// `"added" | "changed" | "deleted" | "renamed"`.
+        pub kind: String,
+        pub added: i64,
+        pub removed: i64,
     }
 
     /// `GET reviews/<id>/github`: exactly what would be posted.

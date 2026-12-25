@@ -305,7 +305,7 @@ mod tests {
             let settings: Value = serde_json::from_str(after("--settings")).unwrap();
             assert_eq!(settings["permissions"], json!({ "deny": ["Read(.env)"], "ask": [] }));
             assert!(!args.iter().any(|a| a.contains("apiKeyHelper")), "{args:?}");
-            let command = start.command();
+            let command = start.command(None);
             let mut set = command.get_envs();
             assert!(
                 set.any(|(name, value)| name == "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"

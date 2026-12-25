@@ -7,12 +7,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod codex_setup;
+pub mod family;
 pub mod go;
 pub mod names;
 pub mod outbound;
 pub mod process;
 pub mod programs;
 pub mod schema;
+pub mod terminal;
 
 // ---------------------------------------------------------------------------
 // Ids
@@ -983,7 +986,7 @@ pub struct UsageRecord {
     #[serde(default)]
     pub monitor: String,
     /// Tokens the proxy kept out of the requests it sent, summed over every
-    /// request: each request counts every replaced item present in it.
+    /// request whose usage is known: each counts every replaced item present in it.
     #[serde(default)]
     pub removed_tokens_sent: i64,
     /// Tokens the proxy added to the requests it sent (its context packs),

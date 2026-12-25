@@ -1553,6 +1553,28 @@ pub(crate) fn only_reads(command: &str) -> bool {
     statements(command).is_some_and(|all| !all.is_empty() && all.iter().all(is_read))
 }
 
+/// Whether all that `command` prints is what files hold, what a search finds in them
+/// and what the line says itself: `for f in a.py b.py; do echo "== $f"; cat "$f"; done`.
+/// No check ran in it, whatever the files look like.
+pub(crate) fn only_shows(command: &str) -> bool {
+    // Of these the shell prints nothing: `V=out` as little as the head of a loop.
+    let only_sets = |s: &Statement| {
+        lex(&s.text).is_some_and(|(toks, _)| toks.iter().all(|t| matches!(t, Sh::Word(w) if is_assignment(w))))
+    };
+    let is_silent = |s: &Statement| {
+        matches!(s.text.as_str(), "done" | "fi" | "}" | "true" | ":") || s.text.starts_with("for ") || only_sets(s)
+    };
+    let is_shown = |s: &Statement| match &s.purpose {
+        Purpose::Check { .. } | Purpose::Condensed | Purpose::Raw => false,
+        Purpose::Other => !s.reads.is_empty() || is_read_only(&s.text),
+        _ => true,
+    };
+    // `cat list | xargs pytest` runs what it reads.
+    let only_filters = |s: &Statement| parse(&s.text).is_some_and(|p| p.later().iter().all(read_only_filter));
+    let shows = |s: &Statement| is_silent(s) || is_shown(s) && only_filters(s);
+    statements(command).is_some_and(|all| !all.is_empty() && all.iter().all(shows))
+}
+
 // ---------------------------------------------------------------------------
 // The statements of a command line
 // ---------------------------------------------------------------------------
@@ -1701,6 +1723,23 @@ pub fn pieces(command: &str) -> Option<Vec<Piece>> {
         }
     }
     Some(out)
+}
+
+/// The programs a line runs, as far as its words say, also where there is more in it
+/// than [`pieces`] takes apart: a loop, a group, a here-document. `None` when a quote is
+/// left open.
+pub(crate) fn programs(command: &str) -> Option<Vec<String>> {
+    let (toks, _) = lex(command)?;
+    let program = |stage: &[Sh]| {
+        let mut words = stage.iter().filter_map(|t| match t {
+            Sh::Word(w) => Some(w),
+            Sh::Op(_) => None,
+        });
+        let program = words.find(|w| !is_assignment(w) && !RESERVED.contains(&w.raw.as_str()))?;
+        Some(program.value.clone())
+    };
+    let stages = toks.split(|t| matches!(t, Sh::Op(Op::And | Op::Or | Op::Semi | Op::Pipe)));
+    Some(stages.filter_map(program).collect())
 }
 
 /// The words of one plain command as its programs receive them, a list for
@@ -3216,6 +3255,35 @@ mod tests {
             statements("rtk sed -n 1,5p a.rs").unwrap()[0].purpose,
             read_range("a.rs", 1, 5)
         );
+    }
+
+    #[test]
+    fn a_line_that_only_shows_files_is_told_from_one_that_runs_something() {
+        for line in [
+            "cat a.py b.py",
+            "cd src && sed -n 1,90p a.py; rg -n foo b.py | head -20",
+            "for f in a.py b.py; do echo \"== $f\"; rtk proxy cat $f; done",
+            "for f in *.py; do head -50 \"$f\"; done",
+            "V=out; cat $V/a.txt; ls $V",
+            "git diff; cat a.py | grep -n def; jq . b.json",
+            "awk 'NR<9' a.py && wc -l b.py",
+        ] {
+            assert!(only_shows(line), "{line}");
+        }
+        for line in [
+            "",
+            "cd src",
+            "pytest -q",
+            "cat a.py; pytest -q",
+            "cat a.py && ./check.sh",
+            "for f in a b; do ./run \"$f\"; done",
+            "cat list.txt | xargs pytest",
+            "cat run.sh | sh",
+            "sed -i 's/a/b/' a.py; cat a.py",
+            "cat $(ls)",
+        ] {
+            assert!(!only_shows(line), "{line}");
+        }
     }
 
     #[test]

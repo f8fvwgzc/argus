@@ -462,16 +462,19 @@ const ASKED: &str = "fix the failing refund test in the orders service";
 const NEXT: &str = "explain why the refund total was rounded twice in the orders service";
 
 /// A daemon as it is installed: every typed request enhanced, and the history
-/// of a conversation first met midway left as the client has it.
+/// of a conversation first met midway left as the client has it. Only the
+/// focus line is off: a coin would add it to some of the conversations.
 fn as_installed(provider: (u16, Received)) -> Running {
-    start_tuned(
+    let r = start_tuned(
         provider,
         |_| {},
         |cfg| {
             cfg.enhance_prompts = true;
             cfg.untouched_copies = true;
         },
-    )
+    );
+    r.api("/argus/api/settings", &json!({ "focus_line": "off" }));
+    r
 }
 
 fn text_of(item: &Value) -> &str {
@@ -529,6 +532,34 @@ fn a_typed_request_reaches_the_provider_enhanced_and_stays_as_it_was() {
     assert_eq!(breaks(&r), (0, 0));
     let shown = r.json("/argus/api/status")["prompts"]["recent"].clone();
     assert_eq!(shown.as_array().unwrap().len(), 1, "{shown}");
+}
+
+/// What the desktop app or an editor adds to a message, as newer versions of Codex send it.
+fn client_context(text: &str) -> Value {
+    json!({ "type": "function_call_output", "name": "selection", "namespace": "agent", "output": text })
+}
+
+#[test]
+fn a_first_request_with_context_of_the_client_is_no_copy() {
+    let r = as_installed(provider());
+    let context = client_context(&passing_run());
+    let items = [context.clone(), user(ASKED)];
+    let first = r.forwarded(&turn("conv-context", &items), &[]);
+    assert_eq!(first[1], context, "as it came");
+    assert!(enhanced(&first[2], ASKED));
+    let copies = r.json("/argus/api/status")["monitor"]["copies"].clone();
+    assert_eq!(copies["no_parent"]["sessions"], 0, "{copies}");
+    // Behind the message too.
+    let [call, output] = test_run("c1");
+    let items = [
+        &items[..],
+        &[call, output, answer("Done."), user(NEXT), context.clone()],
+    ]
+    .concat();
+    let later = r.forwarded(&turn("conv-context", &items), &[]);
+    assert_extends(&later, &first);
+    assert!(shortened(&later[4]) && enhanced(&later[6], NEXT));
+    assert_eq!(later[7], context);
 }
 
 #[test]
@@ -674,6 +705,36 @@ fn a_copy_of_a_conversation_goes_out_with_the_bytes_its_parent_sent() {
     );
 }
 
+/// Codex's own first item with the id `id`: a copy of a conversation gets a new one.
+fn opened(mut body: Value, id: &str) -> Value {
+    body["input"][0]["id"] = json!(id);
+    body
+}
+
+#[test]
+fn a_copy_whose_first_item_has_a_new_id_goes_out_with_its_parents_bytes() {
+    let r = as_installed(provider());
+    let [call, output] = test_run("c1");
+    let mut items = vec![user(ASKED)];
+    r.forwarded(&opened(turn("conv-parent", &items), "msg_1"), &[]);
+    items.extend([call, output]);
+    let parent = r.forwarded(&opened(turn("conv-parent", &items), "msg_1"), &[]);
+    assert!(enhanced(&parent[1], ASKED) && shortened(&parent[3]));
+    items.extend([answer("The refund test passes now."), user(NEXT)]);
+    let copy = r.forwarded(&opened(turn("conv-copy", &items), "msg_2"), &[]);
+    assert_eq!(copy[0]["id"], "msg_2", "as the client has it");
+    assert_extends(&copy[1..], &parent[1..]);
+    // Another id is no change of the history, and breaks nothing.
+    let same = r.forwarded(&opened(turn("conv-copy", &items), "msg_3"), &[]);
+    assert_extends(&same[1..], &copy[1..]);
+    assert_eq!(breaks(&r), (0, 0));
+    let copies = &r.json("/argus/api/status")["monitor"]["copies"];
+    assert_eq!(
+        (&copies["from_parent"]["sessions"], &copies["no_parent"]["sessions"]),
+        (&json!(1), &json!(0))
+    );
+}
+
 #[test]
 fn a_copy_of_a_held_out_conversation_keeps_its_enhanced_requests() {
     let r = as_installed(provider());
@@ -698,7 +759,7 @@ fn a_copy_of_a_held_out_conversation_keeps_its_enhanced_requests() {
     r.api("/argus/api/settings", &json!({ "holdout_share": 0.0 }));
     let free = r.forwarded(
         &turn("conv-free-copy", &[user(ASKED), answer("Done."), user(NEXT)]),
-        &[],
+        &[("x-codex-turn-metadata", &fork_of("conv-held-new"))],
     );
     assert_extends(&free, &parent);
     let status = r.json("/argus/api/status");
@@ -709,22 +770,140 @@ fn a_copy_of_a_held_out_conversation_keeps_its_enhanced_requests() {
     );
 }
 
+/// What Codex says of a thread that it made as a copy of `parent`.
+fn fork_of(parent: &str) -> String {
+    json!({ "forked_from_thread_id": parent }).to_string()
+}
+
 #[test]
 fn a_conversation_that_only_opens_with_the_same_request_is_no_copy() {
-    let r = as_installed(provider());
     let [call, output] = test_run("c1");
-    r.forwarded(&turn("conv-new", &[user(ASKED)]), &[]);
-    r.forwarded(&turn("conv-new", &[user(ASKED), call, output]), &[]);
-    // Another thread, under way before Argus was connected, began with the same
-    // words. The provider has its history as the client sent it.
-    let items = [user(ASKED), answer("It was the rounding."), user(NEXT)];
-    let sent = r.forwarded(&turn("conv-older", &items), &[]);
-    assert_eq!(sent[1..3], items[..2]);
-    assert!(enhanced(&sent[3], NEXT));
-    assert_eq!(
-        r.json("/argus/api/status")["monitor"]["copies"]["no_parent"]["sessions"],
-        1
+    for (case, later) in [
+        ("one request", vec![]),
+        ("under way", vec![user(ASKED), call, output]),
+        ("the same short answer", vec![user(ASKED), answer("Done."), user(THIRD)]),
+    ] {
+        let r = as_installed(provider());
+        r.forwarded(&turn("conv-new", &[user(ASKED)]), &[]);
+        if !later.is_empty() {
+            r.forwarded(&turn("conv-new", &later), &[]);
+        }
+        // Another thread, under way before Argus was connected, began with the same
+        // words. The provider has its history as the client sent it.
+        let items = [user(ASKED), answer("Done."), user(NEXT)];
+        let sent = r.forwarded(&turn("conv-older", &items), &[]);
+        assert_eq!(sent[1..3], items[..2], "{case}");
+        assert!(enhanced(&sent[3], NEXT), "{case}");
+        let copies = r.json("/argus/api/status")["monitor"]["copies"].clone();
+        assert_eq!(copies["no_parent"]["sessions"], 1, "{case}");
+    }
+}
+
+/// Copies that were made of one conversation at different places. The parent's record
+/// has all that was sent there, a shorter copy in memory only a part of it.
+#[test]
+fn a_copy_does_not_go_by_a_relative_that_has_less_of_its_history() {
+    let mut cfg = None;
+    let r = start_tuned(
+        provider(),
+        |_| {},
+        |c| {
+            c.enhance_prompts = true;
+            c.untouched_copies = true;
+            cfg = Some(c.clone());
+        },
     );
+    let cfg = cfg.unwrap();
+    r.api("/argus/api/settings", &json!({ "focus_line": "off" }));
+    let mut items = vec![user(ASKED)];
+    items.extend(test_run("c1"));
+    items.extend([answer("The refund test passes now."), user(NEXT)]);
+    items.extend(run_of_tests("c2", "pytest -v tests/test_refunds.py"));
+    let sent = [1, 3, 5, 7].map(|n| r.forwarded(&turn("conv-parent", &items[..n]), &[]));
+    let parent = sent.last().unwrap();
+    assert!(shortened(&parent[3]) && enhanced(&parent[5], NEXT) && shortened(&parent[7]));
+    let of_parent = fork_of("conv-parent");
+    let named = [("x-codex-turn-metadata", of_parent.as_str())];
+    let early = [&items[..4], &[user(THIRD)]].concat();
+    items.extend([answer("It was the tax."), user(THIRD)]);
+
+    let r = r.restarted(&cfg, |_| {});
+    let copy = r.forwarded(&turn("conv-early", &early), &named);
+    assert_eq!(copy[..5], parent[..5]);
+    let copy = r.forwarded(&turn("conv-late", &items), &named);
+    assert_extends(&copy, parent);
+
+    // The parent is compacted, and begins with the same words still.
+    let r = r.restarted(&cfg, |_| {});
+    let short = [user(ASKED), summary("Half done."), user("go on")];
+    r.forwarded(&turn("conv-parent", &short), &[]);
+    let copy = r.forwarded(&turn("conv-before", &items), &named);
+    assert_extends(&copy, parent);
+    assert_eq!(breaks(&r).0, 0);
+}
+
+#[test]
+fn a_copy_made_while_its_parents_request_is_answered_has_what_that_one_decided() {
+    let [call, output] = test_run("c1");
+    let asked = [user(ASKED), call, output, answer("It passes."), user(NEXT)];
+    let stopped = user("<turn_aborted>\nStopped.\n</turn_aborted>");
+    let side = json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": "A side chat." }] });
+    // Of all that the parent was asked, or from further up with a message of Codex behind it.
+    for (asked, shared, message) in [(&asked[..3], 3, stopped), (&asked[..], 4, side)] {
+        // The record of the parent is written when the answer is there.
+        let slow = provider_with(Box::new(|_, _, n| {
+            if n == 1 {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            (200, STREAM.to_string())
+        }));
+        let r = as_installed(slow);
+        r.forwarded(&turn("conv-parent", &asked[..1]), &[]);
+        let body = turn("conv-parent", asked);
+        let (parent, copy) = std::thread::scope(|s| {
+            let under_way = s.spawn(|| r.send(&body));
+            while r.sent().len() < 2 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let parent: Value = serde_json::from_slice(&r.last().3).unwrap();
+            let items = [&asked[..shared], &[message, user(THIRD)]].concat();
+            let fork = fork_of("conv-parent");
+            let copy = r.forwarded(&turn("conv-side", &items), &[("x-codex-turn-metadata", &fork)]);
+            assert_eq!(under_way.join().unwrap().0, 200);
+            (parent["input"].as_array().unwrap().clone(), copy)
+        });
+        assert!(shortened(&parent[3]));
+        assert_extends(&copy, &parent[..=shared]);
+        assert!(enhanced(copy.last().unwrap(), THIRD));
+    }
+}
+
+#[test]
+fn what_a_request_decided_is_kept_when_its_answer_breaks_off() {
+    // Newer versions of Codex drop an answer when the person types on: its usage never comes.
+    let (begun, _) = STREAM.split_once("event: response.completed").unwrap();
+    let dropped = provider_with(Box::new(move |_, _, n| {
+        (200, if n == 0 { begun } else { STREAM }.to_string())
+    }));
+    let (r, cfg) = with_templates(dropped);
+    let mut items = vec![user(ASKED)];
+    let first = r.forwarded(&turn("conv-dropped", &items), &[]);
+    assert!(enhanced(&first[1], ASKED));
+    let r = r.restarted(&cfg, |store| {
+        let record = record_of(store, "conv-dropped");
+        assert_eq!((record.input_tokens, record.added_tokens_sent), (0, 0));
+    });
+    items.push(user(NEXT));
+    let body = turn("conv-dropped", &items);
+    let second = r.forwarded(&body, &[]);
+    assert_extends(&second, &first);
+    assert!(enhanced(&second[2], NEXT));
+    // What was added counts for the requests alone whose input does.
+    let added = tokens_more(&second, body["input"].as_array().unwrap());
+    r.restarted(&cfg, |store| {
+        let record = record_of(store, "conv-dropped");
+        assert_eq!((record.input_tokens, record.added_tokens_sent), (1200, added));
+    });
 }
 
 #[test]
@@ -1542,6 +1721,71 @@ fn a_refused_rewrite_is_sent_again_without_its_new_rewrites() {
     assert_eq!(requests[1]["proxy_added_tokens"], 0, "the retry added nothing");
 }
 
+/// A provider that refuses the second request, and only when the third one has its answer.
+fn refusing_late() -> (u16, Received) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let received: Received = Arc::default();
+    let log = received.clone();
+    std::thread::spawn(move || {
+        for (n, mut request) in server.incoming_requests().enumerate() {
+            let mut body = Vec::new();
+            request.as_reader().read_to_end(&mut body).unwrap();
+            let url = request.url().to_string();
+            log.lock().unwrap().push(("POST".into(), url, Vec::new(), body));
+            std::thread::spawn(move || {
+                let (status, text) = if n == 1 { (400, REFUSAL) } else { (200, STREAM) };
+                if n == 1 {
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+                let answer = tiny_http::Response::from_string(text).with_status_code(status);
+                let _ = request.respond(answer);
+            });
+        }
+    });
+    (port, received)
+}
+
+#[test]
+fn a_late_refusal_undoes_nothing_that_went_out_since() {
+    let (r, _) = with_templates(refusing_late());
+    let [call, output] = test_run("c1");
+    let mut items = vec![user(ASKED), call, output];
+    r.forwarded(&turn("conv-late", &items[..1]), &[]);
+    // The person stops the request with the test run in it and types on.
+    let given_up = turn("conv-late", &items);
+    let next = std::thread::scope(|s| {
+        let waits = s.spawn(|| r.send(&given_up));
+        while r.sent().len() < 2 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        items.extend([user("<turn_aborted>\nStopped.\n</turn_aborted>"), user(NEXT)]);
+        let (status, _) = r.send(&turn("conv-late", &items));
+        assert_eq!((status, r.sent().len()), (200, 3), "the first one has no answer yet");
+        assert_eq!(waits.join().unwrap().0, 200);
+        r.sent()[2]["input"].as_array().unwrap().clone()
+    });
+    assert!(shortened(&next[3]) && enhanced(next.last().unwrap(), NEXT));
+    let sent = r.sent();
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[3], given_up, "sent again as it came");
+    // What the accepted one had stays as it was.
+    items.extend([answer("It passes."), user(THIRD)]);
+    let last = r.forwarded(&turn("conv-late", &items), &[]);
+    assert_extends(&last, &next);
+    assert!(enhanced(last.last().unwrap(), THIRD));
+    let status = r.json("/argus/api/status");
+    assert_eq!(status["sessions"][0]["raw_retries"], 1, "{status}");
+    let traces = r.json("/argus/api/sessions/conv-late/requests");
+    let mut requests = traces["requests"].as_array().unwrap().clone();
+    requests.sort_by_key(|request| request["request"].as_u64());
+    let of = |n: usize, key: &str| requests[n][key].as_i64().unwrap();
+    assert_eq!(requests[1]["retried"], true, "{traces}");
+    assert_eq!((of(1, "proxy_removed_tokens"), of(1, "proxy_added_tokens")), (0, 0));
+    assert!(of(2, "proxy_removed_tokens") > 0 && of(2, "proxy_added_tokens") > 0);
+    assert_eq!(requests[1]["largest_outputs"][0]["shortened"], false, "{traces}");
+}
+
 #[test]
 fn a_rate_limit_is_relayed_without_a_retry() {
     let r = start_with(
@@ -1908,6 +2152,29 @@ fn a_tool_called_from_inside_an_exec_script_is_not_listed_as_never_called() {
 }
 
 #[test]
+fn a_tool_that_is_declared_again_counts_once_in_a_request() {
+    let r = start();
+    let tool = |text: &str| json!({ "type": "function", "name": "view_image", "description": text, "parameters": { "type": "object" } });
+    let mut body = request_body(Path::new("/somewhere/else"), "conv-again", "run the tests");
+    body["tools"] = json!([tool("Shows an image.")]);
+    let seen = |body: &Value| {
+        r.send(body);
+        let status = r.json("/argus/api/status");
+        let row = &status["ghost_tools"][0];
+        assert_eq!(row["name"], "view_image", "{status}");
+        (row["requests_seen"].as_u64().unwrap(), row["tokens"].as_u64().unwrap())
+    };
+    let (_, once) = seen(&body);
+    // Newer versions of Codex send a tool that changed once more, behind the history.
+    let changed = tool("Shows an image, in full size or a part of it, for you to look at.");
+    let items = body["input"].as_array_mut().unwrap();
+    items.push(json!({ "type": "additional_tools", "role": "developer", "tools": [changed] }));
+    let (requests, tokens) = seen(&body);
+    assert_eq!(requests, 2);
+    assert!(tokens > once, "the last definition: {tokens}");
+}
+
+#[test]
 fn the_status_reports_rules_holdout_prefix_ghost_tools_monitor_and_annuity() {
     let r = start();
     let mut body = request_body(Path::new("/somewhere/else"), "conv-t", "run the tests");
@@ -1926,7 +2193,7 @@ fn the_status_reports_rules_holdout_prefix_ghost_tools_monitor_and_annuity() {
     let status = r.json("/argus/api/status");
 
     let rules = status["rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 12);
+    assert_eq!(rules.len(), 14);
     let check = rules.iter().find(|x| x["id"] == "check").unwrap();
     assert_eq!(
         (check["kind"].as_str(), check["mode"].as_str()),
@@ -2041,6 +2308,7 @@ fn each_trace_keeps_its_own_request_when_the_next_one_arrives_early() {
         }
         (200, stream_with(1000 + n as i64, 0))
     }));
+    let received = slow.1.clone();
     let r = start_with(slow, |_| {});
     let first = request_body(Path::new("/somewhere/else"), "conv-race", "run the tests");
     let mut second = first.clone();
@@ -2049,7 +2317,16 @@ fn each_trace_keeps_its_own_request_when_the_next_one_arrives_early() {
     input.push(json!({ "type": "function_call_output", "call_id": "c2", "output": "Exit code: 0\nWall time: 0.1 seconds\nOutput:\nREADME.md\n" }));
     std::thread::scope(|s| {
         let a = s.spawn(|| r.send(&first));
-        std::thread::sleep(Duration::from_millis(400));
+        let arrived = || {
+            received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, url, ..)| url.ends_with("/responses"))
+        };
+        while !arrived() && !a.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let b = s.spawn(|| r.send(&second));
         assert_eq!(a.join().unwrap().0, 200);
         assert_eq!(b.join().unwrap().0, 200);
@@ -2689,8 +2966,11 @@ fn long_sessions_are_named_in_a_note_under_the_table() {
         (Some(50), Some(150_000))
     );
     let note = long["note"].as_str().expect("a note");
+    // Argus passes the limit of its settings on; only with an API key it is set by hand.
+    let (here, by_hand) = note.split_once("With an API key").expect("both ways");
+    assert!(here.contains("\"Codex compacts at\" in Argus's Settings"), "{note}");
     assert!(
-        note.contains("model_auto_compact_token_limit") && note.contains("~/.codex/config.toml"),
+        by_hand.contains("model_auto_compact_token_limit in ~/.codex/config.toml"),
         "{note}"
     );
     // Every row shows its requests and the mean input per request.
@@ -4815,7 +5095,7 @@ fn an_arm_without_sessions_has_no_typical_values() {
     let r = start();
     let status = r.json("/argus/api/status");
     let proof = &status["proof"];
-    for test in ["argus", "batch_reads"] {
+    for test in ["argus", "batch_reads", "focus_line"] {
         for arm in ["treated", "control"] {
             assert_eq!(proof[test][arm]["families"], 0, "{proof}");
             assert!(proof[test][arm]["typical"].as_object().unwrap().is_empty(), "{proof}");
@@ -4823,6 +5103,17 @@ fn an_arm_without_sessions_has_no_typical_values() {
     }
     assert_eq!(proof["working_map"]["per_compaction"], Value::Null);
     assert_eq!(proof["calculated"]["share"], Value::Null);
+    let thinking = &proof["thinking"];
+    assert_eq!(
+        json!([
+            thinking["tokens"],
+            thinking["share_of_output"],
+            thinking["share_of_cost"],
+            thinking["per_message"]
+        ]),
+        json!([0, null, null, null]),
+        "{thinking}"
+    );
     // The medians an app from before the proof reads.
     assert_eq!(status["holdout"]["proxy"]["sessions"], 0);
     assert!(status["holdout"]["proxy"]["medians"].as_object().unwrap().is_empty());
@@ -4852,6 +5143,7 @@ fn the_status_says_what_argus_and_its_tests_save() {
                 "windows": [window] });
             let mut rec = stored(&key, mode, "fix the order form", monitor);
             rec.input_tokens = cost + cost / 100 * (i / 2 % 5);
+            (rec.output_tokens, rec.reasoning_tokens) = (1_000, if mode == "proxy" { 200 } else { 400 });
             // Two of them were last worked in before today.
             rec.finished_at = if i < 4 { now - 2 * DAY } else { now };
             rec.started_at = rec.finished_at - 3600;
@@ -4881,40 +5173,77 @@ fn the_status_says_what_argus_and_its_tests_save() {
     // 12 conversations with a pack in 30 days; today all but two of them, and the old one.
     assert_eq!(proof["calculated"]["added_once"], 1_200, "{proof}");
     assert_eq!(proof["calculated_today"]["added_once"], 1_007, "{proof}");
-    // Nothing of the two tests is sent by itself: one is only counted, the other is off.
+    // Of the tests, those of the map and of the focus line run by themselves. No conversation
+    // here was in one.
     let map = &proof["working_map"];
+    let settings = &status["settings"];
     assert_eq!(
-        (&status["settings"]["working_map"], &status["settings"]["batch_reads"]),
-        (&json!("shadow"), &json!("off"))
+        json!([settings["working_map"], settings["batch_reads"], settings["focus_line"]]),
+        json!(["trial", "off", "trial"])
     );
     assert_eq!(
         (&map["verdict"], &map["compactions"]),
-        (&json!("off"), &json!(24)),
+        (&json!("not_enough"), &json!(24)),
         "{map}"
     );
     assert_eq!(map["per_compaction"]["again_tokens"], 4_000.0, "{map}");
     assert_eq!(proof["batch_reads"]["verdict"], "off", "{proof}");
+    assert_eq!(proof["focus_line"]["verdict"], "not_enough", "{proof}");
+    // What Codex thought, in both groups, and what the comparison says about it.
+    let thinking = &proof["thinking"];
+    assert_eq!(
+        json!([
+            thinking["window_days"],
+            thinking["tokens"],
+            thinking["output_tokens"],
+            thinking["share_of_output"],
+            thinking["per_message"]
+        ]),
+        json!([30, 7_200, 24_000, 0.3, 150.0]),
+        "{thinking}"
+    );
+    let text = thinking["text"].as_str().unwrap();
+    assert!(
+        text.contains("Codex used 7,200 tokens to think") && text.contains("less than 1% of the cost"),
+        "{text}"
+    );
+    assert!(text.contains("With Argus it thinks 50.0% less per message"), "{text}");
     // An app from before the proof still has its medians.
     assert_eq!(status["holdout"]["proxy"]["sessions"], 12, "{}", status["holdout"]);
 }
 
 #[test]
+fn the_page_has_a_choice_for_each_test_and_for_the_limit_and_shows_the_thinking() {
+    let r = start();
+    let status = r.json("/argus/api/status");
+    let page = String::from_utf8(r.get("/").1).unwrap();
+    for setting in ["working_map", "batch_reads", "focus_line", "compact_limit"] {
+        assert!(!status["settings"][setting].is_null(), "{setting} is no setting");
+        assert!(page.contains(&format!("<select id=\"{setting}\"")), "{setting}");
+    }
+    for key in ["pf.focus_line", "pf.thinking", "s.compaction", "x.withheld_reasoning"] {
+        assert!(page.contains(key), "{key}");
+    }
+}
+
+#[test]
 fn the_proof_follows_a_setting_and_a_new_conversation_at_once_and_the_rest_soon() {
     let r = start();
-    let verdict = |test: &str| r.json("/argus/api/status")["proof"][test]["verdict"].clone();
-    assert_eq!(
-        (verdict("batch_reads"), verdict("working_map")),
-        (json!("off"), json!("off"))
-    );
-    // A test just started must not be called off until a cache runs out.
-    r.api(
-        "/argus/api/settings",
-        &json!({ "batch_reads": "trial", "working_map": "trial" }),
-    );
-    assert_eq!(
-        (verdict("batch_reads"), verdict("working_map")),
-        (json!("not_enough"), json!("not_enough"))
-    );
+    let verdicts = || {
+        let proof = r.json("/argus/api/status")["proof"].clone();
+        ["batch_reads", "focus_line", "working_map"].map(|test| proof[test]["verdict"].as_str().unwrap().to_string())
+    };
+    assert_eq!(verdicts(), ["off", "not_enough", "not_enough"]);
+    // A test just started must not be called off until a cache runs out, and one just
+    // stopped must not go on. Each alone.
+    for (setting, mode, after) in [
+        ("batch_reads", "trial", ["not_enough", "not_enough", "not_enough"]),
+        ("focus_line", "off", ["not_enough", "off", "not_enough"]),
+        ("working_map", "off", ["not_enough", "off", "off"]),
+    ] {
+        r.api("/argus/api/settings", &json!({ setting: mode }));
+        assert_eq!(verdicts(), after, "{setting}");
+    }
     let cost = || {
         r.json("/argus/api/status")["proof"]["calculated"]["cost"]
             .as_f64()
@@ -5091,7 +5420,7 @@ fn the_configuration_column_names_only_keys_codex_reads() {
 #[test]
 fn unread_script_outputs_show_on_the_status_as_a_count_and_a_share_of_tool_output() {
     let r = start();
-    let text: String = (0..300)
+    let text: String = (0..180)
         .map(|i| format!("STEP 1: entry {i} describes the order flow through the checkout service and its retries\n"))
         .collect();
     let script = "const cmds = [\"rg -n x src\", \"git status --short\"];\nfor (let i = 0; i < cmds.length; i++) { const r = await tools.exec_command({cmd: cmds[i], workdir: \"/repo\"}); text(`STEP ${i+1}: ${cmds[i]}\\n${r.output}`); }";
@@ -5111,6 +5440,38 @@ fn unread_script_outputs_show_on_the_status_as_a_count_and_a_share_of_tool_outpu
     assert!(
         share > 0.0 && share < 1.0,
         "{u}: the pytest output of the request is tool output too"
+    );
+}
+
+#[test]
+fn a_cut_output_names_no_file_where_codex_could_not_read_it() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("environments.toml"), "default = \"devbox\"\n").unwrap();
+    let r = start_tuned(
+        provider(),
+        |_| {},
+        |cfg| cfg.codex_home = Some(home.path().to_path_buf()),
+    );
+    let log: String = (1..=900)
+        .map(|n| format!("[{n}/900] Packing crate_{n}.bin from {} parts\n", n % 17 + 2))
+        .collect();
+    let script = "for (const name of ['clean', 'pack']) { const r = await tools.exec_command({cmd: `./plant ${name}`}); text(r.output); }";
+    let mut body = request_body(Path::new("/somewhere/else"), "conv-elsewhere", "pack the crates");
+    let items = body["input"].as_array_mut().unwrap();
+    items.push(json!({ "type": "custom_tool_call", "call_id": "s1", "name": "exec", "input": script }));
+    items.push(json!({ "type": "custom_tool_call_output", "call_id": "s1", "output": [
+        { "type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n" },
+        { "type": "input_text", "text": log },
+    ] }));
+    r.send(&body);
+    let sent = r.sent().pop().unwrap();
+    let text = sent["input"].as_array().unwrap().last().unwrap()["output"][1]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.len() < log.len() / 2
+            && text.ends_with(" tokens shown, whole output: run it again with ARGUS_RAW=1 in front\n"),
+        "{text}"
     );
 }
 
@@ -5220,24 +5581,113 @@ fn what_argus_wrap_kept_out_of_held_out_conversations_is_in_the_total_too() {
     }
 }
 
+/// What `script` prints with the function `name` of the page in front of it; `None` when
+/// node is not installed.
+fn run_of_page(page: &str, name: &str, script: &str) -> Option<String> {
+    let from = page.find(&format!("function {name}(")).expect(name);
+    let code = &page[from..from + page[from..].find("\n\n").unwrap()];
+    let Ok(output) = std::process::Command::new("node")
+        .args(["-e", &format!("{code}\n{script}")])
+        .output()
+    else {
+        eprintln!("node is not installed: {name} was not run");
+        return None;
+    };
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Some(String::from_utf8(output.stdout).unwrap())
+}
+
 #[test]
 fn a_mention_link_in_a_task_is_shown_by_its_label_only() {
     let page = String::from_utf8(start().get("/").1).unwrap();
-    let from = page.find("function clean_task").expect("the page cleans task texts");
-    let code = &page[from..from + page[from..].find("\n\n").unwrap()];
-    let script = format!(
-        "{code}\nconst out = clean_task('use [$figma](/p/SKILL.md) and [@T](thread://1), keep [a link](http://x) and [$a$&](q)');\nprocess.stdout.write(out);"
+    let out = run_of_page(
+        &page,
+        "clean_task",
+        "process.stdout.write(clean_task('use [$figma](/p/SKILL.md) and [@T](thread://1), keep [a link](http://x) and [$a$&](q)'));",
     );
-    let Ok(output) = std::process::Command::new("node").arg("-e").arg(&script).output() else {
-        eprintln!("node is not installed: the display function was not run");
-        return;
-    };
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "use $figma and @T, keep [a link](http://x) and $a$&"
-    );
+    if let Some(out) = out {
+        assert_eq!(out, "use $figma and @T, keep [a link](http://x) and $a$&");
+    }
     for place in ["clean_task(x.task)", "clean_task(l.task)", "clean_task(c.task)"] {
         assert!(page.contains(place), "{place}");
+    }
+}
+
+#[test]
+fn the_page_tells_thinking_that_was_left_out_from_what_a_new_turn_leaves_out() {
+    let page = include_str!("../src/ui.html");
+    let withheld = "{items: 1240, reasons: {prefix_mismatch: 1, user_mismatch: 2, turn_boundary: 1237}}";
+    let script = format!(
+        "process.stdout.write([{withheld}, {{items: 2}}, {{items: 5, reasons: {{turn_boundary: 5}}}}, undefined, null]\n\
+         .map(left_out).join('|'));"
+    );
+    if let Some(counts) = run_of_page(page, "left_out", &script) {
+        assert_eq!(counts, "3|2|0|0|0");
+    }
+    let script = format!(
+        "var n = v => v.toLocaleString('en-US'), times = v => n(v) + ' times';\n\
+         process.stdout.write([{withheld}, {{items: 2}}].map(left_out_words).join('|'));"
+    );
+    if let Some(words) = run_of_page(page, "left_out_words", &script) {
+        assert_eq!(
+            words,
+            "1,240 times: the conversation before it had changed (1); user mismatch (2); \
+             a new turn had begun, which is normal (1,237)|2 times"
+        );
+    }
+}
+
+#[test]
+fn the_page_shows_what_the_map_did_to_thinking_where_it_was_counted() {
+    let page = include_str!("../src/ui.html");
+    let effect = |metric: &str| format!("{{metric: '{metric}', difference: -1200.4, low: -2000.6, high: -399.5}}");
+    let rows = |metrics: &[&str]| {
+        let effects: Vec<String> = metrics.iter().map(|metric| effect(metric)).collect();
+        let script = format!(
+            "var n = v => v.toLocaleString('en-US'), arm = {{windows: 20, find_calls: 5, find_tokens: 900}};\n\
+             process.stdout.write(map_rows({{trial: {{with: arm, without: arm, effects: [{}]}}}}).join('').replace(/<[^>]*>+/g, '|'));",
+            effects.join(", ")
+        );
+        run_of_page(page, "map_rows", &script)
+    };
+    if let Some(rows) = rows(&["find_calls", "find_tokens", "net_tokens", "reasoning_tokens"]) {
+        assert!(
+            rows.contains("|Difference in thinking||–||-1,200 (-2,001 to -399)|"),
+            "{rows}"
+        );
+    }
+    if let Some(rows) = rows(&["find_calls", "find_tokens", "net_tokens"]) {
+        assert!(
+            rows.contains("The map's own tokens counted") && !rows.contains("thinking"),
+            "{rows}"
+        );
+    }
+}
+
+#[test]
+fn the_page_offers_the_limit_that_is_set_also_when_it_is_another() {
+    let page = include_str!("../src/ui.html");
+    let drawn = |limit: &str| {
+        let script = format!(
+            "var box = {{}}, $ = () => box, n = v => v.toLocaleString('en-US');\nshow_limit({limit});\n\
+             const names = box.innerHTML.match(/>[^<]+</g).map(name => name.slice(1, -1));\n\
+             process.stdout.write([box.value, ...names].join('|'));"
+        );
+        run_of_page(page, "show_limit", &script)
+    };
+    let listed = "Leave it to Codex|120,000 tokens|150,000 tokens|200,000 tokens|250,000 tokens";
+    for (limit, names) in [
+        ("150000", format!("150000|{listed}")),
+        ("0", format!("0|{listed}")),
+        (
+            "180000",
+            format!("180000|{}", listed.replace("|200,000", "|180,000 tokens|200,000")),
+        ),
+        ("1000000", format!("1000000|{listed}|1,000,000 tokens")),
+    ] {
+        if let Some(out) = drawn(limit) {
+            assert_eq!(out, names);
+        }
     }
 }
 
@@ -5269,6 +5719,11 @@ fn the_compaction_estimate_endpoint_is_a_get_that_changes_nothing_and_is_cached_
     };
     let first = get();
     assert_eq!(first["sessions"].as_array().map(Vec::len), Some(0));
+    let caveat = first["caveats"][0].as_str().unwrap();
+    assert!(
+        caveat.contains("\"Codex compacts at\" in Argus's Settings") && caveat.contains("with an API key"),
+        "{caveat}"
+    );
     let second = get();
     assert_eq!(
         first["generated_at"], second["generated_at"],
@@ -5348,7 +5803,8 @@ fn the_page_has_the_compaction_estimate_block_under_the_long_session_note_and_lo
         page.contains("$('whatif_box').hidden = !longList.length"),
         "only when a long session is listed"
     );
-    assert!(page.contains("Argus never writes that file"));
+    // How to get another limit is told by the caveats of the answer, and by nothing else.
+    assert!(page.contains("w.caveats") && !page.contains("model_auto_compact_token_limit"));
 }
 
 #[test]
@@ -5503,6 +5959,87 @@ fn a_graph_tool_call_is_answered_whatever_its_shape_and_from_the_folder_it_names
     assert!(!status.to_string().contains("where is create_order"));
 }
 
+/// A graph tool call as Codex sends it, over a connection that all threads
+/// share: its `_meta` says which one asks. The text of the answer.
+fn asks_the_graph(r: &Running, thread: Option<&str>, tool: &str, arguments: Value) -> String {
+    let mut params = json!({ "name": tool, "arguments": arguments });
+    if let Some(thread) = thread {
+        params["_meta"] = json!({ "callId": "call_1", "threadId": thread });
+    }
+    let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
+    let headers = [("content-type", "application/json"), ("mcp-session-id", "shared")];
+    let (status, _, body) = r.post("/mcp", message.to_string().as_bytes(), &headers);
+    assert_eq!(status, 200);
+    let answer: Value = serde_json::from_slice(&body).unwrap();
+    answer["result"]["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_graph_tool_points_only_to_an_answer_that_is_still_in_the_conversation() {
+    // Both kinds of pointer: to a whole answer, and to source shown before.
+    let whole = |r: &Running, thread: Option<&str>| {
+        let impact = asks_the_graph(r, thread, "analyze_change_impact", json!({ "target": "insert_order" }));
+        let source = asks_the_graph(r, thread, "get_relevant_source", json!({ "symbols": ["insert_order"] }));
+        assert!(
+            impact.starts_with("# Impact of changing") || impact.starts_with("Same answer as call"),
+            "{impact}"
+        );
+        assert!(
+            source.contains("def insert_order") || source.contains("(source returned earlier in this session"),
+            "{source}"
+        );
+        [
+            impact.starts_with("# Impact of changing"),
+            source.contains("def insert_order"),
+        ]
+    };
+    const WHOLE: [bool; 2] = [true; 2];
+    const POINTED: [bool; 2] = [false; 2];
+    let (r, cfg) = with_notes(provider(), &json!({}));
+    r.add_repo();
+    let main = Some("conv-g");
+    // Who does not say who asks, and a thread Argus has not seen: every time.
+    for thread in [None, main, None, main] {
+        assert_eq!(whole(&r, thread), WHOLE, "{thread:?}");
+    }
+    let mut items = vec![at(&r.repo), user("please help me")];
+    r.forwarded(&asking("conv-g", &items), &[]);
+    assert_eq!(whole(&r, main), WHOLE);
+    items.extend(some_work());
+    r.forwarded(&asking("conv-g", &items), &[]);
+    assert_eq!(whole(&r, main), POINTED, "the history only grew");
+    // A sub-agent on the same connection never saw them.
+    let agent = [("thread-id", "agent-g"), ("x-openai-subagent", "collab_spawn")];
+    r.forwarded(&turn("conv-g", &[user("read the mailer")]), &agent);
+    assert_eq!(whole(&r, Some("agent-g")), WHOLE);
+    assert_eq!(whole(&r, main), WHOLE, "asked again after a pointer");
+
+    // The compaction: its own request still has everything, the next has not.
+    let mut asks = items.clone();
+    asks.push(user("You are performing a context checkpoint compaction."));
+    let mut request = asking("conv-g", &asks);
+    request["client_metadata"] = json!({ "x-codex-turn-metadata": r#"{"request_kind":"compaction"}"# });
+    r.forwarded(&request, &[]);
+    let mut items = vec![user("please help me"), at(&r.repo), summary("Half done.")];
+    r.forwarded(&asking("conv-g", &items), &[]);
+    assert_eq!(whole(&r, main), WHOLE);
+    items.extend(some_work());
+    r.forwarded(&asking("conv-g", &items), &[]);
+    assert_eq!(whole(&r, main), POINTED);
+
+    // A rollback leaves a history that starts like the one before.
+    items.truncate(3);
+    r.forwarded(&asking("conv-g", &items), &[]);
+    assert_eq!(whole(&r, main), WHOLE);
+    let r = r.restarted(&cfg, |_| {});
+    r.wait_ready();
+    for _ in 0..2 {
+        assert_eq!(whole(&r, main), WHOLE, "not seen since the restart");
+    }
+    r.forwarded(&asking("conv-g", &items), &[]);
+    assert_eq!([whole(&r, main), whole(&r, main)], [WHOLE, POINTED]);
+}
+
 #[test]
 fn a_changed_file_is_indexed_beside_the_calls_when_the_wait_for_it_is_short() {
     // No wait at all for the index: every call answers from the graph as it is.
@@ -5553,9 +6090,11 @@ fn a_changed_file_is_indexed_beside_the_calls_when_the_wait_for_it_is_short() {
 
 const MAP_LINE: &str = "Where the work stood before the summary above";
 const BATCH: &str = "Read several things in one step:";
+const FOCUS: &str = "Go by what the tools have shown:";
 
-/// A daemon as installed, without the prompt enhancer, and its configuration
-/// to open it again with.
+/// A daemon as installed, without the prompt enhancer and with nothing that a
+/// coin decides unless `settings` ask for it, and its configuration to open it
+/// again with.
 fn with_notes(provider: (u16, Received), settings: &Value) -> (Running, Config) {
     let mut cfg = None;
     let r = start_tuned(
@@ -5565,6 +6104,10 @@ fn with_notes(provider: (u16, Received), settings: &Value) -> (Running, Config) 
             c.untouched_copies = true;
             cfg = Some(c.clone());
         },
+    );
+    r.api(
+        "/argus/api/settings",
+        &json!({ "working_map": "shadow", "focus_line": "off" }),
     );
     r.api("/argus/api/settings", settings);
     (r, cfg.unwrap())
@@ -5648,15 +6191,21 @@ fn says(items: &[Value], what: &str) -> usize {
 
 #[test]
 fn notes_keep_every_byte_over_many_requests_and_restarts() {
-    let (r, cfg) = with_notes(provider(), &json!({ "working_map": "on", "batch_reads": "on" }));
+    let (r, cfg) = with_notes(
+        provider(),
+        &json!({ "working_map": "on", "batch_reads": "on", "focus_line": "on" }),
+    );
     r.add_repo();
-    // The first message gets a pack, and the line behind it.
+    // The first message gets a pack, and the lines behind it.
     let mut items = vec![at(&r.repo), user(ABOUT_ROUTES)];
     let first = r.forwarded(&asking("conv-n", &items), &[]);
     assert_eq!(first.len(), 4, "{first:?}");
     assert_eq!((&first[0], &first[1]), (&items[0], &items[1]));
-    assert!(text_of(&first[2]).starts_with("<argus_context>") && says(&first[2..3], BATCH) == 0);
-    assert!(text_of(&first[3]).starts_with("<argus_context>") && says(&first[3..], BATCH) == 1);
+    assert!(text_of(&first[2]).starts_with("<argus_context>") && text_of(&first[3]).starts_with("<argus_context>"));
+    assert_eq!(first[3]["role"], "user");
+    for line in [BATCH, FOCUS] {
+        assert_eq!((says(&first[2..3], line), says(&first[3..], line)), (0, 1), "{line}");
+    }
     let mut last = first;
     let more = |r: &Running, items: &mut Vec<Value>, last: &mut Vec<Value>, with: &[Value]| {
         items.extend_from_slice(with);
@@ -5681,17 +6230,16 @@ fn notes_keep_every_byte_over_many_requests_and_restarts() {
     assert_extends(&sent, &last);
     assert_eq!(sent.len(), last.len() + 1);
 
-    // The compaction: the old line is gone with the cache, the map and the
-    // line stand in one note right behind the summary.
+    // The compaction: the old lines are gone with the cache, the map and the
+    // lines stand in one note right behind the summary.
     let mut items = vec![user(ABOUT_ROUTES), at(&r.repo), summary("Half done.")];
     let sent = r.forwarded(&asking("conv-n", &items), &[]);
     assert_eq!((says(&sent, MAP_LINE), says(&sent, BATCH)), (1, 1), "{sent:?}");
     let note = sent.last().unwrap();
-    assert_eq!(sent[sent.len() - 2], items[2]);
-    assert!(
-        text_of(note).contains("orders_api/repo.py") && text_of(note).contains(BATCH),
-        "{note}"
-    );
+    assert_eq!((&sent[sent.len() - 2], &note["role"]), (&items[2], &json!("developer")));
+    for text in ["orders_api/repo.py", BATCH, FOCUS] {
+        assert!(text_of(note).contains(text), "{text}: {note}");
+    }
     let mut last = sent;
     more(
         &r,
@@ -5705,16 +6253,17 @@ fn notes_keep_every_byte_over_many_requests_and_restarts() {
     let r = r.restarted(&cfg, |store| {
         let m = monitor_of(store, "conv-n");
         assert_eq!(
-            (
-                &m["batch_lines"],
-                &m["maps_added"],
-                &m["maps_would_add"],
-                &m["typed_messages"]
-            ),
-            (&json!(2), &json!(1), &json!(0), &json!(1)),
+            json!([
+                m["batch_lines"],
+                m["focus_lines"],
+                m["maps_added"],
+                m["maps_would_add"],
+                m["typed_messages"]
+            ]),
+            json!([2, 2, 1, 0, 1]),
             "{m}"
         );
-        assert_eq!(m["batch_arm"], Value::Null);
+        assert_eq!((&m["batch_arm"], m.get("focus_arm")), (&Value::Null, None));
         assert_eq!(m["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(m["family"].as_str().unwrap().len(), 12);
         assert!(m["note_tokens"].as_u64().unwrap() > 150, "{m}");
@@ -5733,19 +6282,62 @@ fn notes_keep_every_byte_over_many_requests_and_restarts() {
                 w["input"],
                 w["cached"],
                 w["output"],
+                w["reasoning"],
                 w["closed"]
             ]),
-            json!([null, true, 2, 3, 1, 1, 1, 3600, 3000, 900, false]),
+            json!([null, true, 2, 3, 1, 1, 1, 3600, 3000, 900, 750, false]),
             "{w}"
         );
         assert_eq!(m["ledger"]["notes"].as_array().unwrap().len(), 2);
     });
     r.api(
         "/argus/api/settings",
-        &json!({ "working_map": "off", "batch_reads": "off", "inject_context": false }),
+        &json!({ "working_map": "off", "batch_reads": "off", "focus_line": "off", "inject_context": false }),
     );
     more(&r, &mut items, &mut last, &shell("n8", "ls", "a"));
     more(&r, &mut items, &mut last, &[answer("Done."), user("thanks")]);
+    assert_eq!(breaks(&r).0, 0);
+}
+
+/// What Codex wrote is in the files, and the graph reads them again by itself.
+#[test]
+fn a_map_names_what_was_made_before_an_earlier_summary_also_after_a_restart() {
+    let (r, cfg) = with_notes(provider(), &json!({ "working_map": "on" }));
+    r.add_repo();
+    let component = "export function RefundSheet() {\n  return null;\n}\n";
+    let table = "CREATE TABLE refunds (\n  id INTEGER PRIMARY KEY\n);\n";
+    let mut items = vec![at(&r.repo), user("please help me")];
+    r.forwarded(&asking("conv-made", &items), &[]);
+    for (id, path, text) in [
+        ("m1", "web_gateway/src/RefundSheet.tsx", component),
+        ("m2", "db/refunds.sql", table),
+    ] {
+        let file = r.repo.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+        let lines: String = text.lines().map(|line| format!("+{line}\n")).collect();
+        let patch = format!("*** Begin Patch\n*** Add File: {path}\n{lines}*** End Patch");
+        items.push(json!({ "type": "custom_tool_call", "name": "apply_patch", "call_id": id, "input": patch }));
+        items.push(json!({ "type": "custom_tool_call_output", "call_id": id, "output": "Done!" }));
+        r.forwarded(&asking("conv-made", &items), &[]);
+    }
+    // A summary takes longer than this, after which the files are looked at again.
+    std::thread::sleep(Duration::from_millis(400));
+    let made = "- db/refunds.sql (changed): table refunds 1-3\n\
+                - web_gateway/src/RefundSheet.tsx (changed): RefundSheet 1-3\n";
+    let mut items = vec![user("please help me"), at(&r.repo), summary("Half done.")];
+    let sent = r.forwarded(&asking("conv-made", &items), &[]);
+    assert!(text_of(&sent[3]).contains(made), "{}", sent[3]);
+    items.extend(some_work());
+    let last = r.forwarded(&asking("conv-made", &items), &[]);
+
+    let r = r.restarted(&cfg, |_| {});
+    r.wait_ready();
+    assert_eq!(r.forwarded(&asking("conv-made", &items), &[]), last);
+    let items = [user("please help me"), at(&r.repo), summary("More is done.")];
+    let sent = r.forwarded(&asking("conv-made", &items), &[]);
+    let map = text_of(&sent[3]);
+    assert!(map.contains(made) && map.contains("- orders_api/repo.py: "), "{map}");
     assert_eq!(breaks(&r).0, 0);
 }
 
@@ -5804,14 +6396,17 @@ fn a_refused_note_is_sent_again_without_it_and_counts_nothing_twice() {
 
 #[test]
 fn a_copy_of_a_conversation_with_notes_goes_out_with_its_parents_bytes() {
-    let (r, cfg) = with_notes(provider(), &json!({ "working_map": "on", "batch_reads": "trial" }));
+    let (r, cfg) = with_notes(
+        provider(),
+        &json!({ "working_map": "on", "batch_reads": "trial", "focus_line": "trial" }),
+    );
     r.add_repo();
-    // A parent in the arm that gets the line.
+    // A parent in the arms that get the lines.
     let start = [at(&r.repo), user("please help me")];
     let (parent, _) = (0..40)
         .map(|i| format!("conv-parent-{i}"))
         .map(|id| (id.clone(), r.forwarded(&asking(&id, &start), &[])))
-        .find(|(_, sent)| says(sent, BATCH) == 1)
+        .find(|(_, sent)| says(sent, BATCH) == 1 && says(sent, FOCUS) == 1)
         .expect("one of forty");
     let mut items = start.to_vec();
     items.extend(some_work());
@@ -5819,7 +6414,7 @@ fn a_copy_of_a_conversation_with_notes_goes_out_with_its_parents_bytes() {
     let mut items = vec![user("please help me"), at(&r.repo), summary("Half done.")];
     items.push(answer("The checks are in."));
     let of_parent = r.forwarded(&asking(&parent, &items), &[]);
-    assert_eq!((says(&of_parent, MAP_LINE), says(&of_parent, BATCH)), (1, 1));
+    assert_eq!([MAP_LINE, BATCH, FOCUS].map(|line| says(&of_parent, line)), [1, 1, 1]);
     items.push(user("now do the same for the mailer"));
     let copy = r.forwarded(&asking("conv-the-copy", &items), &[]);
     assert_extends(&copy, &of_parent);
@@ -5830,33 +6425,134 @@ fn a_copy_of_a_conversation_with_notes_goes_out_with_its_parents_bytes() {
         let (p, c) = (monitor_of(store, &parent), monitor_of(store, "conv-the-copy"));
         assert_eq!((&c["family"], &c["batch_arm"]), (&p["family"], &json!(true)));
         assert_eq!(p["batch_arm"], true);
+        assert_eq!((&p["focus_arm"], &c["focus_arm"]), (&json!(true), &json!(true)));
         assert_eq!(
-            json!([c["note_tokens"], c["batch_lines"], c["typed_messages"], c["windows"]]),
-            json!([0, 0, 1, []]),
+            json!([
+                c["note_tokens"],
+                c["batch_lines"],
+                c["focus_lines"],
+                c["typed_messages"],
+                c["windows"]
+            ]),
+            json!([0, 0, 0, 1, []]),
             "{c}"
         );
     });
 }
 
 #[test]
+fn a_copy_made_after_a_restart_is_known_by_the_name_codex_gives_its_parent() {
+    let (r, cfg) = with_notes(
+        provider(),
+        &json!({ "working_map": "on", "batch_reads": "on", "focus_line": "on" }),
+    );
+    r.add_repo();
+    let named = |field: &str| json!({ field: "conv-parent" }).to_string();
+    let (fork, child) = (named("forked_from_thread_id"), named("parent_thread_id"));
+    let mut items = vec![at(&r.repo), user(ABOUT_ROUTES)];
+    r.forwarded(&asking("conv-parent", &items), &[]);
+    items.extend(some_work());
+    let before = r.forwarded(&asking("conv-parent", &items), &[]);
+    assert_eq!(
+        (says(&before, BATCH), before.len()),
+        (1, items.len() + 2),
+        "a pack and the lines"
+    );
+    items.push(answer("The checks are in."));
+
+    // A fork after a restart: the pack and the lines stand where they stood.
+    let r = r.restarted(&cfg, |_| {});
+    r.wait_ready();
+    let mut fork_items = items.clone();
+    fork_items.push(user("now do the same for the mailer"));
+    let asked = opened(asking("conv-fork", &fork_items), "msg_2");
+    let copy = r.forwarded(&asked, &[("x-codex-turn-metadata", &fork)]);
+    assert_extends(&copy[1..], &before[1..]);
+    fork_items.extend(shell("y1", "ls", "a"));
+    let more = r.forwarded(&opened(asking("conv-fork", &fork_items), "msg_2"), &[]);
+    assert_extends(&more, &copy);
+
+    // The parent's history is compacted, and Argus restarts again: an agent
+    // that starts with the history has the map behind the summary.
+    assert_extends(&r.forwarded(&asking("conv-parent", &items), &[]), &before);
+    let mut items = vec![user(ABOUT_ROUTES), at(&r.repo), summary("Half done.")];
+    items.push(answer("Going on."));
+    let parent = r.forwarded(&asking("conv-parent", &items), &[]);
+    assert_eq!(says(&parent, MAP_LINE), 1);
+    let r = r.restarted(&cfg, |_| {});
+    r.wait_ready();
+    items.push(user("look at the mailer"));
+    let asked = opened(asking("conv-child", &items), "msg_9");
+    let agent = [
+        ("x-openai-subagent", "collab_spawn"),
+        ("x-codex-turn-metadata", child.as_str()),
+    ];
+    let copy = r.forwarded(&asked, &agent);
+    assert_extends(&copy[1..], &parent[1..]);
+    assert_eq!(breaks(&r).0, 0);
+    let copies = &r.json("/argus/api/status")["monitor"]["copies"];
+    assert_eq!(copies["from_parent"]["sessions"], 2, "{copies}");
+
+    // Without the name nobody can tell: it goes out as the client has it.
+    let r = r.restarted(&cfg, |_| {});
+    r.wait_ready();
+    let unknown = r.forwarded(&asking("conv-unknown", &items), &[]);
+    assert_eq!(unknown[..items.len() - 1], items[..items.len() - 1]);
+}
+
+#[test]
+fn lines_that_stand_further_up_are_left_out_alike_after_a_restart_and_in_a_copy() {
+    let (r, cfg) = with_notes(provider(), &json!({}));
+    let file: String = (1..=200)
+        .map(|n| format!("    pub fn price_{n}(&self) -> Money {{ self.lines[{n}].price }}\n"))
+        .collect();
+    let edited = file.replace("self.lines[90].price", "self.lines[90].net");
+    let mut items = vec![user("please help me")];
+    items.extend(shell("a", "cat src/order.rs", &file));
+    r.forwarded(&asking("conv-parent", &items), &[]);
+    items.extend(shell("b", "cat src/order.rs src/none.rs", &edited));
+    let parent = r.forwarded(&asking("conv-parent", &items), &[]);
+    assert_eq!(parent[..4], items[..4]);
+    let said = parent[4]["output"].as_str().unwrap();
+    let new = said
+        .lines()
+        .filter(|line| line.contains("pub fn") && !line.starts_with("argus: "));
+    assert_eq!(new.collect::<Vec<_>>(), [edited.lines().nth(89).unwrap()], "{said}");
+
+    let r = r.restarted(&cfg, |_| {});
+    items.push(answer("The prices are there."));
+    let parent_later = r.forwarded(&asking("conv-parent", &items), &[]);
+    assert_extends(&parent_later, &parent);
+    let r = r.restarted(&cfg, |_| {});
+    items.push(user("now do the same for the mailer"));
+    let fork = json!({ "forked_from_thread_id": "conv-parent" }).to_string();
+    let copy = r.forwarded(&asking("conv-fork", &items), &[("x-codex-turn-metadata", &fork)]);
+    assert_extends(&copy, &parent_later);
+    assert_eq!(breaks(&r).0, 0);
+    let status = r.json("/argus/api/status");
+    let rules = status["rules"].as_array().unwrap();
+    let rule = rules.iter().find(|rule| rule["id"] == "repeat_lines").unwrap();
+    assert_eq!(rule["stats"]["items"], 1, "counted once: {rule}");
+}
+
+#[test]
 fn nothing_is_added_when_held_out_or_not_asked_for_and_the_map_is_counted() {
     for (settings, sent_by, built) in [
-        // As installed: the map in shadow, no line.
-        (json!({}), "proxy", 1),
+        (json!({ "working_map": "shadow" }), "proxy", 1),
         (json!({ "working_map": "off" }), "proxy", 0),
         (
-            json!({ "working_map": "on", "batch_reads": "on", "holdout_share": 1.0 }),
+            json!({ "working_map": "on", "batch_reads": "on", "focus_line": "on", "holdout_share": 1.0 }),
             "proxy-holdout",
             1,
         ),
         (
-            json!({ "working_map": "on", "batch_reads": "on", "inject_context": false }),
+            json!({ "working_map": "on", "batch_reads": "on", "focus_line": "on", "inject_context": false }),
             "proxy",
             1,
         ),
         // The arm of an `argus ab` run with the features off.
         (
-            json!({ "working_map": "on", "batch_reads": "on", "inject_context": false, "shorten_outputs": false, "enhance_prompts": false, "ab_arm": "off" }),
+            json!({ "working_map": "on", "batch_reads": "on", "focus_line": "on", "inject_context": false, "shorten_outputs": false, "enhance_prompts": false, "ab_arm": "off" }),
             "proxy",
             1,
         ),
@@ -5887,12 +6583,14 @@ fn nothing_is_added_when_held_out_or_not_asked_for_and_the_map_is_counted() {
                     m["maps_would_add"],
                     m["maps_added"],
                     m["batch_lines"],
+                    m["focus_lines"],
                     m["note_tokens"],
                     m["batch_arm"]
                 ]),
-                json!([built, 0, 0, 0, null]),
+                json!([built, 0, 0, 0, 0, null]),
                 "{settings}: {m}"
             );
+            assert_eq!(m.get("focus_arm"), None, "{settings}");
             let windows = m["windows"].as_array().unwrap();
             assert_eq!(windows.len(), built);
             for w in windows {
@@ -5909,24 +6607,32 @@ fn nothing_is_added_when_held_out_or_not_asked_for_and_the_map_is_counted() {
 }
 
 #[test]
-fn the_batch_trial_puts_half_in_each_arm_and_a_family_in_one() {
-    let (r, cfg) = with_notes(provider(), &json!({ "batch_reads": "trial" }));
+fn the_trials_of_the_lines_put_half_in_each_arm_each_with_its_own_coin() {
+    let (r, cfg) = with_notes(provider(), &json!({ "batch_reads": "trial", "focus_line": "trial" }));
     let ids: Vec<String> = (0..60).map(|i| format!("conv-t{i}")).collect();
-    let has_line = |r: &Running, id: &str, items: &[Value], extra: &[(&str, &str)]| {
-        says(&r.forwarded(&turn(id, items), extra), BATCH) == 1
+    let lines = |r: &Running, id: &str, items: &[Value]| {
+        let sent = r.forwarded(&turn(id, items), &[]);
+        [BATCH, FOCUS].map(|line| says(&sent, line) == 1)
     };
     let typed = [user("please help me")];
-    let arms: Vec<bool> = ids.iter().map(|id| has_line(&r, id, &typed, &[])).collect();
-    let with = arms.iter().filter(|a| **a).count();
-    assert!((18..=42).contains(&with), "{with} of 60");
+    let arms: Vec<[bool; 2]> = ids.iter().map(|id| lines(&r, id, &typed)).collect();
+    for line in 0..2 {
+        let with = arms.iter().filter(|a| a[line]).count();
+        assert!((18..=42).contains(&with), "{with} of 60");
+    }
+    // What one test does is not mixed up with the other.
+    for both in [[false, false], [false, true], [true, false], [true, true]] {
+        let n = arms.iter().filter(|a| **a == both).count();
+        assert!((5..=25).contains(&n), "{both:?}: {n} of 60");
+    }
 
-    // Conversations the line cannot be sent in are in no arm: met with a
+    // Conversations a line cannot be sent in are in no arm: met with a
     // history, a run of the board, Codex's own requests, told by AGENTS.md.
-    let i = arms.iter().position(|a| *a).unwrap();
+    let i = arms.iter().position(|a| *a == [true, true]).unwrap();
     let under_way = [user("another task"), answer("Done."), user("more")];
     let board = [user(&format!("please help me\n\n{BOARD_RULES}"))];
     let agents = [
-        user("# AGENTS.md instructions for /somewhere/else\n\n- Batch related read-only commands (several file ranges, or a search and the reads it points to) into one exec script: one call per command.\n"),
+        user(&format!("# AGENTS.md instructions for /somewhere/else\n\n- Batch related read-only commands (several file ranges, or a search and the reads it points to) into one exec script: one call per command.\n- {FOCUS} change it.\n")),
         user("please help me"),
     ];
     let title = [user(&title_prompt("please help me"))];
@@ -5939,28 +6645,41 @@ fn the_batch_trial_puts_half_in_each_arm_and_a_family_in_one() {
     ] {
         for k in 0..6 {
             let id = format!("conv-{name}-{k}");
-            assert!(!has_line(&r, &id, items, &[]), "{id}");
+            assert_eq!(r.forwarded(&turn(&id, items), &[])[1..], *items, "{id}");
             none.push(id);
         }
     }
-    // Switched off, no new conversation gets it, and none that has it loses it.
-    r.api("/argus/api/settings", &json!({ "batch_reads": "off" }));
-    assert!(!has_line(&r, "conv-later", &typed, &[]));
-    let on = r.forwarded(&turn(&ids[i], &[typed[0].clone(), answer("Done."), user("more")]), &[]);
-    assert_eq!(says(&on, BATCH), 1);
+    // Switched off, no new conversation gets them, and none that has them loses them.
+    r.api(
+        "/argus/api/settings",
+        &json!({ "batch_reads": "off", "focus_line": "off" }),
+    );
+    for k in 0..6 {
+        assert_eq!(lines(&r, &format!("conv-later-{k}"), &typed), [false, false]);
+    }
+    let more = [typed[0].clone(), answer("Done."), user("more")];
+    assert_eq!(lines(&r, &ids[i], &more), [true, true]);
     r.restarted(&cfg, |store| {
         let stored: Vec<Value> = ids
             .iter()
-            .map(|id| monitor_of(store, id)["batch_arm"].clone())
+            .map(|id| monitor_of(store, id))
+            .map(|m| json!([m["batch_arm"], m["focus_arm"]]))
             .collect();
         assert_eq!(stored, arms.iter().map(|a| json!(a)).collect::<Vec<_>>());
         for id in &none {
             let m = monitor_of(store, id);
             assert_eq!(
-                json!([m["batch_arm"], m["batch_reads"], m["batch_lines"]]),
-                json!([null, false, 0]),
+                json!([
+                    m["batch_arm"],
+                    m["batch_reads"],
+                    m["batch_lines"],
+                    m["focus_line"],
+                    m["focus_lines"]
+                ]),
+                json!([null, false, 0, false, 0]),
                 "{id}: {m}"
             );
+            assert_eq!(m.get("focus_arm"), None, "{id}");
         }
         let families: std::collections::HashSet<String> = ids
             .iter()
@@ -5972,7 +6691,7 @@ fn the_batch_trial_puts_half_in_each_arm_and_a_family_in_one() {
 
 #[test]
 fn a_sub_agent_shares_the_family_and_the_arm_of_its_parent() {
-    let (r, cfg) = with_notes(provider(), &json!({ "batch_reads": "trial" }));
+    let (r, cfg) = with_notes(provider(), &json!({ "batch_reads": "trial", "focus_line": "trial" }));
     for i in 0..8 {
         let id = format!("conv-s{i}");
         let thread = format!("{id}-agent");
@@ -5981,7 +6700,9 @@ fn a_sub_agent_shares_the_family_and_the_arm_of_its_parent() {
             &turn(&id, &[user("read the mailer")]),
             &[("thread-id", &thread), ("x-openai-subagent", "collab_spawn")],
         );
-        assert_eq!(says(&main, BATCH), says(&agent, BATCH), "{id}");
+        for line in [BATCH, FOCUS] {
+            assert_eq!(says(&main, line), says(&agent, line), "{id}: {line}");
+        }
     }
     r.restarted(&cfg, |store| {
         let records: Vec<(String, Value)> = store
@@ -6000,12 +6721,15 @@ fn a_sub_agent_shares_the_family_and_the_arm_of_its_parent() {
     });
 }
 
-/// The share held out and the test of the batch line are tossed for with the
+/// The share held out and the tests of the lines are tossed for with the
 /// settings of the moment: a sub-agent started after a change of them must not
 /// toss again, or its family stands partly in each arm.
 #[test]
 fn a_sub_agent_stays_in_the_arm_its_parent_drew_when_the_settings_change() {
-    let (r, cfg) = with_notes(provider(), &json!({ "holdout_share": 0.2, "batch_reads": "trial" }));
+    let (r, cfg) = with_notes(
+        provider(),
+        &json!({ "holdout_share": 0.2, "batch_reads": "trial", "focus_line": "trial" }),
+    );
     let ids: Vec<String> = (0..24).map(|i| format!("conv-r{i}")).collect();
     let agent = |r: &Running, id: &str, name: &str| {
         let thread = format!("{id}-{name}");
@@ -6025,7 +6749,9 @@ fn a_sub_agent_stays_in_the_arm_its_parent_drew_when_the_settings_change() {
             m["share"],
             m["family"],
             m["batch_reads"],
-            m["batch_arm"]
+            m["batch_arm"],
+            m["focus_line"],
+            m["focus_arm"]
         ])
     };
     let families_hold = |store: &Store, names: &[&str]| {
@@ -6047,7 +6773,7 @@ fn a_sub_agent_stays_in_the_arm_its_parent_drew_when_the_settings_change() {
     // The parent is in memory.
     r.api(
         "/argus/api/settings",
-        &json!({ "holdout_share": 0.5, "batch_reads": "on" }),
+        &json!({ "holdout_share": 0.5, "batch_reads": "on", "focus_line": "on" }),
     );
     for id in &ids {
         agent(&r, id, "first");
@@ -6060,7 +6786,7 @@ fn a_sub_agent_stays_in_the_arm_its_parent_drew_when_the_settings_change() {
     // Nobody new is held out: the parent still is, and so is its sub-agent.
     r.api(
         "/argus/api/settings",
-        &json!({ "holdout_share": 0.0, "batch_reads": "off" }),
+        &json!({ "holdout_share": 0.0, "batch_reads": "off", "focus_line": "off" }),
     );
     for id in &ids {
         agent(&r, id, "third");
@@ -6102,7 +6828,9 @@ fn a_sub_agent_of_an_unknown_parent_draws_its_own_arm() {
 
 #[test]
 fn the_settings_of_the_notes_are_checked_stored_and_shown() {
-    let (r, cfg) = with_notes(provider(), &json!({}));
+    let mut cfg = None;
+    let r = start_tuned(provider(), |_| {}, |c| cfg = Some(c.clone()));
+    let cfg = cfg.unwrap();
     let shown = |r: &Running| {
         let s = &r.json("/argus/api/status")["settings"];
         assert_eq!(
@@ -6110,7 +6838,7 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
             json!([s["profile_notes"], s["profile_notes"]]),
             "set together below"
         );
-        json!([s["working_map"], s["batch_reads"], s["profile_notes"]])
+        json!([s["working_map"], s["batch_reads"], s["profile_notes"], s["focus_line"]])
     };
     // The settings of the notes behind tool outputs follow the same rules.
     let alike = |patch: &Value| {
@@ -6121,21 +6849,22 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
         }
         patch
     };
-    assert_eq!(shown(&r), json!(["shadow", "off", "shadow"]), "as installed");
+    let as_installed = json!(["trial", "off", "shadow", "trial"]);
+    assert_eq!(shown(&r), as_installed);
     for (patch, then) in [
         (
-            json!({ "working_map": "trial", "batch_reads": "trial", "profile_notes": "trial" }),
-            json!(["trial", "trial", "trial"]),
+            json!({ "working_map": "shadow", "batch_reads": "trial", "profile_notes": "trial", "focus_line": "on" }),
+            json!(["shadow", "trial", "trial", "on"]),
         ),
         (
-            json!({ "working_map": "on", "batch_reads": "shadow" }),
-            json!(["on", "off", "trial"]),
+            json!({ "working_map": "on", "batch_reads": "shadow", "focus_line": "trial" }),
+            json!(["on", "off", "trial", "trial"]),
         ),
         (
-            json!({ "batch_reads": "on", "profile_notes": "off" }),
-            json!(["on", "on", "off"]),
+            json!({ "batch_reads": "on", "profile_notes": "off", "focus_line": "shadow" }),
+            json!(["on", "on", "off", "off"]),
         ),
-        (json!({ "holdout_share": 0.2 }), json!(["on", "on", "off"])),
+        (json!({ "holdout_share": 0.2 }), json!(["on", "on", "off", "off"])),
     ] {
         r.api("/argus/api/settings", &alike(&patch));
         assert_eq!(shown(&r), then, "{patch}");
@@ -6145,6 +6874,7 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
         json!({ "duplicate_notes": 1 }),
         json!({ "working_map": "sometimes" }),
         json!({ "batch_reads": true }),
+        json!({ "focus_line": "half" }),
         json!({ "holdout_share": 0.5, "batch_reads": "" }),
         json!({ "holdout_share": 0.5, "profile_notes": "yes" }),
     ] {
@@ -6157,6 +6887,8 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
         let answer = String::from_utf8(answer).unwrap();
         let takes = if !patch["batch_reads"].is_null() {
             r#"batch_reads: expected \"off\", \"trial\" or \"on\", got"#
+        } else if !patch["focus_line"].is_null() {
+            r#"focus_line: expected \"off\", \"trial\" or \"on\", got"#
         } else if !patch["table_notes"].is_null() {
             r#"table_notes: expected \"off\", \"shadow\", \"trial\" or \"on\", got"#
         } else if !patch["duplicate_notes"].is_null() {
@@ -6174,7 +6906,7 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
         "a refused change changes nothing"
     );
     let r = r.restarted(&cfg, |_| {});
-    assert_eq!(shown(&r), json!(["on", "on", "off"]), "kept in the file");
+    assert_eq!(shown(&r), json!(["on", "on", "off", "off"]), "kept in the file");
 
     // A word this version does not know costs no other setting.
     let file = cfg.data_dir.join("daemon.json");
@@ -6182,12 +6914,13 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
     let mut saved: Value = serde_json::from_str(&text).unwrap();
     saved["settings"]["working_map"] = json!("half");
     saved["settings"]["batch_reads"] = json!(7);
+    saved["settings"]["focus_line"] = json!(true);
     saved["settings"]["profile_notes"] = json!("always");
     saved["settings"]["table_notes"] = json!("always");
     saved["settings"]["duplicate_notes"] = json!(1);
     let r = r.restarted(&cfg, |_| std::fs::write(&file, saved.to_string()).unwrap());
     let status = r.json("/argus/api/status");
-    assert_eq!(shown(&r), json!(["shadow", "off", "shadow"]));
+    assert_eq!(shown(&r), as_installed);
     assert_eq!(
         (&status["settings"]["holdout_share"], &status["settings_error"]),
         (&json!(0.2), &Value::Null)
@@ -6196,17 +6929,18 @@ fn the_settings_of_the_notes_are_checked_stored_and_shown() {
     let settings = saved["settings"].as_object_mut().unwrap();
     settings.remove("working_map");
     settings.remove("batch_reads");
+    settings.remove("focus_line");
     settings.remove("profile_notes");
     settings.remove("table_notes");
     settings.remove("duplicate_notes");
     let r = r.restarted(&cfg, |_| std::fs::write(&file, saved.to_string()).unwrap());
-    assert_eq!(shown(&r), json!(["shadow", "off", "shadow"]));
+    assert_eq!(shown(&r), as_installed);
     assert_eq!(r.json("/argus/api/status")["settings_error"], Value::Null);
 }
 
 #[test]
 fn the_line_behind_the_first_message_outlives_every_compaction_and_a_restart() {
-    // A long run by itself, with the map as installed (counted, not sent).
+    // A long run by itself, with a map that is counted and not sent.
     let (mut r, cfg) = with_notes(provider(), &json!({ "batch_reads": "on" }));
     r.add_repo();
     let start = vec![at(&r.repo), user("please help me")];
@@ -6357,8 +7091,7 @@ fn what_an_agent_is_asked_by_another_is_no_message_of_the_person() {
     });
 }
 
-/// A daemon as installed, the prompt enhancer included, and its configuration
-/// to open it again with.
+/// [`as_installed`], and its configuration to open it again with.
 fn with_templates(provider: (u16, Received)) -> (Running, Config) {
     let mut cfg = None;
     let r = start_tuned(
@@ -6370,6 +7103,7 @@ fn with_templates(provider: (u16, Received)) -> (Running, Config) {
             cfg = Some(c.clone());
         },
     );
+    r.api("/argus/api/settings", &json!({ "focus_line": "off" }));
     (r, cfg.unwrap())
 }
 
@@ -6504,7 +7238,7 @@ fn a_conversation_records_the_share_held_out_when_it_started() {
     r.forwarded(&turn("conv-h", &more), &[]);
     r.forwarded(
         &turn("conv-h-copy", &[&more[..], &[answer("Done."), user("thanks")]].concat()),
-        &[],
+        &[("x-codex-turn-metadata", &fork_of("conv-h"))],
     );
     r.forwarded(&turn("conv-h-new", &[user("another task")]), &[]);
     let r = r.restarted(&cfg, |store| {
@@ -6527,7 +7261,10 @@ fn a_conversation_records_the_share_held_out_when_it_started() {
 
 #[test]
 fn the_status_sums_what_the_notes_and_the_templates_did() {
-    let (r, _cfg) = with_notes(provider(), &json!({ "working_map": "on", "batch_reads": "on" }));
+    let (r, _cfg) = with_notes(
+        provider(),
+        &json!({ "working_map": "on", "batch_reads": "on", "focus_line": "on" }),
+    );
     r.add_repo();
     for id in ["conv-1", "conv-2"] {
         let mut items = vec![at(&r.repo), user("please help me")];
@@ -6546,10 +7283,11 @@ fn the_status_sums_what_the_notes_and_the_templates_did() {
             saved["maps_added"],
             saved["maps_would_add"],
             saved["batch_lines"],
+            saved["focus_lines"],
             saved["typed_messages"],
             saved["prompt_tokens"]
         ]),
-        json!([2, 0, 2, 2, 0]),
+        json!([2, 0, 2, 2, 2, 0]),
         "{saved}"
     );
     assert!(saved["note_tokens"].as_u64().unwrap() > 300, "{saved}");
@@ -6660,6 +7398,8 @@ fn a_record_from_before_the_notes_goes_on_with_its_bytes() {
             "batch_reads",
             "batch_arm",
             "batch_lines",
+            "focus_line",
+            "focus_lines",
             "maps_added",
             "maps_would_add",
             "note_tokens",
@@ -6675,16 +7415,17 @@ fn a_record_from_before_the_notes_goes_on_with_its_bytes() {
     r.wait_ready();
     r.api(
         "/argus/api/settings",
-        &json!({ "working_map": "on", "batch_reads": "on" }),
+        &json!({ "working_map": "on", "batch_reads": "on", "focus_line": "on" }),
     );
     items.push(answer("Done."));
     let sent = r.forwarded(&asking("conv-o", &items), &[]);
     assert_extends(&sent, &last);
-    assert_eq!((sent.len(), says(&sent, BATCH)), (last.len() + 1, 0));
-    // Its next compaction gets a map like any other, and it never gets the line.
+    assert_eq!([BATCH, FOCUS].map(|line| says(&sent, line)), [0, 0]);
+    assert_eq!(sent.len(), last.len() + 1);
+    // Its next compaction gets a map like any other, and it never gets a line.
     let items = vec![user(ABOUT_ROUTES), at(&r.repo), summary("Half done.")];
     let sent = r.forwarded(&asking("conv-o", &items), &[]);
-    assert_eq!((says(&sent, MAP_LINE), says(&sent, BATCH)), (1, 0));
+    assert_eq!([MAP_LINE, BATCH, FOCUS].map(|line| says(&sent, line)), [1, 0, 0]);
     assert_eq!(breaks(&r).0, 0);
     r.restarted(&cfg, |store| {
         let m = monitor_of(store, "conv-o");

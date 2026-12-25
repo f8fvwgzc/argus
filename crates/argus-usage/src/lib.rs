@@ -61,7 +61,7 @@ pub use codex::{
     rollout_items, rollout_requests, rollout_series, CompactionMark, ParsedSession, ReqKind, ReqUsage, RolloutItem,
     RolloutSeries, TokenUsage, BACKGROUND_PROMPTS, GUARDIAN_PROMPT, MEMORY_PROMPT, REVIEWER_MODEL, TITLE_PROMPT,
 };
-pub use prices::{load_prices, Prices, CONFIG_FILE};
+pub use prices::{load_prices, Prices, Weights, CONFIG_FILE};
 pub use record::{apply_session, new_record, task_id};
 pub use report::{
     bootstrap_interval, bootstrap_median_diff, compare_arms, render_report, report, stored_requests, ArmComparison,

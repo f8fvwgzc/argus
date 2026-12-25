@@ -390,6 +390,58 @@ fn a_read_is_left_alone_when_the_proxy_cannot_be_sure_of_it() {
 }
 
 #[test]
+fn a_search_shows_the_definition_first_and_one_capped_before_the_update_keeps_its_bytes() {
+    let mut matches: String = (0..320)
+        .map(|n| {
+            format!(
+                "services/svc_{}/handlers.py:{}:    order = create_order(payload)\n",
+                n / 8,
+                n % 8 * 5 + 2
+            )
+        })
+        .collect();
+    matches.push_str("services/zones/store.py:12:def create_order(payload, request_id=None):\n");
+    let ask = |session: &mut Session, opts: &Options| {
+        let sent = session.rewrite_output(None, "rg -n create_order services", None, &matches, opts);
+        sent.expect("321 matching lines are capped")
+    };
+    let restarted = |session: &Session| {
+        let mut again = Session::default();
+        again.restore(session.ledger().clone());
+        again
+    };
+
+    let now = Options::default();
+    let mut old = Session::default();
+    let sent = ask(
+        &mut old,
+        &Options {
+            definitions_first: false,
+            ..Options::default()
+        },
+    );
+    assert!(sent.contains("argus: 60 of 321 matching lines shown") && !sent.contains("def create_order"));
+    let mut updated = restarted(&old);
+    assert_eq!(ask(&mut updated, &now), sent);
+    assert_eq!(ask(&mut restarted(&updated), &now), sent, "and after one more restart");
+
+    let mut new = Session::default();
+    let first = ask(&mut new, &now);
+    assert!(
+        first.starts_with("services/zones/store.py:12:def create_order("),
+        "{first}"
+    );
+    assert!(first.contains("argus: 25 of 321 matching lines shown"), "{first}");
+    let held_out = Options {
+        holdout: true,
+        ..Options::default()
+    };
+    for later in [&now, &held_out] {
+        assert_eq!(ask(&mut restarted(&new), later), first);
+    }
+}
+
+#[test]
 fn searches_and_check_runs_are_shortened_without_a_graph_too() {
     let opts = Options::default();
     let mut session = Session::default();
@@ -405,7 +457,7 @@ fn searches_and_check_runs_are_shortened_without_a_graph_too() {
     let capped = session
         .rewrite_output(None, "rg -n create_order", None, &matches, &opts)
         .expect("320 matching lines are capped");
-    assert!(capped.contains("argus: 60 of 320 matching lines shown"), "{capped}");
+    assert!(capped.contains("argus: 25 of 320 matching lines shown"), "{capped}");
 
     let mut run = String::from(
         "============================= test session starts ==============================\ncollected 300 items\n\n",
@@ -716,6 +768,7 @@ const ABOUT_ROUTES: &str = "create_order must validate the payload";
 const ABOUT_AUDIT: &str = "record the delivery of the email in the audit log";
 const ABOUT_MAILER: &str = "sendEmail should retry on a timeout";
 const ABOUT_REPO: &str = "find_order should use the cache";
+const ABOUT_ENVELOPES: &str = "envelope should escape the subject";
 
 #[test]
 fn a_follow_up_pack_is_small_and_only_for_a_file_not_seen_before() {
@@ -1424,7 +1477,7 @@ and read only the line ranges you need.\n\n"
         .find(|i| i["type"] == "function_call_output")
         .and_then(|i| i["output"].as_str())
         .unwrap();
-    assert!(output.contains("lge: 60 of 320 matching lines shown"), "{output}");
+    assert!(output.contains("lge: 25 of 320 matching lines shown"), "{output}");
     assert!(!text.contains("argus"), "{text}");
 
     // After a restart (the ledger stored as v0.0.20 knew it, without a marker) the bytes are the same.
@@ -1439,7 +1492,7 @@ and read only the line ranges you need.\n\n"
     let mut new = Session::default();
     let (fresh, _) = turn(&mut new, &graph, &items, &opts);
     let fresh = serde_json::to_string(&fresh).unwrap();
-    assert!(fresh.contains("<argus_context>") && fresh.contains("argus: 60 of 320 matching lines shown"));
+    assert!(fresh.contains("<argus_context>") && fresh.contains("argus: 25 of 320 matching lines shown"));
     assert_eq!(
         fresh
             .replace("<argus_context>", "<lge_context>")
@@ -1538,7 +1591,7 @@ fn a_pack_decided_before_a_restart_comes_back_once_the_graph_is_ready() {
 }
 
 #[test]
-fn a_restart_keeps_the_limit_of_packs_per_conversation() {
+fn the_packs_that_are_there_make_the_limit_with_or_without_a_restart() {
     let (_dir, root, store) = repo();
     let graph = Graph {
         store: &store,
@@ -1550,18 +1603,38 @@ fn a_restart_keeps_the_limit_of_packs_per_conversation() {
         ..Options::default()
     };
     let mut session = Session::default();
-    two_turns(&mut session, &graph, &root, &opts);
-    // A compaction keeps only the newest message; then a message about a third file.
-    let mut items = compacted(&root, &[ABOUT_AUDIT]);
-    turn(&mut session, &graph, &items, &opts);
-    let ledger = session.ledger().clone();
+    let (mut items, _) = two_turns(&mut session, &graph, &root, &opts);
+    let both = |session: &mut Session, items: &[Value]| {
+        let mut restarted = Session::default();
+        restarted.restore(session.ledger().clone());
+        let (sent, _) = turn(session, &graph, items, &opts);
+        let (after, _) = turn(&mut restarted, &graph, items, &opts);
+        assert_eq!(after, sent, "the same with or without a restart");
+        assert_eq!((session.prefix.proxy_breaks, restarted.prefix.proxy_breaks), (0, 0));
+        sent
+    };
+    // Both are there: no third one.
     items.push(message(ABOUT_MAILER));
-    let (kept, _) = turn(&mut session, &graph, &items, &opts);
-    assert_eq!(packs(&kept).len(), 1, "the conversation had its packs");
-    let mut restarted = Session::default();
-    restarted.restore(ledger);
-    let (after, _) = turn(&mut restarted, &graph, &items, &opts);
-    assert_eq!(after, kept, "the same with or without a restart");
+    assert_eq!(packs(&both(&mut session, &items)).len(), 2);
+    assert_eq!(session.saved.contexts_at_limit, 1);
+
+    // The compaction takes one away: the next message gets its pack, and the
+    // one after that none again.
+    let mut items = compacted(&root, &[ABOUT_ROUTES, ABOUT_AUDIT]);
+    let first = both(&mut session, &items);
+    assert_eq!((packs(&first).len(), session.saved.contexts_retired), (1, 1));
+    items.push(message(ABOUT_REPO));
+    let second = both(&mut session, &items);
+    assert_eq!(second[..first.len()], first[..]);
+    assert_eq!(packs(&second).len(), 2, "{second:?}");
+    items.push(message(ABOUT_ENVELOPES));
+    let third = both(&mut session, &items);
+    assert_eq!(third[..second.len()], second[..]);
+    assert_eq!(packs(&third).len(), 2);
+    assert_eq!(session.saved.contexts_at_limit, 2);
+    // The message that was declined at the limit gets none later.
+    items.push(message("thanks"));
+    assert_eq!(both(&mut session, &items)[..third.len()], third[..]);
 
     // A held-out conversation: its next would-be pack is a follow-up after a restart too.
     let held = Options {
@@ -1674,41 +1747,46 @@ fn a_pack_decided_from_a_whole_message_before_an_upgrade_is_sent_again_as_it_was
 }
 
 #[test]
-fn a_message_declined_because_the_conversation_is_at_its_limit_of_packs_is_counted() {
+fn a_held_out_conversation_reaches_the_limit_of_packs_where_the_others_do() {
     let (_dir, root, store) = repo();
     let graph = Graph {
         store: &store,
         root: &root,
     };
-    let opts = Options {
-        max_contexts: 2,
-        pack_conversation_budget: 100_000,
-        ..Options::default()
-    };
-    let mut session = Session::default();
-    two_turns(&mut session, &graph, &root, &opts);
-    assert_eq!(session.saved.contexts_at_limit, 0, "both messages got a pack");
-    // A compaction retires the packs; the limit still counts them.
-    let mut items = compacted(&root, &[ABOUT_ROUTES, ABOUT_AUDIT]);
-    turn(&mut session, &graph, &items, &opts);
-    assert_eq!(session.saved.contexts_retired, 1);
-    let ledger = session.ledger().clone();
-    items.push(message(ABOUT_MAILER));
-    let (kept, _) = turn(&mut session, &graph, &items, &opts);
-    assert_eq!(packs(&kept).len(), 1, "no new pack");
-    assert_eq!(session.saved.contexts_at_limit, 1);
-    // Retired since this daemon started: a limit on live packs only would have let it through.
-    assert_eq!(session.saved.contexts_at_limit_live_would_add, 1);
-    // The same request again, or after a restart: counted once.
-    turn(&mut session, &graph, &items, &opts);
-    assert_eq!(session.saved.contexts_at_limit, 1);
-    let mut restarted = Session::default();
-    restarted.restore(ledger);
-    turn(&mut restarted, &graph, &items, &opts);
-    assert_eq!(
-        restarted.saved.contexts_at_limit, 1,
-        "the first decision of this daemon"
-    );
+    let mut counted = Vec::new();
+    for holdout in [false, true] {
+        let opts = Options {
+            max_contexts: 2,
+            pack_conversation_budget: 100_000,
+            holdout,
+            ..Options::default()
+        };
+        let mut session = Session::default();
+        let mut items = vec![environment(&root)];
+        let mut at_limit = Vec::new();
+        let mut say = |session: &mut Session, items: &mut Vec<Value>, text: &str| {
+            items.push(message(text));
+            turn(session, &graph, items, &opts);
+            // The same request again counts nothing twice.
+            turn(session, &graph, items, &opts);
+            at_limit.push((
+                session.saved.contexts_added + session.saved.contexts_would_add,
+                session.saved.contexts_at_limit,
+            ));
+        };
+        for text in [ABOUT_ROUTES, ABOUT_AUDIT, ABOUT_MAILER] {
+            say(&mut session, &mut items, text);
+        }
+        // The compaction leaves the pack of the newest of the two messages.
+        items = compacted(&root, &[ABOUT_ROUTES, ABOUT_AUDIT]);
+        turn(&mut session, &graph, &items, &opts);
+        for text in [ABOUT_REPO, ABOUT_ENVELOPES] {
+            say(&mut session, &mut items, text);
+        }
+        counted.push(at_limit);
+    }
+    assert_eq!(counted[0], [(1, 0), (2, 0), (2, 1), (3, 1), (3, 2)]);
+    assert_eq!(counted[1], counted[0]);
 }
 
 /// The options of a request someone typed: every rule as it is by default,
@@ -1857,6 +1935,52 @@ fn a_request_typed_again_gets_the_full_template_when_it_is_nowhere_above() {
     assert!(full_template(&after[1]), "{}", after[1]);
 }
 
+/// A search with 40 matches in each of five files, the last of them `last`.
+fn long_search(last: &str) -> [Value; 2] {
+    let matches: String = ["a/one.py", "b/two.py", "c/three.py", "d/four.py", last]
+        .iter()
+        .flat_map(|path| (1..=40).map(move |n| format!("{path}:{n}:    order total {n}\n")))
+        .collect();
+    [
+        json!({ "type": "function_call", "name": "shell", "call_id": "s1",
+                "arguments": json!({ "command": ["bash", "-lc", "rg -n 'order total'"] }).to_string() }),
+        json!({ "type": "function_call_output", "call_id": "s1",
+                "output": format!("Exit code: 0\nWall time: 0.1 seconds\nOutput:\n{matches}") }),
+    ]
+}
+
+#[test]
+fn a_search_goes_by_the_packs_before_it_also_when_a_compaction_took_one() {
+    let (_dir, root, store) = repo();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let opts = Options::default();
+    let mut session = Session::default();
+    let mailer = "notifier/src/mailer.ts";
+    let mut items = vec![environment(&root), message(ABOUT_MAILER)];
+    let (first, _) = turn(&mut session, &graph, &items, &opts);
+    assert!(pack_text(&first[2]).expect("a pack").contains(mailer));
+    items.extend(long_search(mailer));
+    let ranked = turn(&mut session, &graph, &items, &opts).0.last().unwrap().clone();
+    assert_ne!(&ranked, items.last().unwrap(), "the search is capped");
+
+    // The same search once the pack is gone: decided now, and after a restart again.
+    let mut items = compacted(&root, &[ABOUT_MAILER, "thanks, looks good"]);
+    assert!(packs(&turn(&mut session, &graph, &items, &opts).0).is_empty());
+    let [call, output] = long_search(mailer);
+    items.push(json!({ "type": call["type"], "name": call["name"], "call_id": "s2", "arguments": call["arguments"] }));
+    items.push(json!({ "type": output["type"], "call_id": "s2", "output": output["output"] }));
+    let (sent, _) = turn(&mut session, &graph, &items, &opts);
+    let capped = &sent.last().unwrap()["output"];
+    assert_ne!(capped, &output["output"], "the search is capped");
+    assert_ne!(capped, &ranked["output"], "nothing in the request names the file first");
+    let mut restarted = Session::default();
+    restarted.restore(session.ledger().clone());
+    assert_eq!(turn(&mut restarted, &graph, &items, &opts).0, sent);
+}
+
 #[test]
 fn a_copy_ranks_search_matches_by_its_own_history_before_and_after_a_restart() {
     let (_dir, root, store) = repo();
@@ -1882,16 +2006,7 @@ fn a_copy_ranks_search_matches_by_its_own_history_before_and_after_a_restart() {
     assert_eq!(copy.keep_used(), Some(1));
     assert_eq!(copy.saved.contexts_added, 0, "the parent added it");
 
-    let matches: String = ["a/one.py", "b/two.py", "c/three.py", "d/four.py", mailer]
-        .iter()
-        .flat_map(|path| (1..=40).map(move |n| format!("{path}:{n}:    order total {n}\n")))
-        .collect();
-    let search = [
-        json!({ "type": "function_call", "name": "shell", "call_id": "s1",
-                "arguments": json!({ "command": ["bash", "-lc", "rg -n 'order total'"] }).to_string() }),
-        json!({ "type": "function_call_output", "call_id": "s1",
-                "output": format!("Exit code: 0\nWall time: 0.1 seconds\nOutput:\n{matches}") }),
-    ];
+    let search = long_search(mailer);
     items.extend(search.clone());
     let (searched, _) = turn(&mut copy, &graph, &items, &opts);
     let capped = searched.last().unwrap().clone();
@@ -1905,4 +2020,66 @@ fn a_copy_ranks_search_matches_by_its_own_history_before_and_after_a_restart() {
     let mut restarted = Session::default();
     restarted.restore(copy.ledger().clone());
     assert_eq!(turn(&mut restarted, &graph, &items, &opts).0, searched);
+}
+
+/// A script Argus cannot read, and what it printed: a [`long_search`] for a name in `last`.
+fn searched_by_a_script(id: &str, last: &str) -> [Value; 2] {
+    let [_, output] = long_search(last);
+    let printed = output["output"].as_str().unwrap().split_once("Output:\n").unwrap().1;
+    [
+        json!({ "type": "custom_tool_call", "call_id": id, "name": "exec",
+                "input": "for (const word of words) { const r = await tools.exec_command({cmd: `rg -n ${word}`}); text(r.output); }" }),
+        json!({ "type": "custom_tool_call_output", "call_id": id, "output": [
+            { "type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n" },
+            { "type": "input_text", "text": printed },
+        ] }),
+    ]
+}
+
+#[test]
+fn what_a_script_found_goes_out_the_same_behind_any_pack() {
+    let (_dir, root, store) = repo();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let mailer = "notifier/src/mailer.ts";
+    let restarted = |session: &Session| {
+        let mut again = Session::default();
+        again.restore(session.ledger().clone());
+        again
+    };
+    let now = Options::default();
+    let before_0_5 = Options {
+        definitions_first: false,
+        ..Options::default()
+    };
+    let behind_a_pack = |session: &mut Session, opts: &Options| {
+        let mut items = vec![environment(&root), message(ABOUT_MAILER)];
+        let (first, _) = turn(session, &graph, &items, opts);
+        assert!(pack_text(&first[2]).expect("a pack").contains(mailer));
+        items.extend(searched_by_a_script("s1", mailer));
+        let sent = turn(session, &graph, &items, opts).0;
+        assert_ne!(sent.last(), items.last(), "the search is capped");
+        (items, sent)
+    };
+
+    let mut session = Session::default();
+    let (items, sent) = behind_a_pack(&mut session, &now);
+    assert_eq!(turn(&mut restarted(&session), &graph, &items, &now).0, sent);
+    // A compaction takes the pack, and the script prints the same again.
+    let mut items = compacted(&root, &[ABOUT_MAILER, "thanks, looks good"]);
+    items.extend(searched_by_a_script("s2", mailer));
+    let later = turn(&mut session, &graph, &items, &now).0;
+    assert!(packs(&later).is_empty());
+    assert_eq!(later.last().unwrap()["output"], sent.last().unwrap()["output"]);
+    assert_eq!(turn(&mut restarted(&session), &graph, &items, &now).0, later);
+
+    // Capped before the update, the files that the pack names came first, and still do.
+    let mut old = Session::default();
+    let (items, ranked) = behind_a_pack(&mut old, &before_0_5);
+    assert_ne!(ranked.last(), sent.last());
+    let mut updated = restarted(&old);
+    assert_eq!(turn(&mut updated, &graph, &items, &now).0, ranked);
+    assert_eq!(turn(&mut restarted(&updated), &graph, &items, &now).0, ranked);
 }

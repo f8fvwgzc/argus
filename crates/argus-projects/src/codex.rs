@@ -5,6 +5,7 @@
 //! `.codex-global-state.json` also holds a push token, so only whitelisted
 //! keys are kept: every other value is skipped while parsing and never held.
 
+use crate::checkout;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
@@ -61,17 +62,18 @@ pub(crate) fn read_config(home: &Path) -> CodexConfig {
     }
 }
 
-/// The model provider `config.toml` in the Codex home sets, when Codex reaches
-/// it without a sign-in at OpenAI: one with a key of its own, or a local one.
-pub fn own_model_provider(home: &Path) -> Option<String> {
+#[derive(Default, Deserialize)]
+struct Provider {
+    #[serde(default)]
+    requires_openai_auth: bool,
+    env_key: Option<String>,
+}
+
+/// The model provider `config.toml` in the Codex home sets.
+fn model_provider(home: &Path) -> Option<(String, Provider)> {
     #[derive(Deserialize)]
     struct Profile {
         model_provider: Option<String>,
-    }
-    #[derive(Deserialize)]
-    struct Provider {
-        #[serde(default)]
-        requires_openai_auth: bool,
     }
     #[derive(Deserialize)]
     struct File {
@@ -84,28 +86,90 @@ pub fn own_model_provider(home: &Path) -> Option<String> {
     }
     let mut file: File = toml::from_str(&std::fs::read_to_string(home.join("config.toml")).ok()?).ok()?;
     let profile = file.profile.and_then(|name| file.profiles.remove(&name));
-    let provider = profile.and_then(|p| p.model_provider).or(file.model_provider)?;
-    let signs_in = provider == "openai"
-        || file
-            .model_providers
-            .get(&provider)
-            .is_some_and(|p| p.requires_openai_auth);
-    (!signs_in).then_some(provider)
+    let name = profile.and_then(|p| p.model_provider).or(file.model_provider)?;
+    let provider = file.model_providers.remove(&name).unwrap_or_default();
+    Some((name, provider))
+}
+
+/// The model provider `config.toml` in the Codex home sets, when Codex reaches
+/// it without a sign-in at OpenAI: one with a key of its own, or a local one.
+pub fn own_model_provider(home: &Path) -> Option<String> {
+    let (name, provider) = model_provider(home)?;
+    (name != "openai" && !provider.requires_openai_auth).then_some(name)
+}
+
+/// The variable from which Codex takes the key of its model provider.
+pub fn provider_key(home: &Path) -> Option<String> {
+    model_provider(home)?.1.env_key
 }
 
 /// Whether `config.toml` in the Codex home has Codex start Argus's graph tools
 /// as a program (`command = …`), as older versions of Argus set it up. Codex
 /// refuses to start when such an entry is given an address as well.
 pub fn starts_graph_tools(home: &Path) -> bool {
-    #[derive(Deserialize)]
-    struct File {
-        #[serde(default)]
-        mcp_servers: HashMap<String, toml::Value>,
-    }
-    let text = std::fs::read_to_string(home.join("config.toml")).unwrap_or_default();
-    let file = toml::from_str::<File>(&text).ok();
-    file.and_then(|file| file.mcp_servers.get("local_graph")?.get("command").cloned())
-        .is_some()
+    settings(&home.join("config.toml")).is_some_and(|config| starts_them(&config))
+}
+
+/// The same for the settings that the project of `dir` has itself.
+pub fn project_starts_graph_tools(dir: &Path) -> bool {
+    own_settings(dir).any(|config| starts_them(&config))
+}
+
+fn starts_them(config: &toml::Table) -> bool {
+    let command = |config: &toml::Table| config.get("mcp_servers")?.get("local_graph")?.get("command").cloned();
+    command(config).is_some()
+}
+
+fn settings(file: &Path) -> Option<toml::Table> {
+    std::fs::read_to_string(file).ok()?.parse().ok()
+}
+
+/// The key of Codex's config with the tokens at which it compacts a conversation.
+pub const COMPACT_LIMIT: &str = "model_auto_compact_token_limit";
+
+/// Whether the settings in the Codex home `home` trust `dir`, `None` when nobody
+/// has decided.
+pub fn trusts(home: &Path, dir: &Path) -> Option<bool> {
+    let config = settings(&home.join("config.toml"))?;
+    let projects = config.get("projects")?;
+    trusted_by(dir, |dir| projects.get(dir)?.get("trust_level")?.as_str())
+}
+
+/// The same with settings that are read already: `level` is what they say of a
+/// folder. Codex looks for the folder itself and for the main checkout of its
+/// repository.
+pub fn trusted_by<'a>(dir: &Path, level: impl Fn(&str) -> Option<&'a str>) -> Option<bool> {
+    let git = checkout::repository(dir);
+    let main = git.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+    let places = [dir.canonicalize().ok(), Some(dir.to_path_buf()), main];
+    let level = |dir: PathBuf| level(dir.to_str()?).map(|level| level == "trusted");
+    places.into_iter().flatten().find_map(level)
+}
+
+/// The compaction limit that the project of `dir` sets itself.
+pub fn compact_limit(dir: &Path) -> Option<u64> {
+    own(dir, COMPACT_LIMIT)?.as_integer()?.try_into().ok()
+}
+
+/// Whether the project of `dir` has a model answer Codex's questions in place of
+/// the user.
+pub fn model_reviews(dir: &Path) -> bool {
+    own(dir, "approvals_reviewer").is_some_and(|who| who.as_str() != Some("user"))
+}
+
+/// What the project of `dir` sets itself for `key`. What Codex is started with
+/// would win over it.
+fn own(dir: &Path, key: &str) -> Option<toml::Value> {
+    own_settings(dir).find_map(|mut config| config.remove(key))
+}
+
+/// The settings that the project of `dir` has itself, those that count most first.
+/// Looks where Codex does: in the `.codex` of `dir` and of the folders above it, up
+/// to the one with `.git`. They count only in a project that Codex trusts.
+fn own_settings(dir: &Path) -> impl Iterator<Item = toml::Table> + '_ {
+    let above = dir.ancestors().position(|folder| folder.join(".git").exists());
+    let folders = dir.ancestors().take(above.unwrap_or(0) + 1);
+    folders.filter_map(|folder| settings(&folder.join(".codex/config.toml")))
 }
 
 /// The desktop app's workspace folders and their labels.
@@ -225,7 +289,9 @@ mod tests {
             own(&format!("model_provider = \"azure\"\n{azure}")).as_deref(),
             Some("azure")
         );
+        assert_eq!(provider_key(home.path()).as_deref(), Some("AZURE_KEY"));
         assert_eq!(own("model_provider = \"ollama\"\n").as_deref(), Some("ollama"));
+        assert_eq!(provider_key(home.path()), None);
         let profile = "profile = \"work\"\nmodel_provider = \"openai\"\n[profiles.work]\nmodel_provider = \"azure\"\n";
         assert_eq!(own(profile).as_deref(), Some("azure"));
         // OpenAI itself, also through a proxy that takes OpenAI's sign-in.
@@ -239,6 +305,87 @@ mod tests {
             assert_eq!(own(config), None, "{config}");
         }
         assert_eq!(own_model_provider(Path::new("/nonexistent-argus")), None);
+    }
+
+    #[test]
+    fn a_folder_is_trusted_by_its_own_name_or_its_repositorys() {
+        let temp = tempfile::tempdir().unwrap();
+        // As Codex writes it down.
+        let top = temp.path().canonicalize().unwrap();
+        let (home, repo) = (top.join("codex"), top.join("repo"));
+        let deep = repo.join("crates/one");
+        for folder in [&home, &deep] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let mut git = std::process::Command::new("git");
+        assert!(git.args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+        assert_eq!(trusts(&home, &repo), None, "no settings");
+        let set = |config: String| std::fs::write(home.join("config.toml"), config).unwrap();
+        let of = |folder: &Path, level: &str| format!("[projects.{folder:?}]\ntrust_level = \"{level}\"\n");
+        for (config, folders) in [
+            ("model = \"x\"\n".to_string(), [None, None]),
+            ("not toml".to_string(), [None, None]),
+            (of(&repo, "trusted"), [Some(true), Some(true)]),
+            (of(&repo, "untrusted"), [Some(false), Some(false)]),
+            (of(&deep, "trusted"), [None, Some(true)]),
+            (
+                of(&deep, "untrusted") + &of(&repo, "trusted"),
+                [Some(true), Some(false)],
+            ),
+            (of(&top, "trusted"), [None, None]),
+        ] {
+            set(config.clone());
+            assert_eq!([trusts(&home, &repo), trusts(&home, &deep)], folders, "{config}");
+        }
+    }
+
+    #[test]
+    fn a_projects_own_compaction_limit_is_found_where_codex_finds_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (outer, repo) = (temp.path(), temp.path().join("repo"));
+        let deep = repo.join("crates/one");
+        std::fs::create_dir_all(&deep).unwrap();
+        let set = |folder: &Path, config: &str| {
+            std::fs::create_dir_all(folder.join(".codex")).unwrap();
+            std::fs::write(folder.join(".codex/config.toml"), config).unwrap();
+        };
+        let limit = "model_auto_compact_token_limit = 100000\n";
+        // Without git only the folder itself counts.
+        set(&repo, limit);
+        assert_eq!((compact_limit(&repo), compact_limit(&deep)), (Some(100_000), None));
+        // In a worktree `.git` is a file.
+        std::fs::write(repo.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        assert_eq!(compact_limit(&deep), Some(100_000));
+        set(&deep, "model_auto_compact_token_limit = 200000\n");
+        let both = (compact_limit(&repo), compact_limit(&deep));
+        assert_eq!(both, (Some(100_000), Some(200_000)), "the nearer one counts");
+        set(&deep, "");
+        set(outer, limit);
+        for other in [
+            "",
+            "model = \"x\"\n",
+            "[tui]\nmodel_auto_compact_token_limit = 1\n",
+            "not toml",
+        ] {
+            set(&repo, other);
+            assert_eq!(compact_limit(&deep), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_project_may_have_a_model_answer_in_place_of_the_user() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".codex")).unwrap();
+        assert!(!model_reviews(repo.path()), "no settings");
+        for (config, reviews) in [
+            ("model = \"x\"\n", false),
+            ("approvals_reviewer = \"user\"\n", false),
+            ("approvals_reviewer = \"auto_review\"\n", true),
+            ("approvals_reviewer = \"guardian_subagent\"\n", true),
+        ] {
+            std::fs::write(repo.path().join(".codex/config.toml"), config).unwrap();
+            assert_eq!(model_reviews(repo.path()), reviews, "{config}");
+        }
     }
 
     #[test]
@@ -264,6 +411,15 @@ mod tests {
             assert!(!starts(config), "{config}");
         }
         assert!(!starts_graph_tools(Path::new("/nonexistent-argus")));
+        // A project can do the same, in a folder of its own or in the one with `.git`.
+        let inner = home.path().join("web");
+        for folder in [".git", ".codex", "web/.codex"] {
+            std::fs::create_dir_all(home.path().join(folder)).unwrap();
+        }
+        assert!(!project_starts_graph_tools(&inner));
+        std::fs::write(inner.join(".codex/config.toml"), "[mcp_servers.docs]\nurl = \"x\"\n").unwrap();
+        std::fs::write(home.path().join(".codex/config.toml"), entry).unwrap();
+        assert!(project_starts_graph_tools(&inner));
     }
 
     #[test]

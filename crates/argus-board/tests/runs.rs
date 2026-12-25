@@ -13,7 +13,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The arguments of a run in the git project `dir`; `rest` is what follows the graph tools.
+/// Nobody is there to answer a question, so the last setting is that there is none.
 fn args(sandbox: &str, dir: &Path, rest: &[&str]) -> Vec<String> {
+    let mut all = args_with_questions(sandbox, dir, rest);
+    let end = all.iter().position(|arg| arg == "resume").unwrap_or(all.len() - 1);
+    all.splice(end..end, ["-c", "approval_policy=\"never\""].map(String::from));
+    all
+}
+
+/// The same where a model answers Codex's questions.
+fn args_with_questions(sandbox: &str, dir: &Path, rest: &[&str]) -> Vec<String> {
     let mut all: Vec<String> = ["exec", "--json", "-s", sandbox, "-C"].map(String::from).into();
     all.push(dir.to_str().unwrap().to_string());
     all.extend(["-c".to_string(), graph_tools(dir)]);
@@ -27,6 +36,14 @@ fn graph_tools(dir: &Path) -> String {
         "mcp_servers.local_graph.url=\"http://127.0.0.1:1/mcp?repo={}\"",
         dir.display()
     )
+}
+
+/// What Codex's settings say of the project.
+fn trust(b: &Bench, level: &str) {
+    let home = b.host.codex_home();
+    std::fs::create_dir_all(&home).unwrap();
+    let config = format!("[projects.{:?}]\ntrust_level = \"{level}\"\n", b.repo());
+    std::fs::write(home.join("config.toml"), config).unwrap();
 }
 
 fn alive(pid_file: &Path) -> bool {
@@ -96,6 +113,8 @@ fn a_codex_that_starts_graph_tools_itself_is_not_told_of_others() {
         "read-only",
         "-C",
         b.repo().to_str().unwrap(),
+        "-c",
+        "approval_policy=\"never\"",
         "-",
     ]
     .map(String::from);
@@ -104,6 +123,128 @@ fn a_codex_that_starts_graph_tools_itself_is_not_told_of_others() {
     b.choose(&id, "claude", "");
     b.discuss(&id, "Sure?");
     assert!(b.called(2).args.contains(&"--mcp-config".to_string()));
+    // The settings of the project can do the same, but not before Codex trusts the project.
+    let b = Bench::new();
+    let own = b.repo().join(".codex");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(
+        own.join("config.toml"),
+        "[mcp_servers.local_graph]\ncommand = \"argus\"\n",
+    )
+    .unwrap();
+    let id = b.issue("One");
+    b.discuss(&id, "Why?");
+    assert_eq!(b.called(1).args, args("read-only", &b.repo(), &["-"]));
+    trust(&b, "trusted");
+    b.discuss(&id, "Sure?");
+    assert!(!b.called(2).args.iter().any(|arg| arg.contains("local_graph")));
+}
+
+#[test]
+fn a_codex_run_gets_the_settings_of_the_daemon() {
+    let b = Bench::new();
+    let address = "openai_base_url=\"http://127.0.0.1:1/v1\"";
+    *b.host.codex_options.lock().unwrap() = vec![
+        ("openai_base_url".into(), json!("http://127.0.0.1:1/v1")),
+        ("model_auto_compact_token_limit".into(), json!(150_000)),
+    ];
+    let given = ["-c", address, "-c", "model_auto_compact_token_limit=150000"];
+    let id = b.issue("One");
+    b.discuss(&id, "Why?");
+    let first = [&given[..], &["-"]].concat();
+    assert_eq!(b.called(1).args, args("read-only", &b.repo(), &first));
+    // Codex keeps no setting with a thread.
+    b.discuss(&id, "And now?");
+    let later = [&given[..], &["resume", "thread-1", "-"]].concat();
+    assert_eq!(b.called(2).args, args("read-only", &b.repo(), &later));
+    // A limit of the project's own counts more, but not before Codex trusts the project.
+    let own = b.repo().join(".codex");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("config.toml"), "model_auto_compact_token_limit = 100000\n").unwrap();
+    b.discuss(&id, "And here?");
+    assert_eq!(b.called(3).args, args("read-only", &b.repo(), &later));
+    trust(&b, "trusted");
+    b.discuss(&id, "And now?");
+    let own = [&given[..2], &["resume", "thread-1", "-"]].concat();
+    assert_eq!(b.called(4).args, args("read-only", &b.repo(), &own));
+    trust(&b, "untrusted");
+    b.discuss(&id, "And now?");
+    assert_eq!(b.called(5).args, args("read-only", &b.repo(), &later));
+    // They are Codex's.
+    b.choose(&id, "claude", "");
+    b.discuss(&id, "Sure?");
+    let claude = b.called(6);
+    assert_eq!(claude.name, "claude");
+    assert!(!claude.args.iter().any(|arg| arg.contains("openai_base_url")));
+    assert!(!b.talk(&id).iter().any(|row| row.starts_with("note")));
+}
+
+#[test]
+fn a_codex_run_asks_only_where_a_model_answers() {
+    let b = Bench::new();
+    let id = b.issue("One");
+    b.discuss(&id, "Why?");
+    assert_eq!(b.called(1).args, args("read-only", &b.repo(), &["-"]));
+    let resume = ["resume", "thread-1", "-"];
+    // The project's own settings choose one, but not before Codex trusts the project.
+    let own = b.repo().join(".codex");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("config.toml"), "approvals_reviewer = \"auto_review\"\n").unwrap();
+    b.discuss(&id, "And now?");
+    assert_eq!(b.called(2).args, args("read-only", &b.repo(), &resume));
+    trust(&b, "trusted");
+    b.discuss(&id, "And now?");
+    assert_eq!(b.called(3).args, args_with_questions("read-only", &b.repo(), &resume));
+    // The user's do.
+    std::fs::remove_file(own.join("config.toml")).unwrap();
+    b.host.codex_model_reviews.store(true, Ordering::SeqCst);
+    b.discuss(&id, "And now?");
+    assert_eq!(b.called(4).args, args_with_questions("read-only", &b.repo(), &resume));
+}
+
+#[test]
+fn an_issue_says_once_that_codex_goes_elsewhere() {
+    let b = Bench::new();
+    let why = "Codex uses the provider 'acme' (config.toml), so its requests do not go through Argus.";
+    *b.host.codex_elsewhere.lock().unwrap() = Some(why.into());
+    let id = b.issue("One");
+    let notes = || -> Vec<String> {
+        let rows = b.talk(&id).into_iter();
+        rows.filter_map(|row| row.strip_prefix("note: ").map(String::from))
+            .collect()
+    };
+    b.discuss(&id, "Why?");
+    assert_eq!(b.called(1).args, args("read-only", &b.repo(), &["-"]));
+    let kinds: Vec<Value> = b.items(&id).iter().map(|item| item["kind"].clone()).collect();
+    assert_eq!(kinds[..3], ["user", "run", "note"], "under the run it is about");
+    b.discuss(&id, "And now?");
+    assert_eq!(notes(), [why]);
+
+    // Another daemon reads the same conversation from its database.
+    let again = argus_board::Board::new();
+    let host: std::sync::Arc<dyn Host> = b.host.clone();
+    let path = format!("board/issues/{id}/items");
+    let call = argus_board::Call {
+        method: "GET",
+        path: &path,
+        query: "",
+        body: &Value::Null,
+        local: true,
+    };
+    assert_eq!(again.handle(&host, &call).unwrap()["items"], json!(b.items(&id)));
+
+    // It is no part of what another model is told, and not about one.
+    b.choose(&id, "claude", "");
+    b.discuss(&id, "Sure?");
+    let told = b.called(3).stdin;
+    assert!(told.contains("All good.") && !told.contains("acme"), "{told}");
+    assert_eq!(notes(), [why]);
+
+    let other = "Codex's model address is https://llm.example.com, so its requests do not go through Argus.";
+    *b.host.codex_elsewhere.lock().unwrap() = Some(other.into());
+    b.choose(&id, "codex", "");
+    b.discuss(&id, "Once more?");
+    assert_eq!(notes(), [why, other]);
 }
 
 #[test]
@@ -240,6 +381,29 @@ fn work_happens_in_a_worktree_of_its_own() {
     b.delete(&path);
     assert!(worktree.join("a.rs").exists());
     git(&b.repo(), &["rev-parse", "--verify", "argus/1-fix-the-cache-please"]);
+}
+
+#[test]
+fn a_worktree_is_in_use_only_while_the_work_goes_on() {
+    let b = Bench::new();
+    b.behave(HANG);
+    let id = b.issue("One");
+    let issue = b.run(&id, json!({ "mode": "work" }));
+    let worktree = PathBuf::from(issue["worktree"].as_str().unwrap());
+    assert_eq!(b.called(1).cwd, worktree);
+    assert!(b.board.works_in(&worktree));
+    let link = b.host.dir.join("link");
+    std::os::unix::fs::symlink(&worktree, &link).unwrap();
+    assert!(b.board.works_in(&link), "the same folder by another name");
+    assert!(!b.board.works_in(&b.repo()));
+    b.post(&format!("board/issues/{id}/stop"), json!({}));
+    b.ended(&id);
+    assert!(!b.board.works_in(&worktree));
+
+    // A question only reads there.
+    b.run(&id, json!({ "mode": "discuss", "message": "Why so?" }));
+    assert_eq!(b.called(2).cwd, worktree);
+    assert!(!b.board.works_in(&worktree));
 }
 
 #[test]

@@ -15,7 +15,8 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 regex = "1.13.1"
 # Reads Codex's config.toml (read-only): the trusted folders and the worktree root.
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
-# The local UTC offset, for day and hour buckets in local time.
+# The local UTC offset, for day and hour buckets in local time, and whether a Codex
+# holds the lock of a thread.
 libc = "0.2"
 argus-core = { path = "../argus-core" }
 argus-usage = { path = "../argus-usage" }

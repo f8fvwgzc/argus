@@ -1,0 +1,102 @@
+{
+ "now": 1797480000,
+ "codex": {
+  "path": "/opt/homebrew/bin/codex",
+  "version": "0.160.0",
+  "ready": true,
+  "signed_in": true,
+  "account": "ChatGPT Pro",
+  "error": ""
+ },
+ "through": false,
+ "route_note": "Codex's config.toml names another provider, so its requests do not go through Argus. Chats work, but Argus cannot help in them.",
+ "wrap": {
+  "state": "untrusted",
+  "text": "Codex does not use Argus's command wrapper yet. Open `codex` in a terminal, type `/hooks` and approve the hook with `argus hook codex`."
+ },
+ "models": [
+  {
+   "id": "gpt-6.2-sol",
+   "name": "GPT-6.2 Sol",
+   "description": "Strongest model for long work in large code bases.",
+   "efforts": [
+    {
+     "id": "low",
+     "text": "Quick answers with little thinking"
+    },
+    {
+     "id": "medium",
+     "text": "A balance of speed and depth"
+    },
+    {
+     "id": "high",
+     "text": "Thinks longer about hard problems"
+    },
+    {
+     "id": "xhigh",
+     "text": "Thinks longest; slow and costly"
+    }
+   ],
+   "effort": "medium",
+   "default": true
+  },
+  {
+   "id": "gpt-6.2-terra",
+   "name": "GPT-6.2 Terra",
+   "description": "For everyday work, faster than Sol.",
+   "efforts": [
+    {
+     "id": "low",
+     "text": "Quick answers with little thinking"
+    },
+    {
+     "id": "medium",
+     "text": "A balance of speed and depth"
+    },
+    {
+     "id": "high",
+     "text": "Thinks longer about hard problems"
+    }
+   ],
+   "effort": "medium",
+   "default": false
+  },
+  {
+   "id": "gpt-6.2-luna",
+   "name": "GPT-6.2 Luna",
+   "description": "Small and cheap, for simple tasks.",
+   "efforts": [
+    {
+     "id": "low",
+     "text": "Quick answers with little thinking"
+    },
+    {
+     "id": "medium",
+     "text": "A balance of speed and depth"
+    }
+   ],
+   "effort": "low",
+   "default": false
+  }
+ ],
+ "defaults": {
+  "model": "",
+  "effort": "high",
+  "access": "work"
+ },
+ "open": [
+  "running",
+  "command",
+  "edit",
+  "choice",
+  "mcp",
+  "tool",
+  "permissions",
+  "server",
+  "done",
+  "failed",
+  "elsewhere",
+  "empty",
+  "long"
+ ]
+}

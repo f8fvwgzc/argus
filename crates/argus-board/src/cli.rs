@@ -5,7 +5,7 @@ use crate::events::Event;
 use crate::model::Mode;
 use crate::{claude, codex};
 use argus_core::process::own_group;
-use argus_core::programs::{clean_env, path_for};
+use argus_core::terminal::{start_in, Variables};
 use argus_providers::{Cli, ProviderId, Use};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -32,6 +32,8 @@ pub(crate) struct Start {
     pub thread: Option<String>,
     /// Where the graph tools are; `None` when the CLI is not told of them.
     pub mcp_url: Option<String>,
+    /// Settings for Codex, as keys and values of its config.
+    pub options: Vec<(String, Value)>,
     pub prompt: String,
 }
 
@@ -61,18 +63,18 @@ pub(crate) fn dialect(provider: ProviderId) -> &'static Dialect {
 }
 
 impl Start {
-    /// The process, not started yet: its prompt goes to its input, and it leads
-    /// a group of its own, so that a stop reaches what it started.
-    pub(crate) fn command(&self) -> Command {
+    /// The process, not started yet, in `terminal` or else with the variables of
+    /// this process: its prompt goes to its input, and it leads a group of its
+    /// own, so that a stop reaches what it started.
+    pub(crate) fn command(&self, terminal: Option<&Variables>) -> Command {
         let program = &self.cli.program;
         let mut command = Command::new(program);
-        // First, as it removes variables this run may need to set.
-        clean_env(&mut command);
+        // First, as it replaces variables this run may need to set.
+        start_in(terminal, &mut command, program);
         let dialect = dialect(self.pick.provider);
         command
             .args((dialect.args)(self))
             .current_dir(&self.dir)
-            .env("PATH", path_for(program))
             .envs(dialect.env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -132,6 +134,7 @@ pub(crate) fn example(provider: ProviderId, mode: Mode, thread: Option<&str>) ->
         repository: None,
         thread: thread.map(String::from),
         mcp_url: None,
+        options: Vec::new(),
         prompt: String::new(),
     }
 }
@@ -159,7 +162,7 @@ mod tests {
         ] {
             let mut start = example(provider, Mode::Discuss, None);
             let given = |start: &Start| {
-                let command = start.command();
+                let command = start.command(None);
                 let set = command.get_envs().find(|(key, _)| *key == name);
                 set.map(|(_, value)| value.map(|v| v.to_os_string()))
             };
@@ -167,5 +170,33 @@ mod tests {
             start.cli.key = Some((name, Secret::parse("sk-1").unwrap()));
             assert_eq!(given(&start), Some(Some("sk-1".into())));
         }
+    }
+
+    #[test]
+    fn a_run_starts_as_in_the_users_terminal() {
+        let mut start = example(ProviderId::Codex, Mode::Discuss, None);
+        let given = |start: &Start| {
+            let all = [
+                ("PATH", "/opt/tools:/usr/bin"),
+                ("COMPANY_KEY", "k"),
+                ("CODEX_API_KEY", "theirs"),
+            ];
+            let terminal: Variables = all
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.into()))
+                .collect();
+            let command = start.command(Some(&terminal));
+            let set = command
+                .get_envs()
+                .filter_map(|(name, value)| Some(format!("{}={}", name.to_str()?, value?.to_str()?)));
+            let mut set: Vec<String> = set.filter(|one| !one.starts_with("CODEX_HOME=")).collect();
+            set.sort();
+            set
+        };
+        let path = "PATH=/bin:/opt/tools:/usr/bin";
+        // The sign-in counts here, or the key the user gave Argus: not one that lies about.
+        assert_eq!(given(&start), ["COMPANY_KEY=k", path]);
+        start.cli.key = Some(("CODEX_API_KEY", Secret::parse("sk-1").unwrap()));
+        assert_eq!(given(&start), ["CODEX_API_KEY=sk-1", "COMPANY_KEY=k", path]);
     }
 }

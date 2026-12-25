@@ -4,6 +4,8 @@
 //! `400 {"error":"no such endpoint"}` (see [`super::ApiError::is_missing_endpoint`]).
 //! All types are tolerant in the same way as [`super::models`].
 
+use serde::Serialize;
+
 use super::client::encode_component;
 use super::models::wire;
 
@@ -102,7 +104,7 @@ wire! {
         pub project_id: String,
         pub project: String,
         pub title: String,
-        /// `"desktop" | "cli" | "exec" | "ide" | "other"`.
+        /// `"desktop" | "cli" | "exec" | "ide" | "argus" | "other"`; `argus`: a chat of this app.
         pub client: String,
         pub cwd: String,
         pub worktree: Option<String>,
@@ -341,6 +343,70 @@ wire! {
         pub new: Option<i64>,
         pub text: String,
     }
+
+    /// `GET projects/<id>/git?worktree=`: how far the work of a worktree got. From daemon v0.5 on.
+    pub struct GitState {
+        /// Empty while no branch is checked out.
+        pub branch: String,
+        pub default_branch: String,
+        /// Files with changes that no commit has.
+        pub changed: i64,
+        /// The first of them, by name. Empty from a daemon that only counts them.
+        pub files: Vec<String>,
+        /// Commits the default branch does not have.
+        pub ahead: i64,
+        /// Commits the remote does not have.
+        pub unpushed: i64,
+        /// Such as `origin/main`; empty while the branch is on no remote.
+        pub upstream: String,
+        /// Where a branch without an upstream goes; empty without a remote.
+        pub remote: String,
+        /// The `gh` command is there.
+        pub gh: bool,
+        /// The branch's pull request, only when it was asked for.
+        pub pr: Option<PullRequest>,
+        /// Why the rest is not known; empty when it is.
+        pub error: String,
+    }
+
+    /// `git.pr`.
+    pub struct PullRequest {
+        pub number: i64,
+        pub url: String,
+        /// GitHub's word: `OPEN`, `MERGED`, `CLOSED`.
+        pub state: String,
+        pub title: String,
+    }
+
+    /// Answer of `POST projects/<id>/git`. A failure is an error status with git's own words.
+    pub struct GitDone {
+        /// What was done, in a sentence.
+        pub text: String,
+        /// The pull request, when one was opened.
+        pub url: String,
+    }
+}
+
+/// Body of `POST projects/<id>/git`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct GitAction {
+    pub worktree: String,
+    /// `"commit" | "push" | "pr"`.
+    #[serde(rename = "do")]
+    pub action: &'static str,
+    /// Of a commit.
+    pub message: String,
+    /// Of a pull request, as the two below.
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+}
+
+impl PullRequest {
+    /// It can still be merged, so the branch needs no other one.
+    pub fn is_open(&self) -> bool {
+        self.state.eq_ignore_ascii_case("open")
+    }
 }
 
 impl Project {
@@ -414,6 +480,18 @@ pub fn diff_path(id: &str, worktree: &str, path: &str) -> String {
     )
 }
 
+/// `projects/<id>/git?worktree=<abs path>`; with `pr` the daemon also asks GitHub for the branch's
+/// pull request.
+pub fn git_path(id: &str, worktree: &str, pr: bool) -> String {
+    let path = format!("{}?worktree={}", git_action_path(id), encode_component(worktree));
+    if pr { path + "&pr=1" } else { path }
+}
+
+/// `projects/<id>/git`, for `POST`.
+pub fn git_action_path(id: &str) -> String {
+    format!("projects/{}/git", encode_component(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +518,34 @@ mod tests {
         );
         assert_eq!(trace_path("a/b"), "sessions/a%2Fb/trace");
         assert_eq!(project_path("ab", true), "projects/ab?background=1");
+        assert_eq!(git_path("ab", "/x y", false), "projects/ab/git?worktree=%2Fx%20y");
+        assert_eq!(git_path("ab", "/x", true), "projects/ab/git?worktree=%2Fx&pr=1");
+    }
+
+    #[test]
+    fn parses_the_git_state_with_and_without_a_pull_request() {
+        let state: GitState = from_value(&json!({
+            "branch": "argus/chat-fix", "default_branch": "main", "changed": 3, "ahead": 2, "unpushed": 2,
+            "upstream": "", "remote": "origin", "gh": true, "error": "",
+            "pr": {"number": 12, "url": "https://github.com/a/b/pull/12", "state": "OPEN", "title": "Fix"}}));
+        assert_eq!((state.changed, state.unpushed, state.remote.as_str()), (3, 2, "origin"));
+        assert!(state.pr.is_some_and(|pr| pr.is_open()));
+        let merged: GitState = from_value(&json!({"branch": null, "pr": {"number": 9, "state": "MERGED"}}));
+        assert_eq!(merged.branch, "");
+        assert!(!merged.pr.unwrap().is_open());
+        assert_eq!(from_value::<GitState>(&json!({"pr": null})).pr, None);
+    }
+
+    #[test]
+    fn a_git_action_names_what_to_do() {
+        let push = GitAction {
+            worktree: "/w".into(),
+            action: "push",
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&push).unwrap(),
+            json!({"worktree": "/w", "do": "push", "message": "", "title": "", "body": "", "draft": false})
+        );
     }
 }

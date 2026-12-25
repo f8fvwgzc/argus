@@ -1,0 +1,196 @@
+{
+ "now": 1797480000,
+ "rev": 6,
+ "epoch": "e1",
+ "older": false,
+ "questions": [
+  {
+   "id": "q-long",
+   "kind": "command",
+   "title": "Run this command?",
+   "command": "docker compose -f deploy/compose.yaml -f deploy/compose.test.yaml run --rm --no-deps -e DATABASE_URL=postgres://billing@db:5432/billing_test -e TZ=Europe/Berlin billing npm run test:integration -- --runInBand --testPathPattern='due-date|reminder|dunning|export' --verbose\necho 'step 1: compare the dates of batch 1 with the ones that are stored'\necho 'step 2: compare the dates of batch 2 with the ones that are stored'\necho 'step 3: compare the dates of batch 3 with the ones that are stored'\necho 'step 4: compare the dates of batch 4 with the ones that are stored'\necho 'step 5: compare the dates of batch 5 with the ones that are stored'\necho 'step 6: compare the dates of batch 6 with the ones that are stored'\necho 'step 7: compare the dates of batch 7 with the ones that are stored'\necho 'step 8: compare the dates of batch 8 with the ones that are stored'\necho 'step 9: compare the dates of batch 9 with the ones that are stored'\necho 'step 10: compare the dates of batch 10 with the ones that are stored'\necho 'step 11: compare the dates of batch 11 with the ones that are stored'\necho 'step 12: compare the dates of batch 12 with the ones that are stored'\necho 'step 13: compare the dates of batch 13 with the ones that are stored'\necho 'step 14: compare the dates of batch 14 with the ones that are stored'\necho 'step 15: compare the dates of batch 15 with the ones that are stored'",
+   "cwd": "/Users/dev/work/clients/north-wind/services/billing/payments-api-with-a-long-name/deploy",
+   "reason": "The integration tests need Docker and the network. They start a database, fill it with the invoices of the last year, compute every due date again, and compare them with the ones that are stored.",
+   "files": [],
+   "diff": null,
+   "fields": [],
+   "url": null,
+   "at": 1797479910000,
+   "choices": [
+    {
+     "id": "accept",
+     "label": "Yes"
+    },
+    {
+     "id": "accept_session",
+     "label": "Yes, and for this chat"
+    },
+    {
+     "id": "accept_always",
+     "label": "Yes, and always for `docker compose -f deploy/compose.yaml run --rm billing`"
+    },
+    {
+     "id": "decline",
+     "label": "No, go on without it"
+    },
+    {
+     "id": "cancel",
+     "label": "No, and stop"
+    }
+   ]
+  },
+  {
+   "id": "q-long-2",
+   "kind": "edit",
+   "title": "Make this change?",
+   "command": null,
+   "cwd": null,
+   "reason": null,
+   "files": [
+    {
+     "path": "deploy/compose.test.yaml",
+     "kind": "changed",
+     "added": 1,
+     "removed": 1
+    }
+   ],
+   "diff": null,
+   "fields": [],
+   "url": null,
+   "at": 1797479920000,
+   "choices": [
+    {
+     "id": "accept",
+     "label": "Yes"
+    },
+    {
+     "id": "decline",
+     "label": "No, go on without it"
+    }
+   ]
+  }
+ ],
+ "plan": [
+  {
+   "step": "Read the rules in docs/billing/due-dates.md and list every place that computes a due date, also in the jobs and in the export",
+   "status": "done"
+  },
+  {
+   "step": "Write one function and call it everywhere",
+   "status": "done"
+  },
+  {
+   "step": "Compare every stored date of the last year with what the function says",
+   "status": "running"
+  }
+ ],
+ "items": [
+  {
+   "seq": 1,
+   "rev": 1,
+   "at": 1797389002000,
+   "kind": "user",
+   "text": "Go through every place where we compute the due date of an invoice, compare them with the rules in docs/billing/due-dates.md and with what the accounting export expects, and make them one function without changing any date that is stored already.\nRule 1: an invoice that is sent on day 1 is due on the next working day after its terms, unless the customer has terms of their own.\nRule 2: an invoice that is sent on day 2 is due on the next working day after its terms, unless the customer has terms of their own.\nRule 3: an invoice that is sent on day 3 is due on the next working day after its terms, unless the customer has terms of their own.\nRule 4: an invoice that is sent on day 4 is due on the next working day after its terms, unless the customer has terms of their own.\nRule 5: an invoice that is sent on day 5 is due on the next working day after its terms, unless the customer has terms of their own.\nRule 6: an invoice that is sent on day 6 is due on the next working day after its terms, unless the customer has terms of their own.\nRule 7: an invoice that is sent on day 7 is due on the next working day after its terms, unless the customer has terms of their own.\nRule 8: an invoice that is sent on day 8 is due on the next working day after its terms, unless the customer has terms of their own.\nRule 9: an invoice that is sent on day 9 is due on the next working day after its terms, unless the customer has terms of their own.\nRule 10: an invoice that is sent on day 10 is due on the next working day after its terms, unless the customer has terms of their own.\nRule 11: an invoice that is sent on day 11 is due on the next working day after its terms, unless the customer has terms of their own.\nRule 12: an invoice that is sent on day 12 is due on the next working day after its terms, unless the customer has terms of their own.\nRule 13: an invoice that is sent on day 13 is due on the next working day after its terms, unless the customer has terms of their own.",
+   "running": false
+  },
+  {
+   "seq": 2,
+   "rev": 2,
+   "at": 1797389004000,
+   "kind": "reasoning",
+   "text": "**Reading the rules**\n\nI compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. I compare each rule with the code that is there. ",
+   "running": false,
+   "ms": 61000
+  },
+  {
+   "seq": 3,
+   "rev": 3,
+   "at": 1797389006000,
+   "kind": "tool",
+   "text": "",
+   "running": false,
+   "tool": "shell",
+   "args": "find . -name '*.ts' -path '*billing*' -not -path './node_modules/*' -exec grep -ln 'dueDate\\|due_date\\|setDate(' {} + | sort | uniq",
+   "output": "./services/billing/src/a-folder-with-a-long-name/another-one/file-number-0.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-1.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-2.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-3.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-4.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-5.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-6.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-7.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-8.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-9.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-10.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-11.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-12.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-13.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-14.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-15.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-16.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-17.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-18.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-19.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-20.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-21.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-22.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-23.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-24.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-25.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-26.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-27.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-28.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-29.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-30.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-31.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-32.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-33.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-34.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-35.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-36.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-37.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-38.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-39.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-40.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-41.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-42.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-43.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-44.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-45.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-46.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-47.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-48.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-49.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-50.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-51.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-52.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-53.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-54.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-55.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-56.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-57.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-58.ts\n./services/billing/src/a-folder-with-a-long-name/another-one/file-number-59.ts",
+   "ms": 5400,
+   "ok": true
+  },
+  {
+   "seq": 4,
+   "rev": 4,
+   "at": 1797389008000,
+   "kind": "tool",
+   "text": "",
+   "running": false,
+   "tool": "edit",
+   "args": "6 files",
+   "output": "--- a/src/api/trace.rs\n+++ b/src/api/trace.rs\n@@ -41,9 +41,14 @@ impl TraceEvent {\n     pub fn title(&self) -> &str {\n         &self.title\n     }\n \n-    pub fn failed(&self) -> bool {\n-        self.status == \"failed\"\n-    }\n+    /// The exit code of a command; `None` while it runs, and for every other step.\n+    pub fn exit_code(&self) -> Option<i32> {\n+        self.exit_code\n+    }\n+\n+    pub fn failed(&self) -> bool {\n+        self.exit_code.is_some_and(|code| code != 0)\n+    }\n }\n\n--- a/src/api/trace.rs\n+++ b/src/api/trace.rs\n@@ -41,9 +41,14 @@ impl TraceEvent {\n     pub fn title(&self) -> &str {\n         &self.title\n     }\n \n-    pub fn failed(&self) -> bool {\n-        self.status == \"failed\"\n-    }\n+    /// The exit code of a command; `None` while it runs, and for every other step.\n+    pub fn exit_code(&self) -> Option<i32> {\n+        self.exit_code\n+    }\n+\n+    pub fn failed(&self) -> bool {\n+        self.exit_code.is_some_and(|code| code != 0)\n+    }\n }\n\n--- a/src/api/trace.rs\n+++ b/src/api/trace.rs\n@@ -41,9 +41,14 @@ impl TraceEvent {\n     pub fn title(&self) -> &str {\n         &self.title\n     }\n \n-    pub fn failed(&self) -> bool {\n-        self.status == \"failed\"\n-    }\n+    /// The exit code of a command; `None` while it runs, and for every other step.\n+    pub fn exit_code(&self) -> Option<i32> {\n+        self.exit_code\n+    }\n+\n+    pub fn failed(&self) -> bool {\n+        self.exit_code.is_some_and(|code| code != 0)\n+    }\n }\n\n--- a/src/api/trace.rs\n+++ b/src/api/trace.rs\n@@ -41,9 +41,14 @@ impl TraceEvent {\n     pub fn title(&self) -> &str {\n         &self.title\n     }\n \n-    pub fn failed(&self) -> bool {\n-        self.status == \"failed\"\n-    }\n+    /// The exit code of a command; `None` while it runs, and for every other step.\n+    pub fn exit_code(&self) -> Option<i32> {\n+        self.exit_code\n+    }\n+\n+    pub fn failed(&self) -> bool {\n+        self.exit_code.is_some_and(|code| code != 0)\n+    }\n }\n\n--- a/src/api/trace.rs\n+++ b/src/api/trace.rs\n@@ -41,9 +41,14 @@ impl TraceEvent {\n     pub fn title(&self) -> &str {\n         &self.title\n     }\n \n-    pub fn failed(&self) -> bool {\n-        self.status == \"failed\"\n-    }\n+    /// The exit code of a command; `None` while it runs, and for every other step.\n+    pub fn exit_code(&self) -> Option<i32> {\n+        self.exit_code\n+    }\n+\n+    pub fn failed(&self) -> bool {\n+        self.exit_code.is_some_and(|code| code != 0)\n+    }\n }\n\n--- a/src/api/trace.rs\n+++ b/src/api/trace.rs\n@@ -41,9 +41,14 @@ impl TraceEvent {\n     pub fn title(&self) -> &str {\n         &self.title\n     }\n \n-    pub fn failed(&self) -> bool {\n-        self.status == \"failed\"\n-    }\n+    /// The exit code of a command; `None` while it runs, and for every other step.\n+    pub fn exit_code(&self) -> Option<i32> {\n+        self.exit_code\n+    }\n+\n+    pub fn failed(&self) -> bool {\n+        self.exit_code.is_some_and(|code| code != 0)\n+    }\n }\n",
+   "ms": 60,
+   "ok": true,
+   "files": [
+    {
+     "path": "services/billing/src/a-folder-with-a-long-name/another-one/file-number-0.ts",
+     "kind": "changed",
+     "added": 1200,
+     "removed": 900
+    },
+    {
+     "path": "services/billing/src/a-folder-with-a-long-name/another-one/file-number-1.ts",
+     "kind": "changed",
+     "added": 1201,
+     "removed": 900
+    },
+    {
+     "path": "services/billing/src/a-folder-with-a-long-name/another-one/file-number-2.ts",
+     "kind": "changed",
+     "added": 1202,
+     "removed": 900
+    },
+    {
+     "path": "services/billing/src/a-folder-with-a-long-name/another-one/file-number-3.ts",
+     "kind": "changed",
+     "added": 1203,
+     "removed": 900
+    },
+    {
+     "path": "services/billing/src/a-folder-with-a-long-name/another-one/file-number-4.ts",
+     "kind": "changed",
+     "added": 1204,
+     "removed": 900
+    },
+    {
+     "path": "services/billing/src/a-folder-with-a-long-name/another-one/file-number-5.ts",
+     "kind": "changed",
+     "added": 1205,
+     "removed": 900
+    }
+   ]
+  },
+  {
+   "seq": 5,
+   "rev": 5,
+   "at": 1797389010000,
+   "kind": "assistant",
+   "text": "Every place now calls `dueDate`. The dates that are stored already stay as they are, since only new invoices use the function. The dates that are stored already stay as they are, since only new invoices use the function. The dates that are stored already stay as they are, since only new invoices use the function. The dates that are stored already stay as they are, since only new invoices use the function. The dates that are stored already stay as they are, since only new invoices use the function. The dates that are stored already stay as they are, since only new invoices use the function. \n\n1. `services/billing/src/a-folder-with-a-long-name/another-one/file-number-1.ts` had its own rule for weekends.\n2. `services/billing/src/a-folder-with-a-long-name/another-one/file-number-2.ts` had its own rule for weekends.\n3. `services/billing/src/a-folder-with-a-long-name/another-one/file-number-3.ts` had its own rule for weekends.\n4. `services/billing/src/a-folder-with-a-long-name/another-one/file-number-4.ts` had its own rule for weekends.\n5. `services/billing/src/a-folder-with-a-long-name/another-one/file-number-5.ts` had its own rule for weekends.\n6. `services/billing/src/a-folder-with-a-long-name/another-one/file-number-6.ts` had its own rule for weekends.\n7. `services/billing/src/a-folder-with-a-long-name/another-one/file-number-7.ts` had its own rule for weekends.\n8. `services/billing/src/a-folder-with-a-long-name/another-one/file-number-8.ts` had its own rule for weekends.\n\n```ts\nexport const aVeryLongLineOfCode = invoices.filter((invoice) => invoice.sentAt !== null && invoice.dueAt === null).map((invoice) => dueDate(invoice.sentAt, invoice.terms));\n```",
+   "running": false
+  },
+  {
+   "seq": 6,
+   "rev": 6,
+   "at": 1797389012000,
+   "kind": "run",
+   "text": "",
+   "running": false,
+   "provider": "Codex",
+   "label": "my-company-gateway/gpt-6.2-sol-2026-12-01 · xhigh",
+   "ms": 3720000,
+   "ok": true,
+   "tokens": {
+    "input": 61200000,
+    "cached": 59900000,
+    "output": 412000,
+    "reasoning": 230000
+   }
+  }
+ ]
+}

@@ -5,11 +5,15 @@
 //! output, its command and exit status are read the way the proxy reads them
 //! ([`crate::responses`]), and the pair goes through
 //! [`crate::session::shadow_decide`]: every rule as if it were `on`, without a
-//! graph and without the conversation. Only aggregates are kept, in memory;
-//! nothing is written.
+//! graph and without the conversation. Only `repeat_lines` is told what the
+//! session shows before a text. Only aggregates are kept, in memory; nothing is
+//! written.
 
-use crate::command::{normalise, script_plan, ScriptPlan};
-use crate::responses::{command_of, is_script_header_text, unframe, Framed, SHELL_TOOLS};
+use crate::above::Above;
+use crate::command::{names_raw, normalise, script_plan, ScriptPlan};
+use crate::long::{self, Words};
+use crate::responses::{command_of, is_script_header_text, unframe, Framed, REPEAT_MIN_BYTES, SHELL_TOOLS};
+use crate::rules::RuleId;
 use crate::session::shadow_decide;
 use crate::shorten::RunStatus;
 use anyhow::Result;
@@ -17,7 +21,7 @@ use argus_retrieve::budget::count;
 use argus_usage::RolloutItem;
 use regex::Regex;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -111,13 +115,55 @@ static NOT_FOUND: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
-/// One text a call printed: the command it is judged by (empty: by content),
-/// the family it is counted in, the text and its status.
+/// One text a call printed: the command it is judged by (empty: by content, and
+/// by the script that printed it), the family it is counted in, the text and its
+/// status.
 struct Unit {
     command: String,
+    script: Option<String>,
     family: String,
     text: String,
     status: RunStatus,
+    /// What the call says of the commands that printed it. `None` when another tool
+    /// may have, or when it asked for all of it.
+    words: Option<Words>,
+    /// As [`RolloutItem::window`].
+    window: u32,
+}
+
+/// What commands printed in a session so far, since its last compaction.
+#[derive(Default)]
+struct Shown {
+    window: u32,
+    above: Above,
+    /// The texts a later copy is a pointer to.
+    whole: HashSet<String>,
+}
+
+impl Shown {
+    /// The tokens of `unit`, which no other rule changes, without the lines that stand
+    /// further up. `None` when they stay.
+    fn repeated(&mut self, unit: &Unit) -> Option<usize> {
+        if self.window != unit.window {
+            *self = Shown {
+                window: unit.window,
+                ..Shown::default()
+            };
+        }
+        let command = Some(unit.command.as_str()).filter(|command| !command.is_empty());
+        let once_more = command.is_some() && unit.text.len() >= REPEAT_MIN_BYTES && self.whole.contains(&unit.text);
+        // `shadow_decide` does not know the script that `long_output` judges a text by.
+        if once_more || long::shorten(&unit.text, Some(unit.words?)).is_some() {
+            return None;
+        }
+        let shorter = self.above.shorten(&unit.text);
+        let left_out = shorter.as_ref().map_or(&[][..], |shorter| &shorter.left_out[..]);
+        self.above.show("", &unit.text, left_out, command);
+        if shorter.is_none() && command.is_some() {
+            self.whole.insert(unit.text.clone());
+        }
+        shorter.map(|shorter| count(&shorter.text))
+    }
 }
 
 /// A shell call, for the corrected-command check.
@@ -158,8 +204,9 @@ pub fn replay_for(codex_home: &Path, days: i64, repo: Option<&Path>) -> Result<D
         report.files += 1;
         per_session.push(argus_usage::rollout_requests(&path).unwrap_or(0));
         let (units, runs) = read_session(&items, &mut report.scripts);
+        let mut shown = Shown::default();
         for unit in units {
-            add_unit(&mut report, &mut families, unit);
+            add_unit(&mut report, &mut families, &mut shown, unit);
         }
         let here = repo
             .is_none_or(|repo| argus_usage::rollout_cwd(&path).is_some_and(|cwd| Path::new(&cwd).starts_with(repo)));
@@ -202,9 +249,13 @@ pub fn replay_for(codex_home: &Path, days: i64, repo: Option<&Path>) -> Result<D
     Ok(report)
 }
 
-fn add_unit(report: &mut DiscoverReport, families: &mut BTreeMap<String, Family>, unit: Unit) {
+fn add_unit(report: &mut DiscoverReport, families: &mut BTreeMap<String, Family>, shown: &mut Shown, unit: Unit) {
     let tokens = count(&unit.text) as u64;
-    let fired = shadow_decide(&unit.command, &unit.text, unit.status);
+    let mut fired = shadow_decide(&unit.command, unit.script.as_deref(), &unit.text, unit.status);
+    if fired.is_empty() {
+        let repeated = shown.repeated(&unit);
+        fired.extend(repeated.map(|after| (RuleId::RepeatLines, tokens as usize, after)));
+    }
     let family = families.entry(unit.family.clone()).or_insert_with(|| Family {
         family: unit.family.clone(),
         ..Family::default()
@@ -334,9 +385,12 @@ fn read_session(items: &[RolloutItem], scripts: &mut ScriptStats) -> (Vec<Unit>,
                 first.get_or_insert_with(|| (text.clone(), status));
                 units.push(Unit {
                     command: ran.command.clone(),
+                    script: None,
                     family: family.clone(),
                     text,
                     status,
+                    words: (!names_raw(&ran.command)).then(|| Words::of_command(&ran.command)),
+                    window: output.window,
                 });
             }
             runs.push(first.map(|(text, status)| {
@@ -361,27 +415,41 @@ fn read_session(items: &[RolloutItem], scripts: &mut ScriptStats) -> (Vec<Unit>,
                 Some(_) => scripts.several_exec += 1,
                 None => scripts.unread += 1,
             }
-            units.extend(script_units(plan.as_ref(), &output.outputs));
+            let printed = script_units(&call.input, plan.as_ref(), &output.outputs);
+            units.extend(printed.into_iter().map(|unit| Unit {
+                words: Words::of_call(&call.input).filter(|_| !names_raw(&call.input)),
+                window: output.window,
+                ..unit
+            }));
             continue;
         }
         let family = format!("(tool) {}", call.name);
+        // It goes on with a command or a script, and which one is not looked up here.
+        let goes_on = matches!(call.name.as_str(), "write_stdin" | "wait");
+        let reads = Words {
+            reads: true,
+            ..Words::default()
+        };
         for raw in &output.outputs {
             let (text, status) = plain(raw);
             units.push(Unit {
                 command: String::new(),
+                script: None,
                 family: family.clone(),
                 text,
                 status,
+                words: goes_on.then_some(reads),
+                window: output.window,
             });
         }
     }
     (units, runs)
 }
 
-/// The units of a code-mode script's output: each printed part judged by its
-/// command when the plan says whose it is (as the proxy does), else by its
-/// content.
-fn script_units(plan: Option<&ScriptPlan>, outputs: &[String]) -> Vec<Unit> {
+/// The units of the output of a code-mode script (`input`): each printed part
+/// judged by its command when the plan says whose it is (as the proxy does), else
+/// by its content.
+fn script_units(input: &str, plan: Option<&ScriptPlan>, outputs: &[String]) -> Vec<Unit> {
     let (outer, texts): (RunStatus, &[String]) = match outputs.first() {
         Some(head) if is_script_header_text(head) => (
             RunStatus {
@@ -419,9 +487,12 @@ fn script_units(plan: Option<&ScriptPlan>, outputs: &[String]) -> Vec<Unit> {
         for (text, status) in pieces {
             units.push(Unit {
                 command: command.clone().unwrap_or_default(),
+                script: command.is_none().then(|| input.to_string()),
                 family: family.clone(),
                 text,
                 status,
+                words: None,
+                window: 0,
             });
         }
     }

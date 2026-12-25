@@ -20,13 +20,11 @@
 //! Pure functions over [`RolloutSeries`]; the only file read is `config.toml`,
 //! and nothing is ever written.
 use crate::codex::{ReqKind, ReqUsage, RolloutSeries};
+use crate::prices::Weights;
 use crate::trim;
 use serde::Serialize;
 use std::path::Path;
 
-/// Weights of the cost model: uncached input 1, cached input 0.1, output 8.
-pub const CACHED_WEIGHT: f64 = 0.1;
-pub const OUTPUT_WEIGHT: f64 = 8.0;
 /// A session is long from this many requests and this mean input per request. The
 /// mean of a session that compacts at 150,000 tokens is well below that limit, so
 /// the filter has to be too, or it hides every session of someone who already
@@ -150,8 +148,8 @@ impl Run {
         }
     }
 
-    fn finish(mut self) -> Run {
-        self.cost = cost(self.input, self.cached, self.output);
+    fn finish(mut self, weights: Weights) -> Run {
+        self.cost = weights.cost(self.input, self.cached, self.output);
         self.mean_input = if self.requests > 0 {
             self.input / self.requests as i64
         } else {
@@ -159,12 +157,6 @@ impl Run {
         };
         self
     }
-}
-
-/// Uncached-input equivalents: cached input at a tenth, output at eight times.
-pub fn cost(input: i64, cached: i64, output: i64) -> f64 {
-    let cached = cached.clamp(0, input.max(0));
-    CACHED_WEIGHT * cached as f64 + (input - cached) as f64 + OUTPUT_WEIGHT * output as f64
 }
 
 /// How far the model at the session's own limit is from what was measured, in percent.
@@ -206,6 +198,8 @@ pub struct Candidate {
 pub struct Analysis {
     pub session_id: String,
     pub model: String,
+    /// What the costs of this session are counted with.
+    pub weights: Weights,
     pub work_requests: usize,
     pub limit: i64,
     pub limit_source: LimitSource,
@@ -285,6 +279,7 @@ struct Model {
     post: i64,
     window: i64,
     rework: Rework,
+    weights: Weights,
 }
 
 /// What Codex read again after compactions.
@@ -442,7 +437,7 @@ impl Model {
                 thrash = true;
             }
         }
-        (run.finish(), thrash)
+        (run.finish(self.weights), thrash)
     }
 }
 
@@ -493,11 +488,11 @@ struct Reread {
 }
 
 impl Reread {
-    fn of(rollout: &Path) -> Reread {
+    fn of(rollout: &Path, model: &str) -> Reread {
         let Ok(timeline) = trim::read_timeline(rollout, trim::approx_count) else {
             return Reread::default();
         };
-        let (seen, places) = trim::reread_places(&timeline);
+        let (seen, places) = trim::reread_places(&timeline, Weights::of_model(model));
         Reread {
             tokens: (seen.compactions > 0).then(|| seen.tokens.max(0) / seen.compactions as i64),
             places,
@@ -512,6 +507,7 @@ fn analyse_with(series: &RolloutSeries, opts: &Options, reread: &Reread) -> Opti
     }
     let work = work_of(&work_refs);
     let m = work_refs.len();
+    let weights = Weights::of_model(&series.model);
     // What was measured: every request, the compaction requests included.
     let mut measured = Run::default();
     for r in &series.requests {
@@ -523,7 +519,7 @@ fn analyse_with(series: &RolloutSeries, opts: &Options, reread: &Reread) -> Opti
         );
     }
     measured.compactions = series.compactions.len() as u64;
-    let measured = measured.finish();
+    let measured = measured.finish(weights);
 
     let window = series.context_window.unwrap_or(DEFAULT_USABLE_WINDOW);
     let raw_window = (window as f64 / USABLE_SHARE).round() as i64;
@@ -609,6 +605,7 @@ fn analyse_with(series: &RolloutSeries, opts: &Options, reread: &Reread) -> Opti
         summary,
         post,
         window,
+        weights,
     };
     let (baseline, _) = model.run(Some(limit));
     let error_pct = ErrorPct {
@@ -661,6 +658,7 @@ fn analyse_with(series: &RolloutSeries, opts: &Options, reread: &Reread) -> Opti
     Some(Analysis {
         session_id: series.session_id.clone(),
         model: series.model.clone(),
+        weights,
         work_requests: m,
         limit,
         limit_source,
@@ -696,7 +694,7 @@ pub fn is_long(series: &RolloutSeries) -> bool {
 }
 
 /// The caveat the page and the command print with every figure.
-pub const CAVEAT: &str = "An estimate, not a measurement: the work is replayed with the output tokens and the growth of each request as they were, and Codex would work from a summary after each compaction, which this cannot model. The files Codex read again after a compaction are taken out where the session had them, and the mean of them, counted approximately, is added after every compaction of the replay. Changes are against the model at your current limit, so the model's own error cancels to first order. Exact on a clean synthetic series, within 5% on a noisy one; a limit inferred from the compactions seen is approximate (within about one growth step, possibly low by the tokens Codex adds that the last response did not report). Argus never changes your configuration: set model_auto_compact_token_limit in ~/.codex/config.toml yourself if you decide to.";
+pub const CAVEAT: &str = "An estimate, not a measurement: the work is replayed with the output tokens and the growth of each request as they were, and Codex would work from a summary after each compaction, which this cannot model. The files Codex read again after a compaction are taken out where the session had them, and the mean of them, counted approximately, is added after every compaction of the replay. Changes are against the model at your current limit, so the model's own error cancels to first order. Exact on a clean synthetic series, within 5% on a noisy one; a limit inferred from the compactions seen is approximate (within about one growth step, possibly low by the tokens Codex adds that the last response did not report). Costs are in uncached input tokens, by the public price ratios of each session's model. To use another limit, choose it under \"Codex compacts at\" in Argus's Settings; with an API key, set model_auto_compact_token_limit in ~/.codex/config.toml yourself.";
 
 /// What the command and the page show: the analysis of every long session of
 /// the last days, with a total over them.
@@ -704,7 +702,6 @@ pub const CAVEAT: &str = "An estimate, not a measurement: the work is replayed w
 pub struct WhatIf {
     pub generated_at: i64,
     pub days: i64,
-    pub weights: serde_json::Value,
     pub sessions: Vec<Analysis>,
     pub total: Option<Total>,
     /// Rollouts read, and how many of them were long.
@@ -780,7 +777,7 @@ pub fn whatif(codex_home: &Path, days: i64, session: Option<&str>, opts: &Option
             usage_records: series.usage_records,
             compaction_requests: series.requests.iter().filter(|r| r.kind == ReqKind::Compaction).count(),
         });
-        if let Some(a) = analyse_with(&series, opts, &Reread::of(f)) {
+        if let Some(a) = analyse_with(&series, opts, &Reread::of(f, &series.model)) {
             sessions.push(a);
         }
     }
@@ -814,7 +811,6 @@ pub fn whatif(codex_home: &Path, days: i64, session: Option<&str>, opts: &Option
     WhatIf {
         generated_at: now,
         days,
-        weights: serde_json::json!({"cached": CACHED_WEIGHT, "uncached": 1.0, "output": OUTPUT_WEIGHT}),
         sessions,
         total,
         rollouts_read: read,
@@ -855,6 +851,11 @@ pub fn render(w: &WhatIf, explain: bool) -> String {
             a.limit_source,
             a.observed_compactions,
             a.confidence
+        );
+        let _ = writeln!(
+            o,
+            "  cost: in uncached input tokens, a cached one counts {} and an output token {}",
+            a.weights.cached, a.weights.output
         );
         let _ = writeln!(
             o,

@@ -13,7 +13,7 @@ use std::time::Instant;
 
 /// Put the question on a thread of its own.
 pub(crate) fn start(slot: Slot, shared: &Arc<Shared>, host: &Arc<dyn Host>, task: Task, ask: ApiAsk) -> Result<()> {
-    slot.launch(|| Ok(((), Stopper::Ask(ask.cancel.clone()))))?;
+    slot.launch(&task.dir, || Ok(((), Stopper::Ask(ask.cancel.clone()))))?;
     let job = Job::begin(shared, host, task);
     let host = host.clone();
     std::thread::spawn(move || talk(&job, &*host, ask));

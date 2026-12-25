@@ -612,6 +612,35 @@ fn compact_whatif_lists_a_long_session_with_a_baseline_row_and_one_row_per_candi
 }
 
 #[test]
+fn compact_whatif_weighs_a_session_with_the_prices_of_its_model() {
+    let (mut series, _) = series_of(&clean(Shape::V2, 200));
+    for (model, cached, output) in [
+        ("gpt-6.2-sol", 0.05, 5.0),
+        ("gpt-6-sol", 0.1, 5.0),
+        ("gpt-test", 0.1, 8.0),
+    ] {
+        series.model = model.to_string();
+        let a = analyse(&series, &Options::default()).unwrap();
+        for run in [&a.measured, &a.model_run, &a.candidates[0].run] {
+            let cost = (run.input - run.cached) as f64 + cached * run.cached as f64 + output * run.output as f64;
+            assert!((run.cost - cost).abs() < 1e-3, "{model}: {run:?}");
+        }
+    }
+    let home = home_with_one_long_session();
+    let w = whatif(home.path(), 100_000, None, &Options::default());
+    let v = serde_json::to_value(&w).unwrap();
+    assert_eq!(
+        v["sessions"][0]["weights"],
+        json!({ "cached": 0.1, "uncached": 1.0, "output": 8.0 })
+    );
+    let text = render(&w, false);
+    assert!(
+        text.contains("a cached one counts 0.1 and an output token 8\n"),
+        "{text}"
+    );
+}
+
+#[test]
 fn compact_whatif_reports_nothing_when_no_session_is_long_and_leaves_the_home_untouched() {
     let home = tempfile::tempdir().unwrap();
     let day = home.path().join("sessions/2026/01/01");

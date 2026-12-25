@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::channel::oneshot;
 use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 use serde_json::{Value, json};
 
@@ -226,7 +227,7 @@ impl BoardData {
         cx.notify();
     }
 
-    fn say(&self, why: String, cx: &mut Context<Self>) {
+    pub fn say(&self, why: String, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| s.say(why, Tone::Bad, cx));
     }
 
@@ -395,19 +396,29 @@ impl BoardData {
         );
     }
 
-    /// Creates a context, or changes the one with this id.
-    pub fn save_context(&mut self, id: Option<&str>, fields: Value, cx: &mut Context<Self>) {
+    /// Creates a context, or changes the one with this id, and tells how it went: the text is still in
+    /// its dialog, and an error belongs there.
+    pub fn save_context(
+        &mut self,
+        id: Option<&str>,
+        fields: Value,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<(), String>> {
         let path = id.map_or_else(|| board::contexts_path().to_string(), board::context_path);
-        self.send(
-            move |c| post::<BoardContext>(c, &path, &fields),
-            |this, context, _| {
+        let (tell, told) = oneshot::channel();
+        self.pending.sent();
+        let answered = |this: &mut Self, answer: Result<BoardContext, ApiError>, _: &mut Context<Self>| {
+            this.pending.answered();
+            let saved = answer.map(|context| {
                 this.edit(|board| match board.contexts.iter_mut().find(|c| c.id == context.id) {
                     Some(old) => *old = context,
                     None => board.contexts.push(context),
                 });
-            },
-            cx,
-        );
+            });
+            tell.send(saved.map_err(|error| error.to_string())).ok();
+        };
+        self.call(move |c| post::<BoardContext>(c, &path, &fields), answered, cx);
+        told
     }
 
     /// Deletes a context and its links.

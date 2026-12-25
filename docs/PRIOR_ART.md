@@ -181,9 +181,9 @@ summarise a format Argus does not recognise).
 - Attributing `write_stdin` polls to their command: a poll is a fragment of the run.
 - A re-orientation item after a compaction as a default: it may repeat Codex's own summary.
   Since the release after 0.1.0 there is an answer to give by measuring: `working_map`
-  counts what Codex looks up again after a compaction (shadow, the default, sends nothing),
-  and a map of files and lines, which a summary rarely has, is sent only in a test the user
-  starts, after half of the compactions. See "Does Argus save?" in `docs/PROXY.md`.
+  counts what Codex looks up again after a compaction, and a map of files and lines, which a
+  summary rarely has, is sent after half of the compactions, as a test (the default since 0.5.0;
+  `shadow` only counts). See "Does Argus save?" in `docs/PROXY.md`.
 - Re-deciding old items once the cache is cold: a wrong guess bills the whole prefix
   uncached.
 - A terse or scope sentence added every turn, nudges based on context fill: they change
@@ -268,13 +268,15 @@ JSON).
   rollouts: `argus usage trim-whatif` reports the outputs of file reads, in the first 20
   requests after a compaction, of files read before it, and their cost-weighted tokens.
   The proxy now counts the same in every conversation that passes through it
-  (`working_map`, in shadow by default), and can build the note of the working set: shadow
-  first, sent only in a test the user starts, where a coin gives it to half of the
-  compactions and the page compares the halves. Whether it pays for itself is not measured
+  (`working_map`), and builds the note of the working set: since 0.5.0 a coin gives it to half of
+  the compactions and the page compares the halves; before, only in a test the user started. Whether it pays for itself is not measured
   yet. No code was copied.
 - **Adopted: what a session received, kept per session.** Gortex scopes every ledger to
   an MCP session. Argus's daemon now issues `Mcp-Session-Id` and keeps the source it sent
-  per session (before, one record was shared by every client of a folder).
+  per session (before, one record was shared by every client of a folder). Since 0.5.0 this
+  goes by the Codex thread that a call names, and only as long as nothing leaves the
+  conversation: after a compaction, a step back or a restart, for a call out of a script and
+  for any client that does not say who asks, every answer is whole.
 - **Adopted: conditional answers** (Gortex's ETag and `if_none_match`). A repeated call
   whose answer did not change gets a one-line pointer to the earlier call. Argus needs no
   argument for it: the server remembers the answer's hash, and a third ask sends the

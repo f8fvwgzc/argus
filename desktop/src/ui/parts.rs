@@ -33,8 +33,8 @@ const LEAD_BOX: f32 = 18.;
 const NAV_ICON: f32 = 15.;
 /// Rows of a group start this much further in.
 const SUB_INDENT: f32 = 12.;
-/// Buttons of the sidebar's toolbar.
-const FOOTER_BUTTON: f32 = 28.;
+/// Buttons of the sidebar's toolbar: six pages and the settings fit next to each other.
+const FOOTER_BUTTON: f32 = 26.;
 /// Height of the sidebar's toolbar.
 pub const FOOTER_HEIGHT: Pixels = px(43.);
 /// A full page's margin, and a list column's.

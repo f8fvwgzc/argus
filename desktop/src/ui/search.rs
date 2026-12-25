@@ -210,15 +210,13 @@ impl SearchPanel {
         let panel = cx.entity();
         window.open_dialog(cx, move |dialog, window, _| {
             let height = px(HEIGHT).min(window.viewport_size().height - px(TOP + 48.));
-            let (closed, asks) = (panel.clone(), panel.clone());
+            let closed = panel.clone();
             dialog
                 .w(px(WIDTH))
                 .margin_top(px(TOP))
                 .px(theme::XL)
                 .py(theme::LG)
                 .close_button(false)
-                // Return closes a dialog. An answer is read in this one.
-                .on_ok(move |_, _, cx| asks.read(cx).tab != Tab::Ask)
                 .on_close(move |_, _, cx| closed.update(cx, |this, cx| this.closed(cx)))
                 .child(div().h(height).child(panel.clone()))
         });

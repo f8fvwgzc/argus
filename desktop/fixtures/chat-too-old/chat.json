@@ -1,0 +1,24 @@
+{
+ "now": 1797480000,
+ "codex": {
+  "path": "/opt/homebrew/bin/codex",
+  "version": "0.151.0",
+  "ready": false,
+  "signed_in": false,
+  "account": "",
+  "error": "Codex 0.151.0 is too old for chats, they need 0.160.0 or newer. Update it with `npm install -g @openai/codex@latest`."
+ },
+ "through": true,
+ "route_note": "",
+ "wrap": {
+  "state": "on",
+  "text": ""
+ },
+ "models": [],
+ "defaults": {
+  "model": "",
+  "effort": "high",
+  "access": "work"
+ },
+ "open": []
+}

@@ -1,0 +1,24 @@
+{
+ "now": 1797480000,
+ "codex": {
+  "path": "/opt/homebrew/bin/codex",
+  "version": "0.160.0",
+  "ready": false,
+  "signed_in": false,
+  "account": "",
+  "error": "Codex is not signed in. Run `codex login` in a terminal."
+ },
+ "through": true,
+ "route_note": "",
+ "wrap": {
+  "state": "on",
+  "text": ""
+ },
+ "models": [],
+ "defaults": {
+  "model": "",
+  "effort": "high",
+  "access": "work"
+ },
+ "open": []
+}

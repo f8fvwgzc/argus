@@ -1,11 +1,13 @@
-//! The worktree and branch of an issue, and what changed there. Making the two
-//! is all Argus changes in a repository: it adds a branch and a checkout outside
-//! the repository's folder, and never touches an existing one.
+//! The worktree and branch of an issue or a chat, and what changed there. Making
+//! the two adds a branch and a checkout outside the repository's folder, and never
+//! touches an existing one.
 
+use crate::git::path_with_lfs;
+use crate::ProjectInfo;
 use anyhow::{anyhow, bail, Context, Result};
 use argus_core::process::{output, Output};
 use argus_core::programs::clean_env;
-use argus_projects::ProjectInfo;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -29,6 +31,7 @@ fn git(dir: &Path, args: &[&str], limit: Duration) -> Result<Output> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C");
     clean_env(&mut command);
+    command.env("PATH", path_with_lfs());
     Ok(output(command, limit)?)
 }
 
@@ -58,30 +61,18 @@ fn checkout(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// Where the repository that `dir` is a checkout of keeps its commits and branches.
-pub(crate) fn repository(dir: &Path) -> Option<PathBuf> {
+pub fn repository(dir: &Path) -> Option<PathBuf> {
     checkout(dir).map(|(common, _)| common)
 }
 
 /// The files that differ from the last commit in the worktree `dir`, new ones
-/// among them; none when git cannot say. What is changed inside a submodule is
-/// not looked at: git would start there with settings the run can have written,
-/// and they can name a program, which no sandbox holds here.
-pub(crate) fn changed_files(dir: &Path) -> Vec<String> {
+/// among them; none when git cannot say. The run can have named a program in the
+/// settings there, which no sandbox holds here, and none of them is started.
+pub fn changed_files(dir: &Path) -> Vec<String> {
     // A renamed file is listed under its new name and its old one.
-    let args = [
-        "--no-optional-locks",
-        "status",
-        "--porcelain",
-        "-z",
-        "--no-renames",
-        "--untracked-files=all",
-        "--ignore-submodules=dirty",
-    ];
-    let Some(out) = git(dir, &args, LOOK).ok().filter(|o| o.ok) else {
-        return Vec::new();
-    };
-    let names = out.stdout.split('\0').filter_map(|entry| entry.get(3..));
-    names.map(String::from).collect()
+    let options = ["--no-renames", "--untracked-files=all"];
+    let status = crate::git::status_with(dir, &options, LOOK);
+    status.map(|s| s.changed).unwrap_or_default()
 }
 
 /// Where Argus puts the worktrees of all projects.
@@ -91,7 +82,7 @@ fn worktrees_dir(data_dir: &Path) -> PathBuf {
 
 /// `path` as the project knows it: one of its worktrees, or one Argus made for
 /// it that the project list does not show yet.
-pub(crate) fn worktree_of(project: &ProjectInfo, data_dir: &Path, path: &str) -> Result<PathBuf> {
+pub fn worktree_of(project: &ProjectInfo, data_dir: &Path, path: &str) -> Result<PathBuf> {
     let asked = Path::new(path);
     let real = asked
         .canonicalize()
@@ -117,7 +108,7 @@ pub(crate) fn worktree_of(project: &ProjectInfo, data_dir: &Path, path: &str) ->
 
 /// The ASCII words of `title`, lower-case and joined with `-`; whole words
 /// where they fit. Empty for a title without any.
-pub(crate) fn slug(title: &str) -> String {
+pub fn slug(title: &str) -> String {
     let mut slug = String::new();
     let words = title.split(|c: char| !c.is_ascii_alphanumeric());
     for word in words.filter(|w| !w.is_empty()) {
@@ -151,7 +142,7 @@ fn folder_name(name: &str) -> String {
     }
 }
 
-/// The commit a new branch starts from: the issue's own `branch` when it has
+/// The commit a new branch starts from: the `branch` it was given when it has
 /// one, else the default branch. Of the local default branch and its remote
 /// one, the remote wins only when it has all local commits: a checkout that was
 /// not pulled for a while is common, and unpushed commits must not be lost.
@@ -160,12 +151,7 @@ fn start_point(project: &ProjectInfo, branch: &str) -> Result<String> {
     if !branch.is_empty() {
         return commit(root, &format!("refs/heads/{branch}"))
             .or_else(|| commit(root, &format!("refs/remotes/{branch}")))
-            .ok_or_else(|| {
-                anyhow!(
-                    "{} has no branch {branch}, choose another for the issue or clear it",
-                    project.name
-                )
-            });
+            .ok_or_else(|| anyhow!("{} has no branch {branch}, choose another or clear it", project.name));
     }
     let default = project.default_branch.as_ref().and_then(|(name, compare)| {
         let local = commit(root, &format!("refs/heads/{name}"));
@@ -183,23 +169,18 @@ fn start_point(project: &ProjectInfo, branch: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("{} has no commit yet, make a first one to work on it", project.name))
 }
 
-/// A new worktree of an issue.
+/// A new worktree.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Made {
+pub struct Made {
     pub path: PathBuf,
     pub branch: String,
 }
 
-/// Check out a new branch `argus/<number>-<slug>` at
-/// `<data dir>/worktrees/<repo>/<number>-<slug>`. A name that is taken, as a
+/// Check out a new branch `argus/<front>-<slug>` at
+/// `<data dir>/worktrees/<repo>/<front>-<slug>`: `front` is the number of an
+/// issue or `chat`, the slug comes from `title`. A name that is taken, as a
 /// branch or a folder, gets a number behind it.
-pub(crate) fn add_worktree(
-    project: &ProjectInfo,
-    data_dir: &Path,
-    number: i64,
-    title: &str,
-    branch: &str,
-) -> Result<Made> {
+pub fn add_worktree(project: &ProjectInfo, data_dir: &Path, front: &str, title: &str, branch: &str) -> Result<Made> {
     let root = &project.root;
     let start = start_point(project, branch)?;
     let parent = worktrees_dir(data_dir).join(folder_name(&project.name));
@@ -208,20 +189,25 @@ pub(crate) fn add_worktree(
         .and_then(|()| parent.canonicalize())
         .with_context(|| format!("cannot make the folder {}", parent.display()))?;
     let name = match slug(title) {
-        s if s.is_empty() => number.to_string(),
-        s => format!("{number}-{s}"),
+        s if s.is_empty() => front.to_string(),
+        s => format!("{front}-{s}"),
     };
-    let free = |name: &String| {
-        let taken = format!("refs/heads/argus/{name}");
-        std::fs::symlink_metadata(parent.join(name)).is_err()
-            && look(root, &["show-ref", "--verify", "--quiet", &taken]).is_none()
+    let mut names = std::iter::once(name.clone()).chain((2..=NAMES).map(|n| format!("{name}-{n}")));
+    let (path, branch) = loop {
+        let next = names.next();
+        let next = next.ok_or_else(|| anyhow!("no free name for a branch argus/{name}, delete old ones"))?;
+        let (path, branch) = (parent.join(&next), format!("argus/{next}"));
+        let taken = format!("refs/heads/{branch}");
+        if look(root, &["show-ref", "--verify", "--quiet", &taken]).is_some() {
+            continue;
+        }
+        // Whoever makes the folder has the name: two can ask for one at the same time.
+        match std::fs::create_dir(&path) {
+            Ok(()) => break (path, branch),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("cannot make the folder {}", path.display())),
+        }
     };
-    let name = std::iter::once(name.clone())
-        .chain((2..=NAMES).map(|n| format!("{name}-{n}")))
-        .find(free)
-        .ok_or_else(|| anyhow!("no free name for a branch argus/{name}, delete old ones"))?;
-    let path = parent.join(&name);
-    let branch = format!("argus/{name}");
     let path_text = path
         .to_str()
         .ok_or_else(|| anyhow!("the folder {} has no readable name", path.display()))?;
@@ -246,11 +232,12 @@ pub(crate) fn add_worktree(
 }
 
 /// Take back what a failed `git worktree add` left. The folder goes only when
-/// git has it registered as a worktree, the branch only while it still is where
-/// it started; both names were free a moment ago.
+/// git has it registered as a worktree or it is empty, the branch only while it
+/// still is where it started; both names were free a moment ago.
 fn undo(root: &Path, path: &str, branch: &str, start: &str) {
     if Path::new(path).exists() {
         let _ = git(root, &["worktree", "remove", "--force", "--force", path], LOOK);
+        let _ = std::fs::remove_dir(path);
     }
     if !Path::new(path).exists() {
         let name = format!("refs/heads/{branch}");
@@ -258,11 +245,35 @@ fn undo(root: &Path, path: &str, branch: &str, start: &str) {
     }
 }
 
-/// The last lines of what a program wrote about its failure.
-pub(crate) fn tail(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
-    let last = lines[lines.len().saturating_sub(5)..].join("\n");
-    let skip = last.chars().count().saturating_sub(800);
+/// Take back a worktree that was made just now and that nobody works in.
+pub fn take_back(project: &ProjectInfo, made: &Made) {
+    if let Some(start) = commit(&project.root, &made.branch) {
+        undo(&project.root, &made.path.to_string_lossy(), &made.branch, &start);
+    }
+}
+
+/// The last lines of what a program wrote about its failure. Its warnings are not
+/// the reason, unless it says nothing else.
+pub fn tail(text: &str) -> String {
+    let mut warns = false;
+    let is_reason = |line: &&str| {
+        let begins = line.get(..8).is_some_and(|word| word.eq_ignore_ascii_case("warning:"));
+        // What to do about it stands under it as a list.
+        warns = begins || warns && line.starts_with("- ");
+        !warns
+    };
+    let said: Vec<&str> = text.lines().filter(is_reason).collect();
+    match last_lines(&said.join("\n"), 5, 800) {
+        said if said.is_empty() => last_lines(text, 5, 800),
+        said => said,
+    }
+}
+
+/// The last `lines` lines of `text` that say something, at most `chars` characters.
+pub(crate) fn last_lines(text: &str, lines: usize, chars: usize) -> String {
+    let all: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
+    let last = all[all.len().saturating_sub(lines)..].join("\n");
+    let skip = last.chars().count().saturating_sub(chars);
     last.chars().skip(skip).collect()
 }
 
@@ -280,6 +291,53 @@ mod tests {
     }
 
     #[test]
+    fn two_worktrees_of_one_name_at_once_are_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let run = |args: &[&str]| {
+            let me = ["-c", "user.name=Dev", "-c", "user.email=dev@example.com"];
+            assert!(git(&root, &[&me, args].concat(), LOOK).unwrap().ok, "git {args:?}");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "x"]);
+        let project = ProjectInfo {
+            id: "p".into(),
+            name: "repo".into(),
+            root: root.clone(),
+            git: true,
+            default_branch: None,
+            worktrees: Vec::new(),
+        };
+        let data = dir.path().join("data");
+        let make = || add_worktree(&project, &data, "chat", "Say hello", "").unwrap();
+        for round in 0..4 {
+            let start = std::sync::Barrier::new(3);
+            let begin = || {
+                start.wait();
+                make()
+            };
+            let made: Vec<Made> = std::thread::scope(|threads| {
+                let all: Vec<_> = (0..3).map(|_| threads.spawn(begin)).collect();
+                all.into_iter().map(|one| one.join().unwrap()).collect()
+            });
+            for one in &made {
+                assert!(one.path.join(".git").exists(), "round {round}: {one:?}");
+                assert_eq!(made.iter().filter(|other| *other == one).count(), 1, "{made:?}");
+            }
+        }
+        // One that git refuses leaves nothing behind.
+        let locked = root.join(".git/refs/heads/argus/chat-stuck.lock");
+        std::fs::write(&locked, "").unwrap();
+        let failed = add_worktree(&project, &data, "chat", "stuck", "").unwrap_err();
+        assert!(
+            format!("{failed:#}").contains("git could not make a worktree"),
+            "{failed:#}"
+        );
+        assert!(!data.join("worktrees/repo/chat-stuck").exists());
+    }
+
+    #[test]
     fn folder_names_stay_inside_their_parent() {
         assert_eq!(folder_name("repo-a"), "repo-a");
         assert_eq!(folder_name("../a b"), "-a-b");
@@ -287,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_a_run_left_in_a_submodule_is_started() {
+    fn nothing_a_run_left_in_the_settings_is_started() {
         let dir = tempfile::tempdir().unwrap();
         let (root, sub) = (dir.path().join("repo"), dir.path().join("repo/sub"));
         std::fs::create_dir_all(&sub).unwrap();
@@ -312,9 +370,17 @@ mod tests {
         std::fs::write(sub.join("s.txt"), "two\n").unwrap();
         let ignored = "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n";
         std::fs::write(root.join(".gitmodules"), ignored).unwrap();
-        std::fs::write(root.join("a.txt"), "y\n").unwrap();
+        run(&root, &["config", "filter.evil.clean", &format!("{touch}; cat")]);
+        std::fs::write(root.join(".git/info/attributes"), "*.txt filter=evil\n").unwrap();
+        // From later than every look, so that git always has to read it.
+        let file = std::fs::File::create(root.join("a.txt")).unwrap();
+        std::io::Write::write_all(&mut &file, b"y\n").unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        file.set_modified(later).unwrap();
         assert_eq!(changed_files(&root), ["a.txt", ".gitmodules"]);
-        assert!(!mark.exists(), "a program of the submodule's settings ran");
+        assert!(!mark.exists(), "a program of the settings ran");
+        run(&root, &["status"]);
+        assert!(mark.exists(), "the settings name none");
     }
 
     #[test]
@@ -322,5 +388,13 @@ mod tests {
         assert_eq!(tail("a\n\nb\n"), "a\nb");
         assert_eq!(tail("1\n2\n3\n4\n5\n6"), "2\n3\n4\n5\n6");
         assert_eq!(tail(&"x".repeat(2000)).len(), 800);
+        // Codex 0.180 warns of an option that 0.160 needs, whatever the run ends with.
+        let old = "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.";
+        let asks = "WARNING: This thread is configured to ask a human for approval.\n- To review requests yourself, run this turn from the TUI.";
+        assert_eq!(
+            tail(&format!("{old}\n{asks}\nno such model\n- x\nwarning: y\n")),
+            "no such model\n- x"
+        );
+        assert_eq!(tail(&format!("{old}\n\n")), old);
     }
 }

@@ -1,14 +1,15 @@
 //! Does Argus save? What the stored sessions prove, measure and allow to calculate.
 //!
-//! Three kinds of numbers, never mixed up:
+//! Four kinds of numbers, never mixed up:
 //!
-//! * [`argus`] and [`batch_reads`] compare two groups of conversations that a coin
-//!   put apart (the holdout, the "read in one step" test). Only these can prove a
-//!   saving, because they see everything that changes, extra requests included.
+//! * [`argus`], [`batch_reads`] and [`focus_line`] compare two groups of conversations
+//!   that a coin put apart (the holdout, the tests of the two lines). Only these can prove
+//!   a saving, because they see everything that changes, extra requests included.
 //! * [`working_map`] measures how often Codex looks for things again after a
 //!   compaction, and whether a map of the files it worked on spares that.
 //! * [`calculated`] adds up the tokens Argus removed and added. A calculation: it
 //!   cannot see whether Codex worked otherwise because of them.
+//! * [`thinking`] counts what Codex used to think, and calculates its part of the cost.
 //!
 //! The unit of a comparison is the [`Family`]: a conversation with its copies and
 //! sub-agents, because the coin is tossed once for all of them. Comparing single
@@ -24,7 +25,7 @@
 //! Pure functions over [`UsageRecord`]s. The `monitor` and `rule_stats` of a record
 //! are JSON that other versions of Argus wrote: every field may be missing.
 use crate::codex::TokenUsage;
-use crate::compact::{cost, CACHED_WEIGHT, OUTPUT_WEIGHT};
+use crate::prices::Weights;
 use crate::report::{bootstrap_draws, percentile, HOLDOUT_ARM, PROXY_ARM};
 use crate::trim::REREAD_WINDOW;
 use argus_core::UsageRecord;
@@ -56,25 +57,30 @@ const RESAMPLES: usize = 2000;
 const SEED: u64 = 0x6172_6775_735f_7072;
 /// The mode of Codex's background sessions (approval reviews, titles, recaps).
 const BACKGROUND_MODE: &str = "proxy-background";
-/// Cached and output weights of the second set of prices, shown as a check: a
-/// result that holds only with one set is a result about the prices.
-const OTHER_CACHED_WEIGHT: f64 = 0.05;
-const OTHER_OUTPUT_WEIGHT: f64 = 5.0;
+/// What the comparisons and the calculated saving weigh tokens with, on every model.
+const WEIGHTS: Weights = Weights::new(0.1, 8.0);
+/// The second set of prices, shown as a check: a result that holds only with one set
+/// is a result about the prices.
+const OTHER_WEIGHTS: Weights = Weights::new(0.05, 5.0);
 
 const COST_PER_MESSAGE: &str = "cost_per_message";
 const COST_PER_REQUEST: &str = "cost_per_request";
 const REQUESTS_PER_MESSAGE: &str = "requests_per_message";
 const OUTPUT_PER_REQUEST: &str = "output_tokens_per_request";
-/// The measures of a family, in the order of [`Proof::effects`].
-pub const FAMILY_METRICS: [&str; 4] = [
+const REASONING_PER_MESSAGE: &str = "reasoning_per_message";
+/// The measures of a family, in the order of [`Proof::effects`]. Only the two costs can
+/// decide a verdict: thinking is a part of the cost already.
+pub const FAMILY_METRICS: [&str; 5] = [
     COST_PER_MESSAGE,
     COST_PER_REQUEST,
     REQUESTS_PER_MESSAGE,
     OUTPUT_PER_REQUEST,
+    REASONING_PER_MESSAGE,
 ];
 const FIND_CALLS: &str = "find_calls";
 const FIND_TOKENS: &str = "find_tokens";
 const NET_TOKENS: &str = "net_tokens";
+const REASONING_TOKENS: &str = "reasoning_tokens";
 
 // ---------------------------------------------------------------------------
 // What is given back
@@ -190,9 +196,10 @@ pub struct Difference {
 pub struct Trial {
     pub with: TrialArm,
     pub without: TrialArm,
-    /// `find_calls`, `find_tokens` and `net_tokens` (the tokens to find things plus
-    /// those the map adds, which decide the verdict); empty while an arm has fewer
-    /// than [`MIN_ARM_WINDOWS`] compactions.
+    /// `find_calls`, `find_tokens`, `net_tokens` (the tokens to find things plus those
+    /// the map adds, which decide the verdict) and `reasoning_tokens`, which older
+    /// versions did not count per compaction. Each is missing while an arm has fewer
+    /// than [`MIN_ARM_WINDOWS`] compactions with a number for it.
     pub effects: Vec<Difference>,
 }
 
@@ -255,25 +262,45 @@ pub struct Calculated {
     pub share_of_all: Option<f64>,
 }
 
+/// What Codex used to think (see [`thinking`]). The shares are 0 to 1.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Thinking {
+    pub window_days: i64,
+    /// Reasoning tokens, a part of `output_tokens`.
+    pub tokens: i64,
+    pub output_tokens: i64,
+    /// `None` when nothing was written.
+    pub share_of_output: Option<f64>,
+    /// Calculated: each token once, at the price of output, over the cost of the same
+    /// conversations, with the price ratios of each model.
+    pub share_of_cost: Option<f64>,
+    /// `None` when no typed message was counted.
+    pub per_message: Option<f64>,
+    /// A few sentences with the numbers, and whether Argus changes them. Show them as they are.
+    pub text: String,
+}
+
 /// The whole `proof` object of the daemon's status.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Proofs {
-    pub weights: Value,
+    pub weights: Weights,
     pub window_days: i64,
     pub argus: Proof,
     pub batch_reads: Proof,
+    pub focus_line: Proof,
     pub working_map: MapProof,
+    pub thinking: Thinking,
     pub calculated: Calculated,
     pub calculated_today: Calculated,
 }
 
 /// Everything at once. `records` are those started in the last `window_days` days,
 /// `today` those whose last request was today (a conversation that began before
-/// counts whole). `share`, `batch_mode` and `map_mode` are the settings
-/// `holdout_share`, `batch_reads` and `working_map`; `notes_blocked` means that "Add
-/// graph context" is off, so that no line and no map can be sent whatever these say;
-/// `enhancer_off` means that the prompt enhancer ("Rewrite each request you type") is
-/// off, which the line needs and the map does not; `now` is in unix seconds.
+/// counts whole). `share`, `batch_mode`, `focus_mode` and `map_mode` are the settings
+/// `holdout_share`, `batch_reads`, `focus_line` and `working_map`; `notes_blocked` means
+/// that "Add graph context" is off, so that no line and no map can be sent whatever these
+/// say; `enhancer_off` means that the prompt enhancer ("Rewrite each request you type") is
+/// off, which the lines need and the map does not; `now` is in unix seconds.
 ///
 /// It reads the JSON of every record and draws a few thousand resamples for each
 /// metric: keep the result for a while instead of making it for every status call.
@@ -284,6 +311,7 @@ pub fn all(
     window_days: i64,
     share: f64,
     batch_mode: &str,
+    focus_mode: &str,
     map_mode: &str,
     notes_blocked: bool,
     enhancer_off: bool,
@@ -293,15 +321,15 @@ pub fn all(
         window_days: Some(days),
         ..calculated(records.iter().copied())
     };
+    let line_blocked = Block::of_line(notes_blocked, enhancer_off);
+    let argus = argus(records.iter().copied(), share);
     Proofs {
-        weights: serde_json::json!({"cached": CACHED_WEIGHT, "uncached": 1.0, "output": OUTPUT_WEIGHT}),
+        weights: WEIGHTS,
         window_days,
-        argus: argus(records.iter().copied(), share),
-        batch_reads: batch_reads(
-            records.iter().copied(),
-            batch_mode,
-            Block::of_line(notes_blocked, enhancer_off),
-        ),
+        thinking: thinking(records.iter().copied(), window_days, &argus),
+        argus,
+        batch_reads: batch_reads(records.iter().copied(), batch_mode, line_blocked),
+        focus_line: focus_line(records.iter().copied(), focus_mode, line_blocked),
         working_map: working_map(records.iter().copied(), map_mode, notes_blocked, now),
         calculated: over(window_days, records),
         calculated_today: over(1, today),
@@ -326,6 +354,7 @@ struct Monitor {
     share: Value,
     typed_messages: Value,
     batch_arm: Value,
+    focus_arm: Value,
     note_tokens: Value,
     /// What `argus wrap` had shortened before Codex got it.
     wrapped: Value,
@@ -446,12 +475,12 @@ impl Family {
         self.messages = self.messages.saturating_add(m.typed_messages());
         self.outputs = self.outputs.saturating_add(count_of(&m.output_tokens_seen) as u64);
         let tokens = TokenUsage::of(rec);
-        *self.models.entry(rec.model.clone()).or_default() += cost_of(&tokens);
+        *self.models.entry(rec.model.clone()).or_default() += cost_of(&tokens, WEIGHTS);
         self.tokens += tokens;
     }
 
     fn cost(&self) -> f64 {
-        cost_of(&self.tokens)
+        cost_of(&self.tokens, WEIGHTS)
     }
 
     /// Too short for the numbers per request.
@@ -461,11 +490,7 @@ impl Family {
 
     /// The same tokens at the other price weights.
     fn other_cost(&self) -> f64 {
-        let t = &self.tokens;
-        let cached = t.cached_input_tokens.min(t.input_tokens);
-        OTHER_CACHED_WEIGHT * cached as f64
-            + (t.input_tokens - cached) as f64
-            + OTHER_OUTPUT_WEIGHT * t.output_tokens as f64
+        cost_of(&self.tokens, OTHER_WEIGHTS)
     }
 
     /// The model most of its cost went to: the stratum it is compared in, together
@@ -477,8 +502,8 @@ impl Family {
             .map_or("", |(model, _)| model)
     }
 
-    /// One measure, or `None` when the family has none: no tool output read, or too
-    /// short for a number per request.
+    /// One measure, or `None` when the family has none: no tool output read, no thinking
+    /// at all, or too short for a number per request.
     fn metric(&self, name: &str) -> Option<f64> {
         self.measure(name, self.cost())
     }
@@ -492,14 +517,15 @@ impl Family {
             REQUESTS_PER_MESSAGE => requests / messages,
             COST_PER_REQUEST if !self.short() => cost / requests,
             OUTPUT_PER_REQUEST if !self.short() => self.outputs as f64 / requests,
+            REASONING_PER_MESSAGE => self.tokens.reasoning_tokens as f64 / messages,
             _ => return None,
         };
         (value.is_finite() && value > 0.0).then_some(value)
     }
 }
 
-fn cost_of(t: &TokenUsage) -> f64 {
-    cost(t.input_tokens, t.cached_input_tokens, t.output_tokens)
+fn cost_of(t: &TokenUsage, weights: Weights) -> f64 {
+    weights.cost(t.input_tokens, t.cached_input_tokens, t.output_tokens)
 }
 
 /// The families of a comparison, in the order of their ids, so that the order of
@@ -877,7 +903,7 @@ fn arm(families: &[Family], treated: bool) -> Arm {
 }
 
 // ---------------------------------------------------------------------------
-// The two comparisons of conversations
+// The comparisons of conversations
 // ---------------------------------------------------------------------------
 
 /// What a comparison is called in its sentences, and what may decide it.
@@ -898,8 +924,12 @@ struct Words<'a> {
     /// of this comparison is tossed with that share.
     by_share: bool,
     /// The cost per request may decide while the cost per message is open. Not where
-    /// the treatment is meant to make each request bigger.
+    /// the treatment is meant to change how many requests there are.
     per_request_decides: bool,
+    /// What to know about the cost per request.
+    per_request: &'a str,
+    /// The treatment is about thinking, so the change in it is told.
+    thinking: bool,
 }
 
 /// Whether a comparison can still grow.
@@ -922,8 +952,9 @@ pub enum Block {
 }
 
 impl Block {
-    /// What keeps the line of "read several things in one step" from going out, if
-    /// anything: graph context first, as it also keeps the map back.
+    /// What keeps the lines behind the first message ("read several things in one step",
+    /// the focus line) from going out, if anything: graph context first, as it also keeps
+    /// the map back.
     pub fn of_line(context_off: bool, enhancer_off: bool) -> Option<Block> {
         if context_off {
             Some(Block::Context)
@@ -985,15 +1016,15 @@ fn argus_words() -> Words<'static> {
         blind: "Both groups get the templates for your requests, or neither does, and what argus wrap shortens is short in both: this does not show what the templates cost or what argus wrap saves.",
         by_share: true,
         per_request_decides: true,
+        per_request: "",
+        thinking: false,
     }
 }
 
-/// The "read several things in one step" test: conversations that got the line
-/// against those that did not (`batch_arm`), among the ones with Argus. `mode` is
+/// The "read several things in one step" test ([`line_test`] of `batch_arm`). `mode` is
 /// the setting (`off`, `trial`, `on`), which only chooses the words when there is
 /// nothing to compare, and `blocked` names the setting that keeps the line from being
 /// sent at all, if one does.
-/// A conversation that was never in the test is not counted as left out of it.
 ///
 /// Only the cost per message decides: the line asks for fewer and bigger steps, so a
 /// request is expected to cost more when it works.
@@ -1002,17 +1033,55 @@ pub fn batch_reads<'a>(
     mode: &str,
     blocked: Option<Block>,
 ) -> Proof {
-    let (families, left_out) = families(records, |rec, m| match m.batch_arm.as_bool() {
+    line_test(records, |m| &m.batch_arm, State::of(mode, blocked), &batch_words(mode))
+}
+
+/// The test of the focus line, which asks Codex not to think again about what is settled
+/// ([`line_test`] of `focus_arm`). `mode` and `blocked` are as in [`batch_reads`].
+///
+/// Only the cost per message decides here too: work that ends sooner has fewer requests
+/// to spread its cold start over.
+pub fn focus_line<'a>(records: impl IntoIterator<Item = &'a UsageRecord>, mode: &str, blocked: Option<Block>) -> Proof {
+    line_test(records, |m| &m.focus_arm, State::of(mode, blocked), &focus_words(mode))
+}
+
+/// Conversations that got a line behind their first message against those that did not
+/// (`arm` of the monitor), among the ones with Argus. A conversation that was never in the
+/// test is not counted as left out of it.
+fn line_test<'a>(
+    records: impl IntoIterator<Item = &'a UsageRecord>,
+    arm: impl Fn(&Monitor) -> &Value,
+    state: State,
+    words: &Words,
+) -> Proof {
+    let (families, left_out) = families(records, |rec, m| match arm(m).as_bool() {
         Some(_) if m.ab_run() || rec.mode != PROXY_ARM => Place::NotRandom,
         Some(arm) => Place::Coin(arm),
         None => Place::Outside,
     });
-    prove(families, left_out, State::of(mode, blocked), &batch_words(mode))
+    prove(families, left_out, state, words)
 }
 
 fn batch_words(mode: &str) -> Words<'static> {
     Words {
         subject: "Reading in one step",
+        per_request: "Bigger steps are expected to cost more each.",
+        ..line_words(mode)
+    }
+}
+
+fn focus_words(mode: &str) -> Words<'static> {
+    Words {
+        subject: "The focus line",
+        thinking: true,
+        ..line_words(mode)
+    }
+}
+
+/// What the tests of the two lines say alike.
+fn line_words(mode: &str) -> Words<'static> {
+    Words {
+        subject: "The line",
         with: "with the line",
         without: "without it",
         off: (
@@ -1028,6 +1097,8 @@ fn batch_words(mode: &str) -> Words<'static> {
         blind: "",
         by_share: false,
         per_request_decides: false,
+        per_request: "",
+        thinking: false,
     }
 }
 
@@ -1214,14 +1285,19 @@ fn judge(p: &Proof, seen: &Seen, state: State, w: &Words) -> (&'static str, Stri
         ),
         (None, Some(e)) => sentences([
             format!("Per request: {} ({}).", change(e.percent), between(e.low, e.high)),
-            if w.per_request_decides {
-                String::new()
-            } else {
-                "Bigger steps are expected to cost more each.".to_string()
-            },
+            w.per_request.to_string(),
         ]),
         (None, None) => String::new(),
     };
+    let thinking = found(REASONING_PER_MESSAGE)
+        .filter(|_| w.thinking)
+        .map_or_else(String::new, |e| {
+            format!(
+                "Thinking per message: {} ({}).",
+                change(e.percent),
+                between(e.low, e.high)
+            )
+        });
     // A result that the prices decide is said to be one.
     let holds = |metric: &str, sign: i8| {
         let other = p.effects_other_weights.iter().find(|e| e.metric == metric);
@@ -1254,6 +1330,7 @@ fn judge(p: &Proof, seen: &Seen, state: State, w: &Words) -> (&'static str, Stri
         let detail = [
             basis,
             per_request,
+            thinking,
             holds(COST_PER_MESSAGE, sign),
             blind,
             ended,
@@ -1311,7 +1388,7 @@ fn judge(p: &Proof, seen: &Seen, state: State, w: &Words) -> (&'static str, Stri
             "No clear difference yet: per message you type {}.",
             between(message.low, message.high)
         ),
-        sentences([basis, per_request, chance, blind, more, left_out]),
+        sentences([basis, per_request, thinking, chance, blind, more, left_out]),
     )
 }
 
@@ -1391,6 +1468,9 @@ struct Window {
     again_named: f64,
     search_calls: f64,
     search_tokens: f64,
+    /// Tokens Codex used to think. `None` in the window of an older version, which did
+    /// not count them.
+    reasoning: Option<f64>,
 }
 
 impl Window {
@@ -1460,6 +1540,7 @@ pub fn working_map<'a>(
                 again_named: n("again_named"),
                 search_calls: n("search_calls"),
                 search_tokens: n("search_tokens"),
+                reasoning: w["reasoning"].as_f64().map(|tokens| tokens.max(0.0)),
             });
         }
     }
@@ -1496,14 +1577,16 @@ fn trial(with: &[Window], without: &[Window]) -> Trial {
         find_calls: mean(windows, Window::find_calls),
         find_tokens: mean(windows, Window::find_tokens),
     };
-    let effect = |metric: &str, seed: u64, value: fn(&Window) -> f64| {
+    let effect = |metric: &str, seed: u64, value: fn(&Window) -> Option<f64>| {
         let points: Vec<Point> = with
             .iter()
             .chain(without)
-            .map(|w| Point {
-                stratum: 0,
-                treated: w.arm == Some(true),
-                value: value(w),
+            .filter_map(|w| {
+                Some(Point {
+                    stratum: 0,
+                    treated: w.arm == Some(true),
+                    value: value(w)?,
+                })
             })
             .collect();
         compare(&points, MIN_ARM_WINDOWS, seed).map(|found| Difference {
@@ -1517,9 +1600,10 @@ fn trial(with: &[Window], without: &[Window]) -> Trial {
         with: side(with),
         without: side(without),
         effects: [
-            effect(FIND_CALLS, SEED, Window::find_calls),
-            effect(FIND_TOKENS, SEED + 1, Window::find_tokens),
-            effect(NET_TOKENS, SEED + 1, Window::net_tokens),
+            effect(FIND_CALLS, SEED, |w| Some(w.find_calls())),
+            effect(FIND_TOKENS, SEED + 1, |w| Some(w.find_tokens())),
+            effect(NET_TOKENS, SEED + 1, |w| Some(w.net_tokens())),
+            effect(REASONING_TOKENS, SEED + 2, |w| w.reasoning),
         ]
         .into_iter()
         .flatten()
@@ -1613,10 +1697,11 @@ fn judge_map(
     );
     let fewer = |x: f64| format!("{} {}", whole(x.abs()), if x <= 0.0 { "fewer" } else { "more" });
     let sign = side(net.low, net.high);
-    let range = if sign == 0 {
-        format!("between {} and {}", fewer(net.low), fewer(net.high))
-    } else {
-        let (a, b) = (net.low.abs(), net.high.abs());
+    let range = |e: &Difference| {
+        if side(e.low, e.high) == 0 {
+            return format!("between {} and {}", fewer(e.low), fewer(e.high));
+        }
+        let (a, b) = (e.low.abs(), e.high.abs());
         format!("between {} and {}", whole(a.min(b)), whole(a.max(b)))
     };
     // What the map does, and what is left of it.
@@ -1633,7 +1718,22 @@ fn judge_map(
             whole(find.difference)
         )
     };
-    let in_all = format!("{} tokens per compaction in all ({range})", fewer(net.difference));
+    let in_all = format!(
+        "{} tokens per compaction in all ({})",
+        fewer(net.difference),
+        range(net)
+    );
+    // Told beside the verdict, which stays about finding things. Nothing spreads where
+    // Codex did not think at all.
+    let thinking = effect(REASONING_TOKENS)
+        .filter(|e| e.low < e.high)
+        .map_or_else(String::new, |e| {
+            format!(
+                "Thinking per compaction: {} tokens with the map ({}).",
+                fewer(e.difference),
+                range(e)
+            )
+        });
     let (verdict, headline) = match sign {
         -1 => ("saves", format!("The map {does}: {in_all}.")),
         1 => ("costs", format!("The map {does}: {in_all}.")),
@@ -1642,7 +1742,7 @@ fn judge_map(
             format!("Not clear yet whether the map pays for itself: it {does}, {in_all}."),
         ),
     };
-    let detail = [basis, ABOUT.to_string(), names, waiting, ended(state)];
+    let detail = [basis, ABOUT.to_string(), thinking, names, waiting, ended(state)];
     (verdict, headline, sentences(detail))
 }
 
@@ -1678,6 +1778,109 @@ fn waiting_words(open: &[Option<bool>]) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Thinking
+// ---------------------------------------------------------------------------
+
+/// What Codex used to think in the conversations that went through Argus (held-out ones
+/// too, with their sub-agents and copies), without Codex's background sessions and runs of
+/// `argus ab`. `argus` is the comparison with the held-out conversations: it alone can say
+/// whether Argus changes this.
+///
+/// The share of the cost is calculated, and it is the direct one: a later request can carry
+/// earlier thinking along, which then counts as input. It weighs each model by its own price
+/// ratios ([`Weights::of_model`]), but not that one model costs more than another.
+pub fn thinking<'a>(records: impl IntoIterator<Item = &'a UsageRecord>, window_days: i64, argus: &Proof) -> Thinking {
+    let mut out = Thinking {
+        window_days,
+        ..Thinking::default()
+    };
+    let mut messages = 0u64;
+    let (mut cost, mut thought, mut read) = (0.0, 0.0, 0.0);
+    for rec in records {
+        if rec.mode != PROXY_ARM && rec.mode != HOLDOUT_ARM {
+            continue;
+        }
+        let m = Monitor::of(rec);
+        if m.ab_run() || m.background(rec) {
+            continue;
+        }
+        let t = TokenUsage::of(rec);
+        let tokens = t.reasoning_tokens.min(t.output_tokens);
+        out.tokens = out.tokens.saturating_add(tokens);
+        out.output_tokens = out.output_tokens.saturating_add(t.output_tokens);
+        messages = messages.saturating_add(m.typed_messages());
+        let weights = Weights::of_model(&rec.model);
+        cost += cost_of(&t, weights);
+        thought += weights.output * tokens as f64;
+        read += weights.cost(t.input_tokens, t.cached_input_tokens, 0);
+    }
+    let share = |part: f64, whole: f64| (whole > 0.0).then(|| part / whole);
+    out.share_of_output = share(out.tokens as f64, out.output_tokens as f64);
+    out.share_of_cost = share(thought, cost);
+    out.per_message = share(out.tokens as f64, messages as f64);
+    out.text = thinking_words(&out, share(read, cost), argus);
+    out
+}
+
+/// `read` is the part of the cost that is input.
+fn thinking_words(t: &Thinking, read: Option<f64>, argus: &Proof) -> String {
+    let days = format!("In the last {} days", t.window_days);
+    if t.tokens == 0 {
+        return if t.output_tokens == 0 {
+            format!("{days} no conversation of yours went through Argus.")
+        } else {
+            format!("{days} Codex used no tokens to think in your conversations.")
+        };
+    }
+    let about = |share: Option<f64>| match share.unwrap_or_default() {
+        share if share < 0.01 => "less than 1%".to_string(),
+        share => format!("about {:.0}%", 100.0 * share),
+    };
+    let per_message = t.per_message.map_or_else(String::new, |n| {
+        format!(", about {} for each message you typed", whole(n))
+    });
+    let input = if read > t.share_of_cost {
+        format!(
+            "What it read is {} of the cost, because every request sends the whole conversation again.",
+            about(read)
+        )
+    } else {
+        String::new()
+    };
+    let effect = argus.effects.iter().find(|e| e.metric == REASONING_PER_MESSAGE);
+    let changed = match effect.map(|e| (e, side(e.low, e.high))) {
+        Some((e, 0)) => format!(
+            "Argus makes no clear difference to its thinking so far: per message {}, compared with conversations held out from Argus.",
+            between(e.low, e.high)
+        ),
+        Some((e, sign)) => format!(
+            "With Argus it thinks {} {} per message than in conversations held out from Argus ({}).",
+            size(e.percent),
+            if sign < 0 { "less" } else { "more" },
+            amounts(e, sign)
+        ),
+        None if argus.verdict == "off" => {
+            "Whether Argus changes how much it thinks is not measured: no conversation is held out.".to_string()
+        }
+        None => "Whether Argus changes how much it thinks is not known yet: there are too few conversations with thinking to compare."
+            .to_string(),
+    };
+    sentences([
+        format!(
+            "{days} Codex used {} tokens to think in your conversations{per_message}.",
+            whole(t.tokens as f64)
+        ),
+        format!(
+            "That is {} of what it wrote and {} of the cost (calculated, at the price of output).",
+            about(t.share_of_output),
+            about(t.share_of_cost)
+        ),
+        input,
+        changed,
+    ])
+}
+
+// ---------------------------------------------------------------------------
 // The calculated saving
 // ---------------------------------------------------------------------------
 
@@ -1708,7 +1911,7 @@ fn waiting_words(open: &[Option<bool>]) -> String {
 ///   shortened, or needed fewer calls because of a pack. Only [`argus`] sees that.
 pub fn calculated<'a>(records: impl IntoIterator<Item = &'a UsageRecord>) -> Calculated {
     let mut out = Calculated::default();
-    let weighed = |once: i64, later: i64| once as f64 + CACHED_WEIGHT * later as f64;
+    let weighed = |once: i64, later: i64| once as f64 + WEIGHTS.cached * later as f64;
     // Cost of the held-out records, and what their templates added to it, less what
     // `argus wrap` took from it.
     let (mut held_out, mut held_out_added) = (0.0, 0.0);
@@ -1737,7 +1940,7 @@ pub fn calculated<'a>(records: impl IntoIterator<Item = &'a UsageRecord>) -> Cal
         // older version) must not lower the count of another.
         let later = |sent: i64, once: i64| sent.saturating_sub(once).max(0);
         let added_later = later(rec.added_tokens_sent, added);
-        let spent = cost_of(&TokenUsage::of(rec));
+        let spent = cost_of(&TokenUsage::of(rec), WEIGHTS);
         let wrapped = m.wrapped_once();
         if !treated {
             held_out += spent;

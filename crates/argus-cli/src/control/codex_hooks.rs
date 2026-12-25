@@ -184,8 +184,12 @@ fn codex_hash(matcher: Option<&str>, hook: &Value) -> String {
         ),
         ("async", json!(hook["async"].as_bool().unwrap_or_default())),
     ]);
-    for key in ["statusMessage", "additionalContextLimit"] {
+    // Codex 0.160 knows neither `onFailure` nor `includeWorkspaceRoots`, and Argus's entry has none.
+    for key in ["statusMessage", "additionalContextLimit", "onFailure"] {
         says.extend(hook.get(key).filter(|v| !v.is_null()).map(|v| (key, v.clone())));
+    }
+    if hook["includeWorkspaceRoots"] == true {
+        says.insert("includeWorkspaceRoots", json!(true));
     }
     let mut group = BTreeMap::from([("event_name", json!(EVENT_KEY)), ("hooks", json!([says]))]);
     group.extend(matcher.map(|m| ("matcher", json!(m))));
@@ -672,6 +676,24 @@ mod tests {
             group(json!({"matcher": "Bash|Edit", "hooks": [says]})),
             "sha256:439f4f6f9054bb0e918953e78f4be772c2f831aed9eb08ecd3b6d9f913e248d6"
         );
+        // Worked out from the source of 0.180.0: what is not set is not in it.
+        for (failure, roots, expected) in [
+            (
+                "continue",
+                false,
+                "3fcd3a4755f7ca88512ebef1cb34ccce0dd2351688536f308e92eaf18547f972",
+            ),
+            (
+                "block",
+                true,
+                "217ecf52eb8b9ab912d8becbe62810b0602397a86c76b8fc9c16da0f5ffaf114",
+            ),
+        ] {
+            let mut says = hook("/x/argus hook codex");
+            says["onFailure"] = json!(failure);
+            says["includeWorkspaceRoots"] = json!(roots);
+            assert_eq!(group(json!({"hooks": [says]})), format!("sha256:{expected}"));
+        }
     }
 
     #[test]

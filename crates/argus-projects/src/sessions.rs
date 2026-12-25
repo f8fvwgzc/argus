@@ -4,6 +4,7 @@
 //! file moves when Codex compresses it (`.jsonl` -> `.jsonl.zst`) or archives
 //! it, and a reverted thread's file name carries a second id.
 
+use crate::lock::writer_locked;
 use crate::rollout::{feed, End, Summary};
 use crate::util::mtime_ms;
 use serde_json::Value;
@@ -59,11 +60,15 @@ impl Session {
             .unwrap_or_default()
     }
 
-    /// `desktop`, `cli`, `exec`, `ide` or `other`, from `originator` and `source`.
+    /// `argus`, `desktop`, `cli`, `exec`, `ide` or `other`, from `originator` and `source`.
     pub(crate) fn client(&self) -> &'static str {
         let o = self.summary.originator.to_ascii_lowercase();
         let src = self.summary.source.as_str();
-        if o.contains("desktop") {
+        // First: a chat of Argus runs in `codex app-server`, which writes the
+        // source `vscode` for everybody.
+        if o.starts_with("argus") {
+            "argus"
+        } else if o.contains("desktop") {
             "desktop"
         } else if src == "vscode" || o.contains("vscode") || o.contains("jetbrains") || o.contains("ide") {
             "ide"
@@ -76,9 +81,15 @@ impl Session {
         }
     }
 
+    /// Whether a turn goes on: one is open, and something was written not long
+    /// ago. Not by the lock, which a Codex that crashed leaves behind.
+    pub(crate) fn at_work(&self, now_ms: i64) -> bool {
+        self.summary.turn_open && now_ms - self.activity_ms().max(self.mtime_ms) <= STALLED_IDLE_MS
+    }
+
     /// Status (desktop/DESIGN.md section 4): from the last turn event in the
     /// file, whether the file is still being written, and whether Codex holds
-    /// the thread's writer lock (only checked for existence, never taken).
+    /// the thread's writer lock (only asked for, never taken).
     pub(crate) fn status(&self, home: &Path, now_ms: i64) -> &'static str {
         if self.archived {
             return "archived";
@@ -105,12 +116,6 @@ impl Session {
             }
         }
     }
-}
-
-/// True when Codex has a writer lock file for the thread. Only its existence
-/// is checked: opening or locking it would make Codex refuse to write.
-fn writer_locked(home: &Path, id: &str) -> bool {
-    !id.is_empty() && !id.contains(['/', '\\']) && home.join("thread-writer-locks").join(format!("{id}.lock")).exists()
 }
 
 /// A rollout file as last read.
@@ -302,7 +307,9 @@ mod tests {
         let later = s[0].activity_ms().max(s[0].mtime_ms) + 11 * 60_000;
         assert_eq!(s[0].status(home.path(), later), "stalled");
         std::fs::create_dir_all(home.path().join("thread-writer-locks")).unwrap();
-        std::fs::write(home.path().join("thread-writer-locks/thread-a.lock"), "").unwrap();
+        let lock = std::fs::File::create(home.path().join("thread-writer-locks/thread-a.lock")).unwrap();
+        assert_eq!(s[0].status(home.path(), later), "stalled", "left behind by a crash");
+        lock.try_lock().unwrap();
         assert_eq!(s[0].status(home.path(), later), "waiting");
 
         // Archived: moved and compressed would be another path; the id stays.
@@ -317,6 +324,32 @@ mod tests {
         assert_eq!(s.len(), 1);
         assert!(s[0].archived);
         assert_eq!(s[0].status(home.path(), crate::util::now_ms()), "archived");
+    }
+
+    #[test]
+    fn a_session_is_labelled_by_who_started_it() {
+        let client = |originator: &str, source: &str| {
+            let summary = Summary {
+                originator: originator.into(),
+                source: source.into(),
+                ..Summary::default()
+            };
+            let session = Session {
+                path: PathBuf::new(),
+                archived: false,
+                mtime_ms: 0,
+                summary: Arc::new(summary),
+                name: None,
+            };
+            session.client()
+        };
+        assert_eq!(client("argus", "vscode"), "argus", "a chat of Argus");
+        assert_eq!(client("Argus Desktop", "vscode"), "argus");
+        assert_eq!(client("Codex Desktop", "vscode"), "desktop");
+        assert_eq!(client("codex_vscode", "vscode"), "ide");
+        assert_eq!(client("codex_exec", "exec"), "exec", "what the Board starts");
+        assert_eq!(client("codex_cli_rs", "cli"), "cli");
+        assert_eq!(client("someone", ""), "other");
     }
 
     #[test]

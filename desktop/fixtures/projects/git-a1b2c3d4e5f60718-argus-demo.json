@@ -1,0 +1,12 @@
+{
+ "branch": "main",
+ "default_branch": "main",
+ "changed": 0,
+ "ahead": 0,
+ "unpushed": 1,
+ "upstream": "origin/main",
+ "remote": "origin",
+ "gh": true,
+ "pr": null,
+ "error": ""
+}

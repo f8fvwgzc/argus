@@ -1,10 +1,9 @@
 //! The notes behind items of a conversation, against a real indexed
-//! repository: the working map after a compaction, the line that asks to read
-//! several things in one step, and the windows that count what is looked for
-//! again.
+//! repository: the working map after a compaction, the lines behind the first
+//! message, and the windows that count what is looked for again.
 use argus_core::names::{Marker, CONTEXT_OPEN_TAGS};
-use argus_proxy::notes::{batch_line, Asked, Trial, Window, MAP_TOKENS, WINDOWS_KEPT, WINDOW_REQUESTS};
-use argus_proxy::responses::{transform, Seen};
+use argus_proxy::notes::{batch_line, Asked, Trial, Window, FOCUS_LINE, MAP_TOKENS, WINDOWS_KEPT, WINDOW_REQUESTS};
+use argus_proxy::responses::{transform, Seen, Usage};
 use argus_proxy::rules::{Mode, RuleModes};
 use argus_proxy::session::{Graph, Ledger, Options, PrefixStats, Session, CONTEXT_CLOSE};
 use argus_retrieve::{budget::count, index_repo, IndexOptions};
@@ -79,10 +78,16 @@ fn ran(id: &str, command: &str, output: &str) -> [Value; 2] {
     ]
 }
 
-fn patched(id: &str, path: &str) -> [Value; 2] {
+/// A patch that adds `lines` to a file.
+fn patch(path: &str, lines: &str) -> String {
+    let lines: String = lines.lines().map(|line| format!("+{line}\n")).collect();
+    format!("*** Begin Patch\n*** Update File: {path}\n@@\n-a\n{lines}*** End Patch")
+}
+
+/// The patch tool adds `lines` to a file, as they stand in it.
+fn patched(id: &str, path: &str, lines: &str) -> [Value; 2] {
     [
-        json!({ "type": "custom_tool_call", "name": "apply_patch", "call_id": id,
-                "input": format!("*** Begin Patch\n*** Update File: {path}\n@@\n-a\n+b\n*** End Patch") }),
+        json!({ "type": "custom_tool_call", "name": "apply_patch", "call_id": id, "input": patch(path, lines) }),
         json!({ "type": "custom_tool_call_output", "call_id": id, "output": "Done!" }),
     ]
 }
@@ -144,7 +149,11 @@ fn worked(root: &Path) -> Vec<Value> {
     items.extend(ran("c1", "sed -n '1,40p' orders_api/routes.py", "routes"));
     items.extend(ran("c2", "rg -n find_order", "orders_api/repo.py:23"));
     items.extend(ran("c3", "sed -n '13,27p' orders_api/repo.py", "repo"));
-    items.extend(patched("c4", "orders_api/repo.py"));
+    items.extend(patched(
+        "c4",
+        "orders_api/repo.py",
+        "def insert_order(customer_id, total):",
+    ));
     items.extend(ran(
         "c5",
         "pytest -q orders_api/tests && sed -n '1,12p' notifier/src/mailer.ts",
@@ -189,12 +198,16 @@ fn a_compaction_is_followed_by_a_map_of_the_work_and_it_never_changes() {
     assert_eq!(
         map,
         "<argus_context>\n\
-Where the work stood before the summary above, added by the local graph engine, not written by the user. Line numbers are of the files as they are now. Go straight to these places instead of searching again, and read only what the next step needs.\n\n\
+Where the work stood before the summary above, from Argus, not the user. What is named here exists already, at these lines as of now: go straight there instead of searching again, and use it instead of writing it a second time. The list is not complete: search for what is not in it.\n\n\
 - orders_api/repo.py (changed): insert_order 13-20, find_order 23-27; used by orders_api/routes.py\n\
-- notifier/src/mailer.ts: send 5, envelope 11-13\n\
+- notifier/src/mailer.ts: Mailer.send 5, BaseMailer.envelope 11-13\n\
 - orders_api/routes.py: create_order 10-15, get_order 18-24; tests: orders_api/tests/test_routes.py\n\
 Last checks run: `pytest -q orders_api/tests`\n\
 </argus_context>"
+    );
+    assert_eq!(
+        first[3]["role"], "developer",
+        "a message of the user behind the summary would look typed"
     );
     assert!(count(map) <= MAP_TOKENS);
     assert_eq!(seen.added_present, count(map) as i64);
@@ -267,9 +280,10 @@ fn a_second_compaction_replaces_the_map_and_a_remote_one_gets_its_own() {
         "{map}"
     );
     assert!(
-        !map.contains("repo.py"),
-        "the work since the last compaction only: {map}"
+        map.contains("- orders_api/repo.py (changed): insert_order 13-20; used by orders_api/routes.py\n"),
+        "changed before the last compaction: {map}"
     );
+    assert!(!map.contains("- orders_api/routes.py"), "only read before it: {map}");
     assert_eq!(seen.proxy_break_item, None);
     assert_eq!(session.prefix.proxy_breaks, 0);
     assert_eq!(session.saved.maps_added, 2);
@@ -296,11 +310,13 @@ fn a_map_that_is_not_sent_leaves_the_clients_bytes_and_is_counted() {
     let held_out = Options {
         holdout: true,
         batch_line: true,
+        focus_line: true,
         ..notes_only(Trial::On)
     };
     let no_context = Options {
         inject_context: false,
         batch_line: true,
+        focus_line: true,
         ..notes_only(Trial::Trial)
     };
     for (opts, built) in [
@@ -773,6 +789,64 @@ fn a_conversation_of_an_older_version_keeps_its_bytes_and_its_name() {
     assert_eq!(session.marker(), Marker::Legacy);
 }
 
+/// The ledger as a daemon reads it from the record of a conversation.
+fn stored(ledger: &Ledger, without_ids: bool) -> Ledger {
+    let mut json = serde_json::to_value(ledger).unwrap();
+    if !without_ids {
+        // What 0.4.1 stored has no word about the ids: its hashes have them.
+        json.as_object_mut().unwrap().remove("without_ids");
+    }
+    serde_json::from_value(json).unwrap()
+}
+
+#[test]
+fn an_items_id_is_no_part_of_the_history_but_in_a_conversation_that_began_with_it() {
+    let (_dir, root, store) = repo();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let opts = Options {
+        batch_line: true,
+        max_contexts: 6,
+        ..notes_only(Trial::On)
+    };
+    let with_id = |mut items: Vec<Value>, id: &str| {
+        items[0]["id"] = json!(id);
+        items
+    };
+    let start = vec![
+        environment(&root),
+        message("where does create_order get the order from"),
+    ];
+    for without_ids in [true, false] {
+        let mut session = Session::default();
+        session.restore(stored(&Ledger::default(), without_ids));
+        assert_eq!(session.ledger().without_ids, without_ids);
+        let (first, _) = turn(&mut session, Some(&graph), &with_id(start.clone(), "msg_1"), &opts);
+        assert_eq!(notes(&first).len(), 2, "a pack and the line: {first:?}");
+        let mut more = start.clone();
+        more.extend(ran("c1", "ls", "a"));
+        // The conversation itself, after a restart.
+        let mut again = Session::default();
+        again.restore(stored(session.ledger(), without_ids));
+        let (sent, _) = turn(&mut again, Some(&graph), &with_id(more.clone(), "msg_1"), &opts);
+        assert_extends(&sent, &first);
+        // A copy, whose first item has another id. Where the line of an older
+        // conversation stood cannot be told there.
+        more.push(message("and who calls it"));
+        let mut copy = Session::for_copy_of(stored(session.ledger(), without_ids));
+        let as_sent = Options {
+            holdout: true,
+            ..opts.clone()
+        };
+        let (sent, _) = turn(&mut copy, Some(&graph), &with_id(more, "msg_2"), &as_sent);
+        assert_extends(&sent[1..], &first[1..if without_ids { 4 } else { 3 }]);
+        assert_eq!(notes(&sent).len(), if without_ids { 2 } else { 1 });
+        assert!(copy.ledger().without_ids);
+    }
+}
+
 #[test]
 fn nothing_of_the_project_ends_the_frame_or_leaves_the_folder() {
     let (dir, root, store) = repo_with(|root| {
@@ -853,10 +927,531 @@ fn a_file_that_changed_after_it_was_indexed_gets_no_line_numbers() {
     let (sent, _) = turn(&mut session, Some(&graph), &compacted(&root, "Half done."), &opts);
     let map = note_text(&sent[3]).unwrap();
     assert!(
-        map.contains("- orders_api/repo.py (changed): insert_order, find_order; used by orders_api/routes.py\n"),
+        map.contains("- orders_api/repo.py (changed, newer than the graph): insert_order, find_order; used by orders_api/routes.py\n"),
         "{map}"
     );
     assert!(map.contains("create_order 10-15"), "the others keep theirs: {map}");
+}
+
+const CART_SHEET: &str = r#"import { useState } from "react";
+
+export function CartSheet({ open }: { open: boolean }) {
+  const [busy, setBusy] = useState(false);
+  function toggle() {
+    setBusy(!busy);
+  }
+  return <section hidden={!open} onClick={toggle}>{busy}</section>;
+}
+
+export function CartLine({ name }: { name: string }) {
+  return <li>{name}</li>;
+}
+"#;
+
+const DRIZZLE: &str = r#"import { integer, pgTable, text } from "drizzle-orm/pg-core";
+
+export const refunds = pgTable("refunds", {
+  id: integer("id").primaryKey(),
+  reason: text("reason"),
+});
+
+export const order_items = pgTable("order_items", {
+  amount: integer("amount"),
+});
+"#;
+
+const MODELS: &str = r#"from sqlalchemy import Column, Integer
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
+
+
+class Refund(Base):
+    __tablename__ = "refund_rows"
+    id = Column(Integer, primary_key=True)
+    total_cents = Column(Integer)
+
+    def total(self):
+        return self.total_cents / 100
+"#;
+
+const SQL: &str =
+    "CREATE TABLE carts (\n  id INTEGER PRIMARY KEY,\n  owner TEXT NOT NULL\n);\nCREATE INDEX carts_owner ON carts (owner);\n";
+
+const MONEY: &str = r#"pub struct Money(pub i64);
+
+impl Money {
+    pub fn show(&self) -> String {
+        format!("{} EUR", self.0)
+    }
+}
+"#;
+
+const CART: &str = r#"
+pub struct Cart {
+    items: Vec<Money>,
+}
+
+impl Cart {
+    pub fn total(&self) -> i64 {
+        self.items.iter().map(|m| m.0).sum()
+    }
+}
+"#;
+
+const MIGRATION: &str = r#""""Coupons."""
+import sqlalchemy as sa
+from alembic import op
+
+revision = "0002"
+down_revision = None
+
+
+def upgrade():
+    op.create_table(
+        "coupons",
+        sa.Column("id", sa.Integer, primary_key=True),
+    )
+    op.create_table(
+        "coupon_uses",
+        sa.Column("coupon_id", sa.Integer),
+    )
+
+
+def downgrade():
+    op.drop_table("coupon_uses")
+    op.drop_table("coupons")
+"#;
+
+const DJANGO: &str = r#"from django.db import models
+
+
+class Invoice(models.Model):
+    number = models.CharField(max_length=20)
+
+    class Meta:
+        db_table = "invoice_rows"
+"#;
+
+/// The fixture repository with a component, two types and five ways to write
+/// a table.
+fn shop() -> (tempfile::TempDir, PathBuf, Store) {
+    repo_with(|root| {
+        let types = MONEY.to_string() + CART;
+        for (path, text) in [
+            ("web/CartSheet.tsx", CART_SHEET),
+            ("src/cart.rs", types.as_str()),
+            ("db/schema.ts", DRIZZLE),
+            ("db/models.py", MODELS),
+            ("db/schema.sql", SQL),
+            ("migrations/versions/0002_coupons.py", MIGRATION),
+            ("shop/models.py", DJANGO),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    })
+}
+
+/// The note behind the last summary of `items`, sent as a new compaction.
+fn map_of(session: &mut Session, graph: Option<&Graph>, items: &[Value]) -> String {
+    let (sent, _) = turn(session, graph, items, &notes_only(Trial::On));
+    let last = sent.last().and_then(note_text);
+    last.map(str::to_string).unwrap_or_default()
+}
+
+#[test]
+fn the_map_names_what_the_conversation_made_first() {
+    let (_dir, root, store) = shop();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let mut items = vec![environment(&root), message(TASK)];
+    items.extend(ran("r1", "sed -n '1,14p' web/CartSheet.tsx", "text"));
+    items.extend(patched("p1", "web/CartSheet.tsx", CART_SHEET));
+    // One column is new in a table that was there, and one table is.
+    let order_items = DRIZZLE.split_once("\n\n").unwrap().1.split_once("\n\n").unwrap().1;
+    let lines = format!("  reason: text(\"reason\"),\n{order_items}");
+    items.extend(patched("p2", "db/schema.ts", &lines));
+    items.extend(patched("p3", "db/models.py", MODELS));
+    items.extend(patched("p4", "db/schema.sql", SQL));
+    // A type is new, with a method that stands beside it, and one of another
+    // type is changed.
+    let lines = format!("        format!(\"{{}} EUR\", self.0)\n{CART}");
+    items.extend(patched("p5", "src/cart.rs", &lines));
+    items.extend(patched("p6", "migrations/versions/0002_coupons.py", MIGRATION));
+    let mut session = Session::default();
+    turn(&mut session, Some(&graph), &items, &notes_only(Trial::On));
+    let map = map_of(&mut session, Some(&graph), &compacted(&root, "Half done."));
+    let lines: Vec<&str> = map.lines().filter(|l| l.starts_with("- ")).collect();
+    assert_eq!(
+        lines,
+        [
+            "- migrations/versions/0002_coupons.py (changed): upgrade (2 tables: coupons, coupon_uses) 9-17, downgrade 20-22",
+            "- src/cart.rs (changed): Money.show 4-6, Cart 9-11",
+            "- db/schema.sql (changed): table carts 1-4, index carts_owner 5",
+            "- db/models.py (changed): Refund (table refund_rows) 7-13",
+            "- db/schema.ts (changed): table refunds 3, table order_items 8",
+            "- web/CartSheet.tsx (changed): CartSheet 3-9, CartLine 11-13",
+        ],
+        "{map}"
+    );
+}
+
+#[test]
+fn a_patch_tells_the_map_what_it_made_however_it_is_handed_over() {
+    let (_dir, root, store) = shop();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let whole = patch("web/CartSheet.tsx", CART_SHEET).replace("Update File", "Add File");
+    let moved = patch("web/Old.tsx", CART_SHEET).replace("@@\n", "*** Move to: web/CartSheet.tsx\n@@\n");
+    let quoted = serde_json::to_string(&whole).unwrap();
+    let as_function = json!({ "input": whole }).to_string();
+    // A line of the script's own is put into the text of this one.
+    let put_together = whole
+        .replace("${", "\\${")
+        .replace("*** End Patch", "+// ${why}\n*** End Patch");
+    for call in [
+        json!({ "type": "custom_tool_call", "name": "apply_patch", "call_id": "p", "input": whole }),
+        json!({ "type": "custom_tool_call", "name": "apply_patch", "call_id": "p", "input": moved }),
+        json!({ "type": "function_call", "name": "apply_patch", "call_id": "p", "arguments": as_function }),
+        json!({ "type": "custom_tool_call", "name": "exec", "call_id": "p",
+                "input": format!("const patch = {quoted};\ntext(await tools.apply_patch(patch));") }),
+        json!({ "type": "custom_tool_call", "name": "exec", "call_id": "p",
+                "input": format!("const r = await tools.apply_patch(`{}`);\ntext(r);", whole.replace("${", "\\${")) }),
+        json!({ "type": "custom_tool_call", "name": "exec", "call_id": "p",
+                "input": format!("const why = \"a cart\";\nawait tools.apply_patch(`{put_together}`);") }),
+        json!({ "type": "function_call", "name": "exec_command", "call_id": "p",
+                "arguments": json!({ "cmd": format!("apply_patch <<'EOF'\n{whole}\nEOF") }).to_string() }),
+    ] {
+        let kind = call["type"].as_str().unwrap().to_string() + "_output";
+        let mut items = vec![environment(&root), message(TASK)];
+        items.extend(ran("r1", "sed -n '10,15p' orders_api/routes.py", "text"));
+        items.push(call.clone());
+        items.push(json!({ "type": kind, "call_id": "p", "output": "Done!" }));
+        let mut session = Session::default();
+        turn(&mut session, Some(&graph), &items, &notes_only(Trial::On));
+        let map = map_of(&mut session, Some(&graph), &compacted(&root, "Half done."));
+        assert!(
+            map.contains("- web/CartSheet.tsx (changed): CartSheet 3-9, CartLine 11-13\n"),
+            "{call}\n{map}"
+        );
+    }
+}
+
+#[test]
+fn a_file_that_was_only_read_names_its_tables_too() {
+    let (_dir, root, store) = shop();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let mut items = vec![environment(&root), message(TASK)];
+    items.extend(ran("r1", "sed -n '7,13p' db/models.py", "text"));
+    items.extend(ran("r2", "sed -n '1,11p' db/schema.ts", "text"));
+    items.extend(ran("r3", "sed -n '1,8p' shop/models.py", "text"));
+    let mut session = Session::default();
+    turn(&mut session, Some(&graph), &items, &notes_only(Trial::On));
+    let map = map_of(&mut session, Some(&graph), &compacted(&root, "Half done."));
+    let lines: Vec<&str> = map.lines().filter(|l| l.starts_with("- ")).collect();
+    assert_eq!(
+        lines,
+        [
+            "- shop/models.py: Invoice (table invoice_rows) 4-8",
+            "- db/schema.ts: table refunds 3, table order_items 8",
+            "- db/models.py: Refund (table refund_rows) 7-13",
+        ],
+        "{map}"
+    );
+}
+
+#[test]
+fn a_patch_that_failed_or_was_undone_changed_nothing() {
+    let (_dir, root, store) = shop();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let mut items = vec![environment(&root), message(TASK)];
+    items.extend(ran("r1", "sed -n '13,27p' orders_api/repo.py", "text"));
+    // One of its lines stands in the file already.
+    let failed = "def find_order(order_id):\n    order = cache.get(order_id)\n    if order: return order\n    cache.put(order_id)";
+    items.extend(patched("p1", "orders_api/repo.py", failed));
+    items.extend(patched("p2", "web/CartSheet.tsx", CART_SHEET));
+    let mut session = Session::default();
+    turn(&mut session, Some(&graph), &items, &notes_only(Trial::On));
+    let map = map_of(&mut session, Some(&graph), &compacted(&root, "Half done."));
+    assert!(
+        map.contains("- orders_api/repo.py: insert_order 13-20, find_order 23-27; used by"),
+        "{map}"
+    );
+    assert_eq!(map.matches("(changed)").count(), 1, "{map}");
+    // The later map does not call it changed either.
+    let map = map_of(&mut session, Some(&graph), &compacted(&root, "More is done."));
+    assert_eq!(map, "", "one file is no map");
+}
+
+#[test]
+fn what_was_made_in_earlier_windows_is_named_in_every_later_map() {
+    let (_dir, root, store) = shop();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let opts = notes_only(Trial::On);
+    let sheet = "- web/CartSheet.tsx (changed): CartSheet 3-9, CartLine 11-13";
+    let tables = "- db/schema.ts (changed): table refunds 3, table order_items 8";
+    let mut session = Session::default();
+    let mut items = vec![environment(&root), message(TASK)];
+    items.extend(patched("p1", "web/CartSheet.tsx", CART_SHEET));
+    turn(&mut session, Some(&graph), &items, &opts);
+    let map = map_of(&mut session, Some(&graph), &compacted(&root, "One."));
+    assert_eq!(map, "", "one file is no map, and it is remembered all the same");
+
+    let mut items = compacted(&root, "One.");
+    items.extend(patched("p2", "db/schema.ts", DRIZZLE));
+    items.extend(ran("r1", "sed -n '10,15p' orders_api/routes.py", "text"));
+    turn(&mut session, Some(&graph), &items, &opts);
+    let map = map_of(&mut session, Some(&graph), &compacted(&root, "Two."));
+    let lines = |map: &str| -> Vec<String> {
+        let lines = map.lines().filter(|l| l.starts_with("- "));
+        lines.map(str::to_string).collect()
+    };
+    let routes = "- orders_api/routes.py: create_order 10-15; tests: orders_api/tests/test_routes.py";
+    assert_eq!(lines(&map), [tables, sheet, routes], "the newest change first");
+
+    // The file grew above them, and the graph has read it again.
+    let path = root.join("web/CartSheet.tsx");
+    std::fs::write(
+        &path,
+        format!("// The cart.\n// It opens from the right.\n{CART_SHEET}"),
+    )
+    .unwrap();
+    index_repo(&store, &root, &IndexOptions::default()).unwrap();
+    let sheet = "- web/CartSheet.tsx (changed): CartSheet 5-11, CartLine 13-15";
+    let before = session.ledger().clone();
+    let map = map_of(&mut session, Some(&graph), &compacted(&root, "Three."));
+    assert_eq!(lines(&map), [tables, sheet], "nothing was done since the last one");
+
+    // The same after a restart: what the ledger holds is enough.
+    let stored = serde_json::to_string(&before).unwrap();
+    let mut restarted = Session::default();
+    restarted.restore(serde_json::from_str(&stored).unwrap());
+    turn(&mut restarted, Some(&graph), &compacted(&root, "Two."), &opts);
+    let again = map_of(&mut restarted, Some(&graph), &compacted(&root, "Three."));
+    assert_eq!(again, map);
+
+    // And in a copy, which takes over the notes of the history it has.
+    let two = compacted(&root, "Two.");
+    let mut parent = Session::default();
+    parent.restore(before);
+    turn(&mut parent, Some(&graph), &two, &opts);
+    let mut copy = parent.for_copy(two.len());
+    let first = Options {
+        holdout: true,
+        ..opts.clone()
+    };
+    turn(&mut copy, Some(&graph), &two, &first);
+    assert!(copy.keep_used().is_some());
+    let of_copy = map_of(&mut copy, Some(&graph), &compacted(&root, "Three."));
+    assert_eq!(of_copy, map);
+
+    // Back at the first summary (the user went back to an earlier message),
+    // what came after it is not done.
+    turn(&mut session, Some(&graph), &compacted(&root, "One."), &opts);
+    let map = map_of(&mut session, Some(&graph), &compacted(&root, "Another two."));
+    assert_eq!(map, "", "only the component was made by then: {map}");
+    let changed = &session.ledger().notes.last().unwrap().changed;
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(changed[0].file.ends_with("/web/CartSheet.tsx"), "{changed:?}");
+    assert_eq!(changed[0].names, ["CartSheet", "CartLine"]);
+}
+
+#[test]
+fn a_map_names_only_files_of_the_folder_the_work_is_in() {
+    let (_dir, root, store) = shop();
+    let (_other_dir, other_root, other_store) = repo();
+    let here = Graph {
+        store: &store,
+        root: &root,
+    };
+    let there = Graph {
+        store: &other_store,
+        root: &other_root,
+    };
+    let opts = notes_only(Trial::On);
+    let mut session = Session::default();
+    let mut items = vec![environment(&root), message(TASK)];
+    items.extend(patched("p1", "web/CartSheet.tsx", CART_SHEET));
+    items.extend(patched("p2", "db/schema.ts", DRIZZLE));
+    turn(&mut session, Some(&here), &items, &opts);
+    let map = map_of(&mut session, Some(&here), &compacted(&root, "One."));
+    assert!(
+        map.contains("CartSheet 3-9") && map.contains("table refunds 3"),
+        "{map}"
+    );
+
+    let mut items = compacted(&other_root, "One.");
+    items.extend(ran("r1", "sed -n '13,27p' orders_api/repo.py", "text"));
+    items.extend(ran("r2", "sed -n '10,15p' orders_api/routes.py", "text"));
+    turn(&mut session, Some(&there), &items, &opts);
+    let map = map_of(&mut session, Some(&there), &compacted(&other_root, "Two."));
+    assert!(map.contains("- orders_api/repo.py: insert_order 13-20"), "{map}");
+    assert!(!map.contains("CartSheet") && !map.contains("refunds"), "{map}");
+
+    // Back in the first folder, where nothing can be asked at first.
+    let map = map_of(&mut session, None, &compacted(&root, "Three."));
+    assert_eq!(map, "");
+    let map = map_of(&mut session, Some(&here), &compacted(&root, "Four."));
+    assert!(
+        map.contains("CartSheet 3-9") && map.contains("table refunds 3"),
+        "{map}"
+    );
+}
+
+#[test]
+fn a_file_that_uses_it_no_more_is_not_named() {
+    let (_dir, root, store) = repo();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let reads = ["sed -n '13,27p' orders_api/repo.py", "cat notifier/src/mailer.ts"].map(String::from);
+    let map = map_after(&graph, &reads);
+    assert!(
+        map.contains("find_order 23-27; used by orders_api/routes.py\n"),
+        "{map}"
+    );
+    std::fs::write(root.join("orders_api/routes.py"), "routes = []\n").unwrap();
+    let map = map_after(&graph, &reads);
+    assert!(map.contains("find_order 23-27\n"), "{map}");
+}
+
+#[test]
+fn a_changed_file_the_graph_has_nothing_of_is_named_alone() {
+    let (_dir, root, store) = shop();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    // Made since the graph was built, and one it never reads.
+    std::fs::write(root.join("web/New.tsx"), CART_SHEET).unwrap();
+    std::fs::write(root.join("limits.xyz"), "memory 512\n").unwrap();
+    std::fs::write(root.join("web/gone.ts"), "export const gone = 1;\n").unwrap();
+    let mut items = vec![environment(&root), message(TASK)];
+    items.extend(ran("r1", "cat limits.txt; cat README.xyz", "text"));
+    items.extend(patched("p1", "web/New.tsx", CART_SHEET));
+    items.extend(patched("p2", "limits.xyz", "memory 512"));
+    items.extend(patched("p3", "web/gone.ts", "export const gone = 1;"));
+    items.extend(patched("p4", "web/CartSheet.tsx", CART_SHEET));
+    let mut session = Session::default();
+    turn(&mut session, Some(&graph), &items, &notes_only(Trial::On));
+    std::fs::remove_file(root.join("web/gone.ts")).unwrap();
+    let map = map_of(&mut session, Some(&graph), &compacted(&root, "Half done."));
+    let lines: Vec<&str> = map.lines().filter(|l| l.starts_with("- ")).collect();
+    assert_eq!(
+        lines,
+        [
+            "- web/CartSheet.tsx (changed): CartSheet 3-9, CartLine 11-13",
+            "- limits.xyz (changed)",
+            "- web/New.tsx (changed)",
+        ]
+    );
+    // Once the graph has read it, a later map says what is in it.
+    index_repo(&store, &root, &IndexOptions::default()).unwrap();
+    let mut items = compacted(&root, "Half done.");
+    items.extend(ran("r2", "sed -n '1,9p' web/New.tsx", "text"));
+    turn(&mut session, Some(&graph), &items, &notes_only(Trial::On));
+    let map = map_of(&mut session, Some(&graph), &compacted(&root, "More is done."));
+    assert!(map.contains("- web/New.tsx (changed): CartSheet.toggle 5-7"), "{map}");
+}
+
+#[test]
+fn a_map_of_many_changes_names_the_newest_and_keeps_them_all() {
+    let (_dir, root, store) = repo_with(|root| {
+        std::fs::create_dir(root.join("app")).unwrap();
+        for f in 0..50 {
+            let text: String = (0..15)
+                .map(|k| format!("def service_{f}_does_step_{k}(value):\n    return value + {k}\n\n\n"))
+                .collect();
+            std::fs::write(root.join(format!("app/service_{f}.py")), text).unwrap();
+        }
+    });
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let opts = Options {
+        batch_line: true,
+        focus_line: true,
+        ..notes_only(Trial::On)
+    };
+    let mut session = Session::default();
+    let mut items = vec![environment(&root), message(TASK)];
+    for f in 0..50 {
+        let path = format!("app/service_{f}.py");
+        let text = std::fs::read_to_string(root.join(&path)).unwrap();
+        items.extend(patched(&format!("p{f}"), &path, &text));
+    }
+    items.extend(ran("r1", "sed -n '13,27p' orders_api/repo.py; pytest -q", "text"));
+    turn(&mut session, Some(&graph), &items, &opts);
+    let (sent, _) = turn(&mut session, Some(&graph), &rewritten(&root, "Half done."), &opts);
+    let map = note_text(&sent[3]).unwrap();
+    assert!(count(map) <= MAP_TOKENS, "{}: {map}", count(map));
+    assert!(map.contains("Last checks run: `pytest -q`"), "{map}");
+    let lines: Vec<&str> = map.lines().filter(|l| l.starts_with("- app/")).collect();
+    assert!((8..=16).contains(&lines.len()), "{map}");
+    for (i, (line, f)) in lines.iter().zip((0..50).rev()).enumerate() {
+        let start = match i + 1 == lines.len() {
+            true => format!("- app/service_{f}.py (changed)"),
+            false => format!("- app/service_{f}.py (changed): service_{f}_does_step_0 1-2"),
+        };
+        assert!(line.starts_with(&start), "{map}");
+    }
+    // What is kept for the later maps has a limit of its own.
+    let changed = &session.ledger().notes.last().unwrap().changed;
+    assert_eq!(changed.len(), 40);
+    assert!(changed[39].file.ends_with("/app/service_10.py"), "{changed:?}");
+    assert_eq!(changed[0].names.len(), 8, "{changed:?}");
+}
+
+#[test]
+fn a_map_that_was_stored_before_keeps_its_role_and_its_bytes() {
+    let (_dir, root, store) = shop();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let opts = notes_only(Trial::On);
+    let (session, items) = just_compacted(&graph, &root, &opts);
+    let mut stored = serde_json::to_value(session.ledger()).unwrap();
+    let note = stored["notes"][0].as_object_mut().unwrap();
+    assert_eq!(note["role"], "developer");
+    // What 0.4.1 stored: no role, nothing about the files.
+    let old = "<argus_context>\nWhere the work stood, in other words.\n</argus_context>";
+    note.insert("text".into(), json!(old));
+    note.remove("role");
+    note.remove("changed").expect("the changed file");
+    let mut session = Session::default();
+    session.restore(serde_json::from_value(stored).unwrap());
+    let (sent, _) = turn(&mut session, Some(&graph), &items, &opts);
+    assert_eq!(sent[3], message(old));
+    let mut longer = items.clone();
+    longer.extend(patched("n1", "web/CartSheet.tsx", CART_SHEET));
+    longer.extend(patched("n2", "db/models.py", MODELS));
+    let (sent, _) = turn(&mut session, Some(&graph), &longer, &opts);
+    assert_eq!(sent[3], message(old));
+    let (sent, _) = turn(&mut session, Some(&graph), &compacted(&root, "More is done."), &opts);
+    assert_eq!(sent[3]["role"], "developer");
+    let map = note_text(&sent[3]).unwrap();
+    assert!(
+        map.contains("CartSheet 3-9") && map.contains("Refund (table refund_rows)"),
+        "{map}"
+    );
 }
 
 #[test]
@@ -926,9 +1521,10 @@ fn a_map_of_a_lot_of_work_stays_within_its_tokens() {
         store: &store,
         root: &root,
     };
-    for batch_line in [false, true] {
+    for (batch_line, focus_line) in [(false, false), (true, false), (true, true)] {
         let opts = Options {
             batch_line,
+            focus_line,
             ..notes_only(Trial::On)
         };
         let mut session = Session::default();
@@ -946,6 +1542,7 @@ fn a_map_of_a_lot_of_work_stays_within_its_tokens() {
         assert!(count(map) <= MAP_TOKENS, "{}: {map}", count(map));
         assert!(count(map) > MAP_TOKENS / 2, "the room is used: {}: {map}", count(map));
         assert_eq!(map.contains("in one step"), batch_line);
+        assert_eq!(map.contains(FOCUS_LINE), focus_line);
         // Whole lines only, the newest file first.
         let lines: Vec<&str> = map.lines().filter(|l| l.starts_with("- ")).collect();
         assert!(lines[0].contains("number_13.py: "), "{map}");
@@ -958,17 +1555,47 @@ fn a_map_of_a_lot_of_work_stays_within_its_tokens() {
     }
 }
 
+/// A conversation keeps the words it got; a new one gets these.
+#[test]
+fn the_focus_line_has_these_words() {
+    assert_eq!(
+        FOCUS_LINE,
+        "Go by what the tools have shown: once the place to change is known, change it, and leave a settled question settled unless something new speaks against it. Check again only what has changed since."
+    );
+    assert!(count(FOCUS_LINE) <= 60, "{}", count(FOCUS_LINE));
+}
+
 #[test]
 fn the_batch_line_stands_behind_the_first_message_and_nowhere_twice() {
+    lines_stand_behind_the_first_message_and_nowhere_twice(true, false);
+}
+
+#[test]
+fn the_focus_line_stands_where_the_batch_line_does() {
+    lines_stand_behind_the_first_message_and_nowhere_twice(false, true);
+}
+
+#[test]
+fn both_lines_stand_in_one_note() {
+    lines_stand_behind_the_first_message_and_nowhere_twice(true, true);
+}
+
+#[track_caller]
+fn lines_stand_behind_the_first_message_and_nowhere_twice(batch: bool, focus: bool) {
     let (_dir, root, store) = repo();
     let graph = Graph {
         store: &store,
         root: &root,
     };
     let opts = Options {
-        batch_line: true,
+        batch_line: batch,
+        focus_line: focus,
         ..notes_only(Trial::On)
     };
+    let lines = [batch.then(|| batch_line(false)), focus.then_some(FOCUS_LINE)];
+    let lines: Vec<&str> = lines.into_iter().flatten().collect();
+    let counted = |session: &Session| (session.saved.batch_lines, session.saved.focus_lines);
+    let times = |n: usize| (usize::from(batch) * n, usize::from(focus) * n);
     let mut session = Session::default();
     let mut items = vec![environment(&root), message(TASK)];
     let (first, seen) = turn(&mut session, Some(&graph), &items, &opts);
@@ -977,12 +1604,12 @@ fn the_batch_line_stands_behind_the_first_message_and_nowhere_twice() {
         line,
         format!(
             "<argus_context>\nFrom Argus, not the user.\n\n{}\n</argus_context>",
-            batch_line(false)
+            lines.join("\n")
         )
     );
-    assert!(count(line) < 70, "{}", count(line));
+    assert!(count(line) < 20 + 60 * lines.len(), "{}", count(line));
     assert_eq!(seen.added_present, count(line) as i64);
-    assert_eq!(session.saved.batch_lines, 1);
+    assert_eq!(counted(&session), times(1));
 
     // Many requests: what was sent stays, and no message after the first gets one.
     let mut last = first;
@@ -1002,16 +1629,16 @@ fn the_batch_line_stands_behind_the_first_message_and_nowhere_twice() {
     restarted.restore(session.ledger().clone());
     assert_eq!(turn(&mut restarted, None, &items, &Options::default()).0, last);
 
-    // After a compaction the line comes again, in the note of the map.
+    // After a compaction the lines come again, in the note of the map.
     turn(&mut session, Some(&graph), &worked(&root), &opts);
     let (sent, _) = turn(&mut session, Some(&graph), &rewritten(&root, "Half done."), &opts);
     let [note] = notes(&sent)[..] else { panic!("{sent:?}") };
     assert!(
-        note.contains("repo.py") && note.contains(batch_line(false)),
-        "one note holds both: {note}"
+        note.contains("repo.py") && note.contains(&lines.join("\n")),
+        "one note holds them all: {note}"
     );
-    assert_eq!(session.saved.batch_lines, 2);
-    // A compaction that keeps the messages in front of it keeps the line there.
+    assert_eq!(counted(&session), times(2));
+    // A compaction that keeps the messages in front of it keeps the lines there.
     let mut kept = Session::default();
     let mut start = vec![environment(&root), message(TASK)];
     let (with_line, _) = turn(&mut kept, Some(&graph), &start, &opts);
@@ -1062,6 +1689,37 @@ fn the_batch_line_fits_the_tools_and_is_not_said_twice() {
     // A history under way gets none.
     let under_way = json!([environment(root), message(TASK), answered("Done."), message("more")]);
     assert_eq!(say(json!({ "input": under_way })), None);
+}
+
+#[test]
+fn a_line_the_user_wrote_is_not_said_again_and_the_other_one_is() {
+    let opts = Options {
+        batch_line: true,
+        focus_line: true,
+        ..notes_only(Trial::Shadow)
+    };
+    let root = Path::new("/somewhere/else");
+    let say = |mut body: Value| -> (bool, bool) {
+        let mut session = Session::default();
+        transform(&mut body, &mut session, None, &opts);
+        let said = notes(body["input"].as_array().unwrap()).concat();
+        (said.contains(batch_line(false)), said.contains(FOCUS_LINE))
+    };
+    let agents = |rules: &str| {
+        let told = message(&format!("# AGENTS.md instructions for /x\n\n{rules}"));
+        json!({ "input": [told, environment(root), message(TASK)] })
+    };
+    let instructed = |rules: &str| json!({ "input": [environment(root), message(TASK)], "instructions": rules });
+    let both = format!("{}- {FOCUS_LINE}\n", argus_bench_line());
+    for (rules, then) in [
+        ("- Answer in English.\n", (true, true)),
+        (argus_bench_line(), (false, true)),
+        (FOCUS_LINE, (true, false)),
+        (&both, (false, false)),
+    ] {
+        assert_eq!(say(agents(rules)), then, "in AGENTS.md: {rules}");
+        assert_eq!(say(instructed(rules)), then, "in the instructions: {rules}");
+    }
 }
 
 /// The line as `argus init --batch` writes it (crates/argus-bench/src/agents.rs).
@@ -1173,7 +1831,7 @@ fn a_window_counts_what_is_looked_for_again() {
         [1, 2 * n + status, 1, 0, 0, 2 * n + status],
         "a script that cannot be read is judged by the paths in it"
     );
-    assert_eq!(add(patched("w11", "orders_api/repo.py"))[..5], [0, 0, 0, 0, 0]);
+    assert_eq!(add(patched("w11", "orders_api/repo.py", "x = 1"))[..5], [0, 0, 0, 0, 0]);
     let search = [
         json!({ "type": "function_call", "name": "mcp__local_graph__search_code_context", "call_id": "w12", "arguments": "{}" }),
         json!({ "type": "function_call_output", "call_id": "w12", "output": text }),
@@ -1199,6 +1857,15 @@ fn a_window_names_only_what_the_map_names_and_works_without_a_graph() {
     let [window] = session.windows() else { panic!() };
     assert_eq!((window.map_tokens, window.map_files, window.sent), (0, 0, false));
     assert_eq!((window.again_calls, window.again_named), (1, 0));
+}
+
+fn used(input: i64, cached: i64, output: i64, reasoning: i64) -> Usage {
+    Usage {
+        input_tokens: input,
+        cached_input_tokens: cached,
+        output_tokens: output,
+        reasoning_tokens: reasoning,
+    }
 }
 
 #[test]
@@ -1243,8 +1910,8 @@ fn a_window_ends_after_twenty_requests_or_with_the_next_compaction() {
         (WINDOW_REQUESTS, 19, true)
     );
     // Its last response still counts; later requests do not.
-    session.charge_window(first, 1000, 900, 50);
-    session.charge_window(session.window().unwrap(), 2000, 1900, 70);
+    session.charge_window(first, &used(1000, 900, 50, 20));
+    session.charge_window(session.window().unwrap(), &used(2000, 1900, 70, 25));
     more(&mut session, &mut items, 2);
     assert_eq!(session.window(), None);
     let [window] = session.windows() else { panic!() };
@@ -1252,6 +1919,7 @@ fn a_window_ends_after_twenty_requests_or_with_the_next_compaction() {
         (window.input, window.cached, window.output, window.requests),
         (3000, 2800, 120, WINDOW_REQUESTS)
     );
+    assert_eq!(window.reasoning, Some(45), "the thinking in the output");
 
     // The next compaction ends a window, however few requests it has.
     let closed = |windows: &[Window]| -> Vec<(u64, bool)> { windows.iter().map(|w| (w.requests, w.closed)).collect() };
@@ -1263,8 +1931,9 @@ fn a_window_ends_after_twenty_requests_or_with_the_next_compaction() {
     let mut items = compacted(&root, "Three.");
     turn(&mut session, Some(&graph), &items, &opts);
     assert_eq!(closed(session.windows()), [(20, true), (4, true), (1, false)]);
-    session.charge_window(short, 1000, 0, 0);
+    session.charge_window(short, &used(1000, 0, 0, 0));
     assert_eq!(session.windows()[1].input, 1000, "a late response of the one before");
+    assert_eq!(session.windows()[1].reasoning, Some(0), "counted, and there was none");
     more(&mut session, &mut items, 4);
     turn(&mut session, Some(&graph), &compacted(&root, "Four."), &opts);
     assert_eq!(
@@ -1317,6 +1986,7 @@ fn typed_messages_are_counted_once_each() {
 fn a_window_reads_back_and_an_unknown_field_is_no_error() {
     let window: Window = serde_json::from_value(json!({ "at": 5, "requests": 3, "later": true })).unwrap();
     assert_eq!((window.at, window.arm, window.closed), (5, None, false));
+    assert_eq!(window.reasoning, None, "not counted then, which is not 0");
     let keys: Vec<String> = serde_json::to_value(&window)
         .unwrap()
         .as_object()
@@ -1342,6 +2012,7 @@ fn a_window_reads_back_and_an_unknown_field_is_no_error() {
             "input",
             "cached",
             "output",
+            "reasoning",
             "closed"
         ]
     );
@@ -1677,7 +2348,7 @@ fn the_windows_in_memory_are_bounded() {
     let newest = session.windows().last().unwrap();
     assert!(!newest.closed && session.windows()[..WINDOWS_KEPT - 1].iter().all(|w| w.closed));
     // The usage of the newest still finds it.
-    session.charge_window(session.window().unwrap(), 7, 5, 1);
+    session.charge_window(session.window().unwrap(), &used(7, 5, 1, 0));
     assert_eq!(session.windows().last().unwrap().input, 7);
 }
 
@@ -1731,7 +2402,9 @@ fn how_long_a_map_takes_on_this_repository() {
             ));
         }
         if i % 4 == 0 {
-            items.extend(patched(&format!("p{i}"), path));
+            let text = std::fs::read_to_string(root.join(path)).unwrap();
+            let lines: Vec<&str> = text.lines().skip(100).take(60).collect();
+            items.extend(patched(&format!("p{i}"), path, &lines.join("\n")));
         }
     }
     eprintln!("{} calls on {} files", (items.len() - 2) / 2, files.len().min(60));

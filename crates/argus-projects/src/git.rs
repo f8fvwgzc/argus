@@ -2,21 +2,30 @@
 //! `--no-optional-locks` so a look never takes the `index.lock` an agent needs,
 //! a 5 s timeout, and parsers for the `-z` porcelain formats.
 //!
+//! The settings of a repository can name programs that git starts, and whoever
+//! works in it can write them. A look starts none of them: what would is turned
+//! off for every call here, and filters where files are read ([`filters`]).
+//!
 //! Ported from github.com/mikelgarciaurbina/adar src/main/git/read/worktrees.ts and
 //! src/main/git/read/activity.ts, MIT, (c) 2026 Mikel Garcia (see THIRD_PARTY_NOTICES.md):
 //! the worktree-list parsing (blocks of `worktree`, `HEAD`, `branch`, `bare`,
 //! `locked`, `prunable`; the first entry is the main worktree), the status
 //! read per worktree, and running every look with `GIT_OPTIONAL_LOCKS=0`.
 
-use anyhow::{anyhow, bail, Context, Result};
-use std::ffi::OsStr;
-use std::io::Read;
+use crate::checkout::last_lines;
+use anyhow::{bail, Context, Result};
+use argus_core::process::{own_group, signal_group, Collected, Signal};
+use argus_core::programs::{clean_env, find_program};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Longest a git call may take before it is killed.
+/// Longest a git call may take before it is ended.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
+/// What a git that is ended has to take its lock away.
+const TIDY: Duration = Duration::from_secs(2);
 
 /// What a finished git call gave.
 pub(crate) struct Output {
@@ -28,11 +37,17 @@ pub(crate) struct Output {
 /// Run `git -C dir args…` with extra environment `env`. Fails when git cannot
 /// start or runs past [`TIMEOUT`]; a non-zero exit is reported in `ok`.
 pub(crate) fn output(dir: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Result<Output> {
-    output_from(dir, args, env, Stdio::null())
+    output_from(dir, args, env, Stdio::null(), TIMEOUT)
 }
 
-/// The same of a call that reads `stdin`.
-pub(crate) fn output_from(dir: &Path, args: &[&str], env: &[(&str, &OsStr)], stdin: Stdio) -> Result<Output> {
+/// The same of a call that reads `stdin` and may take until `limit`.
+pub(crate) fn output_from(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &OsStr)],
+    stdin: Stdio,
+    limit: Duration,
+) -> Result<Output> {
     let mut cmd = Command::new("git");
     cmd.arg("--no-optional-locks")
         .args([
@@ -52,68 +67,93 @@ pub(crate) fn output_from(dir: &Path, args: &[&str], env: &[(&str, &OsStr)], std
         .arg(dir)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // Else a partial clone gets what it lacks, with a program the settings name.
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    argus_core::programs::clean_env(&mut cmd);
+    clean_env(&mut cmd);
     for (k, v) in env {
         cmd.env(k, v);
     }
+    own_group(&mut cmd);
     let mut child = cmd.spawn().context("cannot run git")?;
-    let mut out = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-    let err = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
-    let reading_out = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = out.read_to_end(&mut v);
-        v
-    });
-    let reading_err = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = err.take(64 * 1024).read_to_end(&mut v);
-        v
-    });
-    let deadline = Instant::now() + TIMEOUT;
+    let stdout = Collected::of(child.stdout.take(), usize::MAX);
+    let stderr = Collected::of(child.stderr.take(), usize::MAX);
+    let deadline = Instant::now() + limit;
     let mut pause = Duration::from_millis(1);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            // The readers are left to finish on their own: a process git
-            // started may still hold the pipes.
-            bail!(
-                "git {} took longer than {} s",
-                args.first().unwrap_or(&""),
-                TIMEOUT.as_secs()
-            );
+            end(&mut child);
+            bail!("git {} took longer than {} s", subcommand(args), limit.as_secs());
         }
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(20));
     };
-    let stdout = reading_out.join().unwrap_or_default();
-    let stderr = reading_err.join().unwrap_or_default();
     Ok(Output {
         ok: status.success(),
-        stdout,
-        stderr,
+        stdout: stdout.bytes(),
+        stderr: stderr.bytes(),
     })
+}
+
+/// The PATH for a git that reads files: this process's, and behind it the folder
+/// of git-lfs. Git starts that for the files it keeps, and has no status of the
+/// worktree without it; a daemon started by launchd has only the system folders.
+pub(crate) fn path_with_lfs() -> OsString {
+    let own = std::env::var_os("PATH").unwrap_or_default();
+    let lfs = find_program("git-lfs").and_then(|lfs| Some(lfs.parent()?.to_path_buf()));
+    std::env::join_paths(std::env::split_paths(&own).chain(lfs)).unwrap_or(own)
+}
+
+/// End a git that takes too long, and what it started. It is asked first: a git
+/// that is killed leaves its lock in the repository, and none works there again.
+fn end(child: &mut Child) {
+    let group = i32::try_from(child.id()).unwrap_or(0);
+    signal_group(group, Signal::Term);
+    let deadline = Instant::now() + TIDY;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            signal_group(group, Signal::Kill);
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What `args` have git do: they may begin with settings (`-c name=value`).
+fn subcommand<'a>(args: &[&'a str]) -> &'a str {
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        match *word {
+            "-c" => _ = words.next(),
+            word => return word,
+        }
+    }
+    ""
+}
+
+impl Output {
+    /// Standard output, or an error with git's last words when it failed.
+    pub(crate) fn good(self, args: &[&str]) -> Result<Vec<u8>> {
+        if !self.ok {
+            let why = last_lines(&String::from_utf8_lossy(&self.stderr), 12, 1_600);
+            bail!("git {} failed: {why}", subcommand(args));
+        }
+        Ok(self.stdout)
+    }
 }
 
 /// Standard output of a git call that must succeed.
 pub(crate) fn run(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = output(dir, args, &[])?;
-    if !out.ok {
-        bail!(
-            "git {} failed: {}",
-            args.first().unwrap_or(&""),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(out.stdout)
+    output(dir, args, &[])?.good(args)
 }
 
 /// Standard output as text, trailing line break removed; `None` when git failed.
@@ -220,12 +260,16 @@ pub(crate) struct Status {
     pub behind: i64,
     /// Changed, staged, unmerged and untracked paths, in git's order.
     pub changed: Vec<String>,
+    /// How many of them wait for somebody to settle a conflict.
+    pub unmerged: usize,
 }
 
 /// Parse `git status --porcelain=v2 -z --branch --untracked-files=normal`.
 pub(crate) fn parse_status(bytes: &[u8]) -> Status {
     let text = String::from_utf8_lossy(bytes);
     let mut st = Status::default();
+    // Git lists a file that was only taken out of the index a second time, as a new one.
+    let mut taken_out = BTreeSet::new();
     let mut fields = text.split('\0');
     while let Some(field) = fields.next() {
         if field.is_empty() {
@@ -254,14 +298,21 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Status {
         // Fields before the path: `1` has 8, `2` has 9 (then the original
         // path follows as its own NUL field), `u` has 10, `?` and `!` none.
         let path = match kind {
-            b'1' => field.splitn(9, ' ').nth(8),
+            b'1' => {
+                let path = field.splitn(9, ' ').nth(8);
+                taken_out.extend(path.filter(|_| field.starts_with("1 D")));
+                path
+            }
             b'2' => {
                 let p = field.splitn(10, ' ').nth(9);
                 let _orig = fields.next();
                 p
             }
-            b'u' => field.splitn(11, ' ').nth(10),
-            b'?' => field.get(2..),
+            b'u' => {
+                st.unmerged += 1;
+                field.splitn(11, ' ').nth(10)
+            }
+            b'?' => field.get(2..).filter(|path| !taken_out.contains(path)),
             _ => None,
         };
         if let Some(p) = path {
@@ -275,19 +326,97 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Status {
 /// not looked at: git would start there with settings an agent can have written,
 /// and they can name a program, which no sandbox holds here.
 pub(crate) fn status(dir: &Path) -> Option<Status> {
-    run(
-        dir,
-        &[
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--branch",
-            "--untracked-files=normal",
-            "--ignore-submodules=dirty",
-        ],
-    )
-    .ok()
-    .map(|b| parse_status(&b))
+    status_with(dir, &["--untracked-files=normal"], TIMEOUT).ok()
+}
+
+/// The same with more options and a limit, or an error in git's words.
+pub(crate) fn status_with(dir: &Path, options: &[&str], limit: Duration) -> Result<Status> {
+    let filters = filters(dir)?;
+    let mut args = filters.settings();
+    args.extend([
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--branch",
+        "--ignore-submodules=dirty",
+    ]);
+    args.extend(options);
+    let path = path_with_lfs();
+    let out = output_from(dir, &args, &[("PATH", &path)], Stdio::null(), limit)?;
+    Ok(parse_status(&out.good(&args)?))
+}
+
+/// Whether the file system makes no difference between `a` and `A`, as git found
+/// when it made the repository at `dir`.
+pub(crate) fn ignores_case(dir: &Path) -> bool {
+    text(dir, &["config", "--type=bool", "core.ignorecase"]).is_some_and(|said| said == "true")
+}
+
+/// The filters that a repository's own settings name. A filter is a program that
+/// git runs over a file to see whether it has changed: whoever could write the
+/// settings chose it. By default there are none, and every filter runs.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Filters {
+    /// `-c` settings with which git starts none of them. What the user set up for
+    /// the account (git-lfs) runs as always, also where the repository names
+    /// something else for it.
+    off: Vec<String>,
+    /// Those the account does not have.
+    pub foreign: Vec<String>,
+}
+
+impl Filters {
+    /// The settings, to go before a git command.
+    pub(crate) fn settings(&self) -> Vec<&str> {
+        self.off.iter().map(String::as_str).collect()
+    }
+}
+
+/// The [`Filters`] of the repository at `dir`.
+pub(crate) fn filters(dir: &Path) -> Result<Filters> {
+    let args = [
+        "config",
+        "--show-scope",
+        "-z",
+        "--get-regexp",
+        r"^filter\..*\.(clean|process|required)$",
+    ];
+    let out = output(dir, &args, &[])?;
+    // Git says nothing when there are none.
+    if !out.ok && out.stderr.is_empty() {
+        return Ok(Filters::default());
+    }
+    let text = String::from_utf8_lossy(&out.good(&args)?).into_owned();
+    let mut fields = text.split('\0');
+    let mut of_repository = BTreeSet::new();
+    let mut of_user = BTreeMap::new();
+    while let (Some(scope), Some(setting)) = (fields.next(), fields.next()) {
+        let (name, value) = setting.split_once('\n').unwrap_or((setting, "true"));
+        if !matches!(scope, "local" | "worktree") {
+            of_user.insert(name, value);
+        } else if let Some((filter, _)) = name.rsplit_once('.') {
+            of_repository.insert(filter);
+        }
+    }
+    let mut filters = Filters::default();
+    for filter in of_repository {
+        // `-c` ends a name at the first `=`.
+        if filter.contains('=') {
+            bail!("the settings of this repository name a filter with `=` in its name, which Argus cannot turn off");
+        }
+        let of_user = |key: &str| of_user.get(format!("{filter}.{key}").as_str()).copied();
+        for (key, off) in [("clean", ""), ("process", ""), ("required", "false")] {
+            let value = of_user(key).unwrap_or(off);
+            filters
+                .off
+                .extend(["-c".to_string(), format!("{filter}.{key}={value}")]);
+        }
+        if of_user("clean").or(of_user("process")).is_none() {
+            let name = filter.strip_prefix("filter.").unwrap_or(filter);
+            filters.foreign.push(name.to_string());
+        }
+    }
+    Ok(filters)
 }
 
 /// One ref of `for-each-ref`, read with [`REF_FORMAT`].
@@ -452,13 +581,16 @@ mod tests {
     fn status_v2() {
         let raw = b"# branch.oid abc\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -1\0\
 1 .M N... 100644 100644 100644 aaa aaa src/a b.rs\0\
+1 D. N... 100644 000000 000000 aaa 000 gone.rs\0\
+1 D. N... 100644 000000 000000 aaa 000 still here.rs\0\
 2 R. N... 100644 100644 100644 aaa aaa R100 new.rs\0old.rs\0\
-? untracked.txt\0";
+? still here.rs\0? untracked.txt\0";
         let s = parse_status(raw);
         assert_eq!(s.oid.as_deref(), Some("abc"));
         assert_eq!(s.branch.as_deref(), Some("main"));
         assert_eq!((s.ahead, s.behind), (2, 1));
-        assert_eq!(s.changed, vec!["src/a b.rs", "new.rs", "untracked.txt"]);
+        let changed = ["src/a b.rs", "gone.rs", "still here.rs", "new.rs", "untracked.txt"];
+        assert_eq!(s.changed, changed, "each once");
         let d = parse_status(b"# branch.oid (initial)\0# branch.head (detached)\0");
         assert_eq!((d.oid, d.branch), (None, None));
     }

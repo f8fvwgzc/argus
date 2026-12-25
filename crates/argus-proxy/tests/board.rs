@@ -1,8 +1,9 @@
 //! The issue board (desktop/DESIGN.md section 8) through a real daemon and
 //! socket, over a fake Codex home, a temporary repository and a fake `codex`.
 
+use argus_core::codex_setup::{CodexRoute, CodexSetup};
 use argus_proxy::enhance::{enhance, Templates};
-use argus_proxy::server::{bind, Config, Daemon};
+use argus_proxy::server::{bind, Config, Daemon, ReadSetup};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
@@ -73,7 +74,8 @@ fn serve(daemon: Arc<Daemon>) -> Served {
             std::thread::spawn(move || daemon.handle(request));
         }
     });
-    let config = ureq::Agent::config_builder().http_status_as_error(false).build();
+    let config = ureq::Agent::config_builder().http_status_as_error(false);
+    let config = config.timeout_global(Some(Duration::from_secs(60))).build();
     Served {
         server,
         thread: Some(thread),
@@ -314,21 +316,28 @@ fn the_board_over_http() {
         (&json!("in_progress"), &json!("argus/1-fix-the-cache"), &json!(worktree)),
         "{worked}"
     );
-    let calls = std::fs::read_to_string(bin.join("calls")).unwrap();
-    let in_folder = |dir: &Path| {
+    let calls = || {
+        let calls = std::fs::read_to_string(bin.join("calls")).unwrap();
+        calls.lines().map(String::from).collect::<Vec<_>>()
+    };
+    let in_folder = |api: &Served, dir: &Path| {
         let mcp = api.base.replace("/argus/api/", "/mcp");
         format!(
             "-C {0} -c mcp_servers.local_graph.url=\"{mcp}?repo={0}\"",
             dir.display()
         )
     };
+    // Codex's settings name no address and no limit, so both runs get the daemon's.
+    let v1 = api.base.replace("/argus/api/", "/v1");
+    let given =
+        format!("-c openai_base_url=\"{v1}\" -c model_auto_compact_token_limit=150000 -c approval_policy=\"never\"");
     assert_eq!(
-        calls.lines().collect::<Vec<_>>(),
+        calls(),
         [
-            format!("exec --json -s read-only {} -", in_folder(&repo)),
+            format!("exec --json -s read-only {} {given} -", in_folder(&api, &repo)),
             format!(
-                "exec --json -s workspace-write {} resume board-thread -",
-                in_folder(&worktree)
+                "exec --json -s workspace-write {} {given} resume board-thread -",
+                in_folder(&api, &worktree)
             ),
         ]
     );
@@ -373,6 +382,29 @@ fn the_board_over_http() {
         (&json!("idle"), &json!("Stopped"))
     );
 
+    // What a run writes is committed once it is over.
+    let git_path = format!("projects/{project}/git");
+    let commit = json!({ "worktree": worktree, "do": "commit", "message": "Add b" });
+    let hooks = repo.join(".git/hooks");
+    for (name, value) in [
+        ("user.name", "Dev"),
+        ("user.email", "dev@example.com"),
+        ("commit.gpgSign", "false"),
+        ("core.hooksPath", hooks.to_str().unwrap()),
+    ] {
+        git(&repo, &["config", name, value]);
+    }
+    let work = json!({ "mode": "work", "message": "wait for me" });
+    api.post(&format!("{path}/run"), work);
+    let (status, answer) = api.try_post(&git_path, commit.clone());
+    let busy = "a run of the Board is at work in this worktree: wait until that is done, or stop it first";
+    assert_eq!((status, answer), (400, json!({ "error": busy })));
+    api.post(&format!("{path}/stop"), json!({}));
+    api.ended(id);
+    let text = api.post(&git_path, commit)["text"].clone();
+    let made = git(&worktree, &["rev-parse", "--short", "HEAD"]);
+    assert_eq!(text, format!("Committed 1 file as {made} on argus/1-fix-the-cache."));
+
     assert_eq!(api.delete(&context_path), (200, json!({ "deleted": true })));
     assert_eq!(api.get(&board)["issues"][0]["contexts"], json!([]));
     assert_eq!(api.delete(&path), (200, json!({ "deleted": true })));
@@ -380,4 +412,36 @@ fn the_board_over_http() {
     assert!(worktree.join("b.rs").exists(), "the work stays");
     let next = api.post("board/issues", json!({ "project_id": project, "title": "Next" }));
     assert_eq!(next["number"], 2);
+
+    // Where Codex's settings name another address, it keeps that, and has the limit all the same.
+    // A model that answers its questions there goes on doing so.
+    let why = "Codex uses the provider 'acme' (config.toml), so its requests do not go through Argus.";
+    let mut cfg = Config::new(root.join("data-elsewhere"));
+    cfg.port = 0;
+    cfg.codex_home = Some(root.join("codex"));
+    cfg.codex_setup = ReadSetup::new(move || CodexSetup {
+        route: CodexRoute::Elsewhere(why.to_string()),
+        model_reviews: true,
+        ..CodexSetup::default()
+    });
+    let api = serve(Daemon::open(cfg).unwrap());
+    let issue = api.post("board/issues", json!({ "project_id": project, "title": "Elsewhere" }));
+    let id = issue["id"].as_str().unwrap();
+    let ask = json!({ "mode": "discuss", "message": "Why?" });
+    api.post(&format!("board/issues/{id}/run"), ask);
+    api.ended(id);
+    let limited = format!(
+        "exec --json -s read-only {} -c model_auto_compact_token_limit=150000 -",
+        in_folder(&api, &repo)
+    );
+    assert_eq!(calls().last(), Some(&limited));
+    let items = api.get(&format!("board/issues/{id}/items"))["items"].clone();
+    let notes: Vec<&Value> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "note")
+        .collect();
+    assert_eq!(notes.len(), 1, "{items}");
+    assert_eq!(notes[0]["text"], why);
 }

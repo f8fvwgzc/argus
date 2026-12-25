@@ -1,0 +1,6 @@
+{
+ "refused": {
+  "status": 500,
+  "error": "Codex did not answer within 30 seconds."
+ }
+}

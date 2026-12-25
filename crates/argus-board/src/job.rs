@@ -7,9 +7,10 @@ use crate::model::{Issue, Mode, Status, Thread, Told, BODY_MAX};
 use crate::rows::Rows;
 use crate::steps::{in_words, Steps};
 use crate::talk::{Ran, Talk};
-use crate::{git, lock, Host, Shared};
+use crate::{lock, Host, Shared};
 use anyhow::Result;
 use argus_memory::{remember_episode, Episode};
+use argus_projects::checkout;
 use argus_providers::{Heard, ProviderId, Tokens};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -27,6 +28,8 @@ pub(crate) struct Task {
     pub asked: String,
     /// Where it works.
     pub dir: PathBuf,
+    /// What the developer should know of it. No model is told.
+    pub note: Option<String>,
 }
 
 /// How a run ended that nobody stopped.
@@ -171,7 +174,7 @@ impl Job {
     /// Keep the run for the briefs of later work, unless it did nothing.
     fn remember(&self, host: &dyn Host, outcome: &Outcome, ms: u64) -> Result<()> {
         let files = match self.task.mode {
-            Mode::Work => git::changed_files(&self.task.dir),
+            Mode::Work => checkout::changed_files(&self.task.dir),
             _ => Vec::new(),
         };
         if outcome.answer.is_none() && files.is_empty() {

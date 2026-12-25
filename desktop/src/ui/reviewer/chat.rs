@@ -31,9 +31,8 @@ use crate::ui::chat::{ChatView, code_box, column, words};
 use crate::ui::composer::{Drafts, Unsent};
 use crate::ui::projects::data::get;
 use crate::ui::projects::style;
-use crate::ui::reader::project_badge;
 use crate::ui::transcript::{sentence, skeleton};
-use crate::ui::{composer, icons, items, parts, providers, widgets};
+use crate::ui::{composer, icons, items, parts, providers, reader, widgets};
 
 /// How often a running review is asked for news.
 const EVERY: Duration = Duration::from_millis(800);
@@ -549,7 +548,7 @@ impl ReviewChatView {
             }))
             .when(!review.project.is_empty(), |s| {
                 let (id, name) = (review.project_id.clone(), review.project.clone());
-                let badge = project_badge(id.into(), name.into(), &self.state, p);
+                let badge = reader::project_badge(id.into(), name.into(), &self.state, p);
                 s.child(h_flex().flex_none().h_full().child(badge))
             });
         let lead = vec![state.into_any_element()];
@@ -625,7 +624,7 @@ impl ReviewChatView {
             if review.updated_at > review.created_at {
                 dates = format!("{dates} · Updated {}", widgets::when_long(review.updated_at));
             }
-            meta.push(parts::meta_item(icons::calendar(), dates));
+            meta.push(reader::fact("review-dates", icons::calendar(), dates));
         }
 
         let can_post = review.target.kind == "pr" && !review.is_running() && review.verdict.is_some();

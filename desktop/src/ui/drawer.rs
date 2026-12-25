@@ -26,12 +26,12 @@ use gpui_component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_component::{Sizable as _, Size, WindowExt as _, v_flex};
 use serde_json::{Map, Value};
 
-use crate::api::models::PromptRewrite;
+use crate::api::models::{PromptRewrite, Withheld, from_value};
 use crate::api::{self, ApiError};
 use crate::log::{debug, info};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
-use crate::ui::widgets::{self, UNKNOWN, n, rate, when};
+use crate::ui::widgets::{self, UNKNOWN, counted, n, pct, rate, when};
 
 /// Width of the sheet: the page's `min(620px, 100vw)` (the sheet can be resized).
 pub const SHEET_WIDTH: f32 = 620.;
@@ -43,7 +43,7 @@ const TRACE_ROW: f32 = 30.;
 const TRACE_MAX_HEIGHT: f32 = 420.;
 
 /// The page's `LABELS`: these keys come first, in this order, with these labels.
-pub const LABELS: [(&str, &str); 17] = [
+pub const LABELS: [(&str, &str); 18] = [
     ("id", "Conversation"),
     ("task", "Task"),
     ("model", "Model"),
@@ -54,7 +54,8 @@ pub const LABELS: [(&str, &str); 17] = [
     ("input_tokens", "Input tokens"),
     ("cached_input_tokens", "Cached input tokens"),
     ("output_tokens", "Output tokens"),
-    ("reasoning_tokens", "Reasoning tokens"),
+    ("reasoning_tokens", "Thinking tokens"),
+    (WITHHELD, "Earlier thinking left out by OpenAI"),
     ("removed_tokens_sent", "Kept out (all requests)"),
     ("added_tokens_sent", "Added (all requests)"),
     ("net_tokens", "Net"),
@@ -62,6 +63,11 @@ pub const LABELS: [(&str, &str); 17] = [
     ("started_at", "Started"),
     ("finished_at", "Last request"),
 ];
+
+/// The key of what OpenAI took out of the requests; only on a session where it did.
+const WITHHELD: &str = "withheld_reasoning";
+/// Its one reason that costs nothing: a model may use only the thinking of the turn it is in.
+const NEW_TURN: &str = "turn_boundary";
 
 // ------------------------------------------------------------------------------------------
 // Text (pure functions, unit-tested)
@@ -82,6 +88,8 @@ pub struct KvRow {
     pub numeric: bool,
     /// Objects and arrays: printed as JSON in monospace.
     pub mono: bool,
+    /// Dim, under the value.
+    pub note: Option<String>,
 }
 
 /// `LABELS[k] || k.replace(/_/g, ' ')`.
@@ -122,10 +130,44 @@ fn js_number(value: &Value) -> f64 {
     }
 }
 
+/// "31% of the output" of the thinking in a row, once there is an output.
+fn thinking_share(row: &Map<String, Value>) -> Option<String> {
+    let count = |key: &str| row.get(key).and_then(Value::as_i64).unwrap_or(0);
+    let output = count("output_tokens");
+    (output > 0).then(|| format!("{} of the output", pct(count("reasoning_tokens"), output)))
+}
+
+/// Why OpenAI left out thinking, and what follows from it.
+pub fn withheld_note(withheld: &Withheld) -> String {
+    let mut sentences: Vec<String> = withheld
+        .reasons
+        .iter()
+        .map(|(id, times)| {
+            let why = match id.as_str() {
+                "prefix_mismatch" => "The conversation before it had changed".to_string(),
+                "model_mismatch" => "Another model had written it".into(),
+                NEW_TURN => "A new turn had begun, which is normal".into(),
+                other => format!("OpenAI's reason: {}", other.replace('_', " ")),
+            };
+            match withheld.reasons.len() {
+                1 => format!("{why}."),
+                _ => format!("{why} ({}).", n(*times)),
+            }
+        })
+        .collect();
+    if withheld.reasons.is_empty() || withheld.reasons.keys().any(|id| id != NEW_TURN) {
+        sentences.push("The model has to think again about what is left out.".into());
+    }
+    sentences.join(" ")
+}
+
 /// The key/value rows of a session, in the page's order: the [`LABELS`] keys present, then the
 /// other keys in JSON order.
 pub fn kv_rows(row: &Map<String, Value>) -> Vec<KvRow> {
-    let first = LABELS.iter().map(|(k, _)| *k).filter(|k| row.contains_key(*k));
+    let first = LABELS
+        .iter()
+        .map(|(k, _)| *k)
+        .filter(|k| row.get(*k).is_some_and(|value| *k != WITHHELD || value.is_object()));
     let rest = row
         .keys()
         .map(String::as_str)
@@ -134,13 +176,22 @@ pub fn kv_rows(row: &Map<String, Value>) -> Vec<KvRow> {
         .chain(rest)
         .map(|key| {
             let value = &row[key];
+            let withheld = (key == WITHHELD).then(|| from_value::<Withheld>(value));
             KvRow {
                 label: kv_label(key),
-                value: kv_value(key, value),
+                value: match &withheld {
+                    Some(withheld) => counted(withheld.items, "time"),
+                    None => kv_value(key, value),
+                },
                 numeric: value.is_number(),
                 mono: matches!(value, Value::Object(_) | Value::Array(_))
+                    && withheld.is_none()
                     && !key.ends_with("_at")
                     && key != "net_share",
+                note: match key {
+                    "reasoning_tokens" => thinking_share(row),
+                    _ => withheld.as_ref().map(withheld_note),
+                },
             }
         })
         .collect()
@@ -418,7 +469,12 @@ impl DrawerView {
                 .py(theme::XS)
                 .when(row.numeric, |d| d.text_right().font_features(theme::tabular()))
                 .when(row.mono, |d| d.font_family(mono.clone()).text_size(theme::MONO))
-                .child(row.value.clone());
+                .child(row.value.clone())
+                .children(
+                    row.note
+                        .clone()
+                        .map(|note| div().text_size(theme::CAPTION).text_color(p.dim).child(note)),
+                );
             div()
                 .flex()
                 .w_full()
@@ -681,6 +737,54 @@ mod tests {
         assert!(!value("flag").numeric);
         assert_eq!(value("empty").value, UNKNOWN);
         assert_eq!(value("ab arm").value, "on");
+    }
+
+    #[test]
+    fn thinking_shows_its_share_and_what_openai_left_out() {
+        let shown = |value: Value| -> Vec<KvRow> { kv_rows(&row(value)).into_iter().skip(1).collect() };
+        let rows = shown(json!({
+            "output_tokens": 21_000, "reasoning_tokens": 6_400,
+            "withheld_reasoning": {"items": 3, "reasons": {"prefix_mismatch": 2, "turn_boundary": 1}}
+        }));
+        assert_eq!(
+            (rows[0].label.as_str(), rows[0].value.as_str()),
+            ("Thinking tokens", "6,400")
+        );
+        assert_eq!(rows[0].note.as_deref(), Some("30% of the output"));
+        assert_eq!(
+            (rows[1].label.as_str(), rows[1].value.as_str(), rows[1].mono),
+            ("Earlier thinking left out by OpenAI", "3 times", false)
+        );
+        assert_eq!(
+            rows[1].note.as_deref(),
+            Some(
+                "The conversation before it had changed (2). A new turn had begun, which is normal (1). The model \
+                 has to think again about what is left out."
+            )
+        );
+
+        let note = |value: Value| withheld_note(&from_value(&value));
+        assert_eq!(
+            note(json!({"items": 1, "reasons": {"prefix_mismatch": 1}})),
+            "The conversation before it had changed. The model has to think again about what is left out."
+        );
+        assert_eq!(
+            note(json!({"items": 4, "reasons": {"turn_boundary": 4}})),
+            "A new turn had begun, which is normal."
+        );
+        assert_eq!(
+            note(json!({"items": 1, "reasons": {"end_user_mismatch": 1}})),
+            "OpenAI's reason: end user mismatch. The model has to think again about what is left out."
+        );
+        assert_eq!(
+            note(json!({"items": 2})),
+            "The model has to think again about what is left out."
+        );
+
+        // Nothing was written, and nothing was left out.
+        let rows = shown(json!({"output_tokens": 0, "reasoning_tokens": 0, "withheld_reasoning": null}));
+        assert_eq!((rows[0].value.as_str(), &rows[0].note), ("0", &None));
+        assert_eq!(rows.len(), 1);
     }
 
     #[test]

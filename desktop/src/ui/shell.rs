@@ -10,7 +10,7 @@
 //! │ ⌄ Projects │ Add a retry      │                                  │
 //! │   ▢ repo-a │ Yesterday ────── │ the conversation                 │
 //! │            │ …                │                                  │
-//! │ ▦ ▣ ◉ ▥ ⑂ ⚙│                  │                                  │
+//! │ ▦ ▭ ▣ ◉ ▥ ⑂│                  │                                  │
 //! └────────────┴──────────────────┴──────────────────────────────────┘
 //!   224 px (⌘B)  336 px (⌘\ hides)  the rest
 //! ```
@@ -32,6 +32,7 @@ use gpui_component::{h_flex, v_flex};
 use crate::state::{AppState, Rail, Section};
 use crate::theme;
 use crate::ui::board::{BoardData, BoardView};
+use crate::ui::chats::{ChatData, ChatListView, ChatsView};
 use crate::ui::live::{LiveData, LiveListView, LiveView};
 use crate::ui::projects::data::ProjectData;
 use crate::ui::projects::{ProjectPage, SessionListView};
@@ -48,10 +49,12 @@ pub struct Shell {
     live: Entity<LiveData>,
     board: Entity<BoardData>,
     reviews: Entity<ReviewData>,
+    chats: Entity<ChatData>,
     sidebar: Entity<Sidebar>,
     session_list: Entity<SessionListView>,
     live_list: Entity<LiveListView>,
     review_list: Entity<ReviewListView>,
+    chat_list: Entity<ChatListView>,
     search: Entity<SearchPanel>,
     _subscriptions: Vec<Subscription>,
 }
@@ -67,6 +70,7 @@ impl Shell {
         let project = cx.new(|cx| ProjectData::new(state.clone(), cx));
         let live = cx.new(|cx| LiveData::new(state.clone(), cx));
         let board = cx.new(|cx| BoardData::new(state.clone(), cx));
+        let chats = crate::app::chats(cx);
         let sidebar = cx.new(|cx| {
             Sidebar::new(
                 state.clone(),
@@ -74,12 +78,14 @@ impl Shell {
                 live.clone(),
                 board.clone(),
                 reviews.clone(),
+                chats.clone(),
                 cx,
             )
         });
         let session_list = cx.new(|cx| SessionListView::new(state.clone(), project.clone(), cx));
         let live_list = cx.new(|cx| LiveListView::new(state.clone(), live.clone(), cx));
         let review_list = cx.new(|cx| ReviewListView::new(state.clone(), reviews.clone(), cx));
+        let chat_list = cx.new(|cx| ChatListView::new(state.clone(), chats.clone(), window, cx));
         let search = cx.new(|cx| {
             SearchPanel::new(
                 state.clone(),
@@ -112,10 +118,12 @@ impl Shell {
             live,
             board,
             reviews,
+            chats,
             sidebar,
             session_list,
             live_list,
             review_list,
+            chat_list,
             search,
             _subscriptions: subscriptions,
         }
@@ -136,6 +144,10 @@ impl Shell {
             Section::Overview => {
                 let live = self.live.clone();
                 cx.new(|cx| overview::OverviewView::new(state, live, cx)).into()
+            }
+            Section::Chat => {
+                let data = self.chats.clone();
+                cx.new(|cx| ChatsView::new(state, data, window, cx)).into()
             }
             Section::Projects => {
                 let data = self.project.clone();
@@ -174,6 +186,7 @@ impl Shell {
             return None;
         }
         let list = match state.place.section.rail() {
+            Rail::Chat => self.chat_list.clone().into_any_element(),
             Rail::Projects => self.session_list.clone().into_any_element(),
             Rail::Live => self.live_list.clone().into_any_element(),
             Rail::Reviews => self.review_list.clone().into_any_element(),
@@ -246,7 +259,7 @@ fn page_text(section: Section) -> &'static str {
         Section::Folders => "The repositories Argus has read into its graph",
         Section::Replay => "What the rules would have removed from your past sessions",
         Section::Prompts => "Your messages next to what Codex sent on",
-        Section::Overview | Section::Projects | Section::Live | Section::Board | Section::Reviews => "",
+        Section::Overview | Section::Chat | Section::Projects | Section::Live | Section::Board | Section::Reviews => "",
     }
 }
 

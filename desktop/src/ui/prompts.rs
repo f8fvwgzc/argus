@@ -408,7 +408,7 @@ pub fn pre_block(text: &str, p: &Palette, cx: &App) -> Div {
 /// the request failed (`j.error || r.statusText`).
 pub fn api_error_text(error: &ApiError) -> String {
     match error {
-        ApiError::Status { message, .. } => message.clone(),
+        ApiError::Status { message, .. } | ApiError::Untrusted(message) => message.clone(),
         ApiError::BadAddress(why) | ApiError::Unreachable(why) => why.clone(),
         ApiError::Decode(_) => error.to_string(),
     }
@@ -418,6 +418,7 @@ pub fn api_error_text(error: &ApiError) -> String {
 pub fn api_error_kind(error: &ApiError) -> String {
     match error {
         ApiError::Status { status, .. } => format!("HTTP {status}"),
+        ApiError::Untrusted(_) => "a folder is not trusted".into(),
         ApiError::BadAddress(_) => "bad daemon address".into(),
         ApiError::Unreachable(_) => "daemon unreachable".into(),
         ApiError::Decode(_) => "unexpected answer".into(),

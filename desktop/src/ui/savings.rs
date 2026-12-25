@@ -1,21 +1,23 @@
-//! Savings page: what broke the prompt cache, what Argus saves against held-out conversations, two
-//! tests of new ideas, and the compaction what-if.
+//! Savings page: what broke the prompt cache, what Argus saves against held-out conversations, the
+//! tests of new ideas, how much is thinking, and the compaction what-if.
 //!
 //! The numbers and the help texts are those of the web page's Savings tab
 //! (`.notes/map_web-ui.md` §4.3, `#p_savings` in `crates/argus-proxy/src/ui.html`), laid out by
 //! [`sheet`]:
 //!
 //! - **The numbers** on top are the page's five prompt-cache cards.
-//! - **Does Argus save?**: the daemon's verdict in its own words (`status.proof.argus`), four
+//! - **Does Argus save?**: the daemon's verdict in its own words (`status.proof.argus`), five
 //!   metrics per conversation with and without Argus, the change in percent with its 95% interval,
 //!   and the share held out (`POST settings {"holdout_share": Number(value) || 0}` on Save or
 //!   Enter; the field follows the daemon's value unless it has the focus). A daemon without
 //!   `proof` has the seven medians of both arms and their notes instead. While no number is
 //!   known, the card has only the words.
-//! - **Tests**: the map after a compaction, reading several things in one step, and the notes about where the
-//!   time goes and about tables and code that exist already, each with its modes (`POST settings
-//!   {"working_map": …}` and the like) and what the daemon says of it. A setting the daemon does not send
-//!   has no row, and without any of them there is no such card.
+//! - **Tests**: the map after a compaction, reading several things in one step, the focus line, and the
+//!   notes about where the time goes and about tables and code that exist already, each with its modes
+//!   (`POST settings {"working_map": …}` and the like) and what the daemon says of it. A setting the
+//!   daemon does not send has no row, and without any of them there is no such card.
+//! - **Thinking**: how much of the output and of the cost it is (`status.proof.thinking`), where the
+//!   daemon counts it.
 //! - **Prompt cache breaks**: the help note and what changed at each break. Next to it, or where
 //!   there is room, the first requests of sessions that started with a history.
 //! - **Sessions with a break or a cold restart**, over the whole width: their names are long.
@@ -45,25 +47,29 @@ use gpui_component::{Disableable as _, IconName, Sizable as _, WindowExt as _, h
 use crate::api;
 use crate::api::models::{
     CompactWhatIf, CopyTotals, CostWeights, Difference, Effect, Holdout, Monitor, NoteCounts, Prefix, Proof, Proofs,
-    SessionRow, Settings, SettingsPatch, Status,
+    SessionRow, Settings, SettingsPatch, Status, Thinking,
 };
 use crate::log::info;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::cache::{self, num_cell, text_cell};
+use crate::ui::parts;
 use crate::ui::rules::{PendingMode, ROW, TWO_LINES, content_width, error_text, mode_buttons, number_over};
 use crate::ui::sheet::{self, Col, Fact, Fit, Fitted, Pair, middle};
 use crate::ui::widgets::{self, UNKNOWN, counted, js_round, js_string, n, pct, task_name, to_fixed};
 
 /// What [`Proof`] compares, in the order of the table: (metric id, label).
-pub const PROOF_METRICS: [(&str, &str); 4] = [
+pub const PROOF_METRICS: [(&str, &str); 5] = [
     ("cost_per_message", "Cost per message"),
     ("cost_per_request", "Cost per request"),
     (REQUESTS_PER_MESSAGE, "Requests per message"),
     ("output_tokens_per_request", "Tool output per request"),
+    (THINKING_PER_MESSAGE, "Thinking per message"),
 ];
 /// The one metric of a few units: its values have a decimal.
 const REQUESTS_PER_MESSAGE: &str = "requests_per_message";
+/// The one metric that an older daemon does not count: then it has no row.
+const THINKING_PER_MESSAGE: &str = "reasoning_per_message";
 
 /// The medians of a daemon without `proof`, in the page's order: (metric id, label).
 pub const METRICS: [(&str, &str); 7] = [
@@ -71,7 +77,7 @@ pub const METRICS: [(&str, &str); 7] = [
     ("cached_input_tokens", "Cached input"),
     ("uncached_input_tokens", "Uncached input"),
     ("output_tokens", "Output"),
-    ("reasoning_tokens", "Reasoning"),
+    ("reasoning_tokens", "Thinking"),
     ("requests", "Requests"),
     ("removed_tokens_sent", "Kept out by Argus"),
 ];
@@ -84,7 +90,8 @@ pub const HOLDOUT_NOTE: &str = "Share held out: this part of the new conversatio
 
 /// Note of the "Tests" card.
 pub const TESTS_NOTE: &str = "Ideas that may help, all unproven. Measure only counts and sends nothing. Test gives the \
-                              idea to half of the cases, by a coin. All need \"Add graph context\" in Settings.";
+                              idea to half of the cases, by a coin. All need \"Add graph context\" in Settings, the \
+                              two lines also \"Rewrite each request you type\".";
 
 /// Note of the "Prompt cache breaks" card.
 pub const BREAKS_NOTE: &str = "A break caused by Argus is a bug: the bytes Argus sent for an earlier item changed. A \
@@ -171,8 +178,12 @@ pub fn proof_lines(proofs: &Proofs) -> HoldoutLines {
         Some(value) => n(js_round(value)),
         None => UNKNOWN.into(),
     };
+    let thinking = [treated, control]
+        .iter()
+        .any(|arm| arm.typical.contains_key(THINKING_PER_MESSAGE));
     let rows: Vec<HoldoutLine> = PROOF_METRICS
         .iter()
+        .filter(|(metric, _)| thinking || *metric != THINKING_PER_MESSAGE)
         .map(|(metric, label)| {
             let effect = effects.iter().find(|effect| effect.metric == *metric);
             let interval = effect.and_then(|e| Some(format!("{} to {}", signed(e.low?), signed(e.high?))));
@@ -192,6 +203,9 @@ pub fn proof_lines(proofs: &Proofs) -> HoldoutLines {
         "Typical values (geometric means); copies and sub-agents count with their conversation. Cost per \
                        request and tool output per request count only conversations with at least 10 requests."
             .to_string();
+    if thinking {
+        reading.push_str(" Thinking is part of the cost already.");
+    }
     if rows.iter().any(|r| !r.interval.is_empty()) {
         reading.push_str(
             " The difference compares conversations on the same model, so it is not exactly that of the two values; \
@@ -332,6 +346,7 @@ pub fn holdout_lines(h: &Holdout) -> HoldoutLines {
 pub enum Idea {
     WorkingMap,
     BatchReads,
+    FocusLine,
     /// The notes: for right answers, no saving is claimed for them.
     Profiles,
     Tables,
@@ -339,9 +354,10 @@ pub enum Idea {
 }
 
 impl Idea {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::WorkingMap,
         Self::BatchReads,
+        Self::FocusLine,
         Self::Profiles,
         Self::Tables,
         Self::Duplicates,
@@ -351,6 +367,7 @@ impl Idea {
         match self {
             Self::WorkingMap => "Map after a compaction",
             Self::BatchReads => "Read several things in one step",
+            Self::FocusLine => "Focus line",
             Self::Profiles => "Where the time goes",
             Self::Tables => "Tables that exist already",
             Self::Duplicates => "Code that exists already",
@@ -361,9 +378,13 @@ impl Idea {
     pub fn what(self) -> &'static str {
         match self {
             Self::WorkingMap => {
-                "After Codex shortens a conversation, Argus adds a small map of the files it worked on."
+                "After Codex shortens a conversation, Argus adds a small map: the files that were changed, what was \
+                 made in them, and the files read most."
             }
             Self::BatchReads => "Argus asks Codex to read several things in one step, not one after the other.",
+            Self::FocusLine => {
+                "Argus asks Codex to go by what its tools have shown, and not to go over a settled question again."
+            }
             Self::Profiles => {
                 "With a message about speed, Argus adds the functions that held the time in a profile you imported \
                  under Flame graph."
@@ -379,14 +400,14 @@ impl Idea {
     /// The daemon's words for its modes. [`Idea::labels`] has the user's.
     pub fn modes(self) -> &'static [&'static str] {
         match self {
-            Self::BatchReads => &["off", "trial", "on"],
+            Self::BatchReads | Self::FocusLine => &["off", "trial", "on"],
             _ => &["off", "shadow", "trial", "on"],
         }
     }
 
     pub fn labels(self) -> &'static [&'static str] {
         match self {
-            Self::BatchReads => &["Off", "Test", "On"],
+            Self::BatchReads | Self::FocusLine => &["Off", "Test", "On"],
             _ => &["Off", "Measure", "Test", "On"],
         }
     }
@@ -396,6 +417,7 @@ impl Idea {
         match self {
             Self::WorkingMap => &settings.working_map,
             Self::BatchReads => &settings.batch_reads,
+            Self::FocusLine => &settings.focus_line,
             Self::Profiles => &settings.profile_notes,
             Self::Tables => &settings.table_notes,
             Self::Duplicates => &settings.duplicate_notes,
@@ -411,6 +433,7 @@ impl Idea {
         Some(match self {
             Self::WorkingMap => proof.map(|p| (p.working_map.headline.as_str(), p.working_map.detail.as_str()))?,
             Self::BatchReads => proof.map(|p| (p.batch_reads.headline.as_str(), p.batch_reads.detail.as_str()))?,
+            Self::FocusLine => proof.map(|p| (p.focus_line.headline.as_str(), p.focus_line.detail.as_str()))?,
             Self::Profiles => note(&status.profile_notes),
             Self::Tables => note(&status.table_notes),
             Self::Duplicates => note(&status.duplicate_notes),
@@ -427,6 +450,10 @@ impl Idea {
             },
             Self::BatchReads => SettingsPatch {
                 batch_reads: mode,
+                ..Default::default()
+            },
+            Self::FocusLine => SettingsPatch {
+                focus_line: mode,
                 ..Default::default()
             },
             Self::Profiles => SettingsPatch {
@@ -472,6 +499,24 @@ pub fn idea_lines(status: &Status) -> Vec<IdeaLine> {
             }
         })
         .collect()
+}
+
+/// The numbers of the "Thinking" card, each with what it counts; none before the first is counted.
+pub fn thinking_numbers(t: &Thinking) -> Vec<(String, String)> {
+    if t.tokens == 0 && t.per_message.is_none() {
+        return Vec::new();
+    }
+    let share = |share: Option<f64>| share.map_or_else(|| UNKNOWN.into(), |share| pct(share, 1));
+    let per_message = t
+        .per_message
+        .map_or_else(|| UNKNOWN.into(), |tokens| n(js_round(tokens)));
+    vec![
+        (n(t.tokens), format!("tokens in {}", counted(t.window_days, "day"))),
+        (share(t.share_of_output), "of the output".into()),
+        // Worked out with the prices of tokens, not read from a bill.
+        (share(t.share_of_cost), "of the cost, calculated".into()),
+        (per_message, "per message you type".into()),
+    ]
 }
 
 /// `text` with a capital at its start: the daemon's notes have none.
@@ -568,7 +613,7 @@ pub fn copy_lines(m: &Monitor) -> Vec<[SharedString; 4]> {
     };
     [
         row("a copy, sent as its parent was", &m.copies.from_parent),
-        row("no changed parent in memory", &m.copies.no_parent),
+        row("no changed parent known", &m.copies.no_parent),
     ]
     .into_iter()
     .flatten()
@@ -711,14 +756,9 @@ pub fn whatif_body(w: &CompactWhatIf, sessions: &[SessionRow]) -> WhatIfBody {
             }
         })
         .collect();
-    let footer = format!(
-        "{} Set model_auto_compact_token_limit in ~/.codex/config.toml yourself if you decide to: Argus never \
-         writes that file.",
-        w.caveats.join(" ")
-    );
     WhatIfBody::Blocks {
         blocks,
-        footer: footer.trim_start().to_string(),
+        footer: w.caveats.join(" "),
     }
 }
 
@@ -1471,6 +1511,36 @@ impl SavingsView {
         Some(pane.into_any_element())
     }
 
+    /// How much is thinking; none from a daemon that does not count it.
+    fn thinking_pane(&self, p: &Palette) -> Option<AnyElement> {
+        let thinking = self.shown.as_ref()?.proof.as_ref()?.thinking.as_ref()?;
+        let numbers = thinking_numbers(thinking);
+        if numbers.is_empty() && thinking.text.is_empty() {
+            return None;
+        }
+        let stats = numbers
+            .into_iter()
+            .map(|(value, label)| parts::stat(value, label, theme::HEADING, None, p).flex_1().min_w_0());
+        let body = v_flex()
+            .px(theme::LG)
+            .pb(theme::LG)
+            .gap(theme::MD)
+            .child(h_flex().w_full().items_start().gap(theme::LG).children(stats))
+            .child(
+                div()
+                    .max_w(theme::READING_WIDTH)
+                    .text_size(theme::CAPTION)
+                    .text_color(p.dim)
+                    .child(thinking.text.clone()),
+            );
+        let pane = widgets::pane(p)
+            .w_full()
+            .flex_none()
+            .child(widgets::section_header("Thinking", None, p))
+            .child(body);
+        Some(pane.into_any_element())
+    }
+
     /// Height of the holdout's rows: two lines once there is an interval.
     fn holdout_row(&self) -> gpui::Pixels {
         if self.holdout.rows.iter().any(|row| !row.interval.is_empty()) {
@@ -1678,26 +1748,25 @@ impl Render for SavingsView {
             }
         });
         let facts = sheet::facts(facts.collect(), &p);
-        let (holdout, causes) = (self.holdout_pane(&p, cx), self.causes_pane(&p, cx));
-        let starts = self.starts_pane(&p, cx);
+        let (holdout, causes) = (Some(self.holdout_pane(&p, cx)), Some(self.causes_pane(&p, cx)));
+        let (ideas, thinking, starts) = (
+            self.ideas_pane(&p, cx),
+            self.thinking_pane(&p),
+            self.starts_pane(&p, cx),
+        );
         // Next to each other, both sides end at about the same height: the first card is the tall
         // one once it has numbers. Under each other, the tests follow what they are about.
-        let (left, right) = match (self.ideas_pane(&p, cx), self.holdout.unknown) {
-            (Some(ideas), false) if pair.beside() => {
-                (vec![holdout].into_iter().chain(starts).collect(), vec![ideas, causes])
-            }
-            (Some(ideas), _) => (vec![holdout, ideas], vec![causes].into_iter().chain(starts).collect()),
-            (None, true) => (vec![holdout].into_iter().chain(starts).collect(), vec![causes]),
-            (None, false) => (
-                vec![holdout],
-                vec![causes].into_iter().chain(starts).collect::<Vec<_>>(),
-            ),
+        let (left, right) = match (ideas.is_some(), self.holdout.unknown) {
+            (true, false) if pair.beside() => ([holdout, thinking, starts], [ideas, causes, None]),
+            (true, _) => ([holdout, ideas, None], [thinking, causes, starts]),
+            (false, true) => ([holdout, starts, None], [thinking, causes, None]),
+            (false, false) => ([holdout, None, None], [thinking, causes, starts]),
         };
         sheet::sheet(
             "savings-page",
             [
                 facts,
-                pair.show(column(left), column(right)),
+                pair.show(column(left.into_iter().flatten()), column(right.into_iter().flatten())),
                 self.breaks_pane(&p, cx),
                 self.whatif_pane(&status, &p, cx),
             ],
@@ -1858,6 +1927,80 @@ mod tests {
     }
 
     #[test]
+    fn thinking_has_its_row_and_its_numbers_where_the_daemon_counts_it() {
+        let status = status!("thinking");
+        let proof = status.proof.as_ref().unwrap();
+        let lines = proof_lines(proof);
+        assert_eq!(lines.rows.len(), 5);
+        assert_eq!(
+            cells(&lines.rows[4]),
+            ["Thinking per message", "4,980", "5,311", "-5.9%", "-14.8% to +3.9%"]
+        );
+        assert!(lines.reading.contains("part of the cost already"), "{}", lines.reading);
+        let numbers = thinking_numbers(proof.thinking.as_ref().unwrap());
+        let words = |numbers: &[(String, String)]| -> Vec<String> {
+            numbers
+                .iter()
+                .map(|(value, label)| format!("{value} {label}"))
+                .collect()
+        };
+        assert_eq!(
+            words(&numbers),
+            [
+                "6,180,400 tokens in 30 days",
+                "31% of the output",
+                "5% of the cost, calculated",
+                "5,194 per message you type",
+            ]
+        );
+        // Counted, but no message was typed and no price is known.
+        let partly = thinking_numbers(&Thinking {
+            window_days: 1,
+            tokens: 40,
+            share_of_output: Some(0.),
+            ..Default::default()
+        });
+        assert_eq!(
+            words(&partly),
+            [
+                "40 tokens in 1 day",
+                "0% of the output",
+                "\u{2013} of the cost, calculated",
+                "\u{2013} per message you type",
+            ]
+        );
+        // Nothing counted yet: the daemon's sentence alone.
+        assert!(thinking_numbers(&Thinking::default()).is_empty());
+        // An older daemon sends neither.
+        let mut older = proof.clone();
+        older.thinking = None;
+        for arm in [&mut older.argus.treated, &mut older.argus.control] {
+            arm.typical.remove(THINKING_PER_MESSAGE);
+        }
+        older.argus.effects.retain(|e| e.metric != THINKING_PER_MESSAGE);
+        let lines = proof_lines(&older);
+        assert!(
+            lines.rows.len() == 4 && !lines.reading.contains("Thinking"),
+            "{}",
+            lines.reading
+        );
+    }
+
+    #[test]
+    fn the_focus_line_is_a_test_like_reading_in_one_step() {
+        let ideas = idea_lines(&status!("thinking"));
+        let focus = &ideas[2];
+        assert_eq!((focus.idea, focus.mode), (Idea::FocusLine, Some("trial")));
+        assert_eq!(focus.headline, "Not proven yet: 23 of about 140 conversations.");
+        assert!(focus.detail.starts_with("12 conversations with the line"));
+        assert_eq!(
+            Idea::FocusLine.labels(),
+            Idea::BatchReads.labels(),
+            "nothing to measure without it"
+        );
+    }
+
+    #[test]
     fn an_interval_around_zero_shows_both_of_its_signs() {
         let status = status!("proof-unclear");
         let lines = proof_lines(status.proof.as_ref().unwrap());
@@ -1922,6 +2065,7 @@ mod tests {
         assert_eq!(sent(Idea::WorkingMap, "Measure"), r#"{"working_map":"shadow"}"#);
         assert_eq!(sent(Idea::WorkingMap, "Test"), r#"{"working_map":"trial"}"#);
         assert_eq!(sent(Idea::BatchReads, "Test"), r#"{"batch_reads":"trial"}"#);
+        assert_eq!(sent(Idea::FocusLine, "On"), r#"{"focus_line":"on"}"#);
         assert_eq!(sent(Idea::Profiles, "Off"), r#"{"profile_notes":"off"}"#);
         assert_eq!(sent(Idea::Tables, "On"), r#"{"table_notes":"on"}"#);
         assert_eq!(sent(Idea::Duplicates, "Measure"), r#"{"duplicate_notes":"shadow"}"#);
@@ -2235,11 +2379,7 @@ mod tests {
             b.accuracy,
             "The model at the current limit is off by 3.3% from your measured totals."
         );
-        assert_eq!(
-            footer,
-            "An estimate. Weights are relative. Set model_auto_compact_token_limit in ~/.codex/config.toml \
-             yourself if you decide to: Argus never writes that file."
-        );
+        assert_eq!(footer, "An estimate. Weights are relative.");
 
         let known = SessionRow {
             id: "0123456789abcdef".into(),
@@ -2263,16 +2403,5 @@ mod tests {
             none,
             WhatIfBody::Empty("No long session in Codex's session files of the last 30 days.".into())
         );
-        let no_caveats = whatif_body(
-            &CompactWhatIf {
-                sessions: vec![analysis()],
-                ..Default::default()
-            },
-            &[],
-        );
-        let WhatIfBody::Blocks { footer, .. } = no_caveats else {
-            panic!("blocks expected");
-        };
-        assert!(footer.starts_with("Set model_auto_compact_token_limit"));
     }
 }

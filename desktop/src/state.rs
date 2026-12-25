@@ -12,7 +12,7 @@
 //!   `uptime_seconds()` stays live by adding the time since the snapshot arrived.
 //! - **Prefs** live in `~/.argus/desktop.json` ([`Prefs`]); the folder is created only when a
 //!   preference is saved, never at startup.
-//! - **Where the user is** is one [`Place`] (section, project, session, board, issue, review);
+//! - **Where the user is** is one [`Place`] (section, chat, project, session, board, issue, review);
 //!   every move goes through [`AppState::go`], so back and forward work everywhere.
 //! - **Seen-marks**: a finished project keeps its dot until the user has looked at it.
 //!
@@ -62,6 +62,7 @@ const MESSAGE_TTL: Duration = Duration::from_secs(8);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Rail {
     Overview,
+    Chat,
     Projects,
     Live,
     Board,
@@ -69,13 +70,21 @@ pub enum Rail {
 }
 
 impl Rail {
-    /// Every icon, in order (⌘1 to ⌘5). Settings sits at the other end (⌘,) and is a window.
-    pub const ALL: [Rail; 5] = [Self::Overview, Self::Projects, Self::Live, Self::Board, Self::Reviews];
+    /// Every icon, in order (⌘1 to ⌘6). Settings sits at the other end (⌘,) and is a window.
+    pub const ALL: [Rail; 6] = [
+        Self::Overview,
+        Self::Chat,
+        Self::Projects,
+        Self::Live,
+        Self::Board,
+        Self::Reviews,
+    ];
 
     /// The sidebar's title and the tooltip.
     pub fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
+            Self::Chat => "Chat",
             Self::Projects => "Projects",
             Self::Live => "Live",
             Self::Board => "Board",
@@ -87,10 +96,11 @@ impl Rail {
     pub fn shortcut(self) -> &'static str {
         match self {
             Self::Overview => "⌘1",
-            Self::Projects => "⌘2",
-            Self::Live => "⌘3",
-            Self::Board => "⌘4",
-            Self::Reviews => "⌘5",
+            Self::Chat => "⌘2",
+            Self::Projects => "⌘3",
+            Self::Live => "⌘4",
+            Self::Board => "⌘5",
+            Self::Reviews => "⌘6",
         }
     }
 }
@@ -107,6 +117,7 @@ pub enum Section {
     Folders,
     Replay,
     Prompts,
+    Chat,
     Projects,
     Live,
     Board,
@@ -115,7 +126,7 @@ pub enum Section {
 
 impl Section {
     /// Every section.
-    pub const ALL: [Section; 12] = [
+    pub const ALL: [Section; 13] = [
         Self::Overview,
         Self::Sessions,
         Self::Savings,
@@ -124,6 +135,7 @@ impl Section {
         Self::Folders,
         Self::Replay,
         Self::Prompts,
+        Self::Chat,
         Self::Projects,
         Self::Live,
         Self::Board,
@@ -145,6 +157,7 @@ impl Section {
     /// The icon this section belongs to.
     pub fn rail(self) -> Rail {
         match self {
+            Self::Chat => Rail::Chat,
             Self::Projects => Rail::Projects,
             Self::Live => Rail::Live,
             Self::Board => Rail::Board,
@@ -164,6 +177,7 @@ impl Section {
             Self::Folders => "folders",
             Self::Replay => "replay",
             Self::Prompts => "prompts",
+            Self::Chat => "chat",
             Self::Projects => "projects",
             Self::Live => "live",
             Self::Board => "board",
@@ -187,6 +201,7 @@ impl Section {
             Self::Folders => "Folders",
             Self::Replay => "Replay",
             Self::Prompts => "Prompts",
+            Self::Chat => "Chat",
             Self::Projects => "Projects",
             Self::Live => "Live",
             Self::Board => "Board",
@@ -246,6 +261,10 @@ pub struct Place {
     pub section: Section,
     /// The page last shown under the Overview icon.
     pub page: Section,
+    /// The project whose chats are listed; `None` = every project.
+    pub chat_project: Option<SharedString>,
+    /// The chat that is read; `None` = the page that starts one.
+    pub chat: Option<SharedString>,
     /// The project whose sessions are listed; `None` = the sessions of every project.
     pub project: Option<SharedString>,
     pub project_tab: ProjectTab,
@@ -268,7 +287,7 @@ impl Place {
     fn has_list(&self) -> bool {
         match self.section.rail() {
             Rail::Projects => self.project.is_none() || self.session.is_some() || !self.project_tab.is_wide(),
-            rail => matches!(rail, Rail::Live | Rail::Reviews),
+            rail => matches!(rail, Rail::Chat | Rail::Live | Rail::Reviews),
         }
     }
 }
@@ -397,6 +416,9 @@ pub struct Prefs {
     pub project_tab: Option<String>,
     /// The project whose board was open last.
     pub board: Option<String>,
+    /// Chat was opened before: the menu bar and the toolbar say when one waits. Until then nobody
+    /// asks for chats, since the first question starts Codex.
+    pub chats: bool,
     /// The list column is hidden (⌘\).
     pub list_hidden: bool,
     /// The sidebar is hidden (⌘B).
@@ -517,6 +539,8 @@ pub struct AppState {
     /// The page of the Settings window, and whether that window is open.
     pub settings_page: SettingsPage,
     pub settings_open: bool,
+    /// The worktree that Review was opened for and does not show yet: its project and its path.
+    review_worktree: Option<(SharedString, String)>,
     pub message: Option<Message>,
     /// The daemon action in flight (Start/Stop/Restart buttons show a spinner).
     pub daemon_busy: Option<DaemonAction>,
@@ -600,6 +624,7 @@ impl AppState {
             refreshes: 0,
             settings_page: SettingsPage::default(),
             settings_open: false,
+            review_worktree: None,
             message: None,
             daemon_busy: None,
             update: None,
@@ -769,16 +794,17 @@ impl AppState {
         self._message_timer = matches!(tone, Tone::Ok | Tone::Dim | Tone::Neutral).then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(MESSAGE_TTL).await;
-                this.update(cx, |state, cx| {
-                    if state.message.as_ref().is_some_and(|m| m.at == message.at) {
-                        state.message = None;
-                        cx.notify();
-                    }
-                })
-                .ok();
+                this.update(cx, |state, cx| state.take_back(message.at, cx)).ok();
             })
         });
         cx.notify();
+    }
+
+    /// Hides the message of this time, unless another one took its place.
+    pub fn take_back(&mut self, at: Instant, cx: &mut Context<Self>) {
+        if self.message.as_ref().is_some_and(|m| m.at == at) {
+            self.clear_message(cx);
+        }
     }
 
     /// Hides the status line.
@@ -839,6 +865,7 @@ impl AppState {
         self.prefs.project = place.project.as_ref().map(|p| p.to_string());
         self.prefs.project_tab = Some(place.project_tab.key().to_string());
         self.prefs.board = place.board.as_ref().map(|p| p.to_string());
+        self.prefs.chats |= place.section == Section::Chat;
         self.save_prefs(cx);
         cx.notify();
     }
@@ -854,11 +881,38 @@ impl AppState {
             |place| {
                 place.section = match rail {
                     Rail::Overview => place.page,
+                    Rail::Chat => Section::Chat,
                     Rail::Projects => Section::Projects,
                     Rail::Live => Section::Live,
                     Rail::Board => Section::Board,
                     Rail::Reviews => Section::Reviews,
                 }
+            },
+            cx,
+        );
+    }
+
+    /// Opens a chat. The list goes on with every project unless the chat is of the one it shows.
+    pub fn open_chat(&mut self, id: impl Into<SharedString>, project: Option<&str>, cx: &mut Context<Self>) {
+        let id = id.into();
+        self.go(
+            |place| {
+                place.section = Section::Chat;
+                if place.chat_project.as_deref() != project {
+                    place.chat_project = None;
+                }
+                place.chat = Some(id);
+            },
+            cx,
+        );
+    }
+
+    /// Shows the page that starts a chat.
+    pub fn new_chat(&mut self, cx: &mut Context<Self>) {
+        self.go(
+            |place| {
+                place.section = Section::Chat;
+                place.chat = None;
             },
             cx,
         );
@@ -926,6 +980,30 @@ impl AppState {
             },
             cx,
         );
+    }
+
+    /// Shows the changes in a worktree of a project. Without one, Review finds the first that has any.
+    pub fn show_review(&mut self, project: impl Into<SharedString>, worktree: Option<String>, cx: &mut Context<Self>) {
+        let project = project.into();
+        self.review_worktree = worktree.map(|path| (project.clone(), path));
+        self.go(
+            |place| {
+                place.section = Section::Projects;
+                place.project = Some(project);
+                place.session = None;
+                place.project_tab = ProjectTab::Review;
+            },
+            cx,
+        );
+        // The place can be the same as before.
+        cx.notify();
+    }
+
+    /// The worktree that Review was opened for, once, when `project` is the one that is open.
+    pub fn take_review_worktree(&mut self, project: Option<&SharedString>) -> Option<String> {
+        self.review_worktree
+            .take_if(|(wanted, _)| Some(&*wanted) == project)
+            .map(|(_, path)| path)
     }
 
     /// Lists the sessions of every project.
@@ -1423,6 +1501,11 @@ mod tests {
         assert!(place(None, None, ProjectTab::Flame).has_list());
         let overview = Place::default();
         assert!(!overview.has_list());
+        let chat = Place {
+            section: Section::Chat,
+            ..Place::default()
+        };
+        assert!(chat.has_list());
     }
 
     #[test]

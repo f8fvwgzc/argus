@@ -13,7 +13,7 @@
 //!
 //!  ● Argus is not running     only while there is something to say
 //! ───────────────────────
-//!  ▦ ▣ ◉ ▥ ⑂            ⚙     icons only, each with a tooltip
+//!  ▦ ▭ ▣ ◉ ▥ ⑂          ⚙     icons only, each with a tooltip
 //! ```
 
 use std::collections::HashSet;
@@ -28,6 +28,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Sizable as _, Size, h_flex, v_flex};
 
 use super::board::BoardData;
+use super::chats::{self, ChatData};
 use super::live::LiveData;
 use super::parts::{self, SidebarRow};
 use super::projects::data::ProjectData;
@@ -51,6 +52,7 @@ pub struct Sidebar {
     live: Entity<LiveData>,
     board: Entity<BoardData>,
     reviews: Entity<ReviewData>,
+    chats: Entity<ChatData>,
     /// Groups that are folded.
     folded: HashSet<&'static str>,
     _subscriptions: Vec<Subscription>,
@@ -63,6 +65,7 @@ impl Sidebar {
         live: Entity<LiveData>,
         board: Entity<BoardData>,
         reviews: Entity<ReviewData>,
+        chats: Entity<ChatData>,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscriptions = vec![
@@ -71,6 +74,7 @@ impl Sidebar {
             cx.observe(&live, |_, _, cx| cx.notify()),
             cx.observe(&board, |_, _, cx| cx.notify()),
             cx.observe(&reviews, |_, _, cx| cx.notify()),
+            cx.observe(&chats, |_, _, cx| cx.notify()),
         ];
         Self {
             state,
@@ -78,6 +82,7 @@ impl Sidebar {
             live,
             board,
             reviews,
+            chats,
             folded: HashSet::from([GONE]),
             _subscriptions: subscriptions,
         }
@@ -184,6 +189,30 @@ impl Sidebar {
                     .collect(),
                 Vec::new(),
             ),
+            Rail::Chat => {
+                let new = SidebarRow::new(icons::plus(), "New chat", false);
+                let new = self.row("chats-new", new, |at| at.chat = None, p);
+                let all = SidebarRow::new(icons::messages(), "All chats", place.chat_project.is_none());
+                let everything = self.row("chats-all", all, |at| at.chat_project = None, p);
+                // Chats come a page at a time, so nobody can say how many a project has.
+                let chats = self.chats.read(cx);
+                let has_chats = |project: &Project| {
+                    let is_of = |id: &Option<String>| id.as_ref() == Some(&project.id);
+                    project.sessions > 0 || chats.open().iter().any(|chat| is_of(&chat.project_id))
+                };
+                let rows = self.project_rows(
+                    place.chat_project.as_ref(),
+                    false,
+                    |project| has_chats(project).then_some(0),
+                    |at, to| at.chat_project = to,
+                    p,
+                    cx,
+                );
+                (
+                    vec![new, everything],
+                    self.group(PROJECTS, rows, p, cx).into_iter().collect(),
+                )
+            }
             Rail::Projects => {
                 let all = self.projects.read(cx).all.value.as_ref().map_or_else(
                     || state.projects_sorted().iter().map(|p| p.sessions).sum(),
@@ -416,27 +445,33 @@ impl Sidebar {
             .projects
             .as_ref()
             .is_some_and(|all| all.projects.iter().any(|p| p.running > 0));
+        let open_chats = self.chats.read(cx).open();
         let pages = Rail::ALL.map(|rail| {
             let works = match rail {
+                Rail::Chat => open_chats.iter().any(|chat| chat.is_running()),
                 Rail::Live => live,
                 Rail::Board => self.board.read(cx).any_running(),
                 Rail::Reviews => self.reviews.read(cx).any_running(),
                 _ => false,
             };
-            let dot = works.then(|| {
-                style::dot(
-                    SharedString::from(format!("toolbar-dot-{rail:?}")),
-                    style::Live::Working,
-                    px(5.),
-                    p,
-                )
-            });
+            let waits = rail == Rail::Chat && open_chats.iter().any(|chat| chat.is_waiting());
+            let live = match (waits, works) {
+                (true, _) => Some(style::Live::NeedsYou),
+                (false, true) => Some(style::Live::Working),
+                (false, false) => None,
+            };
+            let dot = live.map(|live| style::dot(SharedString::from(format!("toolbar-dot-{rail:?}")), live, px(5.), p));
+            let name = format!("{} ({})", rail.label(), rail.shortcut());
+            let words = match chats::words::at_work(open_chats).filter(|_| rail == Rail::Chat) {
+                Some(at_work) => format!("{name}\n{at_work}"),
+                None => name,
+            };
             let state = self.state.clone();
             parts::toolbar_button(
                 SharedString::from(format!("toolbar-{rail:?}")),
                 rail_icon(rail),
                 rail == current,
-                format!("{} ({})", rail.label(), rail.shortcut()),
+                words,
                 dot,
                 p,
             )
@@ -477,6 +512,7 @@ fn project_tip(project: &Project) -> String {
 pub fn rail_icon(rail: Rail) -> Icon {
     match rail {
         Rail::Overview => icons::dashboard(),
+        Rail::Chat => icons::messages(),
         Rail::Projects => icons::folder(),
         Rail::Live => icons::radio(),
         Rail::Board => icons::kanban(),

@@ -356,6 +356,68 @@ fn an_uninstall_takes_the_line_out_whatever_its_port() {
     assert!(!home.path(".local/bin/argus").exists());
 }
 
+/// `--purge` deletes all that Argus kept, but no work of the person's that is nowhere else.
+#[test]
+fn a_purge_leaves_work_that_is_not_committed() {
+    let home = Home::new();
+    // The script deletes `/tmp/argus-<number of the user>`: here not that of whoever runs the tests.
+    home.program("bin/id", "#!/bin/sh\necho of-a-test\n");
+    let git = |dir: &str, args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=dev", "-c", "user.email=dev@example.com", "-C"])
+            .arg(home.path(dir))
+            .args(args)
+            .env("HOME", home.dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    home.write("shop/a.txt", "one\n");
+    git("shop", &["init", "-q", "-b", "main"]);
+    git("shop", &["add", "-A"]);
+    git("shop", &["commit", "-q", "-m", "one"]);
+    let keep = || {
+        home.write(".argus/usage.lbug", "x");
+        home.write("Library/Caches/io.github.f8fvwgzc.argus/pictures/a.png", "x");
+    };
+    let purge = || {
+        let out = home.run(&["--uninstall", "--purge"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!home.path("Library/Caches/io.github.f8fvwgzc.argus").exists());
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    for (name, branch) in [("chat-clean", "argus/clean"), ("chat-open work", "argus/open")] {
+        let at = home.path(".argus/worktrees/shop").join(name);
+        git("shop", &["worktree", "add", "-q", "-b", branch, at.to_str().unwrap()]);
+    }
+
+    keep();
+    home.write(".argus/worktrees/shop/chat-open work/b.txt", "two\n");
+    let said = purge();
+    let left: Vec<_> = std::fs::read_dir(home.path(".argus")).unwrap().collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(home.path(".argus/worktrees/shop/chat-open work/b.txt").exists());
+    assert!(
+        said.contains("Not deleted: ") && said.contains("/shop/chat-open work\n") && !said.contains("chat-clean"),
+        "{said}"
+    );
+
+    // Commits on no branch are nowhere else either.
+    keep();
+    git(".argus/worktrees/shop/chat-open work", &["checkout", "-q", "--detach"]);
+    git(".argus/worktrees/shop/chat-open work", &["add", "-A"]);
+    git(".argus/worktrees/shop/chat-open work", &["commit", "-q", "-m", "two"]);
+    assert!(purge().contains("/shop/chat-open work\n"));
+
+    keep();
+    git(
+        ".argus/worktrees/shop/chat-open work",
+        &["checkout", "-q", "-B", "argus/open"],
+    );
+    assert!(!purge().contains("Not deleted"));
+    assert!(!home.path(".argus").exists());
+}
+
 #[test]
 fn an_uninstall_says_whether_codex_has_a_model() {
     let line = "openai_base_url = \"http://127.0.0.1:8788/v1\"";

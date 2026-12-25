@@ -2,8 +2,8 @@
 
 The native macOS app for the local Argus proxy: a menu-bar status item with a Toolbox-style
 panel, and a main window with everything the web page at the daemon's address shows (numbers,
-sessions, rules, savings, cache, folders, replay, prompts, settings), plus per-project views.
-It is written in Rust with [GPUI](https://www.gpui.rs) and gpui-component. The design is in
+sessions, rules, savings, cache, folders, replay, prompts, settings), plus the chats with Codex,
+the views of each project, the issue board and the code reviews. It is written in Rust with [GPUI](https://www.gpui.rs) and gpui-component. The design is in
 [DESIGN.md](DESIGN.md); the user guide is [docs/DESKTOP.md](../docs/DESKTOP.md).
 
 This folder is its own Cargo workspace pinned to Rust 1.100.1 (`rust-toolchain.toml`), so the
@@ -50,4 +50,5 @@ Run a development copy with a temporary `HOME` so it never touches your preferen
 9. `ui/widgets.rs` has the shared pieces and the web page's formatters, ported with the same output.
 10. The app never opens a LadybugDB file: all data comes from the daemon over HTTP.
 11. `ui/chat.rs` draws every conversation (Codex sessions, issues, reviews); `ui/board/` and `ui/reviewer/` are the issue board and the code review agent's pages.
-12. `ui/projects/` holds the project views; `data.rs` fetches the selected project once for all of them, `fixtures.rs` is the debug-only fixture switch.
+12. `ui/chats/` is the Chat page: `data.rs` asks the daemon, `follow.rs` keeps the open chat up to date, `question.rs` is the card for what Codex asks, `start.rs` begins a new chat. The contract with the daemon is section 14 of DESIGN.md.
+13. `ui/projects/` holds the project views; `data.rs` fetches the selected project once for all of them, `fixtures.rs` is the debug-only fixture switch.

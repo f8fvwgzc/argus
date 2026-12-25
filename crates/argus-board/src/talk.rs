@@ -33,6 +33,8 @@ pub(crate) enum Kind {
     Error,
     /// The run that answers the message before it; its text is the mode.
     Run,
+    /// A word of Argus to the developer about the run before it.
+    Note,
 }
 
 /// Which model does a run, and why that one.
@@ -199,6 +201,13 @@ impl Talk {
         let seen = seen.map_or(0, |r| r.created);
         let wanted = |r: &&Row| r.item.seq > after || r.updated > seen;
         state.rows.iter().filter(wanted).map(|r| r.item.clone()).collect()
+    }
+
+    /// Whether the last note of the conversation is `text`.
+    pub(crate) fn noted(&self, text: &str) -> bool {
+        let state = lock(&self.state);
+        let last = state.rows.iter().rev().find(|r| r.item.kind == Kind::Note);
+        last.is_some_and(|r| r.item.text == text)
     }
 
     /// What was said after the row `seen`, without the runs of `own`, which

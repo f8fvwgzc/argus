@@ -5,6 +5,7 @@
 //! - `page.rs`: [`ProjectPage`], what is beside it: a session's conversation, or the project.
 //! - `project.rs`: [`ProjectView`], header + text tabs over `worktrees.rs`, `branches.rs` and
 //!   `review.rs`.
+//! - `git.rs`: [`git::GitView`], Commit, Push and Create pull request in Review, with their sheets.
 //! - `tables.rs`: [`TablesView`], the databases the project's files describe, with `tables_text.rs` (what
 //!   it says), `diagram.rs` (the layout of its diagram) and `diagram_view.rs` (its canvas).
 //! - `profiles.rs`: [`ProfilesView`], the recorded profiles, with `flame.rs` (the layout of a flame graph)
@@ -30,6 +31,7 @@ pub mod diagram_view;
 pub mod fixtures;
 pub mod flame;
 pub mod flame_view;
+pub mod git;
 pub mod lanes;
 pub mod page;
 pub mod paint;

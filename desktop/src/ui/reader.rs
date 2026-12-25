@@ -4,19 +4,22 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, ClipboardItem, Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, px, relative,
+    AnyElement, ClipboardItem, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div, px, relative,
 };
-use gpui_component::h_flex;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::tooltip::Tooltip;
+use gpui_component::{Icon, h_flex};
 
 use super::projects::sessions::{client_icon, session_title};
 use super::projects::style;
 use super::{icons, parts, widgets};
+use crate::api::chat::Thread;
 use crate::api::projects::{CodexSession, LiveSession, TokenUse};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
+
+/// Where the page is narrow, the tokens give way before the name of the model.
+const MODEL_WIDTH: Pixels = px(180.);
 
 /// What the header says about a session.
 #[derive(Debug, Clone, Default)]
@@ -79,7 +82,7 @@ impl SessionInfo {
         }
     }
 
-    /// The facts after the model: "12 turns · 1.8M in · 96% cached · 21K out · 45% reasoning".
+    /// The facts after the model: "12 turns · 1.8M in · 96% cached · 21K out · 45% thinking".
     fn facts(&self) -> String {
         let mut facts = Vec::new();
         match self.turns {
@@ -92,7 +95,7 @@ impl SessionInfo {
     }
 }
 
-/// "1.8M in", "96% cached", "21K out", "45% reasoning".
+/// "1.8M in", "96% cached", "21K out", "45% thinking".
 pub fn token_facts(t: &TokenUse) -> Vec<String> {
     if t.input <= 0 {
         return Vec::new();
@@ -103,13 +106,18 @@ pub fn token_facts(t: &TokenUse) -> Vec<String> {
         format!("{} out", style::compact(t.output)),
     ];
     if t.output > 0 {
-        facts.push(format!("{} reasoning", widgets::pct(t.reasoning, t.output)));
+        facts.push(format!("{} thinking", widgets::pct(t.reasoning, t.output)));
     }
     facts
 }
 
 /// How full the context window is: a short bar and the percentage.
 pub fn context_bar(fill: f64, p: &Palette) -> AnyElement {
+    fill_bar(fill, format!("{:.0}% context", fill.clamp(0., 1.) * 100.), p)
+}
+
+/// How full something is, from 0 to 1: a short bar, and `text` after it.
+pub fn fill_bar(fill: f64, text: String, p: &Palette) -> AnyElement {
     let fill = fill.clamp(0., 1.) as f32;
     h_flex()
         .flex_none()
@@ -123,33 +131,74 @@ pub fn context_bar(fill: f64, p: &Palette) -> AnyElement {
                     .bg(if fill > 0.85 { p.warn } else { p.accent }),
             ),
         )
-        .child(format!("{:.0}% context", fill * 100.))
+        .child(text)
         .into_any_element()
 }
 
 /// The badge of a project; a click opens the project.
 pub fn project_badge(id: SharedString, name: SharedString, state: &Entity<AppState>, p: &Palette) -> AnyElement {
     let state = state.clone();
-    div()
-        .id("reader-project")
-        .min_w_0()
+    // Next to it, a long branch gives way first.
+    whole("reader-project", format!("{name}\nOpen the project").into())
+        .flex_none()
+        .max_w(relative(0.5))
         .cursor_pointer()
-        .tooltip(|window, cx| Tooltip::new("Open the project").build(window, cx))
         .on_click(move |_, _, cx| state.update(cx, |s, cx| s.select_project(id.clone(), cx)))
         .child(parts::badge(name, p))
         .into_any_element()
 }
 
+/// The box of something that is cut where the room ends: the pointer on it shows the whole `text`.
+fn whole(id: &'static str, text: SharedString) -> Stateful<Div> {
+    div().id(id).min_w_0().tooltip(widgets::wide_tip(text))
+}
+
+/// A text on one line.
+pub fn line(id: &'static str, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text = text.into();
+    line_for(id, text.clone(), text)
+}
+
+/// A line that stands for `all`, which the pointer on it shows.
+pub fn line_for(id: &'static str, line: impl Into<SharedString>, all: impl Into<SharedString>) -> Stateful<Div> {
+    whole(id, all.into()).truncate().child(line.into())
+}
+
+/// A fact with its icon.
+pub fn fact(id: &'static str, icon: Icon, text: impl Into<SharedString>) -> AnyElement {
+    let text = text.into();
+    whole(id, text.clone())
+        .child(parts::meta_item(icon, text))
+        .into_any_element()
+}
+
+/// The model of what is read.
+pub fn model_badge(model: impl Into<SharedString>, p: &Palette) -> AnyElement {
+    let model = model.into();
+    whole("reader-model", model.clone())
+        .flex_none()
+        .max_w(MODEL_WIDTH)
+        .child(parts::outline_badge(model, p.model))
+        .into_any_element()
+}
+
 /// A branch with its icon.
 pub fn branch(name: impl Into<SharedString>) -> AnyElement {
-    parts::meta_item(icons::git_branch(), name)
+    fact("reader-branch", icons::git_branch(), name)
+}
+
+/// Argus started this chat, so the user can answer and go on under Chat. Live does not say who did:
+/// there the chat itself knows.
+fn is_own(client: &str, chat: Option<&Thread>) -> bool {
+    client == "argus" || chat.is_some_and(|chat| chat.source == "argus")
 }
 
 /// The header of a session.
 pub fn session_header(info: &SessionInfo, state: &Entity<AppState>, p: &Palette) -> AnyElement {
+    let who = if info.client == "argus" { "Argus" } else { "Codex" };
     let mut lead = vec![
         client_icon(&info.client).size(px(15.)).flex_none().into_any_element(),
-        div().flex_none().child("Codex").into_any_element(),
+        div().flex_none().child(who).into_any_element(),
     ];
     if let Some((id, name)) = info.project.clone() {
         lead.push(project_badge(id, name, state, p));
@@ -161,22 +210,34 @@ pub fn session_header(info: &SessionInfo, state: &Entity<AppState>, p: &Palette)
         lead.push(style::status_word("reader-state", &info.status, p));
     }
 
-    let (id, cwd) = (info.id.clone(), info.cwd.clone());
+    let (id, cwd, client) = (info.id.clone(), info.cwd.clone(), info.client.clone());
+    let (state, project) = (state.clone(), info.project.clone().map(|(id, _)| id));
     let menu = parts::icon_button("reader-menu", icons::more(), "More")
-        .dropdown_menu(move |menu, _, _| {
+        .dropdown_menu(move |menu, _, cx| {
             let copy = |label: &'static str, text: String| {
                 PopupMenuItem::new(label)
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
             };
             let mut menu = menu;
+            if is_own(&client, crate::app::chats(cx).read(cx).chat(&id)) {
+                let (state, id, project) = (state.clone(), id.clone(), project.clone());
+                menu = menu
+                    .item(PopupMenuItem::new("Open in Chat").on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.open_chat(id.clone(), project.as_deref(), cx));
+                    }))
+                    .separator();
+            }
             if !cwd.is_empty() {
                 let folder = PathBuf::from(&cwd);
                 menu = menu
                     .item(PopupMenuItem::new("Show in Finder").on_click(move |_, _, cx| cx.reveal_path(&folder)))
                     .item(copy("Copy path", cwd.clone()));
             }
-            menu.item(copy("Copy resume command", format!("codex resume {id}")))
-                .item(copy("Copy session id", id.to_string()))
+            let resumed = id.clone();
+            let resume = PopupMenuItem::new("Copy resume command").on_click(move |_, _, cx| {
+                crate::app::chats(cx).update(cx, |chats, cx| chats.copy_resume(&resumed, cx));
+            });
+            menu.item(resume).item(copy("Copy session id", id.to_string()))
         })
         .into_any_element();
 
@@ -191,14 +252,14 @@ pub fn session_header(info: &SessionInfo, state: &Entity<AppState>, p: &Palette)
             h_flex()
                 .min_w_0()
                 .gap(theme::SM)
-                .children((!info.model.is_empty()).then(|| parts::outline_badge(model, p.model)))
-                .child(div().min_w_0().truncate().child(facts))
+                .children((!info.model.is_empty()).then(|| model_badge(model, p)))
+                .child(line("reader-tokens", facts))
                 .children(info.context_fill.map(|fill| context_bar(fill, p)))
                 .into_any_element(),
         );
     }
     if !info.cwd.is_empty() {
-        meta.push(parts::meta_item(icons::folder(), style::tilde(&info.cwd)));
+        meta.push(fact("reader-folder", icons::folder(), style::tilde(&info.cwd)));
     }
     let mut dates = Vec::new();
     if info.created_at > 0 {
@@ -208,7 +269,7 @@ pub fn session_header(info: &SessionInfo, state: &Entity<AppState>, p: &Palette)
         dates.push(format!("Updated {}", widgets::when_long(info.updated_at)));
     }
     if !dates.is_empty() {
-        meta.push(parts::meta_item(icons::calendar(), dates.join(" · ")));
+        meta.push(fact("reader-dates", icons::calendar(), dates.join(" · ")));
     }
 
     parts::ReaderHeader {
@@ -239,12 +300,22 @@ mod tests {
             },
             ..Default::default()
         };
-        assert_eq!(
-            info.facts(),
-            "12 turns · 1.8M in · 96% cached · 21K out · 45% reasoning"
-        );
+        assert_eq!(info.facts(), "12 turns · 1.8M in · 96% cached · 21K out · 45% thinking");
         assert!(token_facts(&TokenUse::default()).is_empty());
         assert_eq!(SessionInfo::default().facts(), "");
+    }
+
+    #[test]
+    fn a_chat_of_argus_leads_to_the_chat_page() {
+        let chat = |source: &str| Thread {
+            source: source.into(),
+            ..Default::default()
+        };
+        assert!(is_own("argus", None));
+        assert!(is_own("", Some(&chat("argus"))), "Live names no client");
+        assert!(!is_own("", Some(&chat("cli"))));
+        assert!(!is_own("cli", None));
+        assert!(!is_own("", None));
     }
 
     #[test]

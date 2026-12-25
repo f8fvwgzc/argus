@@ -6,7 +6,9 @@
 //! is kept. The proxy finds that line in what Codex sends: such an output gets
 //! no lossy rule on top, and the tokens it did without are counted from it.
 
+use crate::command::{basename, pieces, programs, Piece};
 use argus_core::names;
+use argus_retrieve::budget::count;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -94,6 +96,22 @@ pub fn line(what: &str, shown: usize, whole: usize, file: Option<&str>) -> Strin
     )
 }
 
+/// An output shortened to `text` as it goes out, with the closing [`line`], and
+/// its tokens.
+pub fn closed(text: &str, what: &str, whole: usize, file: Option<&str>) -> (String, usize) {
+    let mut out = text.trim_end().to_string();
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let shown = count(&out);
+    // The line says how long the output is, itself included: its own length
+    // does not change with the number in it by more than a token or two.
+    let shown = shown + count(&line(what, shown, whole, file)) + 1;
+    out.push_str(&line(what, shown, whole, file));
+    out.push('\n');
+    (out, shown)
+}
+
 /// The marks in `text`: one for each wrapped command whose output it holds. A
 /// script may print several, plain or inside JSON. Each starts a line, so the
 /// source or the search result that quotes one has none.
@@ -138,19 +156,68 @@ pub fn names_kept(text: &str) -> bool {
     text.contains("/argus-") && FILE.is_match(text)
 }
 
-/// Whether `command` reads such a file: Codex wanted more of the output than
-/// it was shown. Not when the name is only part of a text it prints, or the
-/// command writes to a file.
+/// Whether `text` names a file the proxy keeps an output in that its rule
+/// `long_output` cut. No other file is called so: the name is enough without its folder.
+pub fn names_long(text: &str) -> bool {
+    static FILE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:^|[^\w-])long-[0-9a-f]{10}\.txt\b").expect("the pattern is a valid regex"));
+    text.contains("long-") && FILE.is_match(text)
+}
+
+/// Whether `text` names the files with whole outputs all together: `/tmp/argus-501/*.txt`.
+fn names_all(text: &str) -> bool {
+    static FILES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"/argus-\d+/(?:long-|run-)?[0-9a-f]*\*").expect("the pattern is a valid regex"));
+    text.contains("/argus-") && FILES.is_match(text)
+}
+
+/// [`names_kept`] for a command line or a script, which can also go to the folder first.
+pub fn mentions_kept(text: &str) -> bool {
+    static THERE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"/argus-\d+/?["']?\s*(?:&&|;|\n)"#,
+            r#"[\s\S]*[\s"'=/](?:run-[0-9-]+|[0-9a-f]{10})\.txt\b"#
+        ))
+        .expect("the pattern is a valid regex")
+    });
+    names_kept(text) || names_all(text) || (text.contains("/argus-") && THERE.is_match(text))
+}
+
+/// [`names_long`] for a command line or a script.
+pub fn mentions_long(text: &str) -> bool {
+    names_long(text) || names_all(text)
+}
+
+/// Whether `command` reads a file `argus wrap` keeps a whole output in: Codex
+/// wanted more of the output than it was shown. Not when it only names it, in a text it
+/// prints or for a program that shows nothing of what is in a file.
 pub fn opens_kept(command: &str) -> bool {
-    const NO_READERS: [&str; 7] = ["echo", "ls", "mv", "printf", "rm", "stat", "wc"];
-    names_kept(command)
-        && crate::command::pieces(command).is_some_and(|pieces| {
-            pieces.iter().any(|piece| {
-                let mut words = piece.words.iter();
-                let program = words.next().map_or("", |p| p.rsplit('/').next().unwrap_or(p));
-                !NO_READERS.contains(&program) && words.any(|word| word.starts_with('/') && names_kept(word))
-            })
-        })
+    opens(command, mentions_kept)
+}
+
+/// The same for a file of `long_output`.
+pub fn opens_long(command: &str) -> bool {
+    opens(command, mentions_long)
+}
+
+/// In doubt it does: a reader who is shown the same lines of such a file once more has
+/// to take them for all there are.
+fn opens(command: &str, names: fn(&str) -> bool) -> bool {
+    const NO_READERS: [&str; 15] = [
+        "cd", "cp", "echo", "export", "file", "git", "ln", "ls", "mkdir", "mv", "printf", "rm", "stat", "touch", "wc",
+    ];
+    if !names(command) {
+        return false;
+    }
+    let shows = |program: &String| !NO_READERS.contains(&basename(program));
+    let pieces = pieces(command).unwrap_or_default();
+    let has_it = |piece: &&Piece| piece.words.iter().skip(1).any(|word| names(word));
+    let given: Vec<&Piece> = pieces.iter().filter(has_it).collect();
+    if given.is_empty() {
+        // It is in a variable, a loop, a redirection, or named after a `cd`.
+        return programs(command).is_none_or(|programs| programs.iter().any(shows));
+    }
+    given.iter().any(|piece| shows(&piece.words[0])) || pieces.iter().any(|piece| basename(&piece.words[0]) == "xargs")
 }
 
 /// What `argus wrap` did in a conversation, each output counted once.
@@ -349,26 +416,67 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_file_is_known_by_its_name() {
-        for command in [
-            "sed -n 1,80p /tmp/argus-501/3f2a9c1b04.txt",
-            "rg -n error '/var/tmp/argus-501/run-54349-943774.txt' | head",
-            "cd /srv && /bin/cat /tmp/argus-501/3f2a9c1b04.txt",
-        ] {
-            assert!(opens_kept(command), "{command}");
+    fn a_kept_file_is_known_by_its_name_in_whatever_way_it_is_read() {
+        let of_both = [
+            (
+                "3f2a9c1b04.txt",
+                opens_kept as fn(&str) -> bool,
+                opens_long as fn(&str) -> bool,
+            ),
+            ("run-54349-943774.txt", opens_kept, opens_long),
+            ("long-3f2a9c1b04.txt", opens_long, opens_kept),
+        ];
+        for (file, opens, others) in of_both {
+            for command in [
+                "sed -n 1,80p /tmp/argus-501/FILE",
+                "rg -n error '/var/tmp/argus-501/FILE' | head",
+                "cd /srv && /bin/cat /tmp/argus-501/FILE",
+                "F=/tmp/argus-501/FILE\nwc -l \"$F\"\nsed -n '1,700p' \"$F\"",
+                "for f in /tmp/argus-501/FILE; do sed -n '1,700p' \"$f\"; done",
+                "sed -n '1,700p' < /tmp/argus-501/FILE",
+                "bash -lc \"sed -n '1,700p' /tmp/argus-501/FILE\"",
+                "python3 -c \"print(open('/tmp/argus-501/FILE').read())\"",
+                "python3 - <<'PY'\nprint(open('/tmp/argus-501/FILE').read())\nPY",
+                "cd /tmp/argus-501 && cat FILE",
+                "cd '/tmp/argus-501/'; tail -n 40 FILE",
+                "echo /tmp/argus-501/FILE | xargs cat",
+                "if [ -s /tmp/argus-501/FILE ]; then cat /tmp/argus-501/FILE; fi",
+            ] {
+                let command = command.replace("FILE", file);
+                assert!(opens(&command), "{command}");
+                assert!(!others(&command), "{command}");
+            }
+            for command in [
+                "ls /tmp/argus-501",
+                "cat /tmp/argus-501.txt",
+                "cat crates/argus-wrap/notes.txt",
+                // Named, or done away with, and not read.
+                "rm /tmp/argus-501/FILE",
+                "F=/tmp/argus-501/FILE; wc -l \"$F\"; ls -l \"$F\"",
+                "cd /tmp/argus-501 && rm FILE",
+                "printf 'whole output: /tmp/argus-501/FILE' >> notes.md",
+                "git commit -m 'see /tmp/argus-501/FILE'",
+            ] {
+                let command = command.replace("FILE", file);
+                assert!(!opens(&command), "{command}");
+            }
         }
+        // All of them at once.
+        for command in ["cat /tmp/argus-501/long-*.txt", "tail -n 50 /tmp/argus-501/*"] {
+            assert!(opens_long(command) && !names_long(command), "{command}");
+        }
+        assert!(opens_kept("cat /tmp/argus-501/3f*.txt"));
         for command in [
-            "ls /tmp/argus-501",
             "cat /tmp/argus-e2e/3f2a9c1b04.txt",
-            "cat crates/argus-wrap/notes.txt",
-            // Named, or done away with, and not read.
-            "rm /tmp/argus-501/3f2a9c1b04.txt",
-            "printf 'whole output: /tmp/argus-501/3f2a9c1b04.txt' >> notes.md",
-            "git commit -m 'see /tmp/argus-501/3f2a9c1b04.txt'",
+            "cat 3f2a9c1b04.txt",
+            "cat docs/very-long-3f2a9c1b04.txt",
+            "cat notes/long-list.txt",
         ] {
-            assert!(!opens_kept(command), "{command}");
+            assert!(!opens_kept(command) && !opens_long(command), "{command}");
         }
         assert!(names_kept("text(await read('/tmp/argus-501/3f2a9c1b04.txt'))"));
+        // Codex can be in the folder already.
+        assert!(opens_long("cat long-3f2a9c1b04.txt") && !opens_kept("cat long-3f2a9c1b04.txt"));
     }
 
     #[test]

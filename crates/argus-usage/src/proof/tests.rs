@@ -644,8 +644,9 @@ fn a_saving_that_only_one_set_of_prices_shows_is_said_to_be_one() {
 
 #[test]
 fn the_one_step_test_compares_the_conversations_its_coin_placed() {
-    let of = |i: usize, arm: Value, cost: i64, seen: u64| {
-        record(
+    let of = |i: usize, arm: Value, cost: i64, seen: u64| UsageRecord {
+        reasoning_tokens: 3_000,
+        ..record(
             &format!("c{i:02}"),
             PROXY_ARM,
             "m",
@@ -681,6 +682,7 @@ fn the_one_step_test_compares_the_conversations_its_coin_placed() {
         (p.effects[3].percent - 50.0).abs() < 0.1,
         "reads half as much again per request"
     );
+    assert!(!p.detail.contains("Thinking"), "{}", p.detail);
     // Part of a family outside the test: the family was not placed whole.
     let mut partly = records[40].clone();
     partly.monitor = json!({"requests": 5, "family": "f00"}).to_string();
@@ -989,6 +991,55 @@ fn the_test_of_the_map_weighs_what_it_spares_against_what_it_adds() {
     assert!(p.detail.contains("not running now"), "{}", p.detail);
 }
 
+/// [`map_trial`] with 2,000 tokens spared and the thinking of each window, `None` where
+/// an older version of Argus counted it.
+fn thought(n: i64, tokens: impl Fn(i64, bool) -> Option<i64>) -> MapProof {
+    let mut records = map_trial(n, 2_000);
+    let mut monitor: Value = serde_json::from_str(&records[0].monitor).unwrap();
+    for (i, w) in monitor["windows"].as_array_mut().unwrap().iter_mut().enumerate() {
+        w["reasoning"] = json!(tokens(i as i64, w["arm"] == true));
+    }
+    records[0].monitor = monitor.to_string();
+    working_map(&records, "trial", false, 0)
+}
+
+#[test]
+fn the_test_of_the_map_says_what_it_did_to_thinking_and_does_not_go_by_it() {
+    let of = |p: &MapProof| {
+        let effects = p.trial.clone().unwrap().effects;
+        effects.into_iter().find(|e| e.metric == "reasoning_tokens")
+    };
+    let plain = working_map(&map_trial(20, 2_000), "trial", false, 0);
+    assert_eq!(of(&plain), None, "windows of an older version say nothing about it");
+    assert!(!plain.detail.contains("Thinking"), "{}", plain.detail);
+
+    let spread = |i: i64| 90 * (i / 2 % 5);
+    let less = thought(20, |i, with| Some(4_000 + spread(i) - if with { 1_000 } else { 0 }));
+    let e = of(&less).unwrap();
+    assert!((e.difference + 1_000.0).abs() < 1e-6 && e.high < 0.0, "{e:?}");
+    assert!(
+        less.detail
+            .contains("Thinking per compaction: 1,000 fewer tokens with the map (between "),
+        "{}",
+        less.detail
+    );
+    // Twice as much thinking, and the verdict stays about finding things.
+    let more = thought(20, |i, with| Some((4_000 + spread(i)) * if with { 2 } else { 1 }));
+    assert!(
+        more.detail.contains(" more tokens with the map (between "),
+        "{}",
+        more.detail
+    );
+    assert_eq!((more.verdict.as_str(), &more.headline), ("saves", &plain.headline));
+    // Codex did not think at all: nothing to tell.
+    let none = thought(20, |_, _| Some(0));
+    assert_eq!(of(&none).map(|e| (e.low, e.high)), Some((0.0, 0.0)));
+    assert!(!none.detail.contains("Thinking"), "{}", none.detail);
+    // Nine windows with a number in one group are too few, however many there are without.
+    let few = thought(20, |i, with| (!with || i < 18).then_some(4_000 + spread(i)));
+    assert_eq!(of(&few), None);
+}
+
 // ---------------------------------------------------------------------------
 // What a comparison must not be fooled by
 // ---------------------------------------------------------------------------
@@ -1265,6 +1316,274 @@ fn without_a_partner_the_share_held_out_is_told_from_the_model() {
     assert_eq!((p.left_out.no_partner, p.left_out.no_partner_at_share), (3, 0));
 }
 
+/// `n` conversations of each arm of a line's test, 20 requests and 2 messages each, with what
+/// `of(with)` says they cost and thought per message.
+fn line_trial(arm: &str, n: usize, of: impl Fn(bool) -> (i64, i64)) -> Vec<UsageRecord> {
+    (0..2 * n)
+        .map(|i| {
+            let with = i % 2 == 0;
+            let ((cost, thought), spread) = (of(with), 1.0 + (i / 2 % 9) as f64 / 20.0);
+            let (output, thought) = (4 * thought.max(1_000), thought);
+            UsageRecord {
+                output_tokens: 2 * output,
+                reasoning_tokens: (2.0 * thought as f64 * spread) as i64,
+                ..record(
+                    &format!("c{i:02}"),
+                    PROXY_ARM,
+                    "m",
+                    (2.0 * cost as f64 * spread) as i64 - 16 * output,
+                    json!({"requests": 20, "family": format!("f{i:02}"), "typed_messages": 2, arm: with}),
+                )
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn the_test_of_the_focus_line_goes_by_its_own_coin_and_tells_what_it_did_to_thinking() {
+    let mut records = line_trial(
+        "focus_arm",
+        20,
+        |with| {
+            if with {
+                (400_000, 3_000)
+            } else {
+                (500_000, 5_000)
+            }
+        },
+    );
+    // The other line's coin fell otherwise: each test sees only its own.
+    for (i, r) in records.iter_mut().enumerate() {
+        let mut m: Value = serde_json::from_str(&r.monitor).unwrap();
+        m["batch_arm"] = json!(i % 4 < 2);
+        r.monitor = m.to_string();
+    }
+    let p = focus_line(&records, "trial", None);
+    assert_eq!((p.treated.families, p.control.families), (20, 20));
+    assert_eq!(p.left_out, LeftOut::default());
+    assert_eq!(p.verdict, "saves", "{p:#?}");
+    assert!(p.headline.starts_with("The focus line saves "), "{}", p.headline);
+    assert!(
+        p.detail.contains("Thinking per message: 40.0% less (between "),
+        "{}",
+        p.detail
+    );
+    assert!(!p.detail.contains("Bigger steps"), "{}", p.detail);
+    let thought: Vec<f64> = (0..20).map(|k| 3_000.0 + 150.0 * f64::from(k % 9)).collect();
+    let typical = p.treated.typical[REASONING_PER_MESSAGE];
+    assert!((typical - geometric_mean(&thought).unwrap()).abs() < 1.0, "{typical}");
+    assert_eq!(batch_reads(&records, "trial", None).verdict, "unclear");
+    // Without its coin a conversation is in no test, and a held-out one never.
+    let (mut outside, mut held) = (records.clone(), records.clone());
+    outside.iter_mut().for_each(|r| {
+        r.monitor = json!({"requests": 20, "family": r.id, "typed_messages": 2, "batch_arm": true}).to_string();
+    });
+    held.iter_mut().for_each(|r| r.mode = HOLDOUT_ARM.into());
+    assert_eq!(focus_line(&outside, "trial", None).left_out, LeftOut::default());
+    assert_eq!(focus_line(&held, "trial", None).left_out.not_random, 40);
+    // Words without data.
+    let words = |mode: &str, blocked: Option<Block>| {
+        let p = focus_line(&[], mode, blocked);
+        (p.verdict, p.headline)
+    };
+    let said = |verdict: &str, headline: &str| (verdict.to_string(), headline.to_string());
+    assert_eq!(words("off", None), said("off", "Off: the test is not running."));
+    assert_eq!(
+        words("on", None),
+        said("off", "Not measured: every new conversation gets the line.")
+    );
+    assert_eq!(
+        words("trial", None),
+        said("not_enough", "Not proven yet: no conversation to compare so far.")
+    );
+    assert_eq!(
+        words("trial", Some(Block::Enhancer)),
+        said("blocked", "Not sent: \"Rewrite each request you type\" is off.")
+    );
+}
+
+/// Less thinking is no saving by itself: it is a part of the cost, and may have been needed.
+#[test]
+fn thinking_never_decides_a_verdict() {
+    let judged = |with: (i64, i64), without: (i64, i64)| {
+        let p = focus_line(
+            &line_trial("focus_arm", 20, |w| if w { with } else { without }),
+            "trial",
+            None,
+        );
+        let thought = p
+            .effects
+            .iter()
+            .find(|e| e.metric == REASONING_PER_MESSAGE)
+            .unwrap()
+            .clone();
+        (p, side(thought.low, thought.high))
+    };
+    // A third of the thinking at the same cost.
+    let (p, thinking) = judged((500_000, 2_000), (500_000, 6_000));
+    assert_eq!((p.verdict.as_str(), thinking), ("unclear", -1), "{p:#?}");
+    assert!(!p.headline.contains("think"), "{}", p.headline);
+    assert!(
+        p.detail.contains("Thinking per message: 66.7% less (between "),
+        "{}",
+        p.detail
+    );
+    // More of it, and yet cheaper.
+    let (p, thinking) = judged((350_000, 6_000), (500_000, 4_000));
+    assert_eq!((p.verdict.as_str(), thinking), ("saves", 1), "{p:#?}");
+    assert!(
+        p.detail.contains("Thinking per message: 50.0% more (between "),
+        "{}",
+        p.detail
+    );
+    // None at all is no number, not 0.
+    let (families, _) = families(&line_trial("focus_arm", 1, |_| (9_000, 0)), |_, _| Place::Coin(true));
+    assert_eq!(families[0].metric(REASONING_PER_MESSAGE), None);
+    assert!(families[0].metric(COST_PER_MESSAGE).is_some());
+}
+
+#[test]
+fn thinking_is_weighed_with_the_prices_of_each_model() {
+    let of = |id: &str, mode: &str, model: &str, tokens: [i64; 4], monitor: Value| UsageRecord {
+        cached_input_tokens: tokens[1],
+        output_tokens: tokens[2],
+        reasoning_tokens: tokens[3],
+        ..record(id, mode, model, tokens[0], monitor)
+    };
+    let person = |messages: u64| json!({"requests": 9, "family": "a", "typed_messages": messages});
+    let huge = [9_000_000, 0, 9_000_000, 9_000_000];
+    let records = [
+        of(
+            "a",
+            PROXY_ARM,
+            "gpt-6.2-sol",
+            [1_000_000, 900_000, 10_000, 4_000],
+            person(3),
+        ),
+        of(
+            "agent",
+            PROXY_ARM,
+            "gpt-5.2",
+            [100_000, 50_000, 2_000, 1_000],
+            person(0),
+        ),
+        of(
+            "held",
+            HOLDOUT_ARM,
+            "gpt-6-luna",
+            [200_000, 100_000, 4_000, 1_000],
+            person(1),
+        ),
+        // Codex's own, those of an `argus ab` run, and what did not go through Argus.
+        of(
+            "review",
+            BACKGROUND_MODE,
+            "codex-auto-review",
+            huge,
+            json!({"background": "guardian"}),
+        ),
+        of("title", PROXY_ARM, "gpt-6-luna", huge, json!({"background": "title"})),
+        of(
+            "run",
+            PROXY_ARM,
+            "gpt-6.2-sol",
+            huge,
+            json!({"ab_arm": "on", "typed_messages": 1}),
+        ),
+        of("imported", "codex", "gpt-6.2-sol", huge, json!({})),
+    ];
+    let t = thinking(&records, 30, &argus(&records, 0.0));
+    assert_eq!((t.window_days, t.tokens, t.output_tokens), (30, 6_000, 16_000));
+    let close = |a: Option<f64>, b: f64| (a.unwrap() - b).abs() < 1e-9;
+    assert!(close(t.share_of_output, 6_000.0 / 16_000.0), "{t:?}");
+    assert!(close(t.per_message, 1_500.0), "{t:?}");
+    let thought = 5.0 * 4_000.0 + 8.0 * 1_000.0 + 5.0 * 1_000.0;
+    let read = (100_000.0 + 0.05 * 900_000.0) + (50_000.0 + 0.1 * 50_000.0) + (100_000.0 + 0.1 * 100_000.0);
+    let cost = read + 5.0 * 10_000.0 + 8.0 * 2_000.0 + 5.0 * 4_000.0;
+    assert!(close(t.share_of_cost, thought / cost), "{t:?}");
+    assert_eq!(
+        t.text,
+        "In the last 30 days Codex used 6,000 tokens to think in your conversations, about 1,500 for each message you typed. \
+         That is about 38% of what it wrote and about 8% of the cost (calculated, at the price of output). \
+         What it read is about 78% of the cost, because every request sends the whole conversation again. \
+         Whether Argus changes how much it thinks is not measured: no conversation is held out."
+    );
+    // A damaged record: thinking is a part of the output, and no count is negative.
+    let odd = [
+        of("a", PROXY_ARM, "m", [10, 0, 100, 900], json!({"typed_messages": "x"})),
+        of("b", PROXY_ARM, "m", [-5, -5, -5, -5], json!(null)),
+    ];
+    let t = thinking(&odd, 30, &Proof::default());
+    assert_eq!((t.tokens, t.output_tokens, t.per_message), (100, 100, None));
+    assert_eq!(t.share_of_output, Some(1.0));
+    assert!(
+        !t.text.contains("message you typed") && !t.text.contains("What it read"),
+        "{}",
+        t.text
+    );
+}
+
+#[test]
+fn the_words_about_thinking_say_only_what_is_known() {
+    let words = |records: &[UsageRecord], share: f64| {
+        let t = thinking(records, 30, &argus(records, share));
+        (t.share_of_output, t.share_of_cost, t.per_message, t.text)
+    };
+    assert_eq!(
+        words(&[], 0.2),
+        (
+            None,
+            None,
+            None,
+            "In the last 30 days no conversation of yours went through Argus.".into()
+        )
+    );
+    let mut silent = conversation("a", true, "m", 50_000, 20, 2);
+    silent.output_tokens = 400;
+    assert_eq!(
+        words(&[silent], 0.2),
+        (
+            Some(0.0),
+            Some(0.0),
+            Some(0.0),
+            "In the last 30 days Codex used no tokens to think in your conversations.".into()
+        )
+    );
+    // A coin that placed `n` conversations in each group, thinking `with` and `without`.
+    let held_out = |n: usize, with: i64, without: i64| {
+        let mut records = line_trial("focus_arm", n, |w| (500_000, if w { with } else { without }));
+        for (i, r) in records.iter_mut().enumerate() {
+            let placed = conversation(&r.id, i % 2 == 0, "m", 0, 20, 2);
+            (r.mode, r.monitor) = (placed.mode, placed.monitor);
+        }
+        words(&records, 0.5).3
+    };
+    let told = |text: String| text.rsplit_once(" again. ").unwrap().1.to_string();
+    assert_eq!(
+        told(held_out(4, 3_000, 5_000)),
+        "Whether Argus changes how much it thinks is not known yet: there are too few conversations with thinking to compare."
+    );
+    let less = told(held_out(20, 3_000, 5_000));
+    assert!(
+        less.starts_with(
+            "With Argus it thinks 40.0% less per message than in conversations held out from Argus (between "
+        ),
+        "{less}"
+    );
+    let more = told(held_out(20, 5_000, 4_000));
+    assert!(
+        more.starts_with("With Argus it thinks 25.0% more per message"),
+        "{more}"
+    );
+    let open = told(held_out(20, 4_950, 5_000));
+    assert!(
+        open.starts_with("Argus makes no clear difference to its thinking so far: per message between ")
+            && open.contains("% less and ")
+            && open.ends_with("% more, compared with conversations held out from Argus."),
+        "{open}"
+    );
+}
+
 /// Fewer but bigger steps cost more each: that is how the line works, not a cost.
 #[test]
 fn the_one_step_test_is_decided_by_the_cost_per_message_alone() {
@@ -1450,24 +1769,33 @@ fn notes_that_cannot_be_sent_are_said_not_to_be() {
 #[test]
 fn the_line_without_the_prompt_enhancer_is_said_not_to_be_sent_and_the_map_goes_on() {
     const BLOCKED: &str = "Not sent: \"Rewrite each request you type\" is off.";
-    // The line needs the enhancer; the map does not.
+    // The lines need the enhancer; the map does not.
     let all_off = |context_off: bool, enhancer_off: bool| {
         let maps = map_trial(3, 0);
         let refs: Vec<&UsageRecord> = maps.iter().collect();
-        all(&refs, &[], 30, 0.0, "trial", "trial", context_off, enhancer_off, 0)
+        all(
+            &refs,
+            &[],
+            30,
+            0.0,
+            "trial",
+            "trial",
+            "trial",
+            context_off,
+            enhancer_off,
+            0,
+        )
     };
     let p = all_off(false, true);
-    assert_eq!(
-        (p.batch_reads.verdict.as_str(), p.batch_reads.headline.as_str()),
-        ("blocked", BLOCKED)
-    );
-    assert!(
-        p.batch_reads
-            .detail
-            .starts_with("The line goes out only when that setting is on."),
-        "{}",
-        p.batch_reads.detail
-    );
+    for line in [&p.batch_reads, &p.focus_line] {
+        assert_eq!((line.verdict.as_str(), line.headline.as_str()), ("blocked", BLOCKED));
+        assert!(
+            line.detail
+                .starts_with("The line goes out only when that setting is on."),
+            "{}",
+            line.detail
+        );
+    }
     assert_ne!(p.working_map.verdict, "blocked", "{}", p.working_map.headline);
     assert!(
         !p.working_map.detail.contains("Rewrite each request"),
@@ -1478,9 +1806,14 @@ fn the_line_without_the_prompt_enhancer_is_said_not_to_be_sent_and_the_map_goes_
     let p = all_off(true, true);
     let context = "Not sent: \"Add graph context\" is off.";
     assert_eq!(p.batch_reads.headline, context);
+    assert_eq!(p.focus_line.headline, context);
     assert_eq!(p.working_map.headline, context);
-    // Both on: the test runs.
-    assert_ne!(all_off(false, false).batch_reads.verdict, "blocked");
+    // Both on: the tests run.
+    let p = all_off(false, false);
+    assert_eq!(
+        (p.batch_reads.verdict.as_str(), p.focus_line.verdict.as_str()),
+        ("not_enough", "not_enough")
+    );
     // Nothing was to be sent: nothing is blocked.
     assert_eq!(batch_reads(&[], "off", Block::of_line(false, true)).verdict, "off");
     // What the test showed before the switch went off stays, and it is said that it ended.
@@ -1698,10 +2031,19 @@ fn the_json_has_the_shape_the_page_and_the_app_read() {
         let mut m: Value = serde_json::from_str(&r.monitor).unwrap();
         m["output_tokens_seen"] = json!(4_000);
         r.monitor = m.to_string();
+        (r.output_tokens, r.reasoning_tokens) = (900, 300);
     }
     records.extend(map_trial(12, 2_000));
     let refs: Vec<&UsageRecord> = records.iter().collect();
-    let v = serde_json::to_value(all(&refs, &refs[..2], 30, 0.2, "off", "trial", false, false, 0)).unwrap();
+    // The mode of each test is its own: three that differ, so that none stands in for another.
+    let made = all(&refs, &refs[..2], 30, 0.2, "off", "on", "trial", false, false, 0);
+    let v = serde_json::to_value(made).unwrap();
+    assert_eq!(v["batch_reads"]["headline"], "Off: the test is not running.");
+    assert_eq!(
+        v["focus_line"]["headline"],
+        "Not measured: every new conversation gets the line."
+    );
+    assert_eq!(v["working_map"]["verdict"], "saves");
     assert_eq!(
         keys(&v),
         [
@@ -1709,6 +2051,8 @@ fn the_json_has_the_shape_the_page_and_the_app_read() {
             "batch_reads",
             "calculated",
             "calculated_today",
+            "focus_line",
+            "thinking",
             "weights",
             "window_days",
             "working_map"
@@ -1716,7 +2060,22 @@ fn the_json_has_the_shape_the_page_and_the_app_read() {
     );
     assert_eq!(v["weights"], json!({"cached": 0.1, "uncached": 1.0, "output": 8.0}));
     assert_eq!(v["window_days"], 30);
-    for which in ["argus", "batch_reads"] {
+    let t = &v["thinking"];
+    assert_eq!(
+        keys(t),
+        [
+            "output_tokens",
+            "per_message",
+            "share_of_cost",
+            "share_of_output",
+            "text",
+            "tokens",
+            "window_days"
+        ]
+    );
+    assert_eq!((&t["window_days"], &t["tokens"]), (&json!(30), &json!(32 * 300)));
+    assert!(t["per_message"].is_f64() && t["share_of_cost"].as_f64() < t["share_of_output"].as_f64());
+    for which in ["argus", "batch_reads", "focus_line"] {
         let p = &v[which];
         assert_eq!(
             keys(p),
@@ -1821,7 +2180,7 @@ fn the_json_has_the_shape_the_page_and_the_app_read() {
 #[test]
 fn the_fixtures_of_the_app_say_what_the_daemon_says() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop/fixtures/status");
-    let ours = serde_json::to_value(all(&[], &[], 30, 0.0, "off", "off", false, false, 0)).unwrap();
+    let ours = serde_json::to_value(all(&[], &[], 30, 0.0, "off", "off", "off", false, false, 0)).unwrap();
     let mut seen = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
@@ -1833,22 +2192,32 @@ fn the_fixtures_of_the_app_say_what_the_daemon_says() {
         }
         seen += 1;
         assert_eq!(keys(proof), keys(&ours), "{name}");
-        for part in ["argus", "batch_reads", "working_map", "calculated", "calculated_today"] {
+        for part in [
+            "argus",
+            "batch_reads",
+            "focus_line",
+            "working_map",
+            "thinking",
+            "calculated",
+            "calculated_today",
+        ] {
             assert_eq!(keys(&proof[part]), keys(&ours[part]), "{name} {part}");
         }
         let blocked = settings["inject_context"] == false;
         // A daemon without the key always rewrote.
         let line_blocked = Block::of_line(blocked, settings["enhance_prompts"] == false);
-        let mode = |key: &str| settings[key].as_str().unwrap();
+        // Nor does an older one have every test.
+        let mode = |key: &str| settings[key].as_str().unwrap_or("off");
         let running = if settings["holdout_share"].as_f64() > Some(0.0) {
             State::Running
         } else {
             State::Stopped
         };
-        let batch = mode("batch_reads");
+        let (batch, focus) = (mode("batch_reads"), mode("focus_line"));
         for (part, state, words) in [
             ("argus", running, argus_words()),
             ("batch_reads", State::of(batch, line_blocked), batch_words(batch)),
+            ("focus_line", State::of(focus, line_blocked), focus_words(focus)),
         ] {
             let given = &proof[part];
             assert_eq!(keys(&given["left_out"]), keys(&ours[part]["left_out"]), "{name} {part}");
@@ -1867,6 +2236,14 @@ fn the_fixtures_of_the_app_say_what_the_daemon_says() {
                 "{name}"
             );
         }
+        let t: Thinking = serde_json::from_value(proof["thinking"].clone()).unwrap();
+        // What the input makes up of the cost is in the words only.
+        let read = t.text.split_once("What it read is about ").and_then(|(_, rest)| {
+            let percent: f64 = rest.split_once('%')?.0.parse().ok()?;
+            Some(percent / 100.0)
+        });
+        let compared: Proof = serde_json::from_value(proof["argus"].clone()).unwrap();
+        assert_eq!(t.text, thinking_words(&t, read, &compared), "{name}");
         let m: MapProof = serde_json::from_value(proof["working_map"].clone()).unwrap();
         // The windows that do not count yet are in the words only.
         let open: &[Option<bool>] = if m.detail.contains("3 more do not count yet") {
@@ -1886,7 +2263,8 @@ fn the_fixtures_of_the_app_say_what_the_daemon_says() {
         for part in ["calculated", "calculated_today"] {
             let c: Calculated = serde_json::from_value(proof[part].clone()).unwrap();
             assert_eq!(c.prompts_note, prompts_note(&c), "{name} {part}");
-            let net = (c.removed_once - c.added_once) as f64 + CACHED_WEIGHT * (c.removed_later - c.added_later) as f64;
+            let net =
+                (c.removed_once - c.added_once) as f64 + WEIGHTS.cached * (c.removed_later - c.added_later) as f64;
             assert!((net - c.net).abs() < 1.0, "{name} {part}: {net}");
             let share = (c.cost > 0.0).then(|| net / (c.cost + net));
             assert!(
@@ -1895,5 +2273,5 @@ fn the_fixtures_of_the_app_say_what_the_daemon_says() {
             );
         }
     }
-    assert_eq!(seen, 6, "fixtures with a proof in {}", dir.display());
+    assert!(seen >= 6, "{seen} fixtures with a proof in {}", dir.display());
 }

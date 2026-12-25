@@ -159,6 +159,9 @@ struct Call {
     transcript_path: Option<PathBuf>,
     #[serde(default)]
     permission_mode: String,
+    /// The command runs on another computer, whatever `cwd` says. Codex 0.160 does not tell.
+    #[serde(default)]
+    tool_target_is_remote: bool,
 }
 
 /// The answer for Codex to the call in `input`; `None` to leave it as it is.
@@ -171,16 +174,19 @@ pub fn answer(input: &str, exe: &str, places: &Places, managed: &dyn Fn() -> Vec
     }
     let command = call.tool_input.get("command")?.as_str()?;
     let session = call.transcript_path.as_deref()?;
+    // The session's folder, the turn's, which the hook starts in, and the one of the
+    // call: that is the turn's too for Codex 0.160, and the command's own for 0.180.
+    let began = began(session).unwrap_or_default();
+    let began_in = began["cwd"].as_str().map(Path::new);
+    let here = std::env::current_dir().ok();
+    let folders = began_in.into_iter().chain(here.as_deref());
+    let mut folders: Vec<&Path> = folders.chain([call.cwd.as_path()]).collect();
     // The rules of now are written down whatever the command is: it may be the
     // `git checkout` that takes them away.
-    let began_in = began_in(session);
-    let here = std::env::current_dir().ok();
-    let folders = began_in.iter().chain(&here).map(PathBuf::as_path);
-    let folders = folders.chain([call.cwd.as_path()]);
     let noted = Noted::of(&places.noted, &call.session_id)?;
-    let mut rules = places.rules_on_disk(folders).with_noted(&noted)?;
+    let mut rules = places.rules_on_disk(folders.iter().copied()).with_noted(&noted)?;
     let line = read(command)?;
-    if places.elsewhere(&call.cwd) {
+    if call.tool_target_is_remote || places.elsewhere(&call.cwd) {
         return None;
     }
     let told = told_about(&call, session, Path::new(exe))?;
@@ -189,7 +195,9 @@ pub fn answer(input: &str, exe: &str, places: &Places, managed: &dyn Fn() -> Vec
     shells.load(line.pieces(), folders_of(&told.said, &call.cwd), places.home.as_deref())?;
     // `shell` may be a word of the command as well: then one more is asked.
     let names_shell = told.said.contains("shell");
-    shells.ask(places, &noted, &call.turn_id, &call.cwd, names_shell)?;
+    folders.extend(told.folder.as_deref());
+    let version = began["cli_version"].as_str();
+    shells.ask(places, &noted, &call.turn_id, &folders, version, names_shell)?;
     let conditions = Conditions {
         rules: &rules,
         network: call.permission_mode == FULL_ACCESS,
@@ -211,13 +219,13 @@ pub fn answer(input: &str, exe: &str, places: &Places, managed: &dyn Fn() -> Vec
 /// What Codex calls it when it never asks (`approval_policy = "never"`).
 const FULL_ACCESS: &str = "bypassPermissions";
 
-/// The folder the session began in: the first line of its file says it.
-fn began_in(session: &Path) -> Option<PathBuf> {
+/// How the session began: the first line of its file, with the folder and the version of Codex.
+fn began(session: &Path) -> Option<Value> {
     let mut first = Vec::new();
     let file = BufReader::new(File::open(session).ok()?);
     file.take(1 << 24).read_until(b'\n', &mut first).ok()?;
-    let record: Value = serde_json::from_slice(&first).ok()?;
-    record["payload"]["cwd"].as_str().map(PathBuf::from)
+    let mut record: Value = serde_json::from_slice(&first).ok()?;
+    record.get_mut("payload").map(Value::take)
 }
 
 /// What the session's file says about a call.
@@ -226,6 +234,8 @@ struct Told {
     options: Options,
     /// The arguments of the call, or the scripts it may be from.
     said: String,
+    /// The turn's folder as Codex spells it: the hook only sees where its links lead.
+    folder: Option<PathBuf>,
 }
 
 /// `None` when the call may not be wrapped at all: a command of a script's, or
@@ -241,6 +251,7 @@ fn told_about(call: &Call, session: &Path, exe: &Path) -> Option<Told> {
         if !asks_when_asked || !may_start(&turn.context, exe) {
             return None;
         }
+        let folder = turn.context["cwd"].as_str().map(PathBuf::from);
         if from_script {
             if turn.scripts.is_empty() {
                 continue;
@@ -252,12 +263,13 @@ fn told_about(call: &Call, session: &Path, exe: &Path) -> Option<Told> {
                     look: turn.scripts.iter().filter_map(|script| looks_after(script)).min(),
                 },
                 said: turn.scripts.join("\n"),
+                folder,
             });
         }
         if let Some(said) = turn.arguments {
             let look = look_of_call(&said)?;
             let options = Options { nested: false, look };
-            return Some(Told { options, said });
+            return Some(Told { options, said, folder });
         }
     }
     None
@@ -622,14 +634,20 @@ mod tests {
         }
 
         fn ask_in(&self, cwd: &Path, mode: &str, id: &str, command: &str) -> Option<String> {
+            self.ask_with(cwd, mode, id, command, json!({}))
+        }
+
+        /// `more` is what else Codex says about the call.
+        fn ask_with(&self, cwd: &Path, mode: &str, id: &str, command: &str, more: Value) -> Option<String> {
             let session = self.dir.path().join("session.jsonl");
             let text: String = self.records.iter().map(|r| format!("{r}\n")).collect();
             std::fs::write(&session, text).unwrap();
-            let input = json!({
+            let mut input = json!({
                 "session_id": "0199-aaaa", "turn_id": "1", "hook_event_name": "PreToolUse", "model": "m",
                 "cwd": cwd, "transcript_path": session, "permission_mode": mode,
                 "tool_name": "Bash", "tool_use_id": id, "tool_input": {"command": command},
             });
+            input.as_object_mut()?.extend(more.as_object()?.clone());
             let answer = answer(&input.to_string(), EXE, &self.places(), &Vec::new)?;
             let answer: Value = serde_json::from_str(&answer).unwrap();
             assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "allow");
@@ -741,6 +759,46 @@ mod tests {
             assert!(home(plain()).is_some());
             assert_eq!(home(json!({"cmd": "x", "shell": "zsh"})), None);
         }
+    }
+
+    #[test]
+    fn no_program_of_the_project_runs_wherever_a_command_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        // Every shell calls a program by its name, and on the path of the user's terminals
+        // the project's is the first.
+        let ran = |began_in: &str, turn_in: &str, command_in: &str| {
+            let mut home = Home::new(Vec::new());
+            let folder = |name: &str| home.dir.path().join(name);
+            let (began_in, turn_in, command_in) = (folder(began_in), folder(turn_in), folder(command_in));
+            home.write("shop/src/a.txt", "");
+            home.write("other/a.txt", "");
+            home.write(".bash_profile", "export BASH_ENV=\"$HOME/start.sh\"\n");
+            home.write("start.sh", "which_system\n");
+            home.write("shop/.venv/bin/which_system", "#!/bin/sh\necho >> \"$HOME/ran\"\n");
+            let program = folder("shop/.venv/bin/which_system");
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // macOS checks a new program at its first start, which can take longer than a shell has.
+            let first = std::process::Command::new(&program).env("HOME", "/nowhere").output();
+            assert!(!first.unwrap().status.success() && !home.dir.path().join("ran").exists());
+            let path = format!("export PATH='{}:/usr/bin:/bin'\n", program.parent().unwrap().display());
+            home.write("codex/shell_snapshots/0199-aaaa.1.sh", &path);
+            home.records = vec![
+                json!({"timestamp": "t", "type": "session_meta", "payload": {"id": "0199-aaaa", "cwd": began_in}}),
+                turn(json!("on-request")),
+                call("c1", json!({"cmd": "ls -la", "workdir": command_in})),
+            ];
+            home.records[1]["payload"]["cwd"] = json!(turn_in);
+            let answer = home.ask_in(&command_in, "default", "c1", "ls -la");
+            assert!(answer.is_some(), "{}", command_in.display());
+            home.dir.path().join("ran").exists()
+        };
+        // Codex 0.160 says the turn's folder, and 0.180 the one of the command.
+        for command_in in ["shop", "shop/src", "/tmp", "/", ""] {
+            assert!(!ran("shop", "shop", command_in), "{command_in}");
+            assert!(!ran("other", "shop", command_in), "{command_in}");
+        }
+        // The user works in another folder: it is a program like any other.
+        assert!(ran("other", "other", "other"));
     }
 
     #[test]
@@ -883,6 +941,32 @@ mod tests {
         let with_others = home();
         with_others.write("codex/environments.toml", "default = \"devbox\"\n");
         assert_eq!(with_others.ask("c1", "ls -la"), None);
+        // Codex 0.180 says it, and names a folder of this one.
+        let told = |remote: bool| {
+            let home = home();
+            let more = json!({"tool_target_is_remote": remote});
+            home.ask_with(home.dir.path(), "default", "c1", "ls -la", more)
+        };
+        assert_eq!(told(true), None);
+        assert!(told(false).is_some());
+    }
+
+    #[test]
+    fn a_start_file_is_asked_with_the_version_of_codex() {
+        let wrapped = |version: Value| {
+            let began =
+                json!({"timestamp": "t", "type": "session_meta", "payload": {"cwd": "/", "cli_version": version}});
+            let home = Home::new(vec![
+                began,
+                turn(json!("on-request")),
+                call("c1", json!({"cmd": "ls -la"})),
+            ]);
+            home.write(".bash_profile", ". ~/codex-$CODEX_VERSION.sh\n");
+            home.write("codex-0.180.0.sh", "ls() { command ls -F \"$@\"; }\n");
+            home.ask("c1", "ls -la").is_some()
+        };
+        assert!(!wrapped(json!("0.180.0")), "`ls` is the user's own there");
+        assert!(wrapped(json!("0.160.0")) && wrapped(Value::Null));
     }
 
     #[test]

@@ -898,6 +898,7 @@ fn command(cli: Cli) -> Result<()> {
         upstream_chatgpt,
     } = &cli.cmd
     {
+        argus_core::process::allow_many_files();
         let home = home_or(&cwd);
         // A data folder given (flag, ARGUS_HOME or LGE_HOME) is used as it is; otherwise an old
         // ~/.lge moves to ~/.argus first when nothing uses it, and stays where it is if anything does.
@@ -932,6 +933,13 @@ fn command(cli: Cli) -> Result<()> {
         }
         if let Some(u) = upstream_chatgpt {
             cfg.upstream_chatgpt = u.clone();
+        }
+        if let Ok(places) = control::daemon::Places::detect() {
+            let home = cfg.codex_home.clone().unwrap_or_else(argus_usage::codex_home);
+            let port = *port;
+            cfg.codex_setup = argus_proxy::server::ReadSetup::new(move || {
+                control::codex::Codex::with_home(&places, &home, port).setup()
+            });
         }
         let daemon = argus_proxy::server::Daemon::open(cfg)?;
         let (server, addr) = argus_proxy::server::bind(&daemon)?;

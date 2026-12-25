@@ -20,8 +20,10 @@
 #                     running daemon or of its start at login, at first any folder;
 #                     --workspace / allows any again)
 #   --force           replace an openai_base_url that points somewhere else
-#   --purge           with --uninstall: also delete ~/.argus and ~/.lge (graphs, usage log)
-#                     and the outputs of commands that argus wrap kept
+#   --purge           with --uninstall: also delete ~/.argus and ~/.lge (graphs, usage log, the
+#                     issues and reviews, the worktrees of chats and issues), the outputs of commands
+#                     that Argus kept and the pictures pasted into chats. Worktrees with work that is
+#                     not committed stay, and the script names them
 #
 # A LaunchAgent installed earlier (--autostart), lge's too, is kept, with this run's port.
 # To go back to lge:  argus daemon uninstall; argus daemon stop
@@ -208,6 +210,19 @@ with open(path, "w", encoding="utf-8", newline="") as f:
 PY
 }
 
+# The worktrees that Argus made for chats and issues and that hold work which is nowhere else, one a
+# line: changes that are not committed, or commits on no branch. One git cannot read counts as well.
+unsaved_worktrees() {
+  local DIR
+  for DIR in "$DATA"/worktrees/*/*/; do
+    [ -d "$DIR" ] || continue
+    if ! git -C "$DIR" symbolic-ref -q HEAD >/dev/null 2>&1 \
+      || [ -n "$(git --no-optional-locks -c core.fsmonitor=false -C "$DIR" status --porcelain 2>&1)" ]; then
+      echo "${DIR%/}"
+    fi
+  done
+}
+
 # ---- uninstall ----------------------------------------------------------------
 if [ "$UNINSTALL" = 1 ]; then
   say "Stopping Argus"
@@ -234,11 +249,17 @@ if [ "$UNINSTALL" = 1 ]; then
   rm -f "$BIN"
   # The old name: the link this script makes, or the binary of an install before the rename.
   rm -f "$OLD_BIN"
+  UNSAVED=""
   if [ "$PURGE" = 1 ]; then
     say "Deleting $DATA and $OLD_DATA"
-    rm -rf "$DATA"
+    UNSAVED="$(unsaved_worktrees)"
+    if [ -n "$UNSAVED" ]; then
+      find "$DATA/" -mindepth 1 -maxdepth 1 ! -name worktrees -exec rm -rf {} +
+    else
+      rm -rf "$DATA"
+    fi
     rm -rf "$OLD_DATA"
-    rm -rf "/tmp/argus-$(id -u)" "${TMPDIR:-/tmp}/argus-$(id -u)"
+    rm -rf "/tmp/argus-$(id -u)" "${TMPDIR:-/tmp}/argus-$(id -u)" "$HOME/Library/Caches/io.github.f8fvwgzc.argus"
   fi
   ALL_GONE=1
   # A line that a person wrote stays, and the one from before Argus comes back: either can name the
@@ -256,6 +277,12 @@ if [ "$UNINSTALL" = 1 ]; then
     echo "    $CODEX_HOOKS could not be changed. Take out the entry that runs \"argus hook codex\" yourself; without Argus it does nothing."
   fi
   [ "$ALL_GONE" = 0 ] || say "Done. Codex no longer sends its requests through Argus."
+  if [ -n "$UNSAVED" ]; then
+    say "Not deleted: $DATA/worktrees"
+    echo "    Changes that are not committed, or commits on no branch, are in"
+    printf '%s\n' "$UNSAVED" | sed 's/^/      /'
+    echo "    Save what you need of it, then delete the folder yourself."
+  fi
   for KEPT in "$BIN.prev" "$OLD_BIN.prev"; do
     [ -f "$KEPT" ] && echo "    The program from before stays at $KEPT; delete it when you do not need it"
   done

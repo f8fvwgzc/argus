@@ -33,6 +33,7 @@ pub use secrets::{write_private, Secret};
 pub use talk::{Answer, ApiAsk, Heard, NoAnswer, Tokens};
 
 use anyhow::{anyhow, bail, Result};
+use argus_core::programs;
 use cli::Seen;
 use file::{Damage, Saved};
 use model::State;
@@ -154,9 +155,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Providers {
     pub fn new(data_dir: PathBuf) -> Providers {
-        Providers::with(data_dir, argus_core::programs::find_program, |name| {
-            std::env::var(name).ok()
-        })
+        let find = |name: &str| match name {
+            "codex" => programs::find_codex(),
+            _ => programs::find_program(name),
+        };
+        Providers::with(data_dir, find, |name| std::env::var(name).ok())
     }
 
     /// With its own way to find programs and read variables: a test must reach

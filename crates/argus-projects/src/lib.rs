@@ -4,20 +4,25 @@
 //!
 //! Sources, all read-only: the Codex home (`~/.codex`: rollout files under
 //! `sessions/` and `archived_sessions/`, `session_index.jsonl`,
-//! `config.toml`, whitelisted keys of `.codex-global-state.json`, and the
-//! existence of `thread-writer-locks/<id>.lock`, which is never opened), and
+//! `config.toml`, whitelisted keys of `.codex-global-state.json`, and whether
+//! somebody holds `thread-writer-locks/<id>.lock`, which is never locked), and
 //! `git` run with `GIT_OPTIONAL_LOCKS=0`. There is no database here: rollout
 //! files are read incrementally and kept in memory by thread id, the project
 //! list is rebuilt at most every 5 seconds. Paths, prompts and diffs are only
 //! returned to the caller; nothing is logged.
 //!
 //! [`Projects::get`] answers `GET <prefix><path>` for every path
-//! [`Projects::handles`] accepts. [`usage_series`] builds `usage/series` from
-//! the usage records the daemon passes in.
+//! [`Projects::handles`] accepts. [`Projects::act`] is the only one that changes
+//! something: it commits, pushes or creates a pull request, when the user
+//! clicks. [`usage_series`] builds `usage/series` from the usage records the
+//! daemon passes in.
 
+mod actions;
 mod agents;
+pub mod checkout;
 mod codex;
 mod git;
+mod lock;
 mod projects;
 mod review;
 mod rollout;
@@ -25,11 +30,18 @@ mod series;
 mod sessions;
 mod util;
 
-pub use codex::{own_model_provider, starts_graph_tools};
+pub use codex::{
+    compact_limit, model_reviews, own_model_provider, project_starts_graph_tools, provider_key, starts_graph_tools,
+    trusted_by, trusts, COMPACT_LIMIT,
+};
+pub use lock::writer_locked;
 pub use series::usage_series;
 pub use util::one_line;
 
+use actions::{Hands, Step};
 use anyhow::{anyhow, bail, Result};
+use argus_core::programs::find_program;
+use argus_core::terminal;
 use projects::{Project, Resolved, Snapshot};
 use rollout::{feed, Trace};
 use serde_json::{json, Value};
@@ -145,6 +157,28 @@ pub struct Projects {
     resolved: Mutex<HashMap<String, (Instant, Resolved)>>,
     traces: Mutex<HashMap<String, TraceEntry>>,
     reviews: Mutex<Reviews>,
+    /// Worktrees that a commit, a push or a pull request is under way in.
+    taken: Mutex<HashSet<PathBuf>>,
+}
+
+/// The right to change a worktree, for one at a time.
+struct Taken<'a> {
+    all: &'a Mutex<HashSet<PathBuf>>,
+    dir: &'a Path,
+}
+
+impl<'a> Taken<'a> {
+    fn take(all: &'a Mutex<HashSet<PathBuf>>, dir: &'a Path) -> Option<Taken<'a>> {
+        let free = lock(all).insert(dir.to_path_buf());
+        // Made only when it is given out: dropping one gives the worktree back.
+        free.then(|| Taken { all, dir })
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        lock(self.all).remove(self.dir);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -163,6 +197,7 @@ enum Route {
     List,
     Detail(String),
     Commits(String),
+    Git(String),
     Review(String),
     Diff(String),
     Trace(String),
@@ -190,6 +225,7 @@ fn route(path: &str) -> Option<Route> {
     match tail {
         "" => Some(Route::Detail(id)),
         "commits" => Some(Route::Commits(id)),
+        "git" => Some(Route::Git(id)),
         "review" => Some(Route::Review(id)),
         "review/diff" => Some(Route::Diff(id)),
         _ => None,
@@ -205,6 +241,11 @@ impl Projects {
     /// GET endpoints.
     pub fn handles(path: &str) -> bool {
         route(path).is_some()
+    }
+
+    /// True when `path` also takes a `POST`, for [`Projects::act`].
+    pub fn acts(path: &str) -> bool {
+        matches!(route(path), Some(Route::Git(_)))
     }
 
     /// Answer `GET <path>?<query>`. An unknown project or session, or a
@@ -234,6 +275,13 @@ impl Projects {
                     .clamp(1, COMMITS_MAX);
                 self.commits(home, ctx, &id, limit)
             }
+            Route::Git(id) => {
+                let wt = q("worktree").ok_or_else(|| anyhow!("`worktree` is required"))?;
+                let ask = q("pr").is_some_and(|v| v != "0" && v != "false");
+                let (_, snap, dir) = self.worktree(home, ctx, &id, &wt)?;
+                let default = snap.project(&id).and_then(|p| p.default.as_ref());
+                Ok(actions::state(&dir, default, find_program("gh").as_deref(), ask))
+            }
             Route::Review(id) => {
                 let wt = q("worktree").ok_or_else(|| anyhow!("`worktree` is required"))?;
                 Ok(self.review(home, ctx, &id, &wt)?.json())
@@ -257,6 +305,47 @@ impl Projects {
                 Ok(self.all_sessions(home, ctx, limit.clamp(1, SESSIONS_MAX)))
             }
         }
+    }
+
+    /// Answer `POST projects/<id>/git`: commit, push or create a pull request in
+    /// the user's own repository, as they clicked it. `busy` says who works in a
+    /// worktree, of those that cannot be seen from here.
+    pub fn act(&self, ctx: &Context, call: &Call, busy: &dyn Fn(&Path) -> Option<String>) -> Result<Value> {
+        call.only_local()?;
+        let (Some(Route::Git(id)), Some(home)) = (route(call.path), ctx.codex_home) else {
+            bail!("no such project");
+        };
+        let step = Step::of(call.body)?;
+        let wt = call.body.get("worktree").and_then(Value::as_str);
+        let wt = wt.ok_or_else(|| anyhow!("`worktree` is required"))?;
+        let (sessions, snap, dir) = self.worktree(home, ctx, &id, wt)?;
+        let project = snap.project(&id).ok_or_else(|| anyhow!("no such project: {id}"))?;
+        let Some(_taken) = Taken::take(&self.taken, &dir) else {
+            bail!("the step before is not done yet in this worktree, wait for it");
+        };
+        let now = now_ms();
+        let chat = sessions.iter().any(|s| {
+            let at = project.worktree_of(&s.summary.cwd);
+            s.client() == "argus" && s.at_work(now) && at.is_some_and(|w| Path::new(&w.entry.path) == dir)
+        });
+        if let Some(who) = chat.then(|| "a chat".to_string()).or_else(|| busy(&dir)) {
+            bail!("{who} is at work in this worktree: wait until that is done, or stop it first");
+        }
+        let hands = Hands {
+            terminal: terminal::variables(),
+            gh: find_program("gh"),
+            limit: actions::LIMIT,
+        };
+        let done = step.run(&dir, project.default.as_ref(), &hands);
+        // Also after a failure: what the lists know may not be so any more, and
+        // what was missing may be there when the user tries again.
+        *lock(&self.snapshot) = None;
+        lock(&self.reviews).clear();
+        if done.is_err() {
+            terminal::forget();
+        }
+        let done = done?;
+        Ok(json!({ "ok": true, "text": done.text, "url": done.url }))
     }
 
     /// Every project whose folder exists.
@@ -504,22 +593,43 @@ impl Projects {
         Ok(json!({ "head": head, "commits": commits, "wip": wip }))
     }
 
+    /// The worktree `path` of project `id`, as git names it.
+    fn worktree(
+        &self,
+        home: &Path,
+        ctx: &Context,
+        id: &str,
+        path: &str,
+    ) -> Result<(Vec<Session>, Arc<Snapshot>, PathBuf)> {
+        let sessions = self.sessions(home);
+        // One that a chat or the Board has just made is not in a list from before.
+        for ttl in [SNAPSHOT_TTL, Duration::ZERO] {
+            let snap = self.snapshot(home, ctx, &sessions, ttl);
+            let project = snap.project(id).ok_or_else(|| anyhow!("no such project: {id}"))?;
+            if let Some(found) = project.worktree(path).filter(|w| !w.missing) {
+                let dir = PathBuf::from(&found.entry.path);
+                return Ok((sessions, snap, dir));
+            }
+            // Git says why it takes a folder for no repository: that may belong
+            // to somebody else.
+            if project.key_kind == "folder" && canonical_root(Path::new(path)) == Path::new(&project.root) {
+                git::run(Path::new(path), &["rev-parse", "--git-dir"])?;
+            }
+        }
+        bail!("`worktree` is not one of the project's worktrees")
+    }
+
     /// A prepared review of a worktree of project `id` (reused for 5 s).
     fn review(&self, home: &Path, ctx: &Context, id: &str, worktree: &str) -> Result<Arc<review::Review>> {
-        let (_, snap) = self.project(home, ctx, id)?;
-        let p = snap.project(id).ok_or_else(|| anyhow!("no such project: {id}"))?;
-        let wt = p
-            .worktree(worktree)
-            .filter(|w| !w.missing)
-            .ok_or_else(|| anyhow!("`worktree` is not one of the project's worktrees"))?;
-        let key = (id.to_string(), wt.entry.path.clone());
+        let (_, snap, dir) = self.worktree(home, ctx, id, worktree)?;
+        let key = (id.to_string(), dir.to_string_lossy().into_owned());
         if let Some((at, r)) = lock(&self.reviews).get(&key) {
             if at.elapsed() < REVIEW_TTL {
                 return Ok(r.clone());
             }
         }
-        let default_ref = p.default.as_ref().map(|(_, r)| r.as_str());
-        let r = Arc::new(review::prepare(Path::new(&wt.entry.path), default_ref)?);
+        let default = snap.project(id).and_then(|p| p.default.as_ref());
+        let r = Arc::new(review::prepare(&dir, default.map(|(_, r)| r.as_str()))?);
         let mut reviews = lock(&self.reviews);
         reviews.retain(|_, (at, _)| at.elapsed() < REVIEW_TTL);
         reviews.insert(key, (Instant::now(), r.clone()));
@@ -941,6 +1051,8 @@ mod tests {
         assert!(Projects::handles("projects/ab12/commits"));
         assert!(Projects::handles("projects/ab12/review"));
         assert!(Projects::handles("projects/ab12/review/diff"));
+        assert!(Projects::handles("projects/ab12/git") && Projects::acts("projects/ab12/git"));
+        assert!(!Projects::acts("projects/ab12/review") && !Projects::acts("projects"));
         assert!(Projects::handles("sessions/uuid/trace"));
         assert!(Projects::handles("live"));
         assert!(Projects::handles("sessions"));

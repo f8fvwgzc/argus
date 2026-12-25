@@ -35,7 +35,8 @@ pub(crate) struct Steps {
 }
 
 impl Steps {
-    /// Add the developer's words and the run that answers them.
+    /// Add the developer's words and the run that answers them. The note of a
+    /// run is not said again while it stays the same.
     pub(crate) fn begin(host: &dyn Host, task: &Task) -> Steps {
         let asked = task.talk.add(Item::new(Kind::User, &task.asked));
         let run = Open {
@@ -54,6 +55,10 @@ impl Steps {
         steps.change(host, steps.asked, |_| {});
         // Stored at its start too: the next daemon sees that this one ended in it.
         steps.change(host, steps.run.seq, |_| {});
+        if let Some(note) = task.note.as_deref().filter(|note| !task.talk.noted(note)) {
+            let seq = task.talk.add(Item::new(Kind::Note, note));
+            steps.change(host, seq, |_| {});
+        }
         steps
     }
 

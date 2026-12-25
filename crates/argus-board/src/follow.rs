@@ -3,15 +3,16 @@
 
 use crate::cli::{dialect, Dialect, Start};
 use crate::events::{each_line, Event};
-use crate::git::tail;
 use crate::job::{Job, Outcome, Task};
 use crate::model::{Mode, Told};
-use crate::process::{has_exited, Ending, Patience};
 use crate::run::{Slot, Stopper};
 use crate::{Host, Shared};
 use anyhow::{Context as _, Result};
+use argus_core::family::{has_exited, Ending, Patience};
 use argus_core::process::{signal_group, Signal};
-use argus_providers::{sign_in_command, Heard, Tokens};
+use argus_core::terminal;
+use argus_projects::checkout::tail;
+use argus_providers::{sign_in_command, Heard, ProviderId, Tokens};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Child;
@@ -59,8 +60,12 @@ pub(crate) fn start(
     told: Told,
 ) -> Result<()> {
     let name = start.pick.provider.name();
-    let (mut child, sender, messages) = slot.launch(|| {
-        let child = start.command().spawn();
+    // Codex may take a company's key from one of them. Claude Code's sign-in could
+    // be another one there. Before the launch, as the shell can take seconds.
+    let codex = start.pick.provider == ProviderId::Codex;
+    let terminal = codex.then(terminal::variables).flatten();
+    let (mut child, sender, messages) = slot.launch(&task.dir, || {
+        let child = start.command(terminal.as_ref()).spawn();
         let child = child.with_context(|| format!("{name} could not be started"))?;
         let (sender, messages) = channel();
         Ok(((child, sender.clone(), messages), Stopper::Process(sender)))
@@ -91,8 +96,9 @@ fn read(job: &Job, start: &Start, stdout: impl BufRead, told: Told) -> Report {
     let dialect = dialect(start.pick.provider);
     let mut report = Report::default();
     let mut told = Some(told);
-    // What the thread had used when this run began.
+    // What the thread had used when this run began, and what it has used by now.
     let mut before: Option<Tokens> = None;
+    let mut used: Option<Tokens> = None;
     each_line(stdout, |line| {
         let line = start.redact(&String::from_utf8_lossy(line));
         let Ok(line) = serde_json::from_str::<Value>(&line) else {
@@ -125,7 +131,11 @@ fn read(job: &Job, start: &Start, stdout: impl BufRead, told: Told) -> Report {
                 Event::Output { id, text, ok } => {
                     job.with_steps(|steps, host| steps.output(host, &id, &text, None, ok));
                 }
-                Event::Used(tokens) if dialect.counts_thread => {
+                Event::Used(mut tokens) if dialect.counts_thread => {
+                    // Codex 0.180 goes on by itself where the model set a goal. Only the first
+                    // turn of a run has all of the thread, each one after it has its own part.
+                    tokens.add(used.unwrap_or_default());
+                    used = Some(tokens);
                     report.tokens = before.map(|before| since(before, tokens));
                     job.change_thread("the tokens", |thread| thread.used = Some(tokens));
                 }
@@ -250,6 +260,10 @@ fn failure(job: &Job, start: &Start, code: Option<i32>, report: &Report, stderr:
             "the {name} thread of this issue is gone, run again to start a new one"
         ));
     }
+    if terminal::is_missing(&error) {
+        // The user may set it before the next run.
+        terminal::forget();
+    }
     if needs_sign_in(dialect, &error) {
         return Some(match start.cli.key {
             Some(_) => {
@@ -315,13 +329,16 @@ fn keep_tail(pipe: Option<impl Read + Send + 'static>) -> Receiver<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use argus_providers::ProviderId;
 
     #[test]
     fn the_best_explanation_of_a_failure_wins() {
         let says = |code, report: &Report, stderr| error_of("Codex", Mode::Work, code, report, stderr);
         let none = Report::default();
         assert_eq!(says(Some(2), &none, "\nbad flag\n").unwrap(), "bad flag");
+        assert_eq!(
+            says(Some(2), &none, "bad flag\nWarning: old flag\n").unwrap(),
+            "bad flag"
+        );
         assert_eq!(says(Some(2), &none, "").unwrap(), "Codex ended with exit code 2");
         assert_eq!(says(Some(0), &none, "").unwrap(), "Codex ended without an answer");
         let retried = Report {

@@ -1,0 +1,61 @@
+{
+ "worktree": "/Users/dev/src/payments-api",
+ "branch": "fix/retry",
+ "base": "32d332da761f0a1b2c3d4e5f60718293a4b5c6d7",
+ "base_ref": "origin/main",
+ "head": "5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8",
+ "snapshot": "9a8b7c6d5e4f30211203f4e5d6c7b8a990817263",
+ "dirty": 3,
+ "commits": [
+  {
+   "sha": "5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8",
+   "subject": "Count a retry only when the provider answered",
+   "at": 1797478800,
+   "agent": "codex"
+  },
+  {
+   "sha": "4a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7",
+   "subject": "Wait longer before each retry",
+   "at": 1797475200,
+   "agent": null
+  }
+ ],
+ "files": [
+  {
+   "path": "src/webhooks/retry.rs",
+   "old_path": null,
+   "status": "M",
+   "additions": 48,
+   "deletions": 12,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "src/webhooks/sender.rs",
+   "old_path": null,
+   "status": "M",
+   "additions": 9,
+   "deletions": 3,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "tests/retry.rs",
+   "old_path": null,
+   "status": "A",
+   "additions": 74,
+   "deletions": 0,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "README.md",
+   "old_path": null,
+   "status": "M",
+   "additions": 4,
+   "deletions": 1,
+   "generated": false,
+   "binary": false
+  }
+ ]
+}

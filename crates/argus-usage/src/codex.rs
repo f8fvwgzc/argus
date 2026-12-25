@@ -420,6 +420,8 @@ pub struct RolloutItem {
     /// An output's text: the string, or the text of each `input_text` part in
     /// order. Empty for calls.
     pub outputs: Vec<String>,
+    /// Compactions before it, as for [`ReqUsage::window`].
+    pub window: u32,
 }
 
 /// Codex's namespace for its own tools (codex-rs/protocol/src/tool_name.rs).
@@ -430,8 +432,10 @@ const DEFAULT_TOOL_NAMESPACE: &str = "functions";
 /// read line by line and invalid UTF-8 is replaced.
 pub fn rollout_items(path: &Path) -> Result<Vec<RolloutItem>> {
     let mut items = Vec::new();
+    let mut window = 0;
     for_each_line(path, |v| {
         if text(v, "type") != "response_item" {
+            window += u32::from(text(v, "type") == "compacted");
             return;
         }
         let p = &v["payload"];
@@ -439,6 +443,7 @@ pub fn rollout_items(path: &Path) -> Result<Vec<RolloutItem>> {
         let mut item = RolloutItem {
             kind: kind.to_string(),
             call_id: text(p, "call_id").to_string(),
+            window,
             ..RolloutItem::default()
         };
         match kind {
@@ -1708,6 +1713,12 @@ mod tests {
             "the rate-limit event is not a request"
         );
         assert!(rollout_items(&dir.path().join("missing.jsonl")).is_err());
+
+        assert!(items.iter().all(|i| i.window == 0));
+        let compacted = serde_json::json!({ "type": "compacted", "payload": { "message": "" } });
+        fs::write(&path, format!("{CALLS}\n{compacted}\n{CALLS}")).unwrap();
+        let windows: Vec<u32> = rollout_items(&path).unwrap().iter().map(|i| i.window).collect();
+        assert_eq!(windows, [[0; 12], [1; 12]].concat());
     }
 
     #[test]

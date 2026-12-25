@@ -74,10 +74,99 @@ pub enum RuleStatus {
     Blank,
 }
 
+/// The rules in words: the id, a name, and what the rule does to an output (`docs/PROXY.md`, "The
+/// rules for tool outputs").
+const NAMES: [(&str, &str, &str); 14] = [
+    (
+        "check",
+        "Tests and builds",
+        "A test, lint or build run becomes its failures and warnings, or one line when it passed.",
+    ),
+    (
+        "search_cap",
+        "Searches",
+        "A search with many matches keeps the lines that matter most, and names the files left out.",
+    ),
+    (
+        "repeat_pointer",
+        "Same output",
+        "The same output a second time becomes one line that points to the first.",
+    ),
+    (
+        "skeleton",
+        "File outlines",
+        "In a file read whole, functions the task is not about are cut to their first lines.",
+    ),
+    (
+        "inert",
+        "Repeated lines",
+        "A line that repeats is sent once with its count. Colour codes and spaces at the ends of lines go.",
+    ),
+    (
+        "path_fold",
+        "Lists of paths",
+        "A long list of paths is grouped by folder.",
+    ),
+    (
+        "json_minify",
+        "Spaces in JSON",
+        "JSON loses the spaces and line breaks between its values.",
+    ),
+    (
+        "line_clip",
+        "Long lines",
+        "A match in a very long line keeps the part around it.",
+    ),
+    (
+        "noise",
+        "Progress lines",
+        "The progress lines of an install, a download or a git command that went well are left out.",
+    ),
+    (
+        "lockfile",
+        "Lock files",
+        "A lock file read whole becomes its list of packages and versions.",
+    ),
+    (
+        "long_output",
+        "Long outputs",
+        "Of an output of more than 4,000 tokens that no other rule can read, the first and last lines stay, what \
+         failed and why, and lines unlike the others. The whole text is kept in a file that Codex can open.",
+    ),
+    (
+        "repeat_lines",
+        "Already above",
+        "Lines a command prints a second time, while the first copy is still in the request, become one line that \
+         names the place.",
+    ),
+    (
+        "rerun_delta",
+        "Repeated runs",
+        "Counts what it would save to send only what changed since the last run. Nothing is changed.",
+    ),
+    (
+        "read_delta",
+        "Repeated reads",
+        "Counts what it would save to send only what changed since the last read. Nothing is changed.",
+    ),
+];
+
+/// The name of a rule and what it does: its id and nothing for one this app does not know.
+fn in_words(id: &str) -> (&str, &'static str) {
+    match NAMES.iter().find(|(known, ..)| *known == id) {
+        Some((_, name, does)) => (name, does),
+        None => (id, ""),
+    }
+}
+
 /// One row of the rules table, formatted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuleLine {
     pub id: SharedString,
+    /// Its id where this app has no name for it (a rule of a newer daemon).
+    pub name: SharedString,
+    /// What it does, in a sentence; empty for a rule this app does not know.
+    pub does: &'static str,
     /// `kind` with its first `_` replaced by a space (`measure only`).
     pub kind: SharedString,
     /// The modes offered: `off/shadow/on`, or `off/shadow` for a `measure_only` rule.
@@ -115,8 +204,11 @@ pub fn rule_line(r: &RuleRow) -> RuleLine {
         _ => RuleStatus::Blank,
     };
     let when = |shown: bool, text: String| if shown { text.into() } else { SharedString::default() };
+    let (name, does) = in_words(&r.id);
     RuleLine {
         id: r.id.clone().into(),
+        name: name.to_string().into(),
+        does,
         kind: r.kind.replacen('_', " ", 1).into(),
         modes,
         selected,
@@ -135,6 +227,16 @@ pub fn rule_line(r: &RuleRow) -> RuleLine {
         recovered: rate(r.rate).into(),
         judged: when(st.judged != 0, format!("{} judged", n(st.judged))),
         status,
+    }
+}
+
+impl RuleLine {
+    /// Under the name: the id, which the documentation and the settings file use, and the kind.
+    fn under(&self) -> SharedString {
+        if self.name == self.id {
+            return self.kind.clone();
+        }
+        format!("{} · {}", self.id, self.kind).into()
     }
 }
 
@@ -438,15 +540,18 @@ impl TableDelegate for RuleTable {
             return div().into_any_element();
         };
         let cell = match col_ix {
-            0 => v_flex()
-                .w_full()
-                .child(cache::text_cell(
-                    ("rule-id", row_ix),
-                    row.id.clone(),
-                    Some(&theme::mono(cx)),
-                ))
-                .child(quiet_line(row.kind.clone(), &p))
-                .into_any_element(),
+            0 => {
+                let (name, under) = (row.name.clone(), row.under());
+                v_flex()
+                    .id(("rule-name", row_ix))
+                    .w_full()
+                    .tooltip(widgets::wide_tip(
+                        format!("{}\n{name}: {under}", row.does).trim_start().to_string(),
+                    ))
+                    .child(div().truncate().child(name))
+                    .child(quiet_line(under, &p))
+                    .into_any_element()
+            }
             1 => self.mode_control(row_ix, row, &p),
             2 => num_cell(row.outputs.clone()),
             3 => {
@@ -476,7 +581,7 @@ impl TableDelegate for RuleTable {
         let with =
             |value: &SharedString, under: &SharedString| format!("{value} {under}").trim_end().to_string().into();
         Some(match col_ix {
-            0 => with(&row.id, &row.kind),
+            0 => with(&row.name, &row.under()),
             1 => row.selected.unwrap_or_default().into(),
             2 => row.outputs.clone(),
             3 => with(&row.removed, &row.removed_of),
@@ -843,7 +948,7 @@ impl RulesView {
                             pending.done(seen);
                         }
                         window.push_notification(
-                            Notification::success(format!("{id} now runs {}.", mode_phrase(mode))),
+                            Notification::success(format!("\"{}\" now runs {}.", in_words(&id).0, mode_phrase(mode))),
                             cx,
                         );
                     }
@@ -871,10 +976,10 @@ impl RulesView {
             return;
         }
         let view = cx.weak_entity();
-        let title: SharedString = format!("Re-enable {id}?").into();
+        let title: SharedString = format!("Re-enable \"{}\"?", in_words(&id).0).into();
         let description: SharedString = format!(
-            "Argus moved {id} to shadow by itself: {reason}. Re-enabling removes the demotion, so new outputs \
-             get the rule's mode again, and its recovery rate is counted afresh from now."
+            "Argus moved it to shadow by itself: {reason}. Re-enabling removes the demotion, so new outputs get \
+             the rule's mode again, and its recovery rate is counted afresh from now."
         )
         .into();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -916,7 +1021,10 @@ impl RulesView {
                 this.enabling = None;
                 match result {
                     Ok(_) => window.push_notification(
-                        Notification::success(format!("{id} is re-enabled: new outputs get its mode again.")),
+                        Notification::success(format!(
+                            "\"{}\" is re-enabled: new outputs get its mode again.",
+                            in_words(&id).0
+                        )),
                         cx,
                     ),
                     Err(error) => {
@@ -943,11 +1051,12 @@ impl RulesView {
             .iter()
             .enumerate()
             .filter_map(|(ix, line)| match &line.status {
-                RuleStatus::Demoted(reason) => Some((ix, line.id.clone(), reason.clone())),
+                RuleStatus::Demoted(reason) => Some((ix, line, reason.clone())),
                 _ => None,
             });
         demoted
-            .map(|(ix, id, reason)| {
+            .map(|(ix, line, reason)| {
+                let id = line.id.clone();
                 let words = demoted_words(&reason);
                 let enabling = self.enabling.as_ref() == Some(&id);
                 h_flex()
@@ -956,7 +1065,7 @@ impl RulesView {
                     .gap(theme::MD)
                     .px(theme::LG)
                     .pb(theme::SM)
-                    .child(widgets::mono(id.clone(), cx).flex_none())
+                    .child(div().flex_none().child(line.name.clone()))
                     .child(div().min_w_0().text_color(p.warn).child(words))
                     .child(
                         Button::new(("rule-enable", ix))
@@ -1064,6 +1173,34 @@ pub(crate) mod tests {
     #[test]
     fn kind_replaces_only_the_first_underscore() {
         assert_eq!(rule_line(&rule("x", "a_b_c", "on")).kind, "a b_c");
+    }
+
+    #[test]
+    fn a_rule_has_a_name_and_keeps_its_id_in_sight() {
+        let line = rule_line(&rule("long_output", "lossy", "on"));
+        assert_eq!(
+            (line.name.as_ref(), line.under().as_ref()),
+            ("Long outputs", "long_output · lossy")
+        );
+        assert!(line.does.contains("more than 4,000 tokens") && line.does.contains("whole text"));
+        let line = rule_line(&rule("repeat_lines", "lossy", "on"));
+        assert_eq!(
+            (line.name.as_ref(), line.under().as_ref()),
+            ("Already above", "repeat_lines · lossy")
+        );
+        assert!(line.does.contains("a second time") && line.does.ends_with("one line that names the place."));
+        // Of a newer daemon.
+        let line = rule_line(&rule("next_rule", "measure_only", "on"));
+        assert_eq!(
+            (line.name.as_ref(), line.under().as_ref()),
+            ("next_rule", "measure only")
+        );
+        assert_eq!(line.does, "");
+        for (id, name, does) in NAMES {
+            assert!(does.ends_with('.'), "{id}: {does}");
+            // Whole in the column's smallest width, seen in a picture.
+            assert!(name.len() <= 16, "{id}: {name}");
+        }
     }
 
     #[test]

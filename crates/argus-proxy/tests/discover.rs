@@ -163,7 +163,7 @@ fn per_rule_totals_equal_the_shorteners_run_by_hand() {
     let (mut tokens, mut unrecognised) = (0u64, 0u64);
     for (cmd, text, status) in &units {
         tokens += count(text) as u64;
-        let fired = shadow_decide(cmd, text, *status);
+        let fired = shadow_decide(cmd, None, text, *status);
         if fired.is_empty() {
             unrecognised += count(text) as u64;
         }
@@ -209,6 +209,92 @@ fn per_rule_totals_equal_the_shorteners_run_by_hand() {
         (2, 4, 3)
     );
     assert_eq!(report.requests.median, 2.0);
+}
+
+/// What a script the proxy cannot read printed is cut as the proxy cuts it; what
+/// another tool answered stays whole.
+#[test]
+fn a_long_output_of_a_script_nobody_can_read_is_counted() {
+    let log: String = (1..=900)
+        .map(|n| format!("[{n}/900] Packing panel_{n}.bin from {} parts\n", n % 17 + 2))
+        .collect();
+    let part = |text: &str| json!({ "type": "input_text", "text": text });
+    let printed = |id: &str| json!({ "type": "custom_tool_call_output", "call_id": id, "output": [part("Script completed\nWall time 9.9 seconds\nOutput:\n"), part(&log)] });
+    let script =
+        |id: &str, input: &str| json!({ "type": "custom_tool_call", "name": "exec", "call_id": id, "input": input });
+    let home = tempfile::tempdir().unwrap();
+    let mut session = Rollout::new("00000000-0000-7000-8000-00000000000c");
+    session
+        .item(script("s1", "for (const name of ['clean', 'pack']) { const r = await tools.exec_command({cmd: `./plant ${name}`}); text(r.output); }"))
+        .item(printed("s1"))
+        .item(script("s2", "for (const id of [1, 2]) { text(await tools.mcp__plant__log({id})); }"))
+        .item(printed("s2"));
+    session.write(
+        home.path(),
+        "rollout-2026-11-10T12-00-00-00000000-0000-7000-8000-00000000000c.jsonl",
+    );
+    let report = replay(home.path(), 30).unwrap();
+    let tokens = count(&log) as u64;
+    assert_eq!((report.scripts.unread, report.output_tokens), (2, 2 * tokens));
+    assert_eq!(report.unrecognised_tokens, tokens);
+    let removed: Vec<(&str, bool)> = report
+        .by_rule
+        .iter()
+        .map(|(rule, removed)| (rule.as_str(), *removed > tokens / 2 && *removed < tokens))
+        .collect();
+    assert_eq!(removed, [("long_output", true)], "{:?}", report.by_rule);
+}
+
+#[test]
+fn lines_that_stand_further_up_in_the_session_are_counted() {
+    let file = |lines: usize| -> String {
+        (0..lines)
+            .map(|n| format!("    pub fn price_{n}(&self) -> Money {{ self.lines[{n}].price }}\n"))
+            .collect()
+    };
+    let part = |tool: &str| format!("for (const n of [125]) {{ const r = await {tool}; text(r.output); }}");
+    let read = part("tools.exec_command({cmd: `head -n ${n} order.rs`})");
+    let script = |rollout: &mut Rollout, id: &str, input: &str| {
+        rollout
+            .item(json!({ "type": "custom_tool_call", "name": "exec", "call_id": id, "input": input }))
+            .item(json!({ "type": "custom_tool_call_output", "call_id": id, "output": [
+                { "type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n" },
+                { "type": "input_text", "text": file(125) }
+            ] }));
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut session = Rollout::new("00000000-0000-7000-8000-00000000000c");
+    session.shell("c1", "cat order.rs", framed(0, &file(160)));
+    script(&mut session, "c2", &read);
+    let counted = |session: &Rollout| {
+        session.write(
+            home.path(),
+            "rollout-2026-11-10T10-00-00-00000000-0000-7000-8000-00000000000c.jsonl",
+        );
+        replay(home.path(), 30).unwrap()
+    };
+    let report = counted(&session);
+    let removed = report.by_rule["repeat_lines"];
+    let line = count(&file(125)) as u64 - removed;
+    assert!((30..100).contains(&line), "{line} tokens for the line");
+    let of_scripts = report.families.iter().find(|f| f.family == "(script)").unwrap();
+    assert_eq!(
+        (&of_scripts.by_rule, of_scripts.unrecognised_tokens),
+        (&report.by_rule, 0)
+    );
+
+    // The whole file once more is a pointer to the first, a server's answer stays, and
+    // so does what comes first after a compaction.
+    session.shell("c3", "cat order.rs", framed(0, &file(160)));
+    script(&mut session, "c4", &part("tools.mcp__docs__read({ n })"));
+    session.shell("c5", "ARGUS_RAW=1 head -n 125 order.rs", framed(0, &file(125)));
+    session
+        .lines
+        .push(json!({ "timestamp": "2026-11-10T10:00:03.000Z", "type": "compacted", "payload": { "message": "" } }));
+    script(&mut session, "c6", &read);
+    assert_eq!(counted(&session).by_rule["repeat_lines"], removed);
+    script(&mut session, "c7", &read);
+    assert!(counted(&session).by_rule["repeat_lines"] > removed);
 }
 
 #[test]

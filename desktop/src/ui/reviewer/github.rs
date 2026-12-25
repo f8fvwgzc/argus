@@ -2,8 +2,8 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::skeleton::Skeleton;
@@ -29,6 +29,7 @@ struct PostForm {
     draft: Remote<GithubDraft>,
     /// `None`: what the daemon suggests.
     event: Option<&'static str>,
+    cancel: FocusHandle,
 }
 
 /// Opens the dialog for a review of the pull request `target` ("#12").
@@ -42,6 +43,9 @@ pub fn open(
 ) {
     let client = state.read(cx).client();
     let (data, id) = (data.clone(), id.to_string());
+    let cancel = cx.focus_handle();
+    // Else the first choice has the focus, and Return would pick it unseen.
+    let first = cancel.clone();
     let form = cx.new(|cx| {
         let path = review_action_path(&id, "github");
         let mut form = PostForm {
@@ -50,6 +54,7 @@ pub fn open(
             target,
             draft: Remote::default(),
             event: None,
+            cancel,
         };
         load(&mut form, cx, client, path, |f| &mut f.draft, |_, _| {});
         form
@@ -61,6 +66,7 @@ pub fn open(
             .w(px(680.))
             .content(move |content, _, _| content.child(form.clone()))
     });
+    window.focus(&first, cx);
 }
 
 impl PostForm {
@@ -147,6 +153,7 @@ impl Render for PostForm {
                     .child(div().flex_1())
                     .child(
                         Button::new("github-cancel")
+                            .track_focus(&self.cancel)
                             .label("Cancel")
                             .small()
                             .rounded(theme::RADIUS_BUTTON)

@@ -6,9 +6,10 @@
 //! an empty cell.
 use std::path::Path;
 
-/// Tools of the multi-agent groups: version 2 (namespace `collaboration`) and
-/// version 1 (`multi_agent_v1`).
-const MULTI_AGENT_TOOLS: [&str; 9] = [
+/// Tools of the multi-agent groups: version 2 (namespace `collaboration`),
+/// version 1 (`multi_agent_v1`), and what version 3 has more, seen in Codex
+/// 0.180.0 (`stop_agent` and `post`).
+const MULTI_AGENT_TOOLS: [&str; 11] = [
     "spawn_agent",
     "wait_agent",
     "send_message",
@@ -18,6 +19,8 @@ const MULTI_AGENT_TOOLS: [&str; 9] = [
     "send_input",
     "resume_agent",
     "close_agent",
+    "stop_agent",
+    "post",
 ];
 
 /// A group needs this many of the tools above to count as sub-agent tools
@@ -157,6 +160,11 @@ mod tests {
         assert!(one.contains("[agents] enabled = false"), "{one}");
         // The namespace is configurable: the tools tell, not the name.
         assert!(config_hint("team", None, false, &tools, None).contains("[agents]"));
+        let third = names(&["spawn_agent", "wait_agent", "list_agents", "stop_agent", "post"]);
+        for tool in &third {
+            let one = config_hint("built-in", Some(tool), false, &third, None);
+            assert!(one.contains("[agents] enabled = false"), "{tool}: {one}");
+        }
         // A group with one tool of that name is not the sub-agent group.
         assert_eq!(
             config_hint("tools", None, false, &names(&["send_message", "exec_command"]), None),

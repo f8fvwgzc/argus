@@ -250,7 +250,15 @@ pub fn loading_rows(_p: &Palette) -> AnyElement {
 
 /// The two lines of a session.
 fn session_row(id: &'static str, row: &Row, selected: bool, p: &Palette) -> gpui::Stateful<gpui::Div> {
-    let mut meta = vec![client_icon(&row.client).size(px(15.)).flex_none().into_any_element()];
+    let client = client_name(&row.client);
+    let mut meta = vec![
+        div()
+            .id(SharedString::from(format!("session-client-{}", row.id)))
+            .flex_none()
+            .child(client_icon(&row.client).size(px(15.)))
+            .tooltip(move |window, cx| Tooltip::new(client).build(window, cx))
+            .into_any_element(),
+    ];
     if !row.badge.is_empty() {
         meta.push(parts::badge(row.badge.clone(), p));
     }
@@ -285,6 +293,18 @@ pub fn client_icon(client: &str) -> gpui_component::Icon {
         "cli" | "exec" => icons::terminal(),
         "ide" => icons::file(),
         _ => icons::message(),
+    }
+}
+
+/// The same in words.
+fn client_name(client: &str) -> &'static str {
+    match client {
+        "argus" => "Argus",
+        "desktop" => "Codex app",
+        "cli" => "Terminal",
+        "exec" => "codex exec",
+        "ide" => "Editor",
+        _ => "Codex",
     }
 }
 
@@ -342,6 +362,13 @@ mod tests {
         assert!(matches!(&lines[1], Item::Session(row) if row.id == "a" && row.badge == "shop"));
         let inside = items(&[&a], true, now);
         assert!(matches!(&inside[1], Item::Session(row) if row.badge == "main"));
+    }
+
+    #[test]
+    fn a_session_says_where_it_was_started() {
+        assert_eq!(client_name("argus"), "Argus");
+        assert_eq!(client_name("cli"), "Terminal");
+        assert_eq!(client_name("a new one"), "Codex");
     }
 
     #[test]

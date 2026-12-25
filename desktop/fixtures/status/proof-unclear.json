@@ -242,6 +242,37 @@
       "needed_per_request": null,
       "detect_percent": 10
     },
+    "focus_line": {
+      "verdict": "off",
+      "headline": "Off: the test is not running.",
+      "detail": "In the test a coin gives the line to half of the new conversations, and the two halves are compared.",
+      "treated": {
+        "families": 0,
+        "requests": 0,
+        "messages": 0,
+        "typical": {}
+      },
+      "control": {
+        "families": 0,
+        "requests": 0,
+        "messages": 0,
+        "typical": {}
+      },
+      "effects": [],
+      "effects_other_weights": [],
+      "left_out": {
+        "short": 0,
+        "mixed": 0,
+        "not_random": 0,
+        "no_count": 0,
+        "old": 0,
+        "no_partner": 0,
+        "no_partner_at_share": 0
+      },
+      "needed": null,
+      "needed_per_request": null,
+      "detect_percent": 10
+    },
     "working_map": {
       "verdict": "off",
       "headline": "Only measured, not sent: after a compaction Codex finds things again with about 12,161 tokens.",
@@ -256,6 +287,15 @@
       "map_tokens": 310.2,
       "named_share": 0.58,
       "trial": null
+    },
+    "thinking": {
+      "window_days": 30,
+      "tokens": 948000,
+      "output_tokens": 3160000,
+      "share_of_output": 0.3,
+      "share_of_cost": 0.047,
+      "per_message": 1322.2,
+      "text": "In the last 30 days Codex used 948,000 tokens to think in your conversations, about 1,322 for each message you typed. That is about 30% of what it wrote and about 5% of the cost (calculated, at the price of output). What it read is about 84% of the cost, because every request sends the whole conversation again. Whether Argus changes how much it thinks is not known yet: there are too few conversations with thinking to compare."
     },
     "calculated": {
       "window_days": 30,

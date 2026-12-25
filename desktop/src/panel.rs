@@ -1,7 +1,8 @@
 //! The menu-bar panel: a 360 px `WindowKind::PopUp` (a non-activating `NSPanel`) right under
 //! the status item, like JetBrains Toolbox. It shows the proxy pill with Start/Stop, the
-//! net tokens kept out of requests today, the most recent projects with state dots, "Open Argus",
-//! the update badge and a "…" menu with Quit. It closes when it loses focus.
+//! net tokens kept out of requests today, the chat that waits for an answer, the most recent
+//! projects with state dots, "Open Argus", the update badge and a "…" menu with Quit. It closes when
+//! it loses focus.
 //!
 //! Positioning: gpui places a window by its top-left corner relative to the top-left of the
 //! display given by `display_id` (`setFrameTopLeftPoint`), so the status item's frame is
@@ -18,15 +19,17 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::DropdownMenu as _;
-use gpui_component::{Disableable as _, Root, Sizable as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, Icon, Root, Sizable as _, h_flex, v_flex};
 
 use crate::api::models::SessionRow;
 use crate::app::{OpenArgus, OpenSettings, Quit};
 use crate::cli::DaemonAction;
 use crate::log::{debug, info};
 use crate::state::{AppState, Connection, SettingsPage};
-use crate::theme;
+use crate::theme::{self, Palette};
 use crate::tray::Anchor;
+use crate::ui::chats::data::ChatData;
+use crate::ui::chats::words;
 use crate::ui::icons;
 use crate::ui::projects::style;
 use crate::ui::widgets::{self, DotState};
@@ -37,8 +40,9 @@ pub const WIDTH: f32 = 360.;
 pub const HEIGHT: f32 = 380.;
 /// Gap between the menu bar and the panel.
 const GAP: f32 = 4.;
-/// Projects listed.
+/// Projects listed, and how many fit under a chat that waits.
 const TOP_PROJECTS: usize = 5;
+const PROJECTS_UNDER_A_CHAT: usize = 3;
 /// A toggle this soon after the panel closed itself is the click that closed it.
 const REOPEN_GUARD: Duration = Duration::from_millis(250);
 
@@ -146,6 +150,7 @@ fn open(anchor: Anchor, state: Entity<AppState>, cx: &mut App) {
             match result {
                 Ok(handle) => {
                     panel.window = Some(handle);
+                    crate::app::chats(cx).update(cx, |chats, cx| chats.follow(cx));
                     let _ = handle.update(cx, |_, window, _| window.activate_window());
                     info!(
                         "panel opened at x {:.0}, y {:.0} ({}x{}) on display {}",
@@ -166,14 +171,17 @@ fn open(anchor: Anchor, state: Entity<AppState>, cx: &mut App) {
 /// The panel's content.
 pub struct PanelView {
     state: Entity<AppState>,
+    chats: Entity<ChatData>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl PanelView {
     /// Entry point (same pattern as the sections, see `ui/mod.rs`).
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let chats = crate::app::chats(cx);
         let subscriptions = vec![
             cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe(&chats, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |_, _, cx| theme::sync(cx)),
             cx.observe_window_activation(window, |_, window, cx| {
                 if !window.is_window_active() {
@@ -189,6 +197,7 @@ impl PanelView {
         ];
         Self {
             state,
+            chats,
             _subscriptions: subscriptions,
         }
     }
@@ -289,7 +298,25 @@ impl PanelView {
             .into_any_element()
     }
 
-    fn projects(&self, cx: &Context<Self>) -> AnyElement {
+    /// The chat that waits for an answer; several of them share the row.
+    fn waiting(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let p = theme::palette(cx);
+        let (id, name, does) = words::waiting(self.chats.read(cx).open())?;
+        let state = self.state.clone();
+        let row = Row {
+            id: "panel-chat".into(),
+            icon: icons::messages(),
+            name,
+            note: does.into(),
+            dot: DotState::NeedsYou,
+        };
+        let row = row.build(&p, move |cx| {
+            state.update(cx, |s, cx| s.open_chat(id.clone(), None, cx))
+        });
+        Some(row.into_any_element())
+    }
+
+    fn projects(&self, top: usize, cx: &Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
         let state = self.state.read(cx);
         let mut list = v_flex().gap(px(1.));
@@ -302,41 +329,20 @@ impl PanelView {
             };
             list = list.child(div().text_size(theme::CAPTION).text_color(p.dim).child(note));
         }
-        for project in projects.into_iter().take(TOP_PROJECTS) {
+        for project in projects.into_iter().take(top) {
             let id: SharedString = project.id.clone().into();
-            let dot = state.project_dot(project);
-            let running = project.running;
-            let click_state = self.state.clone();
-            let click_id = id.clone();
-            list = list.child(
-                h_flex()
-                    .id(SharedString::from(format!("panel-project-{id}")))
-                    .gap(theme::ICON_GAP)
-                    .h(px(28.))
-                    .mx(-theme::SM)
-                    .px(theme::SM)
-                    .rounded(theme::RADIUS_ROW)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.hover))
-                    .on_click(move |_, _, cx| {
-                        click_state.update(cx, |s, cx| s.select_project(click_id.clone(), cx));
-                        crate::app::open_main_window(cx);
-                    })
-                    .child(icons::folder().size(px(14.)).flex_none().text_color(p.dim))
-                    .child(div().flex_1().min_w_0().truncate().child(project.name.clone()))
-                    .children((running > 0).then(|| {
-                        div()
-                            .text_size(theme::LABEL)
-                            .text_color(p.dim)
-                            .font_features(theme::tabular())
-                            .child(format!("{running} running"))
-                    }))
-                    .child(widgets::state_dot(
-                        SharedString::from(format!("panel-dot-{id}")),
-                        dot,
-                        &p,
-                    )),
-            );
+            let row = Row {
+                id: format!("panel-project-{id}").into(),
+                icon: icons::folder(),
+                name: project.name.clone().into(),
+                note: match project.running {
+                    0 => "".into(),
+                    running => format!("{running} running").into(),
+                },
+                dot: state.project_dot(project),
+            };
+            let state = self.state.clone();
+            list = list.child(row.build(&p, move |cx| state.update(cx, |s, cx| s.select_project(id.clone(), cx))));
         }
         v_flex()
             .gap(theme::XS)
@@ -401,12 +407,55 @@ impl PanelView {
     }
 }
 
+/// A row that opens its page in the main window.
+struct Row {
+    id: SharedString,
+    icon: Icon,
+    name: SharedString,
+    note: SharedString,
+    dot: DotState,
+}
+
+impl Row {
+    fn build(self, p: &Palette, select: impl Fn(&mut App) + 'static) -> impl IntoElement {
+        let (hover, dot_id) = (p.hover, SharedString::from(format!("{}-dot", self.id)));
+        h_flex()
+            .id(self.id)
+            .gap(theme::ICON_GAP)
+            .h(px(28.))
+            .mx(-theme::SM)
+            .px(theme::SM)
+            .rounded(theme::RADIUS_ROW)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .on_click(move |_, _, cx| {
+                select(cx);
+                crate::app::open_main_window(cx);
+            })
+            .child(self.icon.size(px(14.)).flex_none().text_color(p.dim))
+            .child(div().flex_1().min_w_0().truncate().child(self.name))
+            .children((!self.note.is_empty()).then(|| {
+                div()
+                    .text_size(theme::LABEL)
+                    .text_color(p.dim)
+                    .font_features(theme::tabular())
+                    .child(self.note)
+            }))
+            .child(widgets::state_dot(dot_id, self.dot, p))
+    }
+}
+
 impl Render for PanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let header = self.header(cx);
         let today = self.today(cx);
-        let projects = self.projects(cx);
+        let waiting = self.waiting(cx);
+        let top = match waiting {
+            Some(_) => PROJECTS_UNDER_A_CHAT,
+            None => TOP_PROJECTS,
+        };
+        let projects = self.projects(top, cx);
         let footer = self.footer(cx);
         v_flex()
             .size_full()
@@ -424,6 +473,7 @@ impl Render for PanelView {
                     .p(theme::LG)
                     .child(header)
                     .child(today)
+                    .children(waiting)
                     .child(projects),
             )
             .child(footer)

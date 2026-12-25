@@ -1,5 +1,7 @@
-//! The price table. Prices are never built in: they change, they differ per model
-//! and contract, and a stale built-in number would make every report quietly wrong.
+//! The price table. Amounts of money are never built in: they change, they differ per
+//! model and contract, and a stale built-in number would make every report quietly
+//! wrong. Built in is only how the prices of one model relate to each other
+//! ([`Weights::of_model`]), for figures that say they are calculated.
 
 use crate::codex::TokenUsage;
 use anyhow::{bail, Context, Result};
@@ -61,6 +63,54 @@ impl Prices {
             }
         }
         Ok(())
+    }
+}
+
+/// What a token costs, as a share of an uncached input token of the same model. Costs
+/// with it are in uncached input tokens, not in money.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Weights {
+    pub cached: f64,
+    /// Always 1: the unit.
+    pub uncached: f64,
+    /// Thinking included: it is billed as output.
+    pub output: f64,
+}
+
+/// OpenAI's public prices of December 2026 (the API's and those in Codex credits have the
+/// same ratios), by how the name of a model begins; the first that fits counts.
+const RATIOS: [(&str, Weights); 5] = [
+    ("gpt-6.", Weights::new(0.05, 5.0)),
+    ("gpt-6", Weights::new(0.1, 5.0)),
+    ("gpt-5.6", Weights::new(0.1, 6.0)),
+    ("gpt-5.5", Weights::new(0.1, 6.0)),
+    ("gpt-5.4", Weights::new(0.1, 6.0)),
+];
+
+impl Weights {
+    pub const fn new(cached: f64, output: f64) -> Weights {
+        Weights {
+            cached,
+            uncached: 1.0,
+            output,
+        }
+    }
+
+    /// The ratios of a model; those of GPT-5.3 and older for a name that is not known. The
+    /// higher price of a request with more than 272,000 input tokens is not in them.
+    pub fn of_model(model: &str) -> Weights {
+        // A gateway may put its own name in front: `openai/gpt-6.2-sol`.
+        let name = model.rsplit('/').next().unwrap_or(model);
+        RATIOS
+            .iter()
+            .find(|(start, _)| name.starts_with(start))
+            .map_or(Weights::new(0.1, 8.0), |(_, weights)| *weights)
+    }
+
+    /// The cost in uncached input tokens. `cached` is a part of `input`.
+    pub fn cost(&self, input: i64, cached: i64, output: i64) -> f64 {
+        let cached = cached.clamp(0, input.max(0));
+        self.cached * cached as f64 + self.uncached * (input - cached) as f64 + self.output * output as f64
     }
 }
 
@@ -207,5 +257,45 @@ mod tests {
             output_tokens: -7,
         };
         assert!((prices.cost(&odd) - 1.0).abs() < 1e-12, "{}", prices.cost(&odd));
+    }
+
+    #[test]
+    fn each_model_is_weighed_by_its_own_public_prices() {
+        // Dollars per million tokens: uncached input, cached input, output.
+        let listed = [
+            ("gpt-6.3-astra", 8.0, 0.4, 40.0),
+            ("gpt-6.2-sol", 2.0, 0.1, 10.0),
+            ("gpt-6.1-sol", 2.0, 0.1, 10.0),
+            ("gpt-6.1-terra", 1.0, 0.05, 5.0),
+            ("gpt-6-astra", 10.0, 1.0, 50.0),
+            ("gpt-6-sol", 2.0, 0.2, 10.0),
+            ("gpt-6-luna", 0.1, 0.01, 0.5),
+            ("gpt-5.6-sol", 5.0, 0.5, 30.0),
+            ("gpt-5.6-luna", 0.2, 0.02, 1.2),
+            ("gpt-5.5", 5.0, 0.5, 30.0),
+            ("gpt-5.4-mini", 0.75, 0.075, 4.5),
+            ("gpt-5.2", 1.75, 0.175, 14.0),
+        ];
+        for (model, input, cached, output) in listed {
+            let w = Weights::of_model(model);
+            assert!((w.cached - cached / input).abs() < 1e-9, "{model}: {w:?}");
+            assert!((w.output - output / input).abs() < 1e-9, "{model}: {w:?}");
+            assert_eq!(w.uncached, 1.0);
+        }
+        // Through a gateway, with a date behind, and names nobody knows.
+        for model in ["openai/gpt-6.2-sol", "gpt-6.2-sol-2026-11-12"] {
+            assert_eq!(Weights::of_model(model), Weights::new(0.05, 5.0), "{model}");
+        }
+        for model in ["", "codex-auto-review", "my-gpt-6.2-sol", "o4-mini"] {
+            assert_eq!(Weights::of_model(model), Weights::new(0.1, 8.0), "{model}");
+        }
+    }
+
+    #[test]
+    fn a_weighed_cost_never_counts_more_cached_tokens_than_there_was_input() {
+        let w = Weights::new(0.05, 5.0);
+        assert!((w.cost(1_000, 800, 10) - (40.0 + 200.0 + 50.0)).abs() < 1e-9);
+        assert!((w.cost(1_000, 5_000, 0) - 50.0).abs() < 1e-9);
+        assert_eq!(w.cost(0, 5_000, 0), 0.0);
     }
 }

@@ -31,13 +31,20 @@ argus-router = { path = "../argus-router" }
 argus-profile = { path = "../argus-profile" }
 # The desktop app's Projects API: Codex sessions, worktrees, branches, traces (read-only).
 argus-projects = { path = "../argus-projects" }
-# Its issue board and its Reviewer agent.
+# Its issue board, its chats with Codex and its Reviewer agent.
 argus-board = { path = "../argus-board" }
+argus-chat = { path = "../argus-chat" }
 argus-agent = { path = "../argus-agent" }
 regex = "1.13.1"
 # Reads Codex's config.toml (read-only) to tell which configuration entry a tool comes from.
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
-argus-providers = { version = "0.4.1", path = "../argus-providers" }
+argus-providers = { version = "0.5.0", path = "../argus-providers" }
+# Names the file that keeps a whole output after its content.
+blake3.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Whose folder the kept outputs are in, and that no link is followed there.
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.27.0"

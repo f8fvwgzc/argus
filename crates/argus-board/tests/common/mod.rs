@@ -83,6 +83,10 @@ pub struct TestHost {
     /// The folders whose index was to be started.
     pub prepared: Mutex<Vec<PathBuf>>,
     pub codex_starts_graph_tools: AtomicBool,
+    /// The settings a Codex is started with, and why its requests go elsewhere.
+    pub codex_options: Mutex<Vec<(String, Value)>>,
+    pub codex_model_reviews: AtomicBool,
+    pub codex_elsewhere: Mutex<Option<String>>,
     pub api: Mutex<Arc<Api>>,
     pub asked: Mutex<Vec<ApiAsk>>,
     clock: AtomicI64,
@@ -112,6 +116,10 @@ impl Host for TestHost {
         self.codex.lock().unwrap().clone()
     }
 
+    fn codex_home(&self) -> PathBuf {
+        self.dir.join("codex-home")
+    }
+
     fn providers(&self) -> &Providers {
         &self.providers
     }
@@ -135,6 +143,18 @@ impl Host for TestHost {
 
     fn codex_starts_graph_tools(&self) -> bool {
         self.codex_starts_graph_tools.load(Ordering::SeqCst)
+    }
+
+    fn codex_options(&self) -> Vec<(String, Value)> {
+        self.codex_options.lock().unwrap().clone()
+    }
+
+    fn codex_model_reviews(&self) -> bool {
+        self.codex_model_reviews.load(Ordering::SeqCst)
+    }
+
+    fn codex_elsewhere(&self) -> Option<String> {
+        self.codex_elsewhere.lock().unwrap().clone()
     }
 
     fn mcp_url(&self) -> Option<String> {
@@ -246,6 +266,9 @@ impl Bench {
             indexing: AtomicBool::default(),
             prepared: Mutex::default(),
             codex_starts_graph_tools: AtomicBool::default(),
+            codex_options: Mutex::default(),
+            codex_model_reviews: AtomicBool::default(),
+            codex_elsewhere: Mutex::default(),
             api: Mutex::new(Arc::new(|_, _| bail!("no API in this test"))),
             asked: Mutex::default(),
             dir,

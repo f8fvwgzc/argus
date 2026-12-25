@@ -1,0 +1,116 @@
+{
+ "now": 1797480000,
+ "rev": 5,
+ "epoch": "e1",
+ "older": false,
+ "questions": [
+  {
+   "id": "q-choice",
+   "title": "Codex has 2 questions",
+   "command": "",
+   "cwd": "",
+   "reason": "",
+   "files": [],
+   "diff": "",
+   "choices": [
+    {
+     "id": "decline",
+     "label": "Go on without an answer"
+    }
+   ],
+   "fields": [
+    {
+     "id": "engine",
+     "header": "Search",
+     "question": "Which search should the site use?",
+     "other": true,
+     "secret": false,
+     "options": [
+      {
+       "label": "Pagefind",
+       "description": "Builds the index with the site. No server, about 60 KB in the browser."
+      },
+      {
+       "label": "Algolia",
+       "description": "Better results, but a service with an account and a key."
+      }
+     ]
+    },
+    {
+     "id": "scope",
+     "header": "Pages",
+     "question": "What should it find?",
+     "other": false,
+     "secret": false,
+     "options": [
+      {
+       "label": "Only the guide",
+       "description": ""
+      },
+      {
+       "label": "Guide and API reference",
+       "description": ""
+      }
+     ]
+    }
+   ],
+   "url": "",
+   "at": 1797479960000,
+   "kind": "choice"
+  }
+ ],
+ "plan": [],
+ "items": [
+  {
+   "seq": 1,
+   "rev": 1,
+   "at": 1797479802000,
+   "kind": "user",
+   "text": "The docs need a search. Nothing heavy.",
+   "running": false
+  },
+  {
+   "seq": 2,
+   "rev": 2,
+   "at": 1797479804000,
+   "kind": "reasoning",
+   "text": "I look at what is there first.",
+   "running": false,
+   "ms": 2100
+  },
+  {
+   "seq": 3,
+   "rev": 3,
+   "at": 1797479806000,
+   "kind": "tool",
+   "text": "",
+   "running": false,
+   "tool": "search_code",
+   "args": "search",
+   "output": "docusaurus.config.js:14",
+   "ms": 60,
+   "ok": true
+  },
+  {
+   "seq": 4,
+   "rev": 4,
+   "at": 1797479808000,
+   "kind": "tool",
+   "text": "",
+   "running": false,
+   "tool": "read_file",
+   "args": "docusaurus.config.js",
+   "output": "",
+   "ms": 10,
+   "ok": true
+  },
+  {
+   "seq": 5,
+   "rev": 5,
+   "at": 1797479810000,
+   "kind": "assistant",
+   "text": "The site has 214 pages and no search yet. There are two good ways to add one.",
+   "running": false
+  }
+ ]
+}

@@ -1,8 +1,9 @@
-//! The notes Argus adds to a conversation besides its packs: the line that
-//! asks to read several things in one step, the working map that stands right
-//! behind the summary of a compaction, and what stands behind a tool output
-//! (see [`behind`]). And the windows: what the model looks for again in the
-//! requests after a compaction, with a map and without.
+//! The notes Argus adds to a conversation besides its packs: the lines behind
+//! its first message (to read several things in one step, to leave alone what is
+//! settled), the working map that stands right behind the summary of a
+//! compaction, and what stands behind a tool output (see [`behind`]). And the
+//! windows: what the model looks for again in the requests after a compaction,
+//! with a map and without.
 //!
 //! The rules are those of packs. A note is decided once, in the request that
 //! brings the item it stands behind (its anchor), and only there: the
@@ -17,9 +18,10 @@ use crate::command::{
     basename, patched_in, path_words, plain_stages, script_strings, statements, Purpose, ScriptPlan, CHECK_TOOLS,
     LAUNCHERS,
 };
-use crate::responses::Ran;
+use crate::responses::{Ran, Usage};
 use crate::session::{without_context_tags, Graph, Options};
 use argus_core::names::Marker;
+use argus_core::schema::Schema;
 use argus_core::{content_hash, file_id, kind, NodeLabel, NodeRec};
 use argus_retrieve::budget::count;
 use regex::Regex;
@@ -27,12 +29,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 pub mod behind;
 pub mod beside;
+pub mod made;
+
+use behind::{has_word, telling, Edit};
+use made::{name_of, Changed};
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -84,8 +91,17 @@ pub(crate) fn coin(test: &str, key: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// The line that asks to read several things in one step
+// The lines behind the first message
 // ---------------------------------------------------------------------------
+
+/// The lines a conversation gets, or was told already.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Lines {
+    /// [`batch_line`].
+    pub batch: bool,
+    /// [`FOCUS_LINE`].
+    pub focus: bool,
+}
 
 /// How every batch line of this file opens.
 const BATCH_START: &str = "Read several things in one step:";
@@ -93,8 +109,9 @@ const BATCH_START: &str = "Read several things in one step:";
 /// below share: a conversation that has either needs no other.
 const BATCH_MARK: &str = "into one exec script";
 
-/// The line, for an agent that runs its commands from code-mode scripts
-/// (`exec`) and for one that makes a tool call per command.
+/// The line that asks to read several things in one step, for an agent that runs
+/// its commands from code-mode scripts (`exec`) and for one that makes a tool
+/// call per command.
 pub fn batch_line(exec: bool) -> &'static str {
     if exec {
         "Read several things in one step: put related read-only commands (several file ranges, or a search and the reads it points to) into one exec script, with one `tools.exec_command` call per command and one `text(result.output)` per result. Read only what the next step needs."
@@ -102,6 +119,15 @@ pub fn batch_line(exec: bool) -> &'static str {
         "Read several things in one step: make independent read-only calls (several file ranges, or several searches) in parallel in one response. Read only what the next step needs."
     }
 }
+
+/// How the focus line opens: instructions that have it need no other.
+const FOCUS_START: &str = "Go by what the tools have shown:";
+
+/// The line against thinking about what is settled already. It asks for no less
+/// care: what has changed is checked again, and a new fact opens a question
+/// again. It does not ask to look for less either: who looks too little builds
+/// what is there already.
+pub const FOCUS_LINE: &str = "Go by what the tools have shown: once the place to change is known, change it, and leave a settled question settled unless something new speaks against it. Check again only what has changed since.";
 
 /// The text of a message item, of any role.
 fn message_says(item: &Value, says: impl Fn(&str) -> bool) -> bool {
@@ -122,20 +148,31 @@ fn is_batch_line(text: &str) -> bool {
     text.contains(BATCH_MARK) || text.contains(BATCH_START)
 }
 
-/// True when the instructions or a message in front of the first one the
-/// person typed (AGENTS.md) ask for it already: such a conversation says
-/// nothing about the line, in either arm.
-pub(crate) fn asks_to_batch(body: &Value, first_typed: usize) -> bool {
-    body.get("instructions")
-        .and_then(Value::as_str)
-        .is_some_and(is_batch_line)
-        || body
-            .get("input")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .take(first_typed)
-            .any(|item| message_says(item, is_batch_line))
+fn is_focus_line(text: &str) -> bool {
+    text.contains(FOCUS_START)
+}
+
+fn instructions(body: &Value) -> Option<&str> {
+    body.get("instructions").and_then(Value::as_str)
+}
+
+/// The lines that the instructions or a message in front of the first one the
+/// person typed (AGENTS.md) have already: such a conversation says nothing
+/// about them, in either arm.
+pub(crate) fn told_by_the_user(body: &Value, first_typed: usize) -> Lines {
+    let input = body.get("input").and_then(Value::as_array);
+    let says = |is_line: fn(&str) -> bool| {
+        instructions(body).is_some_and(is_line)
+            || input
+                .into_iter()
+                .flatten()
+                .take(first_typed)
+                .any(|item| message_says(item, is_line))
+    };
+    Lines {
+        batch: says(is_batch_line),
+        focus: says(is_focus_line),
+    }
 }
 
 /// True when the request has the code-mode tool: a custom tool named `exec`,
@@ -183,6 +220,10 @@ pub struct StoredNote {
     /// other notes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub about: Vec<String>,
+    /// For the place behind a summary: the files the conversation had changed
+    /// by then, the newest first. The later maps name them too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<Changed>,
 }
 
 impl StoredNote {
@@ -229,6 +270,9 @@ pub struct Window {
     pub input: i64,
     pub cached: i64,
     pub output: i64,
+    /// The part of the output that was thinking. `None` in a window of an
+    /// older version, which did not count it.
+    pub reasoning: Option<i64>,
     /// Nothing more is counted in it: it is [`WINDOW_REQUESTS`] long, or the
     /// next compaction came, after however few requests. One that a restart
     /// cut short is closed by the next compaction as well.
@@ -314,10 +358,14 @@ pub(crate) struct Memory {
     met: bool,
     /// Hashes of the summaries seen so far.
     summaries: HashSet<u64>,
-    /// The calls of the last request since its last summary, and the folder
-    /// the agent worked in.
+    /// The calls of the last request since its last summary, what they handed
+    /// to the patch tool, and the folder the agent worked in.
     steps: Arc<Vec<Step>>,
+    patches: Arc<HashMap<String, Edit>>,
     cwd: Option<String>,
+    /// The last summary, and the files changed before it.
+    last_summary: Option<u64>,
+    changed: Arc<Vec<Changed>>,
     pub windows: Vec<Window>,
     open: Option<Open>,
     serials: u64,
@@ -326,11 +374,12 @@ pub(crate) struct Memory {
 
 impl Memory {
     /// Add a response's usage to the window its request belonged to.
-    pub(crate) fn charge(&mut self, window: u64, input: i64, cached: i64, output: i64) {
+    pub(crate) fn charge(&mut self, window: u64, usage: &Usage) {
         if let Some(w) = self.windows.iter_mut().find(|w| w.serial == window) {
-            w.input += input;
-            w.cached += cached;
-            w.output += output;
+            w.input += usage.input_tokens;
+            w.cached += usage.cached_input_tokens;
+            w.output += usage.output_tokens;
+            *w.reasoning.get_or_insert(0) += usage.reasoning_tokens;
         }
     }
 
@@ -361,10 +410,11 @@ pub(crate) struct Request {
     /// Hash of every summary of the request.
     summaries: Vec<u64>,
     exec: bool,
-    /// The instructions ask to batch already.
-    told: bool,
+    /// The lines the instructions have already.
+    told: Lines,
     cwd: Option<String>,
     pub steps: Vec<Step>,
+    patches: HashMap<String, Edit>,
     pub outputs: Vec<NewOutput>,
     /// Of the calls whose outputs are new, those that may have changed files.
     pub edits: Vec<behind::Edit>,
@@ -376,6 +426,8 @@ pub(crate) struct Request {
     /// The map that was decided in this request, and the work it is about.
     map: Option<Decided>,
     work: Option<Work>,
+    /// The files changed before the last summary, as its note has them.
+    changed: Option<Vec<Changed>>,
 }
 
 /// What became of a compaction's map.
@@ -405,6 +457,13 @@ impl Request {
             .map(|(at, _)| *at);
         let first_typed = first_typed.filter(|_| opts.first_request && !memory.met && opts.asked == Asked::Work);
         let anchored = new_summary.is_some() || first_typed.is_some();
+        let instructions = instructions(body).filter(|_| anchored);
+        let patches = match body.get("input").and_then(Value::as_array) {
+            Some(items) if opts.working_map != Trial::Off => {
+                made::patches(&items[summaries.last().map_or(0, |(at, _)| at + 1)..])
+            }
+            _ => HashMap::new(),
+        };
         Request {
             asked: opts.asked,
             met: memory.met,
@@ -412,13 +471,12 @@ impl Request {
             new_summary,
             summaries: summaries.iter().map(|(_, hash)| *hash).collect(),
             exec: anchored && opts.batch_line && has_exec(body),
-            told: anchored
-                && opts.batch_line
-                && body
-                    .get("instructions")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_batch_line),
+            told: Lines {
+                batch: opts.batch_line && instructions.is_some_and(is_batch_line),
+                focus: opts.focus_line && instructions.is_some_and(is_focus_line),
+            },
             cwd,
+            patches,
             ..Request::default()
         }
     }
@@ -440,6 +498,13 @@ impl Request {
         self.new_summary = self.new_summary.filter(|new| *new != at);
     }
 
+    /// The note of the request that stands last behind a summary.
+    pub(crate) fn has_note(&mut self, note: &StoredNote) {
+        if !note.changed.is_empty() {
+            self.changed = Some(note.changed.clone());
+        }
+    }
+
     /// The note behind the anchor `at` (its key is `key`), seen for the first
     /// time: its text, "" for none, or `None` when nothing was to decide.
     /// `earlier`: the items before it as they go out, the anchor included.
@@ -455,22 +520,38 @@ impl Request {
             return self.look_behind(true, around);
         }
         let may_send = opts.inject_context && !opts.holdout;
-        let line = (opts.batch_line
-            && may_send
-            && !self.told
-            && !earlier.iter().any(|item| message_says(item, is_batch_line)))
-        .then(|| batch_line(self.exec));
+        let said = |is_line: fn(&str) -> bool| earlier.iter().any(|item| message_says(item, is_line));
+        let lines = Lines {
+            batch: opts.batch_line && may_send && !self.told.batch && !said(is_batch_line),
+            focus: opts.focus_line && may_send && !self.told.focus && !said(is_focus_line),
+        };
+        let text: Vec<&str> = [
+            lines.batch.then(|| batch_line(self.exec)),
+            lines.focus.then_some(FOCUS_LINE),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let line = (!text.is_empty()).then(|| text.join("\n"));
+        let line = line.as_deref();
+        // Codex shows the model the summary of a compaction as the last thing
+        // there is: a message of the user behind it would look typed.
+        let role = if self.new_summary == Some(at) { "developer" } else { "" };
         if self.new_summary != Some(at) || opts.working_map == Trial::Off {
             return line.map(|line| Note {
                 text: framed(marker, None, Some(line)),
-                line: true,
+                role,
+                lines,
                 ..Note::default()
             });
         }
         let room = MAP_TOKENS.saturating_sub(line.map_or(0, count));
         let until = Instant::now() + opts.map_time;
         let work = work_before(memory, graph, until);
-        let map = graph.and_then(|g| build_map(g, &work, room, marker, until));
+        let entries = graph.map_or_else(Vec::new, |g| entries_of(g, &work.files, opts, until));
+        let checks = graph.and_then(|g| check_line(&work.checks, g.root));
+        let map = build_map(&entries, checks, room, marker);
+        let changed = changed_so_far(&work, &entries);
         self.work = Some(work);
         // Two conversations that open alike and compact alike (a copy, a task
         // started again) have the same key: the family tells them apart.
@@ -491,8 +572,10 @@ impl Request {
         });
         Some(Note {
             text,
+            role,
             map: built.then_some(sent),
-            line: line.is_some(),
+            lines,
+            changed,
             ..Note::default()
         })
     }
@@ -511,8 +594,16 @@ impl Request {
         // the work: neither what was done nor which summaries it had.
         if self.asked != Asked::Background {
             memory.met = true;
+            let last_summary = self.summaries.last().copied();
+            if let Some(changed) = self.changed {
+                memory.changed = Arc::new(changed);
+            } else if memory.last_summary != last_summary {
+                memory.changed = Arc::default();
+            }
+            memory.last_summary = last_summary;
             memory.summaries.extend(&self.summaries);
             memory.steps = Arc::new(self.steps);
+            memory.patches = Arc::new(self.patches);
             memory.cwd = self.cwd.or(memory.cwd.take());
         }
         if let Some(behind) = self.behind {
@@ -540,6 +631,7 @@ impl Request {
             sent: map.is_some_and(|m| m.sent),
             map_tokens: map.map_or(0, |m| m.tokens as u64),
             map_files: map.map_or(0, |m| m.files.len() as u64),
+            reasoning: Some(0),
             serial: memory.serials,
             ..Window::default()
         });
@@ -606,11 +698,16 @@ pub(crate) struct Around<'a> {
 pub(crate) struct Note {
     /// "" when nothing is added.
     pub text: String,
+    /// As [`StoredNote::role`] has it.
+    pub role: &'static str,
     /// A map was built: whether it is in the text.
     pub map: Option<bool>,
-    pub line: bool,
+    /// The lines in it.
+    pub lines: Lines,
     /// What it is about, for one behind a tool output.
     pub about: Vec<String>,
+    /// As [`StoredNote::changed`].
+    pub changed: Vec<Changed>,
 }
 
 // ---------------------------------------------------------------------------
@@ -688,11 +785,27 @@ impl Places {
 #[derive(Debug, Clone, Default)]
 struct Worked {
     path: String,
+    /// Changed since the last summary, and the lines each patch added to it.
     changed: bool,
-    /// The last call that touched it: higher is newer.
+    added: Vec<HashSet<String>>,
+    /// Changed before that summary: its place in [`StoredNote::changed`], and
+    /// what was made or changed there.
+    before: Option<usize>,
+    names: Vec<String>,
+    /// The calls that touched it, and the last of them: higher is newer.
+    calls: usize,
     last: usize,
     /// The line ranges that were read, newest first.
     ranges: Vec<(i64, i64)>,
+    /// The call counted last.
+    counted: Option<usize>,
+}
+
+impl Worked {
+    /// Changed at any time of the conversation.
+    fn is_changed(&self) -> bool {
+        self.changed || self.before.is_some()
+    }
 }
 
 /// What a list of calls worked on.
@@ -703,6 +816,8 @@ struct Work {
     files: Vec<Worked>,
     /// Path -> its place in `files`.
     index: HashMap<String, usize>,
+    /// Files the conversation changed in another folder.
+    others: Vec<Changed>,
     /// Check commands, newest first, with the folder they ran in.
     checks: Vec<(String, PathBuf)>,
     /// Words looked at so far (see [`MAX_WORDS`]).
@@ -723,7 +838,22 @@ impl Work {
             });
             files.len() - 1
         });
-        self.files.get_mut(i)
+        let file = self.files.get_mut(i)?;
+        if file.counted.replace(now) != Some(now) {
+            file.calls += 1;
+        }
+        Some(file)
+    }
+
+    /// The lines that the patch `edit`, run in `dir`, added to files it changed.
+    fn wrote(&mut self, places: &mut Places, dir: &Path, edit: &Edit) {
+        for (path, lines) in edit.added() {
+            let file = places.file(dir, &path).and_then(|path| self.index.get(&path));
+            if let Some(file) = file.and_then(|i| self.files.get_mut(*i)) {
+                let lines = lines.into_iter().filter_map(telling);
+                file.added.push(lines.map(str::to_string).collect());
+            }
+        }
     }
 
     fn change(&mut self, places: &mut Places, dir: &Path, paths: &[String], now: usize) {
@@ -744,8 +874,14 @@ impl Work {
     /// commands: Codex likes to loop over a list of them. A check in such a
     /// list is left out, as nothing says that it ran.
     fn script(&mut self, places: &mut Places, home: &Path, text: &str, now: usize) {
-        let strings = script_strings(text, MAX_SCRIPT_STRINGS);
-        for command in strings.iter().rev().filter(|s| !s.contains(PATCH)) {
+        let strings = script_strings(text, MAX_SCRIPT_STRINGS).into_iter();
+        let (patches, commands): (Vec<String>, Vec<String>) = strings.partition(|s| s.contains(PATCH));
+        // One in a string that is put together is taken as the script has it.
+        let raw = patches.is_empty().then_some(text);
+        for patch in patches.iter().map(String::as_str).chain(raw) {
+            self.wrote(places, home, &Edit::new(patch, None));
+        }
+        for command in commands.iter().rev() {
             for s in statements(command).into_iter().flatten().rev() {
                 if let Purpose::ReadRange { path, start, end, .. } = &s.purpose {
                     let dir = places.dir(None, &s.dirs);
@@ -772,7 +908,8 @@ impl Work {
         let workdir = ran.workdir.as_deref();
         let dir = places.dir(workdir, &[]);
         if ran.command.contains(PATCH) {
-            return self.change(places, &dir, &patched_in(&ran.command), now);
+            self.change(places, &dir, &patched_in(&ran.command), now);
+            return self.wrote(places, &dir, &Edit::new(&ran.command, None));
         }
         let Some(found) = statements(&ran.command) else {
             return self.guess(places, &dir, &ran.command, now);
@@ -800,8 +937,9 @@ impl Work {
 const PATCH: &str = "*** Begin Patch";
 
 /// What `steps` worked on, read from the newest back: the limits of a long
-/// conversation, and the end of the time, cost it the oldest steps.
-fn work_of(steps: &[Step], places: &mut Places, until: Instant) -> Work {
+/// conversation, and the end of the time, cost it the oldest steps. `patches`:
+/// what they handed to the patch tool, by call id.
+fn work_of(steps: &[Step], patches: &HashMap<String, Edit>, places: &mut Places, until: Instant) -> Work {
     let mut work = Work::default();
     let home = places.dir(None, &[]);
     for (now, step) in steps.iter().enumerate().rev() {
@@ -809,7 +947,12 @@ fn work_of(steps: &[Step], places: &mut Places, until: Instant) -> Work {
             break;
         }
         match &step.did {
-            Did::Patched(paths) => work.change(places, &home, paths, now),
+            Did::Patched(paths) => {
+                work.change(places, &home, paths, now);
+                if let Some(patch) = patches.get(&step.call_id) {
+                    work.wrote(places, &home, patch);
+                }
+            }
             Did::Script(text) => {
                 work.change(places, &home, &patched_in(text), now);
                 work.script(places, &home, text, now);
@@ -826,20 +969,62 @@ fn work_of(steps: &[Step], places: &mut Places, until: Instant) -> Work {
 }
 
 /// The work in front of a compaction: what the map is made of, and what the
-/// window after it compares calls with. What was changed comes first, then what
-/// was read, the newest of each first; with a graph, only files it has.
+/// window after it compares calls with. First what was changed since the
+/// summary before, then what was changed earlier in the conversation, the
+/// newest of each first, then what was read, the most often read first: with a
+/// graph, only files it has.
 fn work_before(memory: &Memory, graph: Option<&Graph>, until: Instant) -> Work {
     let base: Option<PathBuf> = match graph {
         Some(graph) => Some(graph.root.to_path_buf()),
         None => memory.cwd.as_deref().map(PathBuf::from),
     };
     let mut places = Places::new(base.as_deref(), memory.cwd.as_deref());
-    let mut work = work_of(&memory.steps, &mut places, until);
+    let mut work = work_of(&memory.steps, &memory.patches, &mut places, until);
+    for file in work.files.iter_mut().filter(|f| !f.added.is_empty()) {
+        // A patch that failed, or that was undone since, changed nothing: most
+        // of what it adds is not there. Nor is a file called changed that there
+        // was no time to look at.
+        let text = places
+            .root
+            .as_ref()
+            .filter(|_| Instant::now() < until)
+            .and_then(|root| std::fs::read(root.join(&file.path)).ok());
+        let text = text.as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+        let there: HashSet<&str> = text.lines().filter_map(telling).collect();
+        let stands = |line: &&String| there.contains(line.as_str());
+        file.added
+            .retain(|lines| lines.iter().filter(stands).count() * 2 >= lines.len());
+        file.changed = !file.added.is_empty();
+    }
+    for (at, earlier) in memory.changed.iter().enumerate() {
+        let Some(path) = places.file(Path::new(""), &earlier.file) else {
+            if Path::new(&earlier.file).is_file() {
+                work.others.push(earlier.clone());
+            }
+            continue;
+        };
+        let i = *work.index.entry(path.clone()).or_insert(work.files.len());
+        if i == work.files.len() {
+            work.files.push(Worked {
+                path,
+                ..Worked::default()
+            });
+        }
+        work.files[i].before = Some(at);
+        work.files[i].names = earlier.names.clone();
+    }
     if let Some(graph) = graph {
         let known = in_graph(graph, &work.files);
-        work.files.retain(|f| known.contains(&f.path));
+        work.files.retain(|f| f.is_changed() || known.contains(&f.path));
     }
-    work.files.sort_by_key(|f| (!f.changed, Reverse(f.last)));
+    work.files.sort_by_key(|f| {
+        let (group, calls) = match f.before {
+            _ if f.changed => (0, 0),
+            Some(_) => (1, 0),
+            None => (2, f.calls),
+        };
+        (group, Reverse(calls), Reverse(f.last), f.before)
+    });
     work.base = base;
     work
 }
@@ -948,17 +1133,25 @@ fn reads_of(ran: &Ran, places: &mut Places) -> (Vec<String>, bool) {
 // ---------------------------------------------------------------------------
 
 /// Tokens of a map with its frame at most, and of the line of one file: ten
-/// files fit.
+/// files fit. That of a changed one may be longer: what was made there is in it.
 pub const MAP_TOKENS: usize = 500;
 const MAP_LINE_TOKENS: usize = 50;
+const MAP_CHANGED_TOKENS: usize = 80;
 /// How long a map may take, all its reads together ([`Options::map_time`]).
-/// Checked between them, so each of them is small.
-pub const MAP_TIME: std::time::Duration = std::time::Duration::from_millis(100);
-/// Files a map names at most, and what it says about each.
-const MAP_FILES: usize = 10;
+/// Checked between them, so each of them is small. The compaction before it
+/// takes seconds.
+pub const MAP_TIME: std::time::Duration = std::time::Duration::from_millis(200);
+/// Files a map names at most, and what it says about each: a file that was
+/// changed has more names.
+const MAP_FILES: usize = 16;
 const MAP_NAMES: usize = 3;
+const MAP_NAMES_CHANGED: usize = 6;
 const MAP_USERS: usize = 3;
 const MAP_TESTS: usize = 2;
+/// Changed files that are kept for the later maps, the newest first, and the
+/// names of each.
+const CHANGED_KEPT: usize = 40;
+const NAMES_KEPT: usize = 8;
 /// Check commands a map names at most, the characters of one, and the newest
 /// ones looked at for them.
 const MAP_CHECKS: usize = 2;
@@ -976,7 +1169,7 @@ const MAP_NAME_CHARS: usize = 60;
 const MAP_USES: usize = 200;
 
 /// The opening line of a note with a map, and of one without.
-const MAP_INTRO: &str = "Where the work stood before the summary above, added by the local graph engine, not written by the user. Line numbers are of the files as they are now. Go straight to these places instead of searching again, and read only what the next step needs.";
+const MAP_INTRO: &str = "Where the work stood before the summary above, from Argus, not the user. What is named here exists already, at these lines as of now: go straight there instead of searching again, and use it instead of writing it a second time. The list is not complete: search for what is not in it.";
 const LINE_INTRO: &str = "From Argus, not the user.";
 
 /// A note as it goes out: nothing the project wrote can end its frame.
@@ -1017,11 +1210,15 @@ fn in_graph(graph: &Graph, files: &[Worked]) -> HashSet<String> {
 struct Entry {
     path: String,
     changed: bool,
-    /// The symbols that were read, each with its first line: the one that says
-    /// most about the work first.
+    /// It changed after the graph read it: its line numbers are not known.
+    newer: bool,
+    /// What was made or changed in it and the symbols that were read, each with
+    /// its first line: the one that says most about the work first.
     names: Vec<(i64, String)>,
     users: Vec<String>,
     tests: Vec<String>,
+    /// What was made or changed in it, for the later maps.
+    kept: Vec<String>,
 }
 
 /// How much of an [`Entry`] is shown.
@@ -1036,11 +1233,6 @@ impl Shown {
     /// What is added to the lines, one thing after the other, while there is
     /// room: who uses a file before more of the names in it.
     const MORE: [Shown; 7] = {
-        const NAME: Shown = Shown {
-            names: 1,
-            users: 0,
-            tests: 0,
-        };
         const USER: Shown = Shown {
             names: 0,
             users: 1,
@@ -1051,7 +1243,12 @@ impl Shown {
             users: 0,
             tests: 1,
         };
-        [USER, TEST, NAME, USER, NAME, USER, TEST]
+        [USER, TEST, Shown::NAME, USER, Shown::NAME, USER, TEST]
+    };
+    const NAME: Shown = Shown {
+        names: 1,
+        users: 0,
+        tests: 0,
     };
 
     fn plus(self, more: Shown) -> Shown {
@@ -1066,7 +1263,13 @@ impl Shown {
 impl Entry {
     /// Its line, with the names in the order of the file.
     fn line(&self, shown: Shown) -> String {
-        let mut line = format!("- {}{}", self.path, if self.changed { " (changed)" } else { "" });
+        let state = match (self.changed, self.newer) {
+            (true, true) => " (changed, newer than the graph)",
+            (true, false) => " (changed)",
+            (false, true) => " (newer than the graph)",
+            (false, false) => "",
+        };
+        let mut line = format!("- {}{state}", self.path);
         let mut names: Vec<&(i64, String)> = self.names.iter().take(shown.names).collect();
         names.sort_by_key(|(start, _)| *start);
         let names: Vec<&str> = names.into_iter().map(|(_, name)| name.as_str()).collect();
@@ -1087,85 +1290,153 @@ impl Entry {
     fn says_more_than_a_path(&self) -> bool {
         !(self.names.is_empty() && self.users.is_empty() && self.tests.is_empty())
     }
+
+    /// Its line with `shown` is not too long.
+    fn is_short(&self, shown: Shown) -> bool {
+        let most = if self.changed {
+            MAP_CHANGED_TOKENS
+        } else {
+            MAP_LINE_TOKENS
+        };
+        count(&self.line(shown)) <= most
+    }
+}
+
+/// A map while it is built.
+struct Draft<'a> {
+    entries: &'a [Entry],
+    marker: Marker,
+    /// Its tokens at most, with the frame.
+    room: usize,
+    /// The entries it names, and how much of each is shown.
+    lines: Vec<(usize, Shown)>,
+    /// Its last line.
+    checks: Option<String>,
+}
+
+impl Draft<'_> {
+    fn body(&self) -> String {
+        let lines = self.lines.iter().map(|(i, shown)| self.entries[*i].line(*shown));
+        lines.chain(self.checks.clone()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn tokens(&self) -> usize {
+        count(&framed(self.marker, Some(&self.body()), None))
+    }
+
+    fn fits(&self) -> bool {
+        self.tokens() <= self.room
+    }
+
+    /// Names the entries `files` while there is room, each with one name in it.
+    /// A file without that still saves the search for it.
+    fn name(&mut self, files: Range<usize>) {
+        for i in files {
+            for shown in [Shown::NAME, Shown::default()] {
+                if shown != Shown::default() && !self.entries[i].is_short(shown) {
+                    continue;
+                }
+                self.lines.push((i, shown));
+                if self.fits() {
+                    break;
+                }
+                self.lines.pop();
+            }
+        }
+    }
+
+    /// Says `more` about each entry it names, where there is room for it.
+    fn say(&mut self, more: Shown) {
+        for k in 0..self.lines.len() {
+            let (i, had) = self.lines[k];
+            let (entry, shown) = (&self.entries[i], had.plus(more));
+            if entry.line(shown) == entry.line(had) || !entry.is_short(shown) {
+                continue;
+            }
+            self.lines[k].1 = shown;
+            if !self.fits() {
+                self.lines[k].1 = had;
+            }
+        }
+    }
 }
 
 /// Where the work before a compaction stood: the files it changed and read,
 /// with the places in them, who uses those and which tests cover them, in at
 /// most `room` tokens with the frame. `None` when there is too little to say.
-///
-/// Small graph reads, none of them deeper than one edge, and only edges
-/// written in the source (`static`). What is not read `until` then is missing.
-fn build_map(graph: &Graph, work: &Work, room: usize, marker: Marker, until: Instant) -> Option<Map> {
-    let files = &work.files[..work.files.len().min(MAP_FILES)];
-    if files.len() < 2 {
-        return None;
-    }
-    let entries = entries_of(graph, files, until);
-    if !entries.iter().any(Entry::says_more_than_a_path) {
-        return None;
-    }
-    let text = |lines: &[(usize, Shown)], checks: Option<&str>| {
-        let mut out: Vec<String> = lines.iter().map(|(i, shown)| entries[*i].line(*shown)).collect();
-        out.extend(checks.map(str::to_string));
-        out.join("\n")
+fn build_map(entries: &[Entry], checks: Option<String>, room: usize, marker: Marker) -> Option<Map> {
+    let entries = &entries[..entries.len().min(MAP_FILES)];
+    let mut draft = Draft {
+        entries,
+        marker,
+        room,
+        lines: Vec::new(),
+        checks: None,
     };
-    let fits = |lines: &[(usize, Shown)], checks: Option<&str>| {
-        count(&framed(marker, Some(&text(lines, checks)), None)) <= room
-    };
-    let short = |i: usize, shown: Shown| count(&entries[i].line(shown)) <= MAP_LINE_TOKENS;
-    // Every file first, then what is known about each, newest first, while it
-    // fits: a file without its users still saves the search for it.
-    let mut lines: Vec<(usize, Shown)> = Vec::new();
-    for i in 0..entries.len() {
-        let named = Shown {
-            names: 1,
-            ..Shown::default()
-        };
-        for shown in [named, Shown::default()] {
-            if shown != Shown::default() && !short(i, shown) {
-                continue;
-            }
-            lines.push((i, shown));
-            if fits(&lines, None) {
-                break;
-            }
-            lines.pop();
-        }
+    // The best first: what was changed, how it was checked, all that was made
+    // or changed there, what was read, and who uses it.
+    let changed = entries.iter().take_while(|e| e.changed).count();
+    draft.name(0..changed);
+    draft.checks = checks;
+    if !draft.fits() {
+        draft.checks = None;
     }
-    let checks = check_line(&work.checks, graph.root).filter(|c| fits(&lines, Some(c)));
+    for _ in 1..MAP_NAMES_CHANGED {
+        draft.say(Shown::NAME);
+    }
+    draft.name(changed..entries.len());
     for more in Shown::MORE {
-        for k in 0..lines.len() {
-            let (i, had) = lines[k];
-            let shown = had.plus(more);
-            if entries[i].line(shown) == entries[i].line(had) || !short(i, shown) {
-                continue;
-            }
-            lines[k].1 = shown;
-            if !fits(&lines, checks.as_deref()) {
-                lines[k].1 = had;
-            }
-        }
+        draft.say(more);
     }
-    if lines.len() < 2 || !lines.iter().any(|(i, _)| entries[*i].says_more_than_a_path()) {
+    let named = || draft.lines.iter().map(|(i, _)| &entries[*i]);
+    if draft.lines.len() < 2 || !named().any(Entry::says_more_than_a_path) {
         return None;
     }
-    let body = text(&lines, checks.as_deref());
     Some(Map {
-        tokens: count(&framed(marker, Some(&body), None)),
-        files: lines.iter().map(|(i, _)| entries[*i].path.clone()).collect(),
-        body,
+        tokens: draft.tokens(),
+        files: named().map(|e| e.path.clone()).collect(),
+        body: draft.body(),
     })
 }
 
-/// What the graph says about each of `files`, in their order. A part the graph
-/// cannot answer, or not `until` then, is left out: of the last files first.
-fn entries_of(graph: &Graph, files: &[Worked], until: Instant) -> Vec<Entry> {
+/// The files changed until now, for the maps after later compactions.
+fn changed_so_far(work: &Work, entries: &[Entry]) -> Vec<Changed> {
+    let base = work.base.as_deref().unwrap_or(Path::new(""));
+    let files = work.files.iter().enumerate().filter(|(_, f)| f.is_changed());
+    let files = files.map(|(i, f)| Changed {
+        file: base.join(&f.path).to_string_lossy().into_owned(),
+        names: entries.get(i).map_or(&f.names, |e| &e.kept).clone(),
+    });
+    files.chain(work.others.iter().cloned()).take(CHANGED_KEPT).collect()
+}
+
+/// A file as it is now, and whether that is what the graph has read of it;
+/// `None` when the graph has nothing of it.
+fn as_it_is(graph: &Graph, path: &str) -> (Vec<u8>, Option<bool>) {
+    let on_disk = std::fs::read(graph.root.join(path)).unwrap_or_default();
+    let info = graph.store.file_info(path).ok().flatten();
+    let is_read = info.map(|info| info.content_hash == content_hash(&on_disk));
+    (on_disk, is_read)
+}
+
+/// What the graph says about each of `files`, in their order: the first
+/// [`MAP_FILES`], and every changed one that is kept for the later maps. A part
+/// the graph cannot answer, or not `until` then, is left out: of the last files
+/// first.
+///
+/// Small graph reads, none of them deeper than one edge, and only edges written
+/// in the source (`static`).
+fn entries_of(graph: &Graph, files: &[Worked], opts: &Options, until: Instant) -> Vec<Entry> {
     let in_time = || Instant::now() < until;
+    let changed = files.iter().take_while(|f| f.is_changed()).count();
+    let files = &files[..files.len().min(MAP_FILES.max(changed.min(CHANGED_KEPT)))];
+    let schema = behind::schema_of(graph, opts, until.min(Instant::now() + opts.map_time / 2));
     let mut entries: Vec<Entry> = files
         .iter()
         .map(|file| Entry {
             path: file.path.clone(),
-            changed: file.changed,
+            changed: file.is_changed(),
+            kept: file.names.clone(),
             ..Entry::default()
         })
         .collect();
@@ -1175,40 +1446,10 @@ fn entries_of(graph: &Graph, files: &[Worked], until: Instant) -> Vec<Entry> {
         if !in_time() {
             break;
         }
-        let symbols: Vec<NodeRec> = graph
-            .store
-            .symbols_of_file(&file.path)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| !matches!(s.kind.as_str(), kind::MODULE | kind::DOCUMENT))
-            .collect();
-        let read = symbols_read(&symbols, &file.ranges, until);
-        if read.is_empty() {
-            if !in_time() {
-                break;
-            }
-            asked.push(most_used(graph, &symbols));
-            continue;
-        }
-        asked.push(read.iter().map(|s| s.id.clone()).collect());
-        // Line numbers in the graph are only right for the indexed content.
-        let as_indexed = std::fs::read(graph.root.join(&file.path))
-            .ok()
-            .zip(graph.store.file_info(&file.path).ok().flatten())
-            .is_some_and(|(on_disk, info)| info.content_hash == content_hash(&on_disk));
-        entry.names = read
-            .iter()
-            .map(|s| {
-                let name = match as_indexed {
-                    true if s.start_line == s.end_line => format!("{} {}", s.name, s.start_line),
-                    true => format!("{} {}-{}", s.name, s.start_line, s.end_line),
-                    false => s.name.clone(),
-                };
-                (s.start_line, name)
-            })
-            .collect();
+        asked.push(name_things(graph, schema.as_deref(), file, entry, until));
     }
-    for (entry, ids) in entries.iter_mut().zip(asked) {
+    let mut as_read: HashMap<String, bool> = HashMap::new();
+    for (entry, ids) in entries.iter_mut().zip(asked).take(MAP_FILES) {
         // File -> how often it uses one of them, and whether only its tests do.
         let mut users: BTreeMap<String, (usize, bool)> = BTreeMap::new();
         for id in ids {
@@ -1235,12 +1476,102 @@ fn entries_of(graph: &Graph, files: &[Worked], until: Instant) -> Vec<Entry> {
                 true => (&mut entry.tests, MAP_TESTS),
                 false => (&mut entry.users, MAP_USERS),
             };
-            if list.len() < most {
+            // One that changed since may use it no more.
+            let is_read = |file: &String| as_it_is(graph, file).1 == Some(true);
+            if list.len() < most && *as_read.entry(file.clone()).or_insert_with_key(is_read) {
                 list.push(file);
             }
         }
     }
     entries
+}
+
+/// Puts into `entry` what was made, changed and read in `file`. Returns the
+/// symbols whose users are worth asking for.
+fn name_things(
+    graph: &Graph,
+    schema: Option<&Schema>,
+    file: &Worked,
+    entry: &mut Entry,
+    until: Instant,
+) -> Vec<String> {
+    let mut symbols: Vec<NodeRec> = graph
+        .store
+        .symbols_of_file(&file.path)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !matches!(s.kind.as_str(), kind::MODULE | kind::DOCUMENT))
+        .collect();
+    let (on_disk, is_read) = as_it_is(graph, &file.path);
+    let text = String::from_utf8_lossy(&on_disk);
+    entry.newer = is_read == Some(false);
+    let is_read = is_read == Some(true);
+    let mut tables = HashMap::new();
+    if let Some(schema) = schema.filter(|_| is_read) {
+        let (names, others) = made::tables_of(schema, &file.path, &text, &symbols);
+        tables = names;
+        symbols.extend(others);
+    }
+    let mut named: Vec<&NodeRec> = Vec::new();
+    if is_read && file.is_changed() {
+        named = made::written(&symbols, &text, &file.added);
+        let is_known = |s: &&NodeRec| file.names.iter().any(|name| name == name_of(s));
+        named.extend(symbols.iter().filter(is_known));
+        named.retain(|s| can_be_named(s));
+        let mut seen = HashSet::new();
+        named.retain(|s| seen.insert(name_of(s)));
+        entry.kept = named.iter().take(NAMES_KEPT).map(|s| name_of(s).to_string()).collect();
+    }
+    // A class that is a table goes by its own name where its head was read, and
+    // not by those of its parts.
+    let is_head_read = |s: &&NodeRec| {
+        file.ranges
+            .iter()
+            .any(|(from, to)| (*from..=*to).contains(&s.start_line))
+    };
+    let is_table = |s: &&NodeRec| tables.contains_key(&s.id);
+    let of_tables: Vec<&NodeRec> = symbols.iter().filter(is_table).filter(is_head_read).collect();
+    let is_in = |s: &NodeRec, n: &NodeRec| n.start_line <= s.start_line && s.end_line <= n.end_line;
+    for s in symbols_read(&symbols, &file.ranges, until) {
+        let s = of_tables.iter().find(|table| is_in(s, table)).copied().unwrap_or(s);
+        if (is_read || has_word(&text, &s.name)) && !named.iter().any(|n| is_in(s, n)) {
+            named.push(s);
+        }
+    }
+    named.truncate(if file.is_changed() {
+        MAP_NAMES_CHANGED
+    } else {
+        MAP_NAMES
+    });
+    // Line numbers in the graph are only right for the content it has read, and
+    // where a table that is a constant ends is not in it.
+    let shown = |s: &&NodeRec| {
+        let table = match tables.get(&s.id).map(Vec::as_slice) {
+            None | Some([]) => String::new(),
+            Some([table]) => format!(" (table {table})"),
+            Some(tables) => format!(
+                " ({} tables: {})",
+                tables.len(),
+                tables[..tables.len().min(3)].join(", ")
+            ),
+        };
+        let lines = match (is_read, s.label) {
+            (false, _) => String::new(),
+            (true, NodeLabel::Symbol) if s.start_line != s.end_line => format!(" {}-{}", s.start_line, s.end_line),
+            (true, _) => format!(" {}", s.start_line),
+        };
+        (s.start_line, format!("{}{table}{lines}", name_of(s)))
+    };
+    entry.names = named.iter().map(shown).collect();
+    if named.is_empty() {
+        return most_used(graph, &symbols);
+    }
+    named.iter().take(MAP_SYMBOLS_ASKED).map(|s| s.id.clone()).collect()
+}
+
+/// A short name on one line.
+fn can_be_named(s: &NodeRec) -> bool {
+    !s.name.is_empty() && s.name.chars().count() <= MAP_NAME_CHARS && !s.name.chars().any(breaks_line)
 }
 
 /// Of a file's symbols the ones most of the code depends on.
@@ -1288,12 +1619,9 @@ fn symbols_read<'a>(symbols: &'a [NodeRec], ranges: &[(i64, i64)], until: Instan
         inner.reverse();
         inner.sort_by_key(|s| (Reverse(shown(s)), s.start_line));
         for s in inner {
-            let plain = !s.name.is_empty()
-                && s.name.chars().count() <= MAP_NAME_CHARS
-                && !s.name.chars().any(breaks_line)
-                && !named.iter().chain(&tests).any(|o| o.name == s.name);
+            let is_new = can_be_named(s) && !named.iter().chain(&tests).any(|o| o.name == s.name);
             let list = if s.is_test { &mut tests } else { &mut named };
-            if plain && list.len() < MAP_NAMES {
+            if is_new && list.len() < MAP_NAMES {
                 list.push(s);
             }
             if named.len() >= MAP_NAMES {

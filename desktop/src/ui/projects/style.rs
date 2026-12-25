@@ -7,8 +7,9 @@
 
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ElementId, FontWeight, Hsla, IntoElement, ParentElement as _,
+    Animation, AnimationExt as _, AnyElement, App, Div, ElementId, FontWeight, Hsla, IntoElement, ParentElement as _,
     Pixels, SharedString, Styled as _, Window, div, px,
 };
 use gpui_component::{Icon, h_flex};
@@ -276,7 +277,7 @@ pub fn short_date(seconds: i64, now: i64) -> String {
     }
 }
 
-/// Token use as chips text: `in 1.8M · cached 1.6M · out 21K · reasoning 9.8K`.
+/// Token use as chips text: `in 1.8M · cached 1.6M · out 21K · thinking 9.8K`.
 pub fn token_parts(t: &TokenUse) -> Vec<(&'static str, String)> {
     let mut parts = vec![("in", compact(t.input))];
     if t.cached > 0 {
@@ -284,7 +285,7 @@ pub fn token_parts(t: &TokenUse) -> Vec<(&'static str, String)> {
     }
     parts.push(("out", compact(t.output)));
     if t.reasoning > 0 {
-        parts.push(("reasoning", compact(t.reasoning)));
+        parts.push(("thinking", compact(t.reasoning)));
     }
     parts
 }
@@ -297,6 +298,32 @@ pub fn short_sha(sha: &str) -> &str {
 /// Last path component.
 pub fn base_name(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
+/// The folder of a file with its last slash, and its name. A folder keeps the slash that says so.
+pub fn in_folder(path: &str) -> (&str, &str) {
+    let folder = path.trim_end_matches('/').rfind('/').map_or(0, |slash| slash + 1);
+    path.split_at(folder)
+}
+
+/// The name of a file, then its folder: where the room is narrow, the folder is cut and not the name. Its
+/// owner gives the whole path as a tooltip.
+pub fn file_name(path: &str, p: &Palette) -> Div {
+    let (folder, name) = in_folder(path);
+    h_flex()
+        .min_w_0()
+        .child(div().flex_none().max_w_full().truncate().child(name.to_string()))
+        .when(!folder.is_empty(), |s| {
+            s.child(
+                div()
+                    .min_w_0()
+                    .pl(sp::S2)
+                    .truncate()
+                    .text_size(theme::LABEL)
+                    .text_color(p.dim)
+                    .child(folder.to_string()),
+            )
+        })
 }
 
 /// `~/…` for paths under `$HOME`.
@@ -353,6 +380,11 @@ mod tests {
         assert_eq!(short_sha("abc"), "abc");
         assert_eq!(base_name("/a/b/wt/"), "wt");
         assert_eq!(base_name("wt"), "wt");
+        assert_eq!(in_folder("src/ui/chat.rs"), ("src/ui/", "chat.rs"));
+        assert_eq!(in_folder("/chat.rs"), ("/", "chat.rs"));
+        assert_eq!(in_folder("chat.rs"), ("", "chat.rs"));
+        assert_eq!(in_folder("docs/new/"), ("docs/", "new/"), "a new folder has a name too");
+        assert_eq!(in_folder("/"), ("", "/"));
         let parts = token_parts(&TokenUse {
             input: 1_840_000,
             cached: 0,

@@ -326,7 +326,9 @@ impl Lines for Summary {
                     Some(Value::Object(o)) => o.keys().next().cloned().unwrap_or_default(),
                     _ => String::new(),
                 };
-                self.background = argus_usage::background_session(p);
+                // A chat of `/side`, next to the one it came from: Codex's own lists have none of them.
+                let beside = p["attached_thread"] == true || s(p, "thread_source") == "tui_side_chat";
+                self.background = argus_usage::background_session(p).or(beside.then(|| "side chat".to_string()));
                 self.parent_id = opt_s(p, "parent_thread_id")
                     .or_else(|| opt_s(p, "forked_from_id"))
                     .or_else(|| {

@@ -110,6 +110,24 @@ fn a_run_becomes_rows_of_the_conversation() {
 }
 
 #[test]
+fn every_turn_of_a_run_is_counted() {
+    let b = Bench::new();
+    let id = b.issue("Fix");
+    // Codex 0.180 goes on by itself where the model set a goal: the first turn has all that the
+    // thread used, the next one only its own part.
+    let next = "echo '{\"type\":\"turn.started\"}'\n\
+                echo '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":30,\"output_tokens\":2}}'\n";
+    b.behave(&[TALK, next].concat());
+    b.discuss(&id, "Why?");
+    let both = json!({ "input": 130, "cached": 60, "output": 11, "reasoning": 3 });
+    assert_eq!(run_row(&b, &id)["tokens"], both);
+    // The run after it begins where both ended.
+    b.behave(&TALK.replace(r#""input_tokens":100"#, r#""input_tokens":150"#));
+    b.discuss(&id, "And now?");
+    assert_eq!(run_row(&b, &id)["tokens"]["input"], 20);
+}
+
+#[test]
 fn a_step_that_ends_is_sent_again() {
     default_sigint();
     let b = Bench::new();

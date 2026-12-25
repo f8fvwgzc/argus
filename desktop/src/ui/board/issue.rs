@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::{BoardData, context, place, talk::TalkView};
 use crate::api::board::{COLUMNS, Issue};
-use crate::state::{AppState, ProjectTab, Section};
+use crate::state::{AppState, Section};
 use crate::theme::{self, Palette};
 use crate::ui::chat::words;
 use crate::ui::composer::{Drafts, Unsent};
@@ -240,18 +240,9 @@ impl IssueView {
 
     /// Shows the changes in the issue's worktree.
     fn review(&self, issue: &Issue, cx: &mut Context<Self>) {
-        let project: SharedString = issue.project_id.clone().into();
-        self.state.update(cx, |s, cx| {
-            s.go(
-                |place| {
-                    place.section = Section::Projects;
-                    place.project = Some(project);
-                    place.session = None;
-                    place.project_tab = ProjectTab::Review;
-                },
-                cx,
-            )
-        });
+        let worktree = issue.worktree.clone();
+        self.state
+            .update(cx, |s, cx| s.show_review(issue.project_id.clone(), worktree, cx));
     }
 
     // ---------------------------------------------------------------- left side

@@ -74,7 +74,7 @@ const MEASURES: [Measure; 4] = [
     ("Tokens", |m| m.input + m.output),
     ("Cached", |m| m.cached),
     ("Output", |m| m.output),
-    ("Reasoning", |m| m.reasoning),
+    ("Thinking", |m| m.reasoning),
 ];
 
 /// The first number: its label, its value, a few words on it, and the sentence under the page title.
@@ -184,7 +184,7 @@ fn numbers(totals: &UsageBucket, range: &str) -> [(&'static str, String, String)
             style::compact(t.output),
             note(
                 t.output > 0,
-                format!("{} reasoning", widgets::pct(t.reasoning, t.output)),
+                format!("{} thinking", widgets::pct(t.reasoning, t.output)),
             ),
         ),
         (
@@ -1145,7 +1145,7 @@ mod tests {
                 "0% less input",
                 "910K tokens",
                 "90K not cached",
-                "40% reasoning",
+                "40% thinking",
                 "830 input each"
             ]
         );

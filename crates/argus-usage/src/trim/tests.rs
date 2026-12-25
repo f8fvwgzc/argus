@@ -1,6 +1,16 @@
 use super::*;
 use serde_json::json;
 
+const WEIGHTS: Weights = Weights::new(0.1, 8.0);
+
+fn simulate(tl: &Timeline, policy: &Policy) -> Outcome {
+    super::simulate(tl, policy, WEIGHTS)
+}
+
+fn rereads(tl: &Timeline) -> Rereads {
+    super::rereads(tl, WEIGHTS)
+}
+
 /// A synthetic rollout, written the way Codex writes one (usage records and
 /// `token_count` events for every response).
 struct Rollout {
@@ -153,15 +163,15 @@ fn trim_whatif_checkpoint_cost_and_per_request_saving_add_up() {
     // The request after the checkpoint pays its shortened cached prefix uncached.
     assert!(close(o.checkpoint_cost, 0.9 * (119_000.0 - d)), "{o:?}");
     // Each request after it saves the trimmed tokens at the cached price.
-    assert!(close(o.saving, 2.0 * CACHED_WEIGHT * d), "{o:?}");
+    assert!(close(o.saving, 2.0 * WEIGHTS.cached * d), "{o:?}");
     assert!(close(o.recovery_cost, 0.0));
     assert!(close(o.net, o.saving - o.checkpoint_cost - o.recovery_cost));
     assert!(close(o.trimmed_cost, o.actual_cost - o.net));
-    let actual = cost(50_000, 0, 100)
-        + cost(80_000, 49_000, 100)
-        + cost(120_000, 79_000, 100)
-        + cost(125_000, 119_000, 200)
-        + cost(130_000, 124_000, 200);
+    let actual = WEIGHTS.cost(50_000, 0, 100)
+        + WEIGHTS.cost(80_000, 49_000, 100)
+        + WEIGHTS.cost(120_000, 79_000, 100)
+        + WEIGHTS.cost(125_000, 119_000, 200)
+        + WEIGHTS.cost(130_000, 124_000, 200);
     assert!(close(o.actual_cost, actual));
     assert!(close(o.net_pct, o.net / actual * 100.0));
     // Many later requests pay the miss back.
@@ -187,7 +197,7 @@ fn trim_whatif_the_checkpoint_miss_starts_at_the_first_trimmed_output() {
     assert_eq!(o.checkpoints, 1, "{o:?}");
     // Only the cached tokens after the first trimmed output are read again.
     assert!(close(o.checkpoint_cost, 0.9 * (119_000.0 - d - 50_100.0)), "{o:?}");
-    assert!(close(o.saving, CACHED_WEIGHT * d), "{o:?}");
+    assert!(close(o.saving, WEIGHTS.cached * d), "{o:?}");
     // In `base` the read is the first thing in the history: the whole prefix is missed.
     let mut early = base();
     early.req(125_000, 119_000, 200);
@@ -313,13 +323,37 @@ fn trim_whatif_json_lists_every_policy_the_best_one_and_the_caveat() {
     assert!(nets.iter().all(|n| *n <= nets[best]));
     assert!(v["totals"][best]["checkpoints"].as_u64().unwrap() >= 1);
     assert!(v["caveats"][0].as_str().unwrap().contains("not a measured saving"));
-    assert_eq!(v["weights"]["output"], 8.0);
+    assert_eq!(
+        v["sessions"][0]["weights"],
+        json!({ "cached": 0.1, "uncached": 1.0, "output": 8.0 })
+    );
     let text = render(&w);
     assert!(
         text.contains("per session, best policy") && text.contains("TOTAL"),
         "{text}"
     );
     assert!(text.contains("Warning: This is an estimate from a replay"), "{text}");
+}
+
+#[test]
+fn trim_whatif_weighs_each_session_with_the_prices_of_its_model() {
+    let on = |model: &str, id: &str| long_session(id, 60).replace("gpt-test", model);
+    let home = home_with(&[
+        ("sess-old", on("gpt-5.2", "sess-old")),
+        ("sess-sol", on("gpt-6.2-sol", "sess-sol")),
+    ]);
+    let w = whatif(home.path(), 100_000, None, &Options::default());
+    let of = |id: &str| w.sessions.iter().find(|s| s.session_id == id).unwrap();
+    let (old, sol) = (of("sess-old"), of("sess-sol"));
+    // The same requests: uncached and cached input, output.
+    let uncached = 160_000.0 + 59.0 * 3_000.0;
+    let cached = (0..60).map(|k| 160_000.0 + 3_000.0 * f64::from(k)).sum::<f64>() - uncached;
+    let output = 60.0 * 300.0;
+    assert!(close(old.actual_cost, uncached + 0.1 * cached + 8.0 * output));
+    assert!(close(sol.actual_cost, uncached + 0.05 * cached + 5.0 * output));
+    // What a trim takes away later costs half as much on the newer model.
+    let saving = |s: &SessionTrim| s.outcomes[w.best.unwrap()].saving;
+    assert!(saving(old) > 0.0 && close(saving(old), 2.0 * saving(sol)));
 }
 
 #[test]
@@ -341,7 +375,7 @@ fn rereads_count_files_read_again_soon_after_a_compaction() {
     assert_eq!(x.outputs, 1);
     assert_eq!(x.tokens, 3_000);
     // Sent uncached once, then cached on the two requests left in the segment.
-    assert!(close(x.cost, 3_000.0 * (1.0 + CACHED_WEIGHT * 2.0)), "{}", x.cost);
+    assert!(close(x.cost, 3_000.0 * (1.0 + WEIGHTS.cached * 2.0)), "{}", x.cost);
 }
 
 #[test]

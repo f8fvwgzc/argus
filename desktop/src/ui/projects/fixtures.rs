@@ -2,9 +2,10 @@
 //! on the app without a daemon that has any.
 //!
 //! **Debug builds only:** `ARGUS_DESKTOP_FIXTURES=1` makes every project API call of these
-//! views read `desktop/fixtures/projects/*.json` instead of the daemon (another folder with
-//! `ARGUS_DESKTOP_FIXTURES_DIR`). The files follow DESIGN.md section 4 exactly; the router
-//! below adds only what the daemon does with query parameters (`background`, `limit`,
+//! views read `desktop/fixtures/projects/*.json` instead of the daemon. Another folder can be set
+//! with `ARGUS_DESKTOP_FIXTURES_DIR`; what it does not have comes from this one, so the states of a
+//! page are small folders (`desktop/fixtures/chat-*`). The files follow DESIGN.md section 4 exactly;
+//! the router below adds only what the daemon does with query parameters (`background`, `limit`,
 //! `after`) and its 400 for an unknown worktree. Release builds ignore the switch.
 //!
 //! | Path | File |
@@ -15,7 +16,11 @@
 //! | `sessions/<id>/trace[?after=S]` | `trace-<id>.json`, else `trace-default.json` |
 //! | `projects/<id>/review?worktree=P` | `review-<id>-<name of P>.json` (the worktree's `name` in `project-<id>.json`), else 400 |
 //! | `projects/<id>/review/diff?worktree=P&path=F` | `diff-<id>-<name of P>-<F with non-alphanumerics as _>.json`, else `diff-default.json` |
+//! | `projects/<id>/git?worktree=P[&pr=1]` | `git-<id>-<name of P>.json` (`pr` only when asked), else 400 |
 //! | `sessions` | the sessions of every `project-<id>.json` |
+//! | `chat` | `chat.json`, with the chats that `open` names |
+//! | `chat/threads?project=P&search=S&archived=1&cursor=C` | `chat-threads.json` |
+//! | `chat/<id>[?after=R&epoch=E]` | `chat-<id>.json` (none: nothing was said), with the chat of `chat-threads.json` |
 //! | `live`, `board`, `reviews`, `providers` | `<path>.json` |
 //! | `schema?repo=R` (a POST with the folder in its body) | `schema-<name of R>.json` (none: no database) |
 //! | `profiles?repo=R` | `profiles-<name of R>.json` (none: no profile) |
@@ -92,8 +97,72 @@ fn bad_request(message: &str) -> ApiError {
 }
 
 fn read(dir: &Path, name: &str) -> Result<Value, ApiError> {
-    let bytes = std::fs::read(dir.join(name)).map_err(|_| not_found(name))?;
+    let bytes = std::fs::read(dir.join(name))
+        .or_else(|_| std::fs::read(default_dir().join(name)))
+        .map_err(|_| not_found(name))?;
     serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(format!("{name}: {e}")))
+}
+
+/// A file of the chats. `refused` in it stands for an answer that is an error. The times count from
+/// `now` in the file, so that a chat at work has just begun; a picture lies next to the file.
+fn read_chats(dir: &Path, name: &str) -> Result<Value, ApiError> {
+    static NOW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let mut answer = read(dir, name)?;
+    if let Some(refused) = answer.get("refused") {
+        return Err(ApiError::Status {
+            status: refused["status"].as_u64().unwrap_or(500) as u16,
+            message: refused["error"].as_str().unwrap_or_default().to_string(),
+        });
+    }
+    let now = *NOW.get_or_init(crate::ui::widgets::unix_now);
+    let later = now - answer["now"].as_i64().unwrap_or(now);
+    move_times(&mut answer, later);
+    Ok(answer)
+}
+
+fn move_times(value: &mut Value, later: i64) {
+    match value {
+        Value::Array(values) => values.iter_mut().for_each(|value| move_times(value, later)),
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                match (key.as_str(), value.as_i64().filter(|at| *at > 0)) {
+                    ("started_at" | "updated_at", Some(at)) => *value = Value::from(at + later),
+                    ("at", Some(at)) => *value = Value::from(at + later * 1000),
+                    ("images", _) => {
+                        for image in value.as_array_mut().into_iter().flatten() {
+                            let file = default_dir().join(image.as_str().unwrap_or_default());
+                            *image = Value::from(file.to_string_lossy());
+                        }
+                    }
+                    _ => move_times(value, later),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// How many chats one answer has.
+const CHATS: usize = 12;
+
+/// The chats a query asks for, newest first.
+fn chat_threads(dir: &Path, query: &str) -> Result<Value, ApiError> {
+    let mut answer = read_chats(dir, "chat-threads.json")?;
+    let param = |key: &str| query_param(query, key).unwrap_or_default();
+    let (project, search) = (param("project"), param("search").to_lowercase());
+    let archived = param("archived") == "1";
+    let says = |chat: &Value, key: &str| chat[key].as_str().unwrap_or_default().to_lowercase().contains(&search);
+    let mut chats = answer["threads"].take().as_array().cloned().unwrap_or_default();
+    chats.retain(|chat| {
+        chat["archived"].as_bool().unwrap_or(false) == archived
+            && (project.is_empty() || chat["project_id"] == project.as_str())
+            && (says(chat, "title") || says(chat, "last"))
+    });
+    chats.sort_by_key(|chat| std::cmp::Reverse(chat["updated_at"].as_i64()));
+    let from = param("cursor").parse().unwrap_or(0);
+    let next = (chats.len() > from + CHATS).then(|| (from + CHATS).to_string());
+    let chats: Vec<Value> = chats.into_iter().skip(from).take(CHATS).collect();
+    Ok(serde_json::json!({ "threads": chats, "next": next }))
 }
 
 fn read_or(dir: &Path, name: &str, fallback: &str) -> Result<Value, ApiError> {
@@ -205,6 +274,15 @@ pub fn get_bytes_in(dir: &Path, path: &str) -> Result<Vec<u8>, ApiError> {
             }
             encode(&commits)
         }
+        ["projects", id, "git"] => {
+            let worktree = query_param(query, "worktree").ok_or_else(|| bad_request("`worktree` is required"))?;
+            let mut state = read(dir, &format!("git-{id}-{}.json", worktree_key(dir, id, &worktree)))
+                .map_err(|_| bad_request("worktree is not one of the project's worktrees"))?;
+            if query_param(query, "pr").as_deref() != Some("1") {
+                state["pr"] = Value::Null;
+            }
+            encode(&state)
+        }
         ["sessions", id, "trace"] => {
             let mut trace = read_or(dir, &format!("trace-{id}.json"), "trace-default.json")?;
             trace["id"] = Value::from(*id);
@@ -224,6 +302,45 @@ pub fn get_bytes_in(dir: &Path, path: &str) -> Result<Vec<u8>, ApiError> {
             let mut diff = read_or(dir, &name, "diff-default.json")?;
             diff["path"] = Value::from(file);
             encode(&diff)
+        }
+        ["chat"] => {
+            let mut status = read_chats(dir, "chat.json")?;
+            let all = read_chats(dir, "chat-threads.json").unwrap_or_default();
+            let open = status["open"].take();
+            let is_open = |chat: &&Value| open.as_array().is_some_and(|open| open.contains(&chat["id"]));
+            let chats: Vec<Value> = all["threads"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(is_open)
+                .cloned()
+                .collect();
+            status["threads"] = Value::from(chats);
+            encode(&status)
+        }
+        ["chat", "threads"] => encode(&chat_threads(dir, query)?),
+        ["chat", id] => {
+            let all = read_chats(dir, "chat-threads.json")?;
+            let chat = all["threads"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|chat| chat["id"] == *id);
+            let chat = chat.ok_or_else(|| not_found("this chat"))?;
+            let mut detail = match read_chats(dir, &format!("chat-{}.json", slug(id))) {
+                Err(ApiError::Status { status: 404, .. }) => {
+                    serde_json::json!({ "epoch": "e1", "items": [], "rev": 0 })
+                }
+                detail => detail?,
+            };
+            detail["thread"] = chat.clone();
+            let after = query_param(query, "after").and_then(|after| after.parse::<i64>().ok());
+            if let Some(after) = after.filter(|_| query_param(query, "epoch").as_deref() == detail["epoch"].as_str())
+                && let Some(items) = detail["items"].as_array_mut()
+            {
+                items.retain(|item| item["rev"].as_i64().is_some_and(|rev| rev > after));
+            }
+            encode(&detail)
         }
         [name @ ("live" | "board" | "reviews" | "providers")] => encode(&read(dir, &format!("{name}.json"))?),
         ["reviewer"] => {
@@ -300,7 +417,7 @@ mod tests {
         SessionsResponse, UsageSeries, commits_path, diff_path, live_path, project_path, review_path, sessions_path,
         trace_path, usage_series_path,
     };
-    use crate::api::{board, encode_component, profiles, providers, reviewer, schema};
+    use crate::api::{board, chat, encode_component, profiles, providers, reviewer, schema};
     use crate::ui::projects::{flame, lanes, tables_text};
 
     fn fixture_dir() -> PathBuf {
@@ -376,6 +493,32 @@ mod tests {
         assert!(matches!(error, ApiError::Status { status: 400, .. }));
         assert!(get_bytes_in(&fixture_dir(), "nope").unwrap_err().is_missing_endpoint());
     }
+
+    #[test]
+    fn the_samples_of_git_fit_their_worktrees() {
+        use crate::api::projects::{GitState, git_path};
+        let projects: ProjectsResponse = get("projects");
+        let mut pull_requests = Vec::new();
+        for project in &projects.projects[..2] {
+            let detail: ProjectDetail = get(&project_path(&project.id, false));
+            for worktree in detail.worktrees.iter().filter(|w| !w.missing) {
+                let review: Review = get(&review_path(&project.id, &worktree.path));
+                let state: GitState = get(&git_path(&project.id, &worktree.path, false));
+                assert_eq!(state.branch, worktree.branch.clone().unwrap_or_default());
+                assert_eq!((state.changed, state.ahead), (worktree.dirty, worktree.ahead_default));
+                assert_eq!(
+                    (state.changed, state.ahead),
+                    (review.dirty, review.commits.len() as i64)
+                );
+                assert_eq!(state.upstream, worktree.upstream.clone().unwrap_or_default());
+                assert_eq!(state.pr, None, "it was not asked for");
+                let asked: GitState = get(&git_path(&project.id, &worktree.path, true));
+                pull_requests.extend(asked.pr.map(|pr| pr.number));
+            }
+        }
+        assert_eq!(pull_requests, [41], "as in `reviewer-targets.json`");
+    }
+
     #[test]
     fn the_samples_of_the_newer_pages_fit_together() {
         let projects: ProjectsResponse = get("projects");
@@ -420,6 +563,88 @@ mod tests {
         assert!(!targets.prs.is_empty() && targets.error.is_none());
         let draft: reviewer::GithubDraft = get(&reviewer::review_action_path("rev1", "github"));
         assert_eq!(draft.comments.len(), 2);
+    }
+
+    #[test]
+    fn the_samples_of_the_chats_fit_together() {
+        let status: chat::ChatStatus = get(chat::chat_path());
+        assert!(status.codex.ready && status.is_through() && status.models.iter().any(|m| m.is_default));
+        let states: Vec<&str> = status.threads.iter().map(|t| t.state.as_str()).collect();
+        for state in ["idle", "running", "waiting", "failed", "elsewhere"] {
+            assert!(states.contains(&state), "{state}");
+        }
+        let now = crate::ui::widgets::unix_now();
+        assert!(
+            status
+                .threads
+                .iter()
+                .all(|t| t.updated_at <= now && t.updated_at > now - 200_000)
+        );
+        let mut asked: Vec<String> = Vec::new();
+        for thread in &status.threads {
+            let path = chat::thread_path(&thread.id);
+            let detail: chat::ChatDetail = get(&path);
+            assert_eq!(&detail.thread, thread);
+            assert_eq!(detail.questions.is_empty(), !thread.is_waiting(), "{}", thread.id);
+            asked.extend(detail.questions.iter().map(|q| q.kind.clone()));
+            let half = detail.items.len() as i64 / 2;
+            let rest = |epoch: &str| get::<chat::ChatDetail>(&chat::thread_after_path(&thread.id, half, epoch)).items;
+            assert_eq!(rest(&detail.epoch).len() as i64, detail.items.len() as i64 - half);
+            assert_eq!(rest("before the restart"), detail.items);
+        }
+        for kind in ["command", "edit", "permissions", "choice", "mcp"] {
+            assert!(asked.iter().any(|k| k == kind), "{kind}");
+        }
+
+        let list = |query: chat::ThreadsQuery| get::<chat::ThreadsResponse>(&chat::threads_path(&query));
+        let first = list(chat::ThreadsQuery::default());
+        let more = list(chat::ThreadsQuery {
+            cursor: first.next.clone(),
+            ..Default::default()
+        });
+        assert!(first.threads.len() == CHATS && !more.threads.is_empty() && more.next.is_none());
+        assert!(first.threads.last().unwrap().updated_at >= more.threads[0].updated_at);
+        let found = list(chat::ThreadsQuery {
+            project: Some("b2c3d4e5f6071829".into()),
+            search: "Retry".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            found.threads.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["command"]
+        );
+        let archived = list(chat::ThreadsQuery {
+            archived: true,
+            ..Default::default()
+        });
+        assert!(archived.threads.len() == 2 && archived.threads.iter().all(|t| t.archived));
+    }
+
+    #[test]
+    fn a_state_of_the_chats_is_a_folder_with_what_is_different() {
+        let folder = |name: &str| fixture_dir().with_file_name(name);
+        let status = |name: &str| {
+            let bytes = get_bytes_in(&folder(name), chat::chat_path()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            from_value::<chat::ChatStatus>(&serde_json::from_slice(&bytes).unwrap())
+        };
+        for name in ["chat-missing", "chat-too-old", "chat-signed-out"] {
+            assert!(
+                !status(name).codex.ready && !status(name).codex.error.is_empty(),
+                "{name}"
+            );
+        }
+        assert!(status("chat-starting").codex.is_starting());
+        assert!(!status("chat-around").is_through() && status("chat-around").wrap.state == "untrusted");
+        assert!(status("chat-none").codex.ready && status("chat-none").threads.is_empty());
+        let threads = chat::threads_path(&chat::ThreadsQuery::default());
+        let refused = |name: &str, path: &str| get_bytes_in(&folder(name), path).unwrap_err();
+        assert!(refused("chat-older-engine", chat::chat_path()).is_missing_endpoint());
+        assert!(refused("chat-older-engine", &threads).is_missing_endpoint());
+        assert!(!refused("chat-broken", &threads).is_missing_endpoint());
+        assert!(
+            get_bytes_in(&folder("chat-around"), "projects").is_ok(),
+            "the rest is as always"
+        );
     }
 
     /// The answers of a daemon that read an invented project, with one guessed key added by hand.

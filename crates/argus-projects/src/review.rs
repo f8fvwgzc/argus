@@ -9,12 +9,16 @@
 //! (lockfiles, builds) are marked so the app can fold them.
 
 use crate::agents;
-use crate::git;
-use anyhow::{anyhow, bail, Result};
+use crate::git::{self, Filters};
+use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// More dirty files than this and no snapshot is made.
 const MAX_SNAPSHOT_FILES: usize = 5000;
@@ -83,66 +87,161 @@ impl Review {
     }
 }
 
-/// A unique temporary index file.
+/// A unique temporary index file, also for two callers in the same instant.
 fn temp_index() -> PathBuf {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let n = MADE.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("argus-review-{}-{nanos}.index", std::process::id()))
+    std::env::temp_dir().join(format!("argus-review-{}-{nanos}-{n}.index", std::process::id()))
 }
 
-/// The changed paths of `git status --porcelain=v1 -z --no-renames`, for
-/// `git update-index -z --stdin`.
-fn paths_to_update(status: &[u8]) -> Vec<u8> {
-    let entries = status.split(|b| *b == 0).filter_map(|entry| entry.get(3..));
-    // A repository inside this one is listed with a `/` at its end.
-    let paths = entries.map(|path| path.strip_suffix(b"/").unwrap_or(path));
-    paths.flat_map(|path| [path, &[0]].concat()).collect()
+/// The path of an entry of `git status --porcelain=v1 -z`: `XY <path>`.
+fn path_of(entry: &[u8]) -> &[u8] {
+    entry.get(3..).unwrap_or_default()
+}
+
+/// A changed file that is listed and not read.
+fn unread(entry: &[u8]) -> FileRow {
+    let status = match entry {
+        [b'?' | b'A', ..] => "A",
+        [b'D', ..] | [_, b'D', ..] => "D",
+        _ => "M",
+    };
+    FileRow {
+        path: String::from_utf8_lossy(path_of(entry)).into_owned(),
+        old_path: None,
+        status: status.to_string(),
+        additions: 0,
+        deletions: 0,
+        generated: false,
+        binary: true,
+    }
+}
+
+/// The folders of an index, which `git ls-files -z` lists, by their names in
+/// small letters.
+fn folders_of(listed: &[u8]) -> HashMap<Vec<u8>, &[u8]> {
+    let mut folders = HashMap::new();
+    let mut last: &[u8] = b"";
+    for path in listed.split(|b| *b == 0) {
+        let ends = (0..path.len()).filter(|at| path[*at] == b'/');
+        let folder = &path[..ends.clone().next_back().unwrap_or(0)];
+        if folder != last {
+            last = folder;
+            for name in ends.map(|end| &path[..end]) {
+                folders.entry(name.to_ascii_lowercase()).or_insert(name);
+            }
+        }
+    }
+    folders
+}
+
+/// The entry of a new file, with its folders written as `git add` writes them: as
+/// in the index. On most Macs `Button` and `button` are one folder; in git, and
+/// where the code may run, they are two.
+fn in_known_folders(entry: &[u8], folders: &HashMap<Vec<u8>, &[u8]>) -> Vec<u8> {
+    let mut entry = entry.to_vec();
+    let mut from = 3;
+    for at in 3..entry.len() {
+        if entry[at] == b'/' {
+            if let Some(name) = folders.get(&entry[3..at].to_ascii_lowercase()) {
+                entry[from..at].copy_from_slice(&name[from - 3..]);
+                from = at + 1;
+            }
+        }
+    }
+    entry
+}
+
+/// Put every change of the worktree into its index, or the one `env` names, as
+/// `git add -A` does. Not with that: it starts git inside submodules (see
+/// [`git::status`]). It also takes the repositories that only lie in the folder:
+/// git notes a commit that nobody else can get, and fails when there is none yet.
+///
+/// What the index has already stays as it is, whatever is on the disk: a file that
+/// was only taken out of git is still there, and one that a sparse checkout leaves
+/// away is not.
+///
+/// None of `filters` is started. The files that go through a foreign one are left
+/// out and returned: git-crypt is one, and what it hides must not get into the
+/// repository as it is.
+pub(crate) fn stage(wt: &Path, filters: &Filters, env: &[(&str, &OsStr)], limit: Duration) -> Result<Vec<FileRow>> {
+    let with = |args: &[&'static str]| [filters.settings(), args.to_vec()].concat();
+    let status = with(&[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignore-submodules=dirty",
+    ]);
+    let changed = git::output_from(wt, &status, env, Stdio::null(), limit)?.good(&status)?;
+    let entries = changed.split(|b| *b == 0).filter(|entry| !path_of(entry).is_empty());
+    let nested = |entry: &&[u8]| entry.starts_with(b"??") && entry.ends_with(b"/");
+    let mut entries: Vec<&[u8]> = entries.filter(|entry| !nested(entry)).collect();
+    let mut left_out = Vec::new();
+    let list = temp_index().with_extension("paths");
+    let tell = |args: &[&str], entries: &[&[u8]]| -> Result<Vec<u8>> {
+        let paths = entries.iter().flat_map(|entry| [path_of(entry), &[0]].concat());
+        std::fs::write(&list, paths.collect::<Vec<u8>>())?;
+        git::output_from(wt, args, env, File::open(&list)?.into(), limit)?.good(args)
+    };
+    let result = (|| {
+        if !filters.foreign.is_empty() {
+            let said = tell(&["check-attr", "-z", "--stdin", "filter"], &entries)?;
+            // For each file its path, the word `filter`, and the name of its filter.
+            let said: Vec<&[u8]> = said.split(|b| *b == 0).collect();
+            let is_foreign = |name: &[u8]| filters.foreign.iter().any(|one| one.as_bytes() == name);
+            let foreign = said.as_chunks::<3>().0.iter().filter(|one| is_foreign(one[2]));
+            let foreign: HashSet<&[u8]> = foreign.map(|one| one[0]).collect();
+            (left_out, entries) = entries.iter().partition(|entry| foreign.contains(path_of(entry)));
+        }
+        entries.retain(|entry| entry[1] != b' ');
+        // Git does not look behind a link, which may stand where the folder of a
+        // deleted file was. Of a conflict the letters say nothing about the disk.
+        let gone = |entry: &&[u8]| entry[1] == b'D' && !matches!(entry[0], b'U' | b'D');
+        let (gone, here): (Vec<_>, Vec<_>) = entries.iter().partition(|entry| gone(entry));
+        tell(&["update-index", "--force-remove", "-z", "--stdin"], &gone)?;
+        let mut here: Vec<Vec<u8>> = here.into_iter().map(<[u8]>::to_vec).collect();
+        let is_new = |entry: &[u8]| entry.starts_with(b"??") && entry.contains(&b'/');
+        if here.iter().any(|entry| is_new(entry)) && git::ignores_case(wt) {
+            let listed = git::output_from(wt, &["ls-files", "-z"], env, Stdio::null(), limit)?.good(&["ls-files"])?;
+            let folders = folders_of(&listed);
+            for entry in here.iter_mut().filter(|entry| is_new(entry)) {
+                *entry = in_known_folders(entry, &folders);
+            }
+        }
+        let here: Vec<&[u8]> = here.iter().map(Vec::as_slice).collect();
+        let update = with(&["update-index", "--add", "--remove", "--replace", "-z", "--stdin"]);
+        tell(&update, &here)
+    })();
+    let _ = std::fs::remove_file(&list);
+    result?;
+    Ok(left_out.into_iter().map(unread).collect())
 }
 
 /// The tree of the worktree's files as they are now (tracked and untracked,
-/// ignored files left out), written through a copy of its index. Not with
-/// `git add`, which starts git inside submodules (see [`git::status`]).
-fn snapshot_tree(wt: &Path) -> Result<String> {
-    let changed = git::run(
-        wt,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--no-renames",
-            "--untracked-files=all",
-            "--ignore-submodules=dirty",
-        ],
-    )?;
+/// ignored files left out), written through a copy of its index, and the changed
+/// files that are not in it.
+fn snapshot_tree(wt: &Path) -> Result<(String, Vec<FileRow>)> {
     let index = git::text(wt, &["rev-parse", "--path-format=absolute", "--git-path", "index"])
         .ok_or_else(|| anyhow!("cannot find the worktree's index"))?;
     let tmp = temp_index();
-    let list = tmp.with_extension("paths");
     let result = (|| {
         if Path::new(&index).is_file() {
             std::fs::copy(&index, &tmp)?;
         }
-        std::fs::write(&list, paths_to_update(&changed))?;
-        let env = [("GIT_INDEX_FILE", tmp.as_os_str())];
-        let args = ["update-index", "--add", "--remove", "--replace", "-z", "--stdin"];
-        let update = git::output_from(wt, &args, &env, File::open(&list)?.into())?;
-        if !update.ok {
-            bail!(
-                "git update-index failed: {}",
-                String::from_utf8_lossy(&update.stderr).trim()
-            );
-        }
-        let tree = git::output(wt, &["write-tree"], &env)?;
-        if !tree.ok {
-            bail!(
-                "git write-tree failed: {}",
-                String::from_utf8_lossy(&tree.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&tree.stdout).trim().to_string())
+        let path = git::path_with_lfs();
+        let env = [("GIT_INDEX_FILE", tmp.as_os_str()), ("PATH", &path)];
+        let filters = git::filters(wt)?;
+        let left_out = stage(wt, &filters, &env, git::TIMEOUT)?;
+        // It reads the files again that changed a moment ago.
+        let write = [filters.settings(), vec!["write-tree"]].concat();
+        let tree = git::output(wt, &write, &env)?.good(&write)?;
+        Ok((String::from_utf8_lossy(&tree).trim().to_string(), left_out))
     })();
-    let _ = std::fs::remove_file(&list);
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(tmp.with_extension("index.lock"));
     result
@@ -273,11 +372,12 @@ pub(crate) fn prepare(wt: &Path, default_ref: Option<&str>) -> Result<Review> {
         Some(b) if !b.is_empty() => (b, default_ref.map(String::from)),
         _ => (head.clone(), None),
     };
-    let snapshot = if dirty > 0 && dirty <= MAX_SNAPSHOT_FILES {
+    let made = if dirty > 0 && dirty <= MAX_SNAPSHOT_FILES {
         snapshot_tree(wt).ok()
     } else {
         None
     };
+    let (snapshot, mut left_out) = made.map_or((None, Vec::new()), |(tree, rows)| (Some(tree), rows));
     let target = snapshot.clone().unwrap_or_else(|| head.clone());
     let diff_args = |format: &'static str| {
         vec![
@@ -299,6 +399,11 @@ pub(crate) fn prepare(wt: &Path, default_ref: Option<&str>) -> Result<Review> {
         let counts = git::run(wt, &diff_args("--numstat"))?;
         parse_files(&names, &counts)
     };
+    left_out.retain(|row| files.iter().all(|f| f.path != row.path));
+    if !left_out.is_empty() {
+        files.append(&mut left_out);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     let by_attribute = generated_by_attribute(wt, &paths);
     for f in &mut files {
@@ -461,9 +566,69 @@ mod tests {
         run(root, &["mv", "moved.txt", "new ü.txt"]);
         // No longer tracked, but still there.
         run(root, &["rm", "-q", "--cached", "same.txt"]);
-        let tree = snapshot_tree(root).unwrap();
+        // Neither is a file of this repository, and git refuses the first.
+        for nested in ["empty", "own"] {
+            std::fs::create_dir(root.join(nested)).unwrap();
+            std::fs::write(root.join(nested).join("x.txt"), "x\n").unwrap();
+            run(&root.join(nested), &["init", "-q"]);
+        }
+        run(&root.join("own"), &["add", "."]);
+        run(&root.join("own"), &["commit", "-qm", "x"]);
+        let (tree, left_out) = snapshot_tree(root).unwrap();
         let names = git::text(root, &["ls-tree", "-r", "--name-only", &tree]).unwrap();
         assert_eq!(names, "folder/in it\nnew ü.txt\nsame.txt");
+        assert_eq!(left_out, []);
+    }
+
+    /// As git-crypt or `nbstripout --install` set it up, in the settings of the
+    /// repository itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_behind_a_filter_of_the_repository_is_listed_and_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".gitattributes"), "*.key filter=hide\n").unwrap();
+        for file in ["a.txt", "gone.key", "old.key", "same.key"] {
+            std::fs::write(root.join(file), "x\n").unwrap();
+        }
+        run(root, &["init", "-q"]);
+        let mark = root.join(".git/ran");
+        let hide = format!("touch {}; sed s/secret/hidden/", mark.display());
+        run(root, &["config", "filter.hide.clean", &hide]);
+        run(root, &["config", "filter.hide.required", "true"]);
+        run(root, &["add", "."]);
+        run(root, &["commit", "-qm", "x"]);
+        std::fs::remove_file(&mark).unwrap();
+        for (file, text) in [("a.txt", "y\n"), ("old.key", "secret 1\n"), ("new.key", "secret 2\n")] {
+            std::fs::write(root.join(file), text).unwrap();
+        }
+        std::fs::remove_file(root.join("gone.key")).unwrap();
+        let review = prepare(root, None).unwrap();
+        let rows = review
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.status.as_str(), f.binary));
+        assert_eq!(
+            rows.collect::<Vec<_>>(),
+            [
+                ("a.txt", "M", false),
+                ("gone.key", "D", true),
+                ("new.key", "A", true),
+                ("old.key", "M", true)
+            ]
+        );
+        assert!(!mark.exists(), "the filter ran");
+        for text in ["secret 1\n", "secret 2\n"] {
+            let file = root.join(".git/text");
+            std::fs::write(&file, text).unwrap();
+            let id = git::text(root, &["hash-object", "--no-filters", file.to_str().unwrap()]).unwrap();
+            assert!(
+                git::run(root, &["cat-file", "-e", &id]).is_err(),
+                "{text:?} is in the repository"
+            );
+        }
+        let hidden = review.file("old.key").unwrap();
+        assert_eq!(diff(root, &review, hidden).unwrap()["hunks"], json!([]));
     }
 
     #[cfg(unix)]

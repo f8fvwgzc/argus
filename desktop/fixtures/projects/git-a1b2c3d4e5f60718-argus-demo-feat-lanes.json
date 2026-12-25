@@ -1,0 +1,17 @@
+{
+ "branch": "feat/lanes",
+ "default_branch": "main",
+ "changed": 1,
+ "ahead": 5,
+ "unpushed": 1,
+ "upstream": "origin/feat/lanes",
+ "remote": "origin",
+ "gh": true,
+ "pr": {
+  "number": 41,
+  "url": "https://github.com/example/argus-demo/pull/41",
+  "state": "OPEN",
+  "title": "Port the lane graph"
+ },
+ "error": ""
+}

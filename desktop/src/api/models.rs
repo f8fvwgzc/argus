@@ -92,6 +92,8 @@ wire! {
     /// `400 {"error": "…"}` and `403 {"error": "…"}` bodies.
     pub struct ErrorBody {
         pub error: String,
+        /// `"trust"`: it works once the user has said that a folder can be trusted.
+        pub needs: String,
     }
 
     /// `GET status`: the whole state the web page polls every 3 s.
@@ -108,6 +110,8 @@ wire! {
         pub codex_home: Option<String>,
         pub settings: Settings,
         pub settings_error: Option<String>,
+        /// Where Codex compacts and who set that. Missing from a daemon before v0.5.
+        pub compaction: Option<Compaction>,
         pub repos: Vec<Repo>,
         pub graph_calls: Vec<GraphCall>,
         pub graphs: GraphsReport,
@@ -168,11 +172,26 @@ wire! {
         /// Reading several things in one step: `"off" | "trial" | "on"`. Empty from a daemon
         /// without it.
         pub batch_reads: String,
+        /// The line against thinking about what is settled already, in the same way.
+        pub focus_line: String,
+        /// The tokens at which Codex starts a compaction; 0 leaves it to Codex. `None` from a daemon
+        /// without it.
+        pub compact_limit: Option<i64>,
         /// Notes for right answers, each `"off" | "shadow" | "trial" | "on"` and empty from a daemon
         /// without it: where the time goes, tables and code that exist already.
         pub profile_notes: String,
         pub table_notes: String,
         pub duplicate_notes: String,
+    }
+
+    /// `status.compaction`: the limit that counts for Codex.
+    pub struct Compaction {
+        pub limit: i64,
+        /// `"argus" | "config" | "waiting" | "off"`: set here, set in Codex's own config, not asked for
+        /// yet, left to Codex.
+        pub state: String,
+        /// The state in a sentence.
+        pub text: String,
     }
 
     /// `status.profile_notes`, `status.table_notes`, `status.duplicate_notes`: what was counted, in the
@@ -294,6 +313,8 @@ wire! {
         pub packs_too_large: i64,
         pub packs_retired: i64,
         pub packs_no_graph: i64,
+        /// Messages the user typed that went out rewritten; 0 from a daemon before v0.5.
+        pub prompts_rewritten: i64,
         pub started_at: i64,
         pub finished_at: i64,
         pub input_tokens: i64,
@@ -321,9 +342,18 @@ wire! {
         pub cold_restarts: i64,
         pub cold_tokens: i64,
         pub raw_retries: i64,
+        /// Missing when OpenAI left nothing out, and from a daemon before v0.5.
+        pub withheld_reasoning: Option<Withheld>,
     }
 
-    /// `status.rules[]`: always 12 rows in rule order.
+    /// `sessions[].withheld_reasoning`: earlier thinking that OpenAI did not give back to the model.
+    pub struct Withheld {
+        pub items: i64,
+        /// OpenAI's word for the reason -> times, such as `prefix_mismatch`.
+        pub reasons: BTreeMap<String, i64>,
+    }
+
+    /// `status.rules[]`: every rule the daemon has, in rule order.
     pub struct RuleRow {
         pub id: String,
         /// `"lossy" | "lossless" | "measure_only"`.
@@ -403,7 +433,11 @@ wire! {
         pub argus: Proof,
         /// The test of reading several things in one step: with the line against without it.
         pub batch_reads: Proof,
+        /// The test of the line against thinking twice, in the same way.
+        pub focus_line: Proof,
         pub working_map: MapProof,
+        /// How much of the output and of the cost is thinking. Missing from a daemon before v0.5.
+        pub thinking: Option<Thinking>,
         pub calculated: Option<Calculated>,
         pub calculated_today: Option<Calculated>,
     }
@@ -462,6 +496,21 @@ wire! {
         pub no_partner_at_share: i64,
     }
 
+    /// `status.proof.thinking`: the thinking of the last `window_days` days.
+    pub struct Thinking {
+        pub window_days: i64,
+        pub tokens: i64,
+        pub output_tokens: i64,
+        /// 0 to 1; `null` while nothing is counted.
+        pub share_of_output: Option<f64>,
+        /// The same of the cost, with thinking counted at the price of output only.
+        pub share_of_cost: Option<f64>,
+        /// Tokens for one typed message.
+        pub per_message: Option<f64>,
+        /// The numbers in a sentence.
+        pub text: String,
+    }
+
     /// `status.proof.working_map`: what Codex looks up again after a compaction.
     pub struct MapProof {
         pub verdict: String,
@@ -489,7 +538,8 @@ wire! {
     pub struct MapTrial {
         pub with: MapArm,
         pub without: MapArm,
-        /// `find_calls`, `find_tokens`, and `net_tokens`: the tokens with the map's own counted.
+        /// `find_calls`, `find_tokens`, `net_tokens` (the tokens with the map's own counted) and,
+        /// where the daemon counted it, `reasoning_tokens`.
         pub effects: Vec<MapEffect>,
     }
 
@@ -776,7 +826,6 @@ wire! {
     pub struct CompactWhatIf {
         pub generated_at: i64,
         pub days: i64,
-        pub weights: CostWeights,
         pub sessions: Vec<WhatIfAnalysis>,
         pub total: Option<WhatIfTotal>,
         pub rollouts_read: i64,
@@ -879,7 +928,6 @@ wire! {
     pub struct TrimWhatIf {
         pub generated_at: i64,
         pub days: i64,
-        pub weights: CostWeights,
         pub stub_tokens: i64,
         pub rollouts_read: i64,
         pub policies: Vec<TrimPolicy>,
@@ -1068,9 +1116,14 @@ pub struct SettingsPatch {
     /// `"off" | "shadow" | "trial" | "on"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub working_map: Option<String>,
-    /// `"off" | "trial" | "on"`.
+    /// `"off" | "trial" | "on"`, as the next one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_reads: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_line: Option<String>,
+    /// 0, or 100,000 to 2,000,000 tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_limit: Option<i64>,
     /// `"off" | "shadow" | "trial" | "on"`, as the two below.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_notes: Option<String>,
@@ -1252,6 +1305,48 @@ mod tests {
         // The templates' part can be negative; a daemon that says nothing has not counted them.
         assert_eq!((calculated.prompts_once, calculated.prompts_counted), (-4, false));
         assert_eq!(proof.calculated_today, None);
+    }
+
+    #[test]
+    fn what_an_older_daemon_does_not_send_stays_unknown() {
+        let old: Status = from_value(&json!({
+            "settings": {"batch_reads": "off"},
+            "proof": {"batch_reads": {"verdict": "off"}},
+            "sessions": [{"id": "a", "reasoning_tokens": 5}]
+        }));
+        assert_eq!(old.compaction, None);
+        assert_eq!(
+            (old.settings.compact_limit, old.settings.focus_line.as_str()),
+            (None, "")
+        );
+        let proof = old.proof.unwrap();
+        assert_eq!((proof.thinking, proof.focus_line), (None, Proof::default()));
+        assert_eq!(old.sessions[0].withheld_reasoning, None);
+    }
+
+    #[test]
+    fn parses_the_compaction_the_thinking_and_what_was_withheld() {
+        let status: Status = from_value(&json!({
+            "settings": {"compact_limit": 0, "focus_line": "trial"},
+            "compaction": {"limit": 150000, "state": "argus", "config_limit": null, "models": [{"id": "gpt-6.2-sol"}],
+                           "text": "Codex compacts at 150,000 tokens, as set here."},
+            "proof": {"focus_line": {"verdict": "not_enough"},
+                      "thinking": {"window_days": 30, "tokens": 9, "share_of_output": 0.31, "share_of_cost": null}},
+            "sessions": [{"withheld_reasoning": {"items": 3, "reasons": {"prefix_mismatch": 3}}},
+                         {"withheld_reasoning": null}]
+        }));
+        // 0 is a choice, not a daemon that does not know the setting.
+        assert_eq!(status.settings.compact_limit, Some(0));
+        let compaction = status.compaction.unwrap();
+        assert_eq!((compaction.limit, compaction.state.as_str()), (150_000, "argus"));
+        assert!(compaction.text.ends_with("as set here."));
+        let proof = status.proof.unwrap();
+        assert_eq!(proof.focus_line.verdict, "not_enough");
+        let thinking = proof.thinking.unwrap();
+        assert_eq!((thinking.share_of_output, thinking.share_of_cost), (Some(0.31), None));
+        let withheld = status.sessions[0].withheld_reasoning.as_ref().unwrap();
+        assert_eq!((withheld.items, withheld.reasons["prefix_mismatch"]), (3, 3));
+        assert_eq!(status.sessions[1].withheld_reasoning, None);
     }
 
     #[test]

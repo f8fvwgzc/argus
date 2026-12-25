@@ -9,10 +9,11 @@ rust-version.workspace = true
 [dependencies]
 argus-core = { path = "../argus-core" }
 argus-filter = { path = "../argus-filter" }
-# How a shell line is read, what a command prints, and the closing line of a shortened output.
+# How a shell line is read, what a command prints, the closing line of a shortened
+# output and the file that keeps it whole.
 argus-proxy = { path = "../argus-proxy" }
 argus-retrieve = { path = "../argus-retrieve" }
-# Names the file that keeps a whole output after its content.
+# Tells whether a shell's startup files are still the same.
 blake3.workspace = true
 # Finds the few lines of interest in a session file that may be large.
 memchr = "2.8.3"

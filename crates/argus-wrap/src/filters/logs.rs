@@ -2,71 +2,16 @@
 //! counted.
 
 use super::Short;
+use argus_proxy::entries::{is_wrong, Entries, Line, TIME, VARIES};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::LazyLock;
 
-/// A time at the start of a line or in it.
-const TIMES: &str = r"\d{4}[-/]\d{2}[-/]\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?|\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +\d{1,2}\b";
-
 fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("the pattern is a valid regex")
 }
-
-static TIME: LazyLock<Regex> = LazyLock::new(|| regex(TIMES));
-
-/// What docker compose and kubectl write in front of a line to say where it is
-/// from, and a time after that.
-static START: LazyLock<Regex> = LazyLock::new(|| regex(&format!(r"^([\w.-]+\s+\| ?|\[pod/\S+\] )?((?:{TIMES}) ?)?")));
-
-/// Names and amounts that change from one line to the next: a UUID, a long hex
-/// number, any other number.
-static VARIES: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b(?:0x)?[0-9a-f]*\d[0-9a-f]{7,}\b|\d+(?:\.\d+)?")
-});
-
-/// A line that says something went wrong. But for `err`, a level in a few letters
-/// counts only in capitals (`[12:00:00 WRN]`, `[E]`), as does the `W1221` klog starts
-/// a warning with.
-static WRONG: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r"(?i)error|\b(?:err|eror)\b|warn|fail|exception|panic|fatal|critical|denied|refused|timed? ?out|traceback|\bE\d{3,}|not ok|cannot|unable|unhealthy|killed|abort|[✖✕✗✘❌]|(?-i:\b(?:WRN|FTL|PNC|CRT|CRIT|SEVERE|ALERT|EMERG)\b|\bW\d{4}\b|\[[CEFW][\] ])",
-    )
-});
-
-/// What looks like that and says that nothing did: `"error":null`, `failed=0`, Go's
-/// `err=<nil>`. The first form only when its value ends there, see [`VALUE_ENDS`].
-static NOTHING_WRONG: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r#"(?i)("?\b\w*(?:err|errors?|exceptions?|failed|failures?|warnings?)"?(?:\s*[:=]\s*|\s+)(?:null|nil|none|undefined|"?<nil>"?|false|0(?:\.0+)?|""|\{\}|\[\]))|\b(?:0|no) (?:err(?:ors?)?|failures?|failed|warnings?)\b"#,
-    )
-});
-
-/// What comes after a value: the end of its part, or the next name with a value.
-/// `ERROR: 0 of 5 replicas are ready` goes on in words.
-static VALUE_ENDS: LazyLock<Regex> = LazyLock::new(|| regex(r#"^(?:\s*(?:[,;|)}\]]|$)|\s+[\w."-]+[=:])"#));
-
-/// A line without what [`NOTHING_WRONG`] finds in it.
-fn without_nothing_wrong(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut at = 0;
-    for found in NOTHING_WRONG.captures_iter(line) {
-        let Some(all) = found.get(0) else { continue };
-        if found.get(1).is_none() || VALUE_ENDS.is_match(&line[all.end()..]) {
-            out.push_str(&line[at..all.start()]);
-            at = all.end();
-        }
-    }
-    out.push_str(&line[at..]);
-    out
-}
-
-/// A line of a stack: `File "x.py", line 3, in f`, `at f (x.js:3:5)`, `x.go:12 +0x1d`.
-static FRAME: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r#"^\s+(?:File "[^"]*", line \d+|at \S|from \S+:\d+:in |\S+\.go:\d+|\.\.\. \d+ more|#\d+ \S)"#)
-});
 
 /// Entries alike are all shown up to this many.
 const ALIKE: usize = 7;
@@ -76,181 +21,6 @@ const SHOWN: usize = 3;
 /// says something: a status, an exit code, how many of three are ready. An entry
 /// with another value there is not like the others.
 const FEW: usize = 20;
-/// Lines an entry can have.
-const LONGEST: usize = 500;
-
-const TRACEBACK: &str = "Traceback (most recent call last)";
-
-/// A line read from where it says something.
-struct Line<'a> {
-    /// The container it is from.
-    source: &'a str,
-    /// It has a time of its own.
-    timed: bool,
-    body: &'a str,
-    /// Blanks in front of the body; a tab is as good as four.
-    indent: usize,
-}
-
-impl<'a> Line<'a> {
-    fn read(line: &'a str) -> Line<'a> {
-        let start = START.captures(line);
-        let part = |k: usize| start.as_ref().and_then(|c| c.get(k)).map_or("", |m| m.as_str());
-        let (source, time) = (part(1), part(2));
-        let body = &line[source.len() + time.len()..];
-        let blanks = body.chars().take_while(|c| c.is_whitespace());
-        Line {
-            source,
-            timed: !time.is_empty(),
-            body,
-            indent: blanks.map(|c| if c == '\t' { 4 } else { 1 }).sum(),
-        }
-    }
-
-    fn is_blank(&self) -> bool {
-        self.body.trim().is_empty()
-    }
-}
-
-/// The lines of a log, read as entries: a line with the indented ones below it,
-/// and all of what a program prints when it crashes. What belongs together is
-/// shown together or left out together.
-struct Entries<'a> {
-    lines: Vec<Line<'a>>,
-}
-
-impl<'a> Entries<'a> {
-    fn starts(&self, at: usize, limit: usize, with: &[&str]) -> bool {
-        at < limit && with.iter().any(|w| self.lines[at].body.starts_with(w))
-    }
-
-    fn is_traceback(&self, at: usize, limit: usize) -> bool {
-        at < limit && self.lines[at].body.contains(TRACEBACK)
-    }
-
-    /// The first line from `at` on that is not blank.
-    fn after_blank(&self, mut at: usize, limit: usize) -> usize {
-        while at < limit && self.lines[at].is_blank() {
-            at += 1;
-        }
-        at
-    }
-
-    /// The first blank line from `at` on.
-    fn block(&self, mut at: usize, limit: usize) -> usize {
-        while at < limit && !self.lines[at].is_blank() {
-            at += 1;
-        }
-        at
-    }
-
-    /// The end of line `at` with the lines after it that are indented below it.
-    fn with_details(&self, at: usize, limit: usize) -> usize {
-        let first = &self.lines[at];
-        let mut in_stack = first.body.contains(TRACEBACK);
-        let mut end = at + 1;
-        while end < limit {
-            let next = &self.lines[end];
-            in_stack |= FRAME.is_match(next.body);
-            let below = next.indent >= first.indent + 2 && !next.is_blank() && next.source == first.source;
-            // A logger may indent a line by the length of its level: after a
-            // time of its own only a line of a stack belongs to the one before.
-            if !below || (next.timed && !in_stack) {
-                break;
-            }
-            end += 1;
-        }
-        end
-    }
-
-    /// The end of Python's traceback at `at`: the error is the line after the
-    /// stack, and one that was raised while another was handled comes with that.
-    fn traceback(&self, at: usize, limit: usize) -> usize {
-        let mut end = self.with_details(at, limit);
-        loop {
-            if end < limit && !self.lines[end].is_blank() {
-                end = self.with_details(end, limit);
-            }
-            let link = self.after_blank(end, limit);
-            let next = self.after_blank(link + 1, limit);
-            let linked = self.starts(
-                link,
-                limit,
-                &[
-                    "During handling of the above exception",
-                    "The above exception was the direct cause",
-                ],
-            );
-            if !(linked && self.is_traceback(next, limit)) {
-                return end;
-            }
-            end = self.with_details(next, limit);
-        }
-    }
-
-    /// Where the entry that starts at `from` ends.
-    fn end(&self, from: usize) -> usize {
-        let limit = (from + LONGEST).min(self.lines.len());
-        let first = &self.lines[from];
-        let mut end = self.with_details(from, limit);
-        if self.is_traceback(from, limit) {
-            end = self.traceback(from, limit);
-        } else if self.is_traceback(end, limit) && self.lines[end].source == first.source && WRONG.is_match(first.body)
-        {
-            // `logger.exception("...")`: a line, and the traceback below it.
-            end = self.traceback(end, limit);
-        } else if self.starts(from, limit, &["panic: ", "fatal error: ", "goroutine "]) {
-            // Go: the stacks of its goroutines, each up to a blank line.
-            end = self.block(from, limit);
-            loop {
-                let next = self.after_blank(end, limit);
-                if !self.starts(next, limit, &["goroutine "]) {
-                    break;
-                }
-                end = self.block(next, limit);
-            }
-        } else if first.body.starts_with("thread '") && first.body.contains(" panicked at ") {
-            // Rust: the message is on the next line.
-            if end < limit && !self.lines[end].is_blank() {
-                end = self.with_details(end, limit);
-            }
-            while self.starts(end, limit, &["note: ", "stack backtrace:"]) {
-                end = self.with_details(end, limit);
-            }
-        } else {
-            // Java: what it was caused by. Others: the brackets that close an object.
-            let closes = |at: usize| {
-                let body = self.lines[at].body.trim();
-                !body.is_empty() && body.chars().all(|c| ")]},;".contains(c))
-            };
-            while end > from + 1 && end < limit && (self.starts(end, limit, &["Caused by: "]) || closes(end)) {
-                end = self.with_details(end, limit);
-            }
-        }
-        // Too long for one entry: its lines are taken one by one.
-        if end == limit && limit < self.lines.len() {
-            from + 1
-        } else {
-            end
-        }
-    }
-
-    fn all(&self) -> Vec<Range<usize>> {
-        let mut out = Vec::new();
-        let mut at = 0;
-        while at < self.lines.len() {
-            let end = self.end(at);
-            out.push(at..end);
-            at = end;
-        }
-        out
-    }
-}
-
-/// Whether a line says that something went wrong, or where.
-fn is_wrong(line: &str, body: &str) -> bool {
-    FRAME.is_match(body) || (WRONG.is_match(line) && WRONG.is_match(&without_nothing_wrong(line)))
-}
 
 /// How bad it is, in the words of a logger.
 const LEVELS: &str =
@@ -471,9 +241,7 @@ fn masked(lines: &[&str], read: &[Line]) -> (String, Vec<u64>) {
 /// and how many lines were left out. Of more than [`ALIKE`] entries alike the
 /// first two and the last stay, and the last says how many came before it.
 fn fold(lines: &[&str]) -> (String, usize) {
-    let read = Entries {
-        lines: lines.iter().map(|l| Line::read(l)).collect(),
-    };
+    let read = Entries::read(lines);
     let entries = read.all();
     // What is the same without its numbers, and the values each number has there.
     let mut kinds: HashMap<String, usize> = HashMap::new();
@@ -935,10 +703,7 @@ mod tests {
     fn what_a_program_prints_when_it_crashes_is_one_entry() {
         let ends = |text: &str| {
             let lines: Vec<&str> = text.lines().collect();
-            let read = Entries {
-                lines: lines.iter().map(|l| Line::read(l)).collect(),
-            };
-            read.all().iter().map(|r| r.len()).collect::<Vec<_>>()
+            Entries::read(&lines).all().iter().map(|r| r.len()).collect::<Vec<_>>()
         };
         for (text, want) in [
             ("a\nError: boom\n    at f (x.js:3:5)\n    at g (x.js:9:1)\nb\n", vec![1, 3, 1]),

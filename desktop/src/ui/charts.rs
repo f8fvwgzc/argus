@@ -49,7 +49,7 @@ pub fn mix_parts(b: &UsageBucket) -> [(&'static str, i64); 4] {
         ("Cached input", cached),
         ("Fresh input", input - cached),
         ("Output", output - reasoning),
-        ("Reasoning", reasoning),
+        ("Thinking", reasoning),
     ]
 }
 

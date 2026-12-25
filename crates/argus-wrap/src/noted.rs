@@ -2,7 +2,7 @@
 //! ([`crate::rules`]), and what its shell does not run as a program
 //! ([`crate::startup`]). Each is a file of its own, which only the user can read.
 
-use crate::keep::{create_private, create_private_dir};
+use argus_proxy::keep::{create_private, create_private_dir};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::fs::{self, File};

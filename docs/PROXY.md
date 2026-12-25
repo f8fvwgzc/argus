@@ -10,10 +10,10 @@ Codex desktop app / Codex CLI  ->  argus on 127.0.0.1:8787  ->  OpenAI
   what it understands, and relays the streamed answer untouched;
 - the **owner of the graphs**: one database per folder you add, kept fresh;
 - the **graph tools** for the agent, over MCP on HTTP (`/mcp`);
-- a **page** (`/`) that shows input, cached, output and reasoning tokens per session,
+- a **page** (`/`) that shows input, cached, output and thinking tokens per session,
   what each rule did, the packs, Codex's background requests, the cache monitor, the
-  fixed prefix, whether Argus saves (as far as your own conversations prove it), the two
-  tests and the folders in the graph.
+  fixed prefix, whether Argus saves (as far as your own conversations prove it), what
+  thinking costs, the tests and the folders in the graph.
   `argus report` prints the same page as plain text (`--redact` to share it, `--json` for
   the status JSON).
 
@@ -38,7 +38,8 @@ The model is whatever the agent asked for. So is the reasoning level, unless
   ready at that moment. A genuine first request carries no earlier turn: no reasoning,
   tool call or tool output, assistant message, compaction item or item reference, no
   second typed message, no compaction summary or turn-aborted notice, no
-  `previous_response_id`, and it is not the request for a compaction's summary. A
+  `previous_response_id`, and it is not the request for a compaction's summary. What the
+  desktop app or an editor adds to a message by itself is no earlier turn. A
   conversation Argus first meets midway (a resumed or forked thread, one started before Argus
   was connected, a lost record) keeps the client's effort for good; its reason says "not
   applied: the conversation was already under way when Argus first saw it".
@@ -46,6 +47,11 @@ The model is whatever the agent asked for. So is the reasoning level, unless
   conversation, the request for a compaction's summary included, gets the same effort,
   even if the setting changes or the daemon restarts, so the prompt cache is never broken
   by it.
+- Newer versions of Codex send a level you change as an item of its own behind your message
+  (`configuration_update`), and leave `reasoning.effort` at the value the conversation began with.
+  Such a level is your choice: a first request that has one is not lowered. A conversation lowered
+  before keeps its `reasoning.effort`, because a change of it would cost the cache, and your new
+  level counts from its message on. The status has the level that counts (`effort` of the session).
 - Held-out conversations and Codex's background requests (and background sessions) are
   never changed, and neither are runs of the issue board: their level is the one chosen on
   the issue or in a rule. The recommendation is still logged. The holdout arm measures the rules, the packs and, with `router_apply` on,
@@ -95,30 +101,44 @@ shortened outputs, packs and enhanced requests. So when the first request of a
 conversation already has a history, Argus looks among the conversations it has in memory for
 the one whose last request starts with the most of the same items, and takes over its
 decisions: the shared items go out with the same bytes, and the cache serves them. They
-must share an item of a turn the model answered, or the parent's whole last request: the
-same first words alone make no copy. `serve.log` has a line for it (`argus: conversation
-1a2b3c4d is a copy of 5e6f7a8b: its first 120 items go out as they did there`). Nothing is
-counted twice, and what the parent did after the copy was made is not taken over. While
-the parent is in a request of its own, the copy waits for it (35 seconds at most).
+must share something that no other conversation has, such as a tool call or the model's reasoning:
+the same first words, and the same short answer to them, make no copy. For the thread that Codex
+names, the first words are enough. The `id` of an item does not count: Codex gives the first
+items of a copy new ones, and the model never sees them. `serve.log` has a line for it (`argus:
+conversation 1a2b3c4d is a copy of 5e6f7a8b: its first 120 items go out as they did there`).
+Nothing is counted twice, and what the parent did after the copy was made is not taken over.
+While the parent is in a request of its own, the copy waits for it (35 seconds at most).
+
+When Argus restarted since the parent's last request, the parent's history was compacted since,
+or the copy has more in front of what you type in it, as a side chat has, it goes by the name
+Codex gives: a fork says which thread it was made of, and a sub-agent which one started it. What
+was decided for the parent is known by the text of each item, from memory or else from its
+record, so the items of the copy still go out as they did there (`argus: conversation 1a2b3c4d
+is a copy of 5e6f7a8b, as Codex says`). Two things cannot be found again: where a note of a
+conversation from before 0.5.0 stood, and a pack that went with a compaction of the parent.
 
 A copy is put in its parent's arm of the holdout, since what Argus changed in the parent is
 in its history; with `holdout_share` at 0 again, a copy of a held-out conversation is an
-ordinary one. A background session of Codex is never a parent, and a parent Argus has not
-seen since it started is not looked up. A history without a parent goes out exactly as
-Codex sends it.
+ordinary one. A background session of Codex is never a parent. A history without a parent goes
+out exactly as Codex sends it.
 
-Never touched: the system prompt, tool definitions, reasoning items, tool calls
-(code-mode scripts included), patches, diffs, reads of a line range that does not start
-at the top, and any output the proxy cannot classify with certainty. A request in which
-nothing was replaced or added is forwarded as the exact bytes that came in.
+Never touched: the system prompt, tool definitions, reasoning items, tool calls (code-mode
+scripts included), patches, and what the desktop app or an editor adds to a message by itself
+(newer versions of Codex send that as a `function_call_output` without a `call_id`). A diff and
+a read of a line range that does not start at the top come without what stands further up in the
+request already (`repeat_pointer`, `repeat_lines`), and are otherwise as they were. An output
+the proxy cannot classify with certainty loses no more than that, what `inert` takes out, and
+the middle of a very long one (`long_output`). A request in which nothing was replaced or added
+is forwarded as the exact bytes that came in.
 
 ### The rules for tool outputs
 
 | Rule | What it does | Default | Its `argus:` line | How to get the content back |
 |---|---|---|---|---|
-| `check` | A test, lint, type-check or build run (pytest, cargo `test`/`build`/`check`/`clippy`/`nextest`, jest, vitest, tsc, eslint, pyright, mypy, ruff, flake8, go `test`/`build`/`vet`, golangci-lint `run`, Maven, Gradle, gcc, clang) becomes every failure the tool listed, every warning grouped by rule with all its locations, or one line when it passed (see "When a pass is stated"). Lines that no parser reads, such as what a test printed or why one was skipped, follow under `also printed:`, all of them up to 4,000 bytes (3,000 for one of several steps); of more only those that look like an error or a warning, what stands around the errors, and the last ones. Hundreds of failures keep their files, lines and rules; their messages are cut to fit 12,000 bytes, and a line says so. Left as it is when the command asks for more than a result (`--nocapture`, coverage, benchmarks, durations, a list of tests) | on | ``argus: output of `cargo` reduced to its result and its 3 warnings (every location listed). Running the same command again before changing anything prints it whole.`` | Run the same command again before changing anything |
-| `search_cap` | An `rg`, `grep`, `git grep` or `ag` search (alone, or piped only into `head`, `tail`, `sort`, `uniq`, `grep` or `rg`) with 60 or more matching lines that make up at least half of its non-blank lines is capped: the files the task is about first, then the files with the most matches, 6 lines per file, 60 in all. Lines that are not matches stay where they are | on | `path: (+4 more matching lines in this file)` after a capped file, and a closing line: ``argus: 60 of 412 matching lines shown, from 14 of 37 files. Not shown: a.py (12), b.py (3), ... Narrow the pattern or search one file to see the rest, or run the same search again before changing anything to see it whole.`` Every file left out is named with its count while the list fits in about 1,000 tokens, then `, and k more files (m matching lines; rg -l with the same pattern lists them)` | Narrow the pattern, search one file, or run the same search again before changing anything |
+| `check` | A test, lint, type-check or build run (pytest, cargo `test`/`build`/`check`/`clippy`/`nextest`, jest, vitest, tsc, eslint, pyright, mypy, ruff, flake8, go `test`/`build`/`vet`, golangci-lint `run`, Maven, Gradle, gcc, clang) becomes every failure the tool listed, every warning grouped by rule with all its locations, or one line when it passed (see "When a pass is stated"). Lines that no parser reads, such as what a test printed or why one was skipped, follow under `also printed:`, all of them up to 4,000 bytes (3,000 for one of several steps); of more only those that look like an error or a warning, what stands around the errors, and the last ones. When no command names the tool, lines of the rest that say something failed or are unlike all the others stand above them, in up to 250 tokens. Hundreds of failures keep their files, lines and rules; their messages are cut to fit 12,000 bytes, and a line says so. Left as it is when the command asks for more than a result (`--nocapture`, coverage, benchmarks, durations, a list of tests) | on | ``argus: output of `cargo` reduced to its result and its 3 warnings (every location listed). Running the same command again before changing anything prints it whole.`` | Run the same command again before changing anything |
+| `search_cap` | An `rg`, `grep`, `git grep` or `ag` search (alone, or piped only into `head`, `tail`, `sort`, `uniq`, `grep` or `rg`) with 40 or more matching lines that make up at least half of its non-blank lines is capped. First come the files with a line that defines what was looked for (a function, type, table or constant whose whole name the pattern matches), then the files the task is about (those that the packs before it in the request name), then those with the most matches; tests, fixtures and generated files last. Shown are the lines that define it and 3 others per file, 25 in all, more per file when few files have matches; when more lines than that define it, up to 60 of these. A search with matches in one or two files only was narrowed down already: it is capped from 60 on, at 60. When Argus does not know what was looked for, it caps from 60 matching lines on, 6 per file and 60 in all. For a pattern that most of the lines do not have, the files the task is about come first; for a script it cannot read, those with the most matches, whatever the packs name. Lines that are not matches stay where they are | on | `path: (+4 more matching lines in this file)` after a capped file, and a closing line: ``argus: 25 of 412 matching lines shown, from 9 of 37 files. Not shown: a.py (12), b.py (3), ... Narrow the pattern or search one file to see the rest, or run the same search again before changing anything to see it whole.`` Every file left out is named with its count while the list fits in about 1,000 tokens, then `, and k more files (m matching lines; rg -l with the same pattern lists them)` | Narrow the pattern, search one file, or run the same search again before changing anything |
 | `repeat_pointer` | The same output of 2,000 bytes or more a second time, while the first copy, sent whole, is still in the request, becomes one line. Never a pointer to a shortened copy | on | ``argus: identical to the output of run 2 of `cargo test` earlier in this conversation (304 lines, first line: "running 12 tests"); it is not repeated here.`` | The first copy is in the conversation; once it is gone (after a compaction) the item is decided again |
+| `repeat_lines` | Lines a command prints that stand in an earlier output of the request already, whole and in the same order, become one line that names the place: 20 lines or more in a row, of 400 tokens or more. What is new goes out whole: of a file read again after an edit, the changed part. It does not need to know the command, so it holds for a script the proxy cannot read, for a diff and for a read further down as well. Only for an output that no other rule made shorter, and never a place where the lines are left out themselves. What another tool than a command gave stays as it is | on | ``argus: 125 lines of this output are left out here, because they stand unchanged further up, in the output of `cat src/pack.rs`: from "use std::fs;" to "}".`` (`in an earlier output` when the command is not known) | The lines are in the conversation; once they are gone (after a compaction) the output has them again. Or run the same again before changing anything |
 | `skeleton` | A read of a whole indexed file (`cat`, `cat -n`, `nl -ba`, or a range from line 1): definitions the task is not about keep their signature and first docstring line; each body of 8 or more lines is replaced by a marker. Only when the file inside the repository is exactly what was indexed and the output is exactly its lines from the top | shadow | `# argus: shortened view of svc/orders.py (lines 1-120): 2 definition(s) this task does not involve are reduced to their signature.` and ``# argus: 31 lines of function `create_order` left out; read them with: sed -n '5,35p' svc/orders.py`` | The `sed -n` in the marker; once a file's skeleton was sent, every later read of it is sent whole |
 | `inert` | Escape codes removed, carriage-return redraws applied, trailing blanks trimmed, and runs of 3 or more identical lines of 8 or more characters collapsed. Runs first, on every output except reads, diffs and JSON | on | `argus: the line above repeats 41 more times` | Nothing is lost: the line and its count are there |
 | `path_fold` | A list of 40 or more plain paths (`rg --files`, `rg -l`, `grep -l`, `git ls-files`, `git ls-tree --name-only`, `fd`, `find` without `-exec`, `-printf`, `-print0`, ...) writes each run of files in one folder as `dir/ a b c`, in the original order. Sent only when unfolding it gives back the input byte for byte | on | `argus: paths grouped by folder; a line "dir/ a b" stands for dir/a and dir/b.` | Nothing is lost |
@@ -126,12 +146,13 @@ nothing was replaced or added is forwarded as the exact bytes that came in.
 | `line_clip` | A numbered search match (`path:line:text`, or rg's heading layout) whose text is over 500 characters keeps 300 characters from 100 before the pattern's first match (from the start when the pattern does not match) | shadow | `...[argus: +4210 chars; whole line: sed -n '17p' dist/app.js]` | The `sed -n` in the marker |
 | `noise` | Progress lines of a command that exited with code 0, from a table of entries: installs (npm, pnpm, yarn, bun, pip, uv, poetry, bundle, composer, brew, `cargo fetch`/`update`/`install`), `git push`/`pull`/`fetch`/`clone`, the hints of a long `git status`, wget, `docker build`/`pull`, make, `terraform plan`, pre-commit. A line that mentions an error, a warning, a failure, a deprecation, a vulnerability, security, a denial, a conflict, a fatal condition or a URL is always kept, and so is a `remote:` line that is not git's own progress counter. There is never a cap on lines | shadow | ``argus: 214 progress lines of `npm install` left out (exit code 0).`` | Run the same command again before changing anything |
 | `lockfile` | A whole read of `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml` or `yarn.lock` becomes its sorted `name@version` list | shadow | ``argus: Cargo.lock shown as its package list (60 packages, name@version, sorted); hashes, sources and dependency lists are left out. Find an entry with: rg -n -A4 'name = "NAME"' Cargo.lock`` | The `rg` in the marker, or a range read |
+| `long_output` | An output of more than 4,000 tokens that no rule for its command could read, when it is what a program says while it runs (a build, tests, a server's log, progress, a table): its first lines (about 600 tokens), its last (about 1,000) and, of those between them, up to 900 tokens, in this order: what failed, with the lines after it that say why; other errors; the start of another part and totals; lines unlike all the others (a `UU` among hundreds of ` M`, `0/1` among `1/1`, `v1.3.9` among `v1.4.2`); warnings. Where many lines have a word for an error, as `timeout 5 s` on each, those unlike the others come first. What says something new comes first, and a test that passed is no error, whatever it is called. Of a long stack the start, the end and what caused it stay. Equal lines in a row are counted, and a very long line is cut in its middle. Source code, configuration, documents, patches, lists of commits and JSON stay whole, also when a script prints them, and so does an output of which it is not clear what it is. Of a command that prints files (`cat`, `sed`, `git show`, also in a container or over `ssh`) only a plain log is cut | on | `argus: lines 26-411 left out (386 lines)` for each gap, which also says how many of them look like an error or a warning (not when most lines only have a word for one), and a closing line, which ends with `some of those unlike the rest` where there was no room for all of them: `argus: the first and the last lines of a long output, and those in between that look like an error, a warning or a total, or are unlike the rest; 2481 of 14212 tokens shown, whole output: /tmp/argus-501/long-3f2a9c1b04.txt` | Read the file or search in it, or run the same again before changing anything |
 | `rerun_delta` | What a diff against the latest copy of the same command sent whole in the request would save. Measured only, never sent | measured | none (never sent) | - |
 | `read_delta` | What a diff against an earlier whole read covering the same lines would save: a read inside an earlier one is compared with its own lines of it, so a narrower re-read after an edit counts. Measured only, never sent | measured | none (never sent) | - |
 
-Every result except the repeat pointer is sent only when the output had at least 400
-tokens and the result is at most 70% of it. Which rules run depends on what the command
-was for:
+Every result except those of `repeat_pointer` and `repeat_lines` is sent only when the output
+had at least 400 tokens and the result is at most 70% of it. Which rules run depends on what
+the command was for:
 
 | Command | Rules, in order |
 |---|---|
@@ -144,12 +165,13 @@ was for:
 | A read further down, a diff | none |
 | `rtk <cmd>`, or output with RTK's markers; output that `argus wrap` shortened | `inert` only |
 | `ARGUS_RAW=1` anywhere in the call | none |
-| Any other command | `inert`, then `check` judged by the content; if the output is not a check run and the exit code is known to be 0, `noise` |
-| No known command (a script the proxy cannot read, the rest of a command that ran on) | escape codes and carriage returns only, `check` by content, `search_cap` for numbered matches only |
+| Any other command | `inert`, then `check` judged by the content; if the output is not a check run, `noise` when the exit code is known to be 0, and `long_output` when nothing made it shorter |
+| No known command (a script the proxy cannot read, the rest of a command that ran on) | escape codes and carriage returns only, `check` by content, `search_cap` for numbered matches only, and `long_output` when nothing made it shorter |
 | Another tool, such as one of an MCP server | escape codes and carriage returns only, and `json_minify` unless its name looks like a file reader. Nothing is left out, since nothing could bring it back; only a tool that is given a command (`command`, `cmd`) is read like the row above |
 
-An output still sent whole after its rules may then become a repeat pointer, and the
-measured deltas are counted for it.
+An output still sent whole after its rules may then become a repeat pointer. If it does not,
+`repeat_lines` looks at what commands printed, but not at what `rtk` or `argus wrap` made
+shorter. For what goes out whole then, the measured deltas are counted.
 
 A command is read after dropping leading statements that print nothing (`cd DIR`,
 `export A=b`, `A=b`, `set -euo pipefail`) and wrappers that do not change what is printed
@@ -189,8 +211,8 @@ checks above.
 
 ## Getting back what was left out
 
-Every `argus:` line names a way back (the table above). Two ways work for any command the
-proxy can read:
+Every `argus:` line names a way back (the table above). `long_output` keeps the whole output in a
+file. Two other ways work for any command the proxy can read:
 
 - **Run the same command again with nothing changed in between.** When an earlier call
   in the conversation ran the same normalised command, its output was shortened by a
@@ -207,7 +229,24 @@ proxy can read:
   approval saved for the command alone and may ask again.
 
 The first way needs a command the proxy knows. Where it judges an output by its content alone (a
-script it cannot read, the rest of a command that ran on), the `argus:` line names the second.
+script it cannot read, the rest of a command that ran on), the `argus:` line names the second. What
+`long_output` cut or `repeat_lines` left out is an exception: the same script again, word for word and
+with nothing changed in between, is sent whole as well.
+
+**The file of `long_output`.** The whole output is written to `/tmp/argus-<uid>/long-<hash>.txt`
+before the shorter one goes out, and the closing line names it. Only you can open the folder. A file
+goes two days after it was last used, as those of `argus wrap` do (see "The closing line and the
+file"); while the conversation goes on, one that was cleared away is written again. What a call reads
+in such a file, also in one of `argus wrap` and in whatever way it does (`sed`, `cat`, a variable, a
+loop, Python), is never shortened. When Codex had already cut the
+output itself, the file has what was left, and the line says so: `(what Codex left of it)`.
+
+There is no file, and nothing is cut, when the call names a secret (a word with `token`,
+`password`, `passwd`, `secret`, `credential`, `auth`, `apikey`, `api_key` or `api-key` in it), in
+shadow and in a held-out conversation. Where a file cannot be written, and where Codex could not read it, the output is cut
+and the closing line says to run it again with `ARGUS_RAW=1` in front. Codex could not read it when
+Argus runs in a container or listens for other machines too, and when Codex has other computers to run
+commands on (`environments.toml`).
 
 ## Packs: when they are added and how long they stay
 
@@ -237,7 +276,8 @@ only when all of these hold (in brackets, what the page counts when that check f
   board brings its brief (`brief.rs`: the code the issue is about, remembered facts and
   earlier runs) in the same `<argus_context>` frame. Nothing inside a brief can end that
   frame: a tag of that name in a fact or a title loses its `<`;
-- the message is at most 8,000 bytes, and the conversation has had fewer than 6 packs;
+- the message is at most 8,000 bytes, and fewer than 6 packs stand before it in the
+  request ("at the limit"): one that a compaction took away makes room for another;
 - the message names a symbol or clearly matches one (a search hit that shares at least
   two words with it);
 - it is not a copy of a message typed earlier in the same request;
@@ -317,9 +357,10 @@ starting points, so a later message about the same code may get a pack again.
   older version recorded as an ordinary one had packs; waiting adds no folder); a request
   sent without it leaves the pack out without deciding it again, so the pack comes back
   once the graph is ready.
-- Every pack the conversation added before a restart, retired ones included, counts
-  toward its 6 packs, and the packs a held-out conversation would have added count the
-  same way and make its next one a follow-up.
+- The 6 packs are counted in the request itself, so they are the same after a restart.
+  The packs a held-out conversation would have added count the same way while the daemon
+  runs; after a restart it only knows that there were some, and its next one is a
+  follow-up.
 
 The page and the status count, over the sessions not held out and per session, the packs
 added (also from the ledger, so a session of v0.0.2, which had no counts, is counted),
@@ -619,18 +660,81 @@ than 150,000 input tokens per request on average, the latest first, each with wh
 last request was recorded: every request of such a session re-sends that many tokens. The
 status gives the same list (`long_sessions`, with `started_at` and `finished_at`).
 
-It is a report only. Argus never edits Codex's configuration; what to do is your choice.
-Two things make each request smaller:
+It is a report only; what to do is your choice. Two things make each request smaller: a new
+session per task, and a lower limit for the compaction.
 
-- a new session per task;
-- a lower `model_auto_compact_token_limit` in `~/.codex/config.toml`. Codex compacts a
-  conversation when its context reaches this limit (when it is not set, the model's own
-  limit), at most 90% of the model's context window, so a lower value compacts sooner and
-  keeps later requests smaller. The cost: after a compaction Codex works from its summary
-  and the messages it kept, not the whole history, so it may have to read files again;
-  each compaction is one more model request over the whole history; and the compacted
-  history is new to the provider's cache. At a compaction Argus retires the packs of older
-  messages (see "How long a pack stays").
+## The compaction limit
+
+When the context of a conversation reaches a limit, Codex compacts it: the model writes a summary,
+and the conversation goes on from that and the messages Codex kept. Until then every request sends
+the whole context again. Codex's own limit is 90% of the model's context window: 244,800 tokens of a
+window of 272,000, which most models have, and 450,000 of the 500,000 that GPT-6.2 Sol, GPT-6.1 Sol
+and GPT-6.1 Terra have in newer versions of Codex. `compact_limit` (150,000 unless you change it) sets
+a lower one, and writes nothing into Codex's configuration.
+
+**How Codex gets it.** With a ChatGPT sign-in Codex asks for its list of models through Argus
+(`GET /v1/models`), when it starts and then every four and a half minutes. Each model in the list
+can have a limit, `auto_compact_token_limit`. Argus writes the number there on the way back:
+
+- only where the list has none, and only when it is below 90% of the model's window, where Codex
+  compacts anyway;
+- never for `codex-auto-review`, Codex's approval reviewer: Codex keeps a limit of yours away from it
+  as well;
+- and changes nothing else. Every other byte of the list stays as it came, and so do the headers
+  (`ETag` and `X-Models-Etag` among them) except for the length.
+
+A list that Argus cannot read goes through byte for byte: one that is compressed, broken or larger
+than 8 MiB, and the other kind of list that an API key gets.
+
+**What counts in the end** (Codex 0.160.0):
+
+- `model_auto_compact_token_limit` in a settings file of Codex wins over the list. Argus reads your
+  `config.toml`, `/etc/codex/config.toml` and the files a company manages, and the page says which of
+  them has a limit. It does not name one in a project's own `.codex/config.toml`, in a profile
+  (`<name>.config.toml`) or after `-c`; these win too.
+- No limit is higher than 90% of the model's window, or of `model_context_window` where you set that.
+- Codex finds a model's entry by the start of its name: `gpt-6-luna` also counts for
+  `gpt-6-luna-2026-12-01` and `openai/gpt-6-luna`. A model without an entry, such as one you wrote into
+  `config.toml` before your account has it, gets no limit from Argus;
+  `model_auto_compact_token_limit` in `~/.codex/config.toml` counts for it too. The status says so when a
+  conversation of the last day used such a model.
+- A list that your company keeps itself (`model_catalog_url` of a provider) does not come through Argus,
+  so its models get no limit from Argus either. The line in `config.toml` counts for them as well.
+- A new limit counts from the next message you type after Codex has fetched the list again: when it
+  starts, or within five minutes while it runs.
+- Codex 0.160.0 compares the limit with what the conversation has so far. Newer versions (seen in
+  0.180.0) count the message that waits too, so the summary can come one message earlier.
+- With an API key Codex behind Argus does not fetch this list: it knows only the models that are built
+  into it, and one that is newer than your Codex is missing in its picker. Write
+  `model_auto_compact_token_limit = 150000` into `~/.codex/config.toml` yourself then.
+- A Codex that Argus starts itself, for an issue or a chat, gets the limit along with its other
+  settings, also with an API key, when Codex is not connected and when it is set to another address or
+  provider, unless one of the files that Argus reads has one, or the project's own `.codex/config.toml`
+  in a project that Codex trusts: it leaves the settings of any other out. There it wins over one that
+  the list has for a model.
+
+**What a lower limit costs.** Codex works from its summary after a compaction, not from the whole
+history, so it may have to read files again. Each compaction is one more request over the whole
+context, and what follows it is new to the provider's cache. Argus then retires the packs of older
+messages (see "How long a pack stays"). "What if Codex compacted sooner?" estimates both sides for
+your own past sessions.
+
+**It is not part of the comparison.** Codex has one list for all conversations, so the limit holds in
+those that are held out as well, and in both arms of `argus ab`. No number of either shows what the
+limit does.
+
+The status says how it stands (`compaction`):
+
+| `state` | Meaning |
+|---|---|
+| `argus` | Codex has the limit that is set here. `text` also says where it does not count: a model with a limit of its own, or one without an entry |
+| `config` | A settings file of Codex has a limit of its own, which wins, also over a `compact_limit` of 0; `config_limit` and `config_source` say which |
+| `waiting` | Codex does not have the limit yet: it has not asked for its list since Argus started or since the limit was changed. Or it cannot have it: Codex is not connected, works with an API key now, Argus could not read the list, or no model in it takes the limit. `text` says which |
+| `off` | `compact_limit` is 0 |
+
+`models` is the last list Codex asked for: per model its window, the limit the list itself had
+(`own`) and the one Codex got (`limit`). `asked_at` is when that was. Both are empty after a restart of
+Argus, and once Codex works with an API key.
 
 ## Code mode
 
@@ -667,7 +771,11 @@ parts and every part that is not text stay as they are.
   judged by the content of its output alone, which only cleans escape codes, shortens
   recognised check runs and long lists of numbered search matches (`path:line:text`, or
   rg's heading layout); a line that merely starts with `name:` (YAML keys, test ids,
-  `host:port`) is never taken for a match there.
+  `host:port`) is never taken for a match there. A long output that is none of these is
+  cut by `long_output`, and lines that stand further up already are left out by `repeat_lines`,
+  but not when the script calls a tool that is no command, such as one of an MCP server: what a
+  tool answers stays whole. What `wait` and `write_stdin` bring is judged by the call that started
+  the command, and stays whole when that call is no longer in the conversation.
 
 ## RTK
 
@@ -712,7 +820,8 @@ A line is left alone:
 - when the approval policy is not `on-request` or `never`;
 - when Codex asks to run it outside the sandbox, with more permissions, or in a terminal (in a
   script `argus wrap` sees the terminal itself, and changes nothing);
-- when Codex may run commands on another computer (`environments.toml`, `CODEX_EXEC_SERVER_URL`);
+- when Codex may run commands on another computer (`environments.toml`, `CODEX_EXEC_SERVER_URL`), or
+  says that this one runs there, as newer versions do;
 - when the program's name is a function, an alias or built in, in the shell Codex starts. Argus asks
   that shell: once a turn, and again when one of its start files (`~/.zshenv`, `~/.zprofile`,
   `~/.bash_profile`, ...) has changed or Codex has noted what your terminals have
@@ -725,8 +834,10 @@ A line is left alone:
   time Argus waits until a start file changes. zsh and bash are both asked when the call names a
   shell. A function or an alias that stands in a start file itself counts whenever it is set. The
   shell is asked in your home folder, never in the project's, and without the project's folders in
-  `$PATH`: what a start file loads or runs from there would be outside of Codex's sandbox. So what
-  yours load from elsewhere for one folder only is not seen;
+  `$PATH`: what a start file loads or runs from there would be outside of Codex's sandbox. The
+  project's are the folder the session began in, the one Codex works in and the one the command
+  starts in, also where a link or `..` in `$PATH` leads there. So what yours load from elsewhere for
+  one folder only is not seen;
 - when the line itself gives a name to something else (`alias`, `eval`), or loads a file (`. ./env.sh`)
   that does so for the program, or that Argus cannot follow. Such a file is read, never run;
 - for `docker`, `kubectl`, `gh` and others that talk to a server or a daemon, unless Codex has full
@@ -746,7 +857,7 @@ A line is left alone:
 
 | Command | Codex reads |
 |---|---|
-| Tests, linters, type checks, builds (also `npm test`, `make check`, ...) | what the `check` rule makes of it: the failures and warnings the tool listed and what else was printed, or the result. Of a failed run that nobody can read, the lines around the errors and the end, once it is longer than Codex would show; when not all errors fit, a few test failures come before hundreds of a linter's remarks, and the closing line says that only some are there |
+| Tests, linters, type checks, builds (also `npm test`, `make check`, ...) | what the `check` rule makes of it: the failures and warnings the tool listed and what else was printed, or the result. `npm test`, `make check` and the like can run several programs, so of the lines the result has no room for, those that say something failed or are unlike all the others stand below `also printed, unlike the rest:`, in up to 250 tokens. When nobody can read what `npm test`, `make check` and the like printed, more than 4,000 tokens of it are cut as the proxy's rule `long_output` does it. So is any other failed run in which nobody can read what failed, once it is longer than Codex would show; where that rule would leave it whole, the lines around the errors and the end stay, and where no line looks like an error, it is cut all the same. When not all errors fit, a few test failures come before hundreds of a linter's remarks, and the closing line says that only some are there |
 | `git log` | one line per commit: name, day, author when there are several, subject. Up to 5 commits keep their messages; of more, `[+N lines]` stands for each message. With patches it is read as `git diff` is |
 | `git status` | without git's hints; 30 or more files by folder |
 | `git diff`, `git show`, `git log -p` | the patches, without those of lock files, built, generated and deleted files. When the rest is over 8,000 tokens, more files are left out, or all but the first part of one. Each is named with what happened to it (new, renamed, a changed mode, binary, in conflict), its size and its lines in the kept file. A diff by words (`--word-diff`) stays as it is |
@@ -769,8 +880,9 @@ An output under 200 tokens stays as it is, and so does one whose short form woul
 of it, one that does not read as expected, and one that takes more than 10 seconds to shorten. When
 Codex would cut such an output, it is at least printed as a terminal shows it, with repeated lines
 counted, if that is so much shorter. File reads other than of a whole lock file are never
-shortened: Codex edits against them. Installs, `git push` and the like are not wrapped: a company may have put a check of its
-own in front of `npm` or `pip`, and a push may ask for a password.
+shortened: Codex edits against them. Installs, `git push` and the like are not wrapped: a company may
+have put a check of its own in front of `npm` or `pip`, and a push may ask for a password. A command
+that reads a file with a whole output is not wrapped either.
 
 A command that takes long says so after 8, 25 and 55 seconds and then every minute, with its last
 line, so Codex sees that it is alive; sooner when Codex said that it looks sooner (`yield_time_ms`).
@@ -779,14 +891,15 @@ line, so Codex sees that it is alive; sooner when Codex said that it looks soone
 
 A shortened output ends with a line like this:
 
-    argus: commits as name, day and subject; [+N lines] is a message left out; 710 of 6,607 tokens shown, whole output: /tmp/argus-501/3f2a9c1b04.txt
+    argus: commits as name, day and subject; [+N lines] is a message left out; 710 of 6607 tokens shown, whole output: /tmp/argus-501/3f2a9c1b04.txt
 
 The file has the output byte for byte, of a very large one the first 64 MB, and then the line says so.
 It is in `/tmp/argus-<uid>`, or in `$TMPDIR` when the sandbox closes `/tmp`; only the user can open the
-folder. A file goes two days after it was last used, the
-oldest first when they are more than 512 MB together. In a sandbox that can write nowhere there is
-no file, and the line says to run the command with `ARGUS_RAW=1` in front. A command that fetches
-something and names a password, a token or another secret is never wrapped, so its output is not kept.
+folder. A file goes two days after it was last used, the oldest first when they are more than 512 MB
+together; those of the proxy's rule `long_output`, whose names start with `long-`, are in the same
+folder and count with them. In a sandbox that can write nowhere there is no file, and the line says to
+run the command with `ARGUS_RAW=1` in front. A command that fetches something and names a password, a
+token or another secret is never wrapped, so its output is not kept.
 
 ### How it is counted
 
@@ -813,8 +926,9 @@ A mode applies to items seen from then on; an item already sent keeps its bytes.
 master switch "Apply the rules to tool output" (`shorten_outputs`) off means new items get
 no rule at all, not even in shadow. `rerun_delta` and `read_delta` are measure-only: `on`
 is treated as `shadow`. The lossy rules are `check`, `search_cap`, `skeleton`,
-`line_clip`, `noise` and `lockfile`; `inert`, `path_fold`, `json_minify` and
-`repeat_pointer` are lossless.
+`line_clip`, `noise`, `lockfile`, `long_output` and `repeat_lines` (what it leaves out is in the
+request, but Codex may still ask for it again); `inert`, `path_fold`, `json_minify` and
+`repeat_pointer` are lossless. In shadow `long_output` writes no file.
 
 In shadow or on, the skeleton rule also records, for every eligible read of an indexed
 file of 16 KB to 2 MB, its cohort (language and size band: 16-64K, 64-256K, 256K-1M,
@@ -832,10 +946,11 @@ Argus watches the next calls in the same conversation, read from the history eac
 carries: 3 calls, 5 for a skeleton. The item is judged once that many calls exist. It
 counts as recovered when one of those calls:
 
-- runs its producer again (program and arguments) with no change in between; an
-  `ARGUS_RAW=1` re-run counts even after a change;
+- runs its producer again (program and arguments, or for `long_output` and `repeat_lines` the
+  same script) with no change in between; an `ARGUS_RAW=1` re-run counts even after a change;
+- reads the file that has the whole output, or searches in it;
 - reads a range one of its markers named (`sed -n 'A,Bp' file`; a whole read of that file
-  covers it);
+  covers it), or with no change in between lines of a file that `repeat_lines` left out;
 - searches or reads a file its note listed as left out;
 - for a skeleton, patches the file that was read.
 
@@ -864,7 +979,8 @@ page. The file's settings are left as written until settings are saved from the 
   never be shortened), once each, and shows their tokens and share of tool output ("Scripts
   Argus could not read"). Restoring an item from the ledger or a later request counts
   nothing again. The count does not enter any rule's items or "Removed from tool output".
-  Nothing is built to read such scripts until this count shows a large share.
+  The scripts are still not read; of their outputs `long_output` cuts the long ones that are
+  what a program says while it runs, and `repeat_lines` leaves out what stands further up already.
 - **The approval reviewer (guardian).** The page says its sessions are reviewer threads (one
   per fork or replaced trunk), not approvals, and its requests include resampled denials and
   retries, and shows parents, threads, single-request threads and requests per parent. For
@@ -874,10 +990,11 @@ page. The file's settings are left as written until settings are saved from the 
   gap over 300 s, same or different cache key, same or new thread, and whether Argus changed
   bytes. Memory keeps only hashes and token estimates for the last request of up to 64
   parents, each dropped after an hour. No text is stored and no request changes.
-- **Packs.** The packs line also counts typed messages that reached the 6-pack limit of a
-  conversation (retired packs count toward it) with those a live-only count would have
-  added, and typed messages first seen while their folder had no graph yet (no pack, for
-  good). The folder list shows how long its last index took.
+- **Packs.** The packs line also counts typed messages that got no pack because 6 stood
+  before them in the request, and typed messages first seen while their folder had no graph
+  yet (no pack, for good). Versions before 0.5.0 also counted packs that a compaction had
+  taken away: the line says how many messages got none only because of those. The folder
+  list shows how long its last index took.
 - **Graphs on disk.** Each graph folder records the project folder it was built for
   (`root.txt`). The page and `argus graphs` list every graph with its size and whether its
   folder is listed; removing a folder from the list says how big its graph is and where.
@@ -910,10 +1027,10 @@ A conversation is assigned once, when it is first seen,
 from the first 16 hex characters of the hash of its `prompt_cache_key` (which Codex
 shares between a parent and its sub-agents); a share of 1 holds out every conversation. A
 copy of a conversation goes into its parent's arm (see "Copies of a conversation").
-A sub-agent always follows its parent: it takes the arm, the share and the group for "Read
-several things in one step" that the parent started with, also when you changed the settings in
-between or set the share to 0. Only when Argus does not know the parent does the sub-agent get
-a place of its own.
+A sub-agent always follows its parent: it takes the arm, the share and the groups for "Focus line"
+and "Read several things in one step" that the parent started with, also when you changed the
+settings in between or set the share to 0. Only when Argus does not know the parent does the
+sub-agent get a place of its own.
 The arm is stored with the session (`proxy` or `proxy-holdout`), with the share that was set when
 the conversation started (`share`), and kept across restarts.
 A background session (see "Codex's background requests") is never held out and is left
@@ -926,7 +1043,7 @@ The two arms are compared under "Does Argus save?" (next section), over the conv
 of the last 30 days that were placed in an arm at random: those that started while the
 share held out was above 0 (stored as `randomized`). One that started while the share was 0,
 or was stored before Argus recorded this, is left out. A held-out conversation gives up
-whatever the rules would have saved in it. The arms differ in the rules, the packs, the two
+whatever the rules would have saved in it. The arms differ in the rules, the packs, the
 notes below when they are sent and, with `router_apply` on, the effort, so the difference is
 that of all of it together. It does not include the templates for your requests, which both arms
 have (or neither, with "Rewrite each request you type" off), so no comparison on this page sees
@@ -950,10 +1067,11 @@ before Argus tagged them cannot be told apart.
 ## Does Argus save?
 
 The first card of the page's Savings tab, the first section of `argus report`, and `proof` in
-the status JSON. It answers one question three times: for Argus as a whole, for the map
-after a compaction, and for the line that asks for several reads in one step. Each time a
-coin decides who gets the thing, and those who got it are compared with those who did not.
-The answer is one sentence (`headline`) with its numbers (`detail`), and a word (`verdict`).
+the status JSON. It answers one question four times: for Argus as a whole, for the map
+after a compaction, and for the two lines behind your first message ("Read several things in
+one step" and "Focus line"). Each time a coin decides who gets the thing, and those who got it
+are compared with those who did not. The answer is one sentence (`headline`) with its numbers
+(`detail`), and a word (`verdict`).
 
 ### What is compared
 
@@ -963,7 +1081,7 @@ The answer is one sentence (`headline`) with its numbers (`detail`), and a word 
   model, over the last 30 days. For Argus as a whole they must also have started under the same
   share held out: when you change the share, the conversations from before and after the change are
   compared apart and the results are averaged. Otherwise a busier week would look like an effect of
-  Argus. The test of the line does not need this, because its coin is always one half.
+  Argus. The tests of the two lines do not need this, because their coins are always one half.
 - **Every conversation counts for the cost per message and the requests per message**, however
   short it is. Something that saves requests makes conversations shorter, so leaving the short
   ones out would hide just that saving.
@@ -980,16 +1098,19 @@ The answer is one sentence (`headline`) with its numbers (`detail`), and a word 
   counting them one by one would make the answer look surer than it is. So for up to 30 days after
   the update from 0.1.0 there can be fewer conversations than you expect. Codex's background
   requests are not part of it at all.
-- **Cost** is counted in tokens, weighed as the provider bills them: an input token from the
-  cache counts 0.1, any other input token 1, an output token 8. It is a relative number, not
-  money. The same result with other weights (0.05, 1 and 5) is shown beside it: a result
-  that holds only with one set of weights is a result about the prices.
+- **Cost** is counted in tokens, weighed in the way the provider bills them: an input token from
+  the cache counts 0.1, any other input token 1, an output token 8. It is a relative number, not
+  money. The same result with other weights (0.05, 1 and 5, the price ratios of GPT-6.1 and later)
+  is shown beside it: a result that holds only with one set of weights is a result about the
+  prices.
 
-Four measures: cost per message you type, cost per request, requests per message, and tokens of
-tool output per request. A message that Codex hands to a sub-agent is not one you typed and is not
-counted as one. The first measure is the one that counts. A request can get cheaper while Codex
-needs more of them for the same work, and only the cost per message sees both. It also moves the
-most from one conversation to the next, so it needs the most conversations.
+Five measures: cost per message you type, cost per request, requests per message, tokens of
+tool output per request, and thinking tokens per message. A message that Codex hands to a sub-agent
+is not one you typed and is not counted as one. The first measure is the one that counts. A request
+can get cheaper while Codex needs more of them for the same work, and only the cost per message sees
+both. It also moves the most from one conversation to the next, so it needs the most conversations.
+Thinking never decides an answer: it is billed as output, so it is a part of the cost already. Only
+conversations in which Codex thought at all have a number for it.
 
 The count of the messages you typed, and of the tokens their templates added, can be a little low
 after a restart of the daemon. Argus then has no earlier request to compare the first one with, and
@@ -1004,14 +1125,16 @@ in both groups.
 | `verdict` | What it means |
 |---|---|
 | `off` | Nothing to compare: no conversation is held out, or the test is not running |
-| `blocked` | Only for the two tests: one is chosen, but nothing can be sent because "Add graph context" is off, or, for the line of "Read several things in one step", because "Rewrite each request you type" is off. The headline names the switch. Switch it on, and it starts. When there are numbers from before, the answer stays and the detail says that nothing is sent now |
+| `blocked` | Only for the tests: one is chosen, but nothing can be sent because "Add graph context" is off, or, for the two lines, because "Rewrite each request you type" is off. The headline names the switch. Switch it on, and it starts. When there are numbers from before, the answer stays and the detail says that nothing is sent now |
 | `not_enough` | Fewer than 10 conversations (or compactions) in a group with a partner on the same model. No difference is given. The table can show the typical values of both groups by then, but so few conversations prove nothing. Where it can be worked out, the sentence says about how many are needed to see a change of 10% in the cost per message and, while there are too few, how many more with at least 10 requests for the cost per request |
 | `saves`, `costs` | The whole 95% interval of the cost per message is on one side of 0. For the map: the whole interval of its net number is (see "The window after a compaction") |
 | `saves_per_request`, `costs_per_request` | Only for Argus as a whole: the cost per request is settled, and the number of requests for the same work is not, which can turn the result around. It needs a 99% interval on one side of 0, because it is the second look at the same data. When only the 95% interval is, the answer is `unclear` and says that it points that way but may be chance |
 | `unclear` | There are numbers, and the interval holds 0: it may save, cost or do nothing |
 
-For "Read several things in one step" only the cost per message decides. The line asks for fewer and
-bigger steps, so each request is expected to cost more, and that alone is no bad sign.
+For the two lines only the cost per message decides. "Read several things in one step" asks for fewer
+and bigger steps, so each request is expected to cost more, and that alone is no bad sign. With the
+focus line the work may end sooner. Then there are fewer requests to share what the first ones cost,
+which read everything at the full price, and each looks dearer too.
 
 Read the interval, not the number in front of it. "8% less (between 3% and 13%)" says that the
 saving is probably somewhere between 3% and 13%. The differences are ratios of typical
@@ -1037,6 +1160,9 @@ It is there from the first day, and it leaves out:
   templates for your requests yet, so the real saving is smaller" (`prompts_missing` of
   `conversations`, and the sentence in `prompts_note`). So this can stay for up to 30 days after
   the update. A sub-agent or a copy that 0.1.0 recorded counts as a conversation of its own here;
+- requests whose answer broke off, as when you type on while Codex answers: the provider says only at
+  the end of an answer what the request used. So neither what such a request cost nor what Argus took
+  out of it and added to it is counted, and what was new in it counts as new in the next one;
 - cold caches: after a break the provider reads everything at the full price again;
 - compactions: with a compaction limit, a conversation with shorter outputs fills up again to
   the same limit. It then holds more work, not less input, so shorter outputs save less input
@@ -1046,24 +1172,99 @@ It is there from the first day, and it leaves out:
 
 When the measured and the calculated number disagree, believe the measured one.
 
-### The two tests
+### Thinking
 
-Two ideas that may save more. Neither is proven. By default nothing of them reaches the model.
+"Thinking" on the same tab says in a few sentences how much Codex thought in the last 30 days
+(`proof.thinking`; the app and `argus report` show the same text): the tokens, how many that is for
+each message you typed, their share of everything Codex wrote, their share of the cost, and whether
+Argus changes them.
 
-| | Map after a compaction | Read several things in one step |
-|---|---|---|
-| Setting | `working_map`: `off`, `shadow` (the default), `trial`, `on` | `batch_reads`: `off` (the default), `trial`, `on` |
-| What is sent | A map of the files Codex worked on before the compaction: at most 10 files, each on one line of about 50 tokens at most, with up to three symbols and lines it read or changed, who uses them and their tests, and the last two check commands. At most 500 tokens. Only relations the graph knows for certain, no file contents | One line of at most 80 tokens that asks Codex to put related read-only commands into one step. It is the same idea as the line of `argus init --batch`, in other words: a result of one is not a result of the other |
-| Where | Right behind Codex's summary | Right behind the first message you type |
-| `off` | Nothing is built, counted or sent | Nothing is sent |
-| `shadow` | The map is built, and what Codex looks up again is counted; nothing is sent | - |
-| `trial` | A coin for every compaction in every conversation: half of them get the map | A coin for every new conversation, shared with its sub-agents: half of them get the line |
-| `on` | After every compaction with a map | In every new conversation |
-| Compared | The tokens Codex spends to find things again, and the number of those calls, in the next 20 requests | The four measures above |
+- **The tokens are counted.** The provider reports them with every answer (`reasoning_tokens`), as a
+  part of the output tokens. They are those of all conversations through Argus, held-out ones too,
+  with their sub-agents and copies. Codex's background requests and runs of `argus ab` are left out.
+- **The share of the cost is calculated.** Each thinking token counts once, at the price of output,
+  against the cost of the same conversations. The price ratios are those of each session's model, from
+  OpenAI's public price list of December 2026:
+
+  | Model | Input from the cache | Other input | Output |
+  |---|---|---|---|
+  | GPT-6.1 and the GPT-6 models after it | 0.05 | 1 | 5 |
+  | GPT-6 | 0.1 | 1 | 5 |
+  | GPT-5.4, GPT-5.5, GPT-5.6 | 0.1 | 1 | 6 |
+  | older ones, and a model Argus does not know | 0.1 | 1 | 8 |
+
+  Three things are not in it: one model costs more for each token than another, a request of more
+  than 272,000 input tokens costs more with an API key, and earlier thinking that a later request
+  carries along is billed again, as input.
+- **Whether Argus changes it is measured**, or not known. It is the fifth measure of the comparison
+  with the held-out conversations. With no conversation held out, the text says that nobody measures
+  it.
+
+Thinking can be a large part of what Codex writes and still a small part of the cost, because every
+request sends the whole conversation again: what Codex reads costs more than what it writes. The text
+gives that share too.
+
+The tests say what they do to thinking as well. That of the focus line has it in its sentence and its
+table. That of the map compares the thinking in the up to 20 requests after a compaction
+(`reasoning_tokens` in `working_map.trial.effects`), over compactions recorded since v0.5.0.
+
+A session's row shows its thinking tokens with their share of its output. "OpenAI left out earlier
+thinking 3 times" in it means that the model did not get that much of its earlier thinking back and may
+have thought about the same things again (see "Withheld reasoning"). What is left out only because a
+new turn began is normal and is not in the row's number. A click on the row shows all the reasons.
+
+### The three tests
+
+Three ideas that may save more. None is proven. As installed, two of them are tested on your own work:
+about half of the compactions are followed by the map, and about half of the new conversations get the
+focus line.
+
+| | Map after a compaction | Focus line | Read several things in one step |
+|---|---|---|---|
+| Setting | `working_map`: `off`, `shadow`, `trial` (the default), `on` | `focus_line`: `off`, `trial` (the default), `on` | `batch_reads`: `off` (the default), `trial`, `on` |
+| What is sent | Where the work stood: the files that were changed and read, and what was made in them. At most 500 tokens. See "What the map names" | One line of at most 60 tokens: "Go by what the tools have shown: once the place to change is known, change it, and leave a settled question settled unless something new speaks against it. Check again only what has changed since." | One line of at most 80 tokens that asks Codex to put related read-only commands into one step. It is the same idea as the line of `argus init --batch`, in other words: a result of one is not a result of the other |
+| Where | Right behind Codex's summary | Right behind the first message you type, and again behind each summary | The same place, in one note with the focus line |
+| `off` | Nothing is built, counted or sent | Nothing is sent | Nothing is sent |
+| `shadow` | The map is built, and what Codex looks up again is counted; nothing is sent | - | - |
+| `trial` | A coin for every compaction in every conversation: half of them get the map | A coin for every new conversation, shared with its copies and sub-agents: half of them get the line | The same, with a coin of its own |
+| `on` | After every compaction with a map | In every new conversation | In every new conversation |
+| Compared | The tokens Codex spends to find things again, the number of those calls, and its thinking, in the next 20 requests | The five measures above | The five measures above |
+
+**What the map names.** A compaction takes away what Codex read and wrote, and leaves a summary, which
+rarely has places in it. Without them Codex searches again, or makes a second time what is there
+already. So the map names, the best first:
+
+1. the files that were changed since the summary before, then those that were changed earlier in the
+   conversation, the newest first, each with the components, functions, types and tables that were made
+   or changed in it and their lines;
+2. the last two check commands;
+3. the files that Codex read most, with the places it read;
+4. who uses what is named, and its tests.
+
+```text
+- db/schema.ts (changed): table refunds 3, table order_items 8
+- db/models.py (changed): Refund (table refund_rows) 7-13
+- web/CartSheet.tsx (changed): CartSheet 3-9, CartLine 11-13; used by web/Page.tsx
+- orders_api/routes.py: create_order 10-15; tests: orders_api/tests/test_routes.py
+Last checks run: `pytest orders_api/tests -q`
+```
+
+It has at most 16 files, one line for each, only relations the graph knows for certain, and no file
+contents. What was made or changed is told from the lines that Codex's patches added and that stand in
+the file now: a patch that failed, or that was undone, changed nothing. A file that is newer than
+the graph says so and has no line numbers. The map says that it is not complete, and asks Codex to
+search for what is not in it. It has the role `developer`, because a message of the user behind the
+summary would look like something you typed. A map that an older version sent keeps its role and its
+bytes.
+
+Some things it does not know by name. A file that a shell command wrote (`sed -i`, `cat > file`) is
+named like one that was read. A component in a wrapper (`memo(...)`, `forwardRef(...)`), and what
+stands in a `.vue` file, is not in the graph by name, so only its file is named.
 
 **The window after a compaction.** In the 20 requests after a compaction Argus counts the
-reads of files that Codex had read or changed before it, and the searches and lists of paths,
-from the tool outputs as they came, before any rule. A compaction that comes sooner ends the
+reads of files that Codex had read since the summary before or changed at any time of the
+conversation, and the searches and lists of paths, from the tool outputs as they came, before any
+rule, and the tokens of the requests, thinking apart. A compaction that comes sooner ends the
 window. When a conversation ends before its 20 requests, its window counts after a day without a
 request; until then it is open and the sentence says how many are. No window is dropped for being
 short: work that ends early may be just what a good map does. A compaction is not in the test when it
@@ -1085,12 +1286,12 @@ is left out.
 
 **Who never gets a note**, whatever the settings say: a held-out conversation, Codex's background
 requests, a run of the issue board (no line), and any conversation while "Add graph context" is
-off (so also the off arm of `argus ab`). The line also needs the prompt enhancer on (`enhance_prompts`), and does not go
-into a conversation whose instructions have it already, or that Argus did not see from its
-start. A folder without a graph gets no map. A map has 100 ms: what is not ready by then is left
-out, and when the rest says too little there is no map. When the daemon was restarted and the first
-request after it brings a compaction, Argus cannot tell whether that summary is new: there is no
-map and no window for it.
+off (so also the off arm of `argus ab`). The two lines also need the prompt enhancer on
+(`enhance_prompts`), and one does not go into a conversation whose instructions have it already, or
+that Argus did not see from its start. A folder without a graph gets no map. A map has 200 ms: what is
+not ready by then is left out, and when the rest says too little there is no map. When the daemon was
+restarted and the first request after it brings a compaction, Argus cannot tell whether that summary
+is new: there is no map and no window for it.
 
 **Prompt cache.** A note is decided once, in the request that brings the item it stands behind,
 where the provider has nothing cached yet. It then goes out byte for byte on every later
@@ -1117,8 +1318,8 @@ its history. If a note cannot be made, the request goes out without it.
 - **The templates for your requests** are in both groups, or in neither when "Rewrite each request
   you type" is off. If they make Codex work better or worse, no number here shows it. Only `argus ab`
   does.
-- **Tests at the same time.** The coins are independent, so the two tests can run together; each
-  is then measured with the other one in half of both groups. Both are part of "Argus" in the
+- **Tests at the same time.** The coins are independent, so the tests can run together; each
+  is then measured with the others in half of both groups. All of them are part of "Argus" in the
   first comparison.
 - **The holdout costs.** Held-out conversations go without whatever Argus saves. A share of 0.2
   is a fair start; a share of 0.5 gives an answer with the fewest conversations. You can change
@@ -1158,9 +1359,22 @@ name joined when the namespace ends with `_` or the name starts with `_`); a nam
 comment or a string counts too. This is a
 report only: Argus never changes tool definitions or your configuration.
 
-The page also shows, per session, the tokens not sent: over every request, the tokens
-before less the tokens after of each replaced item present in it, next to the tokens of
-Argus's own packs present in it, and the net of the two.
+The page also shows, per session, the tokens not sent: over every request whose usage is
+known, the tokens before less the tokens after of each replaced item present in it, next
+to the tokens of Argus's own packs present in it, and the net of the two.
+
+### Withheld reasoning
+
+Codex sends the model's earlier reasoning back with each request, encrypted. The provider leaves an
+item of it out when it does not fit the request any more, and says so at the end of the answer
+(`input_transformations`). Argus counts these items per conversation by the reason given
+(`withheld_reasoning` of the session), each one once, although every later answer names it again:
+
+- `turn_boundary` is normal: the model uses only the reasoning of the current turn;
+- `model_mismatch` follows a change of the model;
+- `prefix_mismatch` says that something before the reasoning was changed, by Codex or by Argus. In a
+  conversation that Argus rewrites, that is logged as a warning, with how often each of the two has
+  changed what was sent before; it should never be Argus.
 
 ## Retry after a rejected request
 
@@ -1171,13 +1385,15 @@ reasoning effort `router_apply` lowered, before anything is relayed, argus:
 1. reads at most 64 KB of the error body and logs only its status, error type and code;
 2. makes the request's new decisions "send as is" for the rest of the conversation, and
    gives the conversation the client's effort from then on when Argus had lowered it;
-   decisions from earlier requests stay, so the cached prefix survives;
+   decisions from earlier requests stay, so the cached prefix survives. Where a new output has
+   the same text as an earlier one that went out shorter, only the new one goes out whole;
 3. sends the request once more: rewritten with the older decisions, or the client's own
-   bytes and headers when nothing is changed any more;
+   bytes and headers when nothing is changed any more, or when the conversation went on before
+   the refusal came (you stopped the turn and typed on): the next request has gone out with
+   those decisions, so they stay as they are;
 4. relays that answer and counts the retry.
 
 429 and 5xx answers are never retried, and nothing is retried after a byte was relayed.
-This assumes a conversation sends one request at a time, as Codex does.
 
 ## Why the prompt cache keeps working
 
@@ -1190,7 +1406,10 @@ item is seen it is rewritten (or left alone), and on every later turn the same i
 gets the same bytes. The remembered decision is looked up before the settings are read,
 so switching a rule or the master switch changes only items seen afterwards. A pointer
 or a re-run sent whole depends only on earlier items of the same request, which never
-change. Context is inserted at the same place with the same text, and a typed message
+change. Of an output that `repeat_lines` was on for, only that is remembered: which lines are
+left out follows from the output and from the items before it, and from nothing else. So its
+bytes are the same as long as those are, and where Codex removed the earlier copy the lines are
+there again. Context is inserted at the same place with the same text, and a typed message
 first seen while no graph is ready gets no pack, for good. A pack is left out only at or
 after the item where the client itself changed its history, where the cache cannot match
 anyway (see "Packs: when they are added and how long they stay"). Tests (`the cached
@@ -1201,10 +1420,10 @@ this, and the cache monitor checks it on every request.
 
 The decisions are kept in memory, and each conversation's record keeps a ledger of
 them: for each item, the first 12 hex characters of its hash and the rules whose
-result was sent (for a typed message, whether a pack was added, the size it was built
-to fit in, its starting points when fewer than 4, the pack's text while it is inserted,
-a hash of the client's items up to the message when the pack was last inserted, and
-whether it was retired; and the text an enhanced request was sent with). After the daemon restarts, an item the ledger names is decided
+result was sent (`repeat_lines` also where it found nothing to leave out; for a typed message,
+whether a pack was added, the size it was built to fit in, its starting points when fewer than 4,
+the pack's text while it is inserted, a hash of the client's items up to the message when the
+pack was last inserted, and whether it was retired; and the text an enhanced request was sent with). After the daemon restarts, an item the ledger names is decided
 again with exactly those rules, whatever the settings say by then, and is not counted
 again; a pack is sent with its stored text. The result is the same unless what an item
 is built from changed in between (the file for a skeleton; for a pack of a ledger that
@@ -1218,8 +1437,10 @@ older keeps its packs opening with the message.
 
 If the body cannot be read, parsed or rewritten, for any reason, the original bytes are
 forwarded with the original headers. The response is relayed as it arrives; the proxy
-only reads the token usage out of the stream. If the provider cannot be reached, the
-client gets a 502 with a message that names the proxy.
+only reads out of the stream what was used and which reasoning was withheld. The one answer it
+changes is Codex's list of models (see "The compaction limit"). If the provider cannot be reached,
+the client gets a 502 with a message that names the proxy. If the provider's answer breaks off, the
+client's breaks off at once too, so that Codex asks again and does not wait for the rest.
 
 ## What is stored
 
@@ -1232,6 +1453,8 @@ In the usage log (`usage.lbug` in the data directory), one record per conversati
 - per-rule counts: items, tokens before and after, the same in shadow, judged and
   recovered items, the skeleton cohorts (language and size band), and how many outputs
   arrived condensed by RTK;
+- the reasoning effort of the last request, and the reasoning the provider withheld: per reason a hash
+  of each item's id, so that none is counted twice;
 - monitor counts: cache breaks and the item index of the first one Argus caused, retries,
   cold restarts and their tokens, packs a held-out conversation would have added, packs
   added, not added as already known, for lack of room or as too large, and retired,
@@ -1243,19 +1466,22 @@ In the usage log (`usage.lbug` in the data directory), one record per conversati
   added that is still inserted: Argus's own text built from the graph, which in a
   conversation of v0.0.4 or older opens with the typed message; no tool output);
 - in the same ledger, the text of each note Argus added (the map after a compaction, the
-  batch line, and what stands behind a tool output). A map names files, symbols and lines, and up to
-  two check commands you or Codex ran, each cut to 100 characters;
+  focus line, the batch line, and what stands behind a tool output). A map names files, symbols, tables
+  and lines, and up to two check commands you or Codex ran, each cut to 100 characters. For the maps
+  after later compactions the place behind a summary also has, with a map and without, the files the
+  conversation had changed by then: at most 40 paths, each with up to 8 names of what was made or
+  changed there;
 - for `table_notes` and `duplicate_notes`: the counts, and for each note, sent or not, the names of the
   tables or the ids of the functions it was about and what became of them;
 - for "Does Argus save?": which conversation a copy or a sub-agent belongs to, the number of
   messages you typed (0 for a sub-agent), the share held out when it started, the tokens the
-  templates added to your messages, the coin of the batch line, and for each of the last 100
-  compactions the counts of its window
+  templates added to your messages, the coins of the focus line and of the batch line, and for each of
+  the last 100 compactions the counts of its window
   (requests, calls and tokens; no file name and no text);
 - in the same ledger, the whole text of each enhanced request as it was sent, with what
   was typed in it, so that a restart sends the same bytes; a copy of a conversation keeps
   those of the history it shares;
-- two token totals: tokens not sent and tokens added, summed over every request;
+- two token totals: tokens not sent and tokens added, summed over every request whose usage is known;
 - the counts of `profile_notes` (messages, tokens, reasons, microseconds).
 
 In the same file, for each profile you import, two records of together at most 2 MB: the title, the
@@ -1284,10 +1510,16 @@ command correction seen at least twice as a convention fact in the repository's 
 (``Use `right` instead of `wrong` (class; seen N times).``, commands cut to 200
 characters, from sessions that worked inside the repository).
 
-With `argus codex wrap on`, the whole output of a shortened command is kept for two days, see "The
-closing line and the file". `codex-sessions` in the data folder has the command rules that each Codex
+The whole text of an output that `long_output` cut is kept for two days in a file only you can open,
+see "Getting back what was left out"; with the rule `off` or in `shadow` new ones are not. With `argus
+codex wrap on`, the whole output of a shortened command is kept the same way, see "The closing line and the
+file". `codex-sessions` in the data folder has the command rules that each Codex
 session has had and the names of the functions and aliases of its shell, for 60 days after its last
 command.
+
+Codex reads a picture from its file. One that you paste into a chat in Argus.app becomes a file in
+`~/Library/Caches/io.github.f8fvwgzc.argus/pictures`; when you paste another one, those older than 30
+days are deleted.
 
 Nothing else of a conversation is written to disk. Credentials are passed through and
 never stored or logged. `argus ab` writes its own files in its work dir; see `docs/AB.md`.
@@ -1296,7 +1528,7 @@ never stored or logged. `argus ab` writes its own files in its work dir; see `do
 
 | Endpoint | What it does |
 |---|---|
-| `GET /argus/api/status` | Settings, folders, `saved` (what the conversations live in this daemon saved, each change counted once, with `since`, the unix time the daemon started), `wrapped` (what `argus wrap` shortened, over every stored session: `commands`, `tokens_before`, `tokens_after`, and `opened`, how often Codex opened a whole output), sessions (the newest 50 ordinary and 10 background ones; with their background label, `argus ab` arm, requests and mean input per request, null when unknown, and pack counts), rules with their counts and rates, cohorts, `proof` (what Argus and its tests save, see "Does Argus save?"; made at most every 30 seconds, and at once after a change of the settings or with a new conversation), `holdout` (the medians per session, for older apps), `whatif_available` (whether "What if Codex compacted sooner?" may have something to show), cache monitor, fixed prefix, unused tools, packs (over the sessions not held out, with what held-out ones would have added, and the tokens sent split into those of sessions whose packs no count covers and those of background sessions), background requests by label (with their input tokens), long sessions (with when each ran) |
+| `GET /argus/api/status` | Settings, folders, `saved` (what the conversations live in this daemon saved, each change counted once, with `since`, the unix time the daemon started), `wrapped` (what `argus wrap` shortened, over every stored session: `commands`, `tokens_before`, `tokens_after`, and `opened`, how often Codex opened a whole output), `compaction` (the limit at which Codex compacts, see "The compaction limit"), sessions (the newest 50 ordinary and 10 background ones; with their background label, `argus ab` arm, requests and mean input per request, null when unknown, pack counts, the reasoning effort of the last request, `effort`, and the reasoning the provider withheld, `withheld_reasoning`, when there is any), rules with their counts and rates, cohorts, `proof` (what Argus and its tests save, and what thinking costs, see "Does Argus save?"; made at most every 30 seconds, and at once after a change of the settings or with a new conversation), `holdout` (the medians per session, for older apps), `whatif_available` (whether "What if Codex compacted sooner?" may have something to show), cache monitor, fixed prefix, unused tools, packs (over the sessions not held out, with what held-out ones would have added, and the tokens sent split into those of sessions whose packs no count covers and those of background sessions), background requests by label (with their input tokens), long sessions (with when each ran) |
 | `POST /argus/api/settings` | Changes only the keys the JSON body names. `clear_demotion: "<rule>"` re-enables a demoted rule; `demoted` and `rule_since` in a body are ignored; an unknown rule id is ignored, an unknown mode is an error. `ab_arm` (`"on"`, `"off"` or `""`) is set by `argus ab`. Saving clears an unreadable-file warning |
 | `POST /argus/api/discover` | Replays the Codex sessions of the last 30 days through every rule, in memory |
 | `GET /argus/api/sessions/<thread-id>/requests` | The traces of one conversation, oldest first: per request its status, whether it was retried, the usage, the tokens Argus added and removed, and its three largest new tool outputs (command cut to 120 characters, tokens, whether Argus shortened it; no output text). Keyed by Codex's `thread-id` header, else the `prompt_cache_key`; the last 500 requests of the last 200 conversations, in memory |
@@ -1315,6 +1547,15 @@ is one that a page of another site sends (its `Origin` is not this computer, or 
 says `Sec-Fetch-Site: cross-site`) and a POST that is not `application/json`. The same holds
 for `/mcp`; only where the daemon listens for other machines too (a container) does `/mcp`
 take any `Host`. Codex and Claude Code send no `Origin`.
+
+On a Mac, a program that runs in a sandbox is refused what only the user may ask for: every request to
+the chats, the Board, the reviews and the AI providers that does more than read, and
+`POST projects/<id>/git`. Codex runs its commands in a sandbox, and one that has the network could
+otherwise answer the question about itself. Codex itself is refused the same: when its network proxy
+is on, the request of a command comes from there. Argus asks macOS which program has the other end of
+the connection; when that cannot be told, the request is refused too. Another proxy on this Mac hides
+who asks: do not let Codex's commands use one that reaches this address. On Linux, where Argus.app
+does not run, nothing looks at this.
 
 ## Run it
 
@@ -1356,6 +1597,10 @@ How this works with Codex 0.160 (from its source):
   and forwards plain JSON.
 - If you set `HTTP_PROXY` or `ALL_PROXY` in your shell, add `127.0.0.1` to `NO_PROXY`, or
   Codex sends the local requests to that proxy.
+- Newer versions of Codex (seen in 0.180.0) let an automatic reviewer answer approval questions by
+  default, but only when Codex talks to OpenAI directly. Through Argus, Codex asks you. To have the
+  reviewer here too, choose `/permissions` and then "Approve for me"; Codex keeps that as
+  `approvals_reviewer = "auto_review"` in `config.toml`. Argus never writes that setting.
 - If the daemon is stopped while the line is set, Codex keeps retrying. Start the daemon or
   remove the line.
 
@@ -1370,6 +1615,11 @@ or was made for an issue; any other folder is not. Until its graph is ready, a t
 answered from another checkout of the same project, and the answer says so; with no such
 graph it says that the folder is still being indexed. A graph of another project is never
 used, and a fact to remember always waits for the folder's own graph.
+
+An answer, or the source of a function, that the same conversation already got and that did
+not change is answered with one line that says so. This needs to know that the first answer
+is still there: after a compaction or a rollback, after a restart of the daemon, for a call
+out of a code-mode script and for a client other than Codex, every answer is whole.
 
 A request of Codex in a git repository that `auto_index` adds waits for its first index up
 to 10 seconds, so that a small repository has its graph from the first message on. A request
@@ -1386,18 +1636,20 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
 |---|---|---|---|
 | `inject_context` | Add graph context | `true` | The evidence pack after a typed message about the code; never for Codex's background requests |
 | `shorten_outputs` | Apply the rules to tool output | `true` | The master switch of every rule; off, new items get no rule, not even in shadow |
-| `rules` | The rules table | `check`, `search_cap`, `repeat_pointer`, `inert`, `path_fold`, `json_minify`: `"on"`; `skeleton`, `line_clip`, `noise`, `lockfile`: `"shadow"`; `rerun_delta`, `read_delta`: `"shadow"` (measure only) | The mode of each rule: `"off"`, `"shadow"` or `"on"` |
+| `rules` | The rules table | `check`, `search_cap`, `repeat_pointer`, `inert`, `path_fold`, `json_minify`, `long_output`, `repeat_lines`: `"on"`; `skeleton`, `line_clip`, `noise`, `lockfile`: `"shadow"`; `rerun_delta`, `read_delta`: `"shadow"` (measure only) | The mode of each rule: `"off"`, `"shadow"` or `"on"` |
 | `shorten_reads` | - | `false` | The older name of the skeleton switch: always `rules.skeleton == "on"`. In a file without `rules.skeleton`, `true` means `on` and `false` means `shadow` |
 | `context_budget` | - | `1500` | Tokens of one pack; a message about one file that nothing else uses gets at most 600 |
 | `pack_conversation_budget` | Tokens of graph context in one request | `3000` | Tokens of the packs present in one request together, each whole (frame and remembered facts included). A new pack is built to fit in the room the packs before it leave and is not added with less than 300 tokens of room, so a value under 300 adds no pack; a follow-up pack is at most 600. Packs already sent keep their bytes |
 | `auto_index` | Index a git repository the first time | `true` | A git repository inside the workspace is indexed the first time the agent works in it in a conversation someone works in: never for one of Codex's background requests, and never a folder Codex keeps for itself (a `.git` with Codex's `codex-baseline-version` marker, or any folder inside `<CODEX_HOME>` such as `memories`, `memories_v2`, `.tmp/plugins` and `vendor_imports/skills`, except `<CODEX_HOME>/worktrees`, where the desktop app checks out your own repositories), which is not indexed even when added on the page and is dropped from the saved list when the daemon starts |
 | `holdout_share` | Does Argus save?, Share held out | `0` | The share of new conversations that go out without Argus's shortened outputs, packs and notes, from 0 to 1; any other value is 0. See "Holdout" |
-| `working_map` | Tests, Map after a compaction | `"shadow"` | `"off"`, `"shadow"` (Measure: counted, not sent), `"trial"` (Test: sent after half of the compactions) or `"on"`; any other value is refused. See "The two tests" |
+| `working_map` | Tests, Map after a compaction | `"trial"` | `"off"`, `"shadow"` (Measure: counted, not sent), `"trial"` (Test: sent after half of the compactions) or `"on"`; any other value is refused. Before 0.5.0 the default was `"shadow"`: a file of then that has it takes the new default at the first start, once. See "The three tests" |
 | `profile_notes` | Tests, Where the time goes | `"shadow"` | `"off"`, `"shadow"` (Measure: counted, not sent), `"trial"` (Test: sent to half of the messages about speed) or `"on"`; any other value is refused. See "Recorded profiles" |
 | `table_notes` | Tests, Tables that exist already | `"shadow"` | `"off"`, `"shadow"` (Measure: counted, not sent), `"trial"` (Test: sent in half of the conversations) or `"on"`; any other value is refused. See "What the project has already" |
 | `duplicate_notes` | Tests, Code that exists already | `"shadow"` | As `table_notes`, for functions with the same code |
-| `enhance_prompts` | Rewrite each request you type with the prompt templates | `true` | The prompt enhancer. Off, a new typed message is sent as it was typed; one rewritten before is sent again with the same bytes, so the cache is not broken, and a message sent as typed stays so when the switch is on again. The batch line needs it on. `argus ab` sets it for its arms (off in the arm with Argus off) and puts yours back at the end |
-| `batch_reads` | Tests, Read several things in one step | `"off"` | `"off"`, `"trial"` (Test: sent in half of the new conversations) or `"on"`; any other value is refused, except `"shadow"`, which is `"off"`: there is nothing to count without sending the line. See "The two tests" |
+| `enhance_prompts` | Rewrite each request you type with the prompt templates | `true` | The prompt enhancer. Off, a new typed message is sent as it was typed; one rewritten before is sent again with the same bytes, so the cache is not broken, and a message sent as typed stays so when the switch is on again. The focus line and the batch line need it on. `argus ab` sets it for its arms (off in the arm with Argus off) and puts yours back at the end |
+| `batch_reads` | Tests, Read several things in one step | `"off"` | `"off"`, `"trial"` (Test: sent in half of the new conversations) or `"on"`; any other value is refused, except `"shadow"`, which is `"off"`: there is nothing to count without sending the line. See "The three tests" |
+| `focus_line` | Tests, Focus line | `"trial"` | As `batch_reads`, for the line that asks Codex to go by what the tools have shown |
+| `compact_limit` | Codex compacts at | `150000` | The tokens at which Codex compacts a conversation: from 100000 to 2000000, or `0` to leave it to Codex; any other value is refused. See "The compaction limit" |
 | `router_apply` | Lower the reasoning effort when the router recommends it | `"off"` | `"off"`, `"low-only"` or `"low-and-medium"`; any other value is refused. See "Lowering the reasoning effort" |
 | `ab_arm` | - | `""` | The arm of a running `argus ab` (`"on"` or `"off"`); set by `argus ab` and never read from the file. See "Holdout" |
 | `demoted` | The rule's status | `{}` | Rules the recovery check moved to shadow, with the reason. Written by the daemon |
@@ -1414,16 +1666,34 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
   Codex 0.160 sessions for the v0.0.1 behaviour. The several-command code-mode layout,
   the JSON exec lines, the place of the base instructions and the MCP tool names are
   built from Codex's source; they need a real Codex 0.160 capture.
+- The compaction limit is tried with Codex 0.160.0 and a stand-in for OpenAI: Codex compacts at the
+  limit that only Argus set, and at its own when `config.toml` has one. Whether OpenAI's real list
+  arrives in a form Argus can read is not tried; `compaction` says so when it does not. What the limit
+  saves is not measured.
+- A reasoning level that is changed inside a conversation, and reasoning that the provider withheld,
+  are read as OpenAI's documentation and the source of Codex 0.180.0 describe them, and tried with a
+  stand-in only.
 - No saving has been measured. The page shows real token counts per session and what
   each rule removed; the holdout arm (the templates for your requests are in both arms) and `argus ab` are how a
-  difference is measured, of all of it together. The map after a compaction and the batch
-  line are unmeasured until their tests have run. The statistics of "Does Argus save?" are
+  difference is measured, of all of it together. The map after a compaction, the focus line and
+  the batch line are unmeasured until their tests have run. The statistics of "Does Argus save?" are
   checked on simulated conversations with a known effect, not on real ones.
+- How much `long_output` saves in whole conversations, and how often Codex then reads the file, is
+  not measured. What it cuts is told from the text alone, so it can take a list or a table for what a
+  program says while it runs; the file has it whole.
+- Nor is it measured how much `repeat_lines` saves in whole conversations, and how often Codex
+  then asks for the lines once more.
+- The order of `search_cap` (what defines the searched name first, 25 lines) was chosen by a
+  calculation over 707 searches for one name in open-source projects. The order before it left the
+  defining line out in about a third of them. Whether Codex then searches less often is not measured.
 - The rules in shadow (`skeleton`, `line_clip`, `noise`, `lockfile`) are measured, not
   sent, until their counts and recovery rates have been reviewed.
 - The terse-replies skill and the batch line of `argus init` are unmeasured until
   `argus ab --variant terse` and `--variant batch` (or, for the line, the test on the page)
   measure them.
+- What thinking costs is calculated from the tokens and the price list, not read from a bill. Whether
+  Argus, the focus line or the map changes how much Codex thinks is unmeasured until their
+  comparisons have enough conversations.
 - Background requests are told apart by what Codex's source sends (the sub-agent header
   and `client_metadata`, the turn metadata's `thread_source` and `request_kind`, the
   reviewer's model, a rollout's `session_meta` source) and by the prompts of the desktop
@@ -1452,7 +1722,9 @@ events in older files; a compaction request is the response named by a `compacte
 that follows a response whose total (input plus output) reaches the limit (at most 90% of the
 model's window, 95% of it being the hard cap). The replay keeps each request's output and the
 growth of its history as they were, restarts the history at the size the session itself shows
-(or a rule gives), and prices uncached input 1, cached 0.1, output 8.
+(or a rule gives), and counts the cost in uncached input tokens, by the public price ratios of the
+session's model: a cached token counts 0.05 or 0.1, an output token 5, 6 or 8 (`weights` of each
+session in the JSON; the table is in `crates/argus-usage/src/prices.rs`).
 
 After a compaction Codex reads files again that it had read before. The replay takes this
 re-reading out where the session had it (in the 20 requests after each of its compactions) and adds
@@ -1486,7 +1758,7 @@ K turns back becomes a 20-token stub, if that removes at least R tokens. The pro
 prefix up to the first changed byte, so the request after each checkpoint pays uncached only from the
 first trimmed output to the end of its shortened cached prefix (an output's place is estimated from
 the request before it; after a compaction it is unknown and the whole prefix is charged); every
-later request saves the trimmed tokens at the cached price; a later call with the same command or file as a trimmed output counts as a recovery
+later request saves the trimmed tokens at the cached price (the same price ratios as above); a later call with the same command or file as a trimmed output counts as a recovery
 and adds that output uncached. A compaction (or input falling below half) empties the history.
 Policies: T 100k/150k, K 2/4, S 500/2000, R 20k. An estimate from a replay, not a measured saving;
 quality effects are not measured, and Argus does not trim anything today.

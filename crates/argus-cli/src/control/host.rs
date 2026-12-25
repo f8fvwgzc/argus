@@ -237,7 +237,10 @@ impl Host for System {
     }
 
     fn find_program(&self, name: &str) -> Option<PathBuf> {
-        argus_core::programs::find_program(name)
+        match name {
+            "codex" => argus_core::programs::find_codex(),
+            _ => argus_core::programs::find_program(name),
+        }
     }
 
     fn sleep(&self, duration: Duration) {

@@ -22,13 +22,15 @@ pub(crate) const DIALECT: Dialect = Dialect {
 
 /// `codex exec --json -s <sandbox> -C <dir> [--skip-git-repo-check] [-m <model>]
 /// [-c model_reasoning_effort="<effort>"] [-c mcp_servers.local_graph.url="<url>"]
-/// [resume <id>] -`.
+/// [-c <key>=<value>]... [resume <id>] -`.
 ///
 /// The options stand before `resume`, which has no such options itself; Codex
 /// applies them to the resumed thread (codex-rs/exec/src/lib.rs,
-/// `thread_resume_params_from_config`). Approvals stay the user's, and so do
-/// model and effort where none is chosen. The graph tools are this daemon's,
-/// whether the user connected Codex to it, to another one, or to none.
+/// `thread_resume_params_from_config`). Where no model or effort is chosen, a
+/// thread that goes on has the one of Codex's settings of now with Codex 0.160,
+/// and the one it had with 0.180. The graph tools are this daemon's, whether the
+/// user connected Codex to it, to another one, or to none; so is the address for
+/// the model, unless Codex's settings name one.
 fn args(start: &Start) -> Vec<OsString> {
     let sandbox = match start.mode {
         Mode::Discuss | Mode::Plan => "read-only",
@@ -49,6 +51,10 @@ fn args(start: &Start) -> Vec<OsString> {
     if let Some(url) = start.graph_url() {
         // Nothing in it has to be escaped in a TOML string: the folder is encoded.
         args.extend(["-c".into(), format!("mcp_servers.{GRAPH}.url=\"{url}\"").into()]);
+    }
+    for (key, value) in &start.options {
+        // TOML writes a text or a number as JSON does.
+        args.extend(["-c".into(), format!("{key}={value}").into()]);
     }
     if let Some(thread) = &start.thread {
         args.extend(["resume".into(), thread.into()]);
@@ -186,6 +192,17 @@ mod tests {
             arguments(&start),
             "exec|--json|-s|workspace-write|-C|/w t|-m|gpt-6-luna|-c|model_reasoning_effort=\"high\"|\
              -c|mcp_servers.local_graph.url=\"http://127.0.0.1:1/mcp?repo=/w%20t\"|resume|id-1|-"
+        );
+        let mut start = codex(Mode::Discuss, Some("id-1"));
+        start.options = vec![
+            ("openai_base_url".into(), json!("http://127.0.0.1:1/v1")),
+            ("model_auto_compact_token_limit".into(), json!(150_000)),
+            ("approval_policy".into(), json!("never")),
+        ];
+        assert_eq!(
+            arguments(&start),
+            "exec|--json|-s|read-only|-C|/w t|-c|openai_base_url=\"http://127.0.0.1:1/v1\"|\
+             -c|model_auto_compact_token_limit=150000|-c|approval_policy=\"never\"|resume|id-1|-"
         );
     }
 

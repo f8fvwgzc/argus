@@ -9,7 +9,8 @@
 //!   the web page's "Connect Codex" text for doing it by hand.
 //! - **Code review**: the Reviewer agent, in `reviewer/settings.rs`.
 //! - **Tokens**: the web page's Settings dialog, control for control (`POST settings` with the
-//!   same bodies: the four switches together, `pack_conversation_budget`, `router_apply`).
+//!   same bodies: the four switches together, `pack_conversation_budget`, `compact_limit`,
+//!   `router_apply`).
 //! - **Updates** (`argus update check|apply`), **Appearance**, and the app's own preferences
 //!   (daemon address, path of the command-line tool, what the menu-bar icon opens).
 //!
@@ -28,6 +29,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::Notification;
 use gpui_component::radio::RadioGroup;
 use gpui_component::switch::Switch;
@@ -35,7 +37,7 @@ use gpui_component::{Disableable as _, Icon, Sizable as _, TitleBar, WindowExt a
 use serde::de::DeserializeOwned;
 
 use crate::api::client::normalize_base;
-use crate::api::models::{Settings, SettingsPatch, Status, Wrapped};
+use crate::api::models::{Compaction, Settings, SettingsPatch, Status, Wrapped};
 use crate::api::{self, DEFAULT_DAEMON};
 use crate::cli::{self, CliError, CodexStatus, DaemonAction, DaemonLogs, DaemonStatus, UpdateApply, UpdateCheck};
 use crate::log::info;
@@ -71,10 +73,15 @@ pub const AUTO_INDEX_LABEL: &str = "Index a git repository the first time the ag
 /// Label of the budget row, verbatim.
 pub const BUDGET_LABEL: &str =
     "Tokens of graph context in one request at most (every pack is re-sent on every later request):";
+/// The row of the compaction limit, and what a compaction is. The daemon's sentence follows.
+const LIMIT_LABEL: &str = "Codex compacts at";
+const LIMIT_HELP: &str = "At this length Codex goes on from a summary of the conversation.";
+/// The limits to choose from, in tokens; 0 leaves it to Codex.
+const LIMITS: [i64; 5] = [0, 120_000, 150_000, 200_000, 250_000];
 /// The row that leads to the tests and notes, which are set where their counts are.
 pub const TESTS_LABEL: &str = "Tests and notes";
-pub const TESTS_HELP: &str = "The map after a compaction, where the time goes, tables and code that exist already: each \
-                              is off, measured, tested or on.";
+pub const TESTS_HELP: &str = "The focus line, the map after a compaction, where the time goes, tables and code that \
+                              exist already. Each is set beside its counts.";
 /// Label of the router row, verbatim.
 pub const ROUTER_LABEL: &str = "Lower the reasoning effort when the router recommends it:";
 /// Lines of the proxy log shown.
@@ -167,6 +174,38 @@ pub fn router_patch(value: &str) -> SettingsPatch {
 pub fn router_index(value: &str) -> Option<usize> {
     let value = if value.is_empty() { "off" } else { value };
     ROUTER_OPTIONS.iter().position(|(v, _)| *v == value)
+}
+
+/// The limits offered, with the one that is set when it is another.
+pub fn limit_choices(current: i64) -> Vec<i64> {
+    let mut choices = LIMITS.to_vec();
+    if !choices.contains(&current) {
+        choices.push(current);
+        choices.sort_unstable();
+    }
+    choices
+}
+
+/// A limit in words.
+pub fn limit_label(tokens: i64) -> String {
+    match tokens {
+        0 => "Leave it to Codex".into(),
+        tokens => format!("{} tokens", widgets::n(tokens)),
+    }
+}
+
+/// `{compact_limit: tokens}`.
+pub fn limit_patch(tokens: i64) -> SettingsPatch {
+    SettingsPatch {
+        compact_limit: Some(tokens),
+        ..Default::default()
+    }
+}
+
+/// What a compaction is, and the limit that counts now in the daemon's words.
+pub fn limit_hint(compaction: Option<&Compaction>) -> String {
+    let now = compaction.map(|c| c.text.replace('`', "")).unwrap_or_default();
+    format!("{LIMIT_HELP} {now}").trim_end().to_string()
 }
 
 /// The two lines the page shows in "Connect Codex", for a daemon at `base`.
@@ -277,7 +316,9 @@ pub fn disconnected_text(before: Option<&CodexStatus>, after: &CodexStatus) -> S
     match (elsewhere, back.filter(|url| after.other_url() == Some(*url))) {
         (true, _) => "Argus's line is out of Codex's config.toml. It had no effect, so nothing else changes.".into(),
         (false, Some(url)) => format!("Codex is disconnected: its model requests go to {url} again."),
-        (false, None) => "Codex is disconnected: its model requests no longer go through Argus.".into(),
+        (false, None) => "Codex is disconnected: its model requests no longer go through Argus, only those of the \
+                          chats and issues in Argus."
+            .into(),
     }
 }
 
@@ -306,7 +347,8 @@ fn disconnect_lines(codex: &CodexStatus) -> String {
              to {url} again, and Argus no longer shortens them or adds graph context."
         ),
         (None, None) => "Argus removes its lines from Codex's config.toml. Codex's model requests then go straight to \
-                         OpenAI and Argus no longer shortens them or adds graph context."
+                         OpenAI and Argus no longer shortens them or adds graph context. Chats and issues in Argus \
+                         still go through it."
             .to_string(),
     }
 }
@@ -362,7 +404,7 @@ pub fn codex_state(codex: Option<&CodexStatus>, loading: bool) -> (DotState, &'s
         Some(_) => (
             DotState::Idle,
             "Not connected",
-            "Codex sends its model requests straight to OpenAI.",
+            "Only chats and issues in Argus go through it.",
         ),
         None if loading => (DotState::Unknown, "Checking…", ""),
         None => (DotState::Unknown, "Unknown", ""),
@@ -458,6 +500,36 @@ impl<T: Copy + PartialEq> Pending<T> {
     }
 }
 
+/// A setting that shows what was chosen until a snapshot has it.
+struct Choice<T: 'static> {
+    /// In the log.
+    name: &'static str,
+    pending: fn(&mut SettingsView) -> &mut Option<Pending<T>>,
+    /// `None`: a value this app has no name for.
+    saved: fn(&Settings) -> Option<T>,
+    patch: fn(T) -> SettingsPatch,
+}
+
+const FLAGS: Choice<Flags> = Choice {
+    name: "the switches",
+    pending: |view| &mut view.flags,
+    saved: |settings| Some(Flags::of(settings)),
+    patch: Flags::patch,
+};
+/// The place in [`ROUTER_OPTIONS`].
+const ROUTER: Choice<usize> = Choice {
+    name: "router_apply",
+    pending: |view| &mut view.router,
+    saved: |settings| router_index(&settings.router_apply),
+    patch: |ix| router_patch(ROUTER_OPTIONS[ix].0),
+};
+const LIMIT: Choice<i64> = Choice {
+    name: "compact_limit",
+    pending: |view| &mut view.limit,
+    saved: |settings| settings.compact_limit,
+    patch: limit_patch,
+};
+
 /// The result of one CLI query, kept with its last good value.
 #[derive(Debug, Clone)]
 struct CliSlot<T> {
@@ -532,8 +604,11 @@ impl Seen {
 }
 
 /// The parts of a status snapshot this view shows.
-fn drawn(status: Option<&Arc<Status>>) -> Option<(&Settings, &str, &str, &Wrapped)> {
-    status.map(|s| (&s.settings, s.listen.as_str(), s.version.as_str(), &s.wrapped))
+fn drawn(status: Option<&Arc<Status>>) -> Option<(&Settings, Option<&Compaction>, &str, &str, &Wrapped)> {
+    status.map(|s| {
+        let (listen, version) = (s.listen.as_str(), s.version.as_str());
+        (&s.settings, s.compaction.as_ref(), listen, version, &s.wrapped)
+    })
 }
 
 /// Settings view.
@@ -546,6 +621,7 @@ pub struct SettingsView {
     status: Option<Arc<Status>>,
     flags: Option<Pending<Flags>>,
     router: Option<Pending<usize>>,
+    limit: Option<Pending<i64>>,
     seq: u64,
     budget: Entity<InputState>,
     budget_saving: bool,
@@ -619,6 +695,7 @@ impl SettingsView {
             status: None,
             flags: None,
             router: None,
+            limit: None,
             seq: 0,
             budget,
             budget_saving: false,
@@ -658,18 +735,7 @@ impl SettingsView {
         let previous_status = std::mem::replace(&mut self.status, status.clone());
         if status_changed && let Some(status) = &status {
             let settings = &status.settings;
-            if let Some(pending) = &mut self.flags
-                && !pending.keep(Flags::of(settings))
-            {
-                self.flags = None;
-                redraw = true;
-            }
-            if let Some(pending) = &mut self.router
-                && !router_index(&settings.router_apply).is_some_and(|ix| pending.keep(ix))
-            {
-                self.router = None;
-                redraw = true;
-            }
+            redraw |= self.settle(&FLAGS, settings) | self.settle(&ROUTER, settings) | self.settle(&LIMIT, settings);
             let budget = settings.pack_conversation_budget.to_string();
             let focused = self.budget.read(cx).focus_handle(cx).is_focused(window);
             if !focused && self.budget.read(cx).value() != budget {
@@ -1102,64 +1168,42 @@ impl SettingsView {
             return;
         };
         let flags = Pending::shown(&self.flags, Flags::of(&status.settings)).with(flag, on);
-        let seq = self.next_seq();
-        self.flags = Some(Pending {
-            value: flags,
-            in_flight: true,
-            seq,
-            misses: 0,
-        });
-        cx.notify();
-        let patch = flags.patch();
-        let task = self
-            .state
-            .read(cx)
-            .call(cx, move |client| client.post::<Settings>(api::SETTINGS, &patch));
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            let note = match &result {
-                Ok(_) => Notification::success("Settings saved."),
-                Err(error) => {
-                    info!("settings: saving the switches failed: {}", api_error_kind(error));
-                    Notification::error(api_error_text(error))
-                }
-            };
-            this.update(cx, |this, cx| {
-                if let Some(pending) = &mut this.flags
-                    && pending.seq == seq
-                {
-                    match &result {
-                        Ok(saved) if Flags::of(saved) == pending.value => pending.in_flight = false,
-                        Ok(_) | Err(_) => this.flags = None,
-                    }
-                }
-                this.state.update(cx, |s, cx| s.refresh(cx));
-                cx.notify();
-            })
-            .ok();
-            cx.update(|window, cx| window.push_notification(note, cx)).ok();
-        })
-        .detach();
+        self.choose(&FLAGS, flags, window, cx);
     }
 
-    /// The router select changed: `POST settings {router_apply}`; on error the daemon's value
-    /// shows again.
-    fn set_router(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((value, _)) = ROUTER_OPTIONS.get(ix).copied() else {
-            return;
-        };
+    /// Lets a chosen value go once a snapshot has it. True when there was one to let go.
+    fn settle<T: Copy + PartialEq>(&mut self, choice: &Choice<T>, settings: &Settings) -> bool {
+        let pending = (choice.pending)(self);
+        let saved = (choice.saved)(settings);
+        let done = pending
+            .as_mut()
+            .is_some_and(|pending| !saved.is_some_and(|value| pending.keep(value)));
+        if done {
+            *pending = None;
+        }
+        done
+    }
+
+    /// Shows a chosen value at once and saves it; on an error the daemon's value shows again.
+    fn choose<T: Copy + PartialEq>(
+        &mut self,
+        choice: &'static Choice<T>,
+        value: T,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.state.read(cx).status.is_none() {
             return;
         }
         let seq = self.next_seq();
-        self.router = Some(Pending {
-            value: ix,
+        *(choice.pending)(self) = Some(Pending {
+            value,
             in_flight: true,
             seq,
             misses: 0,
         });
         cx.notify();
-        let patch = router_patch(value);
+        let patch = (choice.patch)(value);
         let task = self
             .state
             .read(cx)
@@ -1169,19 +1213,18 @@ impl SettingsView {
             let note = match &result {
                 Ok(_) => Notification::success("Settings saved."),
                 Err(error) => {
-                    info!("settings: saving router_apply failed: {}", api_error_kind(error));
+                    info!("settings: saving {} failed: {}", choice.name, api_error_kind(error));
                     Notification::error(api_error_text(error))
                 }
             };
             this.update(cx, |this, cx| {
-                if let Some(pending) = &mut this.router
+                let slot = (choice.pending)(this);
+                if let Some(pending) = slot
                     && pending.seq == seq
                 {
                     match &result {
-                        Ok(saved) if router_index(&saved.router_apply) == Some(pending.value) => {
-                            pending.in_flight = false
-                        }
-                        Ok(_) | Err(_) => this.router = None,
+                        Ok(saved) if (choice.saved)(saved) == Some(pending.value) => pending.in_flight = false,
+                        Ok(_) | Err(_) => *slot = None,
                     }
                 }
                 this.state.update(cx, |s, cx| s.refresh(cx));
@@ -1770,6 +1813,12 @@ impl SettingsView {
                     .on_click(cx.listener(|this, _, window, cx| this.save_budget(window, cx))),
             )
             .into_any_element();
+        // An older daemon does not have it.
+        let limit = settings.compact_limit.map(|limit| {
+            let hint = limit_hint(self.status.as_ref().and_then(|s| s.compaction.as_ref()));
+            let select = self.limit_select(Pending::shown(&self.limit, limit), cx);
+            setting_row(LIMIT_LABEL, Some(hint.into()), select, &p)
+        });
         let tests = Button::new("settings-tests")
             .label("Open Savings")
             .small()
@@ -1780,13 +1829,16 @@ impl SettingsView {
             .selected_index(router)
             .disabled(disabled)
             .children(ROUTER_OPTIONS.map(|(_, text)| text))
-            .on_click(cx.listener(|this, ix: &usize, window, cx| this.set_router(*ix, window, cx)));
-        let body = vec![
+            .on_click(cx.listener(|this, ix: &usize, window, cx| this.choose(&ROUTER, *ix, window, cx)));
+        let mut body = vec![
             setting_row(INJECT_LABEL, None, inject, &p),
             setting_row(ENHANCE_LABEL, Some(ENHANCE_HELP.into()), enhance, &p),
             setting_row(SHORTEN_LABEL, None, shorten, &p),
             setting_row(AUTO_INDEX_LABEL, None, auto, &p),
             setting_row(BUDGET_LABEL, None, budget, &p),
+        ];
+        body.extend(limit);
+        body.extend([
             setting_row(TESTS_LABEL, Some(TESTS_HELP.into()), tests, &p),
             v_flex()
                 .gap(theme::SM)
@@ -1798,8 +1850,31 @@ impl SettingsView {
                 .text_color(p.dim)
                 .child(ROUTER_HELP)
                 .into_any_element(),
-        ];
+        ]);
         group(None, body, &p)
+    }
+
+    /// The button that names the compaction limit and opens to the others.
+    fn limit_select(&self, current: i64, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.entity().downgrade();
+        Button::new("settings-compact-limit")
+            .label(limit_label(current))
+            .dropdown_caret(true)
+            .small()
+            .rounded(theme::RADIUS_BUTTON)
+            .dropdown_menu(move |menu, _, _| {
+                limit_choices(current).into_iter().fold(menu, |menu, tokens| {
+                    let view = view.clone();
+                    menu.item(
+                        PopupMenuItem::new(limit_label(tokens))
+                            .checked(tokens == current)
+                            .on_click(move |_, window, cx| {
+                                view.update(cx, |this, cx| this.choose(&LIMIT, tokens, window, cx)).ok();
+                            }),
+                    )
+                })
+            })
+            .into_any_element()
     }
 
     fn updates_group(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2262,7 +2337,7 @@ mod tests {
         assert_eq!(
             update_text("0.1.1"),
             "Argus 0.1.1 replaces the installed version and the proxy restarts. This pauses Codex's requests for a few \
-             seconds and stops the work on issues and the reviews that run now."
+             seconds and stops the chats, the work on issues and the reviews that run now."
         );
     }
 
@@ -2329,6 +2404,45 @@ mod tests {
         assert_eq!(ROUTER_OPTIONS[0].1, "off (log the recommendation only)");
         assert_eq!(ROUTER_OPTIONS[1].1, "low only (a change in one file)");
         assert_eq!(ROUTER_OPTIONS[2].1, "low and medium (one service)");
+    }
+
+    #[test]
+    fn the_limits_offered_name_the_one_that_is_set() {
+        assert_eq!(limit_choices(150_000), LIMITS);
+        assert_eq!(limit_choices(0), LIMITS);
+        // One that was set elsewhere is shown in its place, not lost.
+        assert_eq!(limit_choices(180_000), [0, 120_000, 150_000, 180_000, 200_000, 250_000]);
+        assert_eq!(limit_label(150_000), "150,000 tokens");
+        assert_eq!(limit_label(0), "Leave it to Codex");
+        assert_eq!(
+            serde_json::to_string(&limit_patch(0)).unwrap(),
+            r#"{"compact_limit":0}"#
+        );
+    }
+
+    #[test]
+    fn the_limit_says_what_counts_in_the_daemons_words() {
+        let compaction = Compaction {
+            text: "`~/.codex/config.toml` says 120,000 tokens, and that wins.".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            limit_hint(Some(&compaction)),
+            format!("{LIMIT_HELP} ~/.codex/config.toml says 120,000 tokens, and that wins.")
+        );
+        assert_eq!(limit_hint(None), LIMIT_HELP);
+        // Codex took the limit over: the page draws the new sentence.
+        let status = |state: &str| {
+            let compaction = Compaction {
+                state: state.into(),
+                ..Default::default()
+            };
+            Arc::new(Status {
+                compaction: Some(compaction),
+                ..Default::default()
+            })
+        };
+        assert_ne!(drawn(Some(&status("waiting"))), drawn(Some(&status("argus"))));
     }
 
     #[test]
@@ -2538,7 +2652,8 @@ mod tests {
         );
         assert_eq!(
             disconnected_text(None, &CodexStatus::default()),
-            "Codex is disconnected: its model requests no longer go through Argus."
+            "Codex is disconnected: its model requests no longer go through Argus, only those of the chats and issues \
+             in Argus."
         );
         // Another provider or a company setting: the line had no effect, and nothing else changes.
         let blocked = CodexStatus {

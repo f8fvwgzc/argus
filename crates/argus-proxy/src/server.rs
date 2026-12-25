@@ -6,23 +6,29 @@
 //! * Fail open. If anything about rewriting a request goes wrong, the original
 //!   bytes are forwarded.
 //! * The response is relayed as it arrives, byte for byte; the proxy only reads
-//!   the token usage out of it. The one exception: when the provider refuses a
-//!   rewritten request with 400, 413 or 422, before any byte is relayed, the
-//!   request is sent once more without the rewrites first made in it.
+//!   the token usage out of it. There are two exceptions. When the provider
+//!   refuses a rewritten request with 400, 413 or 422, before any byte is
+//!   relayed, the request is sent once more without the rewrites first made in
+//!   it. And Codex's list of models gets the compaction limit (see
+//!   [`crate::models`]).
 //! * Nothing of a conversation is stored except token counts, rule counts, the
-//!   first typed message cut to 200 characters, and the decisions needed to
+//!   first typed message cut to 200 characters, the decisions needed to
 //!   repeat a rewrite (the packs and notes Argus added among them, which are its
-//!   own text; a working map in it may name the last two test commands).
+//!   own text; a working map in it may name the last two test commands), and for
+//!   two days the whole text of an output that `long_output` cut ([`crate::keep`]).
 
+use crate::caller;
 use crate::codex_limit::CodexLimit;
+use crate::models;
 use crate::nearby;
 use crate::notes::behind::{same_in_words, tables_in_words, BehindCounts, Kind, Outcomes, Told};
 use crate::notes::beside::Beside;
 use crate::notes::{self, Asked, Trial, Window};
 use crate::profiles::{self, Import, Profiles, Shelf, Why};
 use crate::responses::{
-    background_label, client_hashes, compaction_request, inspect, opening, spawned_agent, transform, OutputFact, Seen,
-    Usage, UsageScanner, SUBAGENT_HEADER, TURN_METADATA_HEADER,
+    background_label, before_last_typed, client_hashes, compaction_request, effort, inspect, opening, spawned_agent,
+    transform, updated_effort, OutputFact, Seen, Usage, UsageScanner, Withheld, WithheldItems, SUBAGENT_HEADER,
+    TURN_METADATA_HEADER,
 };
 use crate::rules::{
     CohortStats, Mode, RuleId, RuleKind, RuleModes, RuleStats, DEMOTE_ABOVE, HEALTHY_BELOW, MIN_JUDGED,
@@ -32,12 +38,13 @@ use crate::session::{
 };
 use crate::wrapped;
 use anyhow::{anyhow, bail, Context, Result};
+use argus_core::codex_setup::{CodexRoute, CodexSetup};
 use argus_core::{content_hash, outcome, stable_id, Level, UsageRecord};
 use argus_retrieve::{unix_now, IndexOptions};
 use argus_store::{GraphStore, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -82,6 +89,8 @@ const TEMPLATES_FRESH: Duration = Duration::from_secs(10);
 const PROMPTS_SHOWN: usize = 100;
 /// A status call slower than this (milliseconds) is logged with its record count.
 const STATUS_SLOW_MS: u128 = 200;
+/// So long an answer about how Codex is set up holds.
+const SETUP_KEPT: Duration = Duration::from_secs(5);
 /// Largest request body the proxy reads into memory.
 const MAX_BODY: usize = 128 * 1024 * 1024;
 /// Most of a refused request's error body that is read before the retry.
@@ -145,6 +154,25 @@ pub struct Config {
     /// How long a request waits for a note behind its last tool output (see
     /// [`notes::behind`]).
     pub note_time: Duration,
+    /// Reads how Codex is set up on this machine. Without one, as in tests,
+    /// nothing is set.
+    pub codex_setup: ReadSetup,
+}
+
+/// Reads Codex's settings, the company's among them (`argus codex status`).
+#[derive(Clone)]
+pub struct ReadSetup(Arc<dyn Fn() -> CodexSetup + Send + Sync>);
+
+impl ReadSetup {
+    pub fn new(read: impl Fn() -> CodexSetup + Send + Sync + 'static) -> ReadSetup {
+        ReadSetup(Arc::new(read))
+    }
+}
+
+impl std::fmt::Debug for ReadSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("ReadSetup")
+    }
 }
 
 impl Config {
@@ -163,6 +191,7 @@ impl Config {
             map_time: notes::MAP_TIME,
             profile_time: profiles::PROFILE_TIME,
             note_time: notes::behind::NOTE_TIME,
+            codex_setup: ReadSetup::new(CodexSetup::default),
         }
     }
 }
@@ -211,16 +240,26 @@ pub struct Settings {
     /// Rewrite each new typed request with the prompt templates (see
     /// [`crate::enhance`]). On by default. Off, a new typed message is sent as
     /// it was typed; one rewritten before keeps the bytes it went out with, so
-    /// the provider's cache still serves it. The batch line (`batch_reads`)
-    /// needs it on. `argus ab` sets it for its arms (off in the arm with
-    /// Argus's features off) and puts the value back when the run ends.
+    /// the provider's cache still serves it. The lines behind the first message
+    /// (`batch_reads`, `focus_line`) need it on. `argus ab` sets it for its arms
+    /// (off in the arm with Argus's features off) and puts the value back when
+    /// the run ends.
     pub enhance_prompts: bool,
     /// The working map behind the summary of a compaction (see
-    /// [`crate::notes`]). Built and counted by default, not sent.
+    /// [`crate::notes`]). A test by default: about half of the compactions are
+    /// followed by one.
     pub working_map: Trial,
     /// The line that asks to read several things in one step. It says nothing
     /// until it is sent, so `shadow` is read as `off`.
     pub batch_reads: Trial,
+    /// The line against thinking about what is settled already (see
+    /// [`crate::notes`]). `shadow` is read as `off`, as for `batch_reads`. A test
+    /// by default: half of the new conversations get it.
+    pub focus_line: Trial,
+    /// The tokens at which Codex starts a compaction, as Argus writes it into the
+    /// list of models that Codex asks for (see [`crate::models`]). 0 leaves it
+    /// to Codex.
+    pub compact_limit: u64,
     /// Where the time goes, from a recorded profile, for a message about speed
     /// (see [`crate::profiles`]). Worked out and counted by default, not sent.
     pub profile_notes: Trial,
@@ -315,8 +354,10 @@ impl Default for Settings {
             router_apply: RouterApply::Off,
             ab_arm: String::new(),
             enhance_prompts: true,
-            working_map: o.working_map,
+            working_map: Trial::Trial,
             batch_reads: Trial::Off,
+            focus_line: Trial::Trial,
+            compact_limit: COMPACT_LIMIT,
             profile_notes: o.profile_notes,
             table_notes: o.table_notes,
             duplicate_notes: o.duplicate_notes,
@@ -346,9 +387,12 @@ struct SettingsPatch {
     enhance_prompts: Option<bool>,
     /// Request only: lift the demotion of this rule.
     clear_demotion: Option<String>,
-    /// Read by [`counted_word`] and [`batch_word`].
+    /// Read by [`counted_word`] and [`line_word`].
     working_map: Option<Value>,
     batch_reads: Option<Value>,
+    focus_line: Option<Value>,
+    /// Read by [`limit_number`].
+    compact_limit: Option<Value>,
     profile_notes: Option<Value>,
     table_notes: Option<Value>,
     duplicate_notes: Option<Value>,
@@ -384,11 +428,30 @@ fn counted_word(key: &str, value: Option<&Value>) -> Result<Option<Trial>> {
     trial_word(key, &[Trial::Off, Trial::Shadow, Trial::Trial, Trial::On], value)
 }
 
-/// The value of `batch_reads`, which has nothing to count without sending it:
-/// `shadow` is read as `off`.
-fn batch_word(value: Option<&Value>) -> Result<Option<Trial>> {
-    let word = trial_word("batch_reads", &[Trial::Off, Trial::Trial, Trial::On], value)?;
+/// The value of `batch_reads` or `focus_line`, which have nothing to count
+/// without sending it: `shadow` is read as `off`.
+fn line_word(key: &str, value: Option<&Value>) -> Result<Option<Trial>> {
+    let word = trial_word(key, &[Trial::Off, Trial::Trial, Trial::On], value)?;
     Ok(word.map(|t| if t == Trial::Shadow { Trial::Off } else { t }))
+}
+
+/// Where a compaction starts by default, in tokens: near the cheapest limit of
+/// every cost model tried, and what long sessions were measured with.
+const COMPACT_LIMIT: u64 = 150_000;
+/// Below the first, compactions cost more than they save and lose more of the
+/// work (docs/PROXY.md).
+const COMPACT_LIMITS: std::ops::RangeInclusive<u64> = 100_000..=2_000_000;
+
+/// The value of `compact_limit`; `None` for a key that is missing.
+fn limit_number(value: Option<&Value>) -> Result<Option<u64>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let fits = |n: &u64| *n == 0 || COMPACT_LIMITS.contains(n);
+    value.as_u64().filter(fits).map(Some).ok_or_else(|| {
+        let (least, most) = COMPACT_LIMITS.into_inner();
+        anyhow!("compact_limit: expected 0, or a number of tokens from {least} to {most}, got {value}")
+    })
 }
 
 impl SettingsPatch {
@@ -441,8 +504,12 @@ impl TryFrom<SettingsPatch> for Settings {
         s.table_notes = tables.unwrap_or(s.table_notes);
         let duplicates = counted_word("duplicate_notes", p.duplicate_notes.as_ref());
         s.duplicate_notes = duplicates.ok().flatten().unwrap_or(s.duplicate_notes);
-        let batch = batch_word(p.batch_reads.as_ref()).ok().flatten();
+        let batch = line_word("batch_reads", p.batch_reads.as_ref()).ok().flatten();
         s.batch_reads = batch.unwrap_or(s.batch_reads);
+        let focus = line_word("focus_line", p.focus_line.as_ref()).ok().flatten();
+        s.focus_line = focus.unwrap_or(s.focus_line);
+        let limit = limit_number(p.compact_limit.as_ref()).ok().flatten();
+        s.compact_limit = limit.unwrap_or(s.compact_limit);
         Ok(s.synced())
     }
 }
@@ -537,8 +604,14 @@ impl Settings {
         if let Some(v) = counted_word("duplicate_notes", p.duplicate_notes.as_ref())? {
             self.duplicate_notes = v;
         }
-        if let Some(v) = batch_word(p.batch_reads.as_ref())? {
+        if let Some(v) = line_word("batch_reads", p.batch_reads.as_ref())? {
             self.batch_reads = v;
+        }
+        if let Some(v) = line_word("focus_line", p.focus_line.as_ref())? {
+            self.focus_line = v;
+        }
+        if let Some(v) = limit_number(p.compact_limit.as_ref())? {
+            self.compact_limit = v;
         }
         if let Some(id) = p.clear_demotion {
             let rule = RuleId::parse(&id).ok_or_else(|| anyhow!("no rule `{id}`"))?;
@@ -600,22 +673,31 @@ impl Settings {
         !self.ab_arm.is_empty() && !self.inject_context && !self.shorten_outputs && !self.enhance_prompts
     }
 
-    /// Whether a new conversation gets the batch line, and its arm when the
-    /// setting is a test. `may`: one the line can be sent in at all, so every
-    /// conversation of the test is in it from its first request. `key`: what
-    /// its holdout arm was drawn with; its sub-agents share it and their arm.
-    /// The line needs graph context and the prompt enhancer on: with either
-    /// off, no new conversation is in the test.
-    fn batch_arm(&self, may: bool, key: &str) -> (bool, Option<bool>) {
-        match self.batch_reads {
+    /// Whether a new conversation gets the line that the setting `line` is
+    /// about, and its arm when the setting is a test, whose coin is named
+    /// `test`. `may`: one a line can be sent in at all, so every conversation
+    /// of the test is in it from its first request. `key`: what its holdout arm
+    /// was drawn with; its sub-agents share it and their arm. A line needs
+    /// graph context and the prompt enhancer on: with either off, no new
+    /// conversation is in the test.
+    fn line_arm(&self, line: Trial, test: &str, may: bool, key: &str) -> (bool, Option<bool>) {
+        match line {
             _ if !may || !self.inject_context || !self.enhance_prompts => (false, None),
             Trial::On => (true, None),
             Trial::Trial => {
-                let arm = notes::coin("batch reads", key);
+                let arm = notes::coin(test, key);
                 (arm, Some(arm))
             }
             Trial::Off | Trial::Shadow => (false, None),
         }
+    }
+
+    fn batch_arm(&self, may: bool, key: &str) -> (bool, Option<bool>) {
+        self.line_arm(self.batch_reads, "batch reads", may, key)
+    }
+
+    fn focus_arm(&self, may: bool, key: &str) -> (bool, Option<bool>) {
+        self.line_arm(self.focus_line, "focus line", may, key)
     }
 }
 
@@ -625,6 +707,26 @@ struct SavedState {
     repos: Vec<String>,
     #[serde(default)]
     settings: Option<Settings>,
+    /// The defaults that `settings` were saved with, see [`DEFAULTS`].
+    #[serde(default)]
+    defaults: u32,
+}
+
+/// Counts the changes of a default. Every setting is written out in the file, so
+/// one that nobody touched would keep an old default for ever: at the first start
+/// after such a change it takes the new one, once.
+///
+/// 1 (0.5.0): `working_map` was `shadow`, which only counts.
+const DEFAULTS: u32 = 1;
+
+impl SavedState {
+    fn with_new_defaults(mut self) -> SavedState {
+        let settings = self.settings.as_mut().filter(|_| self.defaults < 1);
+        if let Some(settings) = settings.filter(|s| s.working_map == Trial::Shadow) {
+            settings.working_map = Settings::default().working_map;
+        }
+        self
+    }
 }
 
 /// Read `daemon.json`. A missing file gives the defaults. A file that exists
@@ -645,7 +747,7 @@ fn load_saved(data_dir: &Path) -> (SavedState, Option<String>) {
         }
     };
     match serde_json::from_str::<SavedState>(&text) {
-        Ok(saved) => (saved, None),
+        Ok(saved) => (saved.with_new_defaults(), None),
         Err(e) => {
             let repos = serde_json::from_str::<Value>(&text)
                 .ok()
@@ -662,7 +764,11 @@ fn load_saved(data_dir: &Path) -> (SavedState, Option<String>) {
                     String::new()
                 }
             );
-            (SavedState { repos, settings: None }, Some(error))
+            let saved = SavedState {
+                repos,
+                ..SavedState::default()
+            };
+            (saved, Some(error))
         }
     }
 }
@@ -797,7 +903,8 @@ struct MonitorJson {
     /// What `argus wrap` had shortened before Codex got it.
     wrapped: wrapped::Counts,
     /// Typed messages with a strong starting point declined for the limit of
-    /// packs, and those a limit on live packs only would have let through.
+    /// packs, and how many of them only because versions before 0.5.0 also
+    /// counted the packs that a compaction had taken away.
     packs_at_limit: u64,
     packs_at_limit_live_would_add: u64,
     /// Typed messages first seen with no graph for their folder.
@@ -829,9 +936,14 @@ struct MonitorJson {
     /// step, and its arm in the test of that line; `None` outside the test.
     batch_reads: bool,
     batch_arm: Option<bool>,
-    /// Batch lines and working maps added, their tokens (each counted once),
-    /// and the maps that were built and not sent.
+    /// The same for the line against thinking about what is settled already.
+    focus_line: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    focus_arm: Option<bool>,
+    /// Batch lines, focus lines and working maps added, their tokens (each
+    /// counted once), and the maps that were built and not sent.
     batch_lines: u64,
+    focus_lines: u64,
     maps_added: u64,
     maps_would_add: u64,
     note_tokens: u64,
@@ -842,6 +954,10 @@ struct MonitorJson {
     told: Vec<Told>,
     /// One entry per compaction, the newest [`notes::WINDOWS_KEPT`].
     windows: Vec<Window>,
+    /// The reasoning the provider kept from the model.
+    withheld: WithheldItems,
+    /// The reasoning effort of its last request, "" when that named none.
+    effort: String,
     /// The Argus version the conversation started with.
     version: Option<String>,
 }
@@ -854,7 +970,7 @@ struct MonitorJson {
 #[serde(default)]
 struct CopyStart {
     /// Leading items that went out as they did in the parent; 0 = no parent
-    /// in memory whose items Argus had changed.
+    /// known whose items Argus had changed.
     from_parent: u64,
     /// Packs among them: the parent added them, not this conversation.
     packs: u64,
@@ -869,6 +985,12 @@ struct CopyStart {
 struct History {
     /// The input items of its last request.
     items: SentItems,
+    /// How their hashes were taken ([`Ledger::without_ids`]).
+    without_ids: bool,
+    /// Counts up when an answer of a graph tool may be gone from it: the client
+    /// took items out (a compaction, a rollback, an edit), or an answer never
+    /// arrived.
+    stretch: u64,
     /// What a copy and a sub-agent of it have from it besides.
     drawn: Drawn,
 }
@@ -886,6 +1008,8 @@ struct Drawn {
     family: Option<String>,
     batch_reads: bool,
     batch_arm: Option<bool>,
+    focus_line: bool,
+    focus_arm: Option<bool>,
 }
 
 impl Drawn {
@@ -897,6 +1021,8 @@ impl Drawn {
             family: monitor.family.clone(),
             batch_reads: monitor.batch_reads,
             batch_arm: monitor.batch_arm,
+            focus_line: monitor.focus_line,
+            focus_arm: monitor.focus_arm,
         }
     }
 }
@@ -1041,17 +1167,53 @@ struct Conv {
     waited_for_graph: bool,
     carried: Carried,
     raw_retries: u64,
+    /// Carried from the stored record, then added to.
+    withheld: WithheldItems,
+    /// The reasoning effort of the last request of the work.
+    effort: String,
     cold_restarts: u64,
     cold_tokens: i64,
     last_response_at: Option<i64>,
     last_input_tokens: i64,
     fixed: FixedPrefix,
-    /// What the latest rewrite added to the record's annuity counters, so a
-    /// retry of the same request can take it back.
-    last_sent: (i64, i64),
 }
 
 impl Conv {
+    /// Start as a copy of the conversation `drawn` was drawn for: in its arm, and
+    /// with its `decisions` unless everything went out there as the client has it.
+    /// True when they were taken over.
+    fn take_over(&mut self, drawn: Drawn, decisions: Option<Session>, shared: usize) -> bool {
+        if self.requests > 0 || !self.session.decided_nothing() {
+            return false;
+        }
+        let monitor = &mut self.carried.monitor;
+        let randomized = monitor.randomized;
+        if self.holdout != drawn.holdout && (randomized || !drawn.holdout) {
+            self.holdout = drawn.holdout;
+            self.record.mode = if drawn.holdout { "proxy-holdout" } else { "proxy" }.to_string();
+        }
+        // Its arm is as random as its parent's, and was drawn with it.
+        monitor.randomized = randomized && drawn.randomized;
+        monitor.share = drawn.share;
+        // It is one piece of work with its parent, and has its lines.
+        if drawn.family.is_some() {
+            monitor.family = drawn.family;
+        }
+        monitor.batch_reads = drawn.batch_reads;
+        monitor.batch_arm = drawn.batch_arm;
+        monitor.focus_line = drawn.focus_line;
+        monitor.focus_arm = drawn.focus_arm;
+        let Some(decisions) = decisions else {
+            return false;
+        };
+        self.session = decisions;
+        self.copy = Some(CopyStart {
+            from_parent: shared as u64,
+            ..CopyStart::default()
+        });
+        true
+    }
+
     fn monitor_json(&self) -> MonitorJson {
         let base = &self.carried.monitor;
         let prefix = &self.session.prefix;
@@ -1093,8 +1255,7 @@ impl Conv {
             output_tokens_seen: base.output_tokens_seen + saved.output_tokens_seen,
             wrapped: base.wrapped.plus(&saved.wrapped),
             packs_at_limit: base.packs_at_limit + saved.contexts_at_limit as u64,
-            packs_at_limit_live_would_add: base.packs_at_limit_live_would_add
-                + saved.contexts_at_limit_live_would_add as u64,
+            packs_at_limit_live_would_add: base.packs_at_limit_live_would_add,
             packs_no_graph: base.packs_no_graph + saved.contexts_no_graph as u64,
             guardian_parent: self.guardian_parent.clone(),
             guardian: self.guardian.clone(),
@@ -1107,6 +1268,9 @@ impl Conv {
             batch_reads: base.batch_reads,
             batch_arm: base.batch_arm,
             batch_lines: base.batch_lines + saved.batch_lines as u64,
+            focus_line: base.focus_line,
+            focus_arm: base.focus_arm,
+            focus_lines: base.focus_lines + saved.focus_lines as u64,
             maps_added: base.maps_added + saved.maps_added as u64,
             maps_would_add: base.maps_would_add + saved.maps_would_add as u64,
             note_tokens: base.note_tokens + saved.note_tokens as u64,
@@ -1114,6 +1278,8 @@ impl Conv {
             behind,
             told: self.session.told().to_vec(),
             windows,
+            withheld: self.withheld.clone(),
+            effort: self.effort.clone(),
             version: base.version.clone(),
         }
     }
@@ -1149,6 +1315,18 @@ impl Conv {
     }
 }
 
+impl Rewritten {
+    /// It was sent without anything of Argus's after all: nothing is counted for that.
+    fn unchanged(mut self) -> Rewritten {
+        (self.changed, self.cause) = (false, None);
+        (self.trace.proxy_added_tokens, self.trace.proxy_removed_tokens) = (0, 0);
+        for output in &mut self.trace.largest_outputs {
+            output.shortened = false;
+        }
+        self
+    }
+}
+
 /// The result of rewriting one request.
 struct Rewritten {
     /// What to forward.
@@ -1157,6 +1335,8 @@ struct Rewritten {
     changed: bool,
     /// Items first decided in this request that changed what is sent.
     new_changes: usize,
+    /// Which request of its session it is.
+    number: u64,
     /// The label of a background request of Codex, or of the request for a
     /// compaction's summary, for the log line and the counts by label.
     background: Option<String>,
@@ -1216,6 +1396,8 @@ pub struct Daemon {
     mcp_calls: Mutex<VecDeque<Value>>,
     /// Where Codex cuts an output, by its settings and its list of models.
     codex_limit: CodexLimit,
+    /// The last list of models that went to Codex since the start.
+    models: Mutex<Option<models::Sent>>,
     /// The prompt templates, read again from `<data dir>/prompts` at most
     /// every [`TEMPLATES_FRESH`].
     templates: Mutex<Option<(Instant, Arc<crate::enhance::Templates>)>>,
@@ -1251,7 +1433,10 @@ pub struct Daemon {
     /// The desktop app's Projects API and its caches (no database).
     projects: argus_projects::Projects,
     board: argus_board::Board,
+    chats: argus_chat::Chats,
     reviewer: argus_agent::Reviewer,
+    /// How Codex is set up, as last read ([`Config::codex_setup`]).
+    codex_setup: Mutex<Option<(Instant, CodexSetup)>>,
     providers: argus_providers::Providers,
     /// Where the daemon listens, once it does.
     bound: OnceLock<std::net::SocketAddr>,
@@ -1400,6 +1585,44 @@ fn hop_by_hop(name: &str) -> bool {
             | "content-length"
             | "expect"
     )
+}
+
+/// True for a request with a ChatGPT login: it names its account, one with an
+/// API key does not.
+fn is_chatgpt_login(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("chatgpt-account-id"))
+}
+
+/// Write one chunk of a chunked body. No bytes are no chunk: an empty one ends
+/// the body.
+fn write_chunk(to: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    write!(to, "{:x}\r\n", bytes.len())?;
+    to.write_all(bytes)?;
+    to.write_all(b"\r\n")?;
+    to.flush()
+}
+
+/// What the log says when the provider kept `items` more reasoning items from
+/// the model because the history before them had changed. That can be Argus's own
+/// doing where it `rewrites` the conversation, or did; elsewhere there is nothing to say.
+fn history_changed(items: usize, rewrites: bool, breaks: &PrefixStats) -> Option<String> {
+    let (argus, codex) = (breaks.proxy_breaks, breaks.client_breaks);
+    let items = match items {
+        0 => return None,
+        1 => "a reasoning item".to_string(),
+        n => format!("{n} reasoning items"),
+    };
+    (rewrites || argus > 0).then(|| {
+        format!(
+            "the provider kept {items} from the model, because something earlier in the conversation had changed. \
+             Requests with such a change so far: {argus} by Argus, {codex} by Codex"
+        )
+    })
 }
 
 /// `/v1/responses?x=1` -> (`/v1/responses`, `x=1`).
@@ -1672,6 +1895,16 @@ struct Origin {
     parent_thread: Option<String>,
     /// The `session-id` header.
     session_id: Option<String>,
+}
+
+/// The thread the history of a request was copied from, when Codex names one:
+/// a fork says so, and an agent that started with the history of another names
+/// that one as its parent.
+fn copied_thread(origin: &Origin, body: &Value) -> Option<String> {
+    let named = |field| crate::responses::turn_metadata_field(origin.turn_metadata.as_deref(), body, field);
+    named("forked_from_thread_id")
+        .or_else(|| named("parent_thread_id"))
+        .or_else(|| origin.parent_thread.clone())
 }
 
 /// The label under which requests for a compaction's summary are counted.
@@ -2024,9 +2257,10 @@ fn long_sessions(rows: &[Value]) -> Value {
     sessions.sort_by_key(|s| std::cmp::Reverse(s["finished_at"].as_i64().unwrap_or(0)));
     // Plain text: the page shows it as text.
     let note = (!sessions.is_empty()).then(|| {
-        "Every request of these sessions re-sends that many input tokens. A new session per task, or a lower \
-         model_auto_compact_token_limit in ~/.codex/config.toml (Codex compacts sooner), makes each request \
-         smaller, at the cost of Codex working from a summary after a compaction."
+        "Every request of these sessions re-sends that many input tokens. A new session per task makes each \
+         request smaller. So does a lower limit under \"Codex compacts at\" in Argus's Settings: Codex then \
+         compacts sooner, and works from a summary after that. With an API key, set the limit yourself: \
+         model_auto_compact_token_limit in ~/.codex/config.toml."
             .to_string()
     });
     json!({
@@ -2099,6 +2333,7 @@ impl Daemon {
             mcp_folders: Mutex::new(HashMap::new()),
             mcp_calls: Mutex::new(VecDeque::new()),
             codex_limit: CodexLimit::default(),
+            models: Mutex::new(None),
             templates: Mutex::new(None),
             prompts: Mutex::new(std::collections::VecDeque::new()),
             tools: Mutex::new(BTreeMap::new()),
@@ -2111,7 +2346,9 @@ impl Daemon {
             profiles,
             projects: argus_projects::Projects::new(),
             board: argus_board::Board::new(),
+            chats: argus_chat::Chats::new(),
             reviewer: argus_agent::Reviewer::new(),
+            codex_setup: Mutex::new(None),
             providers,
             bound: OnceLock::new(),
             traces: Mutex::new(Traces::default()),
@@ -2138,6 +2375,43 @@ impl Daemon {
     /// The agent's home: the configured one, or `$CODEX_HOME` or `~/.codex`.
     fn codex_home(&self) -> PathBuf {
         self.cfg.codex_home.clone().unwrap_or_else(argus_usage::codex_home)
+    }
+
+    /// How Codex is set up, read again after [`SETUP_KEPT`]: the app asks for the
+    /// status every 3 seconds, and a company's settings take a program to read.
+    fn codex_setup(&self) -> CodexSetup {
+        let mut kept = lock(&self.codex_setup);
+        if let Some((_, setup)) = kept.as_ref().filter(|(read, _)| read.elapsed() < SETUP_KEPT) {
+            return setup.clone();
+        }
+        let setup = (self.cfg.codex_setup.0)();
+        *kept = Some((Instant::now(), setup.clone()));
+        setup
+    }
+
+    /// This daemon as a program on this machine reaches it; `None` when it
+    /// cannot.
+    fn address(&self) -> Option<String> {
+        let here = self.bound.get()?;
+        let reached = here.ip() == Ipv4Addr::LOCALHOST || here.ip().is_unspecified();
+        reached.then(|| format!("http://127.0.0.1:{}", here.port()))
+    }
+
+    /// The settings a Codex that Argus starts itself is given, as keys and values
+    /// of its config: the address of this daemon where Codex's own settings name
+    /// none, and the compaction limit where they have none. A Codex that sends its
+    /// requests elsewhere keeps doing so.
+    fn codex_options(&self) -> Vec<(String, Value)> {
+        let setup = self.codex_setup();
+        let mut options = Vec::new();
+        if let (CodexRoute::Open, Some(address)) = (&setup.route, self.address()) {
+            options.push(("openai_base_url".to_string(), json!(format!("{address}/v1"))));
+        }
+        let limit = lock(&self.settings).compact_limit;
+        if limit > 0 && setup.compact_limit.is_none() {
+            options.push(("model_auto_compact_token_limit".to_string(), json!(limit)));
+        }
+        options
     }
 
     /// True for a git folder Codex keeps for itself, never the user's
@@ -2218,6 +2492,7 @@ impl Daemon {
             serde_json::to_string_pretty(&SavedState {
                 repos,
                 settings: Some(lock(&self.settings).clone()),
+                defaults: DEFAULTS,
             })
             .ok()
         };
@@ -2589,8 +2864,9 @@ impl Daemon {
                     .flatten();
                 let drawn = parent.unwrap_or_else(|| {
                     let holdout = compared && in_holdout(share, bucket_key);
-                    let may_batch = compared && !holdout && !seen.has_history;
-                    let (batch_reads, batch_arm) = settings.batch_arm(may_batch, bucket_key);
+                    let may = compared && !holdout && !seen.has_history;
+                    let (batch_reads, batch_arm) = settings.batch_arm(may, bucket_key);
+                    let (focus_line, focus_arm) = settings.focus_arm(may, bucket_key);
                     Drawn {
                         holdout,
                         // Placed in an arm at random only while a share is held out.
@@ -2599,6 +2875,8 @@ impl Daemon {
                         family: None,
                         batch_reads,
                         batch_arm,
+                        focus_line,
+                        focus_arm,
                     }
                 });
                 let mode = match (background, drawn.holdout) {
@@ -2629,6 +2907,8 @@ impl Daemon {
                         family: drawn.family.or_else(family),
                         batch_reads: drawn.batch_reads,
                         batch_arm: drawn.batch_arm,
+                        focus_line: drawn.focus_line,
+                        focus_arm: drawn.focus_arm,
                         version: Some(env!("CARGO_PKG_VERSION").to_string()),
                         ..MonitorJson::default()
                     },
@@ -2642,6 +2922,8 @@ impl Daemon {
             session,
             requests: carried.monitor.requests,
             raw_retries: carried.monitor.raw_retries,
+            withheld: carried.monitor.withheld.clone(),
+            effort: carried.monitor.effort.clone(),
             cold_restarts: carried.monitor.cold_restarts,
             cold_tokens: carried.monitor.cold_tokens,
             record,
@@ -2663,7 +2945,6 @@ impl Daemon {
             last_response_at: None,
             last_input_tokens: 0,
             fixed: FixedPrefix::default(),
-            last_sent: (0, 0),
         };
         lock(&self.convs)
             .entry(key.to_string())
@@ -2677,14 +2958,33 @@ impl Daemon {
         if let Some(history) = lock(&self.histories).get(key) {
             return Some(history.drawn.clone());
         }
+        self.recorded(key).map(|(drawn, _)| drawn)
+    }
+
+    /// The same with what was decided in it, from memory: its record is written with the
+    /// usage of an answer, so what a request decided whose answer is still coming, or was
+    /// broken off, is not in there yet.
+    fn in_memory(&self, key: &str) -> Option<(Drawn, Ledger)> {
+        let conv = lock(&self.convs).get(key).cloned()?;
+        let c = lock_within(&conv, REBUILD_WAIT + PARENT_WAIT)?;
+        (c.requests > 0 && c.background.is_none())
+            .then(|| (Drawn::of(c.holdout, &c.carried.monitor), c.session.ledger().clone()))
+    }
+
+    /// The same from its record alone.
+    fn recorded(&self, key: &str) -> Option<(Drawn, Ledger)> {
         let record = self.usage.get_usage(&stable_id(&["session", key])).ok().flatten()?;
-        let monitor: MonitorJson = serde_json::from_str(&record.monitor).ok()?;
+        let mut monitor: MonitorJson = serde_json::from_str(&record.monitor).ok()?;
         let holdout = match record.mode.as_str() {
             "proxy" => false,
             "proxy-holdout" => true,
             _ => return None,
         };
-        monitor.background.is_none().then(|| Drawn::of(holdout, &monitor))
+        let ledger = std::mem::take(&mut monitor.ledger);
+        monitor
+            .background
+            .is_none()
+            .then(|| (Drawn::of(holdout, &monitor), ledger))
     }
 
     /// Start a conversation Argus first meets with history in it from the
@@ -2702,15 +3002,17 @@ impl Daemon {
     /// The parent is the conversation whose last request starts with the most
     /// of this request's items. They must share more than the opening every
     /// conversation of a folder has, and more than the same first words: an
-    /// item of a turn the model answered, or the parent's whole last request.
-    /// Codex's background conversations are never a parent, and one no longer
-    /// in memory (the daemon restarted) is not looked up: the copy then goes
-    /// out as the client has it.
+    /// item of an answered turn that no other conversation has
+    /// ([`opening`]). For the thread that Codex says the copy was made of the
+    /// same words are enough. Where that one is not in memory, or has another history
+    /// by now, what was decided in it says more than a relative that shares only a part
+    /// ([`Daemon::start_as_named_copy`]). Codex's background conversations are
+    /// never a parent.
     ///
     /// The arms of the holdout are compared by what Argus changes in them, so a
     /// copy belongs in its parent's arm. With no share held out any more, it
     /// does not join a held-out parent there.
-    fn start_as_copy(&self, conv: &Arc<Mutex<Conv>>, body: &Value) {
+    fn start_as_copy(&self, conv: &Arc<Mutex<Conv>>, body: &Value, origin: &Origin) {
         let key = {
             let c = lock(conv);
             if c.requests > 0 || c.background.is_some() || !c.session.decided_nothing() {
@@ -2718,15 +3020,27 @@ impl Daemon {
             }
             c.key.clone()
         };
-        let client = client_hashes(body);
-        let (typed, answered) = opening(body);
+        let client = [false, true].map(|without_ids| client_hashes(body, without_ids));
+        let (typed, of_its_own) = opening(body);
+        let before = before_last_typed(body);
+        let named = copied_thread(origin, body).filter(|parent| *parent != key);
+        let is_named = |other: &str| named.as_deref() == Some(other);
         let found = lock(&self.histories)
             .iter()
             .filter(|(other, _)| **other != key)
-            .map(|(other, h)| (shared_start(&h.items, &client), other, h))
-            .filter(|((shared, _), _, h)| *shared > answered || (*shared > typed && *shared == h.items.len()))
-            .max_by_key(|(start, _, _)| *start)
+            .map(|(other, h)| (shared_start(&h.items, &client[usize::from(h.without_ids)]), other, h))
+            .filter(|((shared, _), other, _)| *shared > if is_named(other) { typed } else { of_its_own })
+            .max_by_key(|((shared, changed), other, _)| (*shared, is_named(other), *changed))
             .map(|(start, other, h)| (start, other.clone(), h.clone()));
+        // It has all that was said before, or the parent's whole last request.
+        let has_all = found
+            .as_ref()
+            .is_some_and(|((shared, _), other, h)| *shared >= before || (is_named(other) && *shared == h.items.len()));
+        if let Some(parent) = named.as_ref().filter(|_| !has_all) {
+            if self.start_as_named_copy(conv, &key, parent, before) {
+                return;
+            }
+        }
         let Some(((shared, changed), parent, history)) = found else {
             return;
         };
@@ -2747,37 +3061,39 @@ impl Daemon {
             None
         };
         // The parent is not held any more: no two conversations ever are.
-        let mut c = lock(conv);
-        if c.requests > 0 || !c.session.decided_nothing() {
-            return;
-        }
-        let drawn = history.drawn;
-        let randomized = c.carried.monitor.randomized;
-        if c.holdout != drawn.holdout && (randomized || !drawn.holdout) {
-            c.holdout = drawn.holdout;
-            c.record.mode = if drawn.holdout { "proxy-holdout" } else { "proxy" }.to_string();
-        }
-        // Its arm is as random as its parent's, and was drawn with it.
-        c.carried.monitor.randomized = randomized && drawn.randomized;
-        c.carried.monitor.share = drawn.share;
-        // It is one piece of work with its parent, and has its batch line.
-        if drawn.family.is_some() {
-            c.carried.monitor.family = drawn.family;
-        }
-        c.carried.monitor.batch_reads = drawn.batch_reads;
-        c.carried.monitor.batch_arm = drawn.batch_arm;
-        if let Some(decisions) = decisions {
-            c.session = decisions;
-            c.copy = Some(CopyStart {
-                from_parent: shared as u64,
-                ..CopyStart::default()
-            });
+        if lock(conv).take_over(history.drawn, decisions, shared) {
             eprintln!(
                 "argus: conversation {} is a copy of {}: its first {shared} items go out as they did there",
                 name(&key),
                 name(&parent)
             );
         }
+    }
+
+    /// [`Daemon::start_as_copy`] when no conversation in memory has the whole history of
+    /// the copy: Codex says that it was made of the thread `parent`. The daemon has
+    /// restarted since that one's last request, an older version began it, its history was
+    /// compacted since the copy was made, or the copy has more in front of what was typed.
+    /// False when nothing is known of it.
+    ///
+    /// What was decided there is known by the text of each item, in the
+    /// parent's record as well, so an item of the copy goes out as it did
+    /// there, and one that is not from there is new. `history`: the items
+    /// before what was typed in the copy.
+    fn start_as_named_copy(&self, conv: &Arc<Mutex<Conv>>, key: &str, parent: &str, history: usize) -> bool {
+        let Some((drawn, ledger)) = self.in_memory(parent).or_else(|| self.recorded(parent)) else {
+            return false;
+        };
+        let decisions = ledger.changed_something().then(|| Session::for_copy_of(ledger));
+        if lock(conv).take_over(drawn, decisions, history.max(1)) {
+            let name = |key: &str| key.chars().take(8).collect::<String>();
+            eprintln!(
+                "argus: conversation {} is a copy of {}, as Codex says: what went out there goes out the same",
+                name(key),
+                name(parent)
+            );
+        }
+        true
     }
 
     /// Rewrite a Responses request body. Returns the bytes to forward and the
@@ -2803,20 +3119,28 @@ impl Daemon {
         let conv = self.conv_for(&key, &seen, background.as_deref(), spawned);
         let arrived = Instant::now();
         if self.cfg.untouched_copies && !again && seen.has_history && background.is_none() {
-            self.start_as_copy(&conv, &value);
+            self.start_as_copy(&conv, &value, origin);
         }
         // The arm of an `argus ab` run with Argus's features off adds nothing
         // (see `Settings::options`). The enhancer switched off by itself leaves
         // the notes alone.
-        let (mut options, router_apply, enhance, batch) = {
+        let (mut options, router_apply, enhance, batch, focus) = {
             let settings = lock(&self.settings);
             (
                 settings.options(),
                 settings.router_apply,
                 settings.enhance_prompts,
                 settings.batch_reads != Trial::Off,
+                settings.focus_line != Trial::Off,
             )
         };
+        // A file with a whole output is of no use where Codex cannot read it: on
+        // another computer, or when it may run its commands on one.
+        let elsewhere = self.bound.get().is_some_and(|here| !here.ip().is_loopback())
+            || self.codex_home().join("environments.toml").exists();
+        if elsewhere {
+            options.keep = None;
+        }
         // One of Codex's background requests, or a request of a background
         // session (a compaction's summary is not: it belongs to the
         // conversation). It never adds a folder to the graph, refreshes an
@@ -2864,7 +3188,7 @@ impl Daemon {
             .codex_limit
             .of(&self.codex_home(), model.as_deref().unwrap_or_default());
         let seen;
-        let mut new_changes;
+        let (mut new_changes, number);
         let cause;
         let window;
         let trace;
@@ -2927,14 +3251,21 @@ impl Daemon {
             if c.requests == 1 && has_history && !is_background {
                 c.copy.get_or_insert_default();
             }
-            // Told to batch by its AGENTS.md or its instructions, a
-            // conversation says nothing about the line, whichever arm it is in.
-            if c.requests == 1 && !again && !has_history && notes::asks_to_batch(&value, opening(&value).0) {
-                c.carried.monitor.batch_reads = false;
-                c.carried.monitor.batch_arm = None;
+            // Told the same by its AGENTS.md or its instructions, a
+            // conversation says nothing about a line, whichever arm it is in.
+            let drawn = &mut c.carried.monitor;
+            if c.requests == 1 && !again && !has_history {
+                let told = notes::told_by_the_user(&value, opening(&value).0);
+                if told.batch {
+                    (drawn.batch_reads, drawn.batch_arm) = (false, None);
+                }
+                if told.focus {
+                    (drawn.focus_line, drawn.focus_arm) = (false, None);
+                }
             }
-            // The line goes only while the enhancer is on (`batch_reads` needs it).
-            options.batch_line = batch && enhance && c.carried.monitor.batch_reads;
+            // The lines go only while the enhancer is on (both need it).
+            options.batch_line = batch && enhance && drawn.batch_reads;
+            options.focus_line = focus && enhance && drawn.focus_line;
             options.first_request = c.requests == 1;
             options.family = c.carried.monitor.family.clone().unwrap_or_default();
             options.typed_by_person = !spawned;
@@ -3030,15 +3361,19 @@ impl Daemon {
                                         // went out at the client's effort, and a
                                         // later start would change it mid-way.
                                         // The level of a board run is the
-                                        // user's choice.
+                                        // user's choice, and so is one that
+                                        // comes with the message.
                                         if !c.holdout && !board_run && router_apply.allows(route.level) {
-                                            if c.requests == 1 && !has_history && label.is_none() {
+                                            let opens = !has_history && label.is_none();
+                                            if c.requests == 1 && opens && updated_effort(&value).is_none() {
                                                 c.record.level = route.level.as_str().to_string();
                                                 effort_decided = true;
                                             } else if c.requests == 1 {
-                                                c.record.reason.push_str(
-                                                    "; not applied: the conversation was already under way when Argus first saw it",
-                                                );
+                                                c.record.reason.push_str(if opens {
+                                                    "; not applied: the reasoning effort was picked for this message"
+                                                } else {
+                                                    "; not applied: the conversation was already under way when Argus first saw it"
+                                                });
                                             }
                                         }
                                     }
@@ -3055,16 +3390,28 @@ impl Daemon {
                     seen = transform(&mut value, &mut c.session, None, &options);
                 }
             }
-            new_changes = c.session.new_changes();
+            (new_changes, number) = (c.session.new_changes(), c.session.current());
             if let (Some(packs), Some(copy)) = (c.session.keep_used(), &mut c.copy) {
                 copy.packs = packs as u64;
             }
             if !is_background {
-                let history = History {
-                    items: c.session.last_items(),
-                    drawn: Drawn::of(c.holdout, &c.carried.monitor),
-                };
-                lock(&self.histories).insert(key.clone(), history);
+                let items = c.session.last_items();
+                let drawn = Drawn::of(c.holdout, &c.carried.monitor);
+                let mut histories = lock(&self.histories);
+                let stretch = histories.get(&key).map_or(0, |last| {
+                    let kept = last.items.iter().zip(items.iter()).take_while(|(a, b)| a.0 == b.0);
+                    last.stretch + u64::from(kept.count() < last.items.len())
+                });
+                let without_ids = c.session.ledger().without_ids;
+                histories.insert(
+                    key.clone(),
+                    History {
+                        items,
+                        without_ids,
+                        stretch,
+                        drawn,
+                    },
+                );
             }
             cause = c.session.break_cause().map(str::to_string);
             window = c.session.window();
@@ -3107,14 +3454,10 @@ impl Daemon {
                     }
                 }
             }
-            // The annuity: tokens kept out of, and added to, what was sent.
-            if again {
-                c.record.removed_tokens_sent -= c.last_sent.0;
-                c.record.added_tokens_sent -= c.last_sent.1;
+            // That of a background request under the same key is not the conversation's.
+            if label.is_none() || c.background.is_some() {
+                c.effort = effort(&value).unwrap_or_default().to_string();
             }
-            c.record.removed_tokens_sent += seen.removed_present;
-            c.record.added_tokens_sent += seen.added_present;
-            c.last_sent = (seen.removed_present, seen.added_present);
             c.sync_record();
             // The record holds the note too: it goes out again as it was when
             // the daemon ends before the usage of this request comes.
@@ -3148,12 +3491,14 @@ impl Daemon {
                 self.instructions_tokens
                     .store(c.fixed.instructions_tokens as u64, Ordering::Relaxed);
                 let mut tools = lock(&self.tools);
+                // Newer versions of Codex append a tool that changed once more: the last counts.
+                let mut counted = HashSet::new();
                 for def in &c.fixed.tools {
                     let t = tools.entry(def.name.clone()).or_default();
                     t.group = def.group.clone();
                     t.mcp = def.mcp;
                     t.tokens = def.tokens;
-                    t.requests_seen += 1;
+                    t.requests_seen += u64::from(counted.insert(&def.name));
                 }
                 for name in &seen.called_tools {
                     if let Some(t) = tools.get_mut(name) {
@@ -3224,6 +3569,7 @@ impl Daemon {
             body,
             changed,
             new_changes,
+            number,
             cause,
             new_prompts: seen.prompts.iter().map(|p| p.sent.clone()).collect(),
             background: label,
@@ -3269,22 +3615,21 @@ impl Daemon {
                 *c.background_cached.entry(label.to_string()).or_default() += usage.cached_input_tokens;
                 *c.background_input_requests.entry(label.to_string()).or_default() += 1;
                 *c.background_cached_basis.entry(label.to_string()).or_default() += usage.input_tokens;
-                let removed = c.last_sent.0;
-                *c.background_removed.entry(label.to_string()).or_default() += removed;
+                *c.background_removed.entry(label.to_string()).or_default() += r.trace.proxy_removed_tokens;
             }
             if let Some(window) = r.window {
-                c.session.charge_window(
-                    window,
-                    usage.input_tokens,
-                    usage.cached_input_tokens,
-                    usage.output_tokens,
-                );
+                c.session.charge_window(window, &usage);
             }
             c.observe_response(r.request_at, now, &usage);
             c.record.input_tokens += usage.input_tokens;
             c.record.cached_input_tokens += usage.cached_input_tokens;
             c.record.output_tokens += usage.output_tokens;
             c.record.reasoning_tokens += usage.reasoning_tokens;
+            // The annuity: tokens kept out of, and added to, what was sent. Of the requests
+            // alone whose input is counted too: one that was refused, or whose answer broke
+            // off, has no usage.
+            c.record.removed_tokens_sent += r.trace.proxy_removed_tokens;
+            c.record.added_tokens_sent += r.trace.proxy_added_tokens;
             c.record.finished_at = now;
             c.sync_record();
             c.record.clone()
@@ -3295,6 +3640,22 @@ impl Daemon {
         if (self.recorded.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(CHECK_EVERY) {
             self.check_rules();
         }
+    }
+
+    /// Count the reasoning the provider kept from the model. Returns the record
+    /// when some of it is new, for the caller to store.
+    fn count_withheld(&self, r: &Rewritten, withheld: &[Withheld]) -> Option<UsageRecord> {
+        let mut c = lock(&r.conv);
+        let (new, changed) = c.withheld.add(withheld);
+        if new == 0 {
+            return None;
+        }
+        let breaks = c.carried.monitor.prefix.plus(&c.session.prefix);
+        if let Some(warning) = history_changed(changed, r.changed, &breaks) {
+            eprintln!("argus: warning: conversation {}: {warning}", c.record.session_id);
+        }
+        c.sync_record();
+        Some(c.record.clone())
     }
 
     /// The harm tripwire: a rule in `on` whose recovery rate over the stored
@@ -3321,11 +3682,7 @@ impl Daemon {
     }
 
     fn upstream_for(&self, headers: &[(String, String)]) -> &str {
-        // A ChatGPT login names its account; an API key does not.
-        if headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("chatgpt-account-id"))
-        {
+        if is_chatgpt_login(headers) {
             &self.cfg.upstream_chatgpt
         } else {
             &self.cfg.upstream_api
@@ -3361,6 +3718,24 @@ impl Daemon {
                 .map_err(|e| anyhow!("{e}"))
                 .and_then(|r| agent.run(r).map_err(|e| anyhow!("{e}")))
         }
+    }
+
+    /// `body`, the list of models a client asked for, as it goes out: Codex's with
+    /// the compaction limit in it, any other and one that is not `readable` as it
+    /// came. With it what the status says of Codex's list.
+    fn models_out(&self, body: Vec<u8>, readable: bool, chatgpt: bool) -> (Vec<u8>, Option<models::Sent>) {
+        let limit = lock(&self.settings).compact_limit;
+        let (written, models) = match readable.then(|| models::with_limit(&body, limit)).flatten() {
+            Some((written, models)) => (written, Some(models)),
+            None if chatgpt => (None, None),
+            None => return (body, None),
+        };
+        let sent = models::Sent {
+            at: self.now(),
+            limit,
+            models,
+        };
+        (written.map_or(body, String::into_bytes), Some(sent))
     }
 
     fn proxy(self: &Arc<Self>, mut request: Request) {
@@ -3430,6 +3805,11 @@ impl Daemon {
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("thread-id"))
                 .map(|(_, v)| v.clone());
+            if thread.is_some() && !is_chatgpt_login(&headers) {
+                // This Codex asks for no list: what another one got, or this one
+                // before, says nothing of it.
+                *lock(&self.models) = None;
+            }
             let header = |name: &str| {
                 headers
                     .iter()
@@ -3495,7 +3875,9 @@ impl Daemon {
         // relayed: send it once more without the rewrites first made in this
         // request, and with the client's reasoning effort when Argus lowered
         // it. Older decisions stay, so the cached prefix survives, and the
-        // reverted items stay as the client sent them from now on.
+        // reverted items stay as the client sent them from now on. When the
+        // person stopped this request and typed on, the next one went out with
+        // its decisions meanwhile: they stay, and this one goes as it came.
         let mut retried = false;
         let first_status = response.status().as_u16();
         let due = rewritten.as_ref().is_some_and(|r| {
@@ -3510,13 +3892,15 @@ impl Daemon {
                     .into_reader()
                     .take(MAX_ERROR_BODY)
                     .read_to_end(&mut error);
-                // Codex sends a conversation's requests one at a time, so the
-                // request's new decisions are still the session's latest.
+                let mut latest = false;
                 let reset = {
                     let mut c = lock(&r.conv);
-                    c.session.revert_new();
+                    if c.session.current() == r.number {
+                        latest = true;
+                        c.session.revert_new();
+                    }
                     // Sent as typed after all: not shown as enhanced.
-                    if !r.new_prompts.is_empty() {
+                    if latest && !r.new_prompts.is_empty() {
                         let id = c.record.session_id.as_str();
                         lock(&self.prompts).retain(|p| {
                             p["conversation"].as_str() != Some(id)
@@ -3529,7 +3913,7 @@ impl Daemon {
                     // any request: the thread may have moved to a model that
                     // does not take it): the conversation keeps the client's
                     // effort from now on, stored at once.
-                    (r.effort_changed && Level::parse(&c.record.level) != Some(Level::Top)).then(|| {
+                    (latest && r.effort_changed && Level::parse(&c.record.level) != Some(Level::Top)).then(|| {
                         c.record.level = Level::Top.as_str().to_string();
                         c.record
                             .reason
@@ -3541,7 +3925,9 @@ impl Daemon {
                 if let Some(record) = &reset {
                     self.store_record(record);
                 }
-                let again = self.rewrite_safely(plain, thread.as_deref(), &origin, true);
+                let again = latest
+                    .then(|| self.rewrite_safely(plain, thread.as_deref(), &origin, true))
+                    .flatten();
                 // Unchanged now: the client's own bytes and headers, as they came.
                 let (retry_headers, retry_body) = match &again {
                     Some(a) if a.changed => (headers.clone(), a.body.clone()),
@@ -3563,18 +3949,20 @@ impl Daemon {
                     c.raw_retries += 1;
                     c.sync_record();
                 }
+                let without = match r.effort_changed {
+                    _ if !latest => "as it came".to_string(),
+                    true => format!(
+                        "without its {} new rewrites and with the client's reasoning effort",
+                        r.new_changes
+                    ),
+                    false => format!("without its {} new rewrites", r.new_changes),
+                };
                 eprintln!(
-                    "argus: the provider refused a rewritten request with {first_status} ({}); sent again without its {} new rewrites{}: {}",
+                    "argus: the provider refused a rewritten request with {first_status} ({}); sent again {without}: {}",
                     error_kind(&error),
-                    r.new_changes,
-                    if r.effort_changed {
-                        " and with the client's reasoning effort"
-                    } else {
-                        ""
-                    },
                     response.status().as_u16()
                 );
-                rewritten = Some(again.unwrap_or(r));
+                rewritten = Some(again.unwrap_or_else(|| r.unchanged()));
             }
         }
 
@@ -3608,8 +3996,20 @@ impl Daemon {
         let mut writer = request.into_writer();
         let mut scanner = UsageScanner::default();
         let mut whole = Vec::new();
+        let is_list = method == "GET" && status.as_u16() == 200 && path.trim_end_matches('/').ends_with("/models");
+        let mut sent_models = None;
         let relay = (|| -> std::io::Result<()> {
             writer.write_all(head.as_bytes())?;
+            if is_list {
+                let mut body = Vec::new();
+                let read = (&mut reader).take(models::MAX_LIST as u64 + 1).read_to_end(&mut body);
+                let readable = read.is_ok() && body.len() <= models::MAX_LIST && response_encoding.is_empty();
+                let (body, sent) = self.models_out(body, readable, is_chatgpt_login(&headers));
+                write_chunk(&mut writer, &body)?;
+                // One that broke off must not look like a whole one to the client.
+                read?;
+                sent_models = sent;
+            }
             let mut buf = vec![0u8; 16 * 1024];
             loop {
                 let n = reader.read(&mut buf)?;
@@ -3622,19 +4022,18 @@ impl Daemon {
                 if !event_stream && whole.len() < 8 * 1024 * 1024 {
                     whole.extend_from_slice(&buf[..n]);
                 }
-                write!(writer, "{n:x}\r\n")?;
-                writer.write_all(&buf[..n])?;
-                writer.write_all(b"\r\n")?;
-                writer.flush()?;
+                write_chunk(&mut writer, &buf[..n])?;
             }
             Ok(())
         })();
+        // A response that was not streamed carries its usage in the body.
+        if scanner.usage.is_none() {
+            if let Ok(response) = serde_json::from_slice(&whole) {
+                scanner.read(&response);
+            }
+        }
         // A stream the client cut still used tokens: record what was seen.
-        let usage = scanner.usage.or_else(|| {
-            // A response that was not streamed carries its usage in the body.
-            let v: Value = serde_json::from_slice(&whole).ok()?;
-            crate::responses::usage_of_event(&json!({ "type": "response.completed", "response": v }).to_string())
-        });
+        let usage = scanner.usage;
         if is_responses {
             eprintln!(
                 "argus: {method} {path} {}{} | {note} | {} | usage {}",
@@ -3657,17 +4056,35 @@ impl Daemon {
         // Recorded before the last chunk goes out, so a client that asks for
         // the numbers right after the answer ends sees them.
         if let Some(r) = &rewritten {
+            let counted = self.count_withheld(r, &scanner.withheld);
             if let Some(usage) = usage {
                 self.record_usage(r, usage);
+            } else if let Some(record) = counted {
+                // An answer can name such items and not say what it used.
+                self.store_record(&record);
+            } else if status.is_success() {
+                // The answer broke off, as when the person types on. The next request goes on
+                // with what this one decided, after a restart too.
+                let record = lock(&r.conv).record.clone();
+                self.store_record(&record);
             }
             if let Some(g) = &r.guardian {
                 lock(&self.guardian_prev).ended(&g.parent, g.seq, self.now());
             }
             self.trace(&r.conv, r.trace.clone(), status.as_u16(), retried, usage);
         }
-        if relay.is_ok() {
-            let _ = writer.write_all(b"0\r\n\r\n").and_then(|_| writer.flush());
-        }
+        let end: &[u8] = if relay.is_ok() {
+            if let Some(sent) = sent_models {
+                *lock(&self.models) = Some(sent);
+            }
+            b"0\r\n\r\n"
+        } else {
+            // The answer broke off. This server cannot close the connection, and
+            // a client that hears nothing waits for the rest until its own time
+            // limit (5 minutes in Codex). What is no chunk fails there at once.
+            b"!\r\n"
+        };
+        let _ = writer.write_all(end).and_then(|_| writer.flush());
         drop(writer);
     }
 
@@ -3885,12 +4302,12 @@ impl Daemon {
     /// that could not be, a graph other calls keep busy) is an answer that
     /// says so, not an error: the client's turn goes on, and the model knows
     /// to ask again or to read the files. `waited` is the time spent waiting
-    /// for the folder, before the tool ran.
+    /// for the folder, before the tool ran. `asker`: see [`Daemon::mcp_asker`].
     fn mcp_call(
         &self,
         repo: Option<&Arc<Repo>>,
         asked: Option<&str>,
-        session: Option<&str>,
+        asker: Option<&str>,
         name: &str,
         args: &Value,
         waited: &mut Duration,
@@ -3900,7 +4317,7 @@ impl Daemon {
             // A fact is not kept in the graph of another checkout: see below.
             let asked_for = asked.filter(|_| name != "retain_memory").map(Path::new);
             if let Some(other) = asked_for.and_then(|root| self.stand_in(root)) {
-                let answer = self.mcp_call(Some(&other), asked, session, name, args, waited)?;
+                let answer = self.mcp_call(Some(&other), asked, asker, name, args, waited)?;
                 return Ok(format!(
                     "note: {} has no graph of its own; this answer is about {} (another checkout, maybe another branch).\n{answer}",
                     asked.unwrap_or_default(),
@@ -3935,7 +4352,7 @@ impl Daemon {
                     if let RepoState::Ready(server) = &mut *state {
                         *waited = started.elapsed();
                         server.set_cwd(lock(&self.last_cwd).clone());
-                        let answer = server.call_in(session, name, args)?;
+                        let answer = server.call_in(asker, name, args)?;
                         return Ok(format!(
                             "note: {} is still being indexed; this answer comes from the graph of {} (another checkout, maybe another branch).\n{answer}",
                             repo.root.display(),
@@ -3957,7 +4374,7 @@ impl Daemon {
         match &mut *state {
             RepoState::Ready(server) => {
                 server.set_cwd(lock(&self.last_cwd).clone());
-                let answer = server.call_in(session, name, args);
+                let answer = server.call_in(asker, name, args);
                 if name == "retain_memory" {
                     if let (Some(daemon), repo) = (self.me.upgrade(), repo.clone()) {
                         std::thread::spawn(move || daemon.share_facts(&repo));
@@ -3973,6 +4390,26 @@ impl Daemon {
                 "{} could not be indexed, so its graph has no answer: {e}. On the Argus page, press Re-index for the folder; if it fails again, remove the folder, delete its graph under Graphs on disk, and add it again. Read the files for this step.\n",
                 repo.root.display()
             )),
+        }
+    }
+
+    /// The name under which the graph tools remember what they answer to a
+    /// `tools/call`: the Codex thread that asks, in a stretch of its history
+    /// that nothing left. So no answer points to one that a compaction took
+    /// away. `None` when nobody can tell: another client, or a thread whose
+    /// requests do not go through Argus.
+    fn mcp_asker(&self, message: &Value) -> Option<String> {
+        let thread = argus_mcp::thread(message)?;
+        let stretch = lock(&self.histories).get(thread)?.stretch;
+        Some(format!("{thread} {stretch}"))
+    }
+
+    /// The answer to a `tools/call` never arrived: no later one may point to it.
+    fn mcp_undelivered(&self, message: &Value) {
+        if let Some(thread) = argus_mcp::thread(message) {
+            if let Some(history) = lock(&self.histories).get_mut(thread) {
+                history.stretch += 1;
+            }
         }
     }
 
@@ -3993,10 +4430,9 @@ impl Daemon {
         let asked = query_value(query, "repo");
         // Streamable HTTP sessions: an id is given with the answer to
         // `initialize` and sent back by the client with every later request.
-        // What a session received (source, answers) is remembered per id, so
-        // one Codex session is never told it already has what another got.
-        // An id this daemon did not give (one from before a restart) is
-        // taken as it is.
+        // The folder a session last named a file of is remembered per id. An
+        // id this daemon did not give (one from before a restart) is taken as
+        // it is.
         let mut session = request
             .headers()
             .iter()
@@ -4039,10 +4475,10 @@ impl Daemon {
         let folder = repo
             .as_ref()
             .map_or("(no folder)".to_string(), |r| r.root.display().to_string());
-        // The calls of this message, to take back what they are remembered
-        // by when the answer cannot be delivered.
-        let mut made: Vec<(String, Value, Duration)> = Vec::new();
-        let mut call = |name: &str, args: &Value| -> Result<String> {
+        // The calls of this message, for the log when the answer cannot be
+        // delivered.
+        let mut made: Vec<(String, Duration)> = Vec::new();
+        let mut call = |asker: Option<String>, name: &str, args: &Value| -> Result<String> {
             let started = Instant::now();
             let mut waited = Duration::ZERO;
             // A panic in a tool is an answered error with its reason in the
@@ -4051,7 +4487,7 @@ impl Daemon {
                 self.mcp_call(
                     repo.as_ref(),
                     asked.as_deref(),
-                    session.as_deref(),
+                    asker.as_deref(),
                     name,
                     args,
                     &mut waited,
@@ -4059,7 +4495,7 @@ impl Daemon {
             }))
             .unwrap_or_else(|panic| Err(anyhow!("internal error in {name}: {}", panic_text(panic.as_ref()))));
             let took = started.elapsed();
-            made.push((name.to_string(), args.clone(), took));
+            made.push((name.to_string(), took));
             match &answer {
                 Err(e) => eprintln!(
                     "argus: graph tool {name} in {folder} failed after {:.1}s ({}): {e:#}",
@@ -4091,12 +4527,13 @@ impl Daemon {
             }));
             answer
         };
+        let mut reply = |m: &Value| argus_mcp::reply(m, &mut |name, args| call(self.mcp_asker(m), name, args));
         let answer = match &message {
             Value::Array(batch) => {
-                let replies: Vec<Value> = batch.iter().filter_map(|m| argus_mcp::reply(m, &mut call)).collect();
+                let replies: Vec<Value> = batch.iter().filter_map(&mut reply).collect();
                 (!replies.is_empty()).then_some(Value::Array(replies))
             }
-            single => argus_mcp::reply(single, &mut call),
+            single => reply(single),
         };
         let delivered = match answer {
             Some(v) => {
@@ -4113,9 +4550,9 @@ impl Daemon {
         };
         // The client had gone (its own time limit, a cancelled turn): it
         // shows the call as failed, and never saw the answer. Say so in the
-        // log, and do not point the same call to "the answer you have".
+        // log, and point no later call to it.
         if let Err(e) = delivered {
-            for (name, _, took) in &made {
+            for (name, took) in &made {
                 eprintln!(
                     "argus: graph tool {name} in {folder}: the client had gone when the answer was ready after {:.1}s ({e})",
                     took.as_secs_f64()
@@ -4128,14 +4565,9 @@ impl Daemon {
                     entry["outcome"] = json!("answered, but the client had gone");
                 }
             }
-            if let Some(repo) = repo.as_ref().filter(|_| !made.is_empty()) {
-                if let Some(mut state) = lock_within(&repo.state, Duration::from_secs(2)) {
-                    if let RepoState::Ready(server) = &mut *state {
-                        for (name, args, _) in &made {
-                            server.forget(session.as_deref(), name, args);
-                        }
-                    }
-                }
+            match &message {
+                Value::Array(batch) => batch.iter().for_each(|m| self.mcp_undelivered(m)),
+                single => self.mcp_undelivered(single),
             }
         }
     }
@@ -4323,9 +4755,10 @@ impl Daemon {
     /// test just switched on is not called off, or when a conversation is new.
     fn proof(&self, records: &[UsageRecord], window: &[UsageRecord], settings: &Settings, now: i64) -> Value {
         let today = day_start(now);
-        let (batch, map) = (trial_name(settings.batch_reads), trial_name(settings.working_map));
+        let (batch, focus) = (trial_name(settings.batch_reads), trial_name(settings.focus_line));
+        let map = trial_name(settings.working_map);
         let made_for = format!(
-            "{} {batch} {map} {} {} {today} {}",
+            "{} {batch} {focus} {map} {} {} {today} {}",
             settings.holdout_share,
             settings.inject_context,
             settings.enhance_prompts,
@@ -4348,9 +4781,10 @@ impl Daemon {
             WINDOW_SECONDS / 86_400,
             settings.holdout_share,
             batch,
+            focus,
             map,
             !settings.inject_context,
-            // The batch line needs the enhancer; the map does not.
+            // The lines need the enhancer; the map does not.
             !settings.enhance_prompts,
             now,
         );
@@ -4476,6 +4910,7 @@ impl Daemon {
             saved.maps_added += s.maps_added;
             saved.maps_would_add += s.maps_would_add;
             saved.batch_lines += s.batch_lines;
+            saved.focus_lines += s.focus_lines;
             saved.note_tokens += s.note_tokens;
             saved.typed_messages += s.typed_messages;
             saved.prompt_tokens += s.prompt_tokens;
@@ -4516,7 +4951,7 @@ impl Daemon {
                     (None, None) => None,
                     (live, stored) => Some(live.unwrap_or(0).max(stored.unwrap_or(0))),
                 };
-                json!({
+                let mut row = json!({
                     "id": r.session_id, "task": r.task, "model": r.model, "repo": repo, "mode": r.mode,
                     "background": m.background,
                     "ab_arm": m.ab_arm,
@@ -4530,6 +4965,7 @@ impl Daemon {
                     "output_tokens": r.output_tokens, "reasoning_tokens": r.reasoning_tokens,
                     "recommended_level": r.recommended_level,
                     "applied_level": applied_level(r),
+                    "effort": m.effort,
                     "outputs_shortened": s.outputs_shortened, "tokens_before": s.tokens_before, "tokens_after": s.tokens_after,
                     "contexts_added": s.contexts_added, "context_tokens": s.context_tokens,
                     "removed_tokens_sent": r.removed_tokens_sent, "added_tokens_sent": r.added_tokens_sent,
@@ -4539,7 +4975,12 @@ impl Daemon {
                     // The old names, for one release (clients of 0.0.x read them).
                     "lge_breaks": m.prefix.proxy_breaks, "first_lge_break_item": m.prefix.first_proxy_break_item,
                     "cold_restarts": m.cold_restarts, "cold_tokens": m.cold_tokens, "raw_retries": m.raw_retries,
-                })
+                });
+                row["prompts_rewritten"] = json!(m.ledger.prompts.values().flatten().count());
+                if let Some(withheld) = m.withheld.counts() {
+                    row["withheld_reasoning"] = withheld;
+                }
+                row
             })
             .collect();
 
@@ -4595,7 +5036,7 @@ impl Daemon {
         let (mut proxy_breaks, mut client_breaks, mut raw_retries, mut cold_restarts, mut cold_tokens) =
             (0, 0, 0, 0, 0);
         // First requests that already had a history: sessions, input tokens
-        // and cached ones, by whether Argus had a parent in memory whose items
+        // and cached ones, by whether Argus knew a parent whose items
         // it had changed.
         let mut copies = [(0u64, 0i64, 0i64); 2];
         let mut break_causes: BTreeMap<String, CauseCount> = BTreeMap::new();
@@ -4757,6 +5198,17 @@ impl Daemon {
         let (headline, detail) = same_in_words(&behind.same, &of_functions, settings.duplicate_notes, packs_on);
         let duplicate_notes =
             json!({ "headline": headline, "detail": detail, "same": behind.same, "outcomes": of_functions });
+        // The models people worked with in the last day.
+        let in_use = recent
+            .iter()
+            .filter(|r| r.mode != BACKGROUND_MODE && r.finished_at > now - 24 * 3600 && !r.model.is_empty())
+            .map(|r| r.model.as_str());
+        let compaction = models::status(
+            settings.compact_limit,
+            self.codex_setup(),
+            lock(&self.models).as_ref(),
+            in_use,
+        );
 
         // Counted from the conversations live in this daemon, each change
         // once; not from the stored sessions.
@@ -4824,6 +5276,7 @@ impl Daemon {
             "background": background,
             "guardian": guardian_totals(&records),
             "long_sessions": long_sessions,
+            "compaction": compaction,
             "whatif_available": self.whatif_available(&records, now),
             "prompts": {
                 "dir": self.cfg.data_dir.join("prompts").to_string_lossy(),
@@ -4919,6 +5372,11 @@ impl Daemon {
         if let Some(why) = self.foreign(&request, false) {
             return respond_json(request, 403, &json!({ "error": why }));
         }
+        if method != Method::Get && only_the_user_asks(path) {
+            if let Some(why) = caller::refused(request.remote_addr()) {
+                return respond_json(request, 403, &json!({ "error": why }));
+            }
+        }
         let body = match read_json(request.as_reader()) {
             Ok(body) => body,
             Err(e) => return respond_json(request, 400, &json!({ "error": format!("{e:#}") })),
@@ -4998,9 +5456,29 @@ impl Daemon {
             (Method::Get, "ask/forms") => Ok(json!({ "ok": true, "forms": argus_retrieve::ask::EXAMPLES })),
             (Method::Get, "usage/series") => self.usage_series(query),
             (Method::Get, p) if argus_projects::Projects::handles(p) => self.projects_api(p, query),
+            (Method::Post, path) if argus_projects::Projects::acts(path) => self.git_step(&argus_projects::Call {
+                method: "POST",
+                path,
+                query,
+                body: &body,
+                local,
+            }),
             (method, path) if argus_board::Board::handles(path) => {
                 let host: Arc<dyn argus_board::Host> = self.clone();
                 self.board.handle(
+                    &host,
+                    &argus_projects::Call {
+                        method: method.as_str(),
+                        path,
+                        query,
+                        body: &body,
+                        local,
+                    },
+                )
+            }
+            (method, path) if argus_chat::Chats::handles(path) => {
+                let host: Arc<dyn argus_chat::Host> = self.clone();
+                self.chats.handle(
                     &host,
                     &argus_projects::Call {
                         method: method.as_str(),
@@ -5046,7 +5524,13 @@ impl Daemon {
         };
         match result {
             Ok(v) => respond_json(request, 200, &v),
-            Err(e) => respond_json(request, 400, &json!({ "error": format!("{e:#}") })),
+            Err(e) => {
+                let mut why = json!({ "error": format!("{e:#}") });
+                if let Some(needs) = argus_chat::needs(&e) {
+                    why["needs"] = json!(needs);
+                }
+                respond_json(request, 400, &why)
+            }
         }
     }
 
@@ -5072,6 +5556,17 @@ impl Daemon {
             self.proxy(request);
         }
     }
+}
+
+/// The endpoints of Argus.app that have a model work, answer its questions, change a
+/// repository or spend money, when they are not only read. Argus's page uses none of
+/// them.
+fn only_the_user_asks(path: &str) -> bool {
+    argus_chat::Chats::handles(path)
+        || argus_board::Board::handles(path)
+        || argus_agent::Reviewer::handles(path)
+        || argus_providers::Providers::handles(path)
+        || argus_projects::Projects::acts(path)
 }
 
 /// The value of the request header `name`, any case.
@@ -5102,11 +5597,18 @@ pub fn bind(daemon: &Arc<Daemon>) -> Result<(tiny_http::Server, std::net::Socket
 }
 
 impl Daemon {
-    /// The desktop app's Projects API (`projects`, `projects/<id>[/commits|/review|/review/diff]`,
+    /// The desktop app's Projects API (`projects`, `projects/<id>[/commits|/git|/review|/review/diff]`,
     /// `sessions/<id>/trace`, `live`), answered by the argus-projects crate from
     /// the Codex home (read-only) and git, with the graphs this daemon keeps.
     fn projects_api(&self, path: &str, query: &str) -> Result<Value> {
         self.with_projects(|projects, ctx| projects.get(ctx, path, query))
+    }
+
+    /// `POST projects/<id>/git`: the user clicked to commit, push or create a
+    /// pull request. Nothing else in Argus asks for this.
+    fn git_step(&self, call: &argus_projects::Call) -> Result<Value> {
+        let busy = |dir: &Path| self.board.works_in(dir).then(|| "a run of the Board".to_string());
+        self.with_projects(|projects, ctx| projects.act(ctx, call, &busy))
     }
 
     /// Run `f` with the projects and what they need of this daemon.
@@ -5339,10 +5841,13 @@ impl Daemon {
         }
     }
 
-    /// End the Codex runs of the issue board and let no other start, for a
-    /// process about to exit. At once without any, else within 5 s.
+    /// End the Codex runs of the issue board and the chats and let no other
+    /// start, for a process about to exit. At once without any, else within 5 s.
     pub fn end_runs(&self) {
-        self.board.close();
+        std::thread::scope(|s| {
+            s.spawn(|| self.chats.close());
+            self.board.close();
+        });
     }
 
     /// `usage/series?range=24h|7d|30d|1y` over the stored usage records.
@@ -5541,14 +6046,31 @@ impl argus_board::Host for Daemon {
         argus_board::Brief { text, whole }
     }
 
+    fn codex_home(&self) -> PathBuf {
+        Daemon::codex_home(self)
+    }
+
     fn codex_starts_graph_tools(&self) -> bool {
-        argus_projects::starts_graph_tools(&self.codex_home())
+        argus_projects::starts_graph_tools(&Daemon::codex_home(self))
+    }
+
+    fn codex_options(&self) -> Vec<(String, Value)> {
+        Daemon::codex_options(self)
+    }
+
+    fn codex_model_reviews(&self) -> bool {
+        self.codex_setup().model_reviews
+    }
+
+    fn codex_elsewhere(&self) -> Option<String> {
+        match self.codex_setup().route {
+            CodexRoute::Elsewhere(why) => Some(why),
+            CodexRoute::Through | CodexRoute::Open => None,
+        }
     }
 
     fn mcp_url(&self) -> Option<String> {
-        let here = self.bound.get()?;
-        let reached = here.ip() == Ipv4Addr::LOCALHOST || here.ip().is_unspecified();
-        reached.then(|| format!("http://127.0.0.1:{}/mcp", here.port()))
+        self.address().map(|address| format!("{address}/mcp"))
     }
 
     fn ask(
@@ -5557,6 +6079,43 @@ impl argus_board::Host for Daemon {
         hear: &mut dyn FnMut(argus_providers::Heard),
     ) -> Result<argus_providers::Answer> {
         argus_agent::ask(self, ask, hear)
+    }
+}
+
+impl argus_chat::Host for Daemon {
+    fn projects(&self) -> Vec<argus_projects::ProjectInfo> {
+        self.with_projects(|projects, ctx| projects.infos(ctx))
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.cfg.data_dir.clone()
+    }
+
+    fn codex_home(&self) -> PathBuf {
+        Daemon::codex_home(self)
+    }
+
+    fn codex_options(&self) -> Vec<(String, Value)> {
+        Daemon::codex_options(self)
+    }
+
+    fn codex_elsewhere(&self) -> Option<String> {
+        match self.codex_setup().route {
+            CodexRoute::Elsewhere(why) => Some(why),
+            CodexRoute::Through | CodexRoute::Open => None,
+        }
+    }
+
+    fn mcp_url(&self) -> Option<String> {
+        argus_board::Host::mcp_url(self)
+    }
+
+    fn codex_starts_graph_tools(&self) -> bool {
+        argus_board::Host::codex_starts_graph_tools(self)
+    }
+
+    fn prepare(&self, root: &Path) {
+        argus_board::Host::prepare(self, root);
     }
 }
 
@@ -5894,12 +6453,25 @@ mod tests {
         assert!(!s.enhance_prompts && !s.features_off());
         s.apply(patch(json!({ "inject_context": false })), 100).unwrap();
         assert!(!s.enhance_prompts, "a request that does not name it keeps it");
-        // The batch line needs the enhancer: with it off, nobody is in the test.
-        s.apply(patch(json!({ "inject_context": true, "batch_reads": "on" })), 100)
-            .unwrap();
-        assert_eq!(s.batch_arm(true, "conversation-1"), (false, None));
-        s.apply(patch(json!({ "enhance_prompts": true })), 100).unwrap();
-        assert_eq!(s.batch_arm(true, "conversation-1"), (true, None));
+        // The lines need the enhancer and graph context: with either off,
+        // nobody is in a test.
+        let drawn = |s: &Settings| {
+            let key = "conversation-1";
+            [s.batch_arm(true, key), s.focus_arm(true, key)]
+        };
+        for (word, arms) in [("on", false), ("trial", true)] {
+            for (context, enhance) in [(true, false), (false, true), (true, true)] {
+                let set = json!({ "inject_context": context, "enhance_prompts": enhance, "batch_reads": word, "focus_line": word });
+                s.apply(patch(set), 100).unwrap();
+                for (goes, arm) in drawn(&s) {
+                    match (context && enhance, arms) {
+                        (false, _) => assert_eq!((goes, arm), (false, None)),
+                        (true, false) => assert_eq!((goes, arm), (true, None)),
+                        (true, true) => assert_eq!(arm, Some(goes)),
+                    }
+                }
+            }
+        }
         // `argus ab --variant features` switches graph context, the rules and
         // the enhancer with the arm, and puts back what it read when the run ends.
         let arm = |on: bool, name: &str| json!({ "inject_context": on, "shorten_outputs": on, "enhance_prompts": on, "ab_arm": name });
@@ -6014,6 +6586,75 @@ mod tests {
         std::fs::write(dir.path().join("daemon.json"), "{not json").unwrap();
         let (saved, error) = load_saved(dir.path());
         assert!(saved.repos.is_empty() && error.is_some());
+    }
+
+    #[test]
+    fn a_new_default_reaches_a_file_that_has_the_old_one_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |text: &str| {
+            std::fs::write(dir.path().join("daemon.json"), text).unwrap();
+            let (saved, error) = load_saved(dir.path());
+            assert!(error.is_none(), "{error:?}");
+            saved.settings.unwrap()
+        };
+        let new = Settings::default();
+        assert_eq!(new.working_map, Trial::Trial);
+        // Every setting is written out in the file, so an old default looks chosen.
+        let old = read(r#"{"settings":{"working_map":"shadow","table_notes":"shadow"}}"#);
+        assert_eq!((old.working_map, old.table_notes), (Trial::Trial, Trial::Shadow));
+        assert_eq!((old.focus_line, old.compact_limit), (new.focus_line, new.compact_limit));
+        // What was chosen stays, and so does `shadow` once the file is a new one.
+        for word in ["off", "on"] {
+            let kept = read(&format!(r#"{{"settings":{{"working_map":"{word}"}}}}"#));
+            assert_eq!(trial_name(kept.working_map), word);
+        }
+        let again = read(r#"{"settings":{"working_map":"shadow"},"defaults":1}"#);
+        assert_eq!(again.working_map, Trial::Shadow);
+    }
+
+    #[test]
+    fn a_history_that_changed_is_a_warning_only_where_argus_rewrites() {
+        let seen = |proxy_breaks, client_breaks| PrefixStats {
+            proxy_breaks,
+            client_breaks,
+            ..PrefixStats::default()
+        };
+        assert_eq!(history_changed(0, true, &seen(1, 1)), None);
+        assert_eq!(history_changed(3, false, &seen(0, 2)), None, "Codex changed it");
+        assert_eq!(
+            history_changed(1, true, &seen(0, 2)).unwrap(),
+            "the provider kept a reasoning item from the model, because something earlier in the conversation had changed. \
+             Requests with such a change so far: 0 by Argus, 2 by Codex"
+        );
+        // This request went out as it came, after others that did not.
+        let warning = history_changed(3, false, &seen(1, 0)).unwrap();
+        assert!(warning.contains("kept 3 reasoning items"), "{warning}");
+    }
+
+    #[test]
+    fn a_compaction_limit_is_zero_or_in_its_range() {
+        let mut s = Settings::default();
+        assert_eq!(s.compact_limit, 150_000);
+        for good in [0, 100_000, 120_000, 2_000_000] {
+            s.apply(patch(json!({ "compact_limit": good })), 1).unwrap();
+            assert_eq!(s.compact_limit, good);
+        }
+        for bad in [
+            json!(99_999),
+            json!(2_000_001),
+            json!(-1),
+            json!(150_000.5),
+            json!("150000"),
+        ] {
+            let error = s
+                .apply(patch(json!({ "compact_limit": bad })), 1)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with("compact_limit: expected 0, or a number of tokens from 100000 to 2000000"));
+            assert_eq!(s.compact_limit, 2_000_000, "{bad} changes nothing");
+        }
+        let read: Settings = serde_json::from_value(json!({ "compact_limit": 5 })).unwrap();
+        assert_eq!(read.compact_limit, 150_000, "a bad value in the file gives the default");
     }
 
     #[test]
@@ -6167,12 +6808,13 @@ mod tests {
             waited_for_graph: false,
             carried: Carried::default(),
             raw_retries: 0,
+            withheld: WithheldItems::default(),
+            effort: String::new(),
             cold_restarts: 0,
             cold_tokens: 0,
             last_response_at: None,
             last_input_tokens: 0,
             fixed: FixedPrefix::default(),
-            last_sent: (0, 0),
         };
         let usage = |input, cached| Usage {
             input_tokens: input,
@@ -6215,12 +6857,13 @@ mod tests {
             waited_for_graph: false,
             carried: Carried::default(),
             raw_retries: 0,
+            withheld: WithheldItems::default(),
+            effort: String::new(),
             cold_restarts: 0,
             cold_tokens: 0,
             last_response_at: None,
             last_input_tokens: 0,
             fixed: FixedPrefix::default(),
-            last_sent: (0, 0),
         };
         let usage = |input, cached| Usage {
             input_tokens: input,
@@ -6296,6 +6939,27 @@ mod tests {
         let mut cfg = Config::new(dir.join("data"));
         cfg.codex_home = Some(dir.join("codex"));
         Daemon::open(cfg).unwrap()
+    }
+
+    #[test]
+    fn no_graph_tool_points_to_an_answer_that_never_arrived() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon_in(dir.path());
+        let call =
+            json!({ "method": "tools/call", "params": { "name": "search_symbols", "_meta": { "threadId": "t1" } } });
+        daemon.mcp_undelivered(&call);
+        assert_eq!(daemon.mcp_asker(&call), None, "a thread Argus has not seen");
+        let body = json!({ "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }] });
+        daemon.rewrite(
+            &serde_json::to_vec(&body).unwrap(),
+            Some("t1"),
+            &Origin::default(),
+            false,
+        );
+        let before = daemon.mcp_asker(&call);
+        assert!(before.is_some() && daemon.mcp_asker(&call) == before);
+        daemon.mcp_undelivered(&call);
+        assert_ne!(daemon.mcp_asker(&call), before);
     }
 
     /// Put `root` on the daemon's list with an index that never ends.

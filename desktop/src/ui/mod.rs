@@ -66,6 +66,7 @@
 //! | `prompts.rs` | `PromptsView` |
 //! | `settings.rs` | `SettingsView` (in a window of its own) |
 //! | `setup.rs` | `SetupView` (over the main window, see `shell.rs`) |
+//! | `chats/` | `ChatListView` (list column), `ChatsView` |
 //! | `live.rs` | `LiveListView` (list column), `LiveView` |
 //! | `board/` | `BoardView` |
 //! | `reviewer/` | `ReviewListView` (list column), `ReviewerView` |
@@ -88,6 +89,7 @@ pub mod board;
 pub mod cache;
 pub mod charts;
 pub mod chat;
+pub mod chats;
 pub mod composer;
 pub mod drawer;
 pub mod folders;

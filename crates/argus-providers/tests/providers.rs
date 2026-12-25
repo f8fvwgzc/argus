@@ -342,6 +342,29 @@ fn a_cli_is_looked_at_in_the_background() {
 }
 
 #[test]
+fn a_key_in_codex_counts_in_the_words_of_each_version() {
+    for (version, status) in [
+        ("codex-cli 0.160.0", "Logged in using an API key - sk-proj-***ABCDE\n"),
+        (
+            "codex-cli 0.180.0",
+            "API key configured - sk-proj-***ABCDE\nAuthentication is checked when you send a request.\n",
+        ),
+    ] {
+        let home = Home::new();
+        home.install("codex", &[("version", version), ("status", status)]);
+        let open = home.open();
+        let codex = open.looked_at("codex");
+        assert_eq!(
+            (&codex["state"], &codex["detail"]),
+            (&json!("ready"), &json!("Signed in with an API key")),
+            "{version}"
+        );
+        assert!(!codex.to_string().contains("ABCDE"), "{codex}");
+        assert!(open.0.route(&ask(Work::Plan)).usable().is_ok(), "{version}");
+    }
+}
+
+#[test]
 fn a_cli_that_does_not_answer_failed() {
     let home = Home::new();
     home.install("codex", &[("version", "")]);

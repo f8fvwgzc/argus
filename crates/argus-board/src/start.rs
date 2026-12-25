@@ -8,11 +8,11 @@ use crate::route::{route, Names};
 use crate::rows::Rows;
 use crate::run::Slot;
 use crate::talk::Ran;
-use crate::{ask, end_of, follow, git, lock, project, Board, Brief, BriefAsk, Call, Host};
+use crate::{ask, end_of, follow, lock, project, Board, Brief, BriefAsk, Call, Host};
 use anyhow::{bail, Result};
-use argus_projects::ProjectInfo;
+use argus_projects::{checkout, ProjectInfo};
 use argus_providers::{ApiAsk, ProviderId};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -169,6 +169,7 @@ impl Board {
                 provider,
                 why,
             },
+            note: None,
         };
         if task.ran.pick.provider.is_cli() {
             self.run_cli(host, slot, &project, asked, task)?;
@@ -215,7 +216,26 @@ impl Board {
         check_length(&prompt.text)?;
         // Last, as it is the only step before the start that changes anything.
         task.dir = self.place(&**host, &slot, project, asked.issue, task.mode)?;
-        let tells = pick.provider != ProviderId::Codex || !host.codex_starts_graph_tools();
+        let codex = pick.provider == ProviderId::Codex;
+        let mut tells = !codex || !host.codex_starts_graph_tools();
+        let mut options = Vec::new();
+        if codex {
+            options = host.codex_options();
+            // Codex goes by the settings of a project that it trusts. When nobody has decided,
+            // 0.160 does so by itself with a new thread that may write.
+            let trusts = argus_projects::trusts(&host.codex_home(), &task.dir);
+            let counts = trusts.unwrap_or(task.mode == Mode::Work && thread.id.is_none());
+            tells &= !(counts && argus_projects::project_starts_graph_tools(&task.dir));
+            if counts && argus_projects::compact_limit(&task.dir).is_some() {
+                options.retain(|(key, _)| key != argus_projects::COMPACT_LIMIT);
+            }
+            // Nobody is there to answer a question, unless a model does. Codex 0.160 sees that
+            // itself; 0.180 asks all the same, and each time the answer is no.
+            if !host.codex_model_reviews() && !(counts && argus_projects::model_reviews(&task.dir)) {
+                options.push(("approval_policy".to_string(), json!("never")));
+            }
+            task.note = host.codex_elsewhere();
+        }
         let start = Start {
             cli,
             pick,
@@ -224,11 +244,12 @@ impl Board {
             project: project.root.clone(),
             git: project.git,
             repository: match task.mode {
-                Mode::Work => git::repository(&task.dir),
+                Mode::Work => checkout::repository(&task.dir),
                 _ => None,
             },
             thread: thread.id,
             mcp_url: host.mcp_url().filter(|_| tells),
+            options,
             prompt: prompt.text,
         };
         follow::start(slot, &self.shared, host, task, start, prompt.told)
@@ -280,7 +301,7 @@ impl Board {
         }
         if let Some(path) = &issue.worktree {
             // Looked at again: the folder may be gone, or be something else by now.
-            let found = git::worktree_of(project, &host.data_dir(), path)?;
+            let found = checkout::worktree_of(project, &host.data_dir(), path)?;
             if mode == Mode::Work && found.canonicalize().ok() == project.root.canonicalize().ok() {
                 bail!(
                     "{path} is the main folder of {}, clear the worktree of the issue to get a new one for the work",
@@ -290,7 +311,13 @@ impl Board {
             return Ok(found);
         }
         slot.note("Making the worktree");
-        let made = git::add_worktree(project, &host.data_dir(), issue.number, &issue.title, &issue.branch)?;
+        let made = checkout::add_worktree(
+            project,
+            &host.data_dir(),
+            &issue.number.to_string(),
+            &issue.title,
+            &issue.branch,
+        )?;
         self.shared.change_issue(host, &issue.id, |_, issue| {
             issue.branch.clone_from(&made.branch);
             issue.worktree = Some(made.path.to_string_lossy().into_owned());

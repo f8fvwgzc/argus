@@ -36,6 +36,12 @@ pub enum RuleId {
     RerunDelta,
     /// A re-read shown as what changed since the earlier read. Measured only.
     ReadDelta,
+    /// A long output no other rule reads cut to its start, its end, what failed in
+    /// it and the lines unlike the rest.
+    LongOutput,
+    /// Lines that stand in an earlier output of the request replaced by one that
+    /// names the place.
+    RepeatLines,
 }
 
 /// How a rule's result relates to what it replaces.
@@ -50,8 +56,9 @@ pub enum RuleKind {
 }
 
 impl RuleId {
-    /// Every rule, in a fixed order.
-    pub const ALL: [RuleId; 12] = [
+    /// Every rule, in a fixed order. A new one goes to the end: a conversation's
+    /// ledger names a rule by its place here.
+    pub const ALL: [RuleId; 14] = [
         RuleId::Check,
         RuleId::SearchCap,
         RuleId::RepeatPointer,
@@ -64,6 +71,8 @@ impl RuleId {
         RuleId::Lockfile,
         RuleId::RerunDelta,
         RuleId::ReadDelta,
+        RuleId::LongOutput,
+        RuleId::RepeatLines,
     ];
 
     /// The rule's id in settings, stats and on the page.
@@ -81,6 +90,8 @@ impl RuleId {
             RuleId::Lockfile => "lockfile",
             RuleId::RerunDelta => "rerun_delta",
             RuleId::ReadDelta => "read_delta",
+            RuleId::LongOutput => "long_output",
+            RuleId::RepeatLines => "repeat_lines",
         }
     }
 
@@ -96,7 +107,9 @@ impl RuleId {
             | RuleId::Skeleton
             | RuleId::LineClip
             | RuleId::Noise
-            | RuleId::Lockfile => RuleKind::Lossy,
+            | RuleId::Lockfile
+            | RuleId::LongOutput
+            | RuleId::RepeatLines => RuleKind::Lossy,
             RuleId::Inert | RuleId::PathFold | RuleId::JsonMinify | RuleId::RepeatPointer => RuleKind::Lossless,
             RuleId::RerunDelta | RuleId::ReadDelta => RuleKind::MeasureOnly,
         }
@@ -188,6 +201,10 @@ pub struct RuleModes {
     pub rerun_delta: Mode,
     #[serde(default = "shadow")]
     pub read_delta: Mode,
+    #[serde(default = "on")]
+    pub long_output: Mode,
+    #[serde(default = "on")]
+    pub repeat_lines: Mode,
 }
 
 impl Default for RuleModes {
@@ -205,6 +222,8 @@ impl Default for RuleModes {
             lockfile: Mode::Shadow,
             rerun_delta: Mode::Shadow,
             read_delta: Mode::Shadow,
+            long_output: Mode::On,
+            repeat_lines: Mode::On,
         }
     }
 }
@@ -242,6 +261,8 @@ impl RuleModes {
             RuleId::Lockfile => &self.lockfile,
             RuleId::RerunDelta => &self.rerun_delta,
             RuleId::ReadDelta => &self.read_delta,
+            RuleId::LongOutput => &self.long_output,
+            RuleId::RepeatLines => &self.repeat_lines,
         }
     }
 
@@ -259,6 +280,8 @@ impl RuleModes {
             RuleId::Lockfile => &mut self.lockfile,
             RuleId::RerunDelta => &mut self.rerun_delta,
             RuleId::ReadDelta => &mut self.read_delta,
+            RuleId::LongOutput => &mut self.long_output,
+            RuleId::RepeatLines => &mut self.repeat_lines,
         }
     }
 }
@@ -389,7 +412,16 @@ mod tests {
             .collect();
         assert_eq!(
             lossy,
-            ["check", "search_cap", "skeleton", "line_clip", "noise", "lockfile"]
+            [
+                "check",
+                "search_cap",
+                "skeleton",
+                "line_clip",
+                "noise",
+                "lockfile",
+                "long_output",
+                "repeat_lines"
+            ]
         );
         assert!(RuleId::RerunDelta.measure_only() && RuleId::ReadDelta.measure_only());
         assert_eq!(RuleId::Skeleton.follow_up_calls(), 5);
@@ -406,6 +438,8 @@ mod tests {
         assert_eq!(partial.check, Mode::Off);
         assert_eq!(partial.search_cap, Mode::On);
         assert_eq!(partial.noise, Mode::Shadow);
+        assert_eq!(partial.long_output, Mode::On);
+        assert_eq!(partial.repeat_lines, Mode::On);
         let json = serde_json::to_value(RuleModes::default()).unwrap();
         assert_eq!(json["skeleton"], "shadow");
         assert_eq!(json["check"], "on");

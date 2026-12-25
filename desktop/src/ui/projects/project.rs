@@ -22,7 +22,7 @@ use crate::api::projects::{Project, session_status};
 use crate::log::info;
 use crate::state::{AppState, ProjectTab};
 use crate::theme::{self, Palette};
-use crate::ui::{icons, parts, widgets};
+use crate::ui::{icons, parts, reader, widgets};
 
 /// The selected project (`Place::project`).
 pub struct ProjectView {
@@ -165,7 +165,11 @@ impl ProjectView {
                 refresh
                     .update(cx, |this, cx| {
                         this.data.update(cx, |d, cx| d.reload(cx));
-                        this.reload_wide(this.state.read(cx).place.project_tab, cx);
+                        let tab = this.state.read(cx).place.project_tab;
+                        this.reload_wide(tab, cx);
+                        if let (ProjectTab::Review, Some(view)) = (tab, &this.review) {
+                            view.update(cx, |v, cx| v.reload(cx));
+                        }
                     })
                     .ok();
             },
@@ -201,10 +205,10 @@ impl ProjectView {
                 widgets::counted(graph.symbols, "symbol")
             ));
         }
-        let mut meta = vec![parts::meta_item(icons::messages(), counts.join(" · "))];
+        let mut meta = vec![reader::fact("project-counts", icons::messages(), counts.join(" · "))];
         let mut origin = vec![style::tilde(&project.root)];
         origin.extend(project.remote_url.clone().filter(|r| !r.is_empty()));
-        meta.push(parts::meta_item(icons::folder(), origin.join(" · ")));
+        meta.push(reader::fact("project-origin", icons::folder(), origin.join(" · ")));
         let mut facts = Vec::new();
         if let Some(branch) = project.default_branch.as_ref().filter(|b| !b.is_empty()) {
             facts.push(format!("default branch {branch}"));
@@ -214,7 +218,7 @@ impl ProjectView {
             facts.push(format!("active {}", widgets::ago(project.last_activity, now)));
         }
         if !facts.is_empty() {
-            meta.push(parts::meta_item(icons::git_branch(), facts.join(" · ")));
+            meta.push(reader::fact("project-branch", icons::git_branch(), facts.join(" · ")));
         }
         if let Some(error) = &data.detail.error {
             meta.push(

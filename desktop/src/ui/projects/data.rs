@@ -355,6 +355,11 @@ impl ProjectData {
             debug!("projects: project row changed, refreshing its data");
             self.reload(cx);
         }
+        let project = self.project_id.clone();
+        let wanted = self.state.update(cx, |s, _| s.take_review_worktree(project.as_ref()));
+        if wanted.is_some() {
+            self.set_review_worktree(wanted, cx);
+        }
     }
 
     /// Asks for every project's sessions when the project list changed while they are shown.

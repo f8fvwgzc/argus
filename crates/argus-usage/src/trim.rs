@@ -22,7 +22,8 @@
 //!
 //! Pure functions over rollout files read line by line; nothing is written.
 use crate::codex::{for_each_line, text, usage_numbers};
-use crate::compact::{cost, is_long, CACHED_WEIGHT, OUTPUT_WEIGHT};
+use crate::compact::is_long;
+use crate::prices::Weights;
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
@@ -450,7 +451,7 @@ struct Held {
 }
 
 /// Replays one session under one policy.
-pub fn simulate(tl: &Timeline, policy: &Policy) -> Outcome {
+pub fn simulate(tl: &Timeline, policy: &Policy, weights: Weights) -> Outcome {
     let mut o = Outcome::new(*policy);
     let mut held: Vec<Held> = Vec::new();
     let mut call_keys: HashMap<&str, &[String]> = HashMap::new();
@@ -508,15 +509,15 @@ pub fn simulate(tl: &Timeline, policy: &Policy) -> Outcome {
                 let removed: i64 = held.iter().filter(|h| h.trimmed).map(|h| h.tokens - STUB_TOKENS).sum();
                 let removed = removed.min(input);
                 let cached = cached.clamp(0, input);
-                let actual = cost(input, cached, output);
+                let actual = weights.cost(input, cached, output);
                 let sent = input - removed;
-                let warm = cost(sent, (cached - removed).max(0), output);
+                let warm = weights.cost(sent, (cached - removed).max(0), output);
                 o.actual_cost += actual;
                 o.saving += actual - warm;
                 if let Some(kept) = pending.take() {
                     // The cache holds the prefix up to the first changed byte.
                     let warm_cached = (cached - removed).max(0);
-                    let cold = cost(sent, kept.clamp(0, warm_cached), output);
+                    let cold = weights.cost(sent, kept.clamp(0, warm_cached), output);
                     o.checkpoint_cost += cold - warm;
                     o.trimmed_cost += cold;
                 } else {
@@ -591,13 +592,13 @@ impl Rereads {
 }
 
 /// Counts the file re-reads after each compaction of a timeline.
-pub fn rereads(tl: &Timeline) -> Rereads {
-    reread_places(tl).0
+pub fn rereads(tl: &Timeline, weights: Weights) -> Rereads {
+    reread_places(tl, weights).0
 }
 
 /// [`rereads`], and where they are: for each output that counts, the place among the
 /// timeline's requests of the one before it, and its tokens.
-pub(crate) fn reread_places(tl: &Timeline) -> (Rereads, Vec<(usize, i64)>) {
+pub(crate) fn reread_places(tl: &Timeline, weights: Weights) -> (Rereads, Vec<(usize, i64)>) {
     let mut places = Vec::new();
     let mut requests = 0usize;
     // Requests left until the next compaction, after each event.
@@ -644,7 +645,7 @@ pub(crate) fn reread_places(tl: &Timeline) -> (Rereads, Vec<(usize, i64)>) {
                 if pending.remove(call_id) == Some(true) {
                     r.outputs += 1;
                     r.tokens += tokens;
-                    r.cost += *tokens as f64 * (1.0 + CACHED_WEIGHT * left[i] as f64);
+                    r.cost += *tokens as f64 * (1.0 + weights.cached * left[i] as f64);
                     if let Some(request) = requests.checked_sub(1) {
                         places.push((request, *tokens));
                     }
@@ -661,6 +662,8 @@ pub(crate) fn reread_places(tl: &Timeline) -> (Rereads, Vec<(usize, i64)>) {
 pub struct SessionTrim {
     pub session_id: String,
     pub model: String,
+    /// What the costs of this session are counted with.
+    pub weights: Weights,
     pub requests: usize,
     pub tool_outputs: usize,
     pub tool_output_tokens: i64,
@@ -673,7 +676,8 @@ pub struct SessionTrim {
 
 /// Every policy on one rollout's timeline.
 pub fn analyse(session_id: &str, model: &str, tl: &Timeline, policies: &[Policy]) -> SessionTrim {
-    let outcomes: Vec<Outcome> = policies.iter().map(|p| simulate(tl, p)).collect();
+    let weights = Weights::of_model(model);
+    let outcomes: Vec<Outcome> = policies.iter().map(|p| simulate(tl, p, weights)).collect();
     let outputs = tl.events.iter().filter_map(|e| match e {
         Event::Output { tokens, .. } => Some(*tokens),
         _ => None,
@@ -681,11 +685,12 @@ pub fn analyse(session_id: &str, model: &str, tl: &Timeline, policies: &[Policy]
     SessionTrim {
         session_id: session_id.to_string(),
         model: model.to_string(),
+        weights,
         requests: tl.requests(),
         tool_outputs: outputs.clone().count(),
         tool_output_tokens: outputs.sum(),
         actual_cost: outcomes.first().map_or(0.0, |o| o.actual_cost),
-        rereads: rereads(tl),
+        rereads: rereads(tl, weights),
         outcomes,
     }
 }
@@ -714,7 +719,6 @@ pub const CAVEAT: &str = "This is an estimate from a replay of your sessions, no
 pub struct TrimWhatIf {
     pub generated_at: i64,
     pub days: i64,
-    pub weights: Value,
     pub stub_tokens: i64,
     /// Rollouts read, and how many were long enough to replay.
     pub rollouts_read: usize,
@@ -784,7 +788,6 @@ pub fn whatif(codex_home: &Path, days: i64, session: Option<&str>, opts: &Option
     TrimWhatIf {
         generated_at: now,
         days,
-        weights: serde_json::json!({"cached": CACHED_WEIGHT, "uncached": 1.0, "output": OUTPUT_WEIGHT}),
         stub_tokens: STUB_TOKENS,
         rollouts_read: read,
         policies: opts.policies.clone(),
@@ -806,7 +809,7 @@ pub fn render(w: &TrimWhatIf) -> String {
     let mut o = String::new();
     let _ = writeln!(
         o,
-        "checkpoint trim what-if: {} long sessions of {} rollouts read, last {} days (cost-weighted tokens: cached input 0.1, uncached input 1, output 8; stub {} tokens)",
+        "checkpoint trim what-if: {} long sessions of {} rollouts read, last {} days (costs in uncached input tokens, by the public price ratios of each session's model; stub {} tokens)",
         w.sessions.len(),
         w.rollouts_read,
         w.days,
@@ -931,7 +934,7 @@ fn render_rereads(o: &mut String, w: &TrimWhatIf) {
     );
     let _ = writeln!(
         o,
-        "A lower model_auto_compact_token_limit means more compactions and more of these; a note of the working set after each compaction is what could spare them."
+        "A lower compaction limit means more compactions and more of these; a note of the working set after each compaction is what could spare them."
     );
 }
 

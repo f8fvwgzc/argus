@@ -5,14 +5,15 @@
 //! - [`projects`]: tolerant serde types and paths for the phase-2 endpoints (DESIGN.md section 4).
 //! - [`ask`]: questions about the code (section 4, `POST ask`).
 //! - [`schema`], [`profiles`]: the databases of a project and its recorded profiles (section 13).
-//! - [`board`], [`reviewer`], [`providers`]: the same for the issue board, the Reviewer agent and the
-//!   AI providers (sections 8, 9 and 10).
+//! - [`board`], [`reviewer`], [`providers`], [`chat`]: the same for the issue board, the Reviewer
+//!   agent, the AI providers and the chats with Codex (sections 8, 9, 10 and 14).
 //!
 //! The client blocks: run it with `cx.background_spawn`, never on the main thread. Paths below
 //! are relative to the negotiated prefix (`/argus/api/` or `/lge/api/`).
 
 pub mod ask;
 pub mod board;
+pub mod chat;
 pub mod client;
 pub mod models;
 pub mod profiles;

@@ -493,16 +493,20 @@ fn write_header(o: &mut String, s: &Value, opts: &Options, h: &Header) {
 }
 
 /// The measures of a comparison: (metric id, label), in the page's order.
-const PROOF_METRICS: [(&str, &str); 4] = [
+const PROOF_METRICS: [(&str, &str); 5] = [
     ("cost_per_message", "Cost per message"),
     ("cost_per_request", "Cost per request"),
     ("requests_per_message", "Requests per message"),
     ("output_tokens_per_request", "Tool output per request"),
+    (REASONING_PER_MESSAGE, "Thinking per message"),
 ];
+/// Compared since v0.5.0: the table of an older daemon has no row for it.
+const REASONING_PER_MESSAGE: &str = "reasoning_per_message";
 
-/// "Does Argus save?": the daemon's three verdicts with their numbers, and the
-/// calculated saving. The verdicts are the daemon's own sentences, so that the
-/// page, the app and this report say the same. False when the daemon has none.
+/// "Does Argus save?": the daemon's verdicts with their numbers, what Codex
+/// thought, and the calculated saving. The verdicts are the daemon's own
+/// sentences, so that the page, the app and this report say the same. False
+/// when the daemon has none.
 fn write_proof(o: &mut String, s: &Value) -> bool {
     let Some(p) = at(s, "/proof").filter(|p| at(p, "/argus").is_some_and(Value::is_object)) else {
         return false;
@@ -524,6 +528,9 @@ fn write_proof(o: &mut String, s: &Value) -> bool {
     );
     write_verdict(o, "Argus", p, "/argus");
     let mut shown = vec![write_comparison(o, p, "/argus", "With Argus", "Held out")];
+    if let Some(thinking) = text(p, "/thinking/text") {
+        let _ = writeln!(o, "\nThinking: {thinking}");
+    }
     let mode = |key: &str| text(s, key).map(test_mode);
     write_verdict(
         o,
@@ -532,13 +539,15 @@ fn write_proof(o: &mut String, s: &Value) -> bool {
         "/working_map",
     );
     write_map(o, p);
-    write_verdict(
-        o,
-        &named("Read several things in one step", mode("/settings/batch_reads")),
-        p,
-        "/batch_reads",
-    );
-    shown.push(write_comparison(o, p, "/batch_reads", "With the line", "Without it"));
+    for (key, what) in [
+        ("/batch_reads", "Read several things in one step"),
+        ("/focus_line", "Focus line"),
+    ] {
+        if at(p, key).is_some() {
+            write_verdict(o, &named(what, mode(&format!("/settings{key}"))), p, key);
+            shown.push(write_comparison(o, p, key, "With the line", "Without it"));
+        }
+    }
     // Not in the proof: it is there for right answers, and no saving is claimed for it.
     if at(s, "/profile_notes").is_some() {
         let name = named("Where the time goes", mode("/settings/profile_notes"));
@@ -644,7 +653,11 @@ fn write_comparison(o: &mut String, p: &Value, key: &str, with: &str, without: &
     for (metric, label) in PROOF_METRICS {
         let (a, b) = (typical("treated", metric), typical("control", metric));
         let effect = effects.iter().find(|e| text(e, "/metric") == Some(metric));
-        known |= a.is_some() || b.is_some() || effect.is_some();
+        let any = a.is_some() || b.is_some() || effect.is_some();
+        if !any && metric == REASONING_PER_MESSAGE {
+            continue;
+        }
+        known |= any;
         let dash = |v: Option<String>| v.unwrap_or_else(|| DASH.to_string());
         t.row(vec![
             label.to_string(),
@@ -729,13 +742,14 @@ fn write_map(o: &mut String, p: &Value) {
                 tokens(found),
             ]);
         }
-        // What decides the verdict: the map pays for itself only when this is below 0.
-        if let Some(net) = effect("net_tokens") {
-            t.row(vec![
-                "The map's own tokens counted".to_string(),
-                DASH.to_string(),
-                tokens(net),
-            ]);
+        // The first decides the verdict: the map pays for itself only when it is below 0.
+        for (label, metric) in [
+            ("The map's own tokens counted", "net_tokens"),
+            ("Difference in thinking", "reasoning_tokens"),
+        ] {
+            if let Some(found) = effect(metric) {
+                t.row(vec![label.to_string(), DASH.to_string(), tokens(found)]);
+            }
         }
     }
     if !t.rows.is_empty() {
@@ -838,8 +852,9 @@ fn write_cards(o: &mut String, s: &Value) {
             "Output tokens".into(),
             zero("/output_tokens"),
             format!(
-                "reasoning {}",
-                pct(float(p, "/reasoning_tokens"), float(p, "/output_tokens"))
+                "{} of them for thinking ({})",
+                zero("/reasoning_tokens"),
+                thinking_share(p)
             ),
         ]);
     }
@@ -886,12 +901,12 @@ fn write_cards(o: &mut String, s: &Value) {
         t.row(vec![
             "Kept out of requests".into(),
             n(an, "/removed_tokens_sent"),
-            "all stored sessions, on every request that carried the change".into(),
+            "all stored sessions, on every answered request that carried the change".into(),
         ]);
         t.row(vec![
             "Added to requests".into(),
             n(an, "/added_tokens_sent"),
-            "packs, notes, briefs and (in newer records) the templates for your requests; all stored sessions that were not held out, on every request that carried them".into(),
+            "packs, notes, briefs and (in newer records) the templates for your requests; all stored sessions that were not held out, on every answered request that carried them".into(),
         ]);
     }
     if !t.rows.is_empty() {
@@ -1035,7 +1050,7 @@ fn write_sessions(o: &mut String, s: &Value, whatif: Option<&Value>, opts: &Opti
         "#Input",
         "#Cached",
         "#Output",
-        "#Reasoning",
+        "#Thinking",
         "#Kept out (all requests)",
         "#Added",
         "#Net",
@@ -1053,7 +1068,7 @@ fn write_sessions(o: &mut String, s: &Value, whatif: Option<&Value>, opts: &Opti
             n(x, "/input_tokens"),
             pct(float(x, "/cached_input_tokens"), float(x, "/input_tokens")),
             n(x, "/output_tokens"),
-            n(x, "/reasoning_tokens"),
+            format!("{} ({})", n(x, "/reasoning_tokens"), thinking_share(x)),
             n(x, "/removed_tokens_sent"),
             n(x, "/added_tokens_sent"),
             n(x, "/net_tokens"),
@@ -1080,7 +1095,13 @@ fn write_sessions(o: &mut String, s: &Value, whatif: Option<&Value>, opts: &Opti
     write_background(o, s);
 }
 
-/// The line under a session's task: model, folder, router, arm, packs.
+/// Which part of the output was thinking.
+fn thinking_share(x: &Value) -> String {
+    pct(float(x, "/reasoning_tokens"), float(x, "/output_tokens"))
+}
+
+/// The line under a session's task: model, folder, router, arm, thinking that OpenAI
+/// left out, packs.
 fn session_detail(x: &Value) -> String {
     let router = text(x, "/recommended_level").map(|l| {
         let applied = if text(x, "/applied_level").is_some() {
@@ -1089,6 +1110,13 @@ fn session_detail(x: &Value) -> String {
             ""
         };
         format!("router: {l}{applied}")
+    });
+    // At a new turn it is normal: some models never use the thinking of an earlier turn.
+    let withheld = int(x, "/withheld_reasoning/items").unwrap_or(0)
+        - int(x, "/withheld_reasoning/reasons/turn_boundary").unwrap_or(0);
+    let withheld = (withheld > 0).then(|| {
+        let times = if withheld == 1 { "time" } else { "times" };
+        format!("OpenAI left out earlier thinking {} {times}", group(withheld))
     });
     let packs = [
         "/packs_added",
@@ -1121,6 +1149,7 @@ fn session_detail(x: &Value) -> String {
             router,
             (text(x, "/mode") == Some("proxy-holdout")).then(|| "held out".to_string()),
             text(x, "/ab_arm").map(|a| format!("argus ab arm {a}")),
+            withheld,
             packs,
         ],
         " · ",
@@ -1229,11 +1258,9 @@ fn write_whatif(o: &mut String, s: &Value, whatif: Option<&Value>) {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    let _ = writeln!(
-        o,
-        "{}Set model_auto_compact_token_limit in ~/.codex/config.toml yourself if you decide to: Argus never writes that file.",
-        if caveats.is_empty() { String::new() } else { format!("{} ", caveats.join(" ")) }
-    );
+    if !caveats.is_empty() {
+        let _ = writeln!(o, "{}", caveats.join(" "));
+    }
 }
 
 fn write_packs(o: &mut String, s: &Value) {
@@ -1295,11 +1322,17 @@ fn write_packs(o: &mut String, s: &Value) {
             ));
         }
         if let Some(l) = num(pk, "/at_limit") {
-            let live = num(pk, "/at_limit_live_would_add")
-                .map(|x| format!("; a limit on live packs only would have let {x} of them through"))
+            let gone = int(pk, "/at_limit_live_would_add")
+                .filter(|x| *x > 0)
+                .map(|x| {
+                    format!(
+                        ", {} of them only because Argus before v0.5.0 also counted packs that a compaction had taken away",
+                        group(x)
+                    )
+                })
                 .unwrap_or_default();
             parts.push(format!(
-                "{l} typed messages with a strong starting point got no pack because their conversation was at its limit of 6 packs{live}."
+                "{l} typed messages with a strong starting point got no pack because 6 packs stood in their conversation already{gone}."
             ));
         }
         if !parts.is_empty() {
@@ -1674,7 +1707,7 @@ fn write_copies(o: &mut String, monitor: &Value) {
     let mut any = false;
     for (label, ptr) in [
         ("A copy, sent as its parent was", "/copies/from_parent"),
-        ("No parent in memory that Argus had changed", "/copies/no_parent"),
+        ("No parent known that Argus had changed", "/copies/no_parent"),
     ] {
         let Some(c) = at(monitor, ptr).filter(|c| int(c, "/sessions").unwrap_or(0) > 0) else {
             continue;
@@ -1792,7 +1825,7 @@ fn write_modes(o: &mut String, s: &Value) {
         "#Input / session",
         "#Cached",
         "#Output / session",
-        "#Reasoning / session",
+        "#Thinking / session",
     ]);
     for m in modes {
         let mode = text(m, "/mode").unwrap_or(DASH);
@@ -1811,7 +1844,7 @@ fn write_modes(o: &mut String, s: &Value) {
             per("/input_tokens"),
             pct(float(m, "/cached_input_tokens"), float(m, "/input_tokens")),
             per("/output_tokens"),
-            per("/reasoning_tokens"),
+            format!("{} ({})", per("/reasoning_tokens"), thinking_share(m)),
         ]);
     }
     t.write(o, "Nothing measured yet.");
@@ -1822,6 +1855,9 @@ fn write_modes(o: &mut String, s: &Value) {
         );
     }
 }
+
+/// The setting's name, as on the page and in the app.
+const COMPACTS_AT: &str = "Codex compacts at";
 
 fn write_settings(o: &mut String, s: &Value) {
     let Some(st) = at(s, "/settings").filter(|v| v.is_object()) else {
@@ -1842,6 +1878,10 @@ fn write_settings(o: &mut String, s: &Value) {
         .to_string()
     });
     let mode = |ptr: &str| text(st, ptr).map(|word| test_mode(word).to_string());
+    let limit = int(st, "/compact_limit").map(|limit| match limit {
+        0 => "left to Codex".to_string(),
+        tokens => format!("{} tokens", group(tokens)),
+    });
     let mut t = Table::new(&["", ""]);
     for (label, value) in [
         (
@@ -1862,14 +1902,20 @@ fn write_settings(o: &mut String, s: &Value) {
             num(st, "/pack_conversation_budget"),
         ),
         ("Lower the reasoning effort when the router recommends it", router),
+        (COMPACTS_AT, limit),
         ("Map after a compaction", mode("/working_map")),
         ("Read several things in one step", mode("/batch_reads")),
+        ("Focus line", mode("/focus_line")),
         ("Where the time goes", mode("/profile_notes")),
         ("Tables that exist already", mode("/table_notes")),
         ("Code that exists already", mode("/duplicate_notes")),
     ] {
         if let Some(v) = value {
-            t.row(vec![format!("{label}:"), v]);
+            let notes = t.row(vec![format!("{label}:"), v]);
+            if label == COMPACTS_AT {
+                // Codex's own file can say otherwise: the daemon knows what counts.
+                notes.extend(text(s, "/compaction/text").map(one_line));
+            }
         }
     }
     if !t.rows.is_empty() {
@@ -2293,8 +2339,11 @@ mod tests {
                 "rule_since": {},
                 "router_apply": "low-only",
                 "ab_arm": "",
-                "enhance_prompts": false
+                "enhance_prompts": false,
+                "focus_line": "trial",
+                "compact_limit": 150000
               },
+              "compaction": {"limit": 120000, "state": "config", "text": "Codex compacts at 120,000 tokens: /Users/tester/.codex/config.toml says so, and that wins.", "config_limit": 120000, "config_source": "/Users/tester/.codex/config.toml", "asked_at": 1767000000, "models": [{"id": "gpt-test", "window": 272000, "own": 244800, "limit": 150000}]},
               "settings_error": "cannot parse /Users/tester/.argus/daemon.json: expected value",
               "repos": [
                 {"root": "/Users/tester/work/demo-app", "name": "demo-app", "state": "ready", "detail": "", "files": 1204, "symbols": 23456, "services": 2, "memories": 17, "index_seconds": 3.25, "graph_dir": "demo-app-0a1b2c3d", "bulky": [{"path": "vendor/blobs", "bytes": 52428800, "files": 3000, "reason": "large generated files", "ignore_line": "/vendor/blobs/", "ignore_file": "/Users/tester/work/demo-app/.gitignore"}]},
@@ -2324,8 +2373,8 @@ mod tests {
                 "by_rule": {}
               },
               "sessions": [
-                {"id": "aaaa1111-0000", "task": "Rename the widget factory in [$lint](/Users/tester/.codex/skills/lint/SKILL.md) code", "model": "gpt-test", "repo": "/Users/tester/work/demo-app", "mode": "proxy", "background": null, "ab_arm": null, "requests": 12, "mean_input_tokens": 20000, "packs_added": 2, "packs_known": 1, "packs_over_budget": 0, "packs_too_large": 0, "packs_retired": 0, "packs_no_graph": 0, "started_at": 1767000000, "finished_at": 1767003600, "input_tokens": 240000, "cached_input_tokens": 200000, "output_tokens": 3000, "reasoning_tokens": 1000, "recommended_level": "low", "applied_level": "low", "removed_tokens_sent": 5000, "added_tokens_sent": 1000, "net_tokens": 4000, "net_share": 0.0164, "lge_breaks": 0, "client_breaks": 1, "first_lge_break_item": null, "cold_restarts": 0, "cold_tokens": 0, "raw_retries": 0},
-                {"id": "bbbb2222-0000", "task": "Investigate the flaky checkout test", "model": "gpt-test", "repo": "/Users/tester/work/demo-app", "mode": "proxy", "background": null, "ab_arm": null, "requests": 60, "mean_input_tokens": 160000, "started_at": 1767100000, "finished_at": 1767200000, "input_tokens": 9600000, "cached_input_tokens": 9000000, "output_tokens": 15000, "reasoning_tokens": 4000, "removed_tokens_sent": 0, "added_tokens_sent": 0, "net_tokens": 0, "net_share": 0.0, "lge_breaks": 1, "client_breaks": 0, "first_lge_break_item": 7, "cold_restarts": 2},
+                {"id": "aaaa1111-0000", "task": "Rename the widget factory in [$lint](/Users/tester/.codex/skills/lint/SKILL.md) code", "model": "gpt-test", "repo": "/Users/tester/work/demo-app", "mode": "proxy", "background": null, "ab_arm": null, "requests": 12, "mean_input_tokens": 20000, "packs_added": 2, "packs_known": 1, "packs_over_budget": 0, "packs_too_large": 0, "packs_retired": 0, "packs_no_graph": 0, "started_at": 1767000000, "finished_at": 1767003600, "input_tokens": 240000, "cached_input_tokens": 200000, "output_tokens": 3000, "reasoning_tokens": 1000, "withheld_reasoning": {"items": 43, "reasons": {"prefix_mismatch": 3, "turn_boundary": 40}}, "recommended_level": "low", "applied_level": "low", "removed_tokens_sent": 5000, "added_tokens_sent": 1000, "net_tokens": 4000, "net_share": 0.0164, "lge_breaks": 0, "client_breaks": 1, "first_lge_break_item": null, "cold_restarts": 0, "cold_tokens": 0, "raw_retries": 0},
+                {"id": "bbbb2222-0000", "task": "Investigate the flaky checkout test", "model": "gpt-test", "repo": "/Users/tester/work/demo-app", "mode": "proxy", "background": null, "ab_arm": null, "requests": 60, "mean_input_tokens": 160000, "started_at": 1767100000, "finished_at": 1767200000, "input_tokens": 9600000, "cached_input_tokens": 9000000, "output_tokens": 15000, "reasoning_tokens": 4000, "withheld_reasoning": {"items": 7, "reasons": {"turn_boundary": 7}}, "removed_tokens_sent": 0, "added_tokens_sent": 0, "net_tokens": 0, "net_share": 0.0, "lge_breaks": 1, "client_breaks": 0, "first_lge_break_item": 7, "cold_restarts": 2},
                 {"id": "cccc3333-0000", "task": "", "model": "gpt-test", "repo": null, "mode": "proxy-background", "background": "review", "requests": null, "mean_input_tokens": null, "input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 10, "reasoning_tokens": 0, "removed_tokens_sent": 0, "added_tokens_sent": 0, "net_tokens": 0, "net_share": 0.0}
               ],
               "rules": [
@@ -2382,8 +2431,8 @@ mod tests {
                 "tokens_sent_background": 0,
                 "since": 1767000000,
                 "holdout_would_add": 3,
-                "at_limit": 0,
-                "at_limit_live_would_add": 0
+                "at_limit": 5,
+                "at_limit_live_would_add": 2
               },
               "unread_scripts": {"outputs": 2, "tokens": 1500, "tool_output_tokens": 30000, "share": 0.05},
               "background": [
@@ -2533,6 +2582,10 @@ mod tests {
             "Searches would read vendor/blobs/ (50 MB, 3,000 files): large generated files",
             "Rename the widget factory in $lint code",
             "router: low (applied)",
+            "5,000 of them for thinking (25%)",
+            "1,000 (33%)",
+            "OpenAI left out earlier thinking 3 times",
+            "5 typed messages with a strong starting point got no pack because 6 packs stood in their conversation already, 2 of them only because",
             "[background: review] (no typed message)",
             "Investigate the flaky checkout test: 60 requests, 160,000 input tokens each on average",
             "At 150,000: about 12% less weighted input cost, 2 more compactions",
@@ -2554,6 +2607,7 @@ mod tests {
             "mcp__notes_server__search",
             "Past sessions (before Argus)",
             "low only (a change in one file)",
+            "\n    Codex compacts at 120,000 tokens: /Users/tester/.codex/config.toml says so, and that wins.\n",
             "+ 1 requests not counted (before v0.0.5)",
         ] {
             assert!(out.contains(expected), "`{expected}` missing:\n{out}");
@@ -2563,8 +2617,17 @@ mod tests {
             .find(|l| l.contains("Rewrite each request you type with the prompt templates:"))
             .unwrap_or_else(|| panic!("the enhancer's switch missing:\n{out}"));
         assert!(enhancer.trim_end().ends_with("off"), "{enhancer}");
+        let set = out.lines().find(|l| l.starts_with("Codex compacts at:")).unwrap();
+        assert!(set.ends_with(" 150,000 tokens"), "{set}");
+        // The advice for another limit is the daemon's, in its caveats.
+        assert!(
+            out.contains("\nAn estimate.\n") && !out.contains("model_auto_compact_token_limit"),
+            "{out}"
+        );
         // The what-if's own session limit is not a candidate.
         assert!(!out.contains("At 200,000"), "{out}");
+        // What is left out at a new turn is normal, and the second session had nothing else.
+        assert_eq!(out.matches("OpenAI left out").count(), 1, "{out}");
         assert!(!out.contains("null"), "{out}");
     }
 
@@ -2619,7 +2682,8 @@ mod tests {
                   "effects": [
                     {"metric": "find_calls", "difference": -4.6, "low": -7.0, "high": -2.1},
                     {"metric": "find_tokens", "difference": -4210.5, "low": -7400.1, "high": -1204.0},
-                    {"metric": "net_tokens", "difference": -3888.1, "low": -7077.7, "high": -881.6}
+                    {"metric": "net_tokens", "difference": -3888.1, "low": -7077.7, "high": -881.6},
+                    {"metric": "reasoning_tokens", "difference": 310.4, "low": -900.2, "high": 1500.8}
                   ]
                 }
               },
@@ -2672,6 +2736,54 @@ mod tests {
     }
 
     #[test]
+    fn thinking_and_the_focus_line_stand_with_the_proof_and_older_daemons_have_none() {
+        let mut status = proven();
+        let without = render(&status, None, &opts(25, false), &header());
+        let proof = &without[..without.find("## Cards").unwrap()];
+        assert!(!proof.contains("Thinking") && !proof.contains("Focus line"), "{proof}");
+        let text = "In the last 30 days Codex used 9,000 tokens to think in your conversations.";
+        status["proof"]["thinking"] = json!({ "window_days": 30, "tokens": 9000, "text": text });
+        let effect = json!({ "metric": "reasoning_per_message", "percent": -11.2, "low": -19.8, "high": -1.7 });
+        status["proof"]["focus_line"] = json!({
+            "verdict": "unclear",
+            "headline": "No clear difference yet: per message you type between 5.0% less and 4.0% more.",
+            "detail": "30 conversations with the line against 28 without it.",
+            "treated": { "families": 30, "typical": { "cost_per_message": 70000.0, "reasoning_per_message": 4100.4 } },
+            "control": { "families": 28, "typical": { "cost_per_message": 70400.0, "reasoning_per_message": 4617.0 } },
+            "effects": [{ "metric": "cost_per_message", "percent": -0.6, "low": -5.0, "high": 4.0 }, effect],
+        });
+        let out = render(&status, None, &opts(25, false), &header());
+        let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("`{s}` missing:\n{out}"));
+        let thinking = at(&format!("\nThinking: {text}\n"));
+        assert!(at("Argus: Argus saves 8.1%") < thinking && thinking < at("Map after a compaction ("));
+        let line = at("\nFocus line (test: half get it, by a coin): No clear difference yet: per message you type between 5.0% less and 4.0% more.\n30 conversations with the line against 28 without it.\n");
+        assert!(at("Read several things in one step (off)") < line && line < at("## Cards"));
+        let row = out.lines().find(|l| l.starts_with("Thinking per message")).unwrap();
+        let cells: Vec<&str> = row.split("  ").map(str::trim).filter(|c| !c.is_empty()).collect();
+        assert_eq!(
+            cells,
+            ["Thinking per message", "4,100", "4,617", "-11.2% (-19.8% to -1.7%)"]
+        );
+    }
+
+    #[test]
+    fn a_limit_of_0_is_left_to_codex_and_a_daemon_without_one_has_no_row() {
+        let limit = |status: Value| {
+            let out = render(&status, None, &opts(25, false), &header());
+            let from = out.find("\nCodex compacts at:")?;
+            Some(out[from + 1..].lines().take(2).collect::<Vec<_>>().join("\n"))
+        };
+        let settings = |settings: Value| json!({ "settings": settings, "compaction": { "text": "Codex decides." } });
+        let left = limit(settings(json!({ "compact_limit": 0 }))).unwrap();
+        assert_eq!(left, "Codex compacts at:  left to Codex\n    Codex decides.");
+        assert_eq!(limit(settings(json!({ "auto_index": true }))), None);
+        assert_eq!(limit(v004()), None);
+        // No sentence, no line: never an empty one.
+        let bare = limit(json!({ "settings": { "compact_limit": 200000 } })).unwrap();
+        assert_eq!(bare, "Codex compacts at:  200,000 tokens");
+    }
+
+    #[test]
     fn the_proof_is_near_the_top_and_replaces_the_medians_per_session() {
         let out = render(&proven(), None, &opts(25, false), &header());
         let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("`{s}` missing:\n{out}"));
@@ -2693,6 +2805,8 @@ mod tests {
             "-4,211 (-7,400 to -1,204)",
             "The map's own tokens counted",
             "-3,888 (-7,078 to -882)",
+            "Difference in thinking",
+            "310 (-900 to 1,501)",
             "Read several things in one step (off): Off: the test is not running.",
             "Calculated, not measured, for the last 30 days: Argus removed 412,000 tokens (and kept 1,904,000 out of later requests) and added 96,000, of which 12,000 by the templates for your requests (sent again 1,420,000, of which 260,000).",
             "about 1.9% less cost for the conversations it worked on, 1.8% less with the held-out ones counted.",
@@ -2883,8 +2997,11 @@ mod tests {
         let out = render(&status, None, &opts(25, false), &header());
         assert!(out.contains("0.0 (-1.5 to 1.5)") && !out.contains("-0.0"), "{out}");
         assert!(out.contains("0 (-90 to 80)") && !out.contains("-0 ("), "{out}");
-        // An older daemon gives no net difference: no row for it.
-        assert!(!out.contains("The map's own tokens counted"), "{out}");
+        // An older daemon gives no net difference and none in thinking: no row for them.
+        assert!(
+            !out.contains("The map's own tokens counted") && !out.contains("in thinking"),
+            "{out}"
+        );
     }
 
     #[test]

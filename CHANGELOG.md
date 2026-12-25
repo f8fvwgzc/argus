@@ -1,5 +1,139 @@
 # Changelog
 
+## v0.5.0 (2026-12-25)
+
+Develop with Codex in Argus.app itself, and let Argus decide when a long conversation is summarized.
+
+- **Chats with Codex** (⌘2 in the app). Choose a project, say what to do, and watch Codex work: its commands,
+  each edit with its diff, the plan, a summary of its thinking. When it needs something you did not allow, it
+  asks and waits, also when one of its agents asks, and nothing counts as a yes by accident. You can send a
+  message into work under way, stop it, go on another day, go on in a copy, and work in a git worktree of its
+  own. The Codex CLI (0.160.0 or newer) does the work with its own sign-in and settings, so the same chat goes
+  on in a terminal (`codex resume`) and the other way round. Every request goes through Argus, also when Codex's
+  config does not name it, unless Codex's settings name another address, such as a company gateway.
+- **What Codex may do in a chat** is one of four: "Read only", "Ask before changes", "Work in the folder", or
+  what Codex's own settings say. When you allow a command for always, Codex runs it in every chat outside its
+  sandbox; "Read only" keeps it in there all the same, and of the tools you allowed for always it runs only
+  those that say that they only read, or that they only add something and reach nothing outside. Another choice
+  counts from the next message on, for the agents of the chat too. When the rules of your company allow less
+  than you picked, the chat says so. A project can bring settings of its own for Codex in `.codex`: programs
+  that start with each chat, commands that run without a question. When you have not decided about it yet, a
+  chat that may change files says what these settings do and waits for your choice: "Start without them", or
+  "Trust this folder and start". No chat makes Codex trust a project by itself. On a Mac where your company sets
+  what Codex may use, "Read only" and this last point can be different: [DESKTOP.md](docs/DESKTOP.md#4-chat)
+  says how.
+- **Commit, push and open a pull request** from a project's Review page, on your click and never without it.
+  Argus still never merges and never forces a push. A commit takes what `git add -A` takes.
+- **Only you can say yes.** A command that Codex runs in its sandbox reaches Argus when you gave it the network.
+  On a Mac, Argus now refuses such a program the chats, the Board, the code reviews, the AI providers and the
+  git buttons, so that it cannot answer the question about itself. Before, the Board, the reviews and the
+  providers could be reached that way.
+- **Argus sets the point at which Codex summarizes** a long conversation: 150,000 tokens. It puts the number
+  into the list of models that Codex asks for through Argus; nothing is written into Codex's config, and a
+  `model_auto_compact_token_limit` of yours still wins, there and in the `.codex/config.toml` of a project that
+  Codex trusts. Another number, or "Leave it to Codex", is in Settings. With an API key Codex does not ask for
+  that list, and a model that is not in it cannot get the limit this way: then it holds in Argus's own chats and
+  issues, and elsewhere only from Codex's config. The number is worked out from prices and from how often
+  sessions read things again; it is not a measured saving.
+- **Long outputs that no rule knows are cut once** (`long_output`): more than 4,000 tokens that a program says
+  while it works become about 2,500: the start, the end and, as far as there is room, what failed and why, other
+  errors, and lines unlike all the others. All of it stays in a file that the last line names. Code, documents,
+  diffs, JSON and the output of a command that names a secret (token, password, …) stay whole, and most long
+  outputs are one of those: of 1,200 real ones from the work on Argus itself the rule cut one.
+- **A document or log is no longer taken for a test run** because the result of one stands in it, when Codex
+  reads it with `cat`, `sed`, `head`, `tail` or `less`. Argus could cut it to that result. A long plain log can
+  still be cut by the rule above, with all of it in a file. What was cut before the update is sent again as it
+  was, so no cache is lost.
+- **What stands in the conversation already is not sent a second time** (`repeat_lines`): 20 or more lines in a
+  row (at least 400 tokens of them) that an earlier output of the same request shows whole become one line that
+  names the place. When a file is read again after an edit, only the changed part goes out. The same command
+  again, or `ARGUS_RAW=1`, gives all of it, and after a compaction nothing points at what is gone.
+- **Search results** put the lines that define what was searched for first and tests last, and are capped
+  sooner: 3 other matches per file and 25 in all, from 40 matching lines on. A search with matches in one or two
+  files only gets 60 lines, all for these files. The files left out are still named, up to about 1,000 tokens of
+  names; then come their number and the command that lists them. When Argus cannot tell what was searched for,
+  the cap stays as it was: 6 per file, 60 in all.
+- **The map after a compaction** names what was made: the components, functions, types and tables of the files
+  that Codex changed, with their lines, also those of earlier windows of the same conversation, then the files
+  it read, who uses them, and their tests. At most 500 tokens. It is there so that Codex goes on with what
+  exists instead of searching for it or writing it a second time. It goes to half of the compactions, by a coin,
+  so that the page can say what it did. It was only counted before.
+- **Thinking is shown**: its tokens, its share of the output and of the cost, and per message you type, and the
+  comparison with held-out conversations has it as a fifth measure. A line that asks Codex to go by what its
+  tools have shown, and not to go over a settled question again, goes to half of the new conversations as a
+  test. Whether it helps is not known yet; that is why it is a test.
+- **When OpenAI leaves out earlier thinking** because something before it changed, Argus counts it and says so.
+- A conversation gets graph context again after a compaction. Six packs were the limit, and those that a
+  compaction had taken away still counted.
+- **A copy of a conversation keeps the provider's cache again** (a fork, an agent that starts with the history).
+  Codex 0.160 gives the first items of a copy new ids, and Argus took it for another conversation: the copy went
+  out as Codex has it, without what Argus had changed, and was read again as new from there on. It is also
+  recognized when Argus restarted in between. In a chat that began with an older version, one cache miss stays.
+- **The cache holds in two more cases.** What went out once now goes out the same after OpenAI refused a request
+  that you had stopped while your next message was under way already, and after a restart of Argus when the
+  answer before it broke off.
+- The tokens that Argus says it kept out of requests count only for requests that OpenAI answered in full. An
+  answer that breaks off, as when you stop Codex, says nothing about its input, so the share that Argus says it
+  saved came out a little too high.
+- After a compaction the graph tools give an answer whole again, instead of pointing at one that is gone.
+- With Codex 0.165 or later, the first message of a chat got nothing from Argus, no template and no places from
+  the graph, when a level of reasoning was picked for that chat. Codex sends such a level as an item of its own
+  behind the message, and Argus took it for an earlier turn. A changed level is counted right too.
+- The what-if tables weigh tokens with the price ratios of each session's own model. From GPT-6.1 on a cached
+  token costs a twentieth of a new one, not a tenth.
+- When an answer from OpenAI breaks off in the middle, Codex learns it at once and tries again. It used to wait
+  for the rest until its own limit of five minutes.
+- The names from before the rename (`lge`, `LGE_*`, `/lge/api/`) keep working until at least 0.7.0.
+- Issues on the Board go through Argus also when Codex is not connected, unless Codex's settings name another
+  address. They start also in a project whose own `.codex/config.toml` starts Argus's graph tools as a program:
+  Codex refused that.
+- Codex on the Board starts with the variables of your terminal, as in a chat: a company's gateway can take its
+  key from one of them. Argus also finds a Codex that only your shell knows, from fnm, mise, asdf or pnpm.
+- A project's Review page showed a file that was only taken out of git (`git rm --cached`) as changed instead of
+  deleted, and a new file in a folder whose name differs from git's only in upper and lower case as in a folder
+  of its own.
+- When a test run fails in a form that `argus wrap` cannot read, a long output is cut like other long ones, and
+  what looks like the reason of the failure stays in it. Before, a very long one was cut to the lines around
+  words such as "error" and to its end, and the reason could be missing. A failure that Argus cannot read beside
+  one that it can, such as a merge conflict after a type error, is shown too, also when the proxy and not `argus
+  wrap` shortens the output.
+- Before `argus wrap` runs a command, Argus asks your shell what your start files do with it. A program of the
+  project could run at that moment, outside of Codex's sandbox, when `$PATH` led to its folder through a link or
+  `..`. Argus now takes the project's folders off `$PATH` for this question, however they are written there.
+- In a question of the app, such as "Delete this issue?", Return presses the button that has the focus, at first
+  Cancel. It said yes also when Cancel had it. In "Post to GitHub", Return closed the window as if the review
+  had been posted, but nothing was posted.
+- What you write in a context of the Board stays until it is saved, you cancel it or you quit the app. It was
+  gone when the engine could not save it, or when the dialog was closed.
+- "Show the changes" of an issue on the Board opens the worktree of that issue. It opened the first one with
+  changes, which could be another.
+- **Newer versions of Codex.** Argus was compared with the public source of Codex 0.180.0; it was run with
+  0.160.0. With the newer ones: a sign-in with an API key is seen; issues on the Board do not ask, as nobody is
+  there to answer; a list of model providers that your company allows is respected, and when Argus is not in it,
+  Argus says that Codex's requests do not go through Argus; what the Codex app or an editor adds to a message by
+  itself is no longer cut as if a tool had said it; when Argus asks your shell (see above), no program of the
+  project runs, also when a command starts in another folder than the chat; `argus wrap` leaves alone what runs
+  on another computer; side chats (`/side`) are not among the sessions of a project; and an issue that failed
+  says why, not what Codex warned of. These versions let a model answer Codex's questions by default when they
+  talk to OpenAI directly. Behind Argus they ask you, and `argus codex connect` says so when it connects Codex.
+- A link in an answer opens only web pages. One that names a file shows it in the Finder and never opens it,
+  because opening a script could run it. What you read stays in its place while an answer grows.
+- `scripts/install-macos.sh --uninstall --purge` keeps `~/.argus/worktrees` while work in it is not committed,
+  and says so. It deleted that work before.
+
+**What is different after the update.** Three things now send something new or change when Codex summarizes: the
+limit of 150,000 tokens, the map (half of the compactions) and the line about thinking (half of the new
+conversations). The limit is in Settings ("Leave it to Codex"), the other two are under Savings > Tests ("Off").
+While a project's Review page is shown, `gh`, where you have it, asks GitHub for the branch's pull request. A
+picture you paste into a chat is kept in `~/Library/Caches/io.github.f8fvwgzc.argus`; when you paste another
+one, those older than 30 days are deleted. The keys in the app moved by one: Chat is ⌘2, Projects ⌘3, Live ⌘4,
+Board ⌘5, Code review ⌘6.
+
+**What nobody has measured yet:** what the limit, the two new rules and the new order of search results save in
+live work, and whether Codex works as well with them. Worked out on 62 past Codex sessions of one Mac, all rules
+together would have taken out 12% of what commands and tools gave Codex, about half of it by what is new here.
+That is not 12% of the cost: most of the cost is history that is sent again.
+
 ## v0.4.1 (2026-12-24)
 
 Argus takes the place of an older install, one of lge too, and keeps its port and its start at login.

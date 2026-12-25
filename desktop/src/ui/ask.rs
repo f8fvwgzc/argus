@@ -238,6 +238,7 @@ impl AskView {
         let state = self.state.read(cx);
         let place = &state.place;
         let here = match place.section {
+            Section::Chat => place.chat_project.as_ref(),
             Section::Projects => place.project.as_ref(),
             Section::Board => state.board_project(),
             Section::Reviews => place.review_project.as_ref(),
@@ -1062,7 +1063,7 @@ fn source(answer: &Answer) -> String {
 }
 
 /// `text` with at most `most` characters, the last one a "…" when it was cut.
-fn cut(text: &str, most: usize) -> String {
+pub fn cut(text: &str, most: usize) -> String {
     if text.chars().count() <= most {
         return text.to_string();
     }
