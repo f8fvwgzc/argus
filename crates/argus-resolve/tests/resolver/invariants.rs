@@ -15,6 +15,20 @@ fn empty_input_gives_empty_output() {
     assert_eq!((res.stats.calls_external, res.stats.imports_external), (0, 0));
 }
 
+/// The calls are read from a database while they are resolved. Without all of them
+/// there is no graph.
+#[test]
+fn an_error_while_the_calls_are_read_is_handed_on() {
+    let (_, repo) = scenarios::all().remove(0);
+    for (threads, read) in [(1, 1), (3, 10_000)] {
+        let stopped = argus_resolve::resolve_with(&repo.input, threads, |take| {
+            repo.input.calls.iter().cycle().take(read).cloned().for_each(take);
+            Err("the database is gone")
+        });
+        assert_eq!(stopped.map(|_| ()), Err("the database is gone"));
+    }
+}
+
 #[test]
 fn the_same_input_in_any_order_gives_the_same_output() {
     for (name, repo) in scenarios::all() {
@@ -305,8 +319,8 @@ fn untidy_input_is_resolved_without_guessing() {
 #[test]
 fn a_node_described_twice_is_described_the_same_way_in_any_order() {
     let mut r = Repo::new();
-    r.file("b/routes.py", "b");
-    r.file("a/routes.py", "a");
+    r.file("b/routes.py", "shop");
+    r.file("a/routes.py", "shop");
     let b = r.function("b/routes.py", "show");
     let a = r.function("a/routes.py", "show");
     r.fact(&b, fact::API_EXPOSE, "/items/{id}", "GET", 3, true);
@@ -316,10 +330,8 @@ fn a_node_described_twice_is_described_the_same_way_in_any_order() {
     r.fact(&b, fact::QUEUE_PUBLISH, "items", "exchange", 7, true);
     r.fact(&a, fact::QUEUE_CONSUME, "items", "queue", 7, true);
     let res = run(&r);
-    assert_eq!(
-        node(&res, NodeLabel::ApiEndpoint, &endpoint_id("GET", "/items/{}")).service,
-        "a"
-    );
+    let endpoint = node(&res, NodeLabel::ApiEndpoint, &endpoint_id("GET", "/items/{}"));
+    assert_eq!(endpoint.file_path, "a/routes.py");
     assert_eq!(node(&res, NodeLabel::DbTable, &table_id("items")).name, "items");
     assert_eq!(node(&res, NodeLabel::Queue, &queue_id("items")).kind, "queue");
     assert_eq!(res.nodes.len(), 3);

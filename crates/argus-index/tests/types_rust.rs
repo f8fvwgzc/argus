@@ -2,7 +2,8 @@
 
 mod types;
 
-use types::{fields, receivers, returns};
+use argus_core::fact;
+use types::{facts, fields, receivers, returns};
 
 const NOTHING: [&str; 0] = [];
 
@@ -539,7 +540,15 @@ async fn f(State(shop): State<Arc<Shop>>, State(other): Wrapped<Shop>) {
     SHOP.open();
 }
 "#;
-    assert_eq!(receivers("src/a.rs", src), ["f:6 shop = Shop", "f:8 SHOP = Shop"]);
+    // What is in a wrapper of one's own is what `State` of the library says, which is not read.
+    assert_eq!(
+        receivers("src/a.rs", src),
+        [
+            "f:6 shop = Shop",
+            "f:7 other = ((axum::extract::State) _).0",
+            "f:8 SHOP = Shop"
+        ]
+    );
 }
 
 #[test]
@@ -603,11 +612,124 @@ impl Api {
         receivers("src/a.rs", src),
         [
             "send:9 headers = http::HeaderMap",
+            "send:10 path = std::path::Path",
             "send:13 Client = reqwest::Client",
             "send:14 own = reqwest::Client"
         ]
     );
-    assert_eq!(fields("src/a.rs", src), ["Api:6 client = reqwest::Client"]);
+    assert_eq!(
+        fields("src/a.rs", src),
+        ["Api:6 client = reqwest::Client", "Api:6 started = std::time::Instant"]
+    );
+}
+
+#[test]
+fn what_a_use_in_a_function_brings_in_is_told_with_the_calls_there() {
+    let src = r#"
+use crate::store::load;
+
+fn f() {
+    use crate::store::{self, files, open as start, OrderId};
+    start();
+    files::save();
+    store::files::save();
+    assert!(start() == files::save());
+    let id = OrderId(7);
+    load();
+    Store::open();
+    {
+        use crate::old::*;
+        read();
+        old::read();
+        fn inner() {}
+        inner();
+    }
+    read();
+}
+
+fn g() {
+    use crate::{old::*, store::*};
+    use shop::Kind::*;
+    read();
+}
+"#;
+    assert_eq!(
+        facts("src/a.rs", src, fact::BOUND),
+        [
+            "f:6 start = import from crate::store::open",
+            "f:7 files = import from crate::store::files",
+            "f:8 store = import from crate::store",
+            "f:9 files = import from crate::store::files",
+            "f:9 start = import from crate::store::open",
+            "f:10 OrderId = import from crate::store::OrderId",
+            "f:15 read = import from crate::old::*",
+            // Of two modules it is not said which one has it.
+            "g:26 read = import",
+        ]
+    );
+}
+
+#[test]
+fn the_type_that_a_chain_of_calls_starts_with_is_told_with_each_line() {
+    let src = r#"
+use crate::store::{OrderId, Step, Store};
+use std::process::Command;
+
+fn f() {
+    Store::open()
+        .load()
+        .unwrap()
+        .save();
+    Step::First.show();
+    OrderId(7).show(); Store { all: 1 }.show();
+    assert!(Step::First.show());
+    assert_eq!(1, Store::open()?
+        .load());
+    Command::new("ls")
+        .spawn();
+    Own::First.show();
+}
+"#;
+    assert_eq!(
+        receivers("src/a.rs", src),
+        [
+            "f:6 Store = crate::store::Store",
+            "f:7 Store = crate::store::Store",
+            "f:8 Store = crate::store::Store",
+            "f:9 Store = crate::store::Store",
+            "f:10 Step = crate::store::Step",
+            "f:11 OrderId = crate::store::OrderId",
+            "f:11 Store = crate::store::Store",
+            "f:12 Step = crate::store::Step",
+            "f:13 Store = crate::store::Store",
+            "f:14 Store = crate::store::Store",
+            // One of a library is told only for its own function.
+            "f:15 Command = std::process::Command",
+        ]
+    );
+}
+
+#[test]
+fn a_module_in_front_of_a_call_is_told_from_a_variable() {
+    let src = "fn f(store: Store) {\n    store::open(); store.open(); ::core::open(); ::core::total::open(); core::total::open();\n    self::open(); Store::open(); shop::Store::open(); r#move::open(); Order { id:store::open() };\n}\n";
+    let parsed = types::parse("src/a.rs", src);
+    let calls = parsed.calls.iter().filter(|c| c.name == "open");
+    let receivers: Vec<&str> = calls.map(|c| c.receiver.as_str()).collect();
+    assert_eq!(
+        receivers,
+        [
+            "store::",
+            "store",
+            "::core::",
+            "::core::total",
+            "core::total",
+            "self::",
+            "Store",
+            "shop::Store",
+            "move::",
+            "store::",
+        ]
+    );
 }
 
 #[test]

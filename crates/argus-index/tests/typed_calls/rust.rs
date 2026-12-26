@@ -92,7 +92,7 @@ fn the_type_says_which_one_is_called() {
     );
     assert_eq!(
         rust("let opened = open_store(\"x\"); opened.load_all();"),
-        ["inferred store.open_store", "static Store.load_all"]
+        ["static Store.load_all", "static store.open_store"]
     );
 }
 
@@ -101,11 +101,7 @@ fn what_is_around_a_value_is_taken_off_one_by_one() {
     let files = ["static Files.load_all"];
     assert_eq!(rust("store.locked.lock().unwrap().load_all();"), files);
     assert_eq!(rust("store.maybe.as_ref().unwrap().load_all();"), files);
-    // What a pattern takes out is not followed.
-    assert_eq!(
-        rust("if let Some(f) = &store.maybe { f.load_all(); }"),
-        ["unresolved unresolved:load_all"]
-    );
+    assert_eq!(rust("if let Some(f) = &store.maybe { f.load_all(); }"), files);
     let found = ["static Files.load_all", "static Store.find"];
     assert_eq!(rust("store.find()?.unwrap().load_all();"), found);
     // One of the two is still around it.
@@ -116,6 +112,33 @@ fn what_is_around_a_value_is_taken_off_one_by_one() {
     // A lock, and an `Option`, have no `load_all`.
     assert_eq!(rust("store.locked.load_all();"), [""; 0]);
     assert_eq!(rust("store.maybe.load_all();"), [""; 0]);
+}
+
+#[test]
+fn a_variable_can_hold_a_field_of_a_type_of_another_file() {
+    let files = ["static Files.load_all"];
+    assert_eq!(rust("let files = &store.files; files.load_all();"), files);
+    assert_eq!(
+        rust("let locked = &store.locked; locked.lock().unwrap().load_all();"),
+        files
+    );
+    assert_eq!(rust("let Store { files, .. } = store; files.load_all();"), files);
+    assert_eq!(
+        rust("let files = &store.nothing; files.load_all();"),
+        ["unresolved unresolved:load_all"]
+    );
+    let whole = "pub fn run(store: &core::store::Store) {\n    let files = &store.files;\n    files.load_all();\n}\n";
+    let cargo = (
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\n[dependencies]\ncore = { path = \"../core\" }\n",
+    );
+    let core = ("core/Cargo.toml", "[package]\nname = \"core\"\n");
+    let lib = ("core/src/lib.rs", "pub mod store;\npub mod cache;\n");
+    let found = calls(
+        &[cargo, core, lib, STORE, CACHE, OLD, ("app/src/main.rs", whole)],
+        "main.run",
+    );
+    assert_eq!(found, files);
 }
 
 #[test]

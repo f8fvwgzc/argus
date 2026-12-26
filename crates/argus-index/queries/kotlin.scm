@@ -4,6 +4,7 @@
 (class_declaration (modifiers (class_modifier "enum")) name: (identifier) @name) @definition.enum
 (class_declaration name: (identifier) @name) @definition.class
 (object_declaration name: (identifier) @name) @definition.class
+(type_alias type: (identifier) @name) @definition.type
 (function_declaration name: (identifier) @name) @definition.function
 ; A property with a custom getter is code that runs: `val doubled get() = total() * 2`.
 (property_declaration (variable_declaration (identifier) @name) (getter (function_body))) @definition.method

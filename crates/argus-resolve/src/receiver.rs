@@ -13,6 +13,8 @@ const KEPT: usize = 80;
 pub(crate) struct Step<'t> {
     pub name: &'t str,
     pub is_call: bool,
+    /// What stands between the parentheses of a call.
+    pub given: &'t str,
     /// The value is taken out of what is around it: `open(path)?`.
     pub is_taken_out: bool,
     /// The text up to and with the name: `crate::store` at `store`.
@@ -27,8 +29,9 @@ pub(crate) struct Written<'t> {
     pub steps: Vec<Step<'t>>,
 }
 
+/// With the `#` of a private field of JavaScript: `this.#store`.
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '$' | '@')
+    c.is_alphanumeric() || matches!(c, '_' | '$' | '@' | '#')
 }
 
 /// Where the bracket that opens `text` is closed, without the brackets in texts.
@@ -167,6 +170,7 @@ impl<'t> Written<'t> {
             let mut step = Step {
                 name: &rest[..len],
                 is_call: false,
+                given: "",
                 is_taken_out: false,
                 path: &text[..at + len],
             };
@@ -186,8 +190,10 @@ impl<'t> Written<'t> {
                 break;
             }
             if text[at..].starts_with('(') {
-                at += closing(&text[at..])? + 1;
+                let close = at + closing(&text[at..])?;
+                step.given = text[at + 1..close].trim();
                 step.is_call = true;
+                at = close + 1;
             }
             let signs = text[at..].len() - text[at..].trim_start_matches(['?', '!']).len();
             step.is_taken_out = signs > 0;
@@ -273,6 +279,13 @@ mod tests {
         }
         let long = format!("store.find({})", "x".repeat(KEPT));
         assert_eq!(steps(&long), None, "its end may be cut off");
+    }
+
+    #[test]
+    fn a_call_keeps_what_it_is_given() {
+        let found = Written::of("useCart(.cart.items).open( a, b(c) )").expect("a chain");
+        let given: Vec<&str> = found.steps.iter().map(|s| s.given).collect();
+        assert_eq!(given, [".cart.items", "a, b(c)"]);
     }
 
     #[test]

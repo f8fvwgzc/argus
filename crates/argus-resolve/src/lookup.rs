@@ -8,10 +8,13 @@
 
 use crate::edges::Prov;
 use crate::go::Packages;
-use crate::imports::{Imports, Slot};
+use crate::imports::{is_written_import, Imports, Slot};
+use crate::kept::Kept;
+use crate::python_fixtures::Fixtures;
+use crate::python_tasks::Tasks;
 use crate::symbols::{one, Index, Lang, Want};
 use crate::types::{Meant, Types};
-use argus_core::{bound, fact, kind, lang, method, FactSite, SymbolRec};
+use argus_core::{bound, fact, kind, lang, method, store, FactSite, SymbolRec};
 use std::collections::HashMap;
 
 pub(crate) enum Found<'a> {
@@ -49,29 +52,49 @@ impl<'u> At<'u> {
 /// of the file ([`fact::BOUND`]). It says nothing about a name that means the one
 /// symbol of the file called like it, or a name the file does not bind.
 pub(crate) struct Meanings<'a> {
-    by_use: HashMap<(&'a str, &'a str, i64), &'a str>,
+    /// (user, name, line) -> the meaning, and the path of Rust that goes with it.
+    by_use: HashMap<(&'a str, &'a str, i64), (&'a str, &'a str)>,
 }
 
 impl<'a> Meanings<'a> {
     pub fn new(facts: &'a [FactSite]) -> Self {
         let mut by_use = HashMap::new();
         for f in facts.iter().filter(|f| f.kind == fact::BOUND) {
+            let said = (f.detail.as_str(), f.target.as_str());
             by_use
                 .entry((f.symbol_id.as_str(), f.key.as_str(), f.line))
                 // One line can use a name in two ways: `load(); all.map(load => load())`.
                 .and_modify(|seen| {
-                    if *seen != f.detail {
-                        *seen = bound::SEVERAL;
+                    if *seen != said {
+                        *seen = (bound::SEVERAL, "");
                     }
                 })
-                .or_insert(f.detail.as_str());
+                .or_insert(said);
         }
         Meanings { by_use }
     }
 
+    fn said(&self, at: At, name: &str) -> (&'a str, &'a str) {
+        self.by_use.get(&(at.user, name, at.line)).copied().unwrap_or_default()
+    }
+
     /// One of [`bound`], the id of a symbol, or "" when nothing was said.
     pub fn of(&self, at: At, name: &str) -> &'a str {
-        self.by_use.get(&(at.user, name, at.line)).copied().unwrap_or("")
+        self.said(at, name).0
+    }
+
+    /// True for a name that can be no function of the code: the markup of a component gives it
+    /// a value, or it is a function that the language hands over.
+    pub fn is_no_symbol(&self, at: At, name: &str) -> bool {
+        matches!(
+            self.said(at, name),
+            (bound::VALUE, bound::IN_MARKUP | bound::OF_PROMISE)
+        )
+    }
+
+    /// The path that a `use` of Rust in the function itself gives a name; "" for none.
+    pub fn path(&self, at: At, name: &str) -> &'a str {
+        self.said(at, name).1
     }
 }
 
@@ -84,20 +107,48 @@ pub(crate) struct Resolver<'r, 'a> {
     pub meanings: &'r Meanings<'a>,
     pub types: &'r Types<'r, 'a>,
     pub packages: &'r Packages<'a>,
+    pub tasks: &'r Tasks<'a>,
+    pub fixtures: &'r Fixtures<'a>,
+    pub kept: &'r Kept<'a>,
 }
 
 impl<'a> Resolver<'_, 'a> {
     /// `self.name` or `this.name` inside `owner`: the member of the class that
-    /// directly encloses `owner`. Outside a class `self` is an ordinary variable,
-    /// so nothing is found and the caller falls back to a name match.
+    /// directly encloses `owner`, or of the store of Pinia, which calls its actions and
+    /// getters on itself, or of the component of Vue that the file is. Elsewhere `self` is
+    /// an ordinary variable, so nothing is found and the caller falls back to a name match.
     pub fn own_member(&self, owner: &SymbolRec, name: &str, want: Want) -> Option<&'a SymbolRec> {
         if self.ix.lang(&owner.file_path) != Lang::Other {
-            let (class, _) = owner.qualified_name.rsplit_once('.')?;
-            self.ix.member(&owner.file_path, class, Want::Class)?;
-            return self.ix.member(&owner.file_path, &format!("{class}.{name}"), want);
+            let (file, (around, _)) = (&owner.file_path, owner.qualified_name.rsplit_once('.')?);
+            let is_class = self.ix.member(file, around, Want::Class).is_some();
+            let around = match is_class || self.is_of_pinia(file, around) {
+                true => around,
+                false => self.component_around(owner)?,
+            };
+            return self.ix.member(file, &format!("{around}.{name}"), want);
         }
         let scope = self.scope_of(owner, true)?;
         self.member_of(owner, &scope, name, want)
+    }
+
+    /// The component of a file of Vue that `owner` is, or is written in: the functions of
+    /// `methods` and the hooks stand directly in it, what `watch` runs further inside.
+    fn component_around<'u>(&self, owner: &'u SymbolRec) -> Option<&'u str> {
+        if self.ix.lang_name(&owner.file_path) != lang::VUE {
+            return None;
+        }
+        let further = |place: &&'u str| place.rsplit_once('.').map(|(around, _)| around);
+        let mut places = std::iter::successors(Some(owner.qualified_name.as_str()), further);
+        places.find(|place| {
+            let found = self.ix.member(&owner.file_path, place, Want::Function);
+            found.is_some_and(|s| self.ix.store(s) == Some(store::COMPONENT))
+        })
+    }
+
+    /// Whether what stands there in a file is a store of Pinia: `src.cart.useCart`.
+    fn is_of_pinia(&self, file: &str, place: &str) -> bool {
+        let found = self.ix.member(file, place, Want::Value);
+        found.is_some_and(|constant| self.ix.store(constant) == Some(store::PINIA))
     }
 
     /// A bare `name()` in a language with an implicit `this`: the member of the
@@ -247,23 +298,32 @@ impl<'a> Resolver<'_, 'a> {
     /// an import binds.
     pub fn bare(&self, at: At, name: &str, want: Want) -> Option<(&'a SymbolRec, Prov)> {
         let here = || self.ix.one_in_file(at.file, name, want);
-        let imported = || match self.imports.name(at.file, name)? {
-            Slot::One((target, original)) => self.imports.exported(self.ix, target, original, name, want),
-            Slot::Ambiguous => None,
+        let local = self.local(at, name);
+        let imported = || match self.imports.name(at.file, local) {
+            Some(Slot::One((target, original))) => {
+                let found = self.imports.exported(self.ix, target, original, name, want);
+                found
+                    .map(|(s, prov)| (s, prov.weaker(self.imports.prov(at.file, local))))
+                    .or_else(|| self.whole(at.file, name, want))
+            }
+            Some(Slot::Ambiguous) => None,
+            None => self
+                .whole(at.file, name, want)
+                .or_else(|| self.known(at.file, name, want)),
         };
         match self.meanings.of(at, name) {
             "" => match here() {
                 Some(s) => Some((s, Prov::SAME_FILE)),
-                None => imported().map(|s| (s, self.imports.prov(at.file, name))),
+                None => imported(),
             },
             bound::VALUE | bound::NONE => None,
-            bound::IMPORT => imported().map(|s| (s, self.imports.prov(at.file, name))),
+            bound::IMPORT => imported(),
             // `try: from fast import load`, `except ImportError: def load()`. With
             // only one of them in the repository that is the best guess; else there
             // are several candidates.
             bound::SEVERAL => {
                 let mut either = self.ix.in_file(at.file, name, want);
-                either.extend(imported());
+                either.extend(imported().map(|(s, _)| s));
                 one(either).map(|s| (s, Prov::INFERRED_BARE))
             }
             id => self
@@ -272,6 +332,36 @@ impl<'a> Resolver<'_, 'a> {
                 .filter(|s| want.admits(&s.kind))
                 .map(|s| (s, Prov::SAME_FILE)),
         }
+    }
+
+    /// What a name of a file is that stands for a module which is one thing: `open()` with
+    /// `const open = require("./open")` and `module.exports = open` there. Also a name under
+    /// which a file hands such a module on.
+    pub fn whole(&self, file: &str, name: &str, want: Want) -> Option<(&'a SymbolRec, Prov)> {
+        let Slot::One((from, prov)) = self.imports.module(file, name)? else {
+            return None;
+        };
+        let (found, way) = self.imports.whole(self.ix, from, want)?;
+        Some((found, prov.weaker(way)))
+    }
+
+    /// The name under which [`Imports`] has the import that binds `name` at this place:
+    /// another one where a file of Python imports the name in more than one way.
+    pub fn local<'n>(&self, at: At, name: &'n str) -> &'n str
+    where
+        'a: 'n,
+    {
+        let import = self.meanings.path(at, name);
+        match is_written_import(import) && self.imports.binds(at.file, import) {
+            true => import,
+            false => name,
+        }
+    }
+
+    /// What a file means with a name that needs no import there ([`crate::known_names`]).
+    fn known(&self, file: &str, name: &str, want: Want) -> Option<(&'a SymbolRec, Prov)> {
+        let found = self.imports.known(self.ix, file, name);
+        found.filter(|(s, _)| want.admits(&s.kind))
     }
 
     /// `receiver.name` used at `at`, where the receiver is an imported module
@@ -303,12 +393,13 @@ impl<'a> Resolver<'_, 'a> {
                     .map(|s| (s, Prov::IMPORTED));
             }
         }
-        if let Some(bound) = self.imports.module(file, receiver) {
-            let Slot::One(target) = bound else { return None };
-            return self
-                .imports
-                .exported(self.ix, target, name, name, in_module)
-                .map(|s| (s, self.imports.prov(file, receiver)));
+        if let Some(bound) = self.imports.module(file, self.local(at, receiver)) {
+            let Slot::One((target, of_module)) = bound else {
+                return None;
+            };
+            let found = self.imports.exported(self.ix, target, name, name, in_module);
+            let found = found.or_else(|| self.whole(target, name, in_module));
+            return found.map(|(s, prov)| (s, prov.weaker(of_module)));
         }
         if let Some(found) = self.in_go_package(at, receiver, name, in_module) {
             return Some(found);
@@ -321,14 +412,15 @@ impl<'a> Resolver<'_, 'a> {
                 .and_then(|c| c.strip_suffix(']'))
                 .unwrap_or(class_name);
         }
-        let class = match self.imports.name(file, class_name) {
+        let local = self.local(at, class_name);
+        let (class, of_class) = match self.imports.name(file, local) {
             Some(Slot::One((target, original))) => {
                 self.imports
                     .exported(self.ix, target, original, class_name, Want::Class)?
             }
             Some(Slot::Ambiguous) => return None,
             None if meant == bound::IMPORT => return None,
-            None => self.ix.one_in_file(file, class_name, Want::Class)?,
+            None => (self.ix.one_in_file(file, class_name, Want::Class)?, Prov::IMPORTED),
         };
         // What `Order()` makes in Python is what `__new__` gives, which can be another class.
         let made_by = format!("{}.__new__", class.qualified_name);
@@ -338,7 +430,7 @@ impl<'a> Resolver<'_, 'a> {
         let member = format!("{}.{}", class.qualified_name, name);
         self.ix
             .member(&class.file_path, &member, in_class)
-            .map(|s| (s, self.imports.prov(file, class_name)))
+            .map(|s| (s, of_class.weaker(self.imports.prov(file, local))))
     }
 
     /// Repository-wide match by name alone, for `receiver.name` as `user` writes
@@ -346,6 +438,9 @@ impl<'a> Resolver<'_, 'a> {
     /// confidence band of a lone candidate. No candidate is
     ///
     /// * a symbol the source says it does not mean ([`crate::reach`]);
+    /// * a function that the code of `user` cannot call by its name, when that is so for
+    ///   all of them ([`crate::kept`]);
+    /// * a fixture of pytest, which nobody calls ([`crate::python_fixtures`]);
     /// * a symbol of a language that cannot call into `file`'s language by name
     ///   (a Go function for a Ruby call, a JavaScript one for a Python call);
     /// * a test, unless `user` is one too. Production code does not call into
@@ -353,6 +448,15 @@ impl<'a> Resolver<'_, 'a> {
     ///   thing is the usual lone candidate when the real thing is a library.
     /// * a symbol of `file` itself, when the scopes around a bare name do not
     ///   reach it or bind the name to what an import brings in;
+    /// * for a name that a file of Python imports, a symbol that does not stand at the top
+    ///   of its file, because nobody can import it by its name, and any at all when it is a
+    ///   module (`import orders`);
+    /// * for a global of TypeScript or JavaScript, a symbol of a module or one that is
+    ///   nested in another ([`crate::reach`]);
+    /// * any at all for a name that a tool adds to a file of Vue: most of them are of a
+    ///   library, and where the others stand is known ([`crate::known_names`]);
+    /// * a function that stands alone, when they all are and the receiver is something
+    ///   that a class holds (`Order.objects.create()`);
     /// * in Go, a symbol of another package than the one in front of the name; a
     ///   bare name is one of the own package, or of one that is imported with a dot.
     pub fn anywhere(
@@ -365,26 +469,48 @@ impl<'a> Resolver<'_, 'a> {
     ) -> Found<'a> {
         let file = at.file;
         let elsewhere = receiver.is_empty() && matches!(self.meanings.of(at, name), bound::IMPORT | bound::NONE);
-        if self.leaves_repository(at, receiver, name) {
+        let is_added = || receiver.is_empty() && self.imports.is_added(file, name);
+        if self.leaves_repository(at, receiver, name) || (lang::is_component(self.ix.lang_name(file)) && is_added()) {
+            return Found::External;
+        }
+        let is_python = self.ix.lang(file) == Lang::Python;
+        // What is called, or is the base of a class, is no module.
+        let is_module = || {
+            self.imports
+                .is_python_module(file, self.local(at, name), want != Want::Any)
+        };
+        if is_python && receiver.is_empty() && is_module() {
             return Found::External;
         }
         let from = self.ix.family(file);
         let go = self.ix.lang_name(file) == lang::GO;
+        let is_imported = || elsewhere || (receiver.is_empty() && self.imports.binds(file, name));
+        let from_a_top = is_python && is_imported();
+        let is_global = receiver.is_empty() && self.imports.is_global(file, name);
         let reachable = |s: &&'a SymbolRec| {
             let to = self.ix.family(&s.file_path);
             (from.is_empty() || to.is_empty() || from == to)
                 && (user.is_test || !s.is_test)
+                && !self.fixtures.is_one(s)
                 && !(elsewhere && s.file_path == file)
+                && (!from_a_top || self.ix.is_at_top(s))
+                && (!is_global || self.can_be_global(s))
                 && (!go
                     || match receiver {
                         "" => self.packages.reaches(file, &s.file_path),
                         _ => self.go_package_reaches(at, receiver, &s.file_path),
                     })
         };
-        let mut found = self.ix.named_iter(name, want).filter(reachable);
+        let candidates = || self.ix.named_iter(name, want).filter(reachable);
+        if self.is_in_class(at, receiver) && candidates().all(|s| self.stands_alone(s)) {
+            return Found::External;
+        }
+        let mut found = candidates();
         match (found.next(), found.next()) {
             (None, _) => Found::External,
             (Some(only), None) if self.cannot_be(file, receiver, only) => Found::External,
+            _ if self.are_out_of_reach(user, at, receiver, candidates()) => Found::External,
+            _ if self.is_of_library_trait(user, file, receiver, name) => Found::External,
             (Some(only), None) => Found::Symbol(only, single),
             _ => Found::Ambiguous,
         }

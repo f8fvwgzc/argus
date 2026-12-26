@@ -275,6 +275,7 @@ impl BranchesView {
                     let elsewhere = graph.map(|g| &g.elsewhere);
                     let refs_cell = ref_pills(ix, &pills, elsewhere, lane_color, p);
                     let session = commit.session.clone().filter(|s| !s.is_empty());
+                    let made = made_in(commit.session_method.as_deref());
                     let agent = commit.agent.clone().filter(|a| !a.is_empty());
                     let merge = commit.parents.len() > 1;
                     let message = h_flex()
@@ -288,9 +289,7 @@ impl BranchesView {
                                         .id(("commit-agent", ix))
                                         .flex_none()
                                         .cursor_pointer()
-                                        .tooltip(|window, cx| {
-                                            Tooltip::new("Made in a Codex session: open it").build(window, cx)
-                                        })
+                                        .tooltip(move |window, cx| Tooltip::new(made).build(window, cx))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.open_session(session.clone(), cx)
@@ -419,6 +418,14 @@ impl BranchesView {
                 )
             })
             .into_any_element()
+    }
+}
+
+/// What the chip of a commit says, by how its session was found.
+fn made_in(method: Option<&str>) -> &'static str {
+    match method {
+        Some("inferred") => "Perhaps made in a Codex session, the only one at work there at that time: open it",
+        _ => "Made in a Codex session: open it",
     }
 }
 
@@ -687,6 +694,12 @@ impl Render for BranchesView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_that_was_not_seen_to_commit_is_told_as_a_guess() {
+        assert!(made_in(Some("static")).starts_with("Made in"));
+        assert!(made_in(Some("inferred")).starts_with("Perhaps made in"));
+    }
 
     #[test]
     fn the_message_keeps_room_at_every_width() {

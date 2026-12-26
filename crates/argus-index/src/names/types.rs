@@ -12,6 +12,7 @@ use super::rust::is_of_library;
 use super::{Ask, Part, Scopes, This, Use};
 use crate::facts::fact_site;
 use argus_core::{fact, FactSite};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -22,12 +23,20 @@ pub(super) enum Source<'t> {
     Written(Node<'t>),
     /// `store = Store()`
     Value(Node<'t>),
+    /// `const api: Api = { ... }`: the object literal, and the type that is written for it.
+    Literal(Node<'t>, Node<'t>),
     /// `for store in stores`
     Each(Node<'t>),
     /// `with open_store() as store`
     Entered(Node<'t>),
     /// `self`, in a method of the class written at the node with this id.
     Itself(usize),
+    /// The function that gives the state of the store which the function at the node with
+    /// this id makes: `get` in `create((set, get) => ({}))`.
+    State(usize),
+    /// A parameter of a test, by the node of its name: pytest looks for the fixture that is
+    /// called so.
+    Fixture(Node<'t>),
     /// `let store;`
     Nothing,
     Unknown,
@@ -63,8 +72,8 @@ pub(super) enum Type<'s> {
     /// What the function or method of this name returns, which is not in the file:
     /// `open_store`, `Store.open`, `Shop.store.open`.
     Returned(String),
-    /// A field of a class that is not in the file. No fact can say this, but what a
-    /// method of it returns.
+    /// A field of a class that is not in the file (`Shop.store`), or of what a function gives
+    /// (`useApi().client`). `useCart(.items)` for the part of it that a hook is asked for.
     Member(String),
     /// `Promise<Store>`, `list[Store]`: the name of what is around it, and the type in it.
     In(&'s str, Box<Type<'s>>),
@@ -84,6 +93,16 @@ pub(super) enum Type<'s> {
     OneOf(Vec<Type<'s>>),
     /// `(Store, Cache)`, whose fields are `0` and `1`.
     Tuple(Vec<Type<'s>>),
+    /// The object literal written at this node, which a constant of the module holds or a
+    /// function of it hands back: its place there (`api`, `api.orders` for the one in that,
+    /// and `useCart()`), and the type that is written for it.
+    Object(usize, String, Box<Type<'s>>),
+    /// What stands at this place in the module: `load` in `{ load }`, and `useCart.add` for
+    /// a function in another. The node is that of its definition.
+    Same(usize, String),
+    /// What a hook gives that is asked for an object, `useCart((s) => ({ clear: s.clear }))`:
+    /// the parts of a store that this names, and what a hook gives that is none.
+    Picked(Vec<(&'s str, Type<'s>)>, Box<Type<'s>>),
 }
 
 impl<'s> Type<'s> {
@@ -95,12 +114,18 @@ impl<'s> Type<'s> {
         Type::Result(Box::new(self), method)
     }
 
-    /// As a fact has it: `Store`, or `open_store()`.
+    /// As a fact has it: `Store`, or `open_store()`; `{api}` for an object literal, with
+    /// the type behind it that is written for it, and `=load` ([`fact::FIELD`]).
     fn text(&self) -> Option<String> {
         match self {
             Type::Own(_, name) => Some(name.to_string()),
             Type::Named(name) => Some(name.clone()),
             Type::Returned(name) => Some(format!("{name}()")),
+            Type::Member(place) if place.contains('(') => Some(place.clone()),
+            Type::Member(place) => of_type(place),
+            Type::Object(_, place, of) => Some(format!("{{{place}}}{}", of.text().unwrap_or_default())),
+            Type::Same(_, place) => Some(format!("={place}")),
+            Type::Picked(_, of) => of.text(),
             _ => None,
         }
         .filter(|text| !text.is_empty() && text.len() < MAX_TEXT)
@@ -118,6 +143,37 @@ impl<'s> Type<'s> {
         }
     }
 }
+
+/// What a fact says for a field of a type: `((Shop) _).store` for `Shop.store`, which alone
+/// would be the name of a type.
+fn of_type(place: &str) -> Option<String> {
+    // `models.Shop.store`, `crate::shop::Shop.store`
+    let is_type = |part: &str| {
+        part.rsplit("::")
+            .next()
+            .is_some_and(|name| name.starts_with(char::is_uppercase))
+    };
+    let mut end = 0;
+    for part in place.split('.') {
+        end += part.len();
+        if is_type(part) {
+            return place[end..]
+                .starts_with('.')
+                .then(|| format!("{CAST}{}{BEHIND_CAST}{}", &place[..end], &place[end..]));
+        }
+        end += 1;
+    }
+    None
+}
+
+/// What the fixture of this name gives: `@order()`.
+pub(super) fn of_fixture<'s>(name: &str) -> Type<'s> {
+    Type::Returned(format!("@{name}"))
+}
+
+/// What stands around the type in `((Shop) _).store`.
+const CAST: &str = "((";
+const BEHIND_CAST: &str = ") _)";
 
 /// The calls of functions by their nodes.
 fn calls<'s>(nodes: &[usize]) -> Vec<Type<'s>> {
@@ -189,12 +245,23 @@ pub(super) fn holds_others(name: &str) -> bool {
 /// A variable that is set in more places than this is not followed.
 const MOST_EVENTS: usize = 64;
 
+/// The method of an object that a call of it runs in Python: `scorer(text)`.
+pub(super) const CALLED: &str = "__call__";
+
 /// Types inside of types that are followed, and steps taken to say what one type is.
 const MAX_INSIDE: usize = 40;
 const MAX_STEPS: usize = 400;
 
+/// Names of other types that are followed to say what one type is. Types can be made of
+/// each other, and then each name leads to several more, again and again.
+const MAX_FOLLOWED: usize = 200;
+
 /// The resolver reads no longer names.
 const MAX_TEXT: usize = 80;
+
+/// Stands around a number behind the name of a type: that of the import which binds the
+/// name there ([`Scopes::marked`]).
+const MARK: char = '\u{1}';
 
 /// The type that a node says, for code in the first scopes.
 type ReadType = for<'s, 't> fn(&mut Scopes<'s, 't>, Node<'t>, usize) -> Type<'s>;
@@ -220,6 +287,16 @@ struct Returns<'s> {
     itself: bool,
     /// It is called in a `with`, which takes the value out of an iterator.
     is_context: bool,
+}
+
+/// What the `return`s of a function give.
+#[derive(Default)]
+pub(super) struct Given<'s> {
+    pub types: Vec<Type<'s>>,
+    /// Another value than the object that the function is called on.
+    pub is_other: bool,
+    /// It gives one value after the other, and these are not those of its `return`s.
+    pub is_generator: bool,
 }
 
 /// What one scope binds, and where each name gets its type.
@@ -281,16 +358,59 @@ pub(super) struct Types<'s> {
     joint: &'static str,
     /// The compiler makes sure that a variable keeps the type it is declared with.
     pub checked: bool,
+    /// The functions of the file called `test...` are tests, and get what fixtures give.
+    pub is_of_tests: bool,
+    /// The call of an object runs its method `__call__`, as in Python.
+    pub calls_objects: bool,
     /// Byte offsets of the first names of receivers.
     asked: HashSet<usize>,
     found: HashMap<usize, (Type<'s>, Vec<&'s str>)>,
     numbers: HashMap<(usize, &'s str), usize>,
     variables: Vec<Variable<'s>>,
     classes: HashMap<usize, Class<'s>>,
+    /// The node of the module. What other files can import from it is noted like the
+    /// fields of a class.
+    pub module: usize,
+    /// The names of the constants of the module.
+    pub constants: HashSet<&'s str>,
+    /// The names that `module.exports = { store: save }` gives to something of the file.
+    pub parts: Vec<&'s str>,
+    /// The functions that stand in the module itself: the name of each by its node.
+    pub functions: HashMap<usize, &'s str>,
+    /// The one of them whose body is being read, or "" in any other function.
+    pub maker: &'s str,
+    /// The stores that the module makes with a library, by the nodes of their names.
+    pub stores: HashSet<usize>,
+    /// The functions of a store that are symbols: `useCart.add`, by their nodes.
+    pub members: HashMap<usize, String>,
+    /// The functions that make a store and are given one for its state ([`Source::State`]):
+    /// the name of the store by the node of each.
+    pub states: HashMap<usize, &'s str>,
+    /// The object literals that constants of the module hold or that its functions hand
+    /// back, as [`Type::Object`], by their nodes. What is in one is noted like that too.
+    objects: HashMap<usize, Type<'s>>,
+    /// What is put in one of them later, as `api.load`, and `api.*` for `api[name] = ...`.
+    replaced: HashSet<String>,
     returns: Vec<Returns<'s>>,
+    /// The imports that a type is marked with, and the number of each.
+    imports: HashMap<String, usize>,
+    /// The functions for which no type is written, by their nodes.
+    pub unwritten: HashSet<usize>,
+    /// The functions around the place, the innermost last. `None` for one that gives
+    /// something else than what stands behind its `return`s.
+    giving: Vec<Option<Given<'s>>>,
+    /// Byte offsets of names that are called or handed on, and the length of what is:
+    /// `cart.clear` of `onClick={cart.clear}`.
+    called: HashMap<usize, usize>,
+    /// What a variable is that is called there, and the node of its name.
+    held: HashMap<usize, (Type<'s>, Option<usize>)>,
+    /// Definitions and variables that code of the file assigns to later, by their nodes.
+    pub assigned: HashSet<usize>,
     /// The node of a class, the line, and the trait that is written for it.
     implemented: Vec<(usize, i64, Type<'s>)>,
     inside: usize,
+    /// Names that were followed since the type was asked for.
+    followed: usize,
 }
 
 impl<'s> Types<'s> {
@@ -303,6 +423,21 @@ impl<'s> Types<'s> {
             asked: receivers.map(|a| a.at).collect(),
             ..Types::default()
         }
+    }
+
+    /// The names that are called or handed on are followed too when they are variables.
+    pub fn follow_called(&mut self, asks: &[Ask]) {
+        let called = asks.iter().filter_map(|a| match &a.used {
+            Use::Called => Some((a.at, a.name.len())),
+            Use::Mentioned { said, .. } if is_handed_on(said) => Some((a.at, said.key.len())),
+            _ => None,
+        });
+        self.called = called.collect();
+    }
+
+    /// What gives the state of the store that the function at `maker` makes.
+    pub fn state_of(&self, maker: usize) -> Option<String> {
+        self.states.get(&maker).map(|store| format!("{store}.getState"))
     }
 
     /// For a language whose own types have methods that are followed.
@@ -371,6 +506,67 @@ impl<'s> Types<'s> {
         class.methods.entry(name).or_default().push(node);
     }
 
+    /// The object literal at `node` stands at `place` in the module. `of` is the type that
+    /// is written for it.
+    pub fn holds(&mut self, node: usize, place: String, of: Type<'s>) {
+        self.classes.entry(node).or_default();
+        self.objects.insert(node, Type::Object(node, place, Box::new(of)));
+    }
+
+    /// The object literal at `node`, when it has a place in the module.
+    pub fn held(&self, node: usize) -> Option<Type<'s>> {
+        self.objects.get(&node).cloned()
+    }
+
+    /// The body of a function begins. `is_plain` when it gives what its `return`s say.
+    pub fn begins(&mut self, is_plain: bool) {
+        self.giving.push(is_plain.then(Given::default));
+    }
+
+    /// Whether it is asked for what the innermost function gives.
+    pub fn is_giving(&self) -> bool {
+        matches!(self.giving.last(), Some(Some(_)))
+    }
+
+    /// What one `return` of the innermost function gives. `is_other` when that is not `this`.
+    pub fn gives(&mut self, of: Type<'s>, is_other: bool) {
+        if let Some(Some(given)) = self.giving.last_mut() {
+            given.is_other |= is_other;
+            given.types.push(of);
+        }
+    }
+
+    /// What one `yield` of the innermost function gives. Then its `return`s give nothing.
+    pub fn yields(&mut self, of: Type<'s>) {
+        if let Some(Some(given)) = self.giving.last_mut() {
+            if !given.is_generator {
+                given.types.clear();
+            }
+            (given.is_generator, given.is_other) = (true, true);
+            given.types.push(of);
+        }
+    }
+
+    /// The body ends: all that the function gives.
+    pub fn ends(&mut self) -> Option<Given<'s>> {
+        self.giving.pop().flatten()
+    }
+
+    /// Something is put at this place of an object that a constant holds.
+    pub fn replaces(&mut self, place: String) {
+        self.replaced.insert(place);
+    }
+
+    /// Whether something that the object literal at `node` says of itself is replaced later.
+    fn is_replaced(&self, node: usize, place: &str) -> bool {
+        let class = self.classes.get(&node);
+        let says = class.into_iter().flat_map(|c| c.methods.keys().chain(c.fields.keys()));
+        let mut places = says.map(|name| format!("{place}.{name}"));
+        self.replaced.contains(place)
+            || self.replaced.contains(&format!("{place}.*"))
+            || places.any(|place| self.replaced.contains(&place))
+    }
+
     /// The trait `of` is written for the class at `node`.
     pub fn implements(&mut self, node: usize, line: i64, of: Type<'s>) {
         self.implemented.push((node, line, of));
@@ -418,9 +614,21 @@ impl<'s> Types<'s> {
 
     fn settle_one(&self, t: &Type<'s>, settling: &mut Settling) -> Type<'s> {
         match t {
-            Type::Unknown | Type::Nothing | Type::Own(..) | Type::Named(_) | Type::Returned(_) | Type::Member(_) => {
-                t.clone()
-            }
+            // Another function can have taken its place.
+            Type::Same(node, _) if self.assigned.contains(node) => Type::Unknown,
+            Type::Unknown
+            | Type::Nothing
+            | Type::Own(..)
+            | Type::Named(_)
+            | Type::Returned(_)
+            | Type::Member(_)
+            | Type::Same(..)
+            | Type::Picked(..) => t.clone(),
+            // Not one in which something is replaced further down.
+            Type::Object(node, place, of) => match self.settle(of, settling) {
+                of if self.objects.contains_key(node) => Type::Object(*node, place.clone(), Box::new(of)),
+                of => of,
+            },
             Type::In(name, inner) => Type::In(name, Box::new(self.settle(inner, settling))),
             Type::Variable(number, only) => {
                 // `store = store or Store()` says of `store` what the rest says.
@@ -446,6 +654,18 @@ impl<'s> Types<'s> {
                 Type::Own(class, _) => match self.classes.get(&class).and_then(|c| c.fields.get(name)) {
                     Some(field) => self.of_field(field, settling),
                     None => Type::Unknown,
+                },
+                // What the literal does not say, the type does that is written for it.
+                Type::Object(node, _, of) => {
+                    let field = self.classes.get(&node).and_then(|c| c.fields.get(name));
+                    match field.map_or(Type::Unknown, |field| self.of_field(field, settling)) {
+                        Type::Unknown => self.settle(&of.field(name), settling),
+                        known => known,
+                    }
+                }
+                Type::Picked(parts, of) => match parts.into_iter().find(|(part, _)| part == name) {
+                    Some((_, part)) => part,
+                    None => self.settle(&of.field(name), settling),
                 },
                 Type::Named(class) => Type::Member(format!("{class}.{name}")),
                 Type::Returned(function) => Type::Member(format!("{function}().{name}")),
@@ -508,6 +728,14 @@ impl<'s> Types<'s> {
                 // A method of a base, which can be in another file.
                 None => Type::Returned(format!("{name}{}{method}", self.joint)),
             },
+            Type::Object(node, _, of) => {
+                let nodes = self.method_of(node, method);
+                match nodes.map_or(Type::Unknown, |nodes| self.one(&calls(nodes), settling)) {
+                    Type::Unknown => self.of_method(*of, method, settling),
+                    known => known,
+                }
+            }
+            Type::Picked(_, of) => self.of_method(*of, method, settling),
             Type::Named(of) => Type::Returned(format!("{of}{}{method}", self.joint)),
             Type::Member(of) => Type::Returned(format!("{of}.{method}")),
             Type::Returned(function) => Type::Returned(format!("{function}().{method}")),
@@ -559,6 +787,18 @@ impl<'s> Types<'s> {
     /// What all of it comes to.
     pub fn finish(mut self) -> FileTypes {
         let mut out = FileTypes::default();
+        let mut imports: Vec<_> = std::mem::take(&mut self.imports).into_iter().collect();
+        imports.sort_unstable_by_key(|(_, number)| *number);
+        out.imports = imports.into_iter().map(|(import, _)| import).collect();
+        if !self.replaced.is_empty() {
+            let mut objects = std::mem::take(&mut self.objects);
+            objects.retain(|node, of| matches!(of, Type::Object(_, place, _) if !self.is_replaced(*node, place)));
+            self.objects = objects;
+        }
+        // Only a written type holds for a function that is put in its place, too.
+        let (unwritten, assigned) = (&self.unwritten, &self.assigned);
+        self.returns
+            .retain(|r| !unwritten.contains(&r.node) || !assigned.contains(&r.node));
         // `Call` looks a function up by its node.
         self.returns.sort_by_key(|r| r.node);
         let mut known: HashMap<(usize, Option<usize>), Option<String>> = HashMap::new();
@@ -574,10 +814,32 @@ impl<'s> Types<'s> {
                 out.receivers.insert(*at, text);
             }
         }
+        for (at, (t, variable)) in &self.held {
+            if variable.is_some_and(|name| self.assigned.contains(&name)) {
+                continue;
+            }
+            match self.settle(t, &mut Settling::default()) {
+                // What a hook gives that is asked with `_` is not said by its name.
+                Type::Member(place) if place.len() < MAX_TEXT && !place.ends_with("(_)") => {
+                    out.called.insert(*at, place)
+                }
+                same @ Type::Same(..) => same.text().and_then(|text| out.called.insert(*at, text)),
+                of @ (Type::Own(..) | Type::Named(_) | Type::Returned(_)) if self.calls_objects => {
+                    let run = self.settle(&of.field(CALLED), &mut Settling::default());
+                    let place = run.text().filter(|place| place.len() < MAX_TEXT);
+                    place.and_then(|place| out.called.insert(*at, place))
+                }
+                _ => None,
+            };
+        }
         for (node, class) in &self.classes {
             for (name, field) in &class.fields {
                 if let Some(text) = self.of_field(field, &mut Settling::default()).text_of_field() {
-                    out.fields.push((*node, name.to_string(), field.line, text));
+                    let (owner, name) = match self.objects.get(node) {
+                        Some(Type::Object(_, place, _)) => (self.module, format!("{place}.{name}")),
+                        _ => (*node, name.to_string()),
+                    };
+                    out.fields.push((owner, name, field.line, text));
                 }
             }
         }
@@ -622,12 +884,40 @@ struct Settling {
 }
 
 impl<'s, 't> Scopes<'s, 't> {
+    /// The name of a type as a text of one: with a mark behind it where the file imports
+    /// what it starts with in more than one way, that says which import binds it here.
+    pub(super) fn marked(&mut self, name: &str, frames: usize) -> String {
+        let root = name.split('.').next().unwrap_or(name);
+        let Some(import) = self.own_imports(root, frames) else {
+            return name.to_string();
+        };
+        let next = self.types.imports.len();
+        let number = *self.types.imports.entry(import).or_insert(next);
+        format!("{name}{MARK}{number}{MARK}")
+    }
+
     /// Notes the type of a receiver when its first name is a variable.
     pub(super) fn note_type(&mut self, scope: usize, name: &'s str, at: usize) {
         if self.types.asked.contains(&at) {
             let of = self.variable(scope, name, at);
             self.types.found(at, of, Vec::new());
         }
+    }
+
+    /// Notes what a variable is that is called or handed on: `add` of
+    /// `const { add } = useCart()`. `variable` is the node of its name where one place sets it.
+    pub(super) fn note_called(&mut self, scope: usize, name: &'s str, at: usize, variable: Option<Node>) {
+        let written = self.types.called.get(&at).and_then(|len| self.src.get(at..at + len));
+        let written = written.and_then(|w| std::str::from_utf8(w).ok());
+        // `cart?.clear` is known as `cart.clear`, and so is one that goes over two lines.
+        // What is written here is longer than that, so its end would be cut off.
+        let is_plain = |w: &&str| w.chars().all(|c| c.is_alphanumeric() || "._$#".contains(c));
+        let Some(written) = written.filter(is_plain) else {
+            return;
+        };
+        let of = self.variable(scope, name, at);
+        let of = written.split('.').skip(1).fold(of, Type::field);
+        self.types.held.insert(at, (of, variable.map(|name| name.id())));
     }
 
     /// The type of the variable `name` of the scope with this number, at byte `at`.
@@ -646,6 +936,13 @@ impl<'s, 't> Scopes<'s, 't> {
             .max_by_key(|(_, reach)| *reach);
         let only = nearest.filter(|(_, (start, end))| !places.iter().any(|(at, _)| start <= at && at < end));
         Type::Variable(number, only.map(|(i, _)| i))
+    }
+
+    /// The type of the variable `name` of the module, when one place of the file sets it.
+    pub(super) fn constant(&mut self, name: &'s str) -> Option<Type<'s>> {
+        let number = self.number(0, name);
+        let is_set_once = self.types.variables[number].types.len() == 1;
+        is_set_once.then_some(Type::Variable(number, None))
     }
 
     /// The number of a variable, whose events are read when it is first asked for.
@@ -708,9 +1005,15 @@ impl<'s, 't> Scopes<'s, 't> {
         let whole = match event.source {
             Source::Written(node) => self.written(node, scopes),
             Source::Value(node) => self.value(node, scopes),
+            Source::Literal(node, written) => match self.types.held(node.id()) {
+                Some(object) => object,
+                None => self.written(written, scopes),
+            },
             Source::Each(node) => Type::Each(Box::new(self.value(node, scopes))),
             Source::Entered(node) => Type::Entered(Box::new(self.value(node, scopes))),
             Source::Itself(class) => self.types.own(class),
+            Source::State(maker) => self.types.state_of(maker).map_or(Type::Unknown, Type::Member),
+            Source::Fixture(name) => of_fixture(self.text(name)),
             Source::Nothing => Type::Nothing,
             Source::Unknown => Type::Unknown,
         };
@@ -730,6 +1033,15 @@ impl<'s, 't> Scopes<'s, 't> {
         }
     }
 
+    /// The type that a name stands for, which is written at this node.
+    pub(super) fn stands_for(&mut self, node: Node<'t>, scopes: usize) -> Type<'s> {
+        self.types.followed += 1;
+        if self.types.followed > MAX_FOLLOWED {
+            return Type::Unknown;
+        }
+        self.written(node, scopes)
+    }
+
     /// The type of the value of an expression.
     pub(super) fn value(&mut self, node: Node<'t>, scopes: usize) -> Type<'s> {
         match self.types.reader {
@@ -741,6 +1053,9 @@ impl<'s, 't> Scopes<'s, 't> {
     fn read_with(&mut self, read: ReadType, node: Node<'t>, scopes: usize) -> Type<'s> {
         if self.types.inside >= MAX_INSIDE {
             return Type::Unknown;
+        }
+        if self.types.inside == 0 {
+            self.types.followed = 0;
         }
         self.types.inside += 1;
         let of = read(self, node, scopes);
@@ -754,12 +1069,16 @@ impl<'s, 't> Scopes<'s, 't> {
 pub(crate) struct FileTypes {
     /// The type of the first name of a receiver, by its byte offset.
     receivers: HashMap<usize, String>,
+    /// The place of the function that a variable holds which is called.
+    called: HashMap<usize, String>,
     /// The node of the class, the field, its line and its type.
     fields: Vec<(usize, String, i64, String)>,
     /// The node of the function, its line, the type, and what is around it.
     returns: Vec<(usize, i64, String, String)>,
     /// The node of the class, the line and the trait.
     implemented: Vec<(usize, i64, String)>,
+    /// The imports that a type is marked with, by their numbers.
+    imports: Vec<String>,
 }
 
 impl FileTypes {
@@ -767,29 +1086,55 @@ impl FileTypes {
         self.receivers.contains_key(&at)
     }
 
+    /// A type as a fact has it, and where it is imported from when its name does not say it:
+    /// a path of Rust, and in Python an import as it is written.
+    pub fn without_import(&self, text: &str) -> (String, String) {
+        let parts: Vec<&str> = text.split(MARK).collect();
+        match parts[..] {
+            [name, number, behind] => {
+                let import = number.parse().ok().and_then(|n: usize| self.imports.get(n));
+                (format!("{name}{behind}"), import.cloned().unwrap_or_default())
+            }
+            [_] => without_import(text),
+            // Each of several names can be imported from elsewhere.
+            _ => (parts.into_iter().step_by(2).collect(), String::new()),
+        }
+    }
+
     /// The facts for the resolver. `defined` gives the symbol of a definition's node.
     pub fn facts(&self, path: &str, asks: &[Ask], defined: &HashMap<usize, String>) -> Vec<FactSite> {
-        let mut receivers = OneEach::default();
-        for ask in asks.iter().filter(|a| matches!(a.used, Use::Receiver { .. })) {
-            let (owner, name, line) = (ask.owner.as_str(), ask.name.as_str(), ask.line);
-            // The resolver knows itself what `self` is.
-            if matches!(name, "self" | "this" | "cls") {
-                continue;
-            }
-            let text = self.receivers.get(&ask.at);
+        let mut uses = OneEach::default();
+        let mut handed_on = Vec::new();
+        for ask in asks {
+            let (owner, line) = (ask.owner.as_str(), ask.line);
+            let (name, text) = match &ask.used {
+                // The resolver knows itself what `self` is.
+                Use::Receiver { .. } if matches!(ask.name.as_str(), "self" | "this" | "cls") => continue,
+                Use::Receiver { .. } => (Cow::from(&ask.name), self.receivers.get(&ask.at)),
+                Use::Called if self.called.is_empty() => continue,
+                Use::Called => (Cow::from(format!("{}()", ask.name)), self.called.get(&ask.at)),
+                Use::Mentioned { said, .. } if is_handed_on(said) => {
+                    let (as_held, at) = (fact::AS_HELD, (said.line, said.end_line));
+                    // An object that is handed on is not called there.
+                    let place = self.called.get(&ask.at).filter(|place| !place.ends_with(CALLED));
+                    handed_on.extend(place.map(|p| fact_site(path, owner, said.kind.as_str(), p, as_held, at, true)));
+                    continue;
+                }
+                _ => continue,
+            };
             let said = text.map(|text| {
-                let (text, from) = without_import(text);
+                let (text, from) = self.without_import(text);
                 FactSite {
                     target: from,
-                    ..fact_site(path, owner, fact::TYPED, name, &text, (line, line), true)
+                    ..fact_site(path, owner, fact::TYPED, &name, &text, (line, line), true)
                 }
             });
-            receivers.add((owner, line, name), said);
+            uses.add((owner, line, name), said);
         }
         let mut fields = OneEach::default();
         for (class, name, line, text) in &self.fields {
             if let Some(class) = defined.get(class) {
-                let (text, from) = without_import(text);
+                let (text, from) = self.without_import(text);
                 let said = FactSite {
                     target: from,
                     ..fact_site(path, class, fact::FIELD, name, &text, (*line, *line), true)
@@ -800,7 +1145,7 @@ impl FileTypes {
         let mut returns = OneEach::default();
         for (function, line, text, wrapper) in &self.returns {
             if let Some(function) = defined.get(function) {
-                let (text, from) = without_import(text);
+                let (text, from) = self.without_import(text);
                 let said = FactSite {
                     target: from,
                     ..fact_site(path, function, fact::RETURNS, &text, wrapper, (*line, *line), true)
@@ -811,7 +1156,7 @@ impl FileTypes {
         let mut implemented = OneEach::default();
         for (class, line, text) in &self.implemented {
             if let Some(class) = defined.get(class) {
-                let (text, from) = without_import(text);
+                let (text, from) = self.without_import(text);
                 let said = FactSite {
                     target: from,
                     ..fact_site(path, class, fact::IMPLEMENTS, &text, "", (*line, *line), true)
@@ -820,15 +1165,24 @@ impl FileTypes {
                 implemented.add((class.as_str(), said.key.clone(), said.target.clone()), Some(said));
             }
         }
-        let all = [receivers.facts, fields.facts, returns.facts, implemented.facts];
-        all.into_iter().flatten().flatten().collect()
+        let all = [uses.facts, fields.facts, returns.facts, implemented.facts];
+        all.into_iter().flatten().flatten().chain(handed_on).collect()
     }
+}
+
+/// Whether a fact says that a name is handed on: `onClick={clear}`.
+fn is_handed_on(said: &FactSite) -> bool {
+    said.kind == fact::REFERENCE && said.detail.is_empty()
 }
 
 /// A type of Rust without the crate it is imported from, and its whole path:
 /// `Store::open()` and `shop_core::store::Store`. A path inside of the own crate
 /// stays, and one of a library, which a name alone could be confused with.
 fn without_import(text: &str) -> (String, String) {
+    if let Some((of, steps)) = text.strip_prefix(CAST).and_then(|text| text.split_once(BEHIND_CAST)) {
+        let (of, from) = without_import(of);
+        return (format!("{CAST}{of}{BEHIND_CAST}{steps}"), from);
+    }
     let start = text.rfind('<').map_or(0, |i| i + 1);
     let (around, path) = text.split_at(start);
     let parts: Vec<&str> = path.split("::").collect();

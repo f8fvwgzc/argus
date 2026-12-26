@@ -1,33 +1,55 @@
 //! TypeScript and JavaScript extraction: symbols, call sites, import sites and fact sites.
 
+mod addresses;
 mod blocks;
 mod calls;
 mod comments;
+mod component;
+mod constants;
 mod data;
+mod fetches;
 mod folders;
 mod http;
 mod imports;
+mod modules;
 mod objects;
+mod places;
+mod prisma;
+mod requests;
+mod routers;
 mod schema;
 mod scope;
+mod stores;
 mod strings;
 mod symbols;
+mod uses;
 
 use crate::facts::{self as shared, fact_site, Piece};
+use crate::markup::{self, Notes};
 use crate::names::{self, Ask, Use};
-use crate::{lang_of, unique_ids};
+use crate::{is_of_tests, lang_of, unique_ids};
 use anyhow::{Context, Result};
-use argus_core::{fact, file_id, kind, lang, symbol_id, FactSite, FileRec, ParsedFile, SymbolRec};
+use argus_core::{bound, fact, file_id, kind, lang, symbol_id, FactSite, FileRec, ParsedFile, SymbolRec};
 use blocks::{sanitise, test_block, test_callee, TestKind};
 use comments::module_doc;
+pub(crate) use component::{Component, Options, Place};
+pub(crate) use constants::wrapped;
+use constants::Held;
 pub(crate) use folders::dependencies;
 pub(crate) use imports::loads_module;
+pub(crate) use modules::{module_names, workspace_folders};
+pub(crate) use places::names_in;
+use prisma::Clients;
+use requests::Requests;
+use routers::{Controller, Routers};
 use scope::{is_builtin, Bindings};
 use std::collections::{BTreeSet, HashMap, HashSet};
+pub(crate) use stores::{parameter, Made, Store};
+use stores::{Kept, Stores};
 use strings::{dotted, text_of};
 use symbols::{
-    assignment, class_declaration, define_function, enumeration, export, function_declaration, interface, namespace,
-    type_alias, type_name, variables, FunctionDef,
+    assignment, class_declaration, define_function, enumeration, export, function_declaration, interface,
+    member_of_store, namespace, type_alias, type_name, variables, FunctionDef,
 };
 use tree_sitter::{Language, Node, Parser};
 
@@ -37,6 +59,10 @@ const MAX_DEPTH: usize = 400;
 
 struct Ctx<'a> {
     src: &'a [u8],
+    /// The file as it is shown: it says more than `src` where that is taken out of markup.
+    shown: &'a [u8],
+    /// What is known of the markup in it.
+    markup: Option<&'a Notes>,
     path: &'a str,
     service: &'a str,
     file_is_test: bool,
@@ -46,8 +72,12 @@ struct Ctx<'a> {
     module: Bindings<'static>,
     /// Local name bound by an import -> (module specifier, imported name).
     import_sources: HashMap<String, (String, String)>,
-    /// Variables bound to an Express app or router.
-    routers: HashSet<String>,
+    /// The servers of the file: their routes, and what is put into them.
+    routers: Routers,
+    /// What the file says about the clients of Prisma in it.
+    clients: Clients,
+    /// What it says about requests whose address needs more than the call.
+    requests: Requests,
     /// Variables bound to an HTTP client, with its base URL when one is written
     /// (and whether that is a literal).
     http_clients: HashMap<String, Option<(String, bool)>>,
@@ -82,8 +112,21 @@ struct Ctx<'a> {
     answers: Vec<folders::Answer>,
     /// Names whose meaning depends on where they are written.
     asks: Vec<Ask>,
+    /// Owners and the names they were already seen to use.
+    used: HashSet<(String, String)>,
+    /// The types that are written in the file, as far as it has been read.
+    types: uses::Types,
     /// Definitions by node id -> the symbol recorded for each.
     defined: HashMap<usize, String>,
+    /// What the constants at the top of the file hold that have a symbol, by the node
+    /// of the name.
+    constants: HashMap<usize, Held>,
+    /// The stores of the file, and the functions in them.
+    stores: Kept,
+    /// The functions that `this` has in the options of a component.
+    on_this: HashSet<String>,
+    /// Tags of components that the script calls otherwise.
+    renamed: HashMap<String, component::Renamed>,
     depth: usize,
     out: ParsedFile,
 }
@@ -93,8 +136,10 @@ struct ClassInfo {
     id: String,
     /// Methods and function-valued fields, for `this.method` references.
     methods: HashSet<String>,
-    /// NestJS `@Controller("prefix")`: the route prefix, and whether it is a literal.
-    prefix: Option<(String, bool)>,
+    /// What `@Controller("orders")` of NestJS puts in front of the routes of its methods.
+    controller: Option<Controller>,
+    /// What a method of it is. The markup of a component calls its functions by their names.
+    method: &'static str,
 }
 
 /// Where the visitor is: which symbol owns what it finds, and which names are variables.
@@ -139,6 +184,8 @@ struct DefaultExport {
     name: String,
     scope_qn: String,
     line: i64,
+    /// By `module.exports = name` or `export = name`: [`fact::WHOLE`].
+    is_whole: bool,
 }
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
@@ -166,7 +213,7 @@ pub(crate) fn grammar(path: &str) -> Language {
 
 /// The file path without its extension; `index.*` stands for its directory,
 /// like `__init__.py`.
-fn module_path(path: &str) -> &str {
+pub(crate) fn module_path(path: &str) -> &str {
     let (dir, file) = match path.rsplit_once('/') {
         Some((dir, file)) => (dir, file),
         None => ("", path),
@@ -179,35 +226,85 @@ fn module_path(path: &str) -> &str {
     }
 }
 
-/// `*.test.*`, `*.spec.*`, or anything under `__tests__/` or `tests/`.
+/// `*.test.*`, `*.spec.*`, or anything under a folder for tests.
 fn is_test_file(path: &str) -> bool {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    let in_test_dir = ["__tests__/", "tests/"]
-        .iter()
-        .any(|dir| path.starts_with(dir) || path.contains(&format!("/{dir}")));
-    base.contains(".test.") || base.contains(".spec.") || in_test_dir
+    let (folders, base) = path.rsplit_once('/').unwrap_or(("", path));
+    base.contains(".test.") || base.contains(".spec.") || is_of_tests(folders.split('/'))
+}
+
+/// What is read of a file.
+struct Written<'a> {
+    path: &'a str,
+    /// The text that is parsed.
+    code: &'a [u8],
+    /// The file, which has the same lines in it.
+    shown: &'a [u8],
+    language: Language,
+    /// It has a compiler that checks the types.
+    is_typed: bool,
+    markup: Option<&'a Notes>,
 }
 
 /// Parse one TypeScript or JavaScript file (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`,
 /// `.cjs`) into symbols, call sites, import sites and fact sites.
 pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Result<ParsedFile> {
-    let path = rel_path;
+    let written = Written {
+        path: rel_path,
+        code: src,
+        shown: src,
+        language: grammar(rel_path),
+        is_typed: lang_of(rel_path).is_none_or(|lang| lang == lang::TYPESCRIPT),
+        markup: None,
+    };
+    parse(&written, service, hash)
+}
+
+/// The same for a file of Vue, Svelte or Astro: a component with a script and markup.
+pub(crate) fn parse_component(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Result<ParsedFile> {
+    let script = markup::script(rel_path, src).context("no file with markup")?;
+    let written = Written {
+        path: rel_path,
+        code: &script.text,
+        shown: src,
+        language: script.language,
+        is_typed: script.is_typed,
+        markup: Some(&script.notes),
+    };
+    parse(&written, service, hash)
+}
+
+fn parse(written: &Written, service: &str, hash: &str) -> Result<ParsedFile> {
+    let (path, src) = (written.path, written.code);
     let mut parser = Parser::new();
-    parser.set_language(&grammar(path))?;
+    parser.set_language(&written.language)?;
     let tree = parser.parse(src, None).context("tree-sitter parse failed")?;
     let root = tree.root_node();
+    let component = written.markup.and_then(|notes| component::read(root, notes, src));
     let module_path = module_path(path);
     let module = module_path.replace('/', ".");
     let module_id = symbol_id(path, &module, kind::MODULE);
+    let mut constants = constants::of_file(root, path, src);
+    if let Some(component) = &component {
+        // No other file can import a value from the inside of a component.
+        let is_of_module = |c: &constants::Constant| component.place(c.name.start_byte()) == Place::Module;
+        constants.retain(|c| c.held == Held::Function || is_of_module(c));
+    }
+    let mut module_names = Bindings::of(root, src, None);
+    module_names.have_symbols(constants.iter().map(|c| text(c.name, src)));
     let mut ctx = Ctx {
         src,
+        shown: written.shown,
+        markup: written.markup,
         path,
         service,
         file_is_test: is_test_file(path) && folders::way_of(path).is_none(),
         module_qn: module.clone(),
-        module: Bindings::of(root, src, None),
+        module: module_names,
+        constants: constants.iter().map(|c| (c.name.id(), c.held)).collect(),
         import_sources: HashMap::new(),
-        routers: HashSet::new(),
+        routers: Routers::default(),
+        clients: Clients::default(),
+        requests: Requests::default(),
         http_clients: HashMap::new(),
         channels: HashSet::new(),
         message_clients: HashSet::new(),
@@ -224,11 +321,21 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
         default_exports: Vec::new(),
         answers: Vec::new(),
         asks: Vec::new(),
+        used: HashSet::new(),
+        types: uses::Types::default(),
         defined: HashMap::new(),
+        stores: Kept::default(),
+        on_this: HashSet::new(),
+        renamed: HashMap::new(),
         depth: 0,
         out: ParsedFile::default(),
     };
     imports::prescan(root, &mut ctx);
+    let stores = Stores::of(root, src, &ctx.import_sources);
+    ctx.keep(&stores);
+    ctx.routers = routers::read(root, &mut ctx);
+    ctx.clients = prisma::read(root, &ctx);
+    ctx.requests = requests::read(root, &ctx);
     ctx.uses_drizzle = schema::drizzle::is_imported(&ctx);
     ctx.uses_messages = ctx.imports_from(data::MESSAGE_PACKAGE);
     ctx.graph_methods = data::graph_methods(&ctx);
@@ -248,6 +355,7 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
         kind: kind::MODULE.into(),
         signature: String::new(),
         doc: module_doc(root, src),
+        prose: String::new(),
         body: String::new(),
         file_path: path.to_string(),
         service: service.to_string(),
@@ -263,16 +371,49 @@ pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -
         locals: None,
         in_test: false,
     };
-    visit_children(root, &mut ctx, &scope);
+    match &component {
+        Some(component) => component::visit(root, component, &mut ctx, &scope),
+        None => visit_children(root, &mut ctx, &scope),
+    }
     ctx.settle_exports();
+    uses::settle_types(&mut ctx);
+    routers::tell_prefixes(&module_id, &mut ctx);
+    prisma::tell_clients(&module_id, &mut ctx);
+    data::tell_queues(&module_id, root, &mut ctx);
+    requests::tell_others(&module_id, &mut ctx);
     folders::settle(&mut ctx);
     folders::settings(root, &mut ctx);
     ctx.out.schema = schema::read(root, &ctx);
-    let typed = ctx.out.file.as_ref().is_some_and(|f| f.lang == lang::TYPESCRIPT);
-    let meanings = names::script::meanings(root, src, &ctx.asks, typed);
+    let with_symbol = ctx.constants.keys().copied().collect();
+    ctx.defined.insert(root.id(), module_id.clone());
+    let file = names::script::File {
+        root,
+        is_typed: written.is_typed,
+        stores: &stores.all,
+        component: component.as_ref(),
+        notes: written.markup,
+    };
+    let meanings = names::script::meanings(&file, src, &ctx.asks, with_symbol);
+    if let Some(component) = &component {
+        ctx.asks.retain(|ask| !component.is_property(ask, &meanings));
+    }
     let types = meanings.type_facts(path, &ctx.asks, &ctx.defined);
+    let globals = names::script::globals(&file, src, &ctx.asks, &meanings);
+    let is_module = globals.is_some();
+    let globals = globals
+        // Nothing is asked about a file that only hands names on.
+        .filter(|_| !ctx.asks.is_empty() || ctx.out.symbols.len() > 1)
+        .map(|names| {
+            let said = fact_site(path, &module_id, fact::BOUND, bound::GLOBALS, bound::NONE, (1, 1), true);
+            shared::fact_about(&names.join("\n"), said)
+        });
+    let at_top = meanings.top_facts(path, &module_id, &[], &HashSet::new());
     names::tell(path, ctx.asks, &meanings, &ctx.defined, &mut ctx.out);
+    crate::members::add(&mut ctx.out, path, lang::TYPESCRIPT, root, src);
+    crate::kept::add(&mut ctx.out, path, lang::TYPESCRIPT, root, src, is_module);
     ctx.out.facts.extend(types);
+    ctx.out.facts.extend(at_top);
+    ctx.out.facts.extend(globals);
     unique_ids(&mut ctx.out);
     Ok(ctx.out)
 }
@@ -304,6 +445,16 @@ pub(crate) fn unwrap(node: Node) -> Node {
     cur
 }
 
+/// What a call calls. The grammar takes `await load<Order>(id)` for a call of `await load`,
+/// and `void load<Order>(id)` for one of `void load`.
+pub(crate) fn function_of(call: Node) -> Option<Node> {
+    let function = call.child_by_field_name("function")?;
+    match function.kind() {
+        "await_expression" | "unary_expression" => function.named_child(0),
+        _ => Some(function),
+    }
+}
+
 pub(crate) fn is_function_value(node: Node) -> bool {
     matches!(
         node.kind(),
@@ -317,7 +468,7 @@ pub(crate) fn is_class_value(node: Node) -> bool {
 }
 
 /// Argument expressions of a call or a construction, comments left out.
-fn arguments<'t>(call: Node<'t>) -> Vec<Node<'t>> {
+pub(crate) fn arguments<'t>(call: Node<'t>) -> Vec<Node<'t>> {
     let Some(list) = call
         .child_by_field_name("arguments")
         .filter(|a| a.kind() == "arguments")
@@ -397,14 +548,14 @@ fn has_spread(object: Node) -> bool {
 
 /// What an assignment to `exports` or `module.exports` exports.
 #[derive(Debug, PartialEq, Eq)]
-enum ExportsTarget {
+pub(crate) enum ExportsTarget {
     /// `module.exports = ...`
     Whole,
     /// `exports.name = ...`, `module.exports.name = ...`
     Named(String),
 }
 
-fn exports_target(left: Node, src: &[u8]) -> Option<ExportsTarget> {
+pub(crate) fn exports_target(left: Node, src: &[u8]) -> Option<ExportsTarget> {
     let written = dotted(left, src)?;
     if written == "module.exports" {
         return Some(ExportsTarget::Whole);
@@ -426,16 +577,46 @@ fn visit_children(node: Node, ctx: &mut Ctx, scope: &Scope) {
     ctx.depth += 1;
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        visit(child, ctx, scope);
+        visit_in(child, node, ctx, scope);
     }
     ctx.depth -= 1;
 }
 
+/// [`visit`] for a part of `around`, which says what a name in it is used for.
+fn visit_in(node: Node, around: Node, ctx: &mut Ctx, scope: &Scope) {
+    if let Some(notes) = ctx.markup {
+        if component::of_markup(node, around, notes, ctx, scope) {
+            return;
+        }
+    }
+    uses::note(node, around, ctx, scope);
+    visit(node, ctx, scope);
+}
+
 fn visit(node: Node, ctx: &mut Ctx, scope: &Scope) {
     match node.kind() {
-        // Types make no calls, an overload has no body, and imports were read by the prescan.
-        "comment" | "import_statement" | "type_annotation" | "type_arguments" | "type_parameters"
-        | "function_signature" => {}
+        // Imports were read by the prescan.
+        "comment" | "import_statement" => {}
+        // An overload, `declare function`: it has no body, and makes no symbol.
+        "function_signature" => uses::types_of_signature(node, ctx, scope),
+        // Types make no calls.
+        "type_annotation"
+        | "type_arguments"
+        | "type_parameters"
+        | "asserts_annotation"
+        | "type_predicate_annotation" => uses::types(node, ctx, scope),
+        "as_expression" | "satisfies_expression" if ctx.depth < MAX_DEPTH => {
+            ctx.depth += 1;
+            let mut c = node.walk();
+            let parts: Vec<Node> = node.named_children(&mut c).filter(|n| n.kind() != "comment").collect();
+            for (i, part) in parts.into_iter().enumerate() {
+                match i {
+                    0 => visit_in(part, node, ctx, scope),
+                    _ => uses::types(part, ctx, scope),
+                }
+            }
+            ctx.depth -= 1;
+        }
         "export_statement" => export(node, ctx, scope),
         "function_declaration" | "generator_function_declaration" => {
             function_declaration(node, node, ctx, scope);
@@ -459,6 +640,7 @@ fn visit(node: Node, ctx: &mut Ctx, scope: &Scope) {
         "new_expression" => {
             let args = arguments(node);
             calls::record_new(node, ctx, scope.caller_id);
+            http::call_facts(node, &args, ctx, scope);
             data::new_facts(node, &args, ctx, scope);
             ctx.references(&args, scope);
             visit_children(node, ctx, scope);
@@ -468,7 +650,7 @@ fn visit(node: Node, ctx: &mut Ctx, scope: &Scope) {
             // Interpolations and operands can hold calls.
             visit_children(node, ctx, scope);
         }
-        // `<Layout.Header />` mentions the component it renders.
+        // `<Layout.Header />` runs the component, as a call would.
         "jsx_opening_element" | "jsx_self_closing_element" => {
             if let Some(name) = node.child_by_field_name("name") {
                 ctx.component(name, scope);
@@ -484,6 +666,11 @@ fn visit(node: Node, ctx: &mut Ctx, scope: &Scope) {
             ctx.references(&passed, scope);
             visit_children(node, ctx, scope);
         }
+        "pair" | "method_definition" if ctx.stores.members.contains_key(&node.id()) => {
+            member_of_store(node, ctx, scope)
+        }
+        // A handler that is written in its route is a symbol, and was read as one.
+        _ if ctx.defined.contains_key(&node.id()) => {}
         _ => visit_children(node, ctx, scope),
     }
 }
@@ -500,14 +687,24 @@ fn call(node: Node, ctx: &mut Ctx, scope: &Scope) {
         let framework = node
             .child_by_field_name("function")
             .is_some_and(|f| f.kind() != "identifier" && test_callee(f, ctx.src).is_some());
-        if !framework {
+        if !framework && !component::is_on_a_store(node, ctx, scope) {
             calls::record_call(node, ctx, scope.caller_id);
+            // `await load<Order>(id)` looks like a name that is read ([`function_of`]).
+            let opened = function_of(node).filter(|f| node.child_by_field_name("function") != Some(*f));
+            if let Some(name) = opened.and_then(|f| dotted(f, ctx.src)) {
+                ctx.used.insert((scope.owner_id.to_string(), name));
+            }
         }
+        component::loaded_by(node, ctx, scope);
+        component::registered(node, &args, ctx, scope);
+        component::mounted(node, &args, ctx, scope);
         http::call_facts(node, &args, ctx, scope);
         data::call_facts(node, &args, ctx, scope);
         objects::call_facts(node, &args, ctx, scope);
-        ctx.references(&args, scope);
-        visit_children(node, ctx, scope);
+        if !routers::visit_route(node, &args, ctx, scope) {
+            ctx.references(&args, scope);
+            visit_children(node, ctx, scope);
+        }
         return;
     };
     // `it.each(table)`: the table is evaluated by the enclosing scope. The test
@@ -562,7 +759,7 @@ fn call(node: Node, ctx: &mut Ctx, scope: &Scope) {
 /// The name that an expression starts with: `load` in `load()`, `util` in
 /// `util.slug()` and in `new util.Repo().save()`. A type starts with none, because
 /// types have names of their own.
-fn first_name(expr: Node) -> Option<Node> {
+pub(crate) fn first_name(expr: Node) -> Option<Node> {
     first_in(expr).map(|(name, _)| name)
 }
 
@@ -574,22 +771,44 @@ fn first_in(expr: Node) -> Option<(Node, bool)> {
         "member_expression" | "nested_identifier" => root.child_by_field_name("object"),
         "call_expression" => root.child_by_field_name("function"),
         "new_expression" => root.child_by_field_name("constructor"),
-        "non_null_expression" => root.named_child(0),
+        "non_null_expression" | "await_expression" => root.named_child(0),
         _ => None,
     } {
         called = matches!(root.kind(), "call_expression" | "new_expression");
         root = inner;
     }
-    (root.kind() == "identifier").then_some((root, called))
+    matches!(root.kind(), "identifier" | "shorthand_property_identifier").then_some((root, called))
 }
 
 impl Ctx<'_> {
+    /// Notes the stores of the file. One with functions in it is a symbol, also when no
+    /// other file can import it: `const cartSlice = createSlice({ ... })`.
+    fn keep(&mut self, stores: &Stores) {
+        self.stores = stores.kept();
+        for store in stores.all.iter().filter(|s| !s.members.is_empty()) {
+            self.constants.entry(store.name.id()).or_insert(Held::Constant);
+            self.module.have_symbols([text(store.name, self.src)].into_iter());
+        }
+    }
+
+    /// Says which function of a store the symbol `id` is made of: `addItem` of
+    /// `const { addItem } = cartSlice.actions` makes what the reducer of that name takes.
+    fn made_of(&mut self, part: Node, id: &str) {
+        let Some(place) = self.stores.parts.get(&part.id()) else {
+            return;
+        };
+        let member = symbol_id(self.path, &format!("{}.{place}", self.module_qn), kind::FUNCTION);
+        let (name, at) = (text(part, self.src), lines(part));
+        self.fact(id, fact::REFERENCE, name, fact::AS_VALUE, at, true);
+        self.fact(id, fact::BOUND, name, &member, at, true);
+    }
+
     /// Asks what the name in front of the call of `callee` means there. `owner`
     /// and `line` are those of the call.
     fn ask(&mut self, callee: Node, owner: &str, line: i64) {
         if let Some((name, called)) = first_in(callee) {
             let used = match callee.kind() {
-                "identifier" | "non_null_expression" => Use::Called,
+                "identifier" | "non_null_expression" | "await_expression" => Use::Called,
                 _ => Use::Receiver { typed: !called },
             };
             self.asks.push(Ask::new(name, self.src, owner, line, used));
@@ -699,13 +918,19 @@ impl Ctx<'_> {
     fn reference(&mut self, node: Node, name: &str, owner: &str, scope: &Scope) {
         let (root, member) = name.split_once('.').unwrap_or((name, ""));
         let can_be = match root {
-            "this" => scope.class.is_some_and(|c| c.methods.contains(member)),
+            "this" => scope.class.is_some_and(|c| c.methods.contains(member)) || self.is_on_this(node, member),
             "super" => false,
             _ => !member.contains('.') && !is_builtin(root),
         };
         if can_be {
+            self.used.insert((owner.to_string(), name.to_string()));
             self.mention(node, name, fact::REFERENCE, owner, scope);
         }
+    }
+
+    /// Whether `this` at `node` is a component whose options have a function of this name.
+    fn is_on_this(&self, node: Node, name: &str) -> bool {
+        self.on_this.contains(name) && !calls::is_other_this(node, self)
     }
 
     /// Names passed as arguments: `router.use(auth)`, `consume("q", onMessage)`,
@@ -729,6 +954,7 @@ impl Ctx<'_> {
         let Some(written) = dotted(name, self.src) else { return };
         if written.contains('.') || written.starts_with(char::is_uppercase) {
             self.reference(name, &written, scope.owner_id, scope);
+            calls::record_element(name, self, scope.caller_id);
         }
     }
 
@@ -762,7 +988,7 @@ impl Ctx<'_> {
                 };
                 // A value before a type of the same name: `export default Foo`
                 // exports the class, not the interface merged with it.
-                let mut fits = of_kind(&[kind::FUNCTION, kind::CLASS, kind::ENUM]);
+                let mut fits = of_kind(&[kind::FUNCTION, kind::CLASS, kind::ENUM, kind::CONSTANT]);
                 if fits.is_empty() {
                     fits = of_kind(&[kind::INTERFACE, kind::TYPE]);
                 }
@@ -789,18 +1015,23 @@ impl Ctx<'_> {
         }
         for export in std::mem::take(&mut self.default_exports) {
             if let Some(id) = self.exported(&by_qn, &export.name, &export.scope_qn) {
-                self.fact(
-                    &id,
-                    fact::DEFAULT_EXPORT,
-                    &export.name,
-                    "",
-                    (export.line, export.line),
-                    true,
-                );
+                let detail = if export.is_whole { fact::WHOLE } else { "" };
+                let at = (export.line, export.line);
+                self.fact(&id, fact::DEFAULT_EXPORT, &export.name, detail, at, true);
             }
         }
     }
 }
 
+#[cfg(test)]
+mod component_tests;
+#[cfg(test)]
+mod prisma_tests;
+#[cfg(test)]
+mod requests_tests;
+#[cfg(test)]
+mod router_tests;
+#[cfg(test)]
+mod store_tests;
 #[cfg(test)]
 mod tests;

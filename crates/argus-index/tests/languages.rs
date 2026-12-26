@@ -36,12 +36,9 @@ const I: &str = kind::INTERFACE;
 const MOD: &str = kind::MODULE;
 const T: &str = kind::TYPE;
 
-/// The languages whose package and import lines are read.
-const WITH_PACKAGES: [&str; 4] = ["csharp", "go", "java", "kotlin"];
-
-/// Of these, the ones whose call into another file is made on a class or, in Go, is
-/// one inside a package.
-const SAYS_WHICH: [&str; 3] = ["csharp", "go", "java"];
+/// The languages whose package and import lines are read, so that the source says which
+/// function of another file is called: one of a class, of the package or of a module.
+const WITH_PACKAGES: [&str; 5] = ["csharp", "go", "java", "kotlin", "rust"];
 
 const CASES: &[Case] = &[
     Case {
@@ -744,7 +741,8 @@ fn a_same_file_call_is_static_and_a_call_into_another_file_is_what_the_source_sa
         );
         let (from, to) = case.other_file;
         let e = call_edge(&res, &input, from, to);
-        let how = match SAYS_WHICH.contains(&case.lang) {
+        let is_read = WITH_PACKAGES.contains(&case.lang);
+        let how = match is_read {
             true => method::STATIC,
             false => method::INFERRED,
         };
@@ -759,7 +757,6 @@ fn a_same_file_call_is_static_and_a_call_into_another_file_is_what_the_source_sa
             );
         }
         // Nothing crosses files as static where there are no import sites.
-        let is_read = WITH_PACKAGES.contains(&case.lang);
         for e in res.edges.iter().filter(|e| e.method == method::STATIC && !is_read) {
             let file = |id: &str| input.symbols.iter().find(|s| s.id == id).map(|s| s.file_path.clone());
             assert_eq!(file(&e.from), file(&e.to), "{}: {e:?}", case.lang);

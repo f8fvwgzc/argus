@@ -4,11 +4,12 @@ mod common;
 
 use argus_core::schema::SchemaOp;
 use argus_core::{
-    file_id, kind, lang, repository_id, service_id, Direction, EdgeType, FileInfo, NodeLabel, ParsedFile, SymbolRec,
+    file_id, kind, lang, repository_id, service_id, Direction, EdgeType, FileInfo, FileRec, NodeLabel, ParsedFile,
+    SymbolRec,
 };
 use argus_store::{GraphStore, Store, SCHEMA_VERSION};
 use common::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn insert_all(store: &Store, fx: &Fixture) {
     for p in &fx.files {
@@ -28,7 +29,7 @@ fn inserted_files_read_back_intact() {
         let f = p.file.as_ref().unwrap();
         assert_eq!(
             hashes.get(&f.path),
-            Some(&(f.id.clone(), f.content_hash.clone())),
+            Some(&(f.service.clone(), f.content_hash.clone())),
             "{}",
             f.path
         );
@@ -88,9 +89,15 @@ fn resolve_input_is_everything_that_was_staged() {
     for p in fx.files.iter().rev() {
         store.insert_parsed(p, COMMIT, NOW).unwrap();
     }
-    let input = store.load_resolve_input().unwrap();
+    let input = resolver_input(&store);
 
-    let mut files: Vec<_> = fx.files.iter().map(|p| p.file.clone().unwrap()).collect();
+    // What the resolver does not read is left out: the hash of a file, a doc, the id
+    // of a call.
+    let files = fx.files.iter().map(|p| FileRec {
+        content_hash: String::new(),
+        ..p.file.clone().unwrap()
+    });
+    let mut files: Vec<_> = files.collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     assert_eq!(input.files, files);
 
@@ -99,20 +106,21 @@ fn resolve_input_is_everything_that_was_staged() {
         .files
         .iter()
         .flat_map(|p| p.symbols.iter().cloned())
-        .map(|s| match [kind::INTERFACE, kind::TYPE].contains(&s.kind.as_str()) {
-            true => s,
-            false => SymbolRec {
-                body: String::new(),
-                ..s
+        .map(|s| SymbolRec {
+            doc: String::new(),
+            body: match [kind::INTERFACE, kind::TYPE].contains(&s.kind.as_str()) {
+                true => s.body,
+                false => String::new(),
             },
+            ..s
         })
         .collect();
     symbols.sort_by(|a, b| (&a.file_path, a.start_line, &a.id).cmp(&(&b.file_path, b.start_line, &b.id)));
     assert_eq!(input.symbols, symbols);
     assert!(symbols.iter().any(|s| !s.body.is_empty()) && symbols.iter().any(|s| s.body.is_empty()));
 
-    let mut calls: Vec<_> = fx.files.iter().flat_map(|p| p.calls.iter().cloned()).collect();
-    calls.sort_by(|a, b| (&a.file_path, a.line, &a.id).cmp(&(&b.file_path, b.line, &b.id)));
+    let mut calls: Vec<_> = fx.files.iter().flat_map(|p| p.calls.iter().map(without_id)).collect();
+    in_order(&mut calls);
     assert_eq!(input.calls, calls);
 
     let mut imports: Vec<_> = fx.files.iter().flat_map(|p| p.imports.iter().cloned()).collect();
@@ -134,7 +142,7 @@ fn resolve_input_is_everything_that_was_staged() {
     assert_eq!(input.schema.len(), 3);
 
     // The same database always gives the same input.
-    let again = store.load_resolve_input().unwrap();
+    let again = resolver_input(&store);
     assert_eq!(again.symbols, input.symbols);
     assert_eq!(again.calls, input.calls);
     assert_eq!(again.schema, input.schema);
@@ -370,7 +378,7 @@ fn delete_file_removes_the_file_and_all_that_came_from_it() {
     let (_dir, store, fx, _) = indexed();
     let handle = fx.id("notifier.src.consumer.handleOrderCreated");
     let send_email = fx.id("notifier.src.mailer.sendEmail");
-    let before = store.load_resolve_input().unwrap();
+    let before = resolver_input(&store);
     assert!(store
         .edges(std::slice::from_ref(&send_email), &[EdgeType::Calls], Direction::In)
         .unwrap()
@@ -391,7 +399,7 @@ fn delete_file_removes_the_file_and_all_that_came_from_it() {
     assert!(store.find("handleOrderCreated").unwrap().is_empty());
 
     // No staged site of the file is left; the other files keep theirs.
-    let after = store.load_resolve_input().unwrap();
+    let after = resolver_input(&store);
     let gone = fx.get(CONSUMER_TS);
     assert!(after.files.iter().all(|f| f.path != CONSUMER_TS));
     assert!(after.symbols.iter().all(|s| s.file_path != CONSUMER_TS));
@@ -487,7 +495,7 @@ fn inserting_an_indexed_file_again_replaces_it() {
         .map(|n| n.name)
         .collect();
     assert_eq!(names, vec!["routes", "create_order"]);
-    let input = store.load_resolve_input().unwrap();
+    let input = resolver_input(&store);
     assert_eq!(input.calls.iter().filter(|c| c.file_path == ROUTES_PY).count(), 2);
     assert_eq!(input.facts.iter().filter(|f| f.file_path == ROUTES_PY).count(), 0);
     assert_eq!(stat(&store, "files"), fx.files.len() as i64);
@@ -500,6 +508,194 @@ fn inserting_an_indexed_file_again_replaces_it() {
             .len(),
         1
     );
+}
+
+/// Everything that is stored of the files, row by row, without the time of the run.
+fn of_the_files(store: &Store) -> Vec<String> {
+    let table = |name: &str, columns: &str| {
+        let columns: Vec<String> = columns.split(' ').map(|c| format!("n.{c}")).collect();
+        let columns = columns.join(", ");
+        let rows = store
+            .raw(&format!("MATCH (n:{name}) RETURN {columns} ORDER BY n.id;"))
+            .unwrap();
+        // Placeholders come from the resolver.
+        let of_files = rows.lines().filter(|l| !l.starts_with("unresolved:"));
+        of_files.collect::<Vec<_>>().join("\n")
+    };
+    vec![
+        table("Service", "id name root"),
+        table("File", "id path service lang content_hash"),
+        table(
+            "Symbol",
+            "id name qualified_name kind signature doc body file_path service start_line end_line is_test search_text",
+        ),
+        table("CallSite", "id caller_id file_path name receiver line"),
+        table("ImportSite", "id file_path module name alias"),
+        table(
+            "FactSite",
+            "id symbol_id file_path kind key detail line end_line literal target",
+        ),
+        table(
+            "SchemaSite",
+            "id symbol_id file_path line end_line seq source certain step after op",
+        ),
+        store
+            .raw("MATCH (a)-[:CONTAINS]->(b) RETURN a.id, b.id ORDER BY a.id, b.id;")
+            .unwrap(),
+    ]
+}
+
+/// A symbol keeps its row and what is written at it, and the rows say what a first
+/// index of the same file would say.
+#[test]
+fn a_file_that_is_written_again_is_brought_in_line() {
+    let (_dir, store, fx, resolved) = indexed();
+    let place = |qn: &str| {
+        store
+            .raw(&format!(
+                "MATCH (s:Symbol {{id: '{}'}}) RETURN offset(id(s));",
+                fx.id(qn)
+            ))
+            .unwrap()
+    };
+    let kept = ["orders_api.routes", "orders_api.routes.create_order"];
+    let places = kept.map(place);
+    let edges = |store: &Store| {
+        let of_file: Vec<String> = kept.iter().map(|qn| fx.id(qn)).collect();
+        let resolved: Vec<EdgeType> = EdgeType::ALL.into_iter().filter(|t| *t != EdgeType::Contains).collect();
+        store.edges(&of_file, &resolved, Direction::Out).unwrap()
+    };
+    let before = edges(&store);
+    assert!(!before.is_empty());
+
+    // Two lines more at the top, another signature and body, one symbol gone and one new.
+    let mut changed = fx.get(ROUTES_PY).clone();
+    let file = changed.file.as_mut().unwrap();
+    file.content_hash = "changed".to_string();
+    let ping = sym(file, "orders_api.routes.ping", kind::FUNCTION, 40, 41);
+    changed.symbols.retain(|s| s.name != "get_order");
+    for s in &mut changed.symbols {
+        s.start_line += 2;
+        s.end_line += 2;
+        if s.name == "create_order" {
+            s.signature = "def create_order(payload, quokka)".to_string();
+            s.body = "def create_order(payload, quokka):\n    return quokka\n".to_string();
+            s.is_test = true;
+        }
+    }
+    changed.calls.iter_mut().for_each(|c| c.line += 2);
+    changed.calls.push(call(&ping, "create_order", "", 41));
+    changed.symbols.push(ping);
+    changed.facts.clear();
+    store.insert_parsed(&changed, COMMIT, NOW + 60).unwrap();
+
+    let (_other, anew) = open();
+    anew.set_repository("/repo/polyglot", COMMIT).unwrap();
+    for p in &fx.files {
+        let of_routes = p.file.as_ref().unwrap().path == ROUTES_PY;
+        anew.insert_parsed(if of_routes { &changed } else { p }, COMMIT, NOW)
+            .unwrap();
+    }
+    assert_eq!(of_the_files(&store), of_the_files(&anew));
+    assert_eq!(kept.map(place), places, "the symbols that stay are the same rows");
+    assert_eq!(edges(&store), before, "with their edges");
+    // The words of the new signature are found, and with the same score.
+    for s in [&store, &anew] {
+        s.replace_edges(&resolved, COMMIT, NOW + 60).unwrap();
+    }
+    for words in ["quokka", "create order", "get order", "ping"] {
+        assert_eq!(
+            store.search(words, 10).unwrap(),
+            anew.search(words, 10).unwrap(),
+            "{words}"
+        );
+    }
+    assert_eq!(store.search("quokka", 10).unwrap().len(), 1);
+
+    // And back again, twice in one go, and with the edges of all files.
+    let first = fx.get(ROUTES_PY).clone();
+    store.insert_parsed_bulk(&[changed, first], COMMIT, NOW + 90).unwrap();
+    store.replace_edges(&resolved, COMMIT, NOW + 90).unwrap();
+    let (_again, untouched, _, _) = indexed();
+    assert_eq!(of_the_files(&store), of_the_files(&untouched));
+    assert_eq!(edges(&store), before);
+}
+
+/// A row that is written again costs several pages of the index of its table, and a
+/// file has thousands of them.
+#[test]
+fn what_a_file_still_says_keeps_its_rows() {
+    let (_dir, store, fx, _) = indexed();
+    let places = || -> BTreeMap<String, String> {
+        let tables = ["CallSite", "ImportSite", "FactSite", "SchemaSite"].map(|table| {
+            store
+                .raw(&format!("MATCH (x:{table}) RETURN x.id, offset(id(x));"))
+                .unwrap()
+        });
+        let rows = tables.iter().flat_map(|rows| rows.lines().skip(1));
+        rows.filter_map(|row| row.split_once('|'))
+            .map(|(id, place)| (id.to_string(), place.to_string()))
+            .collect()
+    };
+    let before = places();
+    assert!(before.len() > 10, "{before:?}");
+
+    // Of two files: a call on something else and one that is gone, a fact that ends
+    // on another line and a statement that is certain now. Their ids stay.
+    let (mut routes, mut repo) = (fx.get(ROUTES_PY).clone(), fx.get(REPO_PY).clone());
+    routes.calls[0].receiver = "repository".to_string();
+    let gone = routes.calls.remove(1);
+    routes.calls.push(call(&routes.symbols[2], "audit", "", 17));
+    repo.facts[0].end_line += 1;
+    repo.schema[1].certain = true;
+    store
+        .insert_parsed_bulk(&[routes.clone(), repo.clone()], COMMIT, NOW + 60)
+        .unwrap();
+
+    let after = places();
+    let moved = before.iter().filter(|(id, place)| after.get(*id) != Some(place));
+    let moved: BTreeSet<&str> = moved.map(|(id, _)| id.as_str()).collect();
+    let others = [&routes.calls[0].id, &gone.id, &repo.facts[0].id, &repo.schema[1].id];
+    assert_eq!(moved, others.map(String::as_str).into());
+    assert_eq!(after.len(), before.len());
+    let (_other, anew) = open();
+    anew.set_repository("/repo/polyglot", COMMIT).unwrap();
+    for p in &fx.files {
+        let now = match p.file.as_ref().unwrap().path.as_str() {
+            ROUTES_PY => &routes,
+            REPO_PY => &repo,
+            _ => p,
+        };
+        anew.insert_parsed(now, COMMIT, NOW).unwrap();
+    }
+    assert_eq!(of_the_files(&store), of_the_files(&anew));
+}
+
+#[test]
+fn a_file_of_another_service_is_a_new_one() {
+    let of = |service: &str| {
+        let f = file("orders/api/routes.py", service, lang::PYTHON);
+        let symbols = vec![sym(&f, &format!("{service}.create"), kind::FUNCTION, 1, 5)];
+        // Its id does not say of which service the file is.
+        let imports = vec![import(&f, ".repo", "save", "save")];
+        ParsedFile {
+            imports,
+            ..parsed(f, symbols)
+        }
+    };
+    let (_other, anew) = open();
+    anew.insert_parsed(&of("api"), COMMIT, NOW).unwrap();
+    assert!(of_the_files(&anew).iter().any(|table| table.contains(".repo")));
+    let without = ParsedFile {
+        imports: Vec::new(),
+        ..of("api")
+    };
+    for again in [vec![of("api")], vec![without, of("api")], vec![of("orders"), of("api")]] {
+        let (_dir, store) = open();
+        store.insert_parsed(&of("orders"), COMMIT, NOW).unwrap();
+        store.insert_parsed_bulk(&again, COMMIT, NOW + 1).unwrap();
+        assert_eq!(of_the_files(&store), of_the_files(&anew), "{again:?}");
+    }
 }
 
 #[test]
@@ -528,7 +724,7 @@ fn a_repeated_id_inside_one_file_is_written_once() {
     let symbols = store.symbols_in_file("svc/overloads.ts").unwrap();
     assert_eq!(symbols.len(), 2);
     assert_eq!(symbols[1], node_of(&first), "the first definition is the one kept");
-    let input = store.load_resolve_input().unwrap();
+    let input = resolver_input(&store);
     assert_eq!((input.calls.len(), input.imports.len(), input.facts.len()), (1, 1, 1));
     assert_eq!(input.schema.len(), 1);
 }
@@ -602,10 +798,7 @@ fn bulk_insert_stores_the_same_rows_as_one_file_at_a_time() {
     assert_eq!(stat(&bulk, "files"), files.len() as i64);
     assert_eq!(one_by_one.file_hashes().unwrap(), bulk.file_hashes().unwrap());
 
-    let (a, b) = (
-        one_by_one.load_resolve_input().unwrap(),
-        bulk.load_resolve_input().unwrap(),
-    );
+    let (a, b) = (resolver_input(&one_by_one), resolver_input(&bulk));
     assert_eq!(a.files, b.files);
     assert_eq!(a.symbols, b.symbols);
     assert_eq!(a.calls, b.calls);

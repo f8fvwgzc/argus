@@ -27,7 +27,7 @@ pub(super) fn receivers(
     };
     let asked: HashMap<usize, &str> = calls
         .iter()
-        .filter_map(|t| text::first_name_before(file.src, t.name_range.start, file.grammar.calls))
+        .filter_map(|t| text::first_name_before(&file.chained, t.name_range.start, file.grammar.calls))
         .filter_map(|r| Some((r.start, src.get(r)?)))
         .collect();
     let names = blocks::Calls {

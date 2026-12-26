@@ -2,6 +2,7 @@
 //! split into modules: other crates assert the graph built from it.
 //! `data/services_golden.txt` was written by the original single-file indexer.
 
+use argus_core::{fact, FactSite};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -38,8 +39,10 @@ fn services_fixture_is_unchanged() {
         for i in &p.imports {
             writeln!(got, "IMP {i:?}").unwrap();
         }
-        // The fixture has no routes, SQL, queues, base classes or callbacks.
-        assert_eq!(p.facts, vec![], "{}", f.rel_path);
+        // The fixture has no routes, SQL, queues, base classes or callbacks. What its
+        // functions give is told since 0.5.2.
+        let others: Vec<_> = p.facts.iter().filter(|f| f.kind != fact::RETURNS).collect();
+        assert_eq!(others, Vec::<&FactSite>::new(), "{}", f.rel_path);
         // Bodies are new: every definition has one, the module has none.
         for s in &p.symbols {
             assert_eq!(s.body.is_empty(), s.kind == "module", "{}", s.qualified_name);

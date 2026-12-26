@@ -19,16 +19,29 @@ pub fn is_submodule(dir: &Path) -> bool {
     if !git.is_dir() {
         return std::fs::read_to_string(git).is_ok_and(|link| link.rfind("/modules/") > link.rfind("/worktrees/"));
     }
-    let Some(around) = dir.ancestors().skip(1).find(|above| is_checkout(above)) else {
-        return false;
+    let around = dir.ancestors().skip(1).find(|above| is_checkout(above));
+    around.is_some_and(|around| named_submodules(around).iter().any(|named| named == dir))
+}
+
+/// The folders that the `.gitmodules` of the checkout at `dir` names.
+fn named_submodules(dir: &Path) -> Vec<PathBuf> {
+    let list = std::fs::read_to_string(dir.join(".gitmodules")).unwrap_or_default();
+    let path = |line: &str| {
+        let path = line.trim().strip_prefix("path")?.trim_start().strip_prefix('=')?;
+        Some(dir.join(path.trim()))
     };
-    let list = std::fs::read_to_string(around.join(".gitmodules")).unwrap_or_default();
-    let mut paths = list.lines().filter_map(|line| line.trim().strip_prefix("path"));
-    paths.any(|rest| {
-        rest.trim_start()
-            .strip_prefix('=')
-            .is_some_and(|path| around.join(path.trim()) == dir)
-    })
+    list.lines().filter_map(path).collect()
+}
+
+/// The submodules of the checkout at `dir` that have their files here, and those inside of
+/// them. `dir` is named without links; git has no submodule behind a link either.
+pub(crate) fn submodules(dir: &Path) -> Vec<PathBuf> {
+    let mut found = named_submodules(dir);
+    found.retain(|at| at.starts_with(dir) && at != dir && is_checkout(at) && is_submodule(at));
+    found.retain(|at| at.canonicalize().is_ok_and(|real| real == *at));
+    let inner: Vec<PathBuf> = found.iter().flat_map(|at| submodules(at)).collect();
+    found.extend(inner);
+    found
 }
 
 /// The main checkout of the repository that `dir` is a checkout of, or `dir` itself

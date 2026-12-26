@@ -12,6 +12,7 @@
 //! [`cypher_uses`] for what the query reads and writes, or [`cypher_schema`] for
 //! what it says about the schema. A file of Cypher is all schema script.
 
+use crate::ddl::for_each_line;
 use argus_core::schema::{graph_label, graph_relation, relation_end, ColumnDef, Key, KeyKind, SchemaOp, TableDef};
 use std::collections::{HashMap, HashSet};
 
@@ -102,7 +103,7 @@ pub fn cypher_uses(text: &str) -> Vec<(String, bool)> {
 }
 
 /// What a script says about labels and relationship types, each statement with
-/// its line in `text`, from 0.
+/// its line in `text`, from 0. The columns and keys have the ones they stand on.
 ///
 /// * `CREATE CONSTRAINT`: `IS [NODE|REL] UNIQUE` is a unique key, `IS [NODE|REL]
 ///   KEY` the primary key, `IS NOT NULL` and `exists(n.p)` a column that is never
@@ -152,7 +153,11 @@ pub fn cypher_schema(text: &str) -> Vec<(SchemaOp, usize)> {
             Opening::None if of_kuzu => kuzu_change(st, &kinds),
             Opening::None | Opening::Copy(_) | Opening::Show => Vec::new(),
         };
-        out.extend(ops.into_iter().map(|op| (op, line)));
+        out.extend(ops.into_iter().map(|mut op| {
+            // What has no line of its own stands where its statement starts.
+            for_each_line(&mut op, |own| *own = if *own == 0 { line as i64 } else { *own - 1 });
+            (op, line)
+        }));
     }
     out
 }
@@ -199,6 +204,11 @@ impl Tok<'_> {
 
     fn is_sign(&self, sign: &str) -> bool {
         self.kind == Kind::Sign && self.text == sign
+    }
+
+    /// Its line from 1: 0 is none in a column and a key.
+    fn place(&self) -> i64 {
+        self.line as i64 + 1
     }
 
     /// A word or a name in backticks.
@@ -2512,8 +2522,9 @@ fn kuzu_table(st: &[Tok]) -> Vec<SchemaOp> {
             let (Some(from), Some(to)) = (part.get(1), to.and_then(|t| part.get(t + 1))) else {
                 continue;
             };
-            for key in [relation_end(true, &from.name()), relation_end(false, &to.name())] {
-                if !table.keys.contains(&key) {
+            for mut key in [relation_end(true, &from.name()), relation_end(false, &to.name())] {
+                if !table.keys.iter().any(|known| known.name == key.name) {
+                    key.line = first.place();
                     table.keys.push(key);
                 }
             }
@@ -2522,7 +2533,7 @@ fn kuzu_table(st: &[Tok]) -> Vec<SchemaOp> {
                 Some((inner, _)) => split_top(inner).iter().map(|p| p[0].name()).collect(),
                 None => Vec::new(),
             };
-            primary(&mut table, columns);
+            primary(&mut table, columns, first.place());
         } else if part.len() == 1
             && first.text.contains('_')
             && first.text.chars().all(|c| c.is_ascii_uppercase() || c == '_')
@@ -2530,10 +2541,10 @@ fn kuzu_table(st: &[Tok]) -> Vec<SchemaOp> {
             // `MANY_ONE` and the like: how many of them a node can have.
             table.comment = first.text.to_lowercase().replace('_', " to ");
         } else if let Some((column, is_primary)) = kuzu_column(part) {
-            let column_name = column.name.clone();
+            let (column_name, line) = (column.name.clone(), column.line);
             table.columns.push(column);
             if is_primary {
-                primary(&mut table, vec![column_name]);
+                primary(&mut table, vec![column_name], line);
             }
         }
     }
@@ -2541,13 +2552,14 @@ fn kuzu_table(st: &[Tok]) -> Vec<SchemaOp> {
 }
 
 /// The primary key of a table of Kuzu, whose columns are never null.
-fn primary(table: &mut TableDef, columns: Vec<String>) {
+fn primary(table: &mut TableDef, columns: Vec<String>, line: i64) {
     for column in table.columns.iter_mut().filter(|c| columns.contains(&c.name)) {
         column.nullable = Some(false);
     }
     table.keys.push(Key {
         kind: KeyKind::Primary,
         columns,
+        line,
         ..Key::default()
     });
 }
@@ -2578,6 +2590,7 @@ fn kuzu_column(part: &[Tok]) -> Option<(ColumnDef, bool)> {
         nullable: Some(!is_primary),
         default,
         certain: true,
+        line: name.place(),
         ..ColumnDef::default()
     };
     Some((column, is_primary))

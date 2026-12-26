@@ -11,15 +11,25 @@
 //! commit. The server process owns the database: before answering it re-indexes
 //! a working tree that changed.
 
-use anyhow::{bail, Context, Result};
-use argus_core::{content_hash, NodeLabel, NodeRec};
+mod mentions;
+mod namesakes;
+
+use crate::mentions::Looked;
+use crate::namesakes::{without_source, Namesake, Namesakes, ANSWERED};
+use anyhow::{bail, Result};
+use argus_core::{content_hash, Hit, NodeLabel, NodeRec};
 use argus_memory::{recall, refresh_pages, retain, search_pages, Outcome, RecallOptions, RetainInput, BRANCH_TAG};
 use argus_retrieve::budget::{count, truncate_lines, DEFAULT_TOOL_BUDGET};
+use argus_retrieve::definitions;
+use argus_retrieve::members;
 use argus_retrieve::names::clean_target;
+use argus_retrieve::resources::{self, asked_for};
+use argus_retrieve::roles::{Place, Role, Roles};
 use argus_retrieve::{
-    architecture, commit_line, dependencies, evidence_pack, impact, refresh_if_stale_with, render_deps, render_impact,
-    render_impact_chain, render_trace, render_trace_chain, repo_map, resolve_targets, trace, unix_now, Freshness,
-    IndexOptions, PackOptions, WalkOptions,
+    also_written_in, architecture_within, as_one_file, called_otherwise, can_be_used, close_to, commit_line,
+    components_by_tag, dependencies, evidence_pack, impact, refresh_if_stale_with, render_deps, render_impact,
+    render_impact_chain, render_trace, render_trace_chain, resolve_targets, second_name, see_all, see_more_by, trace,
+    unix_now, users, FileNow, Freshness, IndexOptions, PackOptions, Users, WalkOptions, ABOUT_NOT_SHOWN, NOT_SHOWN,
 };
 use argus_store::GraphStore;
 use serde_json::{json, Value};
@@ -30,19 +40,50 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// The instructions with the first call as the client writes it. The first line has the call and
+/// what it is good for, in at most 250 characters: Codex shows its model no more than that
+/// (codex-rs/core/src/context/world_state/tools.rs).
+macro_rules! instructions {
+    ($call:literal) => {
+        concat!(
+            "Code graph of this repository, kept up to date. ",
+            "Before the first grep or file read, and before you add a component or a table, run `",
+            $call,
+            "`: it gives the matching source, who uses it and its tests.\n",
+            "Then `analyze_change_impact` before editing a symbol or file, ",
+            "`trace_execution_flow` and `find_dependencies` for how code connects, ",
+            "`get_architecture_context` for services, APIs, queues and tables, ",
+            "`get_file_outline` before reading a whole file, `get_relevant_source` for exact lines, ",
+            "`search_symbols` when unsure of a name. ",
+            "`recall_memory` returns decisions and conventions from earlier sessions; ",
+            "`retain_memory` stores one at the end of a task. ",
+            "Read raw files only for lines these tools located. ",
+            "Edges marked inferred or unresolved are not verified: check them.",
+        )
+    };
+}
+
 /// Told to the client at `initialize`. Short on purpose: it is part of every
 /// session's prompt.
-pub const INSTRUCTIONS: &str = "Code graph and project memory for this repository. \
-Ask here before the first grep, directory listing or file read: `search_code_context` for a task or question, \
-`analyze_change_impact` before editing a symbol or file, `trace_execution_flow` and `find_dependencies` for how code connects, \
-`get_architecture_context` for services, APIs, queues and tables, `get_file_outline` before reading a whole file, \
-`get_relevant_source` for exact lines, `search_symbols` when unsure of a name. \
-`recall_memory` returns decisions and conventions from earlier sessions; `retain_memory` stores one at the end of a task. \
-Read raw files only for lines these tools located. Edges marked inferred or unresolved are not verified: check them.";
+pub const INSTRUCTIONS: &str = instructions!("search_code_context");
+/// The same for Codex, whose model calls the tools in a script. The server is registered there as
+/// `local_graph`.
+pub const INSTRUCTIONS_FOR_CODEX: &str = instructions!("tools.mcp__local_graph__search_code_context({question})");
+/// How Codex names itself at `initialize` (codex-rs/codex-mcp/src/rmcp_client.rs).
+const CODEX: &str = "codex-mcp-client";
 
 /// Protocol revisions this server speaks. The tool methods are the same in all.
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const MAX_BUDGET: usize = 20_000;
+/// The largest answer. Codex passes on 10,000 tokens of four bytes of what a script prints and
+/// takes the middle out of the rest (codex-rs/core/src/tools/code_mode/mod.rs). Counted as here, a
+/// token of code has up to 4.2 bytes, and a script that prints an answer as JSON adds some.
+const MAX_BUDGET: usize = 9_000;
+/// The largest answer in bytes. Prose and comments have up to 5 bytes for each token, so that an
+/// answer can have more than Codex passes on though its tokens are few enough. Printed as JSON
+/// an answer is up to 6% longer.
+const MAX_BYTES: usize = 37_500;
+/// How to see more of the largest answer.
+const IS_LARGEST: &str = "No answer is larger than this one: ask for a part of it.";
 /// Directory entries read at most when looking for a file on disk.
 const MAX_WALK: usize = 30_000;
 /// Folders never searched for a file: version control, dependencies, builds.
@@ -72,6 +113,11 @@ const MAX_QUESTION_CHARS: usize = 1500;
 /// Targets of one call that are looked up; a folder gives the symbols of this many files.
 const MAX_TARGETS: usize = 8;
 const MAX_FOLDER_FILES: usize = 30;
+/// Definitions besides the first of a function that is written more than once whose source is given.
+const FURTHER: usize = 4;
+/// Tables, queues and services that a search for symbols lists at most, called just so, and as
+/// many with the words in their name.
+const RESOURCES_LISTED: usize = 5;
 
 // The names a model gives the one thing each tool needs. The first is the
 // published one; the others are what the same idea is called in the other
@@ -189,6 +235,7 @@ fn schema(properties: Value, required: &[&str]) -> Value {
 /// line each: they are sent with every session.
 pub fn tools() -> Vec<ToolDef> {
     let budget = json!({ "type": "integer", "description": "Token budget for the answer" });
+    let target = json!({ "type": "string", "description": "Symbol, file, service, `table orders` or `POST /orders`" });
     vec![
         ToolDef {
             name: "search_code_context",
@@ -214,12 +261,12 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "analyze_change_impact",
             description: "What is affected by changing a symbol or file: code, tests, APIs, services.",
-            input_schema: schema(json!({ "target": { "type": "string", "description": "Symbol or file path" }, "budget": budget }), &["target"]),
+            input_schema: schema(json!({ "target": target, "budget": budget }), &["target"]),
         },
         ToolDef {
             name: "find_dependencies",
             description: "Direct upstream and downstream edges of a symbol, file, service, endpoint, table or queue, with provenance.",
-            input_schema: schema(json!({ "target": { "type": "string", "description": "Symbol, file path or service" }, "budget": budget }), &["target"]),
+            input_schema: schema(json!({ "target": target, "budget": budget }), &["target"]),
         },
         ToolDef {
             name: "get_relevant_source",
@@ -302,11 +349,16 @@ pub fn reply(message: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<Strin
             } else {
                 PROTOCOLS[1]
             };
+            let client = params.pointer("/clientInfo/name").and_then(Value::as_str);
+            let instructions = match client {
+                Some(CODEX) => INSTRUCTIONS_FOR_CODEX,
+                _ => INSTRUCTIONS,
+            };
             reply(json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": argus_core::names::BIN, "version": env!("CARGO_PKG_VERSION") },
-                "instructions": INSTRUCTIONS,
+                "instructions": instructions,
             }))
         }
         "ping" => reply(json!({})),
@@ -342,6 +394,24 @@ pub fn reply(message: &Value, call: &mut dyn FnMut(&str, &Value) -> Result<Strin
         "" => fail(-32600, "not a JSON-RPC request".to_string()),
         other => fail(-32601, format!("method `{other}` is not supported")),
     }
+}
+
+/// An answer that has a line without its value, with the sentence that says so, once and
+/// above the line with the commit.
+fn explained(mut text: String) -> String {
+    if !text.contains(NOT_SHOWN) || text.contains(ABOUT_NOT_SHOWN) {
+        return text;
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let last = text.trim_end().rfind('\n').map_or(0, |at| at + 1);
+    let at = match text[last..].starts_with("commit ") {
+        true => last,
+        false => text.len(),
+    };
+    text.insert_str(at, &format!("{ABOUT_NOT_SHOWN}\n"));
+    text
 }
 
 /// The Codex thread whose conversation gets the answer to a `tools/call`.
@@ -599,6 +669,43 @@ fn budget_arg(args: &Value, default: usize) -> usize {
         .clamp(100, MAX_BUDGET)
 }
 
+/// The first lines of an answer of more than [`MAX_BYTES`], with what every answer ends with.
+/// `None` when it has not so many.
+fn cut_to_bytes(text: &str) -> Option<String> {
+    if text.len() <= MAX_BYTES {
+        return None;
+    }
+    let commit = text.lines().last().filter(|l| l.starts_with("commit "));
+    let commit = commit.map_or(String::new(), |line| format!("{line}\n"));
+    let closing = |in_code: bool| {
+        format!(
+            "... (cut)\n{}{IS_LARGEST}\n{commit}",
+            if in_code { "```\n" } else { "" }
+        )
+    };
+    let room = MAX_BYTES - closing(true).len() - ABOUT_NOT_SHOWN.len();
+    let mut kept = String::new();
+    let mut in_code = false;
+    for line in text.split_inclusive('\n') {
+        if kept.len() + line.len() > room {
+            break;
+        }
+        in_code ^= line.starts_with("```");
+        kept.push_str(line);
+    }
+    Some(kept + &closing(in_code))
+}
+
+/// How to see more of an answer that did not fit into the `budget` of its call and takes `needed`
+/// tokens as a whole.
+fn way_to_more(needed: usize, budget: usize) -> String {
+    match needed {
+        _ if budget >= MAX_BUDGET => IS_LARGEST.to_string(),
+        _ if needed > MAX_BUDGET => format!("Ask with a budget of {MAX_BUDGET} tokens, the largest, to see more."),
+        _ => see_all(needed),
+    }
+}
+
 /// `Some(true)` downstream, `Some(false)` upstream, `None` both ways.
 fn direction(args: &Value) -> Option<bool> {
     let word = opt_text(args, "direction").unwrap_or("").to_lowercase();
@@ -624,6 +731,22 @@ fn front_notes(note: &str) -> (String, String) {
         }
     }
     (front, rest)
+}
+
+/// Symbols whose source is shown for one name.
+const SHOWN: usize = 4;
+
+/// What a call for source gets for one name.
+#[derive(Default)]
+struct ToShow {
+    before: String,
+    nodes: Vec<NodeRec>,
+    /// What else has the name, and is not shown.
+    after: String,
+}
+
+fn file_is_gone(file: &str) -> String {
+    format!("{file}: this file is gone, or it cannot be read.\n")
 }
 
 fn label_of(n: &NodeRec) -> &str {
@@ -981,7 +1104,16 @@ impl Server {
         self.current = session.map(str::to_string);
         self.call_started = Instant::now();
         self.passing = false;
-        let text = self.run(&name, &args)?;
+        let sent = self.session().map(|s| s.sent.clone());
+        let mut text = self.run(&name, &args)?;
+        if let Some(part) = cut_to_bytes(&text) {
+            text = part;
+            // The source that was cut off did not reach the client: none of it counts as sent.
+            if let (Some(s), Some(sent)) = (self.session(), sent) {
+                s.sent = sent;
+            }
+        }
+        let text = explained(text);
         Ok(self.dedup(&name, &args, text))
     }
 
@@ -1053,6 +1185,11 @@ impl Server {
         let after = self.rebuild_mark();
         let rebuilt = name != "retain_memory" && (before.0 || after.0 || before.1 != after.1);
         let answer = match answer {
+            // What did not fit is seen with a larger budget of the call, not of a part of it.
+            Some(Ok(text)) if edges && !rebuilt => {
+                let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
+                Ok(see_more_by(&text, |needed| way_to_more(needed, budget)))
+            }
             Some(answer) if !(rebuilt && edges) => answer,
             _ => Ok(format!(
                 "The graph is being rebuilt after a change to the code. `{name}` answers from the links between symbols (calls, imports, tests), and those of the changed files are not stored again yet: an answer now could say that nothing depends on code that has dependents, so nothing was looked up. Ask again in a few seconds; search_symbols, get_file_outline and get_relevant_source answer meanwhile.\n"
@@ -1196,7 +1333,13 @@ impl Server {
     /// are not all of what was named, or more than it: a folder with more
     /// files than are read, a `file::name` whose file has no such symbol.
     fn lookup(&self, raw: &str) -> Result<std::result::Result<(Vec<NodeRec>, String), String>> {
-        let whole = |nodes: Vec<NodeRec>| Ok(Ok((nodes, String::new())));
+        let whole = |nodes: Vec<NodeRec>| {
+            let said = second_name(self.store.as_ref(), raw, &nodes)?;
+            Ok(Ok((
+                nodes,
+                said.map_or(String::new(), |said| format!("note: {said}\n")),
+            )))
+        };
         let nodes = resolve_targets(self.store.as_ref(), raw)?;
         if !nodes.is_empty() {
             return whole(nodes);
@@ -1240,21 +1383,27 @@ impl Server {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| rel.clone());
-                    let found = self.mentions(&name, 15);
+                    let found = self.mentions(&name, 15, |_, _| false);
+                    let lines = found.lines;
                     return Ok(Err(format!(
                         "`{rel}` is not code Argus parses (configuration, a Dockerfile, data), so the graph has no dependency edges for it. {}\n{}",
-                        if found.is_empty() {
-                            format!("Nothing in the repository names `{name}`.")
-                        } else {
-                            format!("Where `{name}` is named ({} lines shown):", found.len())
+                        match lines.len() {
+                            0 if found.read == Looked::All => format!("Nothing in the repository names `{name}`."),
+                            0 => format!("No line that names `{name}` was found, but not all files were read."),
+                            n => format!("Where `{name}` is named ({n} lines shown):"),
                         },
-                        found.iter().map(|l| format!("- {l}\n")).collect::<String>()
+                        lines.iter().map(|l| format!("- {l}\n")).collect::<String>()
                     )));
                 }
                 // `path::name`, `path#name`: that symbol of the file, when it has it.
                 if let Some(symbol) = &target.symbol {
                     let last = symbol.rsplit(['.', ':']).next().unwrap_or(symbol);
-                    let named: Vec<NodeRec> = nodes.iter().filter(|n| n.name == last).cloned().collect();
+                    let mut named: Vec<NodeRec> = nodes.iter().filter(|n| n.name == last).cloned().collect();
+                    // `path::Cart.total`: not the `total` of another class in that file.
+                    let tail = format!(".{}", symbol.replace("::", "."));
+                    if named.iter().any(|n| n.qualified_name.ends_with(&tail)) {
+                        named.retain(|n| n.qualified_name.ends_with(&tail));
+                    }
                     if !named.is_empty() {
                         return whole(named);
                     }
@@ -1327,6 +1476,10 @@ impl Server {
         // A file name several files have: which they are, so the next call names one.
         if let Some(several) = several {
             return Ok(Err(format!("{several}\n")));
+        }
+        let told = members::told(&members::called(self.store.as_ref(), raw)?);
+        if !told.is_empty() {
+            return Ok(Err(format!("{told}\n")));
         }
         let similar = self.similar(text, 5);
         Ok(Err(format!(
@@ -1461,12 +1614,17 @@ impl Server {
             ));
         };
         let symbol = symbol.as_str();
-        let depth = num(args, &["max_depth", "depth"]).unwrap_or(4).clamp(1, 6) as u8;
         let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
         let (nodes, note) = match self.lookup(symbol)? {
             Ok(found) => found,
             Err(answer) => return Ok(answer),
         };
+        let found = Namesakes::of(self.store.as_ref(), symbol, &nodes)?;
+        if let Some(found) = found.and_then(Namesakes::without_services) {
+            let flow = |d: &Namesake, budget| self.flow_of(symbol, &d.node, args, budget);
+            return Ok(note + &self.each(symbol, &found, budget, flow)?);
+        }
+        let nodes = resources::one_table_of_a_name(nodes);
         let starts: Vec<&NodeRec> = nodes
             .iter()
             .filter(|n| {
@@ -1500,8 +1658,13 @@ impl Server {
                 "`{symbol}` is a {what} of the graph, not a symbol, endpoint, table or queue, so no call path starts or ends at it. find_dependencies shows what it uses and what uses it; get_architecture_context shows its endpoints and key symbols, which can be traced.\n"
             ));
         };
+        Ok(note + &self.flow_of(symbol, start, args, budget)?)
+    }
+
+    /// What runs after `start`, what leads to it, or both, as the call asks.
+    fn flow_of(&self, symbol: &str, start: &NodeRec, args: &Value, budget: usize) -> Result<String> {
         let opts = WalkOptions {
-            depth,
+            depth: num(args, &["max_depth", "depth"]).unwrap_or(4).clamp(1, 6) as u8,
             ..WalkOptions::default()
         };
         let ways: &[bool] = match direction(args) {
@@ -1510,7 +1673,7 @@ impl Server {
             None => &[false, true],
         };
         let commit = self.commit();
-        let mut out = note;
+        let mut out = String::new();
         // Nothing runs after a table: what leads to it is the only flow there is.
         let ways = if start.label == NodeLabel::DbTable {
             if ways.contains(&true) {
@@ -1537,7 +1700,51 @@ impl Server {
                 }
             }
         }
-        Ok(out)
+        // Both ways share the budget of the call.
+        Ok(see_more_by(&out, |needed| see_all(needed * ways.len())))
+    }
+
+    /// An answer for each thing that a name stands for; of many a list instead, so that
+    /// the next call can name one.
+    fn each(
+        &self,
+        typed: &str,
+        found: &Namesakes,
+        budget: usize,
+        answer: impl Fn(&Namesake, usize) -> Result<String>,
+    ) -> Result<String> {
+        let commit = commit_line(&self.commit());
+        let headline = found.headline(typed);
+        if !found.are_few() {
+            let (list, _) = truncate_lines(&found.list(0), budget);
+            return Ok(format!("{headline}{}\n{commit}", list.trim_end()));
+        }
+        Ok(headline + &self.one_by_one(&found.all, budget, answer)? + &commit)
+    }
+
+    /// The answers for these things, without the line of the commit, which is said once at
+    /// the end. Each may have an equal part of the budget, and the first ones what the later
+    /// ones leave of theirs.
+    fn one_by_one(
+        &self,
+        things: &[Namesake],
+        budget: usize,
+        answer: impl Fn(&Namesake, usize) -> Result<String>,
+    ) -> Result<String> {
+        let commit = commit_line(&self.commit());
+        let mut answers = Vec::new();
+        let mut left = budget;
+        // The first one has the most users: worked out last, it gets what the others leave.
+        for (before, thing) in things.iter().enumerate().rev() {
+            let mut text = answer(thing, left / (before + 1))?.replace(&commit, "");
+            if things.len() > 1 {
+                text = see_more_by(&text, |_| "Ask for this one alone to see more.".to_string());
+            }
+            left = left.saturating_sub(count(&text));
+            answers.push(text);
+        }
+        answers.reverse();
+        Ok(answers.concat())
     }
 
     fn analyze_change_impact(&mut self, args: &Value) -> Result<String> {
@@ -1551,38 +1758,39 @@ impl Server {
                 json!({ "target": "orders_api/routes.py" }),
             ));
         };
-        let (ids, note): (Vec<String>, String) = match self.lookup_all(&targets)? {
-            Ok((nodes, note)) => (nodes.into_iter().map(|n| n.id).collect(), note),
+        let (nodes, note) = match self.lookup_all(&targets)? {
+            Ok(found) => found,
             Err(answer) => return Ok(answer),
         };
-        let found = impact(self.store.as_ref(), &ids, &WalkOptions::default())?;
         let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
-        let mut text = render_impact(&found, &self.commit(), budget);
-        let chain = opt_text(args, WHY).and_then(|w| render_impact_chain(&found, w, budget / 4));
-        text.push_str(&chain.unwrap_or_default());
-        // Nothing in the code depends on it (a configuration file, a Dockerfile,
-        // a document): where its name appears is what a change can break.
-        if found.affected.is_empty() {
-            if let Ok(rel) = self.resolve_file(&clean_target(&target).text) {
-                let name = Path::new(&rel)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| rel.clone());
-                let lines: Vec<String> = self
-                    .mentions(&name, 15)
-                    .into_iter()
-                    .filter(|l| !l.starts_with(&format!("{rel}:")))
-                    .collect();
-                if !lines.is_empty() {
-                    text.push_str(&format!("\nWhere `{name}` is named ({} lines shown):\n", lines.len()));
-                    for l in lines {
-                        text.push_str(&format!("- {l}\n"));
-                    }
-                }
+        // Several names that were listed are one change; one name with several things is none.
+        let named = match targets.as_slice() {
+            [_] => Namesakes::of(self.store.as_ref(), &target, &nodes)?,
+            _ => None,
+        };
+        let text = match named {
+            Some(found) => {
+                let impact = |d: &Namesake, budget| self.impact_of(&target, &d.ids(), args, budget);
+                self.each(&target, &found, budget, impact)?
             }
-        }
+            None => {
+                let ids: Vec<String> = nodes.into_iter().map(|n| n.id).collect();
+                self.impact_of(&target, &ids, args, budget)?
+            }
+        };
         let (front, rest) = front_notes(&note);
         Ok(front + &text + &rest)
+    }
+
+    /// What a change of these nodes affects. `target` is how the call names them.
+    fn impact_of(&self, target: &str, ids: &[String], args: &Value, budget: usize) -> Result<String> {
+        let found = impact(self.store.as_ref(), ids, &WalkOptions::default())?;
+        let commit = commit_line(&self.commit());
+        let text = render_impact(&found, &self.commit(), budget);
+        let text = text.strip_suffix(&commit).unwrap_or(&text);
+        let more = self.without_users(target, &found)?;
+        let chain = opt_text(args, WHY).and_then(|w| render_impact_chain(&found, w, budget / 4));
+        Ok(format!("{text}{more}{commit}{}", chain.unwrap_or_default()))
     }
 
     fn find_dependencies(&mut self, args: &Value) -> Result<String> {
@@ -1602,6 +1810,23 @@ impl Server {
         };
         let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
         let commit = self.commit();
+        let (front, rest) = front_notes(&note);
+        if let Some(found) = Namesakes::of(self.store.as_ref(), &target, &nodes)? {
+            let deps = |d: &Namesake, budget| {
+                let deps = dependencies(self.store.as_ref(), &d.whole().id)?;
+                Ok(deps.map_or(String::new(), |deps| render_deps(&deps, &commit, budget)))
+            };
+            let (shown, others) = found.all.split_at(found.all.len().min(ANSWERED));
+            let mut out = self.one_by_one(shown, budget, deps)?;
+            out = match others {
+                [] => found.headline(&target) + &out,
+                // Below a heading of its own: they are no users.
+                _ => format!("{out}# {}", found.others(&target, shown.len())),
+            };
+            return Ok(front + &out + &commit_line(&commit) + &rest);
+        }
+        // A path is asked about as the one file it is.
+        let nodes = resources::one_table_of_a_name(as_one_file(self.store.as_ref(), nodes)?);
         let shown = nodes.len().min(3);
         let mut out = String::new();
         for node in nodes.iter().take(shown) {
@@ -1609,6 +1834,7 @@ impl Server {
                 out.push_str(&render_deps(&deps, &commit, budget / shown));
             }
         }
+        out = see_more_by(&out, |needed| see_all(needed * shown));
         if nodes.len() > shown {
             out.push_str(&format!(
                 "`{target}` names {} things; the first {shown} are shown.\n",
@@ -1620,7 +1846,6 @@ impl Server {
                 "`{target}` was in the graph a moment ago and is not any more (its file was just changed or removed); search_symbols finds its name now.\n"
             );
         }
-        let (front, rest) = front_notes(&note);
         Ok(front + &out + &rest)
     }
 
@@ -1749,7 +1974,10 @@ impl Server {
                 }
             }
         }
-        let files = Arc::new(self.walk_files());
+        let mut files = self.walk_files();
+        // The first lines that name something are the same ones each time.
+        files.sort_unstable();
+        let files = Arc::new(files);
         *self.listing.borrow_mut() = Some((Instant::now(), files.clone()));
         files
     }
@@ -1789,54 +2017,18 @@ impl Server {
         out
     }
 
-    /// Lines of the repository's files that name `needle` (`path:line: text`),
-    /// at most `limit`: small text files only, and for at most
-    /// [`MENTIONS_TIME`], so a large repository gives the lines found by then.
-    fn mentions(&self, needle: &str, limit: usize) -> Vec<String> {
-        let started = Instant::now();
-        let mut out = Vec::new();
-        for rel in self.all_files(false).iter() {
-            if started.elapsed() > MENTIONS_TIME {
-                break;
-            }
-            let path = self.root.join(rel);
-            if std::fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(true) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            for (i, line) in text.lines().enumerate() {
-                if line.contains(needle) {
-                    let mut l: String = line.trim().chars().take(140).collect();
-                    if line.trim().chars().count() > 140 {
-                        l.push('…');
-                    }
-                    out.push(format!("{rel}:{}: {l}", i + 1));
-                    if out.len() >= limit {
-                        return out;
-                    }
-                }
-            }
-        }
-        out
+    /// A file as it is now. `None` when it is gone, or cannot be read.
+    fn file_now(&self, rel: &str) -> Result<Option<FileNow>> {
+        FileNow::read(self.store.as_ref(), &self.root, rel)
     }
 
-    /// Lines `start..=end` of a file under the repository root.
-    fn file_lines(&self, file: &str, start: usize, end: usize) -> Result<String> {
-        let rel = self.resolve_file(file)?;
-        let text = std::fs::read_to_string(self.root.join(&rel)).with_context(|| format!("cannot read {file}"))?;
-        Ok(text
-            .lines()
-            .skip(start.saturating_sub(1))
-            .take(end.saturating_sub(start) + 1)
-            .collect::<Vec<_>>()
-            .join("\n"))
-    }
-
-    /// Up to `limit` qualified names close to `name` (its last segment as a
-    /// prefix, then a search), for an answer that found nothing.
+    /// Up to `limit` names close to `name`, for an answer that found nothing: those of the
+    /// kind that it says (`table order`), or qualified names of code (its last segment as a
+    /// prefix, then a search).
     fn similar(&self, name: &str, limit: usize) -> Vec<String> {
+        if let Ok(Some(close)) = close_to(self.store.as_ref(), name) {
+            return close.iter().take(limit).map(asked_for).collect();
+        }
         let last = name.rsplit(['.', ':', '/']).next().unwrap_or(name).trim();
         if last.len() < 2 {
             return Vec::new();
@@ -1879,29 +2071,32 @@ impl Server {
             Ok(rel) => rel,
             Err(e) => return Ok(format!("{e}\n")),
         };
-        let lines = std::fs::read_to_string(self.root.join(&rel))
-            .map(|t| t.lines().count())
-            .unwrap_or(0);
-        let mut symbols: Vec<NodeRec> = self
-            .store
-            .symbols_in_file(&rel)?
-            .into_iter()
-            .filter(|n| n.kind != "module")
-            .collect();
+        let Some(now) = self.file_now(&rel)? else {
+            return Ok(file_is_gone(&rel));
+        };
+        let lines = now.text().lines().count();
+        let symbols = now.symbols(self.store.as_ref())?;
+        let mut symbols: Vec<&NodeRec> = symbols.filter(|n| n.kind != "module").collect();
         symbols.sort_by_key(|n| (n.start_line, n.end_line));
+        let roles = Roles::read(self.store.as_ref())?;
+        if symbols.is_empty() && roles.of(&rel) == Role::Minified {
+            return Ok(format!(
+                "{rel}: {lines} lines, minified code: a program wrote it without line breaks and with short names, so its symbols are not in the graph.\n"
+            ));
+        }
         if symbols.is_empty() {
             return Ok(format!(
                 "{rel}: {lines} lines, no symbols in the graph (not a language Argus parses, or not indexed yet); read it with get_relevant_source and a line range.\n"
             ));
         }
-        let mut text = format!("{rel}: {lines} lines, {} symbols\n", symbols.len());
+        let mut text = format!("{rel}: {lines} lines, {} symbols{}\n", symbols.len(), roles.mark(&rel));
         for n in &symbols {
             let mut sig: String = n.signature.lines().next().unwrap_or("").trim().to_string();
             if sig.chars().count() > 110 {
                 sig = sig.chars().take(110).collect::<String>() + "…";
             }
             text.push_str(&format!(
-                "{}-{}  {} {}{}\n",
+                "{}-{}  {} {}{}{}\n",
                 n.start_line,
                 n.end_line,
                 n.kind,
@@ -1910,7 +2105,8 @@ impl Server {
                     String::new()
                 } else {
                     format!("  {sig}")
-                }
+                },
+                definitions::named(now.further_of(self.store.as_ref(), &n.id)?)
             ));
         }
         let (mut cut, _) = truncate_lines(&text, budget.saturating_sub(20));
@@ -1937,37 +2133,106 @@ impl Server {
         let limit = num(args, &["limit", "max_results", "top_k"]).unwrap_or(20).clamp(1, 50) as usize;
         let mut seen = HashSet::new();
         let mut rows: Vec<String> = Vec::new();
-        let hits = self
-            .store
-            .find(query)?
+        let roles = Roles::read(self.store.as_ref())?;
+        // What people write stands in front of what is generated, copied or there for tests.
+        let place_of = |h: &Hit| match h.is_test {
+            true => Place::ForTests,
+            false => roles.place_of(&h.file_path),
+        };
+        let ordered = |mut hits: Vec<Hit>| {
+            hits.sort_by_key(place_of);
+            hits
+        };
+        // A table is no symbol, and stands in front of a field that is called like it.
+        let store = self.store.as_ref();
+        let name = resources::said(query).map_or(query, |(_, name)| name);
+        rows.extend(self.rows_of_resources(resources::called(store, name)?, RESOURCES_LISTED)?);
+        // A field or a column is no symbol, and is told with what has it.
+        rows.extend(members::rows(self.store.as_ref(), &roles, query)?);
+        let room = limit.saturating_sub(rows.len());
+        let mut hits = ordered(self.store.find(query)?);
+        if hits.is_empty() {
+            hits = ordered(components_by_tag(store, query)?);
+        }
+        if hits.is_empty() {
+            if let Some((said, things)) = called_otherwise(store, query)? {
+                rows.push(said);
+                hits = ordered(things);
+            }
+        }
+        hits.truncate(room);
+        seen.extend(hits.iter().map(|h| h.id.clone()));
+        // Behind what is called just so: the tables with these words, and more symbols.
+        let called = hits.len();
+        let with_words = resources::with_words(store, name)?;
+        let with_words = self.rows_of_resources(with_words, RESOURCES_LISTED.min(room - called))?;
+        let more = ordered(self.store.find_prefix(query, limit)?)
             .into_iter()
-            .chain(self.store.find_prefix(query, limit)?)
-            .chain(self.store.search(query, limit)?);
-        for h in hits {
-            if rows.len() >= limit || !seen.insert(h.id.clone()) {
-                continue;
+            .chain(roles.search(self.store.as_ref(), query, limit)?);
+        let more = more.filter(|h| seen.insert(h.id.clone()));
+        hits.extend(more.take(room - called - with_words.len()));
+        let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+        let mut nodes = self.store.nodes(&ids)?;
+        nodes.retain(|n| roles.place(n) != Place::ForTests);
+        let users = self.users_by_id(nodes)?;
+        let (used, behind) = Users::in_a_list(&hits.iter().map(|h| users.get(&h.id)).collect::<Vec<_>>());
+        for (i, (h, used)) in hits.iter().zip(used).enumerate() {
+            if i == called {
+                rows.extend(with_words.iter().cloned());
             }
             let name = if h.qualified_name.is_empty() {
                 &h.name
             } else {
                 &h.qualified_name
             };
-            rows.push(format!(
-                "{} {}  {}:{}-{}{}",
-                h.kind,
-                name,
-                h.file_path,
-                h.start_line,
-                h.end_line,
-                if h.is_test { "  [test]" } else { "" }
-            ));
+            let mark = if h.is_test {
+                "  [test]"
+            } else {
+                roles.mark(&h.file_path)
+            };
+            let row = format!(
+                "{} {}  {}:{}-{}{mark}  {used}",
+                h.kind, name, h.file_path, h.start_line, h.end_line
+            );
+            rows.push(row.trim_end().to_string());
         }
+        if hits.len() == called {
+            rows.extend(with_words);
+        }
+        rows.extend(behind);
         if rows.is_empty() {
             return Ok(format!(
                 "No symbol matches `{query}`. Try a shorter part of the name, or search_code_context with a description.\n"
             ));
         }
         Ok(rows.join("\n") + "\n")
+    }
+
+    /// `table orders  db/1.sql:1  written by 1 file, read by 2 files` for the first `most`
+    /// of these. While the graph is rebuilt nothing is said of who uses them.
+    fn rows_of_resources(&self, mut found: Vec<NodeRec>, most: usize) -> Result<Vec<String>> {
+        found.truncate(most);
+        let used = match self.rebuild_mark().0 {
+            true => vec![String::new(); found.len()],
+            false => {
+                let each: Vec<&[NodeRec]> = found.iter().map(std::slice::from_ref).collect();
+                resources::used(self.store.as_ref(), &each)?
+            }
+        };
+        let row = |(n, used): (&NodeRec, String)| format!("{}{}  {used}", asked_for(n), resources::place(n));
+        let rows = found.iter().zip(used).map(row);
+        Ok(rows.map(|row| row.trim_end().to_string()).collect())
+    }
+
+    /// Who uses each of these things, by its id, where that says something. Nothing while
+    /// the graph is rebuilt: the links of the changed files are missing then.
+    fn users_by_id(&self, mut nodes: Vec<NodeRec>) -> Result<HashMap<String, Users>> {
+        nodes.retain(can_be_used);
+        if self.rebuild_mark().0 {
+            return Ok(HashMap::new());
+        }
+        let users = users(self.store.as_ref(), &nodes)?;
+        Ok(nodes.into_iter().map(|n| n.id).zip(users).collect())
     }
 
     fn get_relevant_source(&mut self, args: &Value) -> Result<String> {
@@ -1989,9 +2254,8 @@ impl Server {
         if let Some(file) = file {
             match self.resolve_file(file) {
                 Ok(rel) => {
-                    let total = std::fs::read_to_string(self.root.join(&rel))
-                        .map(|t| t.lines().count())
-                        .unwrap_or(0);
+                    let now = self.file_now(&rel)?;
+                    let total = now.as_ref().map_or(0, |now| now.text().lines().count());
                     let start = num(&["start_line", "start", "line"])
                         .or(range.map(|r| r.0 as u64))
                         .unwrap_or(1)
@@ -2002,12 +2266,16 @@ impl Server {
                         .filter(|e| *e >= start)
                         .unwrap_or(start + 80)
                         .min(total.max(1));
-                    if start > total {
-                        out.push_str(&format!("{rel} has {total} lines; line {start} is past its end.\n"));
-                    } else {
-                        let (code, used) = truncate_lines(&self.file_lines(&rel, start, end)?, left.saturating_sub(12));
-                        out.push_str(&format!("{rel}:{start}-{end}\n```\n{code}\n```\n"));
-                        left = left.saturating_sub(used + 12);
+                    match now {
+                        None => out.push_str(&file_is_gone(&rel)),
+                        Some(_) if start > total => {
+                            out.push_str(&format!("{rel} has {total} lines; line {start} is past its end.\n"));
+                        }
+                        Some(now) => {
+                            let (code, used) = truncate_lines(&now.lines(start, end), left.saturating_sub(12));
+                            out.push_str(&format!("{rel}:{start}-{end}\n```\n{code}\n```\n"));
+                            left = left.saturating_sub(used + 12);
+                        }
                     }
                 }
                 Err(e) => out.push_str(&format!("{e}\n")),
@@ -2034,78 +2302,140 @@ impl Server {
                 json!({ "file": "orders_api/routes.py", "start_line": 1, "end_line": 60 }),
             ));
         }
-        for name in names {
-            let name = name.as_str();
-            // As the other tools read a name: `Cart.total` is the end of a qualified name.
-            let (found, note) = match self.lookup(name) {
-                Ok(Ok(found)) => found,
-                _ => Default::default(),
-            };
-            out.push_str(&note);
-            if found.is_empty() {
-                // One unknown name never fails the others.
-                let similar = self.similar(name, 5);
-                out.push_str(&format!(
-                    "`{name}`: no symbol of that name in the graph{}\n",
-                    if similar.is_empty() {
-                        "; use search_symbols with part of the name.".to_string()
-                    } else {
-                        format!("; similar: {}", similar.join(", "))
-                    }
-                ));
-                continue;
-            }
-            let nodes: Vec<NodeRec> = found.into_iter().filter(|n| n.label == NodeLabel::Symbol).collect();
-            if nodes.is_empty() {
-                out.push_str(&format!(
-                    "`{name}` is not a symbol; give a file and line range instead.\n"
-                ));
-            }
-            for n in nodes.iter().take(4) {
-                let header = format!(
-                    "{}:{}-{}  {} {}",
-                    n.file_path, n.start_line, n.end_line, n.kind, n.qualified_name
-                );
-                // The stored body is capped; a longer symbol is read from the file.
-                let stored = self.store.symbol_body(&n.id).ok().flatten().unwrap_or_default();
-                let lines = (n.end_line - n.start_line + 1).max(1) as usize;
-                let body = if stored.lines().count() >= lines {
-                    stored
-                } else {
-                    self.file_lines(&n.file_path, n.start_line as usize, n.end_line as usize)
-                        .unwrap_or(stored)
+        // Each file is read once for a call.
+        let mut files: HashMap<String, Option<FileNow>> = HashMap::new();
+        let mut asked = Vec::new();
+        for name in &names {
+            asked.push(self.to_show(name)?);
+        }
+        let shown = asked.iter().flat_map(|a| a.nodes.iter().cloned());
+        let users = self.users_by_id(shown.collect())?;
+        for asked in &asked {
+            out.push_str(&asked.before);
+            for was in &asked.nodes {
+                if !files.contains_key(&was.file_path) {
+                    files.insert(was.file_path.clone(), self.file_now(&was.file_path)?);
+                }
+                let Some(now) = &files[&was.file_path] else {
+                    out.push_str(&file_is_gone(&was.file_path));
+                    continue;
                 };
-                let hash = content_hash(body.trim_end().as_bytes());
-                // Pointed to once; asked again, it is sent whole.
-                if let Some(s) = self.session().filter(|s| s.sent.get(&n.id) == Some(&hash)) {
-                    s.sent.remove(&n.id);
+                let Some(n) = now.place_of(self.store.as_ref(), was)? else {
                     out.push_str(&format!(
-                        "{header}  (source returned earlier in this session, unchanged; ask again if it is no longer in your context)\n"
+                        "`{}`: nothing of that name is left in {} as it is now; get_file_outline shows what is there.\n",
+                        was.qualified_name, was.file_path
                     ));
                     continue;
-                }
-                let (code, used) = truncate_lines(body.trim_end(), left.saturating_sub(count(&header) + 12));
-                if code.lines().count() <= 1 && body.lines().count() > 1 {
-                    out.push_str(&format!("{header}  (does not fit the budget; ask with a larger one)\n"));
-                    continue;
-                }
-                left = left.saturating_sub(used + count(&header) + 12);
-                // Only a complete body counts as shown.
-                if code == body.trim_end() {
-                    if let Some(s) = self.session() {
-                        s.sent.insert(n.id.clone(), hash);
+                };
+                let header =
+                    |(from, to): (i64, i64)| format!("{}:{from}-{to}  {} {}", n.file_path, n.kind, n.qualified_name);
+                // The first one says where all of them are, and each has an id of its own.
+                let further = now.further_of(self.store.as_ref(), &n.id)?;
+                let first = header((n.start_line, n.end_line)) + &definitions::named(further);
+                let mut written = vec![(n.id.clone(), first, now.source_of(self.store.as_ref(), n)?)];
+                written.extend(further.iter().take(FURTHER).enumerate().map(|(nth, lines)| {
+                    let source = now.lines(lines.0 as usize, lines.1 as usize);
+                    // Like the first one, which begins with its first word.
+                    let source = source.trim_start().to_string();
+                    (format!("{}#{}", n.id, nth + 2), header(*lines), source)
+                }));
+                for (id, header, body) in written {
+                    let hash = content_hash(body.trim_end().as_bytes());
+                    // Pointed to once; asked again, it is sent whole.
+                    if let Some(s) = self.session().filter(|s| s.sent.get(&id) == Some(&hash)) {
+                        s.sent.remove(&id);
+                        out.push_str(&format!(
+                            "{header}  (source returned earlier in this session, unchanged; ask again if it is no longer in your context)\n"
+                        ));
+                        continue;
                     }
+                    let used_by = users.get(&id).map_or(String::new(), |u| u.with_places() + "\n");
+                    let around = count(&header) + count(&used_by) + 12;
+                    let (code, used) = truncate_lines(body.trim_end(), left.saturating_sub(around));
+                    if code.lines().count() <= 1 && body.lines().count() > 1 {
+                        let way = if budget < MAX_BUDGET {
+                            "with a larger one"
+                        } else {
+                            "for it alone"
+                        };
+                        out.push_str(&format!("{header}  (does not fit the budget; ask {way})\n"));
+                        continue;
+                    }
+                    left = left.saturating_sub(used + around);
+                    // Only a complete body counts as shown.
+                    if code == body.trim_end() {
+                        if let Some(s) = self.session() {
+                            s.sent.insert(id, hash);
+                        }
+                    }
+                    out.push_str(&format!("{header}\n{used_by}```\n{code}\n```\n"));
                 }
-                out.push_str(&format!("{header}\n```\n{code}\n```\n"));
             }
-            if nodes.len() > 4 {
-                out.push_str(&format!(
-                    "`{name}` names {} symbols; the first 4 are shown.\n",
-                    nodes.len()
-                ));
-            }
+            out.push_str(&asked.after);
         }
         out.push_str(&commit_line(&commit));
+        Ok(out)
+    }
+
+    /// The symbols whose source is shown for a name, as the other tools read one:
+    /// `Cart.total` is the end of a qualified name.
+    fn to_show(&self, name: &str) -> Result<ToShow> {
+        let (found, before) = match self.lookup(name) {
+            Ok(Ok(found)) => found,
+            _ => Default::default(),
+        };
+        let mut out = ToShow {
+            before,
+            ..ToShow::default()
+        };
+        if found.is_empty() {
+            // One unknown name never fails the others.
+            let told = members::told(&members::called(self.store.as_ref(), name).unwrap_or_default());
+            if !told.is_empty() {
+                out.before.push_str(&format!("{told}\n"));
+                return Ok(out);
+            }
+            let similar = self.similar(name, 5);
+            out.before.push_str(&format!(
+                "`{name}`: no symbol of that name in the graph{}\n",
+                if similar.is_empty() {
+                    "; use search_symbols with part of the name.".to_string()
+                } else {
+                    format!("; similar: {}", similar.join(", "))
+                }
+            ));
+            return Ok(out);
+        }
+        let others = without_source(self.store.as_ref(), name, &found)?;
+        if found.iter().all(|n| n.label != NodeLabel::Symbol) {
+            out.before.push_str(&format!(
+                "`{name}` is not a symbol; give a file and line range instead.\n"
+            ));
+            out.before.extend(others.iter().map(|line| format!("{line}\n")));
+            return Ok(out);
+        }
+        out.after = others
+            .iter()
+            .map(|line| format!("Also called `{name}`: {line}\n"))
+            .collect();
+        for thing in found.iter().filter(|n| n.label == NodeLabel::Symbol).take(SHOWN) {
+            if let Some(places) = also_written_in(self.store.as_ref(), thing)? {
+                out.after.push_str(&format!("{places}\n"));
+            }
+        }
+        if let Some(found) = Namesakes::of_code(self.store.as_ref(), name, &found)? {
+            out.nodes = found.all.iter().take(SHOWN).map(|d| d.whole().clone()).collect();
+            out.after.push_str(&found.others(name, SHOWN));
+            return Ok(out);
+        }
+        out.nodes = found.into_iter().filter(|n| n.label == NodeLabel::Symbol).collect();
+        if out.nodes.len() > SHOWN {
+            out.after.push_str(&format!(
+                "`{name}` names {} symbols; the first {SHOWN} are shown.\n",
+                out.nodes.len()
+            ));
+            out.nodes.truncate(SHOWN);
+        }
         Ok(out)
     }
 
@@ -2113,18 +2443,8 @@ impl Server {
         let budget = budget_arg(args, DEFAULT_TOOL_BUDGET);
         let (service, note) = self.service_arg(args);
         let service = service.as_deref();
-        let (mut text, used) = truncate_lines(&architecture(self.store.as_ref(), service)?, budget);
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        // Room left: add the symbols most of the code depends on.
-        if budget.saturating_sub(used) > 200 {
-            if let Ok(map) = repo_map(self.store.as_ref(), service, budget - used) {
-                text.push('\n');
-                text.push_str(&map);
-            }
-        }
-        Ok(note + &text)
+        let text = architecture_within(self.store.as_ref(), service, budget)?;
+        Ok(note + &see_more_by(&text, |needed| way_to_more(needed, budget)))
     }
 
     fn recall_memory(&mut self, args: &Value) -> Result<String> {
@@ -2166,9 +2486,9 @@ impl Server {
             out.push_str("No stored fact or page matches.\n");
         } else if found.omitted > 0 {
             out.push_str(&format!(
-                "{} more fact(s) not shown; ask with a budget of about {}.\n",
+                "{} more fact(s) not shown. {}\n",
                 found.omitted,
-                budget * 2
+                way_to_more(found.needed, budget)
             ));
         }
         Ok(out)
@@ -2262,5 +2582,29 @@ impl Server {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_larger_budget_is_named_as_long_as_there_is_one() {
+        let all = "Ask with a budget of about 1900 tokens to see all.";
+        assert_eq!(
+            (way_to_more(1801, 1500), way_to_more(1900, 1500)),
+            (all.into(), all.into())
+        );
+        let largest = "Ask with a budget of 9000 tokens, the largest, to see more.";
+        assert_eq!(way_to_more(9001, 1500), largest);
+        assert_eq!(way_to_more(30_000, 8999), largest);
+        // One that asks for more than the largest gets the largest.
+        let asked = budget_arg(&json!({ "budget": 20_000 }), DEFAULT_TOOL_BUDGET);
+        assert_eq!(asked, 9000);
+        assert_eq!(
+            way_to_more(9500, asked),
+            "No answer is larger than this one: ask for a part of it."
+        );
     }
 }

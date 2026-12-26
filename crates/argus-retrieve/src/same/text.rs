@@ -76,17 +76,12 @@ fn line(p: &Pair) -> String {
         }
         .to_string()
     }));
+    let (new, old) = (place(&s.new), place(&s.old));
     let says = match p.level {
-        Level::Same => "has the same code as".to_string(),
-        Level::Nearly => format!("is nearly the same as, likeness {:.2},", s.likeness),
+        Level::Same => format!("{new} has the same code as {old}"),
+        Level::Nearly => format!("{new} is nearly the same as {old}, likeness {:.2}", s.likeness),
     };
-    let differ = differ(&p.differences);
-    format!(
-        "{} {says} {}, {}{differ}",
-        place(&s.new),
-        place(&s.old),
-        about.join(", ")
-    )
+    format!("{says}, {}{}", about.join(", "), differ(&p.differences))
 }
 
 fn differ(d: &Differences) -> String {

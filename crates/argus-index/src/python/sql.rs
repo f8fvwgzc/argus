@@ -132,11 +132,16 @@ pub(super) fn skip_docstring(statement: Node, ctx: &mut Ctx) {
 }
 
 /// Facts from SQL in a string, an f-string, a concatenation or a text that is
-/// formatted, and from a constant that is formatted here.
+/// formatted, and from a constant that is formatted here. The text of a constant is its
+/// own: who reads `FIND_ORDER` uses the table in it.
 pub(super) fn text_facts(node: Node, ctx: &mut Ctx, scope: &Scope) {
     if ctx.sql_seen.contains(&node.id()) {
         return;
     }
+    let scope = &Scope {
+        owner_id: scope.user_id,
+        ..*scope
+    };
     if let Some(text) = filled_text_of(node, ctx.src) {
         ctx.sql_seen.extend(text.nodes.iter().copied());
         let by = text.nodes.iter().filter_map(|n| ctx.running.get(n)).min().copied();

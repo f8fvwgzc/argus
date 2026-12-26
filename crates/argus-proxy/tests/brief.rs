@@ -104,7 +104,7 @@ fn a_brief_has_the_code_the_facts_and_the_earlier_work() {
     assert!(text.ends_with(&format!("\n{CONTEXT_CLOSE}")), "{text}");
     for part in [
         "# Code for this work",
-        "billing.py:1-3  function billing.charge_card",
+        "billing.py:1-3  function charge_card",
         "[decision] billing.py keeps amounts in cents",
         "## Earlier work here\n- 2026-11-12, work on \"Round the amounts\" by Claude Opus 5 · high.",
     ] {

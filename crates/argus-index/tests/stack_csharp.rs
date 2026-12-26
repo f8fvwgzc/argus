@@ -83,8 +83,8 @@ fn queues(src: &str) -> Vec<String> {
     publish.chain(consume.iter().map(|f| format!("consume {f}"))).collect()
 }
 
-/// Every fact and site of the reader. What a class extends and what a name means
-/// are none of its.
+/// Every fact and site of the reader. What a class extends, what it has and what a
+/// name means are none of its.
 fn anything(parsed: &ParsedFile) -> Vec<String> {
     let of_others = [
         fact::RATIONALE,
@@ -92,6 +92,8 @@ fn anything(parsed: &ParsedFile) -> Vec<String> {
         fact::BOUND,
         fact::TYPED,
         fact::FIELD,
+        fact::MEMBERS,
+        fact::REFERENCE,
         fact::RETURNS,
     ];
     let facts = parsed.facts.iter().filter(|f| !of_others.contains(&f.kind.as_str()));
@@ -498,8 +500,9 @@ static int CreateOrder() => 1;
     );
 }
 
+/// Its routes stand behind a path that the caller knows, so none is certain.
 #[test]
-fn a_builder_that_comes_in_has_an_unknown_prefix() {
+fn a_builder_that_comes_in_has_routes_behind_its_own_path() {
     let src = r#"
 public static class OrdersApi
 {
@@ -509,6 +512,7 @@ public static class OrdersApi
         var api = versioned.MapGroup("api/orders").HasApiVersion(1, 0);
         api.MapGet("/{id:int}", Get);
         routes.MapPut("/orders", Other.Put);
+        routes.MapDelete("/", () => 1);
         return routes;
     }
     public static int Get(int id) => id;
@@ -517,8 +521,9 @@ public static class OrdersApi
     assert_eq!(
         routes(src),
         [
-            "GET ${routes}/api/orders/{id} [OrdersApi.Get] ?",
-            "PUT ${routes}/orders [OrdersApi.MapOrders] -> Other.Put ?"
+            "GET /api/orders/{id} [OrdersApi.Get] ?",
+            "PUT /orders [OrdersApi.MapOrders] -> Other.Put ?",
+            "DELETE / [OrdersApi.MapOrders] ?"
         ]
     );
 }
@@ -550,7 +555,7 @@ static class All
             "/v1 [App] -> MapCarts",
             "/stock [App] -> StockEndpoints.Register",
             "[All.MapAll] -> MapOrders ?",
-            "${routes}/inner [All.MapAll] -> MapCarts ?",
+            "/inner [All.MapAll] -> MapCarts ?",
         ]
     );
 }

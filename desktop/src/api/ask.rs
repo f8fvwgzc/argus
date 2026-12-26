@@ -62,6 +62,8 @@ wire! {
         pub path: String,
         pub line: i64,
         pub certainty: String,
+        /// What it rests on when it is a guess; empty from an older daemon.
+        pub guess: String,
     }
 
     /// Something the name can mean.
@@ -88,7 +90,7 @@ wire! {
 pub enum Certainty {
     /// Every link was read from the source.
     Certain,
-    /// At least one link was matched by its name only.
+    /// At least one link is a guess, most often matched by its name only.
     Maybe,
     /// There is something, but not what it leads to.
     Unknown,
@@ -141,13 +143,16 @@ mod tests {
                 "text": "a calls create_order", "name": "a", "path": "api/a.py", "line": 21, "end_line": 21,
                 "via": "calls", "id": "5c0e", "chain": [
                     {"text": "a calls b", "path": "api/a.py", "line": 21, "certainty": "certain"},
-                    {"text": "b calls create_order", "path": "api/b.py", "line": 4, "certainty": "maybe"}]}]}],
+                    {"text": "b calls create_order", "path": "api/b.py", "line": 4, "certainty": "maybe",
+                     "guess": "name"}]}]}],
             "notes": ["One."], "candidates": [],
             "index": {"commit": "c0ffee", "files": 812, "at": 1_734_400_000, "fresh": true}}));
         assert!(answer.answered && !answer.asks_which() && !answer.is_way() && answer.why.is_none());
         let group = &answer.groups[0];
         assert_eq!((Certainty::parse(&group.certainty), group.more), (Certainty::Maybe, 3));
-        assert_eq!(group.rows[0].chain[1].line, 4);
+        let chain = &group.rows[0].chain;
+        assert_eq!((chain[1].line, chain[1].guess.as_str()), (4, "name"));
+        assert_eq!(chain[0].guess, "");
         assert!(answer.index.fresh && answer.index.files == 812);
     }
 

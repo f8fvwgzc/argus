@@ -1,7 +1,7 @@
 //! Fact sites: endpoints, tables, queues, base classes and references.
 
 use crate::support::{edge, edges_from, expect, node, run, Repo};
-use argus_core::{endpoint_id, fact, kind, queue_id, table_id, EdgeType, NodeLabel};
+use argus_core::{endpoint_id, endpoint_id_in, fact, kind, queue_id, table_id, EdgeType, NodeLabel};
 
 /// A Python service with one handler per `(route, method)` given.
 fn api(routes: &[(&str, &str, bool)]) -> (Repo, Vec<String>) {
@@ -60,8 +60,8 @@ fn a_route_that_is_not_a_literal_is_exposed_as_inferred() {
 #[test]
 fn two_spellings_of_one_route_are_one_endpoint() {
     let (mut r, handlers) = api(&[("/orders/{order_id}", "GET", true)]);
-    r.file("legacy/routes.py", "legacy");
-    let legacy = r.function("legacy/routes.py", "show");
+    r.file("orders_api/legacy.py", "orders_api");
+    let legacy = r.function("orders_api/legacy.py", "show");
     r.fact(&legacy, fact::API_EXPOSE, "/orders/<int:id>/", "GET", 4, true);
     let res = run(&r);
     let id = endpoint_id("GET", "/orders/{}");
@@ -69,7 +69,70 @@ fn two_spellings_of_one_route_are_one_endpoint() {
     expect(&res, EdgeType::ExposesApi, &legacy, &id, "static", 0.90);
     assert_eq!(res.nodes.len(), 1);
     // The first handler by file path describes the node.
-    assert_eq!(node(&res, NodeLabel::ApiEndpoint, &id).service, "legacy");
+    let endpoint = node(&res, NodeLabel::ApiEndpoint, &id);
+    assert_eq!(endpoint.file_path, "orders_api/legacy.py");
+}
+
+#[test]
+fn two_services_with_one_route_have_an_endpoint_each() {
+    let (mut r, handlers) = api(&[("/orders/{order_id}", "GET", true)]);
+    r.file("legacy/routes.py", "legacy");
+    let legacy = r.function("legacy/routes.py", "show");
+    r.fact(&legacy, fact::API_EXPOSE, "/orders/<int:id>/", "GET", 4, true);
+    let client = r.function("gateway/client.ts", "loadOrder");
+    r.fact(&client, fact::API_CALL, "/orders/7", "GET", 6, true);
+    let res = run(&r);
+    for (handler, service, line) in [(&handlers[0], "orders_api", 10), (&legacy, "legacy", 4)] {
+        let id = endpoint_id_in(service, "GET", "/orders/{}");
+        expect(&res, EdgeType::ExposesApi, handler, &id, "static", 0.90);
+        assert_eq!(edges_from(&res, EdgeType::ExposesApi, handler).len(), 1);
+        let endpoint = node(&res, NodeLabel::ApiEndpoint, &id);
+        assert_eq!(endpoint.name, "GET /orders/{}");
+        assert_eq!((endpoint.service.as_str(), endpoint.start_line), (service, line));
+    }
+    // The path does not say which of them answers.
+    let open = "unresolved:GET /orders/7";
+    expect(&res, EdgeType::CallsApi, &client, open, "unresolved", 0.0);
+}
+
+#[test]
+fn a_stand_in_of_a_test_is_no_second_endpoint_and_not_its_place() {
+    let (mut r, handlers) = api(&[("/orders", "GET", true)]);
+    r.test_file("e2e/stub.py", "e2e");
+    let stub = r.function("e2e/stub.py", "orders");
+    r.fact(&stub, fact::API_EXPOSE, "/orders", "GET", 3, true);
+    let client = r.function("gateway/client.ts", "loadOrders");
+    r.fact(&client, fact::API_CALL, "/orders", "GET", 6, true);
+    let id = endpoint_id("GET", "/orders");
+    let res = run(&r);
+    for handler in [&handlers[0], &stub] {
+        expect(&res, EdgeType::ExposesApi, handler, &id, "static", 0.90);
+    }
+    expect(&res, EdgeType::CallsApi, &client, &id, "inferred", 0.60);
+    let endpoint = node(&res, NodeLabel::ApiEndpoint, &id);
+    assert_eq!(endpoint.file_path, "orders_api/routes.py");
+    assert_eq!(res.nodes.len(), 1);
+}
+
+#[test]
+fn a_request_that_names_what_can_be_left_out_goes_to_the_endpoint_of_its_service() {
+    let mut r = Repo::new();
+    // `{controller=Home}/{action=Index}` makes `/orders` of `/orders/index`.
+    r.file("shop/OrdersController.cs", "shop");
+    let index = r.method("shop/OrdersController.cs", "OrdersController", "index");
+    r.fact(&index, fact::API_EXPOSE, "/orders/index", "GET", 5, false);
+    let start = r.file("shop/Program.cs", "shop");
+    r.fact(&start, fact::API_IMPLIED, "/home/index", "", 2, true);
+    r.file("api/routes.py", "api");
+    let orders = r.function("api/routes.py", "orders");
+    r.fact(&orders, fact::API_EXPOSE, "/orders", "GET", 3, true);
+    r.file("web/client.ts", "web");
+    let client = r.function("web/client.ts", "loadOrders");
+    r.fact(&client, fact::API_CALL, "/orders/index", "GET", 6, true);
+    let res = run(&r);
+    let own = endpoint_id_in("shop", "GET", "/orders");
+    expect(&res, EdgeType::ExposesApi, &index, &own, "inferred", 0.50);
+    expect(&res, EdgeType::CallsApi, &client, &own, "inferred", 0.60);
 }
 
 #[test]
@@ -293,6 +356,36 @@ fn a_table_model_that_is_not_a_literal_is_inferred() {
     let table = table_id("${prefix}_events");
     expect(&res, EdgeType::ReadsFrom, &model, &table, "inferred", 0.50);
     expect(&res, EdgeType::WritesTo, &model, &table, "inferred", 0.50);
+}
+
+/// `mailQueue.add("welcome", { id })` with `import { mailQueue } from "./queues"`
+#[test]
+fn a_message_through_an_object_of_another_file_goes_to_the_queue_that_it_stands_for() {
+    let mut r = Repo::new();
+    r.file("src/queues.ts", "src");
+    r.file("src/orders.ts", "src");
+    let place = r.function("src/orders.ts", "placeOrder");
+    for (line, name) in [(4, "mailQueue"), (5, "seen"), (6, "unknown")] {
+        r.import("src/orders.ts", "./queues", name, name);
+        r.fact(&place, fact::QUEUE_PUBLISH, "", "queue", line, true);
+        r.target(name);
+    }
+    let module = r.id_of_module("src/queues.ts");
+    r.fact(&module, fact::QUEUE_OBJECT, "mailQueue,default", "mail", 1, true);
+    r.fact(&module, fact::QUEUE_OBJECT, "unknown", "${name}", 1, false);
+    let res = run(&r);
+    expect(&res, EdgeType::Publishes, &place, &queue_id("mail"), "static", 0.90);
+    expect(
+        &res,
+        EdgeType::Publishes,
+        &place,
+        &queue_id("${name}"),
+        "inferred",
+        0.50,
+    );
+    // Of `seen` its file says nothing: it can be a set of names.
+    assert_eq!(edges_from(&res, EdgeType::Publishes, &place).len(), 2);
+    assert_eq!(node(&res, NodeLabel::Queue, &queue_id("mail")).kind, "queue");
 }
 
 #[test]

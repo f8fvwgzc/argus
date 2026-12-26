@@ -7,9 +7,12 @@
 
 mod common;
 
-use argus_core::{kind, lang, method, AppRecord, EdgeType, NodeLabel, NodeRec, ParsedFile, Resolved};
+use argus_core::{
+    kind, lang, method, AppRecord, Direction, EdgeType, MemoryRec, NodeLabel, NodeRec, ParsedFile, Resolved,
+};
 use argus_store::{GraphStore, Store};
-use common::{edge, file, open, placeholder, sym, COMMIT, NOW};
+use common::{edge, file, open, placeholder, sorted, sym, COMMIT, NOW};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
@@ -58,6 +61,25 @@ fn note(id: &str) -> AppRecord {
         updated_at: NOW,
         data: format!("{{\"text\":\"{}\"}}", "word ".repeat(400)),
     }
+}
+
+fn remember(store: &Store, text: &str) {
+    let fact = MemoryRec {
+        id: text.into(),
+        text: text.into(),
+        created_at: NOW,
+        valid_at: NOW,
+        ..MemoryRec::default()
+    };
+    store.put_memory(&fact).unwrap();
+}
+
+/// The remembered facts that a search for `text` finds, in the order of the alphabet.
+fn remembered(store: &Store, text: &str) -> Vec<String> {
+    let found = store.search_memories(text, 10, false).unwrap();
+    let mut texts: Vec<String> = found.into_iter().map(|(fact, _)| fact.text).collect();
+    texts.sort();
+    texts
 }
 
 fn log(dir: &TempDir) -> PathBuf {
@@ -198,6 +220,65 @@ fn an_index_that_lost_rows_is_built_again_by_the_write_that_meets_it() {
     assert_eq!(found(&store, "cancel order")[0], "cancel_order");
 }
 
+/// An index that is made over a row takes a word in up to its zero byte, and looks for another
+/// one when the row goes: the row could never be deleted again.
+#[test]
+fn a_zero_byte_in_a_text_is_stored_as_a_space() {
+    let (_dir, store) = open();
+    let mut a = parsed(A, &["create_order"]);
+    a.symbols[0].signature = "def create_order(separator=\"either\0\")".to_string();
+    store.insert_parsed(&a, COMMIT, NOW).unwrap();
+    remember(&store, "Ship\0on Monday");
+    let stored = store.symbols_in_file(A).unwrap().remove(0);
+    assert_eq!(stored.signature, "def create_order(separator=\"either \")");
+    assert_eq!(remembered(&store, "monday"), ["Ship on Monday"]);
+    // Both rows can be changed.
+    remember(&store, "Ship\0on Monday");
+    write(&store, A, &["cancel_order"]);
+    assert_eq!(found(&store, "order"), ["cancel_order"]);
+}
+
+#[test]
+fn a_row_with_a_zero_byte_that_an_older_version_stored_can_be_deleted() {
+    let (dir, store) = open();
+    if !store.fts_enabled() {
+        return;
+    }
+    write(&store, A, &["create_order"]);
+    remember(&store, "Ship on Monday");
+    drop(store);
+    let older = lbug::Database::new(db(&dir), lbug::SystemConfig::default()).unwrap();
+    let conn = lbug::Connection::new(&older).unwrap();
+    conn.query("LOAD fts;").unwrap();
+    // The rows are written before their index is made, as in a first run.
+    for (table, index, column) in [("Symbol", "sym_fts", "doc"), ("Memory", "mem_fts", "text")] {
+        conn.query(&format!("CALL DROP_FTS_INDEX('{table}', '{index}');"))
+            .unwrap();
+        let mut write = conn
+            .prepare(&format!("MATCH (n:{table}) SET n.{column} = $text;"))
+            .unwrap();
+        let text = lbug::Value::String("(separator = \"either\0\")".to_string());
+        conn.execute(&mut write, vec![("text", text)]).unwrap();
+        let columns = if table == "Symbol" {
+            "'name', 'qualified_name', 'signature', 'doc', 'search_text'"
+        } else {
+            "'text', 'key', 'tags_text', 'signals'"
+        };
+        conn.query(&format!("CALL CREATE_FTS_INDEX('{table}', '{index}', [{columns}]);"))
+            .unwrap();
+    }
+    drop(conn);
+    drop(older);
+    let store = Store::open(&db(&dir)).unwrap();
+    store.delete_file(A).unwrap();
+    assert!(found(&store, "order").is_empty());
+    write(&store, A, &["cancel_order"]);
+    assert_eq!(found(&store, "order"), ["cancel_order"]);
+    let to = dir.path().join("copy.lbug");
+    assert!(store.copy_code(&to, "graph", NOW).unwrap(), "a copy forgets the facts");
+    assert!(remembered(&Store::open(&to).unwrap(), "either").is_empty());
+}
+
 #[test]
 fn a_kill_without_the_extension_is_remembered_until_it_is_there() {
     let Some(dir) = killed_store() else { return };
@@ -205,6 +286,180 @@ fn a_kill_without_the_extension_is_remembered_until_it_is_there() {
     assert!(!log(&dir).exists(), "the log was written back without the index");
     let store = Store::open(&db(&dir)).unwrap();
     assert!(found(&store, "cancel order").contains(&"cancel_order".to_string()));
+}
+
+/// Hands over the folder of an open database that has just made the index of its facts
+/// and has not written its log back. Does nothing without the fts extension.
+fn with_an_index_in_the_log(look: impl FnOnce(&TempDir)) {
+    let (dir, store) = open();
+    if !store.fts_enabled() {
+        return;
+    }
+    write(&store, A, &["create_order"]);
+    remember(&store, "Ship on Monday");
+    drop(store);
+    let database = lbug::Database::new(db(&dir), lbug::SystemConfig::default().auto_checkpoint(false)).unwrap();
+    let conn = lbug::Connection::new(&database).unwrap();
+    conn.query("LOAD fts;").unwrap();
+    conn.query("CALL DROP_FTS_INDEX('Memory', 'mem_fts');").unwrap();
+    // A checkpoint begins with a new file, and there can be none in a folder that is only
+    // read. The making of the index needs one file too, which is therefore there.
+    std::fs::write(dir.path().join("graph.lbug.shadow"), "").unwrap();
+    let folder = |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    folder(0o555);
+    let made = conn.query("CALL CREATE_FTS_INDEX('Memory', 'mem_fts', ['text', 'key', 'tags_text', 'signals']);");
+    folder(0o755);
+    let error = made.expect_err("the checkpoint that follows the index fails");
+    assert!(error.to_string().contains("post-commit checkpoint failed"), "{error}");
+    look(&dir);
+}
+
+/// LadybugDB ends the process that opens a database whose log holds a full-text index.
+#[test]
+fn a_database_killed_right_after_an_index_was_made_opens_again_with_all_its_rows() {
+    with_an_index_in_the_log(|dir| {
+        let dir = killed(dir);
+        let store = Store::open(&db(&dir)).unwrap();
+        assert_eq!(store.damaged_log(), None, "nothing is lost");
+        assert_eq!(found(&store, "create order"), ["create_order"]);
+        assert_eq!(remembered(&store, "monday"), ["Ship on Monday"]);
+        // The indexes are whole: rows can be added and deleted.
+        remember(&store, "Test on Sunday");
+        write(&store, A, &["cancel_order"]);
+        assert_eq!(found(&store, "order"), ["cancel_order"]);
+        drop(store);
+        let store = Store::open(&db(&dir)).unwrap();
+        assert_eq!(remembered(&store, "ship test"), ["Ship on Monday", "Test on Sunday"]);
+    });
+}
+
+const PATH_TO_OPEN: &str = "ARGUS_TEST_LOG_OF_ANOTHER";
+
+/// Not a test of its own: the second process of the one below.
+#[test]
+fn another_process() {
+    if let Some(path) = std::env::var_os(PATH_TO_OPEN) {
+        let error = Store::open(&PathBuf::from(path)).expect_err("the first process holds the file");
+        assert!(argus_store::is_in_use(&error), "{error:#}");
+    }
+}
+
+#[test]
+fn the_log_of_a_database_that_another_process_has_open_is_left_alone() {
+    with_an_index_in_the_log(|dir| {
+        let before = std::fs::read(log(dir)).unwrap();
+        let mut other = std::process::Command::new(std::env::current_exe().unwrap());
+        let run = other.args(["--exact", "another_process"]).env(PATH_TO_OPEN, db(dir));
+        assert!(run.output().unwrap().status.success());
+        assert_eq!(std::fs::read(log(dir)).unwrap(), before);
+    });
+}
+
+/// A process that is killed while an index is made or dropped leaves tables of it, and no index.
+#[test]
+fn an_index_is_made_over_what_a_stopped_one_left_behind() {
+    let (dir, store) = open();
+    if !store.fts_enabled() {
+        return;
+    }
+    write(&store, A, &["create_order"]);
+    drop(store);
+    let raw = lbug::Database::new(db(&dir), lbug::SystemConfig::default()).unwrap();
+    let conn = lbug::Connection::new(&raw).unwrap();
+    for statement in [
+        "LOAD fts;",
+        "CALL enable_internal_catalog=true;",
+        "CALL _DROP_FTS_INDEX('Symbol', 'sym_fts');",
+        "CHECKPOINT;",
+    ] {
+        conn.query(statement).unwrap();
+    }
+    drop(conn);
+    drop(raw);
+    let store = Store::open(&db(&dir)).unwrap();
+    assert_eq!(found(&store, "create order"), ["create_order"]);
+    write(&store, A, &["cancel_order"]);
+    assert_eq!(found(&store, "order"), ["cancel_order"]);
+}
+
+/// Functions of which each calls the next one: enough calls for a bulk load.
+fn chain(store: &Store) -> Resolved {
+    let f = file(C, "orders_api", lang::PYTHON);
+    let symbols: Vec<_> = (0..2_501)
+        .map(|i| sym(&f, &format!("step_{i}"), kind::FUNCTION, i, i))
+        .collect();
+    let edges = symbols
+        .windows(2)
+        .map(|two| edge(&two[0].id, &two[1].id, EdgeType::Calls, 0.95, method::STATIC, C, 1, 1))
+        .collect();
+    let parsed = ParsedFile {
+        file: Some(f),
+        symbols,
+        ..ParsedFile::default()
+    };
+    store.insert_parsed(&parsed, COMMIT, NOW).unwrap();
+    Resolved {
+        edges,
+        ..Resolved::default()
+    }
+}
+
+fn move_by_a_line(calls: &mut Resolved) {
+    calls.edges.iter_mut().for_each(|e| e.end_line += 1);
+}
+
+/// Whether the next process finds these calls when this one is killed now.
+fn assert_on_the_disk(calls: &Resolved, (dir, store): (&TempDir, &Store)) {
+    store.put_records(&[note("the last one")]).unwrap();
+    let copy = killed(dir);
+    let next = Store::open(&db(&copy)).unwrap();
+    let from: Vec<String> = calls.edges.iter().map(|e| e.from.clone()).collect();
+    let stored = next.edges(&from, &[], Direction::Out).unwrap();
+    assert!(sorted(stored) == sorted(calls.edges.clone()));
+}
+
+/// LadybugDB has the rows of a bulk load in no log: they are on the disk when the
+/// checkpoint after it has gone well.
+#[test]
+fn edges_that_are_only_in_memory_are_not_called_stored() {
+    let (dir, store) = open();
+    let mut calls = chain(&store);
+    store.replace_edges(&calls, COMMIT, NOW).unwrap();
+    move_by_a_line(&mut calls);
+    // A checkpoint begins with a file of this name.
+    let in_its_way = dir.path().join("graph.lbug.shadow");
+    std::fs::create_dir_all(in_its_way.join("kept")).unwrap();
+    // The second time nothing differs in memory.
+    for _ in 0..2 {
+        let error = store.replace_edges(&calls, COMMIT, NOW).expect_err("no checkpoint");
+        let start = "the edges cannot be written to the file of the graph: ";
+        assert!(format!("{error:#}").starts_with(start), "{error:#}");
+        assert_eq!(store.last_edge_changes(), 0);
+    }
+    std::fs::remove_dir_all(&in_its_way).unwrap();
+    store.replace_edges(&calls, COMMIT, NOW).unwrap();
+    assert_on_the_disk(&calls, (&dir, &store));
+}
+
+/// On a disk that is nearly full the checkpoint after a bulk load can fail.
+#[test]
+fn stored_edges_are_not_given_up_for_a_bulk_load_without_room_for_it() {
+    let (dir, store) = open();
+    let mut calls = chain(&store);
+    let nearly_full = |calls: &Resolved| {
+        // The file says that it is larger than any disk.
+        let file = std::fs::OpenOptions::new().write(true).open(db(&dir)).unwrap();
+        let size = file.metadata().unwrap().len();
+        file.set_len(1 << 43).unwrap();
+        store.replace_edges(calls, COMMIT, NOW).unwrap();
+        file.set_len(size).unwrap();
+    };
+    store.replace_edges(&calls, COMMIT, NOW).unwrap();
+    assert!(!log(&dir).exists(), "a bulk load writes the log back");
+    move_by_a_line(&mut calls);
+    nearly_full(&calls);
+    assert!(log(&dir).is_file(), "the log has the edges");
+    assert_on_the_disk(&calls, (&dir, &store));
 }
 
 #[test]

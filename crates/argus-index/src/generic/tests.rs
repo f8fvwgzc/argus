@@ -301,7 +301,7 @@ fn doc_lines_come_from_comments_above() {
         "\"The subtotal with tax.\"",
         "total(cart) = 1",
     ];
-    let leading_doc = |index, comment, name| SourceLines::new(lines.to_vec()).leading_doc(index, comment, name);
+    let leading_doc = |index, comment, name| SourceLines::new(lines.to_vec()).leading_doc(index, comment, name).line;
     assert_eq!(leading_doc(4, "//", "subtotal"), "Adds up the item prices.");
     assert_eq!(leading_doc(8, "--", "applyTax"), "Adds the tax.");
     assert_eq!(leading_doc(11, "#", "checkout"), "Prices the cart.");
@@ -335,14 +335,33 @@ fn test_files_are_known_by_their_path() {
         "src/test/java/CartTest.java",
         "app/spec/cart_spec.rb",
         "web/__tests__/cart.dart",
+        "e2e/install.sh",
         "shop/cart_test.go",
         "CartTests.swift",
         "test_cart.exs",
         "ShopTest.kt",
+        "cart_spec.rb",
+        "src/cart/tests.rs",
+        "src/test_support.rs",
+        "engine/src/testutil.rs",
+        "src/bin/test_server.rs",
+        "src/test/resources/shop/src/main/java/shop/Cart.java",
     ] {
         assert!(is_test_path(path), "{path}");
     }
-    for path in ["src/cart.rs", "shop/contest.go", "latest.rb", "testing/cart.c"] {
+    for path in [
+        "src/cart.rs",
+        "shop/contest.go",
+        "latest.rb",
+        "testing/cart.c",
+        "src/e2e/keys.rs",
+        // A tool that is described, and the output of tests.
+        "src/tools/cart_spec.rs",
+        "src/test_output.rs",
+        "models/price_spec.go",
+        "shop/src/main/java/shop/AbTest.java",
+        "shop/src/main/kotlin/shop/test/Exam.kt",
+    ] {
         assert!(!is_test_path(path), "{path}");
     }
 }

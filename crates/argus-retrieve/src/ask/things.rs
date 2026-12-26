@@ -4,18 +4,23 @@ use super::answers::*;
 use super::calls::calls;
 use super::covers::tests;
 use super::data::{tables, users, ROUTES_KNOWN, TABLES_KNOWN};
-use super::forms::{Access, Asked, Form, Things};
+use super::forms::{Access, Asked, Form, Name, Things};
+use super::guess::{Guess, ABOUT_ROUTES};
 use super::services::services;
 use super::uses::{callers, requests};
 use super::{
     a_word, candidate, count_of, first_of, kind_word, kinds_of, named, number, refused, Answer, Asking, Group, Row,
-    Subject, STOPPED_EARLY,
+    Subject, CONSTANTS_KNOWN, STOPPED_EARLY,
 };
+use crate::definitions;
+use crate::members::{self, Member};
 use crate::names::display_name;
 use crate::ontology::{Certainty, Given};
+use crate::roles::Roles;
+use crate::whole_type::also_written_in;
 use anyhow::Result;
-use argus_core::{kind, Direction, EdgeType, NodeLabel, NodeRec};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use argus_core::{kind, method, Direction, EdgeType, NodeLabel, NodeRec};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use NodeLabel::{ApiEndpoint, DbTable, File, Queue, Service, Symbol};
 
 // ---------------------------------------------------------------------------
@@ -72,7 +77,7 @@ pub(super) fn defined(a: &mut Asking, asked: &Asked) -> Result<Answer> {
             Ok(n) => vec![n],
             Err(no) => return Ok(no),
         },
-        None => a.meanings_of(name)?,
+        None => a.found_for(name)?,
     };
     // Code is defined somewhere, and so is a table that a file describes. Any
     // other table and a queue are only named by the code that uses them, and a
@@ -85,16 +90,26 @@ pub(super) fn defined(a: &mut Asking, asked: &Asked) -> Result<Answer> {
         _ => 2,
     };
     let Some(best) = found.iter().map(rank).min() else {
-        return a.nothing_called(name, &ANY);
+        let members = match name.hint {
+            None => members::called(a.store, &name.text)?,
+            Some(_) => Vec::new(),
+        };
+        return match members.is_empty() {
+            true => a.nothing_called(name, &ANY),
+            false => inside(a, name, &members),
+        };
     };
     let (found, others): (Vec<NodeRec>, Vec<NodeRec>) = found.into_iter().partition(|n| rank(n) == best);
     a.others.extend(others);
     let mut found = a.placed(found)?;
-    found.sort_by(|a, b| (a.is_test, &a.file_path, a.start_line).cmp(&(b.is_test, &b.file_path, b.start_line)));
+    let roles = Roles::read(a.store)?;
+    found.sort_by_cached_key(|n| (roles.place(n), n.file_path.clone(), n.start_line));
+    let ids: Vec<String> = found.iter().map(|n| n.id.clone()).collect();
+    let further = definitions::others(a.store, &ids);
     let rows: Vec<Row> = found
         .iter()
         .map(|n| {
-            let (text, via) = match n.label {
+            let (mut text, via) = match n.label {
                 Symbol if n.signature.is_empty() => (format!("{} {}", n.kind, display_name(n)), "defined"),
                 Symbol => (n.signature.clone(), "defined"),
                 File => (format!("file {}", n.file_path), "file"),
@@ -103,6 +118,10 @@ pub(super) fn defined(a: &mut Asking, asked: &Asked) -> Result<Answer> {
                 // Any other table or queue is known from the code that uses it.
                 _ => (format!("{} {}", kind_word(n), display_name(n)), "first named"),
             };
+            if n.label == Symbol {
+                text.push_str(roles.mark(&n.file_path));
+                text.push_str(&definitions::named(further.get(&n.id).map_or(&[], Vec::as_slice)));
+            }
             Row {
                 text,
                 name: candidate(n).name,
@@ -168,6 +187,60 @@ pub(super) fn defined(a: &mut Asking, asked: &Asked) -> Result<Answer> {
         ),
     };
     let group = a.group(title, Certainty::Certain, rows);
+    // A type can stand in more places than the one that has its name.
+    for n in found.iter().filter(|n| n.label == Symbol).take(HEADLINE_NAMES) {
+        if let Some(places) = also_written_in(a.store, n)? {
+            a.note(places);
+        }
+    }
+    if name.hint.is_none() {
+        if let Some(also) = also_inside(&members::called(a.store, &name.text)?) {
+            a.note(also);
+        }
+    }
+    a.finish(
+        Form::Defined,
+        format!("Where `{}` is defined", name.text),
+        headline,
+        vec![group],
+    )
+}
+
+/// Said beside the symbols of a name that fields or columns have too.
+fn also_inside(members: &[Member]) -> Option<String> {
+    let first = members.first()?;
+    let place = format!("{} ({}:{})", first.what_it_is(), first.file, first.line);
+    Some(match members.len() {
+        1 => format!("`{}` is also {place}.", first.name),
+        n => format!("`{}` is also in {n} types and tables, for example {place}.", first.name),
+    })
+}
+
+/// Where a name stands that nothing in the graph has: a field, a member of an enum,
+/// a column of a table.
+fn inside(a: &mut Asking, name: &Name, members: &[Member]) -> Result<Answer> {
+    let roles = Roles::read(a.store)?;
+    let row = |m: &Member| Row {
+        text: format!("{}{}", m.in_a_list(), roles.mark(&m.file)),
+        name: candidate(&m.owner).name,
+        path: m.file.clone(),
+        line: m.line,
+        end_line: m.line,
+        via: "defined".to_string(),
+        chain: Vec::new(),
+        id: m.owner.id.clone(),
+    };
+    let places: Vec<String> = members.iter().map(|m| format!("{}:{}", m.file, m.line)).collect();
+    let headline = match members {
+        [m] => format!("`{}` is {}, in {}.", m.name, m.what_it_is(), places[0]),
+        _ => format!(
+            "`{}` is in {}: {}.",
+            members[0].name,
+            count_of(members.len(), "type or table", "types and tables"),
+            first_of(&places, HEADLINE_NAMES)
+        ),
+    };
+    let group = a.group("Defined in", Certainty::Certain, members.iter().map(row).collect());
     a.finish(
         Form::Defined,
         format!("Where `{}` is defined", name.text),
@@ -179,6 +252,20 @@ pub(super) fn defined(a: &mut Asking, asked: &Asked) -> Result<Answer> {
 // ---------------------------------------------------------------------------
 // How many, and which
 // ---------------------------------------------------------------------------
+
+impl Asking<'_> {
+    /// Of these endpoints the ones to which no certain link leads: where they are served, or
+    /// what handles them, is a guess.
+    fn guessed_routes(&self, endpoints: &[NodeRec]) -> Result<HashSet<String>> {
+        let ids: Vec<String> = endpoints.iter().map(|n| n.id.clone()).collect();
+        let handled = self.store.edges(&ids, &[EdgeType::ExposesApi], Direction::In)?;
+        let mut guessed: HashSet<String> = handled.iter().map(|e| e.to.clone()).collect();
+        for e in handled.iter().filter(|e| e.method == method::STATIC) {
+            guessed.remove(&e.to);
+        }
+        Ok(guessed)
+    }
+}
 
 pub(super) fn things(a: &mut Asking, asked: &Asked) -> Result<Answer> {
     let Some(what) = asked.things else {
@@ -197,6 +284,7 @@ pub(super) fn things(a: &mut Asking, asked: &Asked) -> Result<Answer> {
         Things::Symbols => ("symbol", "symbols"),
         Things::Functions => ("function or method", "functions and methods"),
         Things::Classes => ("class", "classes"),
+        Things::Constants => ("constant", "constants"),
         Things::Endpoints => ("endpoint", "endpoints"),
         Things::Tables => ("table", "tables"),
         Things::Queues => ("queue", "queues"),
@@ -240,6 +328,10 @@ pub(super) fn things(a: &mut Asking, asked: &Asked) -> Result<Answer> {
             all.sort_by_key(|n| tested.get(&n.file_path) == Some(&true));
             in_tests = all.iter().filter(|n| tested.get(&n.file_path) == Some(&true)).count();
         }
+        let guessed = match label {
+            ApiEndpoint => a.guessed_routes(&all)?,
+            _ => HashSet::new(),
+        };
         let mut headline = if all.is_empty() {
             format!("The graph knows no {} in this repository.", word.0)
         } else {
@@ -254,6 +346,13 @@ pub(super) fn things(a: &mut Asking, asked: &Asked) -> Result<Answer> {
                 named(all.iter().map(display_name), 6)
             )
         };
+        if !guessed.is_empty() {
+            headline.push_str(&format!(
+                " {} not certain.",
+                count_of(guessed.len(), "of them is", "of them are")
+            ));
+            a.note(ABOUT_ROUTES);
+        }
         if label != Service {
             if in_tests > 0 {
                 headline.push_str(&format!(
@@ -277,9 +376,15 @@ pub(super) fn things(a: &mut Asking, asked: &Asked) -> Result<Answer> {
         } else {
             a.note("A service is a top folder of the repository with code in it, as the index was set up.");
         }
-        let rows = all.iter().map(row).collect();
-        let group = a.group(&capital(word.1), Certainty::Certain, rows);
-        return a.finish(asked.form, understood, headline, vec![group]);
+        let (open, sure): (Vec<&NodeRec>, Vec<&NodeRec>) = all.iter().partition(|n| guessed.contains(&n.id));
+        let rows = |nodes: Vec<&NodeRec>| nodes.into_iter().map(row).collect();
+        let title = capital(word.1);
+        let not_certain = format!("{title}, {}", Guess::Route.words());
+        let groups = vec![
+            a.group(&title, Certainty::Certain, rows(sure)),
+            a.group(&not_certain, Certainty::Maybe, rows(open)),
+        ];
+        return a.finish(asked.form, understood, headline, groups);
     }
     if what == Things::Files {
         let total = a.files.len();
@@ -342,6 +447,7 @@ pub(super) fn things(a: &mut Asking, asked: &Asked) -> Result<Answer> {
         kind::INTERFACE,
         kind::TYPE,
         kind::ENUM,
+        kind::CONSTANT,
     ];
     const CALLABLE: &[&str] = &[kind::FUNCTION, kind::METHOD];
     let headline = match what {
@@ -369,12 +475,28 @@ pub(super) fn things(a: &mut Asking, asked: &Asked) -> Result<Answer> {
             count_of(of(&[kind::CLASS], None), "class", "classes"),
             count_of(of(&[kind::CLASS], Some(true)), "of them is", "of them are")
         ),
+        Things::Constants => {
+            let all = count_of(of(&[kind::CONSTANT], None), "constant", "constants");
+            // Those of Python's tests are not kept, so that there are none here says nothing.
+            match of(&[kind::CONSTANT], Some(true)) {
+                0 => format!("The graph holds {all}."),
+                tested => format!(
+                    "The graph holds {all}. {} in test code.",
+                    count_of(tested, "of them is", "of them are")
+                ),
+            }
+        }
         _ => format!(
             "Test code holds {}. Helpers and fixtures are among them: the graph does not tell them from tests.",
             count_of(of(CALLABLE, Some(true)), "function and method", "functions and methods")
         ),
     };
-    a.note("Functions and classes that are made when the program runs are not counted.");
+    if matches!(what, Things::Symbols | Things::Constants) {
+        a.note(format!("Constants are only those {CONSTANTS_KNOWN}."));
+    }
+    if what != Things::Constants {
+        a.note("Functions and classes that are made when the program runs are not counted.");
+    }
     let groups = if counting {
         Vec::new()
     } else {
@@ -382,6 +504,7 @@ pub(super) fn things(a: &mut Asking, asked: &Asked) -> Result<Answer> {
             Things::Symbols => (CODE, None),
             Things::Functions => (CALLABLE, None),
             Things::Classes => (&[kind::CLASS], None),
+            Things::Constants => (&[kind::CONSTANT], None),
             _ => (CALLABLE, Some(true)),
         };
         let total = of(kinds, test);

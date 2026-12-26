@@ -1,8 +1,8 @@
 use super::*;
 use crate::parse_file;
 
-/// The wordings of the functions of a file, by name.
-fn of(path: &str, src: &str) -> Vec<(String, Wording)> {
+/// The functions of a file by name, each with its wording.
+fn read(path: &str, src: &str) -> Vec<(String, Option<Wording>)> {
     let parsed = parse_file(path, "svc", src.as_bytes(), "h").unwrap().unwrap();
     let functions: Vec<&SymbolRec> = parsed
         .symbols
@@ -10,16 +10,16 @@ fn of(path: &str, src: &str) -> Vec<(String, Wording)> {
         .filter(|s| matches!(s.kind.as_str(), kind::FUNCTION | kind::METHOD))
         .collect();
     let read = wording(path, src.as_bytes(), &functions);
-    functions
-        .iter()
-        .zip(read)
-        .map(|(f, w)| {
-            (
-                f.name.clone(),
-                w.unwrap_or_else(|| panic!("{} of {path} was not found", f.name)),
-            )
-        })
-        .collect()
+    functions.iter().map(|f| f.name.clone()).zip(read).collect()
+}
+
+/// The wordings of the functions of a file, by name.
+fn of(path: &str, src: &str) -> Vec<(String, Wording)> {
+    let found = |(name, w): (String, Option<Wording>)| {
+        let w = w.unwrap_or_else(|| panic!("{name} of {path} was not found"));
+        (name, w)
+    };
+    read(path, src).into_iter().map(found).collect()
 }
 
 fn one(path: &str, src: &str) -> Wording {
@@ -315,4 +315,65 @@ fn every_language_with_functions_is_read() {
             line(&w)
         );
     }
+}
+
+/// The functions of a file with markup: the component itself is its whole file, and no
+/// function that can be compared.
+fn in_component(path: &str, src: &str) -> Vec<(String, Wording)> {
+    let (component, others): (Vec<_>, Vec<_>) = read(path, src).into_iter().partition(|(_, w)| w.is_none());
+    assert_eq!(component.len(), 1, "{path}: {component:?}");
+    others.into_iter().map(|(name, w)| (name, w.unwrap())).collect()
+}
+
+/// The names of those of which something holds.
+fn that(all: &[(String, Wording)], holds: impl Fn(&Wording) -> bool) -> Vec<&str> {
+    let found = all.iter().filter(|(_, w)| holds(w));
+    found.map(|(name, _)| name.as_str()).collect()
+}
+
+#[test]
+fn a_function_of_a_component_uses_what_the_component_holds() {
+    let vue = "<template>\n  <b @click=\"turn\">{{ own() }}</b>\n</template>\n\n<script setup lang=\"ts\">\n\
+               const props = defineProps<{ cents: number }>()\nconst { page, next: go } = usePages()\nconst LIMIT = 40\n\n\
+               function price(cents: number): string {\n  return (cents / 100).toFixed(2)\n}\n\
+               function own() {\n  return price(props.cents)\n}\n\
+               const turn = () => go(page.value)\n\
+               const cut = (text: string) => text.slice(0, LIMIT)\n</script>\n";
+    let all = in_component("src/Card.vue", vue);
+    assert_eq!(that(&all, |_| true), ["price", "own", "turn", "cut"]);
+    assert_eq!(line(&all[0].1), "~return ~( v / 100 . toFixed 2");
+    assert_eq!(that(&all, |w| w.uses_self), ["own", "turn"]);
+    assert!(that(&all, |w| w.reach != Reach::File || w.named_by_others || w.needs_object).is_empty());
+
+    let svelte = "<script module>\n  export function money(cents) {\n    return cents / 100;\n  }\n</script>\n\
+                  <script>\n  import { cart } from \"./cart\";\n  export let title;\n  let open = false;\n  $: long = title.length;\n  \
+                  export function show() {\n    open = true;\n  }\n  const wide = () => long > 3;\n  \
+                  const empty = (rows) => rows.length === 0;\n  const add = () => $cart.push(1);\n</script>\n\
+                  <button on:click={show}>{title}</button>\n";
+    let all = in_component("src/Card.svelte", svelte);
+    assert_eq!(that(&all, |_| true), ["money", "show", "wide", "empty", "add"]);
+    assert_eq!(that(&all, |w| w.uses_self), ["show", "wide"]);
+    // What the component exports is called on it, and cannot be imported.
+    assert_eq!(that(&all, |w| w.reach != Reach::File), ["money"]);
+
+    let astro = "---\nconst { title } = Astro.props;\nconst big = (text) => text.toUpperCase();\n\
+                 const here = () => Astro.url.pathname;\n---\n<h1>{big(title)} {here()}</h1>\n\
+                 <script>\n  const menu = document.querySelector(\"nav\");\n  \
+                 function toggle() {\n    menu.hidden = !menu.hidden;\n  }\n  toggle();\n</script>\n";
+    let all = in_component("src/pages/about.astro", astro);
+    assert_eq!(that(&all, |_| true), ["big", "here", "toggle"]);
+    assert_eq!(that(&all, |w| w.uses_self), ["here", "toggle"]);
+}
+
+#[test]
+fn vue_gives_some_functions_their_names() {
+    let vue = "<script>\nexport function even(index) {\n  return index % 2 === 0\n}\nexport default {\n  \
+               data() {\n    return { page: 1 }\n  },\n  computed: {\n    last() {\n      return this.page - 1\n    },\n  },\n  \
+               watch: {\n    page(value) {\n      track(value)\n    },\n  },\n  \
+               methods: {\n    save: async function (order) {\n      await send(order)\n    },\n  },\n}\n</script>\n";
+    let all = in_component("src/List.vue", vue);
+    assert_eq!(that(&all, |_| true), ["even", "data", "last", "page", "save"]);
+    assert_eq!(that(&all, |w| w.named_by_others), ["data", "page"]);
+    assert_eq!(that(&all, |w| w.uses_self), ["last"]);
+    assert_eq!(that(&all, |w| w.reach != Reach::File), ["even"]);
 }

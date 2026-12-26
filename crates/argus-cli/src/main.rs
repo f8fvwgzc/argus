@@ -1,10 +1,13 @@
 use anyhow::{bail, Context, Result};
-use argus_core::{method, EdgeType};
+use argus_core::{method, EdgeType, NodeRec};
+use argus_retrieve::members;
 use argus_retrieve::names::meanings;
+use argus_retrieve::resources;
+use argus_retrieve::roles::Roles;
 use argus_retrieve::{
     architecture, compute_metrics, dependencies, evidence_pack, impact, index_repo, overview, refresh_if_stale,
     render_deps, render_impact, render_impact_chain, render_trace, render_trace_chain, repo_map, resolve_targets,
-    trace, unix_now, Freshness, IndexOptions, PackOptions, WalkOptions, OVERVIEW_SLUG,
+    second_name, trace, unix_now, Freshness, IndexOptions, PackOptions, WalkOptions, OVERVIEW_SLUG,
 };
 use argus_router::{route, RouterConfig};
 use argus_session::{codex_args, plan_task, run_task, CodexRunner, LevelMode, SessionRequest};
@@ -565,7 +568,8 @@ fn open(db: &Path) -> Result<Store> {
     }
     let store = Store::open(db).map_err(|e| {
         let hint = if argus_store::is_in_use(&e) {
-            " (is another Argus process, such as the MCP server, using it?)"
+            " (only one program at a time can open it: another Argus process has it, such as `argus watch` or the MCP \
+             server)"
         } else {
             ""
         };
@@ -632,15 +636,34 @@ fn commit_of(store: &Store) -> String {
 }
 
 fn ids_of(store: &Store, text: &str) -> Result<Vec<String>> {
+    Ok(nodes_of(store, text)?.into_iter().map(|n| n.id).collect())
+}
+
+fn nodes_of(store: &Store, text: &str) -> Result<Vec<NodeRec>> {
     let mut nodes = resolve_targets(store, text)?;
+    // A symbol comes before a table of its name.
+    for n in resources::one_table_of_a_name(resources::called(store, text)?) {
+        if !nodes.is_empty() && nodes.iter().all(|found| found.id != n.id) {
+            eprintln!(
+                "argus: `{text}` is also the name of another thing: ask for `{}`",
+                resources::asked_for(&n)
+            );
+        }
+    }
     if nodes.is_empty() {
         // `path::name`, `path:line`, the end of a path or of a qualified name.
         nodes = meanings(store, text)?;
     }
     if nodes.is_empty() {
-        bail!("nothing in the graph is called `{text}`");
+        match members::told(&members::called(store, text)?).as_str() {
+            "" => bail!("nothing in the graph is called `{text}`"),
+            told => bail!("{told}"),
+        }
     }
-    Ok(nodes.into_iter().map(|n| n.id).collect())
+    if let Some(said) = second_name(store, text, &nodes)? {
+        eprintln!("argus: {said}");
+    }
+    Ok(nodes)
 }
 
 /// Before the arguments are parsed: the notice for the old binary name, and
@@ -1003,7 +1026,7 @@ fn command(cli: Cli) -> Result<()> {
                     d.files,
                     d.reason,
                     d.ignore_line(),
-                    root.join(argus_index::ignore_file(&root, &d.path)).display()
+                    root.join(d.ignore_file(&root)).display()
                 );
             }
             match argus_memory::ingest_repo_history(&store, &root, argus_retrieve::unix_now()) {
@@ -1016,7 +1039,11 @@ fn command(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Search { text, limit } => {
-            for h in store.search(&text, limit)? {
+            let roles = Roles::read(&store)?;
+            for row in members::rows(&store, &roles, &text)? {
+                println!("{row}");
+            }
+            for h in roles.search(&store, &text, limit)? {
                 println!(
                     "{:6.2}  {:8}  {}  ({}:{}-{})",
                     h.score, h.kind, h.qualified_name, h.file_path, h.start_line, h.end_line
@@ -1078,10 +1105,11 @@ fn command(cli: Cli) -> Result<()> {
             budget,
         } => {
             let mut shown = false;
-            for id in ids_of(&store, &symbol)?.into_iter().take(3) {
+            let starts = resources::one_table_of_a_name(nodes_of(&store, &symbol)?);
+            for start in starts.iter().take(3) {
                 if let Some(t) = trace(
                     &store,
-                    &id,
+                    &start.id,
                     !upstream,
                     &WalkOptions {
                         depth,
@@ -1104,8 +1132,9 @@ fn command(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Deps { target, budget } => {
-            for id in ids_of(&store, &target)?.into_iter().take(3) {
-                if let Some(d) = dependencies(&store, &id)? {
+            let things = resources::one_table_of_a_name(nodes_of(&store, &target)?);
+            for thing in things.iter().take(3) {
+                if let Some(d) = dependencies(&store, &thing.id)? {
                     print!("{}", render_deps(&d, &commit_of(&store), budget));
                 }
             }

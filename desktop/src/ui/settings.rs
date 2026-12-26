@@ -1482,8 +1482,8 @@ impl SettingsView {
                             window,
                             cx,
                             "Stop starting Argus at login?",
-                            "This removes the LaunchAgent and stops the proxy now. Codex's model requests fail \
-                             while it is stopped, unless you disconnect Codex first.",
+                            "This removes the LaunchAgent. Argus goes on running until you log out. After that, \
+                             Codex's model requests fail until you start Argus, unless you disconnect Codex first.",
                             "Remove",
                             |this, window, cx| this.uninstall(window, cx),
                         );
@@ -2034,7 +2034,11 @@ impl SettingsView {
             None,
             vec![setting_row(
                 "Set up Argus",
-                Some("Shows the first steps again: install the engine, connect Codex, connect your AI.".into()),
+                Some(
+                    "Shows the first steps again: install the engine, connect Codex, shorten what commands print, \
+                     connect your AI."
+                        .into(),
+                ),
                 open.into_any_element(),
                 &p,
             )],

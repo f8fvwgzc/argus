@@ -5,6 +5,7 @@ mod copy;
 mod databases;
 mod graph_store;
 mod index;
+mod log;
 mod memory;
 mod meta;
 mod metrics;
@@ -12,6 +13,7 @@ mod nodes;
 mod pages;
 mod records;
 mod resolved;
+mod room;
 mod schema;
 mod search;
 mod sites;
@@ -24,7 +26,7 @@ pub use graph_store::GraphStore;
 pub use schema::SCHEMA_VERSION;
 pub use search::tokens;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use argus_core::schema::{Schema, SchemaSite};
 use argus_core::{
     AppRecord, CallSite, Direction, EdgeRec, EdgeType, FactSite, FileInfo, HandoffNote, Hit, ImportSite, IndexRun,
@@ -85,30 +87,20 @@ fn canonical(path: &Path) -> PathBuf {
     if let Ok(found) = path.canonicalize() {
         return found;
     }
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    match (dir.canonicalize(), path.file_name()) {
+    match (folder_of(path).canonicalize(), path.file_name()) {
         (Ok(dir), Some(name)) => dir.join(name),
         _ => std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
     }
 }
 
-fn cannot_open(path: &Path) -> String {
-    format!("cannot open the database at {}", path.display())
+/// The folder that a file is in, `.` for a name alone.
+fn folder_of(file: &Path) -> &Path {
+    let folder = file.parent().filter(|folder| !folder.as_os_str().is_empty());
+    folder.unwrap_or(Path::new("."))
 }
 
-/// Puts a copy of the log beside it: LadybugDB cuts off what it cannot read.
-fn keep_log(path: &Path) -> Result<PathBuf> {
-    let beside = |suffix: &str| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        PathBuf::from(name)
-    };
-    let copy = beside(".wal.damaged");
-    std::fs::copy(beside(".wal"), &copy)?;
-    Ok(copy)
+fn cannot_open(path: &Path) -> String {
+    format!("cannot open the database at {}", path.display())
 }
 
 /// Whether a store did not open because another process has it open.
@@ -130,8 +122,13 @@ pub struct LadybugStore {
     write: Mutex<()>,
     /// Edges the last `replace_edges` call left out because an endpoint was missing.
     skipped_edges: AtomicUsize,
+    /// Edges the last `replace_edges` call deleted and wrote.
+    edge_changes: AtomicUsize,
     /// Why the last `replace_edges` call could not load its edges in bulk, if it could not.
     bulk_load_error: Mutex<Option<String>>,
+    /// Rows of a bulk load are in the memory of this process alone: the checkpoint after
+    /// its commit has failed ([`EdgeLoad`]).
+    unsaved: AtomicBool,
     /// Tables that have a full-text index while the extension that maintains
     /// it is not loaded. LadybugDB then refuses to add or delete their rows
     /// and to change an indexed column; the store refuses first, in words
@@ -212,7 +209,11 @@ impl LadybugStore {
         }
         let claim = FileClaim::new(path)?;
         // Asked before the open, which takes the rows of the log back in.
-        let recovered = schema::log_left(path);
+        let recovered = log::is_left(path);
+        if recovered {
+            room::check(path, room::FOR_A_LOG)?;
+        }
+        log::mend(path)?;
         let config = SystemConfig::default().max_db_size(MAX_DB_SIZE);
         let (db, damaged_log) = match Database::new(path, config.clone()) {
             Ok(db) => (db, None),
@@ -223,7 +224,7 @@ impl LadybugStore {
                 if !recovered || is_in_use(&error) {
                     return Err(error);
                 }
-                let log = keep_log(path).context("cannot keep a copy of the damaged log")?;
+                let log = log::keep(path).context("cannot keep a copy of the damaged log")?;
                 let without_the_end = config.throw_on_wal_replay_failure(false);
                 (Database::new(path, without_the_end).map_err(|_| error)?, Some(log))
             }
@@ -235,7 +236,9 @@ impl LadybugStore {
             fts: AtomicBool::new(false),
             write: Mutex::new(()),
             skipped_edges: AtomicUsize::new(0),
+            edge_changes: AtomicUsize::new(0),
             bulk_load_error: Mutex::new(None),
+            unsaved: AtomicBool::new(false),
             frozen: Mutex::new(BTreeSet::new()),
             claim,
         };
@@ -257,7 +260,7 @@ impl LadybugStore {
             // is written back, so a log found later holds rows that were
             // written after it. Nobody else has the database yet: nothing to
             // wait for, and a failure only leaves the log where it is.
-            if schema::log_left(path) {
+            if log::is_left(path) {
                 let _ = values::run(&conn, "CHECKPOINT;");
             }
         }
@@ -306,6 +309,13 @@ impl LadybugStore {
         self.skipped_edges.load(Ordering::Relaxed)
     }
 
+    /// Number of edges the last [`GraphStore::replace_edges`] call deleted and
+    /// wrote, together: an edge that is another one now counts for both. 0 when all
+    /// of them were stored already.
+    pub fn last_edge_changes(&self) -> usize {
+        self.edge_changes.load(Ordering::Relaxed)
+    }
+
     /// Why the last [`GraphStore::replace_edges`] call fell back from the bulk
     /// load to one statement per edge, or `None` when it did not. The graph is
     /// the same either way; the fallback is only slower.
@@ -349,32 +359,45 @@ impl LadybugStore {
     /// For a caller that is [`alone`](Self::alone).
     fn write_log_back(&self) -> Result<()> {
         let conn = Connection::new(&self.db).context("cannot connect to the database")?;
-        values::run(&conn, "CHECKPOINT;")
+        values::run(&conn, "CHECKPOINT;")?;
+        self.unsaved.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Run `f` as the only writer, on its own connection, without a transaction.
+    ///
+    /// Not on a full disk: when the log of LadybugDB 0.22.3 finds no room for a commit, the
+    /// next one waits for ever, and everything that is asked of the store after it.
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let _writer = self.write_lock();
+        self.check_room(room::FOR_A_WRITE)?;
         f(&*self.conn()?)
     }
 
     /// Run `f` as the only writer inside one transaction: all of it is stored, or none.
     ///
-    /// A full-text index that lost rows of its table refuses every change of
-    /// those rows, for good. It is built again from the table, and `f` runs
-    /// once more.
+    /// A full-text index that does not say what its table says refuses every change of
+    /// the rows it is wrong about, for good. `f` runs once more without the index, which
+    /// is then made anew from the table.
     pub(crate) fn write_txn<T>(&self, f: impl Fn(&Connection) -> Result<T>) -> Result<T> {
         self.write(|conn| {
-            let error = match in_transaction(conn, &f) {
-                Ok(done) => return Ok(done),
-                Err(e) => e,
+            let mut dropped = Vec::new();
+            let done = loop {
+                let done = in_transaction(conn, &f);
+                let wrong = done.as_ref().err().and_then(schema::inconsistent_index);
+                match wrong.filter(|index| self.fts_enabled() && !dropped.contains(index)) {
+                    Some(index) => schema::drop_fts_index(conn, index.table, index.name)?,
+                    None => break done,
+                }
+                dropped.extend(wrong);
             };
-            let Some(index) = schema::inconsistent_index(&error).filter(|_| self.fts_enabled()) else {
-                return Err(error);
-            };
-            schema::rebuild_fts_index(conn, index)
-                .with_context(|| format!("cannot build the full-text index {} again after: {error:#}", index.name))?;
-            in_transaction(conn, &f)
+            // Stopped or failed here, the index is missing, and the next open makes it.
+            let made = dropped
+                .iter()
+                .try_for_each(|index| schema::ensure_fts_index(conn, index));
+            let done = done?;
+            made.context("cannot make a full-text index again")?;
+            Ok(done)
         })
     }
 }
@@ -425,6 +448,10 @@ impl GraphStore for LadybugStore {
         Ok(true)
     }
 
+    fn check_room(&self, bytes: u64) -> Result<()> {
+        self.claim.0.as_deref().map_or(Ok(()), |file| room::check(file, bytes))
+    }
+
     fn delete_file(&self, path: &str) -> Result<()> {
         self.delete_files(&[path.to_string()])
     }
@@ -448,6 +475,7 @@ impl GraphStore for LadybugStore {
         for batch in parsed.chunks(index::BULK_BATCH) {
             self.write_txn(|conn| {
                 let mut writer = index::FileWriter::new(conn, commit, now)?;
+                writer.clear_sites(batch)?;
                 batch.iter().try_for_each(|p| writer.write(p))
             })?;
         }
@@ -461,25 +489,36 @@ impl GraphStore for LadybugStore {
         index::load_resolve_input(&*self.conn()?)
     }
 
+    fn each_call(&self, take: &mut dyn FnMut(CallSite)) -> Result<()> {
+        index::each_call(&*self.conn()?, take)
+    }
+
     fn replace_edges(&self, resolved: &Resolved, commit: &str, now: i64) -> Result<()> {
         self.check_writable(&schema::SYMBOL_FTS)?;
         let write = |load| {
             self.write_txn(|conn| {
-                let skipped = resolved::replace(conn, resolved, commit, now, load)?;
-                // The files that were re-indexed have their symbols again:
-                // the facts that mention them are linked back.
+                let done = resolved::replace(conn, resolved, commit, now, load)?;
+                index::settle_service_roots(conn)?;
+                // A node that went away may be there again: the facts that
+                // mention it are linked back.
                 memory::restore_mentions(conn)?;
-                Ok(skipped)
+                Ok(done)
             })
         };
+        let load = match &self.claim.0 {
+            Some(file) if !room::is_ample(file) => EdgeLoad::BulkOfNew,
+            _ => EdgeLoad::Bulk,
+        };
         let mut bulk_error = None;
-        let skipped = match write(EdgeLoad::Bulk) {
-            Ok(skipped) => skipped,
+        let done = match write(load) {
+            Ok(done) => done,
             // The bulk load is only the faster way. If it fails (no room or no
             // rights for its files, say), the transaction was rolled back and
             // the edges are written by statements, which need the database alone.
+            // If only the checkpoint after it failed, nothing is left to write here.
             Err(e) if resolved.edges.len() >= resolved::BULK_EDGES => {
                 bulk_error = Some(format!("{e:#}"));
+                self.unsaved.store(true, Ordering::Relaxed);
                 write(EdgeLoad::Statements)?
             }
             Err(e) => return Err(e),
@@ -488,7 +527,19 @@ impl GraphStore for LadybugStore {
             .bulk_load_error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = bulk_error;
-        self.skipped_edges.store(skipped, Ordering::Relaxed);
+        self.skipped_edges.store(done.skipped, Ordering::Relaxed);
+        self.edge_changes.store(done.changes, Ordering::Relaxed);
+        // They are stored once they are on the disk. A run that ends well is not done
+        // again, and the next process would find the old edges deleted and no new ones.
+        if self.unsaved.load(Ordering::Relaxed) {
+            let saved = self
+                .checkpoint()
+                .context("the edges cannot be written to the file of the graph")?;
+            ensure!(
+                saved,
+                "the edges are not in the file of the graph yet: it is still being read"
+            );
+        }
         if self.fts_enabled() {
             self.write(schema::ensure_fts_indexes)?;
         }
@@ -595,8 +646,10 @@ impl GraphStore for LadybugStore {
     }
 
     fn raw(&self, cypher: &str) -> Result<String> {
-        // The query may write, so it waits its turn like any other writer.
-        self.write(|conn| Ok(conn.query(cypher)?.to_string()))
+        // The query may write, so it waits its turn like any other writer. Most only read,
+        // which a full disk is no reason against.
+        let _writer = self.write_lock();
+        Ok(self.conn()?.query(cypher)?.to_string())
     }
 
     fn put_usage(&self, rec: &UsageRecord) -> Result<()> {
@@ -646,6 +699,10 @@ impl GraphStore for LadybugStore {
         self.write_txn(|conn| metrics::set_metrics(conn, metrics))
     }
 
+    fn ranked_symbols(&self) -> Result<usize> {
+        metrics::ranked(&*self.conn()?)
+    }
+
     fn metrics(&self, ids: &[String]) -> Result<Vec<SymbolMetrics>> {
         metrics::metrics(&*self.conn()?, ids)
     }
@@ -656,6 +713,10 @@ impl GraphStore for LadybugStore {
 
     fn facts_of(&self, symbol_ids: &[String], kind: &str) -> Result<Vec<FactSite>> {
         index::facts_of(&*self.conn()?, symbol_ids, kind)
+    }
+
+    fn facts_of_kind(&self, kind: &str) -> Result<Vec<FactSite>> {
+        index::facts_of_kind(&*self.conn()?, kind)
     }
 
     fn calls_named(&self, names: &[String], most: usize) -> Result<Vec<CallSite>> {
@@ -670,8 +731,28 @@ impl GraphStore for LadybugStore {
         sites::imports_of(&*self.conn()?, paths)
     }
 
+    fn renamed_imports(&self) -> Result<Vec<ImportSite>> {
+        sites::renamed_imports(&*self.conn()?)
+    }
+
     fn symbols_named(&self, names: &[String], most: usize) -> Result<Vec<NodeRec>> {
         nodes::symbols_named(&*self.conn()?, names, most)
+    }
+
+    fn search_texts(&self, ids: &[String]) -> Result<HashMap<String, String>> {
+        search::search_texts(&*self.conn()?, ids)
+    }
+
+    fn symbol_names(&self, kinds: &[&str]) -> Result<Vec<String>> {
+        nodes::symbol_names(&*self.conn()?, kinds)
+    }
+
+    fn uses_of_files(&self, endings: &[&str]) -> Result<Vec<(String, String)>> {
+        traverse::uses_of_files(&*self.conn()?, endings)
+    }
+
+    fn guessed_uses_of_files(&self, endings: &[&str]) -> Result<Vec<(String, String)>> {
+        traverse::guessed_uses_of_files(&*self.conn()?, endings)
     }
 
     fn schema(&self) -> Result<Schema> {
@@ -792,9 +873,31 @@ mod tests {
             .unwrap();
         let reading = store.conn().unwrap();
         assert!(!store.checkpoint().unwrap());
-        assert!(schema::log_left(&path), "the log stays");
+        assert!(log::is_left(&path), "the log stays");
         drop(reading);
         assert!(store.checkpoint().unwrap());
-        assert!(!schema::log_left(&path));
+        assert!(!log::is_left(&path));
+    }
+
+    /// The disk behind `/dev` of a Mac is always full.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nothing_is_written_on_a_full_disk_and_all_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_without_fts(&dir.path().join("graph.lbug")).unwrap();
+        store.set_repository("/shop", "c0ffee1").unwrap();
+        let elsewhere = FileClaim(Some(PathBuf::from("/dev/graph.lbug")));
+        let claim = std::mem::replace(&mut store.claim, elsewhere);
+        let error = store.set_repository("/shop", "c0ffee2").unwrap_err().to_string();
+        let said = "the disk is nearly full: this can need 1 MB beside /dev/graph.lbug, and 0 MB are free";
+        assert!(error.starts_with(said), "{error}");
+        let stored = Some(("/shop".to_string(), "c0ffee1".to_string()));
+        assert_eq!(store.repository().unwrap(), stored);
+        assert!(store
+            .raw("MATCH (r:Repository) RETURN r.path;")
+            .unwrap()
+            .contains("/shop"));
+        store.claim = claim;
+        store.set_repository("/shop", "c0ffee2").unwrap();
     }
 }

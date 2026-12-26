@@ -8,9 +8,12 @@ use serde_json::Value;
 /// blake3 of the tool list with the keys of each object in order (as they are
 /// sent depends on a feature of serde_json that another crate turns on), and
 /// its length.
-const TOOLS: (&str, usize) = ("a13ef553fdf692ebdf977172957d08d0", 4315);
-/// The same of the instructions.
-const INSTRUCTIONS: (&str, usize) = ("2a63d182e9fe098ba6e51bb795629054", 719);
+const TOOLS: (&str, usize) = ("20ac2f431de076fef0a2468b3700a3cb", 4378);
+/// The same of the instructions, by the name that the client gives itself.
+const INSTRUCTIONS: [(&str, (&str, usize)); 2] = [
+    ("t", ("81a87b6342c3eb4b303583f2328a2392", 774)),
+    ("codex-mcp-client", ("9269cc73c0c70fcca8df49ebd033548a", 810)),
+];
 
 /// JSON text with the keys of every object sorted.
 fn sorted(v: &Value) -> String {
@@ -39,11 +42,13 @@ fn the_tool_list_and_the_instructions_are_the_bytes_they_were() {
             .unwrap()["result"]
             .clone()
     };
-    let hello = ask(
-        "initialize",
-        serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }),
-    );
-    let said = hello["instructions"].as_str().unwrap().to_string();
+    let said = INSTRUCTIONS.map(|(client, _)| {
+        let hello = ask(
+            "initialize",
+            serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": client, "version": "1" } }),
+        );
+        hello["instructions"].as_str().unwrap().to_string()
+    });
     let list = ask("tools/list", serde_json::json!({}))["tools"].clone();
     let tools = sorted(&list);
     let names: Vec<String> = list
@@ -71,6 +76,8 @@ fn the_tool_list_and_the_instructions_are_the_bytes_they_were() {
     let print = |text: &str| (argus_core::content_hash(text.as_bytes()), text.len());
     let (hash, len) = print(&tools);
     assert_eq!((hash.as_str(), len), TOOLS, "names, descriptions and schemas\n{tools}");
-    let (hash, len) = print(&said);
-    assert_eq!((hash.as_str(), len), INSTRUCTIONS, "the instructions\n{said}");
+    for (said, (client, wanted)) in said.iter().zip(INSTRUCTIONS) {
+        let (hash, len) = print(said);
+        assert_eq!((hash.as_str(), len), wanted, "the instructions for {client}\n{said}");
+    }
 }

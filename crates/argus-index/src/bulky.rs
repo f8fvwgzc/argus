@@ -4,16 +4,17 @@
 //! `rg` and `grep` read every file that `.gitignore` does not exclude, so one
 //! forgotten `artifacts/` folder can fill an agent's search output (and its
 //! tokens) with junk. [`bulky_dirs`] finds such folders, up to two levels below
-//! the root, so the user can add one line to the file [`ignore_file`] names.
+//! the root, so the user can add one line to the file [`BulkyDir::ignore_file`] names.
 //! `rg` reads `.gitignore` only inside a git repository and only up to the
 //! nearest repository root, while it reads `.ignore` everywhere, parent
 //! folders included: so `.gitignore` for a folder of the root's own
 //! repository, `.ignore` outside a repository and for a folder inside a
-//! repository nested below the root.
+//! repository nested below the root. `.ignore` too for a folder with files that
+//! git tracks: the index has those whatever a `.gitignore` says.
 
-use crate::{is_dependency_or_generated, is_generated, lang_of, SKIP_DIRS};
+use crate::{git, is_checkout, is_dependency_or_generated, is_generated, is_in_other_checkout, lang_of, SKIP_DIRS};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Folder names that hold generated output, dependencies, logs or archives.
 /// Matched without regard to ASCII case.
@@ -66,12 +67,23 @@ pub struct BulkyDir {
     pub files: u64,
     /// Why it was picked, in words.
     pub reason: String,
+    /// Git tracks files in it. The index has those whatever a `.gitignore` says.
+    pub tracked: bool,
 }
 
 impl BulkyDir {
-    /// The line that, added to the root's `.gitignore`, hides the folder from
-    /// searches and from the index. Glob characters in the path are escaped, so
-    /// the line hides this folder and nothing else.
+    /// The file under `root` for the [`ignore_line`](Self::ignore_line): the one that
+    /// [`ignore_file`] names, or `.ignore` when git tracks files in the folder.
+    pub fn ignore_file(&self, root: &Path) -> &'static str {
+        match self.tracked {
+            true => ".ignore",
+            false => ignore_file(root, &self.path),
+        }
+    }
+
+    /// The line that hides the folder from searches and from the index, in the file that
+    /// [`ignore_file`](Self::ignore_file) names. Glob characters in the path are escaped,
+    /// so the line hides this folder and nothing else.
     pub fn ignore_line(&self) -> String {
         let mut line = String::with_capacity(self.path.len() + 2);
         line.push('/');
@@ -96,7 +108,7 @@ impl BulkyDir {
 /// and for a folder inside a nested one, `.gitignore` otherwise; a line in
 /// the wrong one would quiet Argus's warning (Argus reads both) and still leave
 /// the folder in every search.
-pub fn ignore_file(root: &Path, rel: &str) -> &'static str {
+fn ignore_file(root: &Path, rel: &str) -> &'static str {
     let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
     let nested = (1..parts.len()).any(|n| root.join(parts[..n].join("/")).join(".git").exists());
     if !nested && root.ancestors().any(|dir| dir.join(".git").exists()) {
@@ -157,16 +169,22 @@ pub fn bulky_dirs_with(root: &Path, limits: &BulkyLimits) -> Vec<BulkyDir> {
             }
         }
     }
+    for found in &mut out {
+        found.tracked = git::tracks(&root.join(&found.path));
+    }
     out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
     out
 }
 
-/// Files, bytes and indexed source files counted under one folder.
+/// Files, bytes and source files counted under one folder.
 #[derive(Debug, Default, Clone, Copy)]
 struct Count {
     files: u64,
     bytes: u64,
     source: u64,
+    /// The source files that the graph of the root has. A checkout inside of the root
+    /// has a graph of its own.
+    indexed: u64,
     /// The walk stopped inside this folder: the numbers are lower bounds.
     cut: bool,
 }
@@ -241,9 +259,16 @@ fn subfolders(dir: &Path, cap: u64) -> Vec<String> {
 fn count_folder(root: &Path, name: &str, cap: u64, seen: &mut u64, counts: &mut BTreeMap<String, Count>) {
     // The entry says the folder was counted, even when it holds no file.
     counts.entry(name.to_string()).or_default();
+    // The last checkout that was met. Everything in a folder comes right after it.
+    let mut other: Option<PathBuf> = None;
     for entry in walker(&root.join(name), None, true).flatten() {
+        let Some(kind) = entry.file_type() else { continue };
+        let is_in_other = other.as_ref().is_some_and(|other| entry.path().starts_with(other));
+        if kind.is_dir() && !is_in_other && is_checkout(entry.path()) && is_in_other_checkout(root, entry.path()) {
+            other = Some(entry.path().to_path_buf());
+        }
         // Symbolic links are not followed: no loops, nothing counted twice.
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
+        if !kind.is_file() {
             continue;
         }
         let Ok(rel) = entry.path().strip_prefix(root) else {
@@ -259,12 +284,13 @@ fn count_folder(root: &Path, name: &str, cap: u64, seen: &mut u64, counts: &mut 
         }
         *seen += 1;
         let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        let source = u64::from(indexed(&rel, bytes));
+        let is_source = is_source(&rel, bytes);
         for key in std::iter::once(name.to_string()).chain(child_of(&rel)) {
             let c = counts.entry(key).or_default();
             c.files += 1;
             c.bytes += bytes;
-            c.source += source;
+            c.source += u64::from(is_source);
+            c.indexed += u64::from(is_source && !is_in_other);
         }
     }
 }
@@ -278,11 +304,10 @@ fn child_of(rel: &str) -> Option<String> {
     Some(format!("{first}/{second}"))
 }
 
-/// True when [`crate::scan`] would index the file at `rel`: no hidden or
-/// skipped folder on the way, a known language, not generated, not a
-/// dependency of another language. A checkout inside the root counts here too,
-/// though it has a graph of its own: its files are source, and not output.
-fn indexed(rel: &str, bytes: u64) -> bool {
+/// True when [`crate::scan`] would index the file at `rel` of the checkout that it is
+/// in: no hidden or skipped folder on the way, a known language, not generated, not a
+/// dependency of another language.
+fn is_source(rel: &str, bytes: u64) -> bool {
     let mut parts: Vec<&str> = rel.split('/').collect();
     let Some(file) = parts.pop() else { return false };
     if file.starts_with('.') || parts.iter().any(|d| d.starts_with('.') || SKIP_DIRS.contains(d)) {
@@ -309,10 +334,10 @@ fn judge(path: &str, name: &str, count: Option<Count>, limits: &BulkyLimits) -> 
     let c = count.unwrap_or_default();
     let mut reason = if is_bulky_name(name) && (c.files > 0 || !counted) {
         let mut r = format!("named `{name}`: usually {}", kind_of(name));
-        if c.source > 0 {
+        if c.indexed > 0 {
             r.push_str(&format!(
                 "; it also holds {} file(s) Argus indexes, check them before ignoring it",
-                thousands(c.source)
+                thousands(c.indexed)
             ));
         }
         r
@@ -338,6 +363,7 @@ fn judge(path: &str, name: &str, count: Option<Count>, limits: &BulkyLimits) -> 
         bytes: c.bytes,
         files: c.files,
         reason,
+        tracked: false,
     })
 }
 
@@ -404,6 +430,36 @@ mod tests {
             found[0].reason.contains("1 file(s) Argus indexes"),
             "{}",
             found[0].reason
+        );
+    }
+
+    #[test]
+    fn files_of_another_checkout_are_source_and_not_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for checkout in [".git", "inner/.git", "tmp/clone/.git"] {
+            fs::create_dir_all(root.join(checkout)).unwrap();
+        }
+        write(root, "inner/artifacts/made.js", "var a;\n");
+        write(root, "tmp/a.py", "x = 1\n");
+        write(root, "tmp/clone/b.py", "x = 1\n");
+        write(root, "tmp/z.py", "x = 1\n");
+        let every_size = BulkyLimits {
+            files: 0,
+            ..BulkyLimits::default()
+        };
+        let mut found = bulky_dirs_with(root, &every_size);
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        let said: Vec<(&str, &str)> = found.iter().map(|d| (d.path.as_str(), d.reason.as_str())).collect();
+        assert_eq!(
+            said,
+            [
+                ("inner/artifacts", "named `artifacts`: usually archives or build artifacts"),
+                (
+                    "tmp",
+                    "named `tmp`: usually temporary files; it also holds 2 file(s) Argus indexes, check them before ignoring it"
+                ),
+            ]
         );
     }
 
@@ -544,6 +600,7 @@ mod tests {
             files: 10,
             bytes: 5_000,
             source: 0,
+            indexed: 0,
             cut: true,
         };
         assert_eq!(judge("app", "app", Some(cut), &limits), None);
@@ -607,6 +664,33 @@ mod tests {
         fs::create_dir_all(root.join("wt")).unwrap();
         fs::write(root.join("wt/.git"), "gitdir: /elsewhere\n").unwrap();
         assert_eq!(ignore_file(&root.join("wt"), "dist"), ".gitignore");
+    }
+
+    /// The index has what git tracks whatever a `.gitignore` says, and no `.ignore` names.
+    #[test]
+    fn a_folder_with_files_that_git_tracks_is_hidden_by_ignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root, "src/app.py", "x = 1\n");
+        write(&root, "archive/old.py", "x = 1\n");
+        write(&root, "logs/today.log", "x\n");
+        let repo = git2::Repository::init(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("archive/old.py")).unwrap();
+        index.write().unwrap();
+        let scanned = || -> Vec<String> { crate::scan(&root, 0).unwrap().into_iter().map(|f| f.rel_path).collect() };
+        let found = bulky_dirs(&root);
+        assert_eq!(paths(&found), ["archive", "logs"]);
+        for dir in &found {
+            let file = dir.ignore_file(&root);
+            assert_eq!(file == ".ignore", dir.path == "archive", "{}: {file}", dir.path);
+            write(&root, file, &format!("{}\n", dir.ignore_line()));
+        }
+        assert_eq!(scanned(), ["src/app.py"]);
+        assert_eq!(bulky_dirs(&root), []);
+        write(&root, ".ignore", "");
+        write(&root, ".gitignore", "/archive/\n");
+        assert_eq!(scanned(), ["archive/old.py", "src/app.py"]);
     }
 
     #[test]

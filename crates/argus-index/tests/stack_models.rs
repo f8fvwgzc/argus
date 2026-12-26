@@ -164,7 +164,8 @@ fn key(k: &Key) -> String {
 }
 
 /// `db_read` and `db_write` facts as `read users` or `write -> schema.users`,
-/// with `?` when the fact is not literal, in the order of the lines.
+/// with `?` when the fact is not literal, and `by shape` when only the call speaks for
+/// Drizzle, in the order of the lines.
 fn table_uses(path: &str, src: &str) -> Vec<String> {
     let parsed = parse(path, src);
     let mut uses: Vec<_> = parsed
@@ -176,7 +177,11 @@ fn table_uses(path: &str, src: &str) -> Vec<String> {
     uses.iter()
         .map(|f| {
             let kind = if f.kind == fact::DB_READ { "read" } else { "write" };
-            let sure = if f.literal { "" } else { "?" };
+            let sure = match f.detail.as_str() {
+                _ if f.literal => "",
+                fact::BY_SHAPE => " by shape",
+                _ => "?",
+            };
             let target = if f.target.is_empty() {
                 String::new()
             } else {
@@ -1684,8 +1689,12 @@ import { users } from "./schema";
 export const all = () => db.select().from(users);
 export const one = () => client.from(users).select();
 export const add = () => list.insert(users);
+export const some = () => db.query.users.findMany();
 "#;
-    assert_eq!(table_uses("web/src/all.ts", without), ["read? -> users"]);
+    assert_eq!(
+        table_uses("web/src/all.ts", without),
+        ["read by shape -> users", "read? -> users"]
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -6,6 +6,7 @@
 use super::strings::{filled_text_of, Text};
 use super::text;
 use crate::facts::{is_in_front, plain_text, push_text, Piece};
+use crate::names::python::captured;
 use std::collections::HashMap;
 use std::ops::Range;
 use tree_sitter::Node;
@@ -129,9 +130,13 @@ impl Given {
 
     fn give(&mut self, scope: usize, name: Node, src: &[u8], gift: Gift) {
         if name.kind() == "identifier" {
-            let key = (scope, text(name, src).to_string());
-            self.names.entry(key).or_default().push(gift);
+            self.give_name(scope, name, src, gift);
         }
+    }
+
+    fn give_name(&mut self, scope: usize, name: Node, src: &[u8], gift: Gift) {
+        let key = (scope, text(name, src).to_string());
+        self.names.entry(key).or_default().push(gift);
     }
 
     /// Notes what a statement or a loop gives to a name.
@@ -171,12 +176,22 @@ impl Given {
                     each(name, Some(place));
                 }
             }
+            // `with opened() as (books, loans):`, and a pattern of a `case`.
             "as_pattern_target" => {
-                if let Some(name) = node.named_child(0) {
-                    self.give(scope, name, src, Gift::Unknown);
+                let mut open = vec![node];
+                while let Some(target) = open.pop() {
+                    self.give(scope, target, src, Gift::Unknown);
+                    let is_group = target.id() == node.id()
+                        || matches!(target.kind(), "tuple" | "list" | "parenthesized_expression");
+                    let mut c = target.walk();
+                    open.extend(target.named_children(&mut c).filter(|_| is_group));
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(name) = captured(node) {
+                    self.give_name(scope, name, src, Gift::Unknown);
+                }
+            }
         }
     }
 

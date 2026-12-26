@@ -79,7 +79,7 @@ fn context_is_added_for_a_message_about_the_code_and_repeated_exactly() {
         "{first}"
     );
     assert!(
-        first.contains("## Start here\norders_api/routes.py:10-15  function orders_api.routes.create_order"),
+        first.contains("## Start here\norders_api/routes.py:10-15  function create_order"),
         "{first}"
     );
     assert!(count(&first) <= opts.context_budget + count(CONTEXT_OPEN) + count(CONTEXT_CLOSE) + 2);
@@ -105,7 +105,7 @@ fn context_is_added_for_a_message_about_the_code_and_repeated_exactly() {
     }
     // The same starting point again adds nothing new.
     assert_eq!(
-        session.context_for(&graph, "also add logging to create_order", &opts),
+        session.context_for(&graph, "create_order should log the payload too", &opts),
         None
     );
     // A message found by search, not by name: two of its words are in the symbol.
@@ -768,7 +768,106 @@ const ABOUT_ROUTES: &str = "create_order must validate the payload";
 const ABOUT_AUDIT: &str = "record the delivery of the email in the audit log";
 const ABOUT_MAILER: &str = "sendEmail should retry on a timeout";
 const ABOUT_REPO: &str = "find_order should use the cache";
-const ABOUT_ENVELOPES: &str = "envelope should escape the subject";
+/// In a file that the packs for the others do not name.
+const ABOUT_HANDLER: &str = "getOrderHandler should answer 404 when there is no order";
+const ABOUT_ENVELOPES: &str = "`envelope` should escape the subject";
+
+/// A library whose tables have no code of their own.
+fn library_repo() -> (tempfile::TempDir, PathBuf, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join("db")).unwrap();
+    std::fs::write(
+        root.join("db/schema.sql"),
+        "create table books (id bigint primary key, title text, shelf text);\n\
+         create table members (id bigint primary key, full_name text, joined date);\n\
+         create table loans (id bigint primary key, book_id bigint, member_id bigint, due date);\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("clock.py"), "def today():\n    return 1\n").unwrap();
+    let store = Store::open(&dir.path().join("graph.lbug")).unwrap();
+    index_repo(&store, &root, &IndexOptions::default()).unwrap();
+    (dir, root, store)
+}
+
+#[test]
+fn a_message_about_something_new_gets_the_tables_that_are_there_and_each_once() {
+    let (_dir, root, store) = library_repo();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let opts = Options::default();
+    let mut session = Session::default();
+    // Nothing in the code is called like that, and still there is something to say.
+    let mut items = vec![environment(&root), message("create a table for the fines of a member")];
+    let (first, _) = turn(&mut session, &graph, &items, &opts);
+    let pack = pack_text(&first[2]).and_then(|t| t.strip_prefix(CONTEXT_OPEN));
+    let lines: Vec<&str> = pack.expect("a pack").lines().collect();
+    assert_eq!(
+        lines,
+        [
+            PACK_HEADER,
+            "",
+            "## Already there",
+            "Tables whose names are closest to this request (3 in all):",
+            "- members(id, full_name, joined) db/schema.sql:2",
+            "Other tables: books, loans",
+            "Use or extend what fits before you add another one.",
+            "",
+            "commit (not a git repository)",
+            CONTEXT_CLOSE,
+        ]
+    );
+
+    // The names are known, and only the columns of the books are new.
+    items.push(message("and create a table for the reviews of a book"));
+    let (second, _) = turn(&mut session, &graph, &items, &opts);
+    assert_eq!(second[..first.len()], first[..], "the cached prefix must not change");
+    let follow = pack_text(second.last().unwrap()).expect("a second pack");
+    assert!(
+        follow.contains("(3 in all):\n- books(id, title, shelf) db/schema.sql:1\nUse or extend"),
+        "{follow}"
+    );
+
+    // Nothing is new, and talk gets nothing.
+    for text in ["create one more table for the authors of a book", "thanks, go on"] {
+        items.push(message(text));
+        let (more, _) = turn(&mut session, &graph, &items, &opts);
+        assert_eq!(packs(&more).len(), 2, "{text}");
+    }
+
+    // After a restart the same bytes, and what was told stays told.
+    let (before, _) = turn(&mut session, &graph, &items, &opts);
+    let mut restarted = Session::default();
+    restarted.restore(session.ledger().clone());
+    items.push(message("add a table for the shelf of a book"));
+    let (after, _) = turn(&mut restarted, &graph, &items, &opts);
+    assert_eq!(after[..before.len()], before[..]);
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(restarted.saved.contexts_added, 0);
+}
+
+#[test]
+fn a_message_that_names_a_table_gets_the_code_that_writes_it() {
+    let (_dir, root, store) = library_repo();
+    let lend =
+        "def lend(db, book, member):\n    db.execute(\"INSERT INTO loans (book_id, member_id) VALUES (?, ?)\")\n";
+    std::fs::write(root.join("lend.py"), lend).unwrap();
+    index_repo(&store, &root, &IndexOptions::default()).unwrap();
+    let graph = Graph {
+        store: &store,
+        root: &root,
+    };
+    let context = |text: &str| Session::default().context_for(&graph, text, &Options::default());
+    let pack = context("add a column for the day of the reminder to the loans table").expect("names a table");
+    let table = "- loans(id, book_id, member_id, due) db/schema.sql:3, written by lend\n";
+    assert!(pack.contains(table), "{pack}");
+    assert!(pack.contains("lend.py:1-2  function lend\n"), "{pack}");
+    // No code is meant by a table on a page.
+    let page = context("sort the loans table on the page by date").unwrap_or_default();
+    assert!(!page.contains("## Start here"), "{page}");
+}
 
 #[test]
 fn a_follow_up_pack_is_small_and_only_for_a_file_not_seen_before() {
@@ -778,7 +877,16 @@ fn a_follow_up_pack_is_small_and_only_for_a_file_not_seen_before() {
         root: &root,
     };
     let opts = Options::default();
-    // Alone, the message about the audit log gets a pack over the follow-up size.
+    // Alone, the message about the audit log gets a pack over the follow-up size:
+    // the function it is about is long.
+    let audit = root.join("notifier/src/audit.ts");
+    let copies: String = (0..60)
+        .map(|n| format!("    this.keepCopy({n}, orderId, email);\n"))
+        .collect();
+    let text = std::fs::read_to_string(&audit).unwrap();
+    let push = "    this.deliveries.push";
+    std::fs::write(&audit, text.replacen(push, &format!("{copies}{push}"), 1)).unwrap();
+    index_repo(&store, &root, &IndexOptions::default()).unwrap();
     let alone = Session::default()
         .context_for(&graph, ABOUT_AUDIT, &opts)
         .expect("names a symbol");
@@ -832,7 +940,7 @@ fn the_packs_of_a_request_never_exceed_the_conversation_budget() {
         store: &store,
         root: &root,
     };
-    let budget = 1200;
+    let budget = 1000;
     let opts = Options {
         pack_conversation_budget: budget,
         ..Options::default()
@@ -873,13 +981,13 @@ fn the_packs_of_a_request_never_exceed_the_conversation_budget() {
     let mut none = Session::default();
     assert_eq!(none.context_for(&graph, ABOUT_ROUTES, &tiny), None);
     assert_eq!(none.saved.contexts_over_budget, 1);
-    let alone = count(&Session::default().context_for(&graph, ABOUT_ROUTES, &opts).unwrap());
+    let alone = count(&Session::default().context_for(&graph, ABOUT_AUDIT, &opts).unwrap());
     let small = Options {
         pack_conversation_budget: alone - 60,
         ..Options::default()
     };
     let squeezed = Session::default()
-        .context_for(&graph, ABOUT_ROUTES, &small)
+        .context_for(&graph, ABOUT_AUDIT, &small)
         .expect("a smaller first pack");
     assert!(count(&squeezed) <= alone - 60, "{} of {alone}", count(&squeezed));
 }
@@ -1009,7 +1117,7 @@ fn after_a_compaction_older_packs_are_retired_and_every_other_byte_replays() {
     let (fifth, seen) = turn(&mut session, &graph, &items, &opts);
     assert_eq!(fifth[..fourth.len()], fourth[..], "the cached prefix must not change");
     assert_eq!((seen.proxy_break_item, seen.client_break_item), (None, None));
-    items.push(message(ABOUT_MAILER));
+    items.push(message(ABOUT_HANDLER));
     let (sixth, seen) = turn(&mut session, &graph, &items, &opts);
     assert_eq!(sixth[..fifth.len()], fifth[..], "the cached prefix must not change");
     assert_eq!((seen.proxy_break_item, seen.client_break_item), (None, None));
@@ -1255,7 +1363,7 @@ fn about_settlement() -> String {
 
 #[test]
 fn a_follow_up_about_a_new_file_gets_a_small_pack_in_a_large_workspace() {
-    let (_dir, root, store) = settlement_repo(10, 0);
+    let (_dir, root, store) = settlement_repo(10, 6);
     let graph = Graph {
         store: &store,
         root: &root,
@@ -1300,9 +1408,13 @@ fn a_follow_up_about_a_new_file_gets_a_small_pack_in_a_large_workspace() {
 
 #[test]
 fn a_follow_up_too_large_for_its_size_is_not_counted_as_over_the_conversation_budget() {
-    // One starting point alone, its path and name repeated in the pack's
-    // conclusions and its heading, is larger than a follow-up may be.
-    let (_dir, root, store) = settlement_repo(10, 6);
+    // One starting point alone is larger than a follow-up may be: the pack
+    // never cuts the line that names it.
+    let (_dir, root, store) = settlement_repo(10, 0);
+    let name = format!("settle{}", "_one_batch_of_payments".repeat(80));
+    let text = format!("def {name}(batch):\n    return batch\n");
+    std::fs::write(root.join("orders_api/settlement/long.py"), text).unwrap();
+    index_repo(&store, &root, &IndexOptions::default()).unwrap();
     let graph = Graph {
         store: &store,
         root: &root,
@@ -1317,7 +1429,7 @@ fn a_follow_up_too_large_for_its_size_is_not_counted_as_over_the_conversation_bu
         "the budget has room: {}",
         seen.added_present
     );
-    items.push(message(&format!("{} must round to whole cents", SETTLEMENT[0])));
+    items.push(message(&format!("{name} must round to whole cents")));
     let (second, _) = turn(&mut session, &graph, &items, &opts);
     assert_eq!(packs(&second).len(), 1, "no follow-up pack");
     assert_eq!(

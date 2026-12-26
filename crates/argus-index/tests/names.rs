@@ -107,19 +107,71 @@ fn python_every_way_to_bind_a_name_hides_a_function() {
         ("comprehension", "    return [load() for load in loaders]\n"),
         ("walrus", "    if (load := pick()):\n        load()\n"),
         ("import", "    from outside import load\n    return load()\n"),
+        ("with a tuple", "    with pick() as (_, load):\n        load()\n"),
+        ("with a list", "    with pick() as [_, load]:\n        load()\n"),
+        ("with parentheses", "    with pick() as (load):\n        load()\n"),
         (
-            "match",
-            "    match loaders:\n        case [load]:\n            load()\n",
+            "with two of them",
+            "    with pick() as _, pick() as (load, (_, _)):\n        load()\n",
+        ),
+        (
+            "with a tuple in one",
+            "    with pick() as (_, (_, load)):\n        load()\n",
+        ),
+        (
+            "except",
+            "    try:\n        pass\n    except pick() as load:\n        load()\n",
         ),
         ("star", "    return (lambda *load: load())()\n"),
     ] {
-        let src = format!("def load():\n    return 1\n\n\ndef pick():\n    return load\n\n\ndef run(loaders):\n{body}");
-        let g = graph(&[("app/run.py", &src)]);
-        let bad = "static app.run.load".to_string();
+        hides_load(what, body);
+    }
+    for pattern in [
+        "load",
+        "[load]",
+        "(_, load)",
+        "[1, *load]",
+        "[1, *_] as load",
+        "{\"key\": load}",
+        "{\"key\": 1, **load}",
+        "Order(load)",
+        "Order(run=load)",
+        "Order(run=[1, load])",
+        "Order(run=Order(run=load))",
+        "Order() | Order(run=load)",
+        "Order(run=(1 | 2) as load)",
+    ] {
+        hides_load(
+            pattern,
+            &format!("    match loaders:\n        case {pattern}:\n            load()\n"),
+        );
+    }
+}
+
+/// Checks that `load()` in a function with this `body` is not the function `load`, and
+/// neither is `load` where it is handed over.
+fn hides_load(what: &str, body: &str) {
+    let head = "def load():\n    return 1\n\n\ndef pick():\n    return load\n\n\ndef run(loaders):\n";
+    for body in [body.to_string(), body.replace("load()", "keep(load)")] {
+        let g = graph(&[("app/run.py", &format!("{head}{body}"))]);
+        let found = [g.calls("app.run.run"), g.edges(EdgeType::References, "app.run.run")].concat();
         assert!(
-            !g.calls("app.run.run").contains(&bad),
-            "{what}: {:?}",
-            g.calls("app.run.run")
+            !found.contains(&"static app.run.load".to_string()),
+            "{what}: {found:?}\n{body}"
+        );
+    }
+}
+
+#[test]
+fn python_what_a_pattern_only_names_is_the_function() {
+    // `case shop.load:` compares with it, and `run=` is a field of the order.
+    for pattern in ["shop.load", "Order(load=1)", "{\"load\": 1}", "Order(load=shop.load)"] {
+        let body = format!("    match loaders:\n        case {pattern}:\n            load()\n");
+        let src = format!("import shop\n\n\ndef load():\n    return 1\n\n\ndef run(loaders):\n{body}");
+        let g = graph(&[("app/run.py", &src)]);
+        assert!(
+            g.calls("app.run.run").contains(&"static app.run.load".to_string()),
+            "{pattern}"
         );
     }
 }
@@ -207,6 +259,67 @@ fn python_an_import_inside_one_function_is_not_seen_by_another() {
 }
 
 #[test]
+fn python_each_function_has_the_import_that_it_writes() {
+    let files = [
+        ("app/things.py", "def load(x):\n    return x\n"),
+        ("app/other.py", "def load(x):\n    return x\n"),
+        (
+            "app/run.py",
+            r#"def of_a_library(x):
+    from json import loads as load
+    return load(x)
+
+
+def of_the_project(x):
+    from app.things import load
+    return load(x)
+
+
+def of_another_file(x):
+    from .other import load
+
+    def inside():
+        return load(x)
+
+    return inside
+
+
+def of_a_module(x):
+    import app.things as load
+    return load.load(x)
+
+
+def of_either(x):
+    try:
+        from json import loads as load
+    except ImportError:
+        from app.things import load
+    return load(x)
+"#,
+        ),
+        // The one of the module is not the one of a function in it.
+        (
+            "app/top.py",
+            "from app.things import load\n\n\ndef top(x):\n    return load(x)\n\n\ndef own(x):\n    from json import loads as load\n    return load(x)\n",
+        ),
+        // Nothing says which of the two is in effect.
+        (
+            "app/twice.py",
+            "from app.things import load\n\n\ndef run(x):\n    return load(x)\n\n\nfrom json import loads as load\n",
+        ),
+    ];
+    let g = graph(&files);
+    assert_eq!(g.calls("app.run.of_a_library"), [""; 0]);
+    assert_eq!(g.calls("app.run.of_the_project"), ["static app.things.load"]);
+    assert_eq!(g.calls("app.run.of_another_file.inside"), ["static app.other.load"]);
+    assert_eq!(g.calls("app.run.of_a_module"), ["static app.things.load"]);
+    assert_eq!(g.calls("app.run.of_either"), ["inferred app.things.load"]);
+    assert_eq!(g.calls("app.top.top"), ["static app.things.load"]);
+    assert_eq!(g.calls("app.top.own"), [""; 0]);
+    assert_eq!(g.calls("app.twice.run"), ["inferred app.things.load"]);
+}
+
+#[test]
 fn python_an_imported_name_is_a_top_level_one_of_its_module() {
     let g = graph(&[
         (
@@ -223,6 +336,33 @@ fn python_an_imported_name_is_a_top_level_one_of_its_module() {
         "{:?}",
         g.calls("app.run.run")
     );
+}
+
+#[test]
+fn python_a_parameter_in_front_of_a_subscript_is_not_the_class_of_that_name() {
+    let g = graph(&[
+        ("app/things.py", "class Order:\n    rows = {}\n"),
+        (
+            "app/run.py",
+            r#"from app.things import Order
+
+
+def a(Order):
+    return Order.rows["new"].send()
+
+
+def b(Order):
+    raise Order.kinds["new"].Failed()
+
+
+def c():
+    return Order.rows["new"].send()
+"#,
+        ),
+    ]);
+    assert_eq!(g.edges(EdgeType::References, "app.run.a"), [""; 0]);
+    assert_eq!(g.edges(EdgeType::References, "app.run.b"), [""; 0]);
+    assert_eq!(g.edges(EdgeType::References, "app.run.c"), ["static app.things.Order"]);
 }
 
 #[test]
@@ -777,6 +917,10 @@ fn go_a_local_value_is_not_a_function_of_the_package() {
         ("if", "\tif load := pick(); load != nil {\n\t\tload()\n\t}\n"),
         ("inner parameter", "\tuse(func(load func()) { load() })\n"),
         ("later use", "\tload := func() {}\n\tdefer func() { load() }()\n"),
+        ("field", "\tload := pick()\n\tuse(Arm{With: load()})\n"),
+        ("case", "\tload := pick()\n\tswitch 1 {\n\tcase 1:\n\t\tload()\n\t}\n"),
+        ("part of a list", "\tload := pick()\n\tuse(all[1:load()])\n"),
+        ("comment", "\tload := pick()\n\t// The one that was picked.\n\tload()\n"),
     ] {
         let src = format!("package run\n\nfunc load() {{}}\n\nfunc run(all []func()) {{\n{body}}}\n");
         let g = graph(&[("app/run.go", &src)]);
@@ -803,6 +947,18 @@ fn rust_a_local_value_is_not_a_function_of_the_file() {
         ("while let", "while let Some(load) = pick() { load(1); }"),
         ("let else", "let Some(load) = pick() else { return }; load(1);"),
         ("use", "use crate::other::load; load(1);"),
+        ("use of a library", "use tokio::load; load(1);"),
+        ("path", "let load = other::load; load(1);"),
+        ("field", "let load = |x: u8| x; use_it(Arm { with: load(1), n: 1 });"),
+        ("in a macro", "let load = |x: u8| x; json!({ \"x\": load(1) });"),
+        ("range", "let load = |x: u8| x; for i in 0..load(3) { use_it(i); }"),
+        ("rest", "let load = |x: u8| pick(x); use_it(Arm { n: 1, ..load(1) });"),
+        ("comment", "let load = |x: u8| x;\n    // The one above.\n    load(1);"),
+        ("two globs", "use crate::other::*; use crate::more::*; load(1);"),
+        (
+            "module in a function",
+            "mod inner { use crate::other::load; fn go() { load(1); } }",
+        ),
     ] {
         let src = format!("fn load(x: u8) -> u8 {{ x }}\n\nfn run(all: Vec<fn(u8)>) {{\n    {body}\n}}\n");
         let g = graph(&[("app/src/run.rs", &src)]);
@@ -825,6 +981,7 @@ fn rust_a_function_is_called_before_its_name_is_taken_and_after_it_is_free() {
         ),
         ("path in a type", "let x: load::Kind = 1; load(1);"),
         ("super", "mod inner { use super::load; fn go() { load(1); } }"),
+        ("super of all", "mod inner { use super::*; fn go() { load(1); } }"),
         ("in a macro", "let a = 1; assert!(load(1) == a, \"load\");"),
     ] {
         let src = format!("fn load(x: u8) -> u8 {{ x }}\n\nfn run(all: Vec<u8>) {{\n    {body}\n}}\n");
@@ -912,6 +1069,182 @@ fn other_languages_a_local_value_is_not_a_function_of_the_file() {
         let hit = ends(g.calls(&format!("{module}.{plain}")));
         assert!(matches!(hit.as_slice(), [e] if e.starts_with("static")), "{path}: {hit:?}");
     }
+}
+
+/// Lambdas, queries, patterns and setters name values too, so `load` of the file is not
+/// called there. `plain` calls it, and so does what a query goes over.
+#[test]
+fn csharp_and_kotlin_every_name_that_is_given_a_value_hides_the_function() {
+    let csharp = [
+        "object run(Fs fs) => fs.Select(load => load(1));",
+        "object run(Fs fs) => fs.Select(async load => { return load(1); });",
+        "object run(Fs fs) => from load in fs select load(1);",
+        "object run(Fs fs) => from f in fs let load = f select load(1);",
+        "object run(Fs fs) => from f in fs join load in fs on f equals load select load(1);",
+        "object run(Fs fs) => from f in fs join g in fs on f equals g into load select load(1);",
+        "object run(Fs fs) => from f in fs group f by f into load select load(1);",
+        "object run(object x) { switch (x) { case var (load, _): return load(1); } return 0; }",
+        "object run(object x) => x switch { var (load, _) => load(1), _ => 0 };",
+        "object run(object x) => x is Box { Size: 1 } load ? load(1) : 0;",
+    ];
+    let kotlin = [
+        "fun run(f: (Int) -> Int): Int = when (val load = f) { else -> load(1) }",
+        "class Run { var x = 1\n    set(load) { load(1) }\n}",
+    ];
+    let of_csharp = |body: &str| {
+        format!("class Shop {{\n  int load(int x) {{ return x; }}\n  {body}\n  int plain() {{ return load(1); }}\n}}\n")
+    };
+    let of_kotlin = |body: &str| format!("fun load(x: Int): Int = x\n{body}\nfun plain() {{ load(1) }}\n");
+    let callers = |path: &str, src: &str| {
+        let g = graph(&[(path, src)]);
+        let last = |id: &String| g.names[id].rsplit('.').next().unwrap_or("").to_string();
+        let calls = g.res.edges.iter().filter(|e| e.edge_type == EdgeType::Calls);
+        let mut found: Vec<String> = calls
+            .filter(|e| g.names.contains_key(&e.to) && last(&e.to) == "load")
+            .map(|e| format!("{} {}", e.method, last(&e.from)))
+            .collect();
+        found.sort();
+        found
+    };
+    for body in csharp {
+        assert_eq!(callers("app/Shop.cs", &of_csharp(body)), ["static plain"], "{body}");
+    }
+    for body in kotlin {
+        assert_eq!(callers("app/Shop.kt", &of_kotlin(body)), ["static plain"], "{body}");
+    }
+    let over = of_csharp("object run() => from f in load(1) let g = load(f) select f;");
+    assert_eq!(callers("app/Shop.cs", &over), ["static plain", "static run"]);
+    let subject = of_kotlin("fun run(): Int = when (val x = load(1)) { else -> x }");
+    assert_eq!(callers("app/Shop.kt", &subject), ["static plain", "static run"]);
+}
+
+/// `NAME` is called behind a colon, two points or a comment, which make it no member. Where
+/// it is a parameter that is called, else the function.
+#[test]
+fn other_languages_only_the_sign_of_a_member_makes_a_member() {
+    for (path, src, uses) in [
+        (
+            "app/run.c",
+            "int load(int x) { return x; }\nint run(int a, int (*NAME)(int)) { BODY }\n",
+            &[
+                "return a ? 0 : load(1);",
+                "switch (a) { case 1: load(1); }",
+                "out: load(1);",
+                "// The last one.\n load(1);",
+            ][..],
+        ),
+        (
+            "app/run.cpp",
+            "int load(int x) { return x; }\nint run(int a, int (*NAME)(int)) { BODY }\n",
+            &["return a ? 0 : load(1);", "for (auto x : load(1)) { use(x); }"],
+        ),
+        (
+            "app/Run.cs",
+            "class Run {\n  int load(int x) { return x; }\n  int run(int a, System.Func<int, int> NAME) { BODY }\n}\n",
+            &[
+                "return a > 1 ? 0 : load(1);",
+                "return use(n: load(1));",
+                "switch (a) { case 1: load(1); break; }",
+                "return all[1..load(3)];",
+                "int[] all = [..load(3)];",
+            ],
+        ),
+        (
+            "app/Run.kt",
+            "fun load(x: Int): Int = x\nfun run(a: Int?, NAME: (Int) -> Int) { BODY }\n",
+            &[
+                "use(a ?: load(1))",
+                "for (i in 0..load(3)) use(i)",
+                "// The last one.\n load(1)",
+            ],
+        ),
+        (
+            "app/Run.swift",
+            "func load(_ x: Int) -> Int { return x }\nfunc run(a: Bool, NAME: (Int) -> Int) { BODY }\n",
+            &[
+                "use(a ? 0 : load(1))",
+                "use(n: load(1))",
+                "use([\"a\": load(1)])",
+                "for i in 0...load(3) { use(i) }",
+            ],
+        ),
+        (
+            "app/Run.scala",
+            "object Run {\n  def load(x: Int): Int = x\n  def run(a: Int, NAME: Int => Int) = { BODY }\n}\n",
+            &["1 :: load(1) :: Nil", "all ::: load(1)"],
+        ),
+        (
+            "app/run.dart",
+            "int load(int x) { return x; }\nvoid run(bool a, int Function(int) NAME) { BODY }\n",
+            &["use(a ? 0 : load(1));", "use(n: load(1));", "use([...load(1)]);"],
+        ),
+        (
+            "app/run.lua",
+            "local function load(x) return x end\nlocal function run(a, NAME) BODY end\n",
+            &["return a .. load(1)", "::top:: load(1)", "-- The last one.\n load(1)"],
+        ),
+        (
+            "app/run.luau",
+            "local function load(x: number) return x end\nlocal function run(a, NAME) BODY end\n",
+            &["return a .. load(1)"],
+        ),
+        (
+            "app/run.zig",
+            "fn load(x: usize) usize { return x; }\nfn run(all: []const F) void { for (all) |NAME| { BODY } }\n",
+            &["for (0..load(3)) |i| { use(i); }"],
+        ),
+    ] {
+        for used in uses {
+            let calls = |name: &str| {
+                let g = graph(&[(path, &src.replace("NAME", name).replace("BODY", used))]);
+                let ends = |id: &String, end: &str| g.names.get(id).is_some_and(|name| name.ends_with(end));
+                let calls = g.res.edges.iter().filter(|e| e.edge_type == EdgeType::Calls);
+                let found = calls.filter(|e| ends(&e.from, ".run") && ends(&e.to, ".load"));
+                found.map(|e| e.method.clone()).collect::<Vec<_>>()
+            };
+            assert_eq!(calls("load"), [""; 0], "{path}: {used}");
+            assert_eq!(calls("other"), ["static"], "{path}: {used}");
+        }
+    }
+}
+
+/// `b.` and below it `load(2)`: the method of what `b` is, and not a function that a bare
+/// name would call.
+#[test]
+fn a_point_at_the_end_of_a_line_goes_on_with_the_next_one() {
+    for (path, run, src) in [
+        (
+            "app/run.go",
+            "app.run.run",
+            "package app\n\ntype Builder struct{}\n\nfunc (b Builder) from(x int) Builder { return b }\nfunc (b Builder) load(x int) int { return x }\n\nfunc from(x int) int { return x }\nfunc load(x int) int { return x }\n\nfunc run(b Builder) int {\n\treturn b.\n\t\tfrom(1).\n\t\tload(2)\n}\n",
+        ),
+        (
+            "app/Run.java",
+            "app.Run.Run.run",
+            "package app;\nclass Builder { Builder from(int x) { return this; } int load(int x) { return x; } }\nclass Run {\n  int load(int x) { return x; }\n  int run(Builder b) {\n    return b.\n      from(1).\n      load(2);\n  }\n}\n",
+        ),
+        (
+            "app/Run.cs",
+            "app.Run.Run.run",
+            "class Builder { public Builder from(int x) { return this; } public int load(int x) { return x; } }\nclass Run {\n  int load(int x) { return x; }\n  int run(Builder b) {\n    return b.\n      from(1).\n      load(2);\n  }\n}\n",
+        ),
+        (
+            "app/Run.kt",
+            "app.Run.run",
+            "package app\nclass Builder {\n  fun from(x: Int): Builder = this\n  fun load(x: Int): Int = x\n}\nfun load(x: Int): Int = x\nfun run(b: Builder): Int {\n  return b.\n    from(1).\n    load(2)\n}\n",
+        ),
+    ] {
+        let found = graph(&[(path, src)]).calls(run);
+        let ends = |call: &String, end: &str| call.starts_with("static ") && call.ends_with(end);
+        assert!(
+            matches!(found.as_slice(), [a, b] if ends(a, ".Builder.from") && ends(b, ".Builder.load")),
+            "{path}: {found:?}"
+        );
+    }
+    // What `b` is stands nowhere: the function of the package is not certain either.
+    let src = "package app\n\nfunc load(x int) int { return x }\n\nfunc run() int {\n\tb := lib.New()\n\treturn b.\n\t\tload(2)\n}\n";
+    let found = graph(&[("app/run.go", src)]).calls("app.run.run");
+    assert!(!found.iter().any(|call| call.starts_with("static")), "{found:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,9 +1398,9 @@ fn script_a_handler_is_found_under_the_name_it_is_written_with() {
             "static app.run.run",
         ),
         (
-            "a callback",
+            "a function that is written there",
             "function run() { app.get('/x', (load) => load.end()) }",
-            "static app.run.run",
+            "static app.run.run.GET_x",
         ),
     ] {
         let g = graph(&[
@@ -1138,6 +1471,68 @@ fn script_a_table_object_is_the_imported_one_when_nothing_hides_it() {
         let found =
             g.edges(EdgeType::ReadsFrom, "app.run.run").len() + g.edges(EdgeType::ReadsFrom, "app.run.outer.run").len();
         assert_eq!(found, usize::from(reads), "{what}");
+    }
+}
+
+#[test]
+fn script_a_call_like_one_of_drizzle_is_certain_when_its_import_leads_to_a_table() {
+    let tables = "import { pgTable, serial } from 'drizzle-orm/pg-core'
+export const users = pgTable('people', { id: serial('id') })
+export const teams = new Map()
+export const rows = createTable('rows')
+";
+    let head = "import { eq } from './operators'\nimport { users, teams } from './tables'\n";
+    for (what, body, expected) in [
+        (
+            "a read",
+            "function run(db) { return db.select().from(users).where(eq(users.id, 1)) }",
+            &["static READS_FROM people"][..],
+        ),
+        (
+            "writes",
+            "function run(db) { db.insert(users).values({}); db.delete(users) }",
+            &["static WRITES_TO people"],
+        ),
+        (
+            "a parameter",
+            "function run(db, users) { return db.select().from(users) }",
+            &[],
+        ),
+        (
+            "an object that is no table",
+            "function run(db) { return db.select().from(teams) }",
+            &[],
+        ),
+        (
+            "another call",
+            "function run(cache) { cache.delete(users); return Array.from(users) }",
+            &[],
+        ),
+        // `users` is a property there, and not what the file imports.
+        (
+            "a query by a name",
+            "function run(db) { return db.query.users.findMany() }",
+            &["inferred READS_FROM people"],
+        ),
+    ] {
+        let g = graph(&[("app/tables.ts", tables), ("app/run.ts", &format!("{head}{body}\n"))]);
+        let table = |id: &str| {
+            g.res
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .map_or("?", |n| n.name.as_str())
+                .to_string()
+        };
+        let uses = g
+            .res
+            .edges
+            .iter()
+            .filter(|e| matches!(e.edge_type, EdgeType::ReadsFrom | EdgeType::WritesTo));
+        let found: Vec<String> = uses
+            .map(|e| format!("{} {} {}", e.method, e.edge_type, table(&e.to)))
+            .collect();
+        assert_eq!(found, expected, "{what}");
     }
 }
 

@@ -285,7 +285,7 @@ fn the_board_over_http() {
     assert_eq!(answered["use"], Value::Null);
     let told = std::fs::read_to_string(bin.join("prompt")).unwrap();
     assert!(
-        told.contains("<argus_context>") && told.contains("a.rs:1  function a.warm_cache"),
+        told.contains("<argus_context>") && told.contains("a.rs:1  function warm_cache"),
         "{told}"
     );
     // The proxy sends that message on as it is: no template around it, and no pack behind it.

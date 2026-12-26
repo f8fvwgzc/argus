@@ -30,7 +30,7 @@ const FILES: [(&str, &str); 4] = [
 ];
 
 fn is_for_the_resolver(kind: &str) -> bool {
-    [fact::TYPED, fact::FIELD, fact::RETURNS, fact::DEFINITIONS].contains(&kind)
+    [fact::TYPED, fact::FIELD, fact::RETURNS].contains(&kind)
 }
 
 /// The same graph with and without the facts about types.
@@ -60,9 +60,8 @@ fn graphs(root: &Path, dir: &Path) -> (Store, Store) {
     for kind in [fact::TYPED, fact::FIELD, fact::RETURNS] {
         assert!(input.facts.iter().any(|f| f.kind == kind), "no {kind} to look for");
     }
-    without
-        .replace_edges(&argus_resolve::resolve(&input), &commit, 0)
-        .unwrap();
+    let resolved = argus_resolve::resolve_with(&input, 1, |take| with.each_call(take)).unwrap();
+    without.replace_edges(&resolved, &commit, 0).unwrap();
     refresh_graph_views(&without, 0).unwrap();
     (with, without)
 }

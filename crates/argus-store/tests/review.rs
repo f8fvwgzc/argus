@@ -89,7 +89,7 @@ fn hostile_text_is_stored_and_read_back_exactly() {
         store.insert_parsed(p, "commit 'x' \"y\" \\ $z", NOW).unwrap();
     }
 
-    let input = store.load_resolve_input().unwrap();
+    let input = resolver_input(&store);
     assert_eq!(input.files.len(), HOSTILE.len());
     for p in &files {
         let f = p.file.as_ref().unwrap();
@@ -102,7 +102,7 @@ fn hostile_text_is_stored_and_read_back_exactly() {
         assert_eq!(info.indexed_commit, "commit 'x' \"y\" \\ $z");
         assert_eq!(
             store.file_hashes().unwrap()[&f.path],
-            (f.id.clone(), f.content_hash.clone())
+            (f.service.clone(), f.content_hash.clone())
         );
 
         assert_eq!(
@@ -118,9 +118,9 @@ fn hostile_text_is_stored_and_read_back_exactly() {
         assert_eq!(by_qn[0].id, s.id);
 
         let mut expected = s.clone();
-        expected.body = String::new();
+        (expected.body, expected.doc) = (String::new(), String::new());
         assert!(input.symbols.contains(&expected), "{:?}", s.name);
-        assert!(input.calls.contains(&p.calls[0]), "{:?}", s.name);
+        assert!(input.calls.contains(&without_id(&p.calls[0])), "{:?}", s.name);
         assert!(input.schema.contains(&p.schema[0]), "{:?}", s.name);
         assert!(input.imports.contains(&p.imports[0]), "{:?}", s.name);
         assert!(input.facts.contains(&p.facts[0]), "{:?}", s.name);
@@ -333,7 +333,7 @@ fn a_failed_insert_changes_nothing_and_leaves_the_store_usable() {
             NodeLabel::ALL.map(|l| s.nodes_by_label(l, 1000).unwrap()),
             s.file_hashes().unwrap(),
             {
-                let i = s.load_resolve_input().unwrap();
+                let i = resolver_input(s);
                 (i.files, i.symbols, i.calls, i.imports, i.facts)
             },
             s.search("create order", 10).unwrap(),
@@ -532,9 +532,9 @@ fn a_file_that_shrinks_loses_its_old_rows() {
     smaller.calls.clear();
     smaller.imports.clear();
     smaller.facts.clear();
-    let before = store.load_resolve_input().unwrap();
+    let before = resolver_input(&store);
     store.insert_parsed(&smaller, COMMIT, NOW).unwrap();
-    let after = store.load_resolve_input().unwrap();
+    let after = resolver_input(&store);
     assert_eq!(after.symbols.len(), before.symbols.len() - 2);
     assert_eq!(after.calls.len(), before.calls.len() - 3);
     assert_eq!(after.imports.len(), before.imports.len() - 2);
@@ -587,6 +587,7 @@ fn edges_take_empty_huge_mixed_and_unknown_id_lists() {
     let labels: std::collections::BTreeSet<NodeLabel> = nodes.iter().map(|n| n.label).collect();
     assert_eq!(labels.len(), 7, "{labels:?}");
     assert_eq!(nodes.len(), 9, "unknown ids are skipped and repeats collapse");
+    assert!(nodes.is_sorted_by_key(|n| n.label), "in the order of the labels");
 
     let out = store.edges(&mixed, &[], Direction::Out).unwrap();
     let expected: Vec<EdgeRec> = sorted(

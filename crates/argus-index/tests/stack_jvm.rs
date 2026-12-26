@@ -479,7 +479,7 @@ class LineResource {
         lines api_mount /orders/{id}/lines -> LineResource
         list api_expose GET /orders
         add api_expose POST /orders/{id: \d+}/items
-        one api_expose GET ${prefix}/{line} ?
+        one api_expose GET /{line} ?
         "
     );
 }
@@ -636,7 +636,7 @@ class Routes {
         built api_expose POST /b/c -> ItemHandler.create
         built api_expose DELETE /b/d
         built api_expose PATCH /n/f -> ItemHandler.change
-        put api_expose PUT ${prefix}/e ?
+        put api_expose PUT /e ?
         "
     );
 }
@@ -675,7 +675,7 @@ fun show() {}
         routes api_expose POST /api/orders -> OrderHandler.create
         routes api_expose GET /api/health
         routes api_expose DELETE /api/orders/{id} -> OrderHandler.delete
-        show api_expose GET ${prefix}/x ?
+        show api_expose GET /x ?
         "
     );
 }
@@ -743,9 +743,9 @@ fun load(map: Map<String, String>) {
         module api_expose HEAD /api
         module api_mount -> itemRoutes
         module api_expose GET /list -> listOrders
-        itemRoutes api_expose PUT ${prefix}/items/{id} ?
-        register api_expose GET ${prefix}/r/{id} ?
-        load api_expose GET ${prefix}/y ?
+        itemRoutes api_expose PUT /items/{id} ?
+        register api_expose GET /r/{id} ?
+        load api_expose GET /y ?
         "
     );
 }

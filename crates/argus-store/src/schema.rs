@@ -7,11 +7,10 @@
 //! notes, the remembered facts, the pages and what the desktop app stores
 //! (issues, reviews) cannot be rebuilt and are kept.
 
-use crate::values::{col_s, count, rows, run, st, vlist};
+use crate::values::{col_i, col_s, count, rows, run, st, vlist};
 use anyhow::{bail, Context, Result};
 use argus_core::{EdgeType, NodeLabel};
 use lbug::Connection;
-use std::path::Path;
 
 pub const SCHEMA_VERSION: i64 = 4;
 
@@ -21,6 +20,7 @@ pub const SCHEMA_VERSION: i64 = 4;
 pub(crate) const RECORDS_VERSION: i64 = 3;
 
 /// A full-text index: the table, the name of the index and the columns it covers.
+#[derive(PartialEq)]
 pub(crate) struct FtsIndex {
     pub table: &'static str,
     pub name: &'static str,
@@ -403,7 +403,7 @@ pub(crate) fn drop_fts_index(conn: &Connection, table: &str, index: &str) -> Res
 /// LadybugDB keeps an index up to date on every insert, update and delete,
 /// so "refreshing" it means creating it when it is missing, not rebuilding
 /// it. Only a process that was stopped with a log left behind loses entries
-/// (see [`log_left`]).
+/// (see [`crate::log::is_left`]).
 pub(crate) fn ensure_fts_index(conn: &Connection, wanted: &FtsIndex) -> Result<()> {
     create_or_replace(conn, wanted, &fts_indexes(conn)?)
 }
@@ -436,32 +436,16 @@ const FTS_STATE: &str = "fts_indexes";
 const FTS_WHOLE: &str = "whole";
 const FTS_STALE: &str = "stale";
 
-/// True when a process that had the database at `path` open was stopped
-/// before it wrote its log back: the log is still there. Asked before the
-/// database is opened.
-///
-/// LadybugDB brings the rows of the log back on the next open, but not their
-/// entries in a full-text index: index writes are not logged. Such a row is
-/// not found by a search, and once a newer row is indexed, deleting it fails
-/// (`FTS index 'sym_fts' is inconsistent: document for node offset ... is
-/// missing during delete`).
-pub(crate) fn log_left(path: &Path) -> bool {
-    ["wal", "wal.checkpoint"].iter().any(|suffix| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".");
-        name.push(suffix);
-        std::fs::metadata(name).is_ok_and(|m| m.len() > 0)
-    })
-}
-
 /// Make the full-text indexes hold every row: build them again when rows may
-/// be missing from them (`recovered`, see [`log_left`], or a database whose
+/// be missing from them (`recovered`, see [`crate::log::is_left`], or a database whose
 /// state row does not say otherwise), and create the ones that are missing.
 /// Without the extension nothing can be built: the state is kept for an open
 /// that has it. Must run outside a transaction.
 ///
 /// Safe to stop at any point: the state row is written before the first index
-/// is dropped, and says "whole" only once all of them are built.
+/// is dropped, and says "whole" only once all of them are built. What is left of
+/// an index that was just made or dropped is taken away by [`crate::log::mend`]
+/// before the next open and by [`drop_left_over`] after it.
 pub(crate) fn settle_fts_indexes(conn: &Connection, fts_loaded: bool, recovered: bool) -> Result<()> {
     let whole = !recovered && meta(conn, FTS_STATE)?.as_deref() == Some(FTS_WHOLE);
     if whole {
@@ -480,26 +464,13 @@ pub(crate) fn settle_fts_indexes(conn: &Connection, fts_loaded: bool, recovered:
     set_meta(conn, FTS_STATE, FTS_WHOLE)
 }
 
-/// The full-text index an error says has lost rows of its table, if it is
+/// The full-text index an error says is wrong about a row of its table, if it is
 /// about one.
 pub(crate) fn inconsistent_index(error: &anyhow::Error) -> Option<&'static FtsIndex> {
     let text = format!("{error:#}");
     FTS_INDEXES
         .into_iter()
         .find(|w| text.contains(&format!("FTS index '{}' is inconsistent", w.name)))
-}
-
-/// Build one full-text index again from the rows of its table. Must run
-/// outside a transaction. Stopped half-way, the index is missing, and the
-/// next open builds it.
-pub(crate) fn rebuild_fts_index(conn: &Connection, wanted: &FtsIndex) -> Result<()> {
-    if fts_indexes(conn)?
-        .iter()
-        .any(|(table, index, _)| table == wanted.table && index == wanted.name)
-    {
-        drop_fts_index(conn, wanted.table, wanted.name)?;
-    }
-    ensure_fts_index(conn, wanted)
 }
 
 /// Create `wanted` unless `existing` has it; an index of its name over other
@@ -514,6 +485,7 @@ fn create_or_replace(conn: &Connection, wanted: &FtsIndex, existing: &[(String, 
         }
         drop_fts_index(conn, table, index)?;
     }
+    drop_left_over(conn, wanted)?;
     let columns: Vec<String> = wanted.columns.iter().map(|c| format!("'{c}'")).collect();
     run(
         conn,
@@ -524,6 +496,28 @@ fn create_or_replace(conn: &Connection, wanted: &FtsIndex, existing: &[(String, 
             columns.join(", ")
         ),
     )
+}
+
+/// Drop the table that keeps an index from being made when a process was stopped while
+/// it made or dropped it. The index keeps its entries in tables of its own, which are
+/// not listed. The extension takes the others away itself, and fails at this one:
+/// `Table: 3_mem_fts_appears_in already exists`.
+fn drop_left_over(conn: &Connection, wanted: &FtsIndex) -> Result<()> {
+    let table = rows(
+        conn,
+        "CALL SHOW_TABLES() WHERE name = $name RETURN id;",
+        vec![("name", st(wanted.table))],
+    )?;
+    let Some(table) = table.first().map(|row| col_i(row, 0)) else {
+        return Ok(());
+    };
+    run(conn, "CALL enable_internal_catalog=true;")?;
+    let dropped = run(
+        conn,
+        &format!("DROP TABLE IF EXISTS `{table}_{}_appears_in`;", wanted.name),
+    );
+    run(conn, "CALL enable_internal_catalog=false;")?;
+    dropped
 }
 
 /// Text for the inside of a single-quoted Cypher string literal.

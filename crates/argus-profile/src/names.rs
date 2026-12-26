@@ -13,7 +13,9 @@ pub(crate) enum Language {
 pub(crate) fn language(path: &str) -> Language {
     match path.rsplit_once('.').map(|(_, e)| e) {
         Some("py" | "pyi" | "pyx") => Language::Python,
-        Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte") => Language::JavaScript,
+        Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte" | "astro") => {
+            Language::JavaScript
+        }
         Some("go") => Language::Go,
         Some("rs") => Language::Rust,
         _ => Language::Other,

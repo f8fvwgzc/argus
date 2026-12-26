@@ -1,9 +1,9 @@
 //! Questions answered from the graph: on the mixed fixture, and on a small
 //! repository whose files hold the things a graph does not see.
-use argus_retrieve::ask::{ask, render_answer, Answer, AskOptions, Form, Found, Refused, EXAMPLES};
+use argus_retrieve::ask::{ask, render_answer, Answer, AskOptions, Form, Found, Guess, Refused};
 use argus_retrieve::ontology::Certainty;
-use argus_retrieve::{index_repo, is_current, IndexOptions};
-use argus_store::Store;
+use argus_retrieve::{index_repo, is_current, render_trace, trace, IndexOptions, WalkOptions};
+use argus_store::{GraphStore, Store};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -118,10 +118,10 @@ fn a_guess_is_a_group_of_its_own_and_its_chain_shows_where_it_is() {
     assert_eq!(
         a.headline,
         "`create_order` has at least 2 callers: `test_create_order` and `POST /orders`. 1 more may be one, matched by \
-         its name only: `createOrder`. 1 of them is in tests."
+         path only: `createOrder`. 1 of them is in tests."
     );
     let guess = a.groups.iter().find(|g| g.certainty == MAYBE).unwrap();
-    assert_eq!(guess.title, "Through an endpoint or a queue, matched by name only");
+    assert_eq!(guess.title, "Through an endpoint or a queue, matched by path only");
     let chain: Vec<(&str, Certainty)> = guess.rows[0]
         .chain
         .iter()
@@ -134,6 +134,76 @@ fn a_guess_is_a_group_of_its_own_and_its_chain_shows_where_it_is() {
             ("create_order handles POST /orders", CERTAIN)
         ]
     );
+}
+
+#[test]
+fn a_guess_says_what_it_rests_on() {
+    let r = polyglot();
+    let about_routes = |a: &Found| a.notes.iter().any(|n| n.starts_with("A route is not certain when "));
+    let guesses = |a: &Found| -> Vec<(String, Option<Guess>)> {
+        let maybe = a.groups.iter().filter(|g| g.certainty == MAYBE).flat_map(|g| &g.rows);
+        let steps = maybe.flat_map(|row| &row.chain).filter(|s| s.certainty == MAYBE);
+        steps.map(|s| (s.text.clone(), s.guess)).collect()
+    };
+    // Nothing puts the router of this service into an application.
+    let a = r.ask("who calls GET /api/orders/:id");
+    assert!(
+        a.headline
+            .starts_with("`GET /api/orders/{}` may be handled by `getOrderHandler`. "),
+        "{}",
+        a.headline
+    );
+    assert_eq!(a.groups[0].title, "Handled by, route not certain");
+    assert!(about_routes(&a), "{:?}", a.notes);
+    let text = render_answer(&Answer::Given(Box::new(a)));
+    let handled = "\nHandled by, route not certain (maybe)\n  \
+                   getOrderHandler handles GET /api/orders/{}  web_gateway/src/routes.ts:21\n";
+    assert!(text.contains(handled), "{text}");
+
+    let a = r.ask("who calls POST /orders");
+    assert_eq!(a.groups[1].title, "Sends requests to it, matched by path only");
+    assert!(!about_routes(&a), "{:?}", a.notes);
+
+    // Two reasons in one list: each step says its own.
+    let a = r.ask("which endpoints write orders");
+    let two = a.groups.iter().find(|g| g.certainty == MAYBE).unwrap();
+    assert_eq!(two.title, "Endpoints, not certain");
+    assert!(about_routes(&a), "{:?}", a.notes);
+    let wanted = [
+        ("createOrderHandler handles POST /api/orders", Guess::Route),
+        ("createOrder sends a request to POST /orders", Guess::Path),
+    ];
+    assert_eq!(guesses(&a), wanted.map(|(text, guess)| (text.to_string(), Some(guess))));
+    // A step that is certain has no reason, also in the bytes for other programs.
+    let json = serde_json::to_string(&a).unwrap();
+    assert_eq!(json.matches("\"guess\":").count(), 2, "{json}");
+}
+
+#[test]
+fn direct_uses_that_are_guesses_for_two_reasons_each_say_their_own() {
+    let r = repo(&[
+        (
+            "app/api.py",
+            "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/books\")\ndef books():\n    return []\n",
+        ),
+        (
+            "app/client.py",
+            "import requests\n\n\ndef load(shelf):\n    shelf.count_all_books()\n    \
+             return requests.get(\"http://localhost/books\")\n",
+        ),
+        (
+            "app/shelf.py",
+            "class Shelf:\n    def count_all_books(self):\n        return 1\n",
+        ),
+    ]);
+    let a = r.ask("what does load call");
+    let titles: Vec<&str> = a.groups.iter().map(|g| g.title.as_str()).collect();
+    let text = render_answer(&Answer::Given(Box::new(a.clone())));
+    assert!(
+        text.contains("matched by name only") && text.contains("matched by path only"),
+        "{titles:?}\n{text}"
+    );
+    assert!(!text.contains("over a link that was matched by name only"), "{text}");
 }
 
 #[test]
@@ -170,13 +240,13 @@ fn endpoints_tables_tests_and_services_have_their_forms() {
     let a = r.ask("which endpoints use table orders");
     assert_eq!(
         a.headline,
-        "At least 2 endpoints use `orders`: `POST /orders` and `GET /orders/{}`. 2 more may, over a link that was \
-         matched by name only: `GET /api/orders/{}` and `POST /api/orders`."
+        "At least 2 endpoints use `orders`: `POST /orders` and `GET /orders/{}`. 2 more may, over a link that is \
+         not certain: `GET /api/orders/{}` and `POST /api/orders`."
     );
     assert_eq!(a.groups[0].rows[0].chain.len(), 3);
     assert_eq!(
         r.ask("which endpoints write orders").headline,
-        "At least 1 endpoint writes `orders`: `POST /orders`. 1 more may, over a link that was matched by name only: \
+        "At least 1 endpoint writes `orders`: `POST /orders`. 1 more may, over a link that is not certain: \
          `POST /api/orders`."
     );
     let a = r.ask("which tables does POST /orders use");
@@ -207,7 +277,7 @@ fn a_path_is_shown_step_by_step_and_a_missing_one_is_not_called_impossible() {
     assert_eq!(
         a.headline,
         "`createOrder` may reach `sendEmail` in 6 steps, through `POST /orders`, `create_order`, \
-         `publish_order_created`, `order.created` and `handleOrderCreated`. One of the steps was matched by name only."
+         `publish_order_created`, `order.created` and `handleOrderCreated`. One of the steps was matched by path only."
     );
     assert_eq!(a.groups[0].rows.len(), 6);
     assert_eq!(a.groups[0].rows[5].chain.len(), 6);
@@ -225,7 +295,8 @@ fn things_are_counted_and_listed() {
     let r = polyglot();
     assert_eq!(
         r.ask("how many symbols").headline,
-        "The graph holds 29 symbols: 18 functions, 4 methods, 4 classes and 3 interfaces. 2 of them are in test code."
+        "The graph holds 31 symbols: 18 functions, 4 methods, 4 classes, 3 interfaces and 2 constants. 2 of them are in \
+         test code."
     );
     let files = r.ask("how many files are there");
     assert_eq!(files.headline, "17 files are indexed: 8 typescript, 7 python, 2 json.");
@@ -265,19 +336,36 @@ fn what_fits_no_form_is_refused_with_the_forms() {
         "who calls create order",
     ] {
         let no = r.refused(q);
-        assert_eq!(no.forms, EXAMPLES, "{q}");
         assert!(
             no.reason.starts_with("This question fits none of the fixed forms"),
             "{q}: {}",
             no.reason
         );
     }
-    let no = r.refused("who calls create_ordr");
-    assert!(
-        no.reason.starts_with("Nothing in the graph is called `create_ordr`."),
-        "{}",
-        no.reason
-    );
+    // The questions have names of this repository, and each has an answer.
+    let forms = r.refused("why?").forms;
+    assert_eq!(forms.len(), 16, "{forms:?}");
+    for q in &forms {
+        let a = r.ask(q);
+        assert!(a.candidates.is_empty(), "{q}: {}", a.headline);
+    }
+    // A name that is not there: the form was right, so no forms are named. What
+    // a slip of the finger was meant to be comes first.
+    for (typed, meant) in [
+        ("create_ordr", "orders_api.routes.create_order"),
+        ("Create_Odrer", "orders_api.routes.create_order"),
+        ("recordDelivry", "notifier.src.audit.AuditLog.recordDelivery"),
+    ] {
+        let no = r.refused(&format!("who calls {typed}"));
+        assert!(
+            no.reason
+                .starts_with(&format!("Nothing in the graph is called `{typed}`.")),
+            "{}",
+            no.reason
+        );
+        assert!(no.forms.is_empty(), "{:?}", no.forms);
+        assert_eq!(no.candidates[0].name, meant, "{typed}: {:?}", no.candidates);
+    }
     assert!(
         r.refused("who calls create_orde")
             .candidates
@@ -292,6 +380,7 @@ fn what_fits_no_form_is_refused_with_the_forms() {
         "`create_order` is a function, and this form asks about tables and queues."
     );
     assert!(no.candidates.is_empty(), "a function is no choice here");
+    assert_eq!(no.forms, forms, "with names of this repository as well");
 }
 
 #[test]
@@ -448,11 +537,27 @@ fn a_go_call_of_another_repository_is_no_call_of_the_name_here() {
 fn a_use_without_a_link_is_shown_as_unknown_and_never_as_nothing() {
     let r = blind_spots();
     let a = r.ask("who calls Cart.weight");
+    assert_eq!(
+        a.headline,
+        "`Cart.weight` is a property, and the graph does not know who reads it. 1 line of the source names it \
+         without a link."
+    );
+    // The same words where a change or a test is asked about.
+    let a = r.ask("what breaks if I change Cart.weight");
     assert!(
-        a.headline.starts_with("The graph knows no ") && a.headline.ends_with(" names it without a link."),
+        a.headline
+            .starts_with("`Cart.weight` is a property, and the graph does not know who reads it. "),
         "{}",
         a.headline
     );
+    let a = r.ask("which tests cover Cart.weight");
+    assert!(
+        a.headline
+            .starts_with("The graph knows no test that reaches `Cart.weight`, a property: who reads it is not known."),
+        "{}",
+        a.headline
+    );
+    let a = r.ask("who calls Cart.weight");
     assert_eq!(
         rows(&a, UNKNOWN),
         ["return thing.weight shop/use.py:9"],
@@ -469,6 +574,363 @@ fn a_use_without_a_link_is_shown_as_unknown_and_never_as_nothing() {
 }
 
 #[test]
+fn a_line_that_has_a_link_is_not_told_again_as_one_without() {
+    let r = repo(&[
+        (
+            "src/main.rs",
+            "pub struct Tracker;\nimpl Tracker {\n    pub fn start_now() -> u8 {\n        1\n    }\n}\n\n\
+             fn run() -> u8 {\n    Tracker::start_now()\n}\n",
+        ),
+        (
+            "shop/router.py",
+            "class Router:\n    def runtime_state(self):\n        return {}\n\n    @property\n    def policy(self):\n        \
+             return self.runtime_state()[\"policy\"]\n\n    @policy.setter\n    def policy(self, value):\n        \
+             self.runtime_state()[\"policy\"] = value\n",
+        ),
+    ]);
+    // The type is used through its method, and that line names both.
+    let a = r.ask("who uses Tracker");
+    assert_eq!(a.headline, "`Tracker` has 1 caller: `run`.");
+    assert_eq!(rows(&a, UNKNOWN), [""; 0]);
+    // The setter is the second function called `policy`, outside of the lines of the first.
+    let a = r.ask("who calls Router.runtime_state");
+    assert_eq!(
+        rows(&a, CERTAIN),
+        ["Router.policy calls Router.runtime_state shop/router.py:7"]
+    );
+    assert_eq!(rows(&a, UNKNOWN), [""; 0], "{}", a.headline);
+}
+
+#[test]
+fn an_import_under_a_second_name_is_told_only_where_the_file_has_no_known_user() {
+    let class = "class Versions:\n    pass\n";
+    let r = repo(&[
+        ("shop/edges.py", class),
+        ("shop/nodes.py", class),
+        (
+            "shop/library.py",
+            "from shop.edges import Versions as EdgeVersions\nfrom shop.nodes import Versions as NodeVersions\n\n\n\
+             class Library:\n    edges: EdgeVersions\n    nodes: NodeVersions\n",
+        ),
+        ("shop/kept.py", "from shop.nodes import Versions as KeptVersions\n"),
+    ]);
+    let a = r.ask("who uses shop.nodes.Versions");
+    assert_eq!(rows(&a, CERTAIN), ["Library names Versions shop/library.py:7"]);
+    // Not line 1 of shop/library.py, which brings in the other class.
+    assert_eq!(
+        rows(&a, UNKNOWN),
+        ["from shop.nodes import Versions as KeptVersions shop/kept.py:1"]
+    );
+}
+
+/// Which of many lines have a link is not looked at, so their number is not told as that of
+/// lines without one.
+#[test]
+fn a_call_under_a_second_name_is_no_open_call_of_that_name() {
+    let page = |name: &str, head: &str| {
+        format!("{head}\nexport function {name}() {{\n  send('/orders');\n  return <Card>one</Card>;\n}}\n")
+    };
+    let orders = page("Orders", "import { Card, send } from '../ui';");
+    let users = page(
+        "Users",
+        "import { BaseCard as Card } from '../ui/BaseCard';\nimport { postJson as send } from '../lib/http';",
+    )
+    .replace("one</Card>", "one<Card /></Card>");
+    // What is linked there stands beside it under its own name.
+    let open = "import { Card } from '../ui/cards';\nimport { BaseCard } from '../ui/BaseCard';\nexport function Open() {\n  return <Card><BaseCard /></Card>;\n}\n";
+    let r = repo(&[
+        ("web/ui/BaseCard.tsx", "export function BaseCard(p: any) { return <p>{p.children}</p>; }\n"),
+        ("web/lib/http.ts", "export function postJson(url: string) { return url; }\nexport function send(mail: string) { return mail; }\n"),
+        ("web/ui/index.ts", "export { BaseCard as Card } from './BaseCard';\nexport { postJson as send } from '../lib/http';\n"),
+        ("web/legacy/Card.tsx", "export function Card(p: any) { return <p>{p.title}</p>; }\n"),
+        ("web/pages/Old.tsx", "import { Card } from '../legacy/Card';\nexport function Old() { return <Card title='old' />; }\n"),
+        ("web/pages/Orders.tsx", &orders),
+        ("web/pages/Users.tsx", &users),
+        ("web/pages/Open.tsx", open),
+    ]);
+    let a = r.ask("who calls Card");
+    assert_eq!(rows(&a, CERTAIN), ["Old calls Card web/pages/Old.tsx:2"]);
+    assert_eq!(rows(&a, MAYBE), ["Open calls Card web/pages/Open.tsx:4"]);
+    assert_eq!(rows(&a, UNKNOWN), [""; 0], "{}", a.headline);
+    let a = r.ask("who calls BaseCard");
+    assert_eq!(rows(&a, CERTAIN).len(), 3, "{}", a.headline);
+    let a = r.ask("who calls send");
+    assert_eq!([rows(&a, CERTAIN), rows(&a, MAYBE)].concat(), [""; 0]);
+    assert_eq!(rows(&a, UNKNOWN), [""; 0], "{}", a.headline);
+}
+
+#[test]
+fn a_name_on_too_many_lines_is_told_as_that() {
+    let many = |line: &str| line.repeat(650);
+    let made = format!(
+        "from shop.order import Order\n\n\ndef made():\n{}",
+        many("    yield Order()\n")
+    );
+    let named = format!(
+        "def named(fq_table):\n{}\n\ndef keep(cur):\n    cur.execute(\"INSERT INTO orders (id) VALUES (1)\")\n",
+        many("    yield fq_table(\"orders\")\n")
+    );
+    let r = repo(&[
+        ("shop/order.py", "class Order:\n    pass\n"),
+        ("shop/made.py", &made),
+        ("shop/named.py", &named),
+        ("db/schema.sql", "CREATE TABLE orders (id INT);\n"),
+    ]);
+    let a = r.ask("who uses class Order");
+    assert_eq!(
+        a.headline,
+        "`Order` has at least 1 caller: `made`. Its name stands on 652 lines of the source, too many to tell \
+         apart which of them have a link."
+    );
+    assert_eq!(rows(&a, UNKNOWN), [""; 0]);
+    let a = r.ask("who writes table orders");
+    assert_eq!(
+        a.headline,
+        "`orders` has at least 1 writer: `keep`. Its name stands on 651 lines of the source, too many to tell \
+         apart which of them have a link."
+    );
+    let a = r.ask("what breaks if I change table orders");
+    assert!(
+        a.headline.ends_with(
+            " Its name stands on 651 lines of the source, too many to tell apart which of them have a link."
+        ),
+        "{}",
+        a.headline
+    );
+}
+
+#[test]
+fn an_endpoint_whose_route_is_a_guess_and_a_handler_of_a_test_are_told_as_that() {
+    let r = repo(&[
+        (
+            "shop/main.py",
+            "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/health\")\ndef health():\n    return {}\n",
+        ),
+        // No application takes this router in.
+        (
+            "shop/later.py",
+            "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n@router.get(\"/later\")\ndef later():\n    return {}\n",
+        ),
+        (
+            "shop/tests/test_health.py",
+            "from fastapi import FastAPI\n\nfake = FastAPI()\n\n\n@fake.get(\"/health\")\ndef fake_health():\n    return {}\n\n\n\
+             @fake.get(\"/only\")\ndef only():\n    return {}\n",
+        ),
+    ]);
+    let a = r.ask("list endpoints");
+    assert!(
+        a.headline
+            .contains(" 1 of them is not certain. 1 of them is declared in test code."),
+        "{}",
+        a.headline
+    );
+    let titles: Vec<&str> = a.groups.iter().map(|g| g.title.as_str()).collect();
+    assert_eq!(titles, ["Endpoints", "Endpoints, route not certain"]);
+    let certain = ["GET /health shop/main.py:6", "GET /only shop/tests/test_health.py:11"];
+    assert_eq!(rows(&a, CERTAIN), certain);
+    assert_eq!(rows(&a, MAYBE), ["GET /later shop/later.py:6"]);
+    assert!(
+        a.notes.iter().any(|n| n.starts_with("A route is not certain when ")),
+        "{:?}",
+        a.notes
+    );
+
+    let a = r.ask("who handles GET /health");
+    assert!(
+        a.headline
+            .starts_with("`GET /health` is handled by `health`. 1 more handler is in tests. "),
+        "{}",
+        a.headline
+    );
+    let titles: Vec<&str> = a.groups.iter().map(|g| g.title.as_str()).collect();
+    assert_eq!(titles, ["Handled by", "Handled by, in tests"]);
+    let a = r.ask("who handles GET /only");
+    assert!(
+        a.headline
+            .starts_with("`GET /only` is handled only in tests, by `only`. "),
+        "{}",
+        a.headline
+    );
+}
+
+#[test]
+fn a_guess_about_a_method_explains_only_its_own_line_and_a_definition_is_no_use() {
+    let r = repo(&[
+        (
+            "shop/ledger.py",
+            "class Ledger:\n    def settle_all(self):\n        return 1\n",
+        ),
+        (
+            "shop/close.py",
+            "def close(book):\n    names = {\"Ledger\": book}\n    return book.settle_all()\n",
+        ),
+        (
+            "shop/setting.py",
+            "from typing import overload\n\n\n@overload\ndef setting(name: str) -> str: ...\n@overload\n\
+             def setting(name: str, other: str) -> str: ...\ndef setting(name, other=None):\n    return name\n",
+        ),
+    ]);
+    let a = r.ask("who uses Ledger");
+    assert_eq!(rows(&a, MAYBE), ["close calls Ledger.settle_all shop/close.py:3"]);
+    assert_eq!(rows(&a, UNKNOWN), ["names = {\"Ledger\": book} shop/close.py:2"]);
+    let a = r.ask("who calls setting");
+    assert_eq!(rows(&a, UNKNOWN), [""; 0], "{}", a.headline);
+}
+
+#[test]
+fn a_shared_component_names_who_shows_it_and_not_the_files_that_hand_it_on() {
+    let r = repo(&[
+        (
+            "src/ui/Card.tsx",
+            "import { memo } from \"react\";\nexport const Card = memo(() => <p>x</p>);\n",
+        ),
+        ("src/ui/index.ts", "export { Card } from \"./Card\";\n"),
+        (
+            "src/Home.tsx",
+            "import { Card } from \"./ui\";\nexport function Home() {\n  return <Card />;\n}\n",
+        ),
+        (
+            "src/App.tsx",
+            "const Home = lazy(() => import(\"./Home\").then((m) => m.Home));\nexport const App = () => <Home />;\n",
+        ),
+        ("src/ui/Tag.tsx", "export function Tag() {\n  return null;\n}\n"),
+        ("src/ui/all.ts", "export { Tag } from \"./Tag\";\n"),
+    ]);
+    for (question, headline, caller) in [
+        (
+            "who uses Card",
+            "`Card` has 1 caller: `Home`.",
+            "Home calls Card src/Home.tsx:3",
+        ),
+        (
+            "who calls Home",
+            "`Home` has 1 caller: `App`.",
+            "App calls Home src/App.tsx:2",
+        ),
+    ] {
+        let a = r.ask(question);
+        assert_eq!(a.headline, headline);
+        assert_eq!(rows(&a, CERTAIN), [caller]);
+        assert_eq!(rows(&a, Certainty::Unknown), [""; 0]);
+    }
+    // Nobody shows it here. That the package hands it out is all there is to say.
+    let a = r.ask("who uses Tag");
+    assert_eq!(
+        rows(&a, Certainty::Unknown),
+        ["export { Tag } from \"./Tag\"; src/ui/all.ts:1"]
+    );
+}
+
+#[test]
+fn a_file_that_hands_out_its_own_names_does_not_use_them() {
+    let r = repo(&[
+        (
+            "web/menu.tsx",
+            "const Menu = () => <ul />;\nconst MenuGroup = () => <li />;\n\nexport {\n  Menu,\n  MenuGroup,\n};\n",
+        ),
+        ("web/Card.jsx", "function Card() {\n  return null;\n}\n\nexport default Card;\n"),
+        (
+            "lib/price.js",
+            "function price(x) {\n  return x;\n}\nfunction tax(x) {\n  return x;\n}\n\nmodule.exports = { price, tax };\n",
+        ),
+    ]);
+    for name in ["MenuGroup", "Card", "tax"] {
+        let a = r.ask(&format!("who uses {name}"));
+        assert_eq!(rows(&a, UNKNOWN), [""; 0], "{}", a.headline);
+    }
+}
+
+/// Who uses `OldButton` uses `BaseButton`: nobody would look for that name when it is not told.
+#[test]
+fn a_second_name_that_a_thing_is_given_out_under_is_told() {
+    let r = repo(&[
+        (
+            "web/button.tsx",
+            "function BaseButton() {\n  return <button />;\n}\nexport { BaseButton as OldButton };\n",
+        ),
+        (
+            "web/card.tsx",
+            "function BaseCard() {\n  return <div />;\n}\nfunction Tag() {\n  return <b />;\n}\nexport {\n  Tag,\n  \
+             BaseCard as Card,\n};\n",
+        ),
+        (
+            "lib/price.js",
+            "function addTax(x) {\n  return x;\n}\nmodule.exports = { price: addTax };\n",
+        ),
+    ]);
+    for (name, others) in [
+        (
+            "BaseButton",
+            vec!["`OldButton` is another name of `BaseButton` (web/button.tsx:4)."],
+        ),
+        (
+            "BaseCard",
+            vec!["`Card` is another name of `BaseCard` (web/card.tsx:9)."],
+        ),
+        ("addTax", vec!["`price` is another name of `addTax` (lib/price.js:4)."]),
+        ("Tag", vec![]),
+        // Asked for by it, it is said once.
+        (
+            "OldButton",
+            vec!["`OldButton` is another name of `BaseButton` (web/button.tsx:4)."],
+        ),
+    ] {
+        let a = r.ask(&format!("who uses {name}"));
+        assert_eq!(rows(&a, UNKNOWN), [""; 0], "{name}");
+        let said = a.notes.iter().filter(|note| note.contains(" is another name of "));
+        assert_eq!(said.collect::<Vec<_>>(), others, "{name}");
+    }
+}
+
+#[test]
+fn a_word_of_a_sentence_is_no_use_of_a_function() {
+    let r = repo(&[
+        ("shop/till.py", "def settle(bill):\n    return bill\n"),
+        (
+            "shop/texts.py",
+            "TITLE = \"they settle the bill, don't they\"\nCODE = \"from shop.till import settle\"\nNAMES = \
+             [\"settle\", \"pay\"]\nTRY = \"await settle(1) twice\"\nSAID = f\"now {TITLE} settle it\"\nHOLE = f\"is {x \
+             or settle or y}\"\nPLAIN = settle or 'the bill'\n",
+        ),
+    ]);
+    let a = r.ask("who uses settle");
+    let named = rows(&a, UNKNOWN);
+    let lines: Vec<&str> = named.iter().filter_map(|r| r.rsplit(':').next()).collect();
+    assert_eq!(lines, ["2", "3", "4", "6", "7"], "{named:?}");
+}
+
+/// `Promise.resolve()` is of the language, and so is the `resolve` that a `new Promise` hands over.
+#[test]
+fn a_function_of_javascript_itself_is_no_open_call_of_a_method() {
+    let r = repo(&[
+        (
+            "web/router.ts",
+            "export class Router {\n  resolve(path: string) {\n    return path;\n  }\n}\n",
+        ),
+        (
+            "web/wait.ts",
+            "export function wait(ms: number) {\n  return new Promise<void>((resolve) => {\n    setTimeout(() => \
+             resolve(), ms);\n  });\n}\nexport function now() {\n  return Promise.resolve(1);\n}\nexport function \
+             open(router: any) {\n  return router.resolve('/');\n}\n",
+        ),
+        (
+            "web/http.ts",
+            "import { Base } from 'base';\nexport class Response extends Base {\n  body = '';\n}\n",
+        ),
+        (
+            "web/send.ts",
+            "import { Response } from './http';\nexport function send(path: string) {\n  return \
+             Response.resolve(path);\n}\n",
+        ),
+    ]);
+    let a = r.ask("who calls Router.resolve");
+    let open = rows(&a, UNKNOWN);
+    assert_eq!(open.len(), 2, "{open:?}");
+    assert!(open.iter().any(|r| r.contains("web/wait.ts:10")), "{open:?}");
+    assert!(open.iter().any(|r| r.contains("web/send.ts:3")), "{open:?}");
+}
+
+#[test]
 fn a_name_from_a_library_is_not_the_one_of_this_repository() {
     let a = blind_spots().ask("who calls load");
     let all: Vec<String> = [CERTAIN, MAYBE, UNKNOWN].iter().flat_map(|c| rows(&a, *c)).collect();
@@ -477,18 +939,104 @@ fn a_name_from_a_library_is_not_the_one_of_this_repository() {
 }
 
 #[test]
-fn a_test_that_takes_a_fixture_is_named_beside_the_fixture() {
-    let a = blind_spots().ask("which tests cover load");
-    let group = a
-        .groups
-        .iter()
-        .find(|g| g.title == "Tests that take a fixture which reaches it")
-        .unwrap();
-    assert_eq!(group.certainty, UNKNOWN);
-    assert_eq!(group.rows.len(), 1);
-    assert_eq!(group.rows[0].text, "test_it takes the fixture ready");
+fn a_test_that_asks_for_a_fixture_covers_what_the_fixture_calls() {
+    let r = repo(&[
+        (
+            "shop/basket.py",
+            "class Cart:\n    def load(self): ...\n    def clear(self): ...\n    def total(self): ...\n",
+        ),
+        (
+            "tests/conftest.py",
+            "import pytest\nfrom shop.basket import Cart\n\n\n@pytest.fixture\ndef cart():\n    cart = Cart()\n    \
+             cart.load()\n    return cart\n\n\n@pytest.fixture(autouse=True)\ndef clean():\n    yield\n    \
+             Cart().clear()\n",
+        ),
+        (
+            "tests/test_cart.py",
+            "def test_total(cart):\n    assert cart.total() == 0\n\n\ndef test_other():\n    assert True\n",
+        ),
+    ]);
+    let a = r.ask("which tests cover Cart.load");
+    assert_eq!(a.headline, "`Cart.load` is covered by 1 test: `test_total`.");
+    assert_eq!(
+        rows(&a, CERTAIN),
+        ["test_total reaches it in 2 steps, through cart tests/test_cart.py:1"]
+    );
+    let a = r.ask("which tests cover Cart.total");
+    assert_eq!(rows(&a, CERTAIN), ["test_total calls Cart.total tests/test_cart.py:2"]);
+
+    // Nobody asks for `clean`, and every test runs it.
+    let a = r.ask("which tests cover Cart.clear");
+    assert_eq!(
+        a.headline,
+        "The graph knows no test that reaches `Cart.clear`. The fixture `clean` reaches it, which pytest runs for \
+         every test in `tests/` by itself."
+    );
+    assert!(rows(&a, CERTAIN).is_empty(), "{a:#?}");
+    let a = r.ask("who calls clean");
     assert!(
-        a.headline.contains("1 test takes a fixture that reaches it."),
+        a.headline
+            .ends_with(" pytest runs it for every test in `tests/` by itself."),
+        "{}",
+        a.headline
+    );
+    assert_eq!(
+        a.notes[0],
+        "`clean` runs for every test in `tests/`, also for those that do not ask for it (`autouse=True`). They are \
+         not listed here."
+    );
+    let a = r.ask("who calls cart");
+    assert_eq!(a.headline, "`cart` has 1 caller: `test_total`. It is in a test.");
+    assert!(a.notes.iter().all(|n| !n.contains("registered")), "{:?}", a.notes);
+}
+
+#[test]
+fn a_test_that_names_a_thing_without_calling_it_is_told() {
+    let card =
+        "export function OrderCard(p: { id: string }) {\n  return <b>{p.id}</b>\n}\n\nexport function Plain() {\n  \
+                return <i />\n}\n";
+    let shown = "import { it } from 'vitest'\nimport { mount } from './mount'\nimport { OrderCard, Plain } from \
+                 '../web/card'\n\nit('shows the number', () => {\n  mount(OrderCard, { id: '1' })\n})\n\nfunction \
+                 show() {\n  return mount(OrderCard, { id: '2' })\n}\n\nit('shows another', () => {\n  \
+                 show()\n})\n\nit('shows a plain one', () => {\n  return <Plain />\n})\n";
+    let r = repo(&[
+        ("web/card.tsx", card),
+        (
+            "tests/mount.ts",
+            "export function mount(what: unknown, props: unknown) {}\n",
+        ),
+        ("tests/card.test.tsx", shown),
+        (
+            "shop/commands.py",
+            "import click\n\n\n@click.command()\ndef close():\n    click.echo(\"x\")\n",
+        ),
+        (
+            "tests/test_commands.py",
+            "from click.testing import CliRunner\nfrom shop.commands import close\n\n\ndef test_close():\n    \
+             assert CliRunner().invoke(close).exit_code == 0\n",
+        ),
+    ]);
+    let a = r.ask("which tests cover OrderCard");
+    assert_eq!(
+        a.headline,
+        "The graph knows no test that reaches `OrderCard` through calls, but test code names it in 2 places: \
+         `shows_the_number` and `show`."
+    );
+    assert_eq!(
+        rows(&a, CERTAIN),
+        [
+            "shows_the_number names OrderCard tests/card.test.tsx:6",
+            "show names OrderCard tests/card.test.tsx:10",
+            "shows_another reaches show, which names it tests/card.test.tsx:13",
+        ]
+    );
+    let a = r.ask("which tests cover Plain");
+    assert_eq!(a.headline, "`Plain` is covered by 1 test: `shows_a_plain_one`.");
+    let a = r.ask("which tests cover close");
+    assert!(
+        a.headline.starts_with(
+            "The graph knows no test that reaches `close` through calls, but test code names it: `test_close`."
+        ),
         "{}",
         a.headline
     );
@@ -582,6 +1130,79 @@ def alone():
     assert!(a.notes.iter().any(|n| n.contains("has no caller in the code")));
 }
 
+/// The line of a route is no line without a link.
+#[test]
+fn a_view_of_django_is_used_by_its_endpoints() {
+    let r = repo(&[
+        ("shop/settings.py", "ROOT_URLCONF = \"shop.urls\"\n"),
+        (
+            "shop/urls.py",
+            r#"from django.urls import path
+from shop import views
+
+urlpatterns = [
+    path("orders/", views.OrderList.as_view()),
+    path(
+        "orders/<int:pk>/close/",
+        views.close,
+    ),
+    path("print/", views.order_print),
+]
+"#,
+        ),
+        (
+            "shop/views.py",
+            r#"from django.views import View
+from django.views.decorators.http import require_POST
+
+
+class OrderList(View):
+    def get(self, request):
+        return []
+
+    def post(self, request):
+        return close_all()
+
+
+@require_POST
+def close(request, pk):
+    return close_all()
+
+
+def close_all():
+    return 1
+"#,
+        ),
+    ]);
+    let a = r.ask("who uses OrderList");
+    assert_eq!(
+        a.headline,
+        "`OrderList` has 2 callers: `POST /orders` and `GET /orders`."
+    );
+    assert_eq!(
+        rows(&a, CERTAIN),
+        [
+            "POST /orders runs OrderList.post shop/urls.py:5",
+            "GET /orders runs OrderList.get shop/urls.py:5"
+        ]
+    );
+    assert_eq!(rows(&a, UNKNOWN), [""; 0]);
+    let a = r.ask("who calls close");
+    assert_eq!(rows(&a, CERTAIN), ["POST /orders/{}/close runs close shop/urls.py:6"]);
+    assert_eq!(rows(&a, UNKNOWN), [""; 0]);
+    // The view of `print/` is nowhere, so the file stands for it, but not for the others.
+    let a = r.ask("what breaks if close_all changes");
+    assert_eq!(
+        rows(&a, CERTAIN),
+        [
+            "OrderList.post calls close_all shop/views.py:10",
+            "close calls close_all shop/views.py:15",
+            "POST /orders is affected in 2 steps, through OrderList.post shop/urls.py:5",
+            "POST /orders/{}/close is affected in 2 steps, through close shop/urls.py:6",
+        ]
+    );
+}
+
 #[test]
 fn a_test_behind_a_call_without_a_target_is_not_left_out() {
     // What `x` is stands nowhere, and two functions have the name.
@@ -636,6 +1257,53 @@ fn a_table_named_by_a_helper_is_said_to_have_no_link() {
     );
 }
 
+/// The graph has the lines from before the edit.
+#[test]
+fn what_a_function_says_is_read_where_it_stands_now() {
+    let r = repo(&[
+        (
+            "shop/work.py",
+            r#"import click
+
+
+@click.command("carts")
+def carts(fq_table):
+    return f"SELECT 1 FROM {fq_table('carts')}"
+
+
+@click.command("bills")
+def bills(fq_table):
+    return f"SELECT 1 FROM {fq_table('bills')}"
+"#,
+        ),
+        (
+            "shop/sql.py",
+            "def direct(cur):\n    cur.execute(\"SELECT id FROM carts\")\n    cur.execute(\"SELECT id FROM bills\")\n",
+        ),
+    ]);
+    let stale = AskOptions {
+        fresh: false,
+        ..r.options()
+    };
+    let ask = |question: &str| match r.ask_with(question, &stale) {
+        Answer::Given(a) => a,
+        Answer::Refused(no) => panic!("{question}: {}", no.reason),
+    };
+    let check = || {
+        let headline = ask("which tables does bills use").headline;
+        assert!(headline.contains(" Code on the way also names `bills`,"), "{headline}");
+        let notes = ask("who calls bills").notes;
+        let by = "`bills` is registered by `@click.command(\"bills\")`.";
+        assert!(notes.iter().any(|n| n.starts_with(by)), "{notes:?}");
+    };
+    check();
+    // Five more lines at the top: now `carts` stands where `bills` was.
+    let file = r.root.join("shop/work.py");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{}{text}", "# one more line\n".repeat(5))).unwrap();
+    check();
+}
+
 #[test]
 fn a_name_with_several_meanings_is_asked_back_and_a_target_decides() {
     let r = blind_spots();
@@ -663,6 +1331,43 @@ fn a_name_with_several_meanings_is_asked_back_and_a_target_decides() {
         panic!()
     };
     assert!(no.reason.contains("is not in the graph any more"), "{}", no.reason);
+}
+
+#[test]
+fn an_action_and_the_reducer_behind_it_are_asked_about_together() {
+    let slice = |name: &str, action: &str| {
+        format!(
+            "import {{ createSlice }} from '@reduxjs/toolkit';\n\
+             const {name} = createSlice({{ name: '{name}', reducers: {{\n  addItem(state) {{ state.push(1); }},\n}} }});\n\
+             export const {{ {action} }} = {name}.actions;\n\
+             export function load(dispatch) {{ dispatch({name}.actions.addItem(2)); }}\n"
+        )
+    };
+    let page = "import { addItem } from './cart';\nexport function buy(dispatch) { dispatch(addItem(1)); }\n";
+    let cart = slice("cartSlice", "addItem");
+    let r = repo(&[("src/cart.ts", cart.as_str()), ("src/page.ts", page)]);
+    let a = r.ask("who calls addItem");
+    let callers = [
+        "load calls cartSlice.addItem src/cart.ts:6",
+        "buy calls addItem src/page.ts:2",
+    ];
+    assert_eq!(rows(&a, CERTAIN), callers);
+    assert!(a.candidates.is_empty());
+    // The reducer of another slice, whose action has another name, can be meant.
+    let list = slice("listSlice", "addItem: addToList");
+    let files = [
+        ("src/cart.ts", cart.as_str()),
+        ("src/list.ts", list.as_str()),
+        ("src/page.ts", page),
+    ];
+    let a = repo(&files).ask("who calls addItem");
+    assert_eq!(a.headline, "`addItem` names 3 things. Choose the one you mean.");
+    // Elsewhere a function that hands on another one of its name is a thing of its own.
+    let menu = "import { create } from 'zustand';\n\
+                const useMenu = create((set) => ({ close: () => set({}) }));\n\
+                export function close() { const menu = useMenu(); return button(menu.close); }\n";
+    let a = repo(&[("src/menu.ts", menu)]).ask("who calls close");
+    assert_eq!(a.headline, "`close` names 2 things. Choose the one you mean.");
 }
 
 #[test]
@@ -841,6 +1546,7 @@ fn adds_up(question: &str, a: &Found) {
                 "Callers",
                 "Calls into it",
                 "Names it",
+                "Uses it",
                 "Files that import it",
                 "Through an endpoint",
                 "In tests",
@@ -857,8 +1563,8 @@ fn adds_up(question: &str, a: &Found) {
         Form::EndpointsOfTable => (&["Endpoints"], &[" endpoint"], &[" more may, over"]),
         Form::Tables => (&["Tables"], &[" table"], &[" more, over"]),
         Form::Tests => (
-            &["Tests that reach it through"],
-            &[" test:", " tests:"],
+            &["Tests that reach it through", "Tests of code that uses it"],
+            &[" test:", " tests:", " test of", " tests of"],
             &[" more may reach"],
         ),
         Form::Calls => (&["Calls"], &[" thing of", " things of"], &[" more may be called"]),
@@ -917,6 +1623,10 @@ fn every_number_of_a_headline_is_the_number_of_its_rows() {
             blind_spots(),
             questions(&["load", "Cart", "weigh", "shop/cart.py"], &["carts"], &["shop"]),
         ),
+        (
+            constants(),
+            questions(&["orderSchema", "MAX_ITEMS", "MAX_ORDERS"], &[], &["web"]),
+        ),
     ];
     for (r, questions) in fixtures {
         let whole = AskOptions {
@@ -953,6 +1663,131 @@ fn every_number_of_a_headline_is_the_number_of_its_rows() {
             questions.len()
         );
     }
+}
+
+/// Constants that other files use, and two variables that the graph does not hold.
+fn constants() -> Repo {
+    repo(&[
+        (
+            "web/src/schema.ts",
+            "export const orderSchema = z.object({ id: z.number() });\nexport const MAX_ITEMS = 50;\nconst LIMIT = 3;\n\n\
+             export function limited() {\n  return LIMIT;\n}\n",
+        ),
+        (
+            "web/src/orders.ts",
+            "import { MAX_ITEMS, orderSchema } from \"./schema\";\n\nexport function createOrder(body) {\n  \
+             return orderSchema.parse(body);\n}\n\nexport function first(rows) {\n  \
+             return rows.slice(0, MAX_ITEMS);\n}\n",
+        ),
+        (
+            "web/tests/orders.test.ts",
+            "import { createOrder } from \"../src/orders\";\nimport { MAX_ITEMS } from \"../src/schema\";\n\n\
+             test(\"creates\", () => {\n  createOrder({});\n});\n\ntest(\"most\", () => {\n  \
+             expect(MAX_ITEMS).toBe(50);\n});\n",
+        ),
+        ("api/settings.py", "MAX_ORDERS = 50\nlimit = 3\n"),
+        (
+            "api/orders.py",
+            "from api.settings import MAX_ORDERS\n\n\ndef newest(rows):\n    return rows[:MAX_ORDERS]\n",
+        ),
+    ])
+}
+
+#[test]
+fn a_constant_is_asked_about_like_a_function_and_does_not_run() {
+    let r = constants();
+    let a = r.ask("who uses the constant orderSchema");
+    assert_eq!(a.headline, "`orderSchema` has 1 user: `createOrder`.");
+    assert_eq!(a.groups[0].title, "Uses it");
+    assert_eq!(rows(&a, CERTAIN), ["createOrder names orderSchema web/src/orders.ts:4"]);
+    assert_eq!(
+        r.ask("where is MAX_ITEMS").headline,
+        "`MAX_ITEMS` is defined in web/src/schema.ts:2 (constant)."
+    );
+    // No test calls it: its tests are those of the code that uses it.
+    let a = r.ask("which tests cover orderSchema");
+    assert_eq!(a.headline, "`orderSchema` has 1 test of code that uses it: `creates`.");
+    let chain: Vec<&str> = a.groups[0].rows[0].chain.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(chain, ["createOrder names orderSchema", "creates calls createOrder"]);
+    let a = r.ask("which tests cover MAX_ITEMS");
+    assert_eq!(rows(&a, CERTAIN), ["most names MAX_ITEMS web/tests/orders.test.ts:9"]);
+    assert_eq!(
+        r.ask("which tests cover MAX_ORDERS").headline,
+        "The graph knows no test of code that uses `MAX_ORDERS`."
+    );
+    let fixture = "import pytest\nfrom api.settings import MAX_ORDERS\n\n\n\
+                   @pytest.fixture\ndef many():\n    return range(MAX_ORDERS)\n";
+    let with_fixture = repo(&[
+        ("api/settings.py", "MAX_ORDERS = 50\n"),
+        ("tests/conftest.py", fixture),
+        ("tests/test_many.py", "def test_all(many):\n    assert many\n"),
+    ]);
+    assert_eq!(
+        with_fixture.ask("which tests cover MAX_ORDERS").headline,
+        "`MAX_ORDERS` has 1 test of code that uses it: `test_all`."
+    );
+    // No step leads to it or from it.
+    assert_eq!(
+        r.refused("how does createOrder reach orderSchema").reason,
+        "`orderSchema` is a constant: it does not run, so no way leads to it. Ask who uses it."
+    );
+    let schema = r.store.find("orderSchema").unwrap().remove(0);
+    let flow = trace(&r.store, &schema.id, false, &WalkOptions::default()).unwrap();
+    let flow = render_trace(&flow.unwrap(), "", 400);
+    assert_eq!(
+        flow.lines().nth(1),
+        Some("No steps found in the graph: a constant does not run. Ask what uses it.")
+    );
+}
+
+#[test]
+fn constants_are_listed_where_they_are_asked_for_and_not_among_functions() {
+    let r = constants();
+    let listed = |q: &str| -> Vec<String> {
+        let a = r.ask(q);
+        let rows = a.groups.iter().flat_map(|g| &g.rows);
+        rows.map(|r| r.name.rsplit('.').next().unwrap().to_string()).collect()
+    };
+    let constants = ["MAX_ORDERS", "orderSchema", "MAX_ITEMS"];
+    assert_eq!(listed("list constants"), constants);
+    let functions = ["newest", "createOrder", "first", "limited", "creates", "most"];
+    assert_eq!(listed("list functions"), functions);
+    assert!(listed("list classes").is_empty());
+    let mut all = listed("list symbols");
+    all.sort();
+    let mut both = [&functions[..], &constants].concat();
+    both.sort();
+    assert_eq!(all, both);
+    let a = r.ask("how many symbols");
+    assert_eq!(
+        a.headline,
+        "The graph holds 9 symbols: 6 functions and 3 constants. 2 of them are in test code."
+    );
+    assert_eq!(
+        a.notes[0],
+        "Constants are only those that TypeScript or JavaScript gives out with `export` or that Python names in \
+         capitals, without those of its test files and those that begin with `_`."
+    );
+    assert_eq!(r.ask("how many constants").headline, "The graph holds 3 constants.");
+    let of_tests = repo(&[
+        ("web/tests/rows.test.ts", "export const ROWS = [1, 2];\n"),
+        ("api/tests/test_rows.py", "ROWS = [1, 2]\n"),
+    ]);
+    assert_eq!(
+        of_tests.ask("how many constants").headline,
+        "The graph holds 1 constant. 1 of them is in test code."
+    );
+    // `LIMIT` is a constant that only its own file can use.
+    let reason = r.refused("who uses LIMIT").reason;
+    assert!(
+        reason.starts_with(
+            "Nothing in the graph is called `LIMIT`. It holds functions, classes, methods, types with their fields, \
+             files, services, endpoints, tables with their columns and queues of this repository, and the constants \
+             that TypeScript or JavaScript gives out with `export` or that Python names in capitals, without those of \
+             its test files and those that begin with `_`. Other variables and library code are not in it."
+        ),
+        "{reason}"
+    );
 }
 
 /// Functions of one name in several files, in production code and in tests.
@@ -1136,8 +1971,8 @@ fn a_request_to_another_endpoint_is_followed_as_a_guess() {
     let a = r.ask("which tables does POST /api/orders use");
     assert_eq!(
         a.headline,
-        "The graph knows no table that `POST /api/orders` certainly uses. It may use 1 table, over a link that was \
-         matched by name only: `orders`."
+        "The graph knows no table that `POST /api/orders` certainly uses. It may use 1 table, over a link that is \
+         not certain: `orders`."
     );
     let group = a.groups.iter().find(|g| g.certainty == MAYBE).unwrap();
     assert!(
@@ -1201,6 +2036,37 @@ fn a_request_to_an_address_that_fits_several_endpoints_is_counted_as_not_followe
 }
 
 #[test]
+fn a_request_to_a_longer_address_is_none_to_the_endpoint_whose_word_it_has() {
+    let app = |routes: &[&str]| {
+        let mut text = "from fastapi import FastAPI\n\napp = FastAPI()\n".to_string();
+        for (nth, route) in routes.iter().enumerate() {
+            text.push_str(&format!("\n\n@app.get(\"{route}\")\ndef give_{nth}():\n    return 1\n"));
+        }
+        text
+    };
+    let r = repo(&[
+        ("one/main.py", &app(&["/v1/default/banks/{id}"])),
+        ("two/main.py", &app(&["/v1/default/banks/{id}"])),
+        ("web/main.py", &app(&["/api/banks", "/api/shelves"])),
+        (
+            "client/load.py",
+            "import requests\n\n\ndef one(id):\n    return requests.get(f\"/v1/default/banks/{id}\")\n\n\n\
+             def any_of(what):\n    return requests.get(f\"/api/{what}\")\n",
+        ),
+    ]);
+    let a = r.ask("who calls GET /api/banks");
+    assert_eq!(
+        a.headline,
+        "`GET /api/banks` is handled by `give_0`. The graph knows no caller of `GET /api/banks`. 1 more request goes \
+         to an address that could be this endpoint."
+    );
+    assert_eq!(
+        rows(&a, UNKNOWN),
+        ["any_of sends a request to GET /api/{} client/load.py:9"]
+    );
+}
+
+#[test]
 fn two_programs_with_the_same_route_are_two_endpoints_to_ask_about() {
     let package = r#"{ "dependencies": { "next": "16.0.0" } }"#;
     let route = "export async function GET() {}\n";
@@ -1226,7 +2092,7 @@ fn two_programs_with_the_same_route_are_two_endpoints_to_ask_about() {
         (
             "what does show call",
             "The graph knows no call from `show` to code of this repository. It may also use `GET /api/books/{}`, \
-             matched by name only.",
+             matched by path only.",
         ),
     ] {
         assert_eq!(r.ask(question).headline, headline, "{question}");
@@ -1252,16 +2118,124 @@ fn an_endpoint_for_any_method_is_found_by_the_method_that_is_asked() {
     assert_eq!(
         a.headline,
         "`ANY /api/cart` is handled by `handler`. The graph knows no certain caller of `ANY /api/cart`. 1 caller may \
-         be, matched by name only: `add`. 1 more request goes to an address that could be this endpoint."
+         be, matched by path only: `add`. 1 more request goes to an address that could be this endpoint."
     );
     // A path with another method is not what was asked about.
     let no = r.refused("who calls POST /api/books");
-    assert!(
-        no.reason
-            .starts_with("Nothing in the graph is called `POST /api/books`."),
-        "{}",
-        no.reason
+    assert_eq!(
+        no.reason,
+        "The graph has no endpoint `POST /api/books`. Names that are close are listed."
     );
+    let close: Vec<&str> = no.candidates.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(close, ["GET /api/books"]);
+}
+
+#[test]
+fn a_table_or_an_endpoint_that_was_typed_wrong_gets_the_close_ones_of_its_kind() {
+    let r = repo(&[
+        (
+            "db/001_shop.sql",
+            "CREATE TABLE memory_units (id BIGINT PRIMARY KEY, email TEXT);\nCREATE TABLE webhooks (id BIGINT);\n",
+        ),
+        (
+            "shop/models.py",
+            "from dataclasses import dataclass\n\n\n@dataclass\nclass Link:\n    memory_unit: str\n    webhook: str\n",
+        ),
+        (
+            "shop/api.py",
+            "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/v1/shops\")\ndef shops():\n    return []\n\n\n\
+             @app.get(\"/v1/shops/{id}\")\ndef shop(id):\n    return id\n",
+        ),
+    ]);
+    let refused = |question: &str| {
+        let no = r.refused(question);
+        let close: Vec<String> = no.candidates.iter().map(|c| format!("{} {}", c.kind, c.name)).collect();
+        (no.reason, close.join(", "))
+    };
+    let close = "Names that are close are listed.";
+    for (question, reason, offered) in [
+        // The field `memory_unit` of a class is no answer to a question about tables.
+        (
+            "who reads table memory_unit",
+            format!("The graph has no table `memory_unit`. {close}"),
+            "table memory_units",
+        ),
+        (
+            "who writes webhook",
+            format!("The graph has no table or queue `webhook`. {close}"),
+            "table webhooks",
+        ),
+        (
+            "who calls GET /v1/shop",
+            format!("The graph has no endpoint `GET /v1/shop`. {close}"),
+            "endpoint GET /v1/shops, endpoint GET /v1/shops/{}",
+        ),
+        (
+            "who reads table invoices",
+            "The graph has no table `invoices`. No name is close to it.".to_string(),
+            "",
+        ),
+    ] {
+        assert_eq!(refused(question), (reason, offered.to_string()), "{question}");
+    }
+    // A column says of which table it is.
+    let (reason, _) = refused("who writes email");
+    assert!(
+        reason.starts_with("`email` is a column of table `memory_units`"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_name_that_is_something_else_than_the_question_says_is_not_told_as_missing() {
+    let r = repo(&[(
+        "src/pay.ts",
+        "export interface Payable { pay(): void }\nexport const wants = (p: Payable) => p.pay();\n",
+    )]);
+    let no = r.refused("who uses class Payable");
+    assert_eq!(
+        no.reason,
+        "`Payable` is an interface, and not what the question calls it. Ask again without that word."
+    );
+    assert_eq!(no.candidates[0].name, "src.pay.Payable");
+    assert!(r.ask("who uses Payable").headline.contains("`wants`"));
+}
+
+#[test]
+fn of_several_things_with_a_close_name_the_most_used_is_offered_first() {
+    let runs = |n: usize| {
+        let calls: String = (0..n)
+            .map(|i| format!("\n\ndef use_{i}():\n    return run_filtered({i})\n"))
+            .collect();
+        format!("def run_filtered(n):\n    return n\n{calls}")
+    };
+    let user = "from tools.many import run_filtered\n\n\ndef main():\n    return run_filtered(1)\n";
+    let r = repo(&[
+        ("tools/__init__.py", ""),
+        ("tools/few.py", &runs(0)),
+        ("tools/many.py", &runs(1)),
+        ("tools/none.py", &runs(0)),
+        ("tools/user.py", user),
+        ("notes.md", "# filterd\n\nHow to run it.\n"),
+    ]);
+    let close = |typed: &str| -> Vec<String> {
+        let no = r.refused(&format!("who calls {typed}"));
+        assert_eq!(
+            no.reason.contains("Names that are close"),
+            !no.candidates.is_empty(),
+            "{typed}"
+        );
+        no.candidates.into_iter().map(|c| c.name).collect()
+    };
+    let by_use = [
+        "tools.many.run_filtered",
+        "tools.few.run_filtered",
+        "tools.none.run_filtered",
+    ];
+    assert_eq!(close("run_filterd"), by_use);
+    // The same words in another order, and a name that shares one word of three.
+    assert_eq!(close("filtered_run").len(), 3);
+    assert_eq!(close("run_big_jobs"), [""; 0]);
 }
 
 #[test]
@@ -1271,7 +2245,7 @@ fn an_answer_about_the_callers_of_an_endpoint_says_which_requests_are_not_read()
         ("src/routes/api/books/+server.ts", "export async function GET() {}\n"),
         (
             "src/routes/+page.svelte",
-            "<script>\n  async function load() { return fetch(\"/api/books\"); }\n</script>\n",
+            "<script>\n  export let address;\n  const load = () => fetch(address);\n</script>\n",
         ),
     ]);
     let a = r.ask("who calls GET /api/books");
@@ -1280,11 +2254,96 @@ fn an_answer_about_the_callers_of_an_endpoint_says_which_requests_are_not_read()
         "`GET /api/books` is handled by `GET`. The graph knows no caller of `GET /api/books`."
     );
     assert!(
-        a.notes
-            .iter()
-            .any(|n| n.starts_with("A request is read where") && n.contains("`.svelte`")),
+        a.notes.iter().any(|n| n.starts_with("A request is read where")),
         "{:?}",
         a.notes
+    );
+}
+
+#[test]
+fn a_component_is_asked_about_like_every_other_code() {
+    let r = repo(&[
+        ("package.json", r#"{ "devDependencies": { "@sveltejs/kit": "2" } }"#),
+        ("src/routes/api/books/+server.ts", "export async function GET() {}\n"),
+        ("src/lib/money.ts", "export function formatPrice(cents: number) {\n  return cents / 100;\n}\n"),
+        (
+            "src/lib/Price.svelte",
+            "<script>\n  import { formatPrice } from \"./money\";\n  export let cents;\n</script>\n\n<!-- formatPrice gives euros -->\n\
+             <b>{formatPrice(cents)}</b>\n",
+        ),
+        (
+            "src/routes/+page.svelte",
+            "<script>\n  import Price from \"$lib/Price.svelte\";\n  const load = () => fetch(\"/api/books\");\n</script>\n\n\
+             <Price cents={9} />\n<button on:click={load}>Books</button>\n",
+        ),
+    ]);
+    let a = r.ask("who calls GET /api/books");
+    assert_eq!(
+        a.headline,
+        "`GET /api/books` is handled by `GET`. The graph knows no certain caller of `GET /api/books`. 1 caller may be, \
+         matched by path only: `+page.load`."
+    );
+    let a = r.ask("what depends on formatPrice");
+    assert_eq!(
+        rows(&a, Certainty::Certain),
+        [
+            "Price calls formatPrice src/lib/Price.svelte:7",
+            "+page is affected in 2 steps, through Price src/routes/+page.svelte:1"
+        ]
+    );
+    // Nothing is said of a language that is not read, or of the comment.
+    assert_eq!(a.notes, [""; 0]);
+}
+
+#[test]
+fn a_call_in_a_component_whose_target_is_not_known_is_told() {
+    let r = repo(&[
+        ("src/mailer.ts", "export class Mailer {\n  deliver() {}\n}\n"),
+        ("src/courier.ts", "export class Courier {\n  deliver() {}\n}\n"),
+        (
+            "src/Pay.vue",
+            "<script setup>\nconst mailer = inject(\"mailer\");\nconst go = () => mailer.deliver();\n</script>\n\
+             <template><button @click=\"go\">Pay</button></template>\n",
+        ),
+    ]);
+    let a = r.ask("who calls Mailer.deliver");
+    assert_eq!(
+        rows(&a, UNKNOWN),
+        ["Pay.go calls deliver, which names several things src/Pay.vue:3"]
+    );
+}
+
+#[test]
+fn a_component_is_found_by_its_tag() {
+    let component = "<template><slot /></template>\n";
+    let r = repo(&[
+        ("package.json", r#"{ "dependencies": { "nuxt": "3" } }"#),
+        ("components/media/Card.vue", component),
+        ("components/BaseButton.vue", component),
+        (
+            "pages/shop.vue",
+            "<template>\n  <MediaCard />\n  <base-button />\n</template>\n",
+        ),
+    ]);
+    for (tag, component, line) in [
+        ("MediaCard", "Card", 2),
+        ("LazyMediaCard", "Card", 2),
+        ("media-card", "Card", 2),
+        ("base-button", "BaseButton", 3),
+        ("BaseButton", "BaseButton", 3),
+    ] {
+        let a = r.ask(&format!("who uses {tag}"));
+        let row = format!("Shop calls {component} pages/shop.vue:{line}");
+        assert_eq!(rows(&a, MAYBE), [row], "{tag}");
+        assert_eq!(rows(&a, CERTAIN), [""; 0], "{tag}");
+    }
+    let refused = r.refused("who uses OtherCard");
+    assert!(
+        refused
+            .reason
+            .starts_with("Nothing in the graph is called `OtherCard`."),
+        "{}",
+        refused.reason
     );
 }
 
@@ -1304,6 +2363,65 @@ fn the_function_handles_the_endpoint_and_not_the_other_way_round() {
     );
     let a = r.ask("which endpoints use find");
     assert_eq!(rows(&a, CERTAIN), ["GET /api/books: books calls find main.py:7"]);
+}
+
+/// A graph that another version made is not current, also when no file has changed since.
+#[test]
+fn a_graph_of_another_version_is_told_as_that_and_not_as_changed_files() {
+    let r = repo(&[
+        ("app/base.py", "def f():\n    return 1\n"),
+        (
+            "app/here.py",
+            "from app.base import f\n\n\ndef here():\n    return f()\n",
+        ),
+    ]);
+    let made_with = |rules: &str| {
+        let record = argus_core::AppRecord {
+            kind: "graph".into(),
+            id: "rules".into(),
+            owner: String::new(),
+            seq: 0,
+            updated_at: 0,
+            data: rules.into(),
+        };
+        r.store.put_records(&[record]).unwrap();
+        argus_retrieve::is_current(&r.store, &r.root).unwrap()
+    };
+    let behind = AskOptions {
+        fresh: false,
+        ..r.options()
+    };
+    let said = |question: &str| r.ask_with(question, &behind);
+    let of_changed_files = render_answer(&said("who calls f"));
+    assert!(!made_with("{\"index\":1,\"resolve\":1}"));
+    let text = render_answer(&said("who calls f"));
+    assert!(text.starts_with("`f` has 1 caller: `here`."), "{text}");
+    for (which, version, files) in [
+        (
+            "note",
+            "Another version of Argus made this graph, so a link that this one finds can be missing until the \
+             repository is indexed again.",
+            "Files have changed since the repository was indexed, so a line can be off",
+        ),
+        (
+            "end",
+            "; made by another version of Argus\n",
+            "; the files have changed since\n",
+        ),
+    ] {
+        assert!(text.contains(version) && !text.contains(files), "{which}: {text}");
+        assert!(
+            of_changed_files.contains(files) && !of_changed_files.contains(version),
+            "{which}"
+        );
+    }
+    for question in ["who calls no_such_name", "who reads table no_such_name"] {
+        let text = render_answer(&said(question));
+        assert!(
+            text.contains(" Another version of Argus made this graph, so a name that this one reads can be missing."),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -1349,6 +2467,47 @@ fn a_use_in_a_file_that_is_gone_is_not_listed() {
         a.headline.starts_with("The graph holds 3 functions and"),
         "{}",
         a.headline
+    );
+}
+
+#[test]
+fn a_question_that_needs_a_fact_is_answered_also_when_a_file_is_gone() {
+    let slice = "import { createSlice } from '@reduxjs/toolkit';\n\
+                 const cart = createSlice({ name: 'cart', reducers: { addItem(state) { state.push(1); } } });\n\
+                 export const { addItem } = cart.actions;\n\
+                 export function load(dispatch) { dispatch(addItem(2)); }\n";
+    let r = repo(&[
+        ("db/schema.sql", "CREATE TABLE books (id INT);\n"),
+        (
+            "app/books.py",
+            "def add(cur):\n    cur.execute(\"INSERT INTO books VALUES (1)\")\n",
+        ),
+        ("app/gone.py", "def gone():\n    return 1\n"),
+        ("web/cart.ts", slice),
+    ]);
+    std::fs::remove_file(r.root.join("app/gone.py")).unwrap();
+    let stale = AskOptions {
+        fresh: false,
+        ..r.options()
+    };
+    for (question, row) in [
+        ("who writes books", "add writes books app/books.py:2"),
+        ("who calls addItem", "load calls addItem web/cart.ts:4"),
+    ] {
+        let Answer::Given(a) = r.ask_with(question, &stale) else {
+            panic!("{question}")
+        };
+        assert_eq!(rows(&a, CERTAIN), [row]);
+    }
+    // A mistyped name gets the names that are close then too.
+    let mistyped = r.ask_with("who calls addItems", &stale);
+    let Answer::Refused(refused) = mistyped else {
+        panic!("{mistyped:?}")
+    };
+    assert!(
+        refused.candidates.iter().any(|c| c.name.ends_with("addItem")),
+        "{:?}",
+        refused.candidates
     );
 }
 
@@ -1553,7 +2712,7 @@ fn a_table_with_a_schema_for_each_product_is_asked_about_once() {
         ["owners reads owners app/repo.py:2"],
         "{a:#?}"
     );
-    let told = a.notes.iter().find(|n| n.contains("2 databases have a table `owners`"));
+    let told = a.notes.iter().find(|n| n.contains("2 schemas have a table `owners`"));
     let told = told.unwrap_or_else(|| panic!("{:?}", a.notes));
     assert!(
         told.contains("(app/db/mysql)") && told.contains("(app/db/postgres)"),
@@ -1570,7 +2729,7 @@ fn a_table_with_a_schema_for_each_product_is_asked_about_once() {
         panic!("a target decides");
     };
     assert!(
-        only.notes.iter().all(|n| !n.contains("databases have")),
+        only.notes.iter().all(|n| !n.contains("schemas have")),
         "{:?}",
         only.notes
     );
@@ -1629,4 +2788,33 @@ fn a_table_that_a_file_describes_is_where_that_file_creates_it() {
         named.headline,
         "`visits` is a table the code uses. The first place that names it is app/repo.py:2."
     );
+}
+
+#[test]
+fn where_a_function_is_defined_names_every_place_it_is_written() {
+    let r = repo(&[(
+        "shop/price.py",
+        "class Price:\n    @property\n    def amount(self):\n        return self._amount\n\n    @amount.setter\n    def amount(self, value):\n        self._amount = value\n",
+    )]);
+    let found = r.ask("where is amount");
+    assert_eq!(
+        rows(&found, CERTAIN),
+        ["@property def amount(self)  (also defined at 6-8) shop/price.py:2"]
+    );
+}
+
+#[test]
+fn a_call_of_the_library_of_rust_is_none_of_the_function_here() {
+    let r = repo(&[
+        (
+            "src/main.rs",
+            "mod notes;\nuse std::fs;\nfn main() {\n    fs::write(\"a\", \"b\").unwrap();\n    std::fs::write(\"a\", \"b\").unwrap();\n    notes::write(\"b\");\n}\nfn later(files: Files) {\n    files.write(\"c\");\n}\n",
+        ),
+        ("src/notes.rs", "pub fn write(text: &str) {\n    println!(\"{text}\");\n}\n"),
+        ("src/log.rs", "pub fn log() {\n    ::std::fs::write(\"log\", \"\").unwrap();\n}\n"),
+    ]);
+    let a = r.ask("who calls write");
+    assert_eq!(rows(&a, Certainty::Certain), ["main calls write src/main.rs:6"]);
+    let open: Vec<String> = rows(&a, Certainty::Unknown);
+    assert_eq!(open, ["later calls write on an object of unknown type src/main.rs:9"]);
 }

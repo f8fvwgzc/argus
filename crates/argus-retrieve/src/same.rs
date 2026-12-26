@@ -31,7 +31,14 @@ mod tests;
 mod text;
 
 pub use differs::{what_differs, Difference, Differences};
+pub(crate) use function::node_of;
 pub use left_out::Why;
+
+/// Whether a file by its place holds nothing to build on: a test, an example, a
+/// generated or vendored file, a migration, something kept for old users.
+pub(crate) fn is_left_out(path: &str) -> bool {
+    left_out::place(path, b"").is_some()
+}
 pub use tables::{nearest_tables, TableCandidate};
 pub use text::render;
 

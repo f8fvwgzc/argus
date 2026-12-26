@@ -1,49 +1,93 @@
 //! Writing the resolver's output: derived nodes and every edge with its provenance.
+//! What is stored already as it should be is left alone.
 
 use crate::databases;
-use crate::nodes::{placeholders, ID_CHUNK};
+use crate::nodes::set_rows;
 use crate::schema::{quoted, rel_pairs};
-use crate::values::{col_s, int, rows, run, st, strings, Prepared};
+use crate::values::{each, int, run, st, take_s, Prepared, Row};
 use anyhow::{bail, Context, Result};
 use argus_core::{kind, method, EdgeRec, EdgeType, NodeLabel, NodeRec, Resolved};
 use lbug::{Connection, Value};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufWriter, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// From this many edges on, a bulk load (`COPY FROM`) pays for its files.
+/// From this many edges of one type on, a bulk load (`COPY FROM`) pays for its file.
 /// One statement per edge costs about 45 microseconds; a bulk load writes
 /// 150,000 edges in a third of a second.
 pub(crate) const BULK_EDGES: usize = 2_000;
 
+/// A bulk load writes all edges of a type again. That pays when more than one in
+/// this many of them differs.
+const BULK_WHEN_ONE_IN: usize = 8;
+
 /// How the edges are written.
+///
+/// LadybugDB has the rows of a `COPY FROM` in no log. They are on the disk when the
+/// checkpoint that follows the commit has gone well, and until then the log says only
+/// that the edges they replace are deleted.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum EdgeLoad {
-    /// `COPY FROM` once there are [`BULK_EDGES`] edges, statements below that.
+    /// The edges of a type of which many differ are written anew, with one
+    /// `COPY FROM`, and the others by statements.
     Bulk,
+    /// The same, but only for a type of which no edge is stored: for a disk on which
+    /// that checkpoint can fail.
+    BulkOfNew,
     /// One statement per edge, whatever their number.
     Statements,
+}
+
+/// What [`replace`] did with the edges.
+pub(crate) struct Replaced {
+    /// Not stored, because an endpoint does not exist (or because they were
+    /// CONTAINS edges, which the indexer owns).
+    pub skipped: usize,
+    /// Deleted and written, together: an edge that is another one now counts for both.
+    pub changes: usize,
 }
 
 /// Replace all derived data with `resolved`. Must run inside a transaction,
 /// so a failure leaves the previous graph in place.
 ///
-/// Returns the number of edges that were not stored because an endpoint does
-/// not exist (or because they were CONTAINS edges, which the indexer owns).
-pub(crate) fn replace(conn: &Connection, resolved: &Resolved, commit: &str, now: i64, load: EdgeLoad) -> Result<usize> {
+/// An edge that is stored as it should be stays, and says since when it is known:
+/// its commit and its time are those of the run that wrote it. A run follows every
+/// edited file, and all but a few edges are the same after it.
+pub(crate) fn replace(
+    conn: &Connection,
+    resolved: &Resolved,
+    commit: &str,
+    now: i64,
+    load: EdgeLoad,
+) -> Result<Replaced> {
     check(resolved)?;
-    let kept = clear(conn, &resolved.nodes)?;
+    // Before the edges are compared: those of a node that goes away go with it.
+    set_nodes(conn, &resolved.nodes)?;
     databases::replace(conn, resolved)?;
-    write_nodes(conn, &resolved.nodes, &kept)?;
-    let edges = storable(conn, &resolved.edges)?;
-    if load == EdgeLoad::Bulk && edges.len() >= BULK_EDGES {
-        copy_edges(conn, &edges, commit, now)?;
-    } else {
-        insert_edges(conn, &edges, commit, now)?;
+    let wanted = storable(conn, &resolved.edges)?;
+    let mut done = Replaced {
+        skipped: resolved.edges.len() - wanted.values().map(Vec::len).sum::<usize>(),
+        changes: 0,
+    };
+    for edge_type in EdgeType::ALL {
+        let Some((from, to)) = endpoints(edge_type) else {
+            continue;
+        };
+        let table = EdgeTable {
+            conn,
+            edge_type,
+            from,
+            to,
+            commit,
+            now,
+        };
+        done.changes += table.set(wanted.get(&edge_type).map_or(&[], Vec::as_slice), load)?;
     }
-    Ok(resolved.edges.len() - edges.len())
+    Ok(done)
 }
 
 /// Refuse input that would break a rule of the graph before anything is deleted.
@@ -79,98 +123,84 @@ fn check(resolved: &Resolved) -> Result<()> {
     Ok(())
 }
 
-/// Delete every non-CONTAINS edge and every derived node, except the tables
-/// ([`databases::replace`] sees to them) and the placeholder Symbols that
-/// `wanted` writes again just as they are. Returns the ids of those.
-///
-/// Most placeholders stand for the same names after every run, and a run
-/// follows every edited file. The place of a deleted row is not used again
-/// and each row goes through the full-text index, so writing all of them
-/// anew made the table grow by their number with every edit.
-fn clear(conn: &Connection, wanted: &[NodeRec]) -> Result<HashSet<String>> {
-    for t in EdgeType::ALL.into_iter().filter(|t| *t != EdgeType::Contains) {
-        run(conn, &format!("MATCH ()-[r:{}]->() DELETE r;", t.as_str()))?;
-    }
-    for label in [NodeLabel::ApiEndpoint, NodeLabel::Queue] {
-        run(conn, &format!("MATCH (n:{}) DELETE n;", label.as_str()))?;
-    }
-    let mut again: HashMap<&str, &NodeRec> = HashMap::new();
-    for n in wanted.iter().filter(|n| n.label == NodeLabel::Symbol) {
-        // Of two nodes with one id the first is written.
-        again.entry(n.id.as_str()).or_insert(n);
-    }
-    let (same, gone): (Vec<NodeRec>, Vec<NodeRec>) = placeholders(conn)?
-        .into_iter()
-        .partition(|old| again.get(old.id.as_str()).is_some_and(|new| *new == old));
-    if !gone.is_empty() {
-        let mut delete = Prepared::new(conn, "UNWIND $ids AS x MATCH (s:Symbol {id:x}) DETACH DELETE s;")?;
-        let ids: Vec<&str> = gone.iter().map(|n| n.id.as_str()).collect();
-        for chunk in ids.chunks(ID_CHUNK) {
-            delete.run(vec![("ids", strings(chunk))])?;
-        }
-    }
-    Ok(same.into_iter().map(|n| n.id).collect())
-}
+/// The derived nodes, without the tables: their label, the condition that tells
+/// their rows from others of the table, and their columns in the order of [`node_row`].
+const DERIVED: [(NodeLabel, &str, &[&str]); 3] = [
+    (
+        NodeLabel::ApiEndpoint,
+        "",
+        &[
+            "id",
+            "name",
+            "method",
+            "service",
+            "file_path",
+            "start_line",
+            "end_line",
+            "route",
+        ],
+    ),
+    (
+        NodeLabel::Queue,
+        "",
+        &["id", "name", "kind", "service", "file_path", "start_line", "end_line"],
+    ),
+    (
+        NodeLabel::Symbol,
+        "WHERE n.kind = 'unresolved'",
+        &[
+            "id",
+            "name",
+            "kind",
+            "service",
+            "file_path",
+            "start_line",
+            "end_line",
+            "qualified_name",
+            "signature",
+            "doc",
+            "is_test",
+            "body",
+            "search_text",
+        ],
+    ),
+];
 
-/// Insert statement of a derived node table. The label decides the table; the
-/// columns follow the table in the doc comment on `argus_core::NodeRec`.
-fn node_insert(label: NodeLabel) -> &'static str {
-    match label {
-        NodeLabel::ApiEndpoint => {
-            "CREATE (:ApiEndpoint {id:$id, name:$name, method:$kind, route:$qn, service:$svc, file_path:$fp, \
-             start_line:$sl, end_line:$el});"
-        }
-        NodeLabel::Queue => {
-            "CREATE (:Queue {id:$id, name:$name, kind:$kind, service:$svc, file_path:$fp, start_line:$sl, \
-             end_line:$el});"
-        }
-        // Only placeholders reach this point, see `check` and `write_nodes`.
-        _ => {
-            "CREATE (:Symbol {id:$id, name:$name, qualified_name:$qn, kind:$kind, signature:$sig, doc:$doc, \
-             body:'', file_path:$fp, service:$svc, start_line:$sl, end_line:$el, is_test:$t, search_text:''});"
-        }
-    }
-}
-
-fn node_params(n: &NodeRec) -> Vec<(&'static str, Value)> {
-    let mut params = vec![
-        ("id", st(&n.id)),
-        ("name", st(&n.name)),
-        ("svc", st(&n.service)),
-        ("fp", st(&n.file_path)),
-        ("sl", int(n.start_line)),
-        ("el", int(n.end_line)),
+fn node_row(n: &NodeRec) -> Row {
+    let mut row = vec![
+        st(&n.id),
+        st(&n.name),
+        st(&n.kind),
+        st(&n.service),
+        st(&n.file_path),
+        int(n.start_line),
+        int(n.end_line),
     ];
     match n.label {
-        NodeLabel::Queue => params.push(("kind", st(&n.kind))),
-        NodeLabel::ApiEndpoint => params.extend([("kind", st(&n.kind)), ("qn", st(&n.qualified_name))]),
-        _ => params.extend([
-            ("kind", st(&n.kind)),
-            ("qn", st(&n.qualified_name)),
-            ("sig", st(&n.signature)),
-            ("doc", st(&n.doc)),
-            ("t", Value::Bool(n.is_test)),
+        NodeLabel::Queue => {}
+        NodeLabel::ApiEndpoint => row.push(st(&n.qualified_name)),
+        // A placeholder has no body and is not searched for.
+        _ => row.extend([
+            st(&n.qualified_name),
+            st(&n.signature),
+            st(&n.doc),
+            Value::Bool(n.is_test),
+            st(""),
+            st(""),
         ]),
     }
-    params
+    row
 }
 
-/// Write the derived nodes, without the tables and the placeholders that are
-/// still there (`kept`).
-fn write_nodes(conn: &Connection, nodes: &[NodeRec], kept: &HashSet<String>) -> Result<()> {
-    let mut stmts: HashMap<NodeLabel, Prepared> = HashMap::new();
-    let mut seen: HashSet<(NodeLabel, &str)> = HashSet::new();
-    // The same node may be derived from several facts; it is written once.
-    let nodes = nodes.iter().filter(|n| n.label != NodeLabel::DbTable);
-    for n in nodes.filter(|n| seen.insert((n.label, n.id.as_str()))) {
-        if n.label == NodeLabel::Symbol && kept.contains(&n.id) {
-            continue;
-        }
-        let stmt = match stmts.entry(n.label) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(Prepared::new(conn, node_insert(n.label))?),
-        };
-        stmt.run(node_params(n))?;
+/// Make the stored derived nodes the wanted ones, without the tables
+/// ([`databases::replace`] sees to them).
+fn set_nodes(conn: &Connection, nodes: &[NodeRec]) -> Result<()> {
+    for (label, which, columns) in DERIVED {
+        // The same node may be derived from several facts; it is written once.
+        let mut seen: HashSet<&str> = HashSet::new();
+        let of_label = nodes.iter().filter(|n| n.label == label && seen.insert(&n.id));
+        let wanted: Vec<Row> = of_label.map(node_row).collect();
+        set_rows(conn, label.as_str(), which, columns, &wanted)?;
     }
     Ok(())
 }
@@ -184,120 +214,248 @@ fn endpoints(t: EdgeType) -> Option<(NodeLabel, NodeLabel)> {
     }
 }
 
-/// The edges whose two endpoints exist. An edge to a node that is not there
-/// is left out instead of failing the run: the resolver works from staged
+/// The edges whose two endpoints exist, by type. An edge to a node that is not
+/// there is left out instead of failing the run: the resolver works from staged
 /// sites, and a file may have been deleted since they were staged.
 ///
 /// Must run after the derived nodes are written, so that they count.
-fn storable<'a>(conn: &Connection, edges: &'a [EdgeRec]) -> Result<Vec<&'a EdgeRec>> {
+fn storable<'a>(conn: &Connection, edges: &'a [EdgeRec]) -> Result<HashMap<EdgeType, Vec<&'a EdgeRec>>> {
     let mut known: HashMap<NodeLabel, HashSet<String>> = HashMap::new();
-    let mut out = Vec::with_capacity(edges.len());
+    let mut out: HashMap<EdgeType, Vec<&EdgeRec>> = HashMap::new();
     for e in edges {
         let Some((from, to)) = endpoints(e.edge_type) else {
             continue;
         };
         for label in [from, to] {
             if let Entry::Vacant(v) = known.entry(label) {
-                let ids = rows(conn, &format!("MATCH (n:{}) RETURN n.id;", label.as_str()), vec![])?;
-                v.insert(ids.iter().map(|r| col_s(r, 0)).collect());
+                let ids = v.insert(HashSet::new());
+                each(
+                    conn,
+                    &format!("MATCH (n:{}) RETURN n.id;", label.as_str()),
+                    vec![],
+                    |mut r| {
+                        ids.insert(take_s(&mut r, 0));
+                        Ok(())
+                    },
+                )?;
             }
         }
         let exists = |label: NodeLabel, id: &str| known.get(&label).is_some_and(|ids| ids.contains(id));
         if exists(from, &e.from) && exists(to, &e.to) {
-            out.push(e);
+            out.entry(e.edge_type).or_default().push(e);
         }
     }
     Ok(out)
 }
 
-fn edge_insert(t: EdgeType, from: NodeLabel, to: NodeLabel) -> String {
-    format!(
-        "MATCH (a:{} {{id:$a}}), (b:{} {{id:$b}}) \
-         CREATE (a)-[:{} {{confidence:$c, method:$m, evidence_file:$f, start_line:$sl, end_line:$el, \
-         commit:$commit, created_at:$at}}]->(b);",
-        from.as_str(),
-        to.as_str(),
-        t.as_str()
-    )
+/// The stored edges of one type. They run between nodes of one label each.
+struct EdgeTable<'a, 'db> {
+    conn: &'a Connection<'db>,
+    edge_type: EdgeType,
+    from: NodeLabel,
+    to: NodeLabel,
+    /// What an edge that is written says of the run.
+    commit: &'a str,
+    now: i64,
 }
 
-/// Write edges with one prepared statement per edge type.
-fn insert_edges(conn: &Connection, edges: &[&EdgeRec], commit: &str, now: i64) -> Result<()> {
-    let mut stmts: HashMap<EdgeType, Prepared> = HashMap::new();
-    for e in edges {
-        let Some((from, to)) = endpoints(e.edge_type) else {
-            continue;
-        };
-        let stmt = match stmts.entry(e.edge_type) {
-            Entry::Occupied(s) => s.into_mut(),
-            Entry::Vacant(s) => s.insert(Prepared::new(conn, &edge_insert(e.edge_type, from, to))?),
-        };
-        stmt.run(vec![
-            ("a", st(&e.from)),
-            ("b", st(&e.to)),
-            ("c", Value::Double(e.confidence)),
-            ("m", st(&e.method)),
-            ("f", st(&e.evidence_file)),
-            ("sl", int(e.start_line)),
-            ("el", int(e.end_line)),
-            ("commit", st(commit)),
-            ("at", int(now)),
-        ])?;
-    }
-    Ok(())
+/// What the stored edges say of a wanted one.
+#[derive(Clone, Copy, PartialEq)]
+enum Known {
+    /// Nothing so far.
+    Missing,
+    /// It is there as it is wanted.
+    Stored,
+    /// There is another one between the two nodes, or more than one.
+    Differs,
 }
 
-/// Write edges with one `COPY FROM` per edge type. The columns of the file
-/// are the two endpoint ids and then the provenance columns in table order.
-///
-/// A row the CSV reader could not take back exactly (a line break inside a
-/// string, a confidence that is not a number) is written with a statement
-/// instead, so both ways store the same values.
-fn copy_edges(conn: &Connection, edges: &[&EdgeRec], commit: &str, now: i64) -> Result<()> {
-    let mut by_type: BTreeMap<EdgeType, String> = BTreeMap::new();
-    let mut by_statement: Vec<&EdgeRec> = Vec::new();
-    let commit_ok = csv_safe(commit);
-    for e in edges {
-        let plain = commit_ok
-            && e.confidence.is_finite()
-            && [&e.from, &e.to, &e.method, &e.evidence_file]
-                .iter()
-                .all(|s| csv_safe(s));
-        if !plain {
-            by_statement.push(e);
-            continue;
+/// What makes the stored edges the wanted ones.
+struct Difference<'e> {
+    /// The ends of stored edges that have to go.
+    gone: Vec<(String, String)>,
+    missing: Vec<&'e EdgeRec>,
+}
+
+impl EdgeTable<'_, '_> {
+    /// Make the stored edges the `wanted` ones. Returns the number of
+    /// [`changes`](Replaced::changes).
+    fn set(&self, wanted: &[&EdgeRec], load: EdgeLoad) -> Result<usize> {
+        let Difference { gone, missing } = self.compare(wanted)?;
+        let changes = gone.len() + missing.len();
+        let few = changes < BULK_EDGES || changes < wanted.len() / BULK_WHEN_ONE_IN;
+        let none_stored = gone.is_empty() && missing.len() == wanted.len();
+        let by_statement = match load {
+            EdgeLoad::Bulk => few,
+            EdgeLoad::BulkOfNew => few || !none_stored,
+            EdgeLoad::Statements => true,
+        };
+        if by_statement {
+            self.delete(&gone)?;
+            self.insert(&missing)?;
+        } else {
+            // Few enough edges to be written one by one are left when many go away.
+            run(
+                self.conn,
+                &format!("MATCH ()-[r:{}]->() DELETE r;", self.edge_type.as_str()),
+            )?;
+            match wanted.len() < BULK_EDGES {
+                true => self.insert(wanted)?,
+                false => self.copy(wanted)?,
+            }
         }
-        let csv = by_type.entry(e.edge_type).or_default();
-        for text in [&e.from, &e.to] {
-            csv_text(csv, text);
-            csv.push(',');
-        }
-        // `{}` prints the shortest text that reads back as the same f64.
-        let _ = write!(csv, "{},", e.confidence);
-        for text in [&e.method, &e.evidence_file] {
-            csv_text(csv, text);
-            csv.push(',');
-        }
-        let _ = write!(csv, "{},{},", e.start_line, e.end_line);
-        csv_text(csv, commit);
-        let _ = writeln!(csv, ",{now}");
+        Ok(changes)
     }
 
-    let scratch = Scratch::new()?;
-    for (t, csv) in &by_type {
-        let file = scratch.0.join(format!("{}.csv", t.as_str()));
-        std::fs::write(&file, csv).with_context(|| format!("cannot write {}", file.display()))?;
+    fn compare<'e>(&self, wanted: &[&'e EdgeRec]) -> Result<Difference<'e>> {
+        let mut places: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut known = vec![Known::Missing; wanted.len()];
+        let mut gone = Vec::new();
+        let q = format!(
+            "MATCH (a:{})-[r:{}]->(b:{}) \
+             RETURN a.id, b.id, r.confidence, r.method, r.evidence_file, r.start_line, r.end_line;",
+            self.from.as_str(),
+            self.edge_type.as_str(),
+            self.to.as_str()
+        );
+        each(self.conn, &q, vec![], |mut row| {
+            // Not made for a graph that has no edges yet.
+            if places.is_empty() {
+                for (i, e) in wanted.iter().enumerate() {
+                    // Two that are wanted between the same nodes are both written again.
+                    let first = *places.entry((&e.from, &e.to)).or_insert(i);
+                    if first != i {
+                        known[first] = Known::Differs;
+                    }
+                }
+            }
+            let (from, to) = (take_s(&mut row, 0), take_s(&mut row, 1));
+            let place = places.get(&(from.as_str(), to.as_str())).copied();
+            let same = place.is_some_and(|i| known[i] == Known::Missing && holds(&row, wanted[i]));
+            if let Some(i) = place {
+                known[i] = if same { Known::Stored } else { Known::Differs };
+            }
+            if !same {
+                gone.push((from, to));
+            }
+            Ok(())
+        })?;
+        let missing = wanted.iter().zip(&known).filter(|(_, known)| **known != Known::Stored);
+        Ok(Difference {
+            gone,
+            missing: missing.map(|(e, _)| *e).collect(),
+        })
+    }
+
+    /// Delete every edge between each of the pairs.
+    fn delete(&self, pairs: &[(String, String)]) -> Result<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let q = format!(
+            "MATCH (a:{} {{id:$a}})-[r:{}]->(b:{} {{id:$b}}) DELETE r;",
+            self.from.as_str(),
+            self.edge_type.as_str(),
+            self.to.as_str()
+        );
+        let mut delete = Prepared::new(self.conn, &q)?;
+        for (from, to) in pairs {
+            delete.run(vec![("a", st(from)), ("b", st(to))])?;
+        }
+        Ok(())
+    }
+
+    fn insert(&self, edges: &[&EdgeRec]) -> Result<()> {
+        if edges.is_empty() {
+            return Ok(());
+        }
+        let q = format!(
+            "MATCH (a:{} {{id:$a}}), (b:{} {{id:$b}}) \
+             CREATE (a)-[:{} {{confidence:$c, method:$m, evidence_file:$f, start_line:$sl, end_line:$el, \
+             commit:$commit, created_at:$at}}]->(b);",
+            self.from.as_str(),
+            self.to.as_str(),
+            self.edge_type.as_str()
+        );
+        let mut insert = Prepared::new(self.conn, &q)?;
+        for e in edges {
+            insert.run(vec![
+                ("a", st(&e.from)),
+                ("b", st(&e.to)),
+                ("c", Value::Double(e.confidence)),
+                ("m", st(&e.method)),
+                ("f", st(&e.evidence_file)),
+                ("sl", int(e.start_line)),
+                ("el", int(e.end_line)),
+                ("commit", st(self.commit)),
+                ("at", int(self.now)),
+            ])?;
+        }
+        Ok(())
+    }
+
+    /// Write edges with `COPY FROM`. The columns of the file are the two endpoint
+    /// ids and then the provenance columns in table order.
+    ///
+    /// A row the CSV reader could not take back exactly (a line break inside a
+    /// string, a confidence that is not a number) is written with a statement
+    /// instead, so both ways store the same values.
+    fn copy(&self, edges: &[&EdgeRec]) -> Result<()> {
+        let scratch = Scratch::new()?;
+        let path = scratch.0.join(format!("{}.csv", self.edge_type.as_str()));
+        let cannot_write = || format!("cannot write {}", path.display());
+        let mut file = BufWriter::new(File::create(&path).with_context(cannot_write)?);
+        let mut by_statement: Vec<&EdgeRec> = Vec::new();
+        let commit_ok = csv_safe(self.commit);
+        let mut line = String::new();
+        for e in edges {
+            let texts = [&e.from, &e.to, &e.method, &e.evidence_file];
+            if !commit_ok || !e.confidence.is_finite() || !texts.iter().all(|s| csv_safe(s)) {
+                by_statement.push(e);
+                continue;
+            }
+            line.clear();
+            for text in [&e.from, &e.to] {
+                csv_text(&mut line, text);
+                line.push(',');
+            }
+            // `{}` prints the shortest text that reads back as the same f64.
+            let _ = write!(line, "{},", e.confidence);
+            for text in [&e.method, &e.evidence_file] {
+                csv_text(&mut line, text);
+                line.push(',');
+            }
+            let _ = write!(line, "{},{},", e.start_line, e.end_line);
+            csv_text(&mut line, self.commit);
+            let _ = writeln!(line, ",{}", self.now);
+            file.write_all(line.as_bytes()).with_context(cannot_write)?;
+        }
+        file.flush().with_context(cannot_write)?;
+        drop(file);
         // Every option is spelled out: the reader must not guess the dialect from the data.
         run(
-            conn,
+            self.conn,
             &format!(
                 "COPY {} FROM '{}' (HEADER=false, DELIM=',', QUOTE='\"', ESCAPE='\"', AUTO_DETECT=false);",
-                t.as_str(),
-                quoted(&file.to_string_lossy())
+                self.edge_type.as_str(),
+                quoted(&path.to_string_lossy())
             ),
         )?;
+        self.insert(&by_statement)
     }
-    insert_edges(conn, &by_statement, commit, now)
+}
+
+/// Whether a row that [`EdgeTable::compare`] reads says of the edge what `e` says,
+/// its confidence bit by bit.
+fn holds(row: &Row, e: &EdgeRec) -> bool {
+    let [_, _, Value::Double(confidence), Value::String(method), Value::String(file), Value::Int64(start), Value::Int64(end)] =
+        row.as_slice()
+    else {
+        return false;
+    };
+    confidence.to_bits() == e.confidence.to_bits()
+        && (method, file) == (&e.method, &e.evidence_file)
+        && (*start, *end) == (e.start_line, e.end_line)
 }
 
 /// True when the CSV reader takes the text back unchanged from a quoted

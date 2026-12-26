@@ -405,7 +405,7 @@ fn a_route_two_services_expose_leaves_the_call_unresolved() {
     let (mut r, client) = two_apis(("/health", "GET"), ("/health/", "get"));
     r.fact(&client, fact::API_CALL, "http://a-api/health", "GET", 3, true);
     let res = run(&r);
-    // One endpoint node, two services behind it: the URL path cannot say which.
+    // Each of the two services has it: the URL path cannot say which.
     let e = expect(
         &res,
         EdgeType::CallsApi,
@@ -735,8 +735,8 @@ fn an_import_names_what_stands_at_the_top_of_the_module() {
     r.class("svc/b.py", "Outer");
     r.def("svc/b.py", "Outer.Repo", kind::CLASS);
     r.def("svc/b.py", "Outer.Repo.save_all", kind::METHOD);
-    // Nested only: no import reaches it, so the name is a guess.
-    let nested = r.def("svc/b.py", "Outer.build", kind::FUNCTION);
+    // Nested only: no import reaches it.
+    r.def("svc/b.py", "Outer.build", kind::FUNCTION);
     for name in ["Repo", "build"] {
         r.import("svc/app.py", ".b", name, name);
     }
@@ -746,7 +746,7 @@ fn an_import_names_what_stands_at_the_top_of_the_module() {
     let res = run(&r);
     expect(&res, EdgeType::Calls, &main, &top, "static", 0.90);
     expect(&res, EdgeType::Calls, &main, &save, "static", 0.90);
-    expect(&res, EdgeType::Calls, &main, &nested, "inferred", 0.50);
+    assert_eq!(edges_from(&res, EdgeType::Calls, &main).len(), 2);
 }
 
 #[test]

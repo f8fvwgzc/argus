@@ -146,14 +146,17 @@ pub(crate) fn is_no_answer(answer: &str) -> bool {
     .any(|sign| first.contains(sign))
 }
 
-/// The lines of the section `## Used by` of a `find_dependencies` answer.
+/// The lines of a `find_dependencies` answer about who uses the thing (`## Used by`, and of a
+/// table `## Read by` and `## Written by`), and the one at the end of the answer that says how
+/// many lines did not fit.
 fn used_by(answer: &str) -> Vec<String> {
     let mut inside = false;
     let mut lines = Vec::new();
     for line in answer.lines() {
+        let is_notice = !lines.is_empty() && line.contains("line(s) not shown");
         if line.starts_with('#') {
-            inside = line.starts_with("## Used by");
-        } else if inside && !line.trim().is_empty() && !line.starts_with("commit ") {
+            inside = line.starts_with("## ") && !line.starts_with("## Uses ");
+        } else if (inside || is_notice) && !line.trim().is_empty() && !line.starts_with("commit ") {
             lines.push(with_provenance(line));
         }
     }
@@ -161,11 +164,13 @@ fn used_by(answer: &str) -> Vec<String> {
 }
 
 /// The graph names only the links that are not certain; here each one says
-/// what it is.
+/// what it is. A link begins with its kind (`CALLS`). Any other line counts
+/// something, and is none: calls of the name whose target is not known.
 fn with_provenance(line: &str) -> String {
     let marked = line.contains(" [inferred ") || line.contains(" [unresolved ");
-    let notice = line.contains("line(s) not shown");
-    if marked || notice {
+    let kind = line.split([' ', ':']).next().unwrap_or("");
+    let is_link = !kind.is_empty() && kind.chars().all(|c| c.is_ascii_uppercase() || c == '_');
+    if marked || !is_link {
         line.to_string()
     } else {
         format!("{line}  [static]")
@@ -292,18 +297,32 @@ mod tests {
 
     #[test]
     fn every_consumer_keeps_how_sure_it_is() {
-        let answer = "# Dependencies of endpoint POST /orders\n## Uses (1)\nHANDLES  a.py:1  f\n## Used by (3)\n\
+        let answer = "# Dependencies of endpoint POST /orders\n## Used by (3)\n\
             CALLS_API  web/api.ts:3-9  function createOrder  at web/api.ts:5\n\
             CALLS_API  web/b.ts:1-2  function b [inferred 0.60]  at web/b.ts:1\n\
             CALLS_API  web/c.ts:1-2  function c [unresolved 0.00]\n\
-            2 line(s) not shown. Ask with a budget of about 3000 tokens to see all.\ncommit abc\n";
+            5 more call(s) name `create` and their target is not known: web/d.ts:7, ...\n\
+            ## Uses (1)\nHANDLES  a.py:1  f\n\
+            2 line(s) not shown. Ask with a budget of about 1900 tokens to see all.\n\
+            # `create` names 4 things; the 3 with the most users are shown. The others:\n\
+            - `Till.create`  shop/till.py:3  used by 1 file\ncommit abc\n";
         let lines = used_by(answer);
-        assert_eq!(lines.len(), 4);
+        assert_eq!(lines.len(), 5);
         assert!(lines[0].ends_with("[static]"));
         assert!(lines[1].contains("[inferred 0.60]") && !lines[1].contains("static"));
         assert!(lines[2].contains("[unresolved 0.00]") && !lines[2].contains("static"));
-        assert!(!lines[3].contains("static"));
+        assert!(lines[3].starts_with("5 more call(s)") && !lines[3].contains("static"));
+        assert!(lines[4].starts_with("2 line(s) not shown.") && !lines[4].contains("static"));
         assert!(used_by("No edges in the graph.\n").is_empty());
+        let table = "# Dependencies of table orders\n## Read by (1)\nREADS_FROM a.py: find 2-9 at 3\n\
+            ## Written by (1)\nWRITES_TO a.py: save 12-19 at 14\ncommit abc\n";
+        assert_eq!(
+            used_by(table),
+            [
+                "READS_FROM a.py: find 2-9 at 3  [static]",
+                "WRITES_TO a.py: save 12-19 at 14  [static]"
+            ]
+        );
     }
 
     #[test]

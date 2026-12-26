@@ -160,7 +160,7 @@ fn nothing(src: &str) {
 
 /// The types that the file writes are no business of this reader.
 fn nothing_in(p: &ParsedFile, what: &str) {
-    let of_types = [fact::TYPED, fact::FIELD, fact::RETURNS];
+    let of_types = [fact::TYPED, fact::FIELD, fact::MEMBERS, fact::REFERENCE, fact::RETURNS];
     let facts = p.facts.iter().filter(|f| !of_types.contains(&f.kind.as_str()));
     assert_eq!(facts.collect::<Vec<_>>(), Vec::<&FactSite>::new(), "{what}");
     assert_eq!(p.schema, vec![], "{what}");

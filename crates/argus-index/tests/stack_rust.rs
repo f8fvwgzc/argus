@@ -1955,14 +1955,19 @@ fn a_router_that_is_handed_on() {
     let main = "mod api;\nfn main() { let _ = utoipa_axum::router::OpenApiRouter::<()>::new().nest(\"/api\", api::router()); }\n";
     let api = "mod v1;\nmod v2;\npub use v2::router;\n";
     let (v1, v2) = (version("old"), version("new"));
-    // Which of the two it is, is not read. So neither is certain.
-    assert_eq!(
+    let of_api = |api: &str| {
         served(&[
             ("src/main.rs", main),
             ("src/api/mod.rs", api),
             ("src/api/v1.rs", &v1),
             ("src/api/v2.rs", &v2),
-        ]),
+        ])
+    };
+    assert_eq!(of_api(api), ["GET /api/new src.api.v2.new", "GET /old src.api.v1.old"]);
+    // Which of the two it is, is not said. So neither is certain.
+    let either = format!("{api}#[cfg(feature = \"old\")]\npub use v1::router;\n");
+    assert_eq!(
+        of_api(&either),
         ["?GET /new src.api.v2.new", "?GET /old src.api.v1.old"]
     );
 
@@ -1973,10 +1978,12 @@ fn a_router_that_is_handed_on() {
     assert_eq!(
         served(&[
             ("server/src/main.rs", server),
+            ("cars/Cargo.toml", "[package]\nname = \"cars\"\n"),
             ("cars/src/lib.rs", &list),
+            ("parts/Cargo.toml", "[package]\nname = \"parts\"\n"),
             ("parts/src/lib.rs", &list),
         ]),
-        ["?GET /list cars.src.lib.list", "?GET /list parts.src.lib.list"]
+        ["GET /cars/list cars.src.lib.list", "GET /parts/list parts.src.lib.list"]
     );
 }
 

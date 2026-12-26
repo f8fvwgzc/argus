@@ -1,6 +1,7 @@
 //! An answer as plain text, for a terminal.
 
-use super::{count_of, number, Answer, Group, Row};
+use super::{count_of, number, Answer, Group, Guess, Row};
+use crate::ontology::Certainty;
 use std::fmt::Write;
 
 /// The answer as lines of text: the headline, the groups with their certainty,
@@ -11,7 +12,9 @@ pub fn render_answer(answer: &Answer) -> String {
         Answer::Refused(no) => {
             let _ = writeln!(out, "{}", no.reason);
             candidates(&mut out, "\nNames that are close:", &no.candidates);
-            out.push_str("\nQuestions that can be asked:\n");
+            if !no.forms.is_empty() {
+                out.push_str("\nQuestions that can be asked, for example:\n");
+            }
             for q in &no.forms {
                 let _ = writeln!(out, "  {q}");
             }
@@ -43,10 +46,10 @@ pub fn render_answer(answer: &Answer) -> String {
                     format!("commit {}", commit.get(..12).unwrap_or(commit))
                 },
                 count_of(found.index.files, "file", "files"),
-                if found.index.fresh {
-                    ""
-                } else {
-                    "; the files have changed since"
+                match (found.index.fresh, found.index.another_version) {
+                    (true, _) => "",
+                    (false, true) => "; made by another version of Argus",
+                    (false, false) => "; the files have changed since",
                 }
             );
         }
@@ -56,15 +59,21 @@ pub fn render_answer(answer: &Answer) -> String {
 
 fn group(out: &mut String, g: &Group) {
     let _ = writeln!(out, "\n{} ({})", g.title, g.certainty.word());
+    // The title says why all of them are guesses, when that is one reason.
+    let is_mixed = g.certainty == Certainty::Maybe && g.title.ends_with(&format!(", {}", Guess::Other.words()));
     for r in &g.rows {
-        let _ = writeln!(out, "  {}{}", r.text, place(r));
+        let why = match r.chain.as_slice() {
+            [] | [_] if is_mixed => format!("  ({})", Guess::of_row(r).words()),
+            _ => String::new(),
+        };
+        let _ = writeln!(out, "  {}{}{why}", r.text, place(r));
         // A step by step answer already has one row per step.
         if r.chain.len() > 1 && !r.text.starts_with(|c: char| c.is_ascii_digit()) {
             for s in &r.chain {
                 let unsure = match s.certainty {
-                    crate::ontology::Certainty::Certain => "",
-                    crate::ontology::Certainty::Maybe => "  (matched by name only)",
-                    crate::ontology::Certainty::Unknown => "  (not known)",
+                    Certainty::Certain => String::new(),
+                    Certainty::Maybe => format!("  ({})", s.guess.unwrap_or(Guess::Name).words()),
+                    Certainty::Unknown => "  (not known)".to_string(),
                 };
                 let at = if s.line > 0 {
                     format!("{}:{}", s.path, s.line)

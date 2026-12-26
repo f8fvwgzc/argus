@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 lbug.workspace = true
+# The lock LadybugDB takes on its file, and how much is free on a disk.
+libc = "0.2"
 argus-core = { path = "../argus-core" }
 serde_json.workspace = true
 

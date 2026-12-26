@@ -4,12 +4,14 @@
 use crate::nodes::{by_ids, distinct, ID_CHUNK};
 use crate::schema::rel_pairs;
 use crate::search::{hit, HIT_COLS};
-use crate::values::{col_b, col_f, col_i, col_list, col_s, count, rows, run, st, strings, Prepared};
+use crate::values::{
+    col_b, col_f, col_i, col_list, col_s, count, each, ints, rows, run, st, strings, take_s, Prepared, Row,
+};
 use anyhow::{bail, Result};
 use argus_core::{kind, method, Direction, EdgeRec, EdgeType, Hit, NodeLabel, NodeRec};
 use lbug::Connection;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Deepest traversal [`callers`] and [`reach`] run.
 const MAX_REACH: u8 = 6;
@@ -34,11 +36,125 @@ fn rel_names(types: &BTreeSet<EdgeType>) -> String {
     names.join("|")
 }
 
+/// The wanted types by the table that the asked ends of their links are in, that of the symbols
+/// first. CONTAINS is left out: it is asked for by itself.
+fn by_table(wanted: &BTreeSet<EdgeType>, dir: Direction) -> Vec<(NodeLabel, BTreeSet<EdgeType>)> {
+    let mut tables: BTreeMap<NodeLabel, BTreeSet<EdgeType>> = BTreeMap::new();
+    for t in wanted.iter().filter(|t| **t != EdgeType::Contains) {
+        for (from, to) in rel_pairs(*t) {
+            let asked = match dir {
+                Direction::Out => from,
+                Direction::In => to,
+            };
+            tables.entry(*asked).or_default().insert(*t);
+        }
+    }
+    let mut tables: Vec<_> = tables.into_iter().collect();
+    tables.sort_by_key(|(label, _)| *label != NodeLabel::Symbol);
+    tables
+}
+
+/// Where those of `ids` that are in this table stand in it.
+fn places(conn: &Connection, label: NodeLabel, ids: &[&str]) -> Result<BTreeMap<String, i64>> {
+    let mut places = BTreeMap::new();
+    if ids.is_empty() {
+        return Ok(places);
+    }
+    let q = format!(
+        "UNWIND $ids AS x MATCH (n:{} {{id:x}}) RETURN n.id, offset(id(n));",
+        label.as_str()
+    );
+    let mut stmt = Prepared::new(conn, &q)?;
+    for chunk in ids.chunks(ID_CHUNK) {
+        let found = stmt.rows(vec![("ids", strings(chunk))])?;
+        places.extend(found.iter().map(|r| (col_s(r, 0), col_i(r, 1))));
+    }
+    Ok(places)
+}
+
+/// More types of links than this lead to several tables, which makes a look at one node slower.
+const FEW_TYPES: usize = 5;
+/// Up to so many nodes are looked at one after the other, for few types and for many.
+const ONE_BY_ONE: (usize, usize) = (50, 16);
+/// A list of more nodes is joined with all links, for few types and for many.
+const LONG_LIST: (usize, usize) = (1_000, 2_000);
+
+/// The links of some types at the nodes of one table, which are given with their places in it.
+///
+/// There are three ways, measured in a graph of 75,000 symbols. To look at one node after the other
+/// takes 1 ms, and 0.04 ms for each when there are few types and 0.2 ms when there are many. To compare
+/// the places with that of every node takes 5 ms, and 0.05 ms for each. LadybugDB joins a list of ids
+/// with all links of these types: 50 to 130 ms, however long it is.
+fn links(
+    conn: &Connection,
+    label: NodeLabel,
+    types: &BTreeSet<EdgeType>,
+    places: &BTreeMap<String, i64>,
+    dir: Direction,
+) -> Result<Vec<EdgeRec>> {
+    if places.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (label, rel) = (label.as_str(), rel_names(types));
+    let pattern = |which: &str| match dir {
+        Direction::Out => format!("(a:{label}{which})-[r:{rel}]->(b)"),
+        Direction::In => format!("(b:{label}{which})<-[r:{rel}]-(a)"),
+    };
+    let link = "RETURN label(r), a.id, b.id, r.confidence, r.method, r.evidence_file, r.start_line, r.end_line;";
+    let (few, many) = match types.len() <= FEW_TYPES {
+        true => (ONE_BY_ONE.0, LONG_LIST.0),
+        false => (ONE_BY_ONE.1, LONG_LIST.1),
+    };
+    let mut found: Vec<Row> = Vec::new();
+    if places.len() <= few {
+        let mut stmt = Prepared::new(conn, &format!("MATCH {} {link}", pattern(" {id:$id}")))?;
+        for id in places.keys() {
+            found.extend(stmt.rows(vec![("id", st(id))])?);
+        }
+    } else if places.len() <= many {
+        let asked = match dir {
+            Direction::Out => "a",
+            Direction::In => "b",
+        };
+        let q = format!("MATCH {} WHERE offset(id({asked})) IN $places {link}", pattern(""));
+        let places: Vec<i64> = places.values().copied().collect();
+        found = Prepared::new(conn, &q)?.rows(vec![("places", ints(&places))])?;
+    } else {
+        let mut stmt = Prepared::new(conn, &format!("UNWIND $ids AS x MATCH {} {link}", pattern(" {id:x}")))?;
+        let ids: Vec<&String> = places.keys().collect();
+        for chunk in ids.chunks(ID_CHUNK) {
+            found.extend(stmt.rows(vec![("ids", strings(chunk))])?);
+        }
+    }
+    let links = found.iter().filter_map(|r| {
+        Some(EdgeRec {
+            // The label always parses: the pattern only names known tables.
+            edge_type: EdgeType::parse(&col_s(r, 0))?,
+            from: col_s(r, 1),
+            to: col_s(r, 2),
+            confidence: col_f(r, 3),
+            method: col_s(r, 4),
+            evidence_file: col_s(r, 5),
+            start_line: col_i(r, 6),
+            end_line: col_i(r, 7),
+        })
+    });
+    // What was written between the two reads does not bring in the links of another node.
+    let is_asked = |e: &EdgeRec| match dir {
+        Direction::Out => places.contains_key(&e.from),
+        Direction::In => places.contains_key(&e.to),
+    };
+    Ok(links.filter(is_asked).collect())
+}
+
+/// The longest list of ids that [`edges`] compares with the id of each node for CONTAINS.
+const FEW_IDS: usize = 200;
+
 /// One hop: all edges of the given types that start at (`Out`) or end at
 /// (`In`) any of `ids`. An empty `types` means every type except CONTAINS.
 ///
-/// Each id is looked up through the primary-key index of its table, so the
-/// cost follows the number of ids and their edges, not the size of the graph.
+/// The type of a link says in which table each of its ends is. LadybugDB finds an id
+/// through its index only where the table is named.
 pub(crate) fn edges(conn: &Connection, ids: &[String], types: &[EdgeType], dir: Direction) -> Result<Vec<EdgeRec>> {
     let ids = distinct(ids);
     let wanted = wanted(types);
@@ -46,50 +162,27 @@ pub(crate) fn edges(conn: &Connection, ids: &[String], types: &[EdgeType], dir: 
     if ids.is_empty() {
         return Ok(out);
     }
-    let pattern = |rel: &str| match dir {
-        Direction::Out => format!("UNWIND $ids AS x MATCH (a {{id:x}})-[r:{rel}]->(b)"),
-        Direction::In => format!("UNWIND $ids AS x MATCH (b {{id:x}})<-[r:{rel}]-(a)"),
-    };
-
-    let with_provenance: Vec<&str> = wanted
-        .iter()
-        .filter(|t| **t != EdgeType::Contains)
-        .map(|t| t.as_str())
-        .collect();
-    if !with_provenance.is_empty() {
-        let q = format!(
-            "{} RETURN label(r), a.id, b.id, r.confidence, r.method, r.evidence_file, r.start_line, r.end_line;",
-            pattern(&with_provenance.join("|"))
-        );
-        let mut stmt = Prepared::new(conn, &q)?;
-        for chunk in ids.chunks(ID_CHUNK) {
-            for r in stmt.rows(vec![("ids", strings(chunk))])? {
-                // The label always parses: the pattern only names known tables.
-                let Some(edge_type) = EdgeType::parse(&col_s(&r, 0)) else {
-                    continue;
-                };
-                out.push(EdgeRec {
-                    from: col_s(&r, 1),
-                    to: col_s(&r, 2),
-                    edge_type,
-                    confidence: col_f(&r, 3),
-                    method: col_s(&r, 4),
-                    evidence_file: col_s(&r, 5),
-                    start_line: col_i(&r, 6),
-                    end_line: col_i(&r, 7),
-                });
-            }
-        }
+    // An id is in one table only, and nearly all are of symbols.
+    let mut left = ids.clone();
+    for (label, types) in by_table(&wanted, dir) {
+        let here = places(conn, label, &left)?;
+        left.retain(|id| !here.contains_key(*id));
+        out.extend(links(conn, label, &types, &here, dir)?);
     }
 
     if wanted.contains(&EdgeType::Contains) {
         // CONTAINS has no provenance columns: it is structure the indexer saw,
         // not a resolved reference. It is reported as certain, and the place of
         // the contained file or symbol stands in as its evidence.
-        let q = format!(
-            "{} RETURN a.id, b.id, b.file_path, b.path, b.start_line, b.end_line;",
-            pattern(EdgeType::Contains.as_str())
-        );
+        let rel = EdgeType::Contains.as_str();
+        // A list of ids that is unwound is joined with all edges of the type.
+        let pattern = match dir {
+            Direction::Out if ids.len() <= FEW_IDS => format!("MATCH (a)-[:{rel}]->(b) WHERE a.id IN $ids"),
+            Direction::In if ids.len() <= FEW_IDS => format!("MATCH (b)<-[:{rel}]-(a) WHERE b.id IN $ids"),
+            Direction::Out => format!("UNWIND $ids AS x MATCH (a {{id:x}})-[:{rel}]->(b)"),
+            Direction::In => format!("UNWIND $ids AS x MATCH (b {{id:x}})<-[:{rel}]-(a)"),
+        };
+        let q = format!("{pattern} RETURN a.id, b.id, b.file_path, b.path, b.start_line, b.end_line;");
         let mut stmt = Prepared::new(conn, &q)?;
         for chunk in ids.chunks(ID_CHUNK) {
             for r in stmt.rows(vec![("ids", strings(chunk))])? {
@@ -113,11 +206,12 @@ pub(crate) fn edges(conn: &Connection, ids: &[String], types: &[EdgeType], dir: 
 }
 
 /// What depends on one symbol by an edge written in the source, as (file the
-/// edge is written in, whether it starts at a test), at most `most`.
+/// edge is written in, whether it starts at a test), at most `most`: those that
+/// start at the lowest ids. The order in which edges are stored is that of the
+/// edits that made them.
 ///
-/// One symbol per query: the limit then ends the read of that symbol's edges,
-/// while [`edges`] reads the whole table for any list of ids (measured: 1 to
-/// 2 ms here, 120 ms there, in a graph of 640,000 calls).
+/// One symbol per query, which reads the edges of that symbol only (measured: 1 to 2 ms
+/// for a thousand edges in a graph of 640,000 calls).
 pub(crate) fn users_of(conn: &Connection, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
     users_by(conn, id, method::STATIC, most)
 }
@@ -139,19 +233,64 @@ fn users_by(conn: &Connection, id: &str, how: &str, most: usize) -> Result<Vec<(
     .collect();
     let q = format!(
         "MATCH (b:Symbol {{id:$id}})<-[r:{}]-(a:Symbol) WHERE r.method = $method \
-         RETURN r.evidence_file, a.is_test LIMIT {most};",
+         RETURN r.evidence_file, a.is_test ORDER BY a.id, r.evidence_file LIMIT {most};",
         types.join("|")
     );
     let found = rows(conn, &q, vec![("id", st(id)), ("method", st(how))])?;
     Ok(found.iter().map(|r| (col_s(r, 0), col_b(r, 1))).collect())
 }
 
+/// Which files use the symbols of files with one of these endings, by an edge
+/// written in the source, as (symbol, file), each pair once. The own file of a
+/// symbol and tests are left out (measured: 90 ms for 1,300 components in a
+/// graph of 98,000 edges).
+pub(crate) fn uses_of_files(conn: &Connection, endings: &[&str]) -> Result<Vec<(String, String)>> {
+    uses_in_files(conn, endings, method::STATIC)
+}
+
+/// As [`uses_of_files`], for the edges that were found by name only (`inferred`).
+pub(crate) fn guessed_uses_of_files(conn: &Connection, endings: &[&str]) -> Result<Vec<(String, String)>> {
+    uses_in_files(conn, endings, method::INFERRED)
+}
+
+fn uses_in_files(conn: &Connection, endings: &[&str], how: &str) -> Result<Vec<(String, String)>> {
+    if endings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let types = [
+        EdgeType::Calls,
+        EdgeType::Inherits,
+        EdgeType::Implements,
+        EdgeType::References,
+    ]
+    .map(|t| t.as_str());
+    let ends: Vec<String> = (0..endings.len())
+        .map(|i| format!("b.file_path ENDS WITH $end{i}"))
+        .collect();
+    let q = format!(
+        "MATCH (a:Symbol)-[r:{}]->(b:Symbol) WHERE r.method = $method AND NOT a.is_test AND NOT b.is_test \
+         AND a.file_path <> b.file_path AND ({}) RETURN DISTINCT b.id, a.file_path;",
+        types.join("|"),
+        ends.join(" OR ")
+    );
+    let names: Vec<String> = (0..endings.len()).map(|i| format!("end{i}")).collect();
+    let mut with = vec![("method", st(how))];
+    with.extend(names.iter().zip(endings).map(|(name, end)| (name.as_str(), st(end))));
+    let mut found: Vec<(String, String)> = rows(conn, &q, with)?
+        .iter()
+        .map(|r| (col_s(r, 0), col_s(r, 1)))
+        .collect();
+    found.sort_unstable();
+    Ok(found)
+}
+
 /// What one symbol calls or names by an edge written in the source, as (name,
-/// file it is defined in), at most `most`. One symbol per query, as in [`users_of`].
+/// file it is defined in), at most `most`: those with the lowest ids. One symbol
+/// per query, as in [`users_of`].
 pub(crate) fn used_by(conn: &Connection, id: &str, most: usize) -> Result<Vec<(String, String)>> {
     let q = format!(
         "MATCH (a:Symbol {{id:$id}})-[r:{}|{}]->(b:Symbol) WHERE r.method = $method \
-         RETURN b.name, b.file_path LIMIT {most};",
+         RETURN b.name, b.file_path ORDER BY b.id LIMIT {most};",
         EdgeType::Calls,
         EdgeType::References,
     );
@@ -179,7 +318,7 @@ pub(crate) fn callers(conn: &Connection, id: &str, depth: u8) -> Result<Vec<Hit>
     hits.sort_by(|a, b| {
         a.score
             .total_cmp(&b.score)
-            .then(a.qualified_name.cmp(&b.qualified_name))
+            .then_with(|| (&a.qualified_name, &a.id).cmp(&(&b.qualified_name, &b.id)))
     });
     Ok(hits)
 }
@@ -356,10 +495,12 @@ pub(crate) fn symbol_graph(conn: &Connection) -> Result<Vec<(String, String, Edg
         ("unresolved", st(method::UNRESOLVED)),
         ("placeholder", st(kind::UNRESOLVED)),
     ];
-    let mut out: Vec<(String, String, EdgeType, f64)> = rows(conn, &q, params)?
-        .iter()
-        .filter_map(|r| Some((col_s(r, 0), col_s(r, 1), EdgeType::parse(&col_s(r, 2))?, col_f(r, 3))))
-        .collect();
+    let mut out: Vec<(String, String, EdgeType, f64)> = Vec::new();
+    each(conn, &q, params, |mut r| {
+        let edge_type = EdgeType::parse(&col_s(&r, 2));
+        out.extend(edge_type.map(|t| (take_s(&mut r, 0), take_s(&mut r, 1), t, col_f(&r, 3))));
+        Ok(())
+    })?;
     out.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)).then(a.3.total_cmp(&b.3)));
     Ok(out)
 }

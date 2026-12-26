@@ -1,18 +1,80 @@
 //! The scopes of Python: a function binds a name for all of its body, a class
 //! body only for itself, and a comprehension or a lambda for itself.
 
+mod top;
 mod types;
+mod uses;
 
 use super::types::{Event, Source};
-use super::{children, has_token, Ask, Bindings, Bound, Frame, Given, Made, Meanings, Part, Scopes, This};
+use super::{children, has_token, Ask, Bindings, Bound, Frame, Given, Imported, Made, Meanings, Part, Scopes, This};
+use crate::python::fixtures;
+use argus_core::ImportSite;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-pub(crate) fn meanings(root: Node, src: &[u8], asks: &[Ask]) -> Meanings {
+/// `constants` are the names of the variables that have a symbol, by their nodes, and
+/// `imports` all of the file. `is_of_tests` when its tests are run by pytest.
+pub(crate) fn meanings(
+    root: Node,
+    src: &[u8],
+    asks: &[Ask],
+    constants: HashSet<usize>,
+    imports: &[ImportSite],
+    is_of_tests: bool,
+) -> Meanings {
     let mut scopes = Scopes::with_types(src, asks, origin, &types::READER, false);
-    let module = bindings(root, &scopes).frame();
-    scopes.within(module, |s| walk_children(root, s));
+    scopes.types.is_of_tests = is_of_tests;
+    scopes.types.calls_objects = true;
+    scopes.types.follow_called(asks);
+    scopes.constants = constants;
+    scopes.several_imports = several_imports(imports);
+    let module = bindings(root, &scopes);
+    let once = module.set_once();
+    let mut module = module.frame();
+    scopes.top = top::read(&mut module, &scopes);
+    scopes.within(module, |s| {
+        walk_children(root, s);
+        types::fields_of_module(root, once, s)
+    });
     scopes.finish()
+}
+
+/// The names that a file imports in more than one way, with all of the imports.
+fn several_imports(imports: &[ImportSite]) -> Imported<'_> {
+    let mut found = Imported::new();
+    for site in imports
+        .iter()
+        .filter(|site| !site.alias.contains('.') && site.name != "*")
+    {
+        let import = as_import(&site.module, &site.name);
+        found.entry(site.alias.as_str()).or_default().insert(import);
+    }
+    found.retain(|_, imports| imports.len() > 1);
+    found
+}
+
+/// An import as a fact tells it: `from shop.things import load`, `import shop.things`.
+fn as_import(module: &str, name: &str) -> String {
+    match name {
+        "" => format!("import {module}"),
+        _ => format!("from {module} import {name}"),
+    }
+}
+
+/// The variables at the top of a file that are given one value and no other, by the nodes of
+/// their names, each with that value. One that is only another name of something
+/// (`run = tasks.run`) is none of them.
+pub(crate) fn given_once<'t>(root: Node<'t>, src: &[u8]) -> Vec<(Node<'t>, Node<'t>)> {
+    let scopes = Scopes::new(src, std::iter::empty(), origin);
+    let module = bindings(root, &scopes);
+    let once: HashSet<&str> = module.set_once().into_iter().map(|(name, _)| name).collect();
+    let mut module = module.frame();
+    let top = top::read(&mut module, &scopes);
+    let given = module.names.iter().filter_map(|(name, bound)| match bound {
+        Bound::Given(given) if once.contains(name) && !top.is_other_name(name) => Some((given.name, given.value)),
+        _ => None,
+    });
+    given.collect()
 }
 
 fn walk_children<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
@@ -36,6 +98,11 @@ fn walk<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
         "decorated_definition" => decorated(node, scopes),
         "assignment" => {
             types::field_of_self(node, scopes);
+            uses::of_assignment(node, scopes);
+            walk_children(node, scopes);
+        }
+        "return_statement" | "yield" => {
+            types::given(node, scopes);
             walk_children(node, scopes);
         }
         "class_definition" => class(node, scopes),
@@ -59,21 +126,30 @@ fn decorated<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
 }
 
 fn class<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
+    uses::of_class(node, scopes);
     walk_field(node, "superclasses", scopes);
     let Some(body) = node.child_by_field_name("body") else {
         return;
     };
+    let has_parameters = enter_class(node, body, scopes);
+    walk_children(body, scopes);
+    scopes.leave();
+    if has_parameters {
+        scopes.leave();
+    }
+}
+
+/// Adds the scope of a class, in the one that [`enter_type_parameters`] adds.
+fn enter_class<'t>(node: Node<'t>, body: Node<'t>, scopes: &mut Scopes<'_, 't>) -> bool {
     let frame = Frame {
         class: true,
         this: This::Of(node.id()),
-        ..bindings(body, scopes).frame()
+        ..bindings(body, scopes).frame().of(node)
     };
-    scopes.within(type_parameters(node, scopes), |s| {
-        s.within(frame, |s| {
-            types::class(node, body, s);
-            walk_children(body, s)
-        })
-    });
+    let has_parameters = enter_type_parameters(node, scopes);
+    scopes.enter(frame);
+    types::class(node, body, scopes);
+    has_parameters
 }
 
 /// `def` and `lambda`. Defaults and annotations are evaluated outside.
@@ -82,22 +158,54 @@ fn function<'t>(node: Node<'t>, decorators: &[Node<'t>], scopes: &mut Scopes<'_,
         walk_field(node, field, scopes);
     }
     let method_of = scopes.frames.last().filter(|f| f.class).map(|f| f.this);
+    let has_parameters = enter_function(node, decorators, method_of, scopes);
+    walk_field(node, "body", scopes);
+    scopes.leave();
+    types::returns(node, decorators, method_of, scopes);
+    if has_parameters {
+        scopes.leave();
+    }
+}
+
+/// Adds the scope of a function, in the one that [`enter_type_parameters`] adds.
+fn enter_function<'t>(
+    node: Node<'t>,
+    decorators: &[Node<'t>],
+    method_of: Option<This>,
+    scopes: &mut Scopes<'_, 't>,
+) -> bool {
     let itself = match method_of {
         Some(This::Of(class)) if !types::is_decorated(decorators, "staticmethod", scopes) => Source::Itself(class),
         _ => Source::Unknown,
     };
-    scopes.within(type_parameters(node, scopes), |s| {
-        types::returns(node, decorators, method_of, s);
-        let mut found = inside_function(node, itself, s);
-        replaced_outside(&found, s);
-        let outside = found.set_outside();
-        s.within(found.frame(), |s| {
-            for (name, event) in outside {
-                s.set_outside(name, event);
-            }
-            walk_field(node, "body", s)
-        });
-    });
+    let has_parameters = enter_type_parameters(node, scopes);
+    uses::of_function(node, scopes);
+    let mut found = inside_function(node, itself, scopes);
+    let is_of_tests = scopes.types.is_of_tests;
+    for name in fixtures::asked_by(node, decorators, is_of_tests, scopes.src) {
+        let from = From::new(Source::Fixture(name));
+        let event = from.event(name, Some(Part::Whole));
+        found.is_given_by_fixture(scopes.text(name), event);
+    }
+    replaced_outside(&found, scopes);
+    let outside = found.set_outside();
+    scopes.types.begins(node.kind() == "function_definition");
+    scopes.enter(found.frame().of(node));
+    for (name, event) in outside {
+        scopes.set_outside(name, event);
+    }
+    has_parameters
+}
+
+/// Adds a scope where the type parameters of a definition are known, and says whether it has
+/// any. Without them that is the scope around it, and for a method the body of its class.
+fn enter_type_parameters<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) -> bool {
+    let frame = type_parameters(node, scopes);
+    let has_some = !frame.names.is_empty();
+    if has_some {
+        scopes.enter(frame);
+    }
+    has_some
 }
 
 /// `def first[T](items: list[T])`: `T` is no class.
@@ -161,6 +269,32 @@ impl<'s, 't> Found<'s, 't> {
         let mut frame = self.bindings.frame();
         frame.names.retain(|name, _| !outside.contains(name));
         frame
+    }
+
+    /// The names that are given one value here, and the event that does it:
+    /// `service = OrderService()`. Not one that is `None` at first.
+    fn set_once(&self) -> Vec<(&'s str, Event<'s, 't>)> {
+        let mut times: HashMap<&str, usize> = HashMap::new();
+        for (name, _) in &self.bindings.all {
+            *times.entry(name).or_default() += 1;
+        }
+        let kept: HashSet<&str> = self.bindings.keep.iter().copied().collect();
+        let is_once = |name: &str, event: &Event| {
+            let is_value = matches!(event.source, Source::Value(_) | Source::Written(_));
+            is_value && event.part == Some(Part::Whole) && times.get(name) == Some(&1) && !kept.contains(name)
+        };
+        let events = self.bindings.events.iter();
+        events.filter(|(name, event)| is_once(name, event)).copied().collect()
+    }
+
+    /// The parameter `name` gets what a fixture gives, when no type is written for it.
+    fn is_given_by_fixture(&mut self, name: &str, event: Event<'s, 't>) {
+        let of_parameter = |(n, e): &&mut (&str, Event)| *n == name && e.at == event.at;
+        if let Some((_, known)) = self.bindings.events.iter_mut().find(of_parameter) {
+            if known.source == Source::Unknown {
+                *known = event;
+            }
+        }
     }
 
     /// Takes out where the names get their types that are bound outside.
@@ -315,24 +449,17 @@ fn collect<'s, 't>(body: Node<'t>, scopes: &Scopes<'s, 't>, found: &mut Found<'s
                     entered.insert(alias.id());
                 }
             }
-            "as_pattern" => {
+            "as_pattern" if n.child_by_field_name("alias").is_some() => {
                 let alias = n.child_by_field_name("alias").filter(|a| !entered.contains(&a.id()));
                 if let Some(alias) = alias {
                     pattern(alias, scopes, None, From::new(Source::Unknown), found);
                 }
             }
-            // `case [load]:` binds it, `case shop.load:` and `case Load():` do not.
-            "case_pattern" => {
-                let name = n.named_child(0).filter(|p| p.kind() == "dotted_name");
-                if let Some(name) = name.filter(|p| p.named_child_count() == 1) {
+            "case_pattern" | "keyword_pattern" | "splat_pattern" | "as_pattern" => {
+                if let Some(name) = captured(n) {
                     let event = From::new(Source::Unknown).event(name, None);
                     found.bindings.events.push((scopes.text(name), event));
                     found.bindings.add(scopes.text(name), Bound::Value);
-                }
-            }
-            "splat_pattern" => {
-                if let Some(name) = n.named_child(0) {
-                    pattern(name, scopes, None, From::new(Source::Unknown), found);
                 }
             }
             "import_statement" | "import_from_statement" => {
@@ -350,6 +477,21 @@ fn collect<'s, 't>(body: Node<'t>, scopes: &Scopes<'s, 't>, found: &mut Found<'s
     }
 }
 
+/// The name that this pattern of a `case` binds itself: `load` of `case load:`,
+/// `case [*load]:`, `case Order(run=load):` and `case [1] as load:`. `case shop.load:`
+/// and `case Load():` name something that is there.
+pub(crate) fn captured(pattern: Node) -> Option<Node> {
+    let name = match pattern.kind() {
+        "case_pattern" | "splat_pattern" => pattern.named_child(0),
+        "keyword_pattern" => pattern.named_child(1),
+        // The one of a `with` or an `except` has a target instead.
+        "as_pattern" if pattern.child_by_field_name("alias").is_none() => pattern.named_child(1),
+        _ => None,
+    }?;
+    let is_plain = name.kind() == "identifier" || (name.kind() == "dotted_name" && name.named_child_count() == 1);
+    is_plain.then_some(name)
+}
+
 /// `import a.b` binds `a`, `from m import f as g` binds `g`.
 fn imports<'s, 't>(node: Node<'t>, scopes: &Scopes<'s, 't>, found: &mut Found<'s, 't>) {
     let mut c = node.walk();
@@ -358,9 +500,18 @@ fn imports<'s, 't>(node: Node<'t>, scopes: &Scopes<'s, 't>, found: &mut Found<'s
             "aliased_import" => n.child_by_field_name("alias"),
             _ => n.named_child(0),
         };
-        if let Some(local) = local {
-            let local = scopes.text(local);
-            found.bindings.add(local, Bound::Import(n, local));
+        let Some(local) = local else { continue };
+        let local = scopes.text(local);
+        found.bindings.add(local, Bound::Import(n, local));
+        if scopes.several_imports.contains_key(local) {
+            // `import a.b as c` is `a.b`, and `import a.b` is `a`.
+            let written = n.child_by_field_name("name").map_or(local, |name| scopes.text(name));
+            let import = match node.child_by_field_name("module_name") {
+                Some(module) => as_import(scopes.text(module), written),
+                None => as_import(written, ""),
+            };
+            let imports = found.bindings.imports.get_or_insert_default();
+            imports.entry(local).or_default().insert(import);
         }
     }
 }
@@ -398,13 +549,16 @@ fn pattern<'s, 't>(
     while let Some((n, part)) = stack.pop() {
         match n.kind() {
             "identifier" => names.push((n, scopes.text(n), part)),
-            "pattern_list" | "tuple_pattern" | "list_pattern" => {
+            // Behind an `as` a tuple and a list are written like values.
+            "pattern_list" | "tuple_pattern" | "list_pattern" | "tuple" | "list" => {
                 let parts = children(n);
                 let starred = parts.iter().any(|p| p.kind() == "list_splat_pattern");
                 let place = |i| (part == Some(Part::Whole) && !starred).then_some(Part::At(i));
                 stack.extend(parts.into_iter().enumerate().map(|(i, p)| (p, place(i))));
             }
-            "as_pattern_target" => stack.extend(children(n).into_iter().map(|p| (p, part))),
+            "as_pattern_target" | "parenthesized_expression" => {
+                stack.extend(children(n).into_iter().map(|p| (p, part)));
+            }
             "list_splat_pattern" | "dictionary_splat_pattern" => {
                 stack.extend(children(n).into_iter().map(|p| (p, None)));
             }

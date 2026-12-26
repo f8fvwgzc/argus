@@ -15,8 +15,10 @@ pub mod names;
 pub mod outbound;
 pub mod process;
 pub mod programs;
+pub mod request;
 pub mod schema;
 pub mod terminal;
+pub mod words;
 
 // ---------------------------------------------------------------------------
 // Ids
@@ -58,7 +60,7 @@ pub fn endpoint_id(http_method: &str, route: &str) -> String {
     stable_id(&["endpoint", &http_method.to_uppercase(), &normalize_route(route)])
 }
 
-/// The endpoint of one project (its folder), where several projects of the
+/// The endpoint of one project (its folder) or service, where several of the
 /// repository answer the same method and route: those are several endpoints.
 pub fn endpoint_id_in(project: &str, http_method: &str, route: &str) -> String {
     stable_id(&[
@@ -110,7 +112,8 @@ pub const REST: &str = "{...}";
 /// * the query string and fragment are dropped,
 /// * parameter segments `{id}`, `:id`, `<int:id>`, `[id]` and template holes
 ///   (`${...}`, `{}` , `%s`) become `{}`,
-/// * the rest of a path, one segment or more (`[...path]`), becomes [`REST`],
+/// * the rest of a path, one segment or more (`[...path]`, `*`, `*path`, `{*path}`,
+///   `{path...}`), becomes [`REST`],
 /// * a trailing slash is dropped and a leading slash is added.
 pub fn normalize_route(route: &str) -> String {
     let mut r = route.trim();
@@ -136,7 +139,7 @@ pub fn normalize_route(route: &str) -> String {
     let mut out = String::new();
     for seg in r.split('/').filter(|s| !s.is_empty()) {
         out.push('/');
-        if seg == REST || (seg.trim_start_matches('[').starts_with("...") && seg.ends_with(']')) {
+        if is_rest(seg) {
             out.push_str(REST);
             continue;
         }
@@ -159,6 +162,18 @@ pub fn normalize_route(route: &str) -> String {
     out
 }
 
+/// Whether a part of a route stands for all that is left of a path: `[...path]` and
+/// `[[...path]]` of Next.js, `*` and `*path` of Express and gin, `{*path}` of axum and
+/// ASP.NET, `{path...}` of Go and Ktor.
+fn is_rest(part: &str) -> bool {
+    if let Some(name) = part.strip_prefix('{').and_then(|part| part.strip_suffix('}')) {
+        return name.starts_with('*') || name.ends_with("...");
+    }
+    let is_name = |name: &str| name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let is_star = part.starts_with('*') && is_name(part.trim_start_matches('*'));
+    is_star || (part.trim_start_matches('[').starts_with("...") && part.ends_with(']'))
+}
+
 // ---------------------------------------------------------------------------
 // Vocabulary
 // ---------------------------------------------------------------------------
@@ -168,7 +183,8 @@ pub fn normalize_route(route: &str) -> String {
 pub mod method {
     /// Resolved through the same file, `self`/`this`, an import, or a literal name.
     pub const STATIC: &str = "static";
-    /// A single plausible target found by name only.
+    /// A guess: a single plausible target found by name only, a request matched to an
+    /// endpoint by its path, or a route whose whole path was not read from the source.
     pub const INFERRED: &str = "inferred";
     /// Several candidates or none that can be chosen; stored, never guessed.
     pub const UNRESOLVED: &str = "unresolved";
@@ -195,6 +211,9 @@ pub mod kind {
     pub const INTERFACE: &str = "interface";
     pub const TYPE: &str = "type";
     pub const ENUM: &str = "enum";
+    /// A value that other files can import (`export const orderSchema = z.object({ ... })`):
+    /// a schema, a context, a table of settings, a client.
+    pub const CONSTANT: &str = "constant";
     /// A file that is not code (HTML, CSS, Markdown, SQL, configuration), as a whole.
     pub const DOCUMENT: &str = "document";
     /// A part of such a file: a heading, element id, selector, table or key.
@@ -207,6 +226,10 @@ pub mod lang {
     pub const PYTHON: &str = "python";
     pub const TYPESCRIPT: &str = "typescript";
     pub const JAVASCRIPT: &str = "javascript";
+    // Files with one component each, whose scripts and markup are read as TypeScript.
+    pub const VUE: &str = "vue";
+    pub const SVELTE: &str = "svelte";
+    pub const ASTRO: &str = "astro";
     // Read through a Tree-sitter grammar and a tags query (`argus-index` `generic`).
     pub const BASH: &str = "bash";
     pub const C: &str = "c";
@@ -241,18 +264,56 @@ pub mod lang {
     pub const SOLIDITY: &str = "solidity";
     pub const SWIFT: &str = "swift";
     pub const ZIG: &str = "zig";
+
+    /// Whether a file has the module system of TypeScript in it.
+    pub fn is_script(lang: &str) -> bool {
+        matches!(lang, TYPESCRIPT | JAVASCRIPT) || is_component(lang)
+    }
+
+    /// Whether each file is one component, with a script and markup.
+    pub fn is_component(lang: &str) -> bool {
+        matches!(lang, VUE | SVELTE | ASTRO)
+    }
 }
 
 /// Kinds of [`FactSite`](crate::FactSite).
 pub mod fact {
     /// The symbol handles an HTTP route. key = route, detail = HTTP method (upper case, `ANY` if unknown).
+    /// In `/v1//orders` of NestJS `v1` is a version, which stands in front of the path that a
+    /// module gives to its controllers too.
     pub const API_EXPOSE: &str = "api_expose";
     /// The symbol calls an HTTP endpoint. key = URL or path as written, detail = HTTP method.
+    /// With a target a part of the request stands in another file or in a function: target
+    /// = the request as [`super::request`] writes it, `${API_BASE}/orders` or
+    /// `api.get(/orders)`, and key = what the call alone says of the address, "" for
+    /// nothing. detail is "" when nothing in the file says that `send(/orders)` is a
+    /// request: it is one when `send` is seen to send what it is given.
     pub const API_CALL: &str = "api_call";
+    /// Other files can import a client from this one that sends requests: `export const api
+    /// = axios.create({ baseURL: "/api" })`. On the module symbol; key = its name, `useApi()`
+    /// for a function that gives one, and after commas the other names that it is exported
+    /// by. detail = the address that it puts in front of every other, as
+    /// [`super::request`] writes it, "" for none. target = the client of another file that
+    /// it is made of, as this one imports it, "" when it is made here. Produces no edge.
+    pub const HTTP_CLIENT: &str = "http_client";
+    /// Requests are sent to an address that other files take from this one. target = the
+    /// address as [`super::request`] writes it. On the module symbol for a constant: key =
+    /// its names, with commas between (`API_BASE`, `ROUTES`, whose target is then an
+    /// object). On the symbol of a function that only gives an address: key = `()`, and
+    /// one fact for each thing that it can give. Produces no edge.
+    pub const ADDRESS: &str = "address";
+    /// The function sends a request to an address that it is given: `send(path, init)` with
+    /// `fetch("/api" + path, init)` in it. It has no [`API_CALL`] for that, because the
+    /// request is one of its callers. target = the request as [`super::request`] writes it,
+    /// `/api${0}`, or `send(/v1${0},${1})` when the function hands on what it is given.
+    /// detail = the HTTP method in the same way, `${1.method=GET}`, "" when it is handed on.
+    /// Produces no edge.
+    pub const SENDS: &str = "sends";
     /// The symbol puts the routes another symbol registers or returns under a
     /// prefix (`orders.Register(v1.Group("/orders"))`, `.nest("/orders", orders::router())`).
     /// key = the whole prefix known here ("" for none), target = that symbol as written.
-    /// detail = "", [`GIVEN`] or [`REPLACES`].
+    /// detail = "", [`GIVEN`], [`REPLACES`], [`CONTROLLERS`], [`URL_PATTERNS`] or what
+    /// begins with [`EXCEPT`].
     pub const API_MOUNT: &str = "api_mount";
     /// Detail of an [`API_MOUNT`]: the target is a function that is given a router
     /// (`add_routes(app)`). The prefix is for what it registers on that one, not for
@@ -261,10 +322,39 @@ pub mod fact {
     /// Detail of an [`API_MOUNT`]: the prefix takes the place of the one that the
     /// router has itself (`register_blueprint(books, url_prefix="/v2")`).
     pub const REPLACES: &str = "replaces";
+    /// Detail of an [`API_MOUNT`]: the target is a module of NestJS, and the prefix is
+    /// for its own controllers, wherever else the module is put, and not for the
+    /// modules that it imports (`RouterModule.register([{ path: "admin", module: AdminModule }])`).
+    pub const CONTROLLERS: &str = "controllers";
+    /// The begin of the detail of an [`API_MOUNT`] whose prefix is not for all routes of the
+    /// target. The whole routes that do not get it stand behind, each with its method or `*`
+    /// in front: `except GET /ready * /health`.
+    pub const EXCEPT: &str = "except ";
+    /// The variable with the routes of a file in Django. Detail of an [`API_MOUNT`] whose
+    /// target can be a file: then the prefix is for the routes in this variable of it. A
+    /// file that is named by its path has it in the target: `orders.urls:urlpatterns`.
+    pub const URL_PATTERNS: &str = "urlpatterns";
+    /// Detail of an [`API_EXPOSE`] in Django. The view in target says itself which methods
+    /// it answers: a function by its decorators ([`API_ANSWERS`]), a class by its methods.
+    pub const OF_VIEW: &str = "of_view";
+    /// The same for a view set of the REST framework (`router.register("books", BookViewSet)`),
+    /// which answers behind this route too: `GET /books/{pk}`.
+    pub const OF_VIEW_SET: &str = "of_view_set";
+    /// The same for one method that a view set is told to answer: this, the HTTP method and
+    /// the function of the class (`of_action:GET list` of `as_view({"get": "list"})`).
+    pub const OF_ACTION: &str = "of_action:";
+    /// The function or class is a view of Django and answers this HTTP method (detail) and
+    /// others that are said the same way, but no more: `@require_POST`, `http_method_names =
+    /// ["get"]`. key = the path behind the route that another file gives to it or to its
+    /// class: `/`, and `/{pk}/close` for an `@action(detail=True)` of a view set.
+    pub const API_ANSWERS: &str = "api_answers";
     /// The router on which the symbol registers what other facts of the same
     /// lines say, where the file leaves a doubt. key = the variable that holds it,
-    /// `create()` for one that this function makes, `add_routes(app)` for one that
-    /// it is given as a parameter, `Books().router` for one that a class holds.
+    /// with a comma before each other name that the file exports it under
+    /// (`router,default`), `create()` for one that this function makes,
+    /// `add_routes(app)` for one that it is given as a parameter, `Books().router` for
+    /// one that a class holds, `BooksModule().controllers` for what a module of NestJS
+    /// puts its own controllers into.
     /// `literal` is false when the router serves nothing until somebody puts it into
     /// an application: the route is a guess then as long as nobody is seen to.
     /// detail = the key of the fact that is meant, when the router is put into
@@ -323,27 +413,102 @@ pub mod fact {
     /// field and of the table between. A write is one of the table that the last
     /// field is kept in: the one between, or the one that has the key.
     pub const BY_FIELDS: &str = "by_fields:";
+    /// detail of a [`DB_READ`] or [`DB_WRITE`] through an imported object, target, where only
+    /// the call is written like one of Drizzle (`db.insert(orders).values(...)`): the file
+    /// does not import it. It is one when `orders` surely is a table of the file that it is
+    /// imported from.
+    pub const BY_SHAPE: &str = "by_shape";
+    /// detail of a [`DB_READ`] or [`DB_WRITE`] through a client that has a property for
+    /// each model of a schema (`db.orderItem.create(...)` for `model OrderItem` of Prisma):
+    /// key = the property. `literal` is true when the file shows that it is such a client.
+    /// Otherwise target = the name under which the file imports it or its class, when it
+    /// does (`db`, `PrismaService`): what that file says of it is a [`MODEL_CLIENT`].
+    pub const BY_CLIENT: &str = "by_client";
+    /// Other files can import such a client from this one, its class or type, or a
+    /// function that gives one: `export const db = new PrismaClient()`, `class PrismaService
+    /// extends PrismaClient`. On the module symbol; key = its name, `connect()` for a
+    /// function, and after commas the other names that it is exported by. target = the
+    /// client of another file that it is made of, as this one imports it (`prisma` for
+    /// `prisma.$extends(...)`), "" when it is made here. Produces no edge.
+    pub const MODEL_CLIENT: &str = "model_client";
     /// The class is an ORM model of a table. key = table name. Used to turn
     /// `session.query(Task)` into a table edge.
     pub const TABLE_MODEL: &str = "table_model";
     /// The symbol publishes to a queue, exchange or topic. key = name, detail = kind (`queue`, `exchange`, `topic`).
+    /// Through an object of another file (`mailQueue.add(...)`) key = "" and target = the
+    /// object as this file imports it: it is a message when that file says which queue it
+    /// is ([`QUEUE_OBJECT`]).
     pub const QUEUE_PUBLISH: &str = "queue_publish";
+    /// Other files can import an object from this one that stands for a queue:
+    /// `export const mailQueue = new Queue("mail")` of BullMQ. On the module symbol; key = its
+    /// name, and after commas the other names that it is exported by. detail = the queue,
+    /// `literal` as for any other name of one. Produces no edge.
+    pub const QUEUE_OBJECT: &str = "queue_object";
     /// The symbol consumes from a queue or topic. key = name, detail = kind.
     pub const QUEUE_CONSUME: &str = "queue_consume";
+    /// The function is a task that a worker runs, in Python. key = the decorator as
+    /// written (`shared_task`, `app.task`), or the name that it is given.
+    pub const TASK: &str = "task";
+    /// Detail of a [`TASK`] that is sent by a name of its own (`name="orders.close"`) and
+    /// not by its path (`shop.tasks.close`).
+    pub const HAS_NAME: &str = "has_name";
+    /// The function is a fixture of pytest: it makes something for each test that asks for it
+    /// by name. key = that name, target = the function in it that it hands out (`make` of
+    /// `def make_order(): def make(id): ...; return make`), or "", detail = [`AUTOUSE`] when
+    /// it runs without being asked for. Produces no edge.
+    pub const FIXTURE: &str = "fixture";
+    /// Detail of a [`FIXTURE`] that runs for every test of the class, the file or the folder
+    /// that it stands for.
+    pub const AUTOUSE: &str = "autouse";
+    /// A test asks for a fixture, or a fixture for another one: `def test_close(order)`,
+    /// `@pytest.mark.usefixtures("order")`. key = the name. pytest calls the function for it,
+    /// so the edge is a call. Nothing says here whether it is one of a library (`tmp_path`).
+    pub const ASKS_FIXTURE: &str = "asks_fixture";
     /// The class extends a base. key = base name as written (`Base`, `models.Base`).
     pub const INHERITS: &str = "inherits";
-    /// The class implements an interface. key = interface name as written.
+    /// The class implements an interface. key = interface name as written. In TypeScript also a
+    /// constant with an object that is written for one (`const stripe: Provider = { charge() {} }`).
     pub const IMPLEMENTS: &str = "implements";
     /// The symbol mentions another symbol without calling it (callback, decorator
-    /// argument, type annotation). key = name as written.
+    /// argument, type annotation). key = name as written, detail = "" or [`AS_TYPE`].
     pub const REFERENCE: &str = "reference";
+    /// Detail of a [`REFERENCE`] to a name that stands where a type is written: that of
+    /// a parameter, a result, a field, a variable, or one inside of another type. The
+    /// resolver takes the type that the file says it is, and none that only has the
+    /// name: `Node`, `Request` and `Event` are of libraries too.
+    pub const AS_TYPE: &str = "type";
+    /// The detail of a [`REFERENCE`] to a value that is read: `role === Role.Admin`,
+    /// `{ ...defaults }`. The file says what it is: it defines the name or imports it.
+    pub const AS_VALUE: &str = "value";
+    /// The detail of a [`REFERENCE`] to the function that a variable holds which is handed
+    /// on: `onClick={clear}` with `const { clear } = useCart()`. key = where the function
+    /// stands, as [`TYPED`] says it for a variable that is called.
+    pub const AS_HELD: &str = "held";
+    /// The detail of a [`REFERENCE`] to what another file exports, where the code has no
+    /// name of its own for it: the component of `import("./Checkout.vue")`. key = its name
+    /// there (`default`, `actions.create`), target = the file as an import names it.
+    pub const AS_EXPORT: &str = "export";
     /// The symbol is its file's default export (TypeScript and JavaScript).
-    /// key = symbol name. Used to resolve `import x from "./file"`.
+    /// key = symbol name. Used to resolve `import x from "./file"`. detail = [`WHOLE`] or "".
     pub const DEFAULT_EXPORT: &str = "default_export";
+    /// The detail of a [`DEFAULT_EXPORT`] that is all that the file hands out, so that the
+    /// module itself is that symbol: `module.exports = open` for `const open = require("./open")`.
+    pub const WHOLE: &str = "whole";
     /// A comment that says why (`NOTE:`, `WHY:`, `HACK:`, `IMPORTANT:`, `TODO:`,
     /// `FIXME:`) inside the symbol. key = the comment text, at most 200 chars.
     /// Produces no edge; it is indexed for search and shown in evidence packs.
     pub const RATIONALE: &str = "rationale";
+    /// What the text of the file says about what the file is for, when its path does
+    /// not say it. key = `generated` or `minified`. The fact belongs to the module.
+    /// Produces no edge; it orders what is shown.
+    pub const ROLE: &str = "role";
+    /// The names inside a type that are no symbols: the fields of a class, a struct or an
+    /// interface, the members of an enum. The fact belongs to the type. key = the names
+    /// in the order of the file, detail = the line of each, both with a space between.
+    /// target = in TypeScript those whose written type is a number, a text, a list or the
+    /// like, so that nobody can call them.
+    /// Produces no edge; a name that no symbol has leads to the type with it.
+    pub const MEMBERS: &str = "members";
     /// What a bare name means on one line of the symbol, where that is not simply
     /// the one function or class of the file called like it. key = the name,
     /// detail = one of [`super::bound`], or the id of the symbol that is meant.
@@ -357,14 +522,37 @@ pub mod fact {
     /// class and need no fact). detail = the type as written, without type
     /// arguments, pointers, `?` and `&` (`OwnerRepository`, `common.Config`), or
     /// `name()` for what that function or method returns (`let s = Store::open(p)?`
-    /// gives `Store::open()`). Noted only when every assignment in reach at that
+    /// gives `Store::open()`), or `{api}` for the object literal that the constant
+    /// `api` of the file holds, or `((Shop) _).store` for a field of a type that `target`
+    /// says where to find. Noted only when every assignment in reach at that
     /// line says the same type; nothing at all when one does not.
+    ///
+    /// A hook is noted with the part that it is asked for, which only a store gives
+    /// ([`STORE`]): `useCart(.items)` for `useCart((s) => s.items)`, and `useCart(_)` when
+    /// that is not plain.
+    ///
+    /// For a variable that is called itself, key = `add()` and detail = where the
+    /// function stands that it holds: `useCart().add` with `const { add } = useCart()`,
+    /// `useCart(.add)` for the part of a store, or `=useCart.add` for a function of this
+    /// file. In a store, `get()` has `useCart.getState`:
+    /// `create((set, get) => ({ reset: () => get().clear() }))`.
+    ///
+    /// `@order()` is what the fixture `order` gives a test that asks for it ([`FIXTURE`]), and
+    /// `@make_order().__call__()` what the function gives that a fixture hands out.
     /// Produces no edge; the resolver follows it to the member that is called.
     pub const TYPED: &str = "typed";
     /// The class, struct or interface has a field of this type. key = field name,
     /// detail = its type, written as for [`TYPED`]. Produces no edge.
+    ///
+    /// Of a module it is what other files can import and is no symbol: `client` of
+    /// `export const client = new ApiClient()`, `default`, or `api.orders` for what
+    /// stands in an object literal. detail is then a type, or `{api}Api` for the object
+    /// literal at the place `api` and the type written for it, or `=load` for what the
+    /// name `load` of that file means. The object that a function hands back has the
+    /// place `useCart()`: key = `useCart().add`, detail = `=useCart.add`.
     pub const FIELD: &str = "field";
-    /// The function or method returns this type. key = the type, written as for
+    /// The function or method returns this type, or what all its `return`s give in
+    /// Python, TypeScript and JavaScript. key = the type, written as for
     /// [`TYPED`], without the wrapper the caller takes off at once (`Result`,
     /// `Option`, `Task`, `Promise`, an `error` beside it), which detail names.
     /// Not noted for types no symbol of a repository can have (numbers, text,
@@ -373,9 +561,157 @@ pub mod fact {
     /// The function or method is written more than once under its qualified name:
     /// overloads, the `from` of several `impl From<_>`, code for two systems. The
     /// graph keeps one symbol for them, with the lines of the first. key = how
-    /// many times. Produces no edge; the resolver does not say that a call surely
-    /// runs those lines.
+    /// many times, detail = the lines of the others (`24-40 45-50`), in a file with
+    /// many of them those of the first. Produces no edge; the resolver does not say
+    /// that a call surely runs the lines of the symbol.
     pub const DEFINITIONS: &str = "definitions";
+    /// What a name at the top of a Python, TypeScript or JavaScript file stands for, where
+    /// no symbol and no import of the file says it, or not all of it. Another file can take
+    /// the name from there (`from shop import checkout`). On the module symbol; key = the
+    /// name, detail = one of [`super::at_top`]. Produces no edge; the resolver follows the
+    /// names with it.
+    pub const AT_TOP: &str = "at_top";
+    /// The constant holds what a library keeps for a whole app: a store of zustand or
+    /// Pinia, a slice or an api of Redux Toolkit, a router of tRPC. key = the library, one
+    /// of [`super::store`]. The functions in it are symbols under the name of the constant
+    /// (`useCart.addItem`). Produces no edge; the resolver finds none of them by its name
+    /// alone, and knows what `useCart.getState()` and `useCart((s) => s.addItem)` give.
+    /// Or the function is the component that its file is ([`super::store::COMPONENT`]):
+    /// what stands in it is not found by its name alone either.
+    pub const STORE: &str = "store";
+    /// An app of Vue gives a component a name that all its templates know:
+    /// `app.component("BaseButton", BaseButton)`. key = the name with capitals
+    /// (`BaseButton` for `base-button`), target = the component as the file calls it, or
+    /// with the detail [`AS_EXPORT`] the file that it is loaded from. Produces no edge; the
+    /// resolver asks it for a tag that no import explains.
+    pub const COMPONENT: &str = "component";
+    /// The functions of a file that the code of no other file, or in Rust of no other module,
+    /// can call by their names. On the module symbol; key = why, one of [`super::kept`],
+    /// target = their qualified names without that of the file, one on a line. Produces no
+    /// edge; the resolver takes none of them for a call of which it knows only the name.
+    pub const KEPT: &str = "kept";
+    /// The crates that a `Cargo.toml` names in its lists of dependencies, those of a
+    /// workspace too. On its module symbol; target = their names, one on a line, and
+    /// `core = shop-core` for a crate that has another name there. Produces no edge.
+    pub const CRATES: &str = "crates";
+    /// How code names the files of this repository in an import, as the settings in
+    /// a folder say it (`tsconfig.json`, `jsconfig.json`, `package.json`,
+    /// `pnpm-workspace.yaml`). key = one of [`super::modules`], detail = what is
+    /// written in the import, target = the places it stands for, as they are written
+    /// there, one on a line and in the order in which they are tried. Produces no
+    /// edge; the resolver finds the file of an import with it.
+    pub const MODULES: &str = "modules";
+}
+
+/// Why no other code can call a function by its name (see [`fact::KEPT`]).
+pub mod kept {
+    /// It stands in another function, or in a module of TypeScript or JavaScript that does not
+    /// export it, and the file hands it out under its name to nobody (`on_save=on_save`,
+    /// `{ onSave }`).
+    pub const INSIDE: &str = "inside";
+    /// The same, but the function around it returns it. Who calls that can call it like this,
+    /// with nothing in front: `const load = makeLoad()`.
+    pub const RETURNED: &str = "returned";
+    /// A method of Rust without `pub` that is of no trait: for its module and those in it.
+    pub const PRIVATE: &str = "private";
+}
+
+/// What a name at the top of a file is (see [`fact::AT_TOP`]): `HANDED_OUT` in TypeScript and
+/// JavaScript, the others in Python.
+pub mod at_top {
+    /// The name is the one for other files: target = that of the file itself,
+    /// `BaseButton` of `export { BaseButton as Button }` and of `export const Button =
+    /// BaseButton`. In the file it can be the name of something else.
+    pub const HANDED_OUT: &str = "handed_out";
+    /// Another name of something that the file defines or imports: target = that one as
+    /// it is written, `Provider` of `Config = Provider`, `tasks.run` of `run = tasks.run`.
+    pub const ALSO: &str = "also";
+    /// A variable. Told where it hides something else: in the `__init__.py` of a package
+    /// a module of that name, elsewhere what a function of the file imports.
+    pub const VALUE: &str = "value";
+    /// Nothing yet: only a function of an `__init__.py` imports it, for itself.
+    pub const INSIDE: &str = "inside";
+    /// Bound in more than one way, one of them an import or a definition
+    /// (`except ImportError: def load()`).
+    pub const SEVERAL: &str = "several";
+}
+
+/// The libraries whose stores are read (see [`fact::STORE`]).
+pub mod store {
+    pub const ZUSTAND: &str = "zustand";
+    pub const PINIA: &str = "pinia";
+    /// Redux Toolkit: `createSlice` and `createApi`.
+    pub const REDUX: &str = "redux";
+    pub const TRPC: &str = "trpc";
+    /// No library: a file of Vue, Svelte or Astro, whose functions are there for its markup.
+    pub const COMPONENT: &str = "component";
+
+    /// Whether a function is a hook, which React asks to be named so: `useCart`.
+    pub fn is_hook(name: &str) -> bool {
+        name.strip_prefix("use")
+            .is_some_and(|rest| rest.starts_with(char::is_uppercase))
+    }
+}
+
+/// A property of Python and a getter are methods in the graph, but they are read like a
+/// field: `cart.total`. No link leads from who reads one, and the signature says that it is
+/// one: `@property def total(self) -> int`, `get total(): number`.
+pub mod property {
+    const MARKS: [&str; 2] = ["@property ", "@cached_property "];
+
+    /// What stands in front of the signature of what this decorator is on:
+    /// `property`, `functools.cached_property`.
+    pub fn mark(decorator: &str) -> Option<&'static str> {
+        let name = decorator.rsplit('.').next().unwrap_or(decorator).trim();
+        MARKS.into_iter().find(|mark| mark[1..].trim_end() == name)
+    }
+
+    pub fn without_mark(signature: &str) -> &str {
+        MARKS
+            .iter()
+            .find_map(|mark| signature.strip_prefix(mark))
+            .unwrap_or(signature)
+    }
+
+    /// Whether the signature of a method is that of a property.
+    pub fn is_one(signature: &str) -> bool {
+        // `get total()`, but not `async get(id)`
+        let before = signature.split('(').next().unwrap_or(signature);
+        let words: Vec<&str> = before.split_whitespace().collect();
+        let is_getter = words.split_last().is_some_and(|(_, others)| others.contains(&"get"));
+        is_getter || without_mark(signature) != signature
+    }
+}
+
+/// What a settings file says about the names of modules (see [`fact::MODULES`]).
+pub mod modules {
+    /// One of the `paths` of a `tsconfig.json`: detail = `@/*`, target = `./src/*`.
+    pub const PATH: &str = "path";
+    /// Its `baseUrl`: target = the folder that names without a dot start from.
+    pub const BASE: &str = "base";
+    /// Its `extends`: target = the files whose settings hold where it has none.
+    pub const EXTENDS: &str = "extends";
+    /// Its `references`: target = the projects that it is made of.
+    pub const PARTS: &str = "parts";
+    /// Its `rootDir` (detail, "" when it is not written) and `outDir` (target): what
+    /// stands in the first is compiled into the second.
+    pub const BUILT: &str = "built";
+    /// The `name` of a `package.json`: target = the name.
+    pub const PACKAGE: &str = "package";
+    /// What its `exports` offer: detail = `.`, `./button` or `./*`, target = the
+    /// files. Nothing else of the package can be imported then.
+    pub const EXPORT: &str = "export";
+    /// What `main`, `module`, `types` and `source` name, where it has no `exports`.
+    pub const MAIN: &str = "main";
+    /// One of its `imports`, for its own files: detail = `#lib/*`, target = the files.
+    pub const OWN: &str = "own";
+    /// The packages it depends on: target = their names.
+    pub const USES: &str = "uses";
+    /// One of them that stands in this repository: detail = its name, target = its
+    /// folder (`file:../ui`), "" when the workspace knows it (`workspace:*`).
+    pub const LINKED: &str = "linked";
+    /// The folders of the packages of the workspace: target = `packages/*`.
+    pub const WORKSPACE: &str = "workspace";
 }
 
 /// The folders that make routes (see [`fact::API_BY_FOLDER`]).
@@ -416,13 +752,35 @@ pub mod described {
     /// orders")`, which can be English. A guess when the table is described, and
     /// nothing otherwise.
     pub const COUNTS: &str = "counts_if_described";
+    /// The same as [`super::fact::BY_CLIENT`], but the client is only called like a database
+    /// (`db.friends.count()`, which can be Dexie's). A guess when a schema has the model,
+    /// and nothing otherwise, unless the file that it is imported from says more.
+    pub const BY_CLIENT: &str = "by_client_if_described";
+    /// The same as [`super::fact::BY_CLIENT`], but nothing in the file says that it is a client
+    /// of a database (`shop.order.create(...)`, which can be anything): it is one when the
+    /// file that it is imported from says so ([`super::fact::MODEL_CLIENT`]).
+    pub const IF_CLIENT: &str = "by_client_if_made";
 }
 
 /// What a name can mean besides one symbol of its file (see [`fact::BOUND`]).
 pub mod bound {
     /// A parameter, a variable or a closure. What it holds is not written there.
     pub const VALUE: &str = "value";
-    /// What an import binds, though the file has a symbol of that name too.
+    /// The target of the fact when the markup of a component gives the value its name:
+    /// `order` of `v-for="order in orders"`, of a slot or of `{#each orders as order}`.
+    /// No function that is called so is meant then.
+    pub const IN_MARKUP: &str = "markup";
+    /// The target of the fact for `resolve` and `reject` in `new Promise((resolve, reject) =>
+    /// ...)`: both are functions of the language, whatever they are called there.
+    pub const OF_PROMISE: &str = "promise";
+    /// What an import binds, though the file has a symbol of that name too. In Rust, what
+    /// a `use` in the function itself binds, of which a call names the first part: `store`
+    /// of `store::open()` with target = `crate::store`. The target `crate::store::*` says
+    /// that the name is from there, or from the module around the function when that has
+    /// none, and none that it is not told: of two `use` that `#[cfg]` chooses between, or
+    /// below a `use Shape::*` of an enum. In Python, where a file imports the name in more
+    /// than one way, the target is the import that the scope has, as it is written (`from
+    /// shop.things import load`), or each of them on a line.
     pub const IMPORT: &str = "import";
     /// Bound in more than one way (an import with a fallback in `except
     /// ImportError`): which one is in effect is not written.
@@ -430,6 +788,11 @@ pub mod bound {
     /// Nothing of the file: a symbol of that name is nested where this place
     /// does not reach, or is a member of an object.
     pub const NONE: &str = "none";
+    /// The key of the one fact in which a module of TypeScript or JavaScript lists its
+    /// globals: target = the names that it uses and neither declares nor imports, one on
+    /// a line, and detail = [`NONE`]. A plain script has no such fact, because another
+    /// script can declare what it uses.
+    pub const GLOBALS: &str = "*";
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +819,10 @@ pub struct SymbolRec {
     pub kind: String,
     pub signature: String,
     pub doc: String,
+    /// More words the symbol is searched by and that are never shown: what its
+    /// comment says besides `doc`. Kept in no column of their own, so a symbol
+    /// that was read from the graph has none.
+    pub prose: String,
     /// Source text of the definition, capped by the indexer. Empty for modules.
     pub body: String,
     pub file_path: String,
@@ -474,8 +841,22 @@ pub struct CallSite {
     /// Called name: `foo` in `foo()`, `bar` in `x.bar()`.
     pub name: String,
     /// "" for a bare call, "self" for `self`/`cls`/`this`, otherwise the receiver text.
+    /// The module of Rust in front of a call keeps its sign when it is one name, `store::`
+    /// of `store::open()`: a variable can be called so too. A path that starts with the
+    /// sign (`::shop_core::total`) keeps that.
     pub receiver: String,
     pub line: i64,
+}
+
+impl CallSite {
+    /// The call as the source has it, without what is in the brackets.
+    pub fn written(&self) -> String {
+        let sign = match self.receiver.as_str() {
+            receiver if receiver.is_empty() || receiver.ends_with("::") => "",
+            _ => ".",
+        };
+        format!("{}{sign}{}", self.receiver, self.name)
+    }
 }
 
 /// An import statement as written in the source, before resolution.
@@ -488,11 +869,14 @@ pub struct CallSite {
 /// default import and `*` for a namespace import or `require`.
 ///
 /// Java, Kotlin and C# load no file with an import, it only says what a name of a
-/// type means. `module` is the package or the namespace, `name` what is taken from
-/// it (`Owner` of `import shop.model.Owner;`), and `*` for all of it
-/// (`import shop.model.*;`, `using Shop.Models;`). The alias is `*` then, and
-/// `global` for a `global using`. The package a file of Java or Kotlin is in has
-/// neither name nor alias.
+/// type or a function means. `module` is the package, the namespace or the class,
+/// `name` what is taken from it (`Owner` of `import shop.model.Owner;`), and `*` for
+/// all of it (`import shop.model.*;`, `using Shop.Models;`). The alias is `*` then,
+/// `static` for what a class has (`import static shop.Money.*;`, `using static
+/// Shop.Money;`), `namespace` for a `using` that stands in a namespace, and `global` or
+/// `global static` for a `global using`. The alias of `global using Sold =
+/// Shop.Models.Order;` is `global using Sold`. The package a file of Java or Kotlin is in
+/// has neither name nor alias.
 ///
 /// Go loads no file with an import either: it names a package, which is a folder of
 /// the repository or something elsewhere. `module` is the path of the package and
@@ -504,6 +888,16 @@ pub struct CallSite {
 /// them, and only where no `go.mod` covers the file is it guessed from the imports
 /// alone. That folder is where a call through the package and a type named after
 /// it (`store.Store`) are looked up.
+///
+/// Rust: a `use` that stands in no function loads no file either. It gives a module a
+/// name for something. `module` is the path in front (`crate::store` of `use
+/// crate::store::open;`), `name` the last name, or `*` for all of it, and `alias` the
+/// name it has there, with the modules with braces in front that it stands in
+/// (`tests::open`) and, before a space, who else can take it from there: `pub open` or
+/// `pub(crate) open` of a `pub use`. A site without a name says which file a module
+/// is: `module` = `store_tests.rs` and `alias` = `tests` of `#[path =
+/// "store_tests.rs"] mod tests;`. Types that no other module can see and those of a
+/// library are left out.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImportSite {
     pub id: String,
@@ -785,12 +1179,13 @@ pub struct Hit {
 // Resolver input and output
 // ---------------------------------------------------------------------------
 
-/// Everything the resolver needs, loaded from the store. Symbol bodies may be
-/// empty here; the resolver does not read them.
+/// Everything the resolver needs, loaded from the store. What it does not read may
+/// be empty here: docs, nearly all bodies, the hashes of the files.
 #[derive(Debug, Clone, Default)]
 pub struct ResolveInput {
     pub files: Vec<FileRec>,
     pub symbols: Vec<SymbolRec>,
+    /// Empty when they are read one by one (`argus_resolve::resolve_with`).
     pub calls: Vec<CallSite>,
     pub imports: Vec<ImportSite>,
     pub facts: Vec<FactSite>,
@@ -1019,7 +1414,8 @@ pub struct SymbolMetrics {
     pub rank: f64,
     /// Community id, 0 = the largest; -1 = none.
     pub community: i64,
-    /// Number of distinct neighbours over non-CONTAINS edges between symbols.
+    /// Number of distinct neighbours over non-CONTAINS edges between symbols. What the
+    /// symbol only names is none: a constant that it reads, the class of a parameter.
     pub degree: i64,
 }
 
@@ -1174,6 +1570,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_property_is_known_by_its_signature() {
+        assert_eq!(property::mark("functools.cached_property"), Some("@cached_property "));
+        assert_eq!(property::mark("total.setter"), None);
+        for one in [
+            "@property def total(self) -> int",
+            "get total(): number",
+            "public static get total()",
+            "int get total",
+        ] {
+            assert!(property::is_one(one), "{one}");
+        }
+        for other in [
+            "def get(self, id)",
+            "async get(id: string)",
+            "public Order get(String id)",
+            "",
+        ] {
+            assert!(!property::is_one(other), "{other}");
+        }
+        assert_eq!(property::without_mark("@property def total(self)"), "def total(self)");
+    }
+
+    #[test]
+    fn a_call_is_told_as_it_is_written() {
+        for (receiver, want) in [("", "open"), ("store", "store.open"), ("store::", "store::open")] {
+            let site = CallSite {
+                name: "open".to_string(),
+                receiver: receiver.to_string(),
+                ..CallSite::default()
+            };
+            assert_eq!(site.written(), want);
+        }
+    }
+
+    #[test]
     fn ids_are_stable_and_distinct() {
         assert_eq!(stable_id(&["a", "b"]), stable_id(&["a", "b"]));
         assert_ne!(stable_id(&["a", "b"]), stable_id(&["ab", ""]));
@@ -1198,9 +1629,19 @@ mod tests {
         ] {
             assert_eq!(normalize_route(r), "/orders/{}", "{r}");
         }
-        for r in ["/files/[...path]", "/files/[[...path]]", "/files/{...}"] {
+        for r in [
+            "/files/[...path]",
+            "/files/[[...path]]",
+            "/files/{...}",
+            "/files/*",
+            "/files/*path",
+            "/files/{*path}",
+            "/files/{**path}",
+            "/files/{path...}",
+        ] {
             assert_eq!(normalize_route(r), "/files/{...}", "{r}");
         }
+        assert_eq!(normalize_route("/files/*.txt"), "/files/*.txt");
         assert_eq!(normalize_route("http://orders-api/orders"), "/orders");
         assert_eq!(normalize_route("https://host"), "/");
         assert_eq!(normalize_route(""), "/");

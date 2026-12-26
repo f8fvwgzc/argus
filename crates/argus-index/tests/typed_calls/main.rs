@@ -1,18 +1,35 @@
 //! Calls on a value whose type is written, from the source to the edge: several
 //! classes have the method, and the one that is meant is told by its type.
 
+mod components;
 mod csharp;
+mod fixtures;
+mod given_back;
 mod go;
+mod handed_back;
+mod imported_functions;
 mod jvm;
+mod kept;
+mod objects;
+mod outside;
 mod python;
+mod python_imports;
 mod rust;
+mod rust_paths;
 mod script;
+mod stores;
 mod what_runs;
+mod written_types;
 
 use argus_core::{kind, EdgeType, ResolveInput, SymbolRec};
 
 /// What the calls of one function lead to: `static Order.ship`, sorted.
 fn calls(files: &[(&str, &str)], caller: &str) -> Vec<String> {
+    links(files, caller, EdgeType::Calls)
+}
+
+/// The same for another kind of link.
+fn links(files: &[(&str, &str)], caller: &str, kind: EdgeType) -> Vec<String> {
     let mut input = ResolveInput::default();
     for (path, text) in files {
         let parsed = argus_index::parse_file(path, "shop", text.as_bytes(), "h").unwrap();
@@ -30,7 +47,7 @@ fn calls(files: &[(&str, &str)], caller: &str) -> Vec<String> {
         name[from..].to_string()
     };
     let res = argus_resolve::resolve(&input);
-    let edges = res.edges.iter().filter(|e| e.edge_type == EdgeType::Calls);
+    let edges = res.edges.iter().filter(|e| e.edge_type == kind);
     let mut found: Vec<String> = edges
         .filter(|e| last_names(&e.from) == caller)
         .map(|e| format!("{} {}", e.method, last_names(&e.to)))

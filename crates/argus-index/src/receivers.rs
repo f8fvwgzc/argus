@@ -170,6 +170,16 @@ impl<'a> Source<'a> {
     }
 }
 
+/// Whether every file of C# or Go has a type of that name, as long as it says nothing
+/// else of it: `string`, `List`, `Task`.
+pub(crate) fn is_of_language(lang: &str, name: &str) -> bool {
+    match lang {
+        lang::CSHARP => csharp::is_of_language(name),
+        lang::GO => go::is_of_language(name),
+        _ => false,
+    }
+}
+
 fn is_too_long(written: Node) -> bool {
     written.byte_range().len() > LONGEST_TYPE
 }

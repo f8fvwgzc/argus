@@ -264,8 +264,9 @@ pub(crate) fn cypher_statements(cypher: &str, lines: (i64, i64)) -> Vec<Statemen
     let text: Vec<&str> = cypher.lines().collect();
     let found = crate::cypher::cypher_schema(cypher).into_iter();
     let about_schema = found.filter(|(_, line)| is_about_schema(text.get(*line).copied().unwrap_or("")));
-    let statements = about_schema.map(|(op, line)| {
+    let statements = about_schema.map(|(mut op, line)| {
         let line = lines.0 + line as i64;
+        ddl::for_each_line(&mut op, |own| *own += lines.0);
         Statement {
             op,
             lines: (line, line),
@@ -402,7 +403,7 @@ impl Holes<'_> {
     /// A name; false when nothing of it is known.
     fn name(&mut self, name: &mut String) -> bool {
         self.text(name);
-        !is_only_hole(name)
+        !is_only_holes(name)
     }
 
     /// A table name. `{schema}.orders` and `{schema}orders` name `orders`.
@@ -411,7 +412,7 @@ impl Holes<'_> {
             return false;
         }
         *name = without_unknown_schema(name);
-        !is_only_hole(name)
+        !is_only_holes(name)
     }
 
     /// False when the name of the column is not known.
@@ -491,8 +492,17 @@ pub(crate) fn with_characters(text: String) -> String {
     out
 }
 
-fn is_only_hole(name: &str) -> bool {
-    name.is_empty() || (name.starts_with("${") && name.find('}') == Some(name.len() - 1))
+/// Whether a name has nothing that is written: `${table}`, `${schema}.${table}`.
+fn is_only_holes(name: &str) -> bool {
+    let is_written = |text: &str| text.contains(char::is_alphanumeric);
+    let mut rest = name;
+    while let Some((before, hole)) = rest.split_once("${") {
+        if is_written(before) {
+            return false;
+        }
+        rest = hole.split_once('}').map_or("", |(_, behind)| behind);
+    }
+    !is_written(rest)
 }
 
 #[cfg(test)]
@@ -561,9 +571,20 @@ mod tests {
             settled(drop_table("orders_argus_hole_0_"), &["year"]).op,
             drop_table("orders_${year}")
         );
-        let unknown = settled(drop_table("argus_hole_0_"), &["table"]);
-        assert!(matches!(unknown.op, SchemaOp::Unread { ref table, .. } if table.is_empty()));
-        assert!(!unknown.certain);
+        assert_eq!(
+            settled(drop_table("argus_hole_0_.argus_hole_1__2024"), &["schema", "table"]).op,
+            drop_table("${schema}.${table}_2024")
+        );
+        for name in [
+            "argus_hole_0_",
+            "argus_hole_0_.argus_hole_1_",
+            "argus_hole_0_argus_hole_1_",
+            "\"argus_hole_0_\"",
+        ] {
+            let unknown = settled(drop_table(name), &["schema", "spec.table"]);
+            let is_unread = matches!(unknown.op, SchemaOp::Unread { ref table, .. } if table.is_empty());
+            assert!(is_unread && !unknown.certain, "{name}: {unknown:?}");
+        }
     }
 
     #[test]

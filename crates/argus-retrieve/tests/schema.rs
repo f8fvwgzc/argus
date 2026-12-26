@@ -249,10 +249,10 @@ Written by
 
 #[test]
 fn a_table_only_the_code_names_is_told_as_that() {
-    let shop = shop();
-    let found = shop.find("Letters");
+    let mut shop = shop();
+    shop.fresh = false;
     assert_eq!(
-        render_found(&found, false),
+        render_found(&shop.find("Letters"), &shop),
         "\
 letters: only the code names this table, no file that was read describes it
 
@@ -265,6 +265,10 @@ Written by
 Files have changed since they were read.
 "
     );
+    shop.another_version = true;
+    let text = render_found(&shop.find("Letters"), &shop);
+    let last = "\nAnother version of Argus read these files, so what this one finds can be missing.\n";
+    assert!(text.ends_with(last), "{text}");
 }
 
 /// A name that is no table, and what the files say about it: nobody may be told
@@ -704,6 +708,32 @@ fn text_of_a_file_stays_in_its_line() {
 }
 
 #[test]
+fn a_table_that_only_tests_are_known_to_write_says_where_more_lines_are_found() {
+    let told = |uses: Vec<Use>| {
+        let mut known = shop();
+        known.uses = uses;
+        let text = render_table(&known.find("customers")[0]);
+        text.lines().find(|l| l.starts_with("Only tests")).map(str::to_string)
+    };
+    let by = |writes: bool, test: bool| Use {
+        test,
+        ..using("customers", "migrations:db", writes, "save", 7)
+    };
+    let line = |verb: &str| {
+        let question = format!("who {verb}s table customers");
+        Some(format!(
+            "Only tests are known to {verb} it. `argus ask \"{question}\"` also gives the lines that name it without a link."
+        ))
+    };
+    assert_eq!(told(vec![by(false, false), by(true, true)]), line("write"));
+    assert_eq!(told(vec![by(false, true), by(true, false)]), line("read"));
+    assert_eq!(told(vec![by(false, true), by(true, true)]), line("use"));
+    // One use in the code is enough, and a side without any use says nothing.
+    assert_eq!(told(vec![by(true, true), by(true, false)]), None);
+    assert_eq!(told(vec![by(false, false)]), None);
+}
+
+#[test]
 fn many_uses_and_changes_end_in_a_count() {
     let mut shop = shop();
     let orders = &mut shop.schema.databases[0].tables[2];
@@ -915,7 +945,7 @@ fn statements_in_code_are_called_that() {
             vec![],
         );
         let of_all = render_tables(&known);
-        let of_one = render_found(&known.find("notes"), true);
+        let of_one = render_found(&known.find("notes"), &known);
         let end = |text: &str, start: &str| {
             let line = text.lines().next().unwrap();
             let line = line.strip_prefix(start).unwrap_or_else(|| panic!("{line}"));
@@ -1134,12 +1164,26 @@ Nothing that was read uses it. A use can be missed: a statement that is put toge
 #[test]
 fn a_label_is_never_found_for_a_table_of_sql() {
     let known = graph_and_vectors();
-    assert!(known.find("user").is_empty() && known.find("User").is_empty() && known.find("users").is_empty());
+    assert!(known.find("user").is_empty() && known.find("users").is_empty());
     assert!(known.find(":user").is_empty());
     assert_eq!(known.closest("users"), ["items"]);
     assert_eq!(known.closest(":Users"), [":User", ":Movie", "[:RATED]"]);
-    // A name written without its `:` is offered the label, but never found.
-    assert_eq!(known.closest("User")[0], ":User");
+    assert_eq!(known.closest("user")[0], ":User");
     assert_eq!(known.closest("rated")[0], "[:RATED]");
     assert!(known.find("rated").is_empty());
+}
+
+#[test]
+fn a_label_is_found_without_its_colon_when_no_table_is_called_so() {
+    let known = graph_and_vectors();
+    let names = |known: &Known, name: &str| -> Vec<String> {
+        known.find(name).iter().map(|about| about.name.to_string()).collect()
+    };
+    assert_eq!(names(&known, "User"), [":User"]);
+    assert_eq!(names(&known, "RATED"), ["[:RATED]"]);
+    let mut with_table = graph_and_vectors();
+    let sql = with_table.schema.databases.iter_mut().find(|d| d.name == "db").unwrap();
+    sql.tables.push(table("User", 9, Vec::new(), Vec::new()));
+    assert_eq!(names(&with_table, "User"), ["User"]);
+    assert_eq!(names(&with_table, ":User"), [":User"]);
 }

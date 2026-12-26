@@ -82,7 +82,8 @@ fn edges_are_stored_by_statements_when_the_bulk_load_cannot_run() {
     // Without one it cannot, and says so, but the same edges are stored.
     let saved = std::env::var_os("TMPDIR");
     std::env::set_var("TMPDIR", dir.path().join("does").join("not").join("exist"));
-    resolved.edges.reverse();
+    let moved = |resolved: &mut Resolved| resolved.edges.iter_mut().for_each(|e| e.start_line += 1);
+    moved(&mut resolved);
     let result = store.replace_edges(&resolved, COMMIT, NOW + 1);
     match saved {
         Some(v) => std::env::set_var("TMPDIR", v),
@@ -94,6 +95,7 @@ fn edges_are_stored_by_statements_when_the_bulk_load_cannot_run() {
     stored(&resolved);
 
     // The next run is back to the bulk load and forgets the old error.
+    moved(&mut resolved);
     store.replace_edges(&resolved, COMMIT, NOW + 2).unwrap();
     assert_eq!(store.last_bulk_load_error(), None);
     stored(&resolved);

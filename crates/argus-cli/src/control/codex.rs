@@ -1414,6 +1414,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_instructions_call_the_tools_by_the_key_they_are_registered_with() {
+        let call = format!("`tools.mcp__{MCP_KEY}__search_code_context(");
+        assert!(argus_mcp::INSTRUCTIONS_FOR_CODEX.contains(&call));
+    }
+
     #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;

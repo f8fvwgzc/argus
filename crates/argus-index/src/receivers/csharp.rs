@@ -93,6 +93,13 @@ const TASKS: &[&str] = &["Task", "ValueTask"];
 /// framework calls handlers.
 const ANSWERS: &[&str] = &["ActionResult", "IActionResult", "IResult", "Results"];
 
+pub(super) fn is_of_language(name: &str) -> bool {
+    name == "CancellationToken"
+        || [VALUES, LISTS, DICTIONARIES, TASKS, ANSWERS]
+            .iter()
+            .any(|names| names.contains(&name))
+}
+
 /// Queries that give one of the things they are asked of, also with `Async` behind.
 const ONE_OF: &[&str] = &[
     "First",

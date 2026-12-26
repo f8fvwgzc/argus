@@ -3,7 +3,8 @@
 
 use argus_core::{confidence, kind, method, unresolved_id, EdgeRec, EdgeStats, EdgeType, NodeLabel, NodeRec, Resolved};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How sure an edge is. Only the bands of `argus_core::confidence` exist, each tied
 /// to its method, so a rule cannot hand out a `static` edge with a guess's confidence.
@@ -150,6 +151,8 @@ fn preference(a: &EdgeRec, b: &EdgeRec) -> Ordering {
 pub(crate) struct Output {
     edges: BTreeMap<(EdgeType, String, String), EdgeRec>,
     nodes: BTreeMap<(NodeLabel, String), NodeRec>,
+    /// Who names which symbol as a type and in no other way.
+    only_as_type: BTreeSet<(String, String)>,
     pub stats: EdgeStats,
 }
 
@@ -161,13 +164,38 @@ impl Output {
         if e.from == e.to && e.edge_type != EdgeType::RefersTo {
             return;
         }
-        let key = (e.edge_type, e.from.clone(), e.to.clone());
-        match self.edges.get(&key) {
-            Some(old) if preference(old, &e) != Ordering::Greater => {}
-            _ => {
-                self.edges.insert(key, e);
+        self.keep((e.edge_type, e.from.clone(), e.to.clone()), e);
+    }
+
+    fn keep(&mut self, key: (EdgeType, String, String), e: EdgeRec) {
+        match self.edges.entry(key) {
+            Entry::Vacant(free) => {
+                free.insert(e);
+            }
+            Entry::Occupied(mut old) => {
+                if preference(old.get(), &e) == Ordering::Greater {
+                    old.insert(e);
+                }
             }
         }
+    }
+
+    /// `from` names `to`. As a type (`function price(order: Order)`) says less than
+    /// as a value: nothing is made of the class or asked of it.
+    pub fn add_reference(&mut self, e: EdgeRec, as_type: bool) {
+        let pair = (e.from.clone(), e.to.clone());
+        let is_known = self.edges.contains_key(&(e.edge_type, e.from.clone(), e.to.clone()));
+        if !as_type {
+            self.only_as_type.remove(&pair);
+        } else if !is_known {
+            self.only_as_type.insert(pair);
+        }
+        self.add_edge(e);
+    }
+
+    /// Whether an edge is there only because a type is written.
+    pub fn is_only_as_type(&self, e: &EdgeRec) -> bool {
+        e.edge_type == EdgeType::References && self.only_as_type.contains(&(e.from.clone(), e.to.clone()))
     }
 
     /// Add a derived node. The first description of an id wins, so callers add
@@ -182,6 +210,26 @@ impl Output {
         let id = unresolved_id(name);
         self.add_node(NodeRec::bare(&id, NodeLabel::Symbol, name, name, kind::UNRESOLVED));
         self.add_edge(edge(from, &id, edge_type, Prov::UNRESOLVED, ev));
+    }
+
+    /// Add what was found in another part of the repository, as if it was found here.
+    pub fn merge(&mut self, other: Output) {
+        for (key, e) in other.edges {
+            if e.edge_type == EdgeType::References {
+                let as_type = other.only_as_type.contains(&(e.from.clone(), e.to.clone()));
+                self.add_reference(e, as_type);
+            } else {
+                self.keep(key, e);
+            }
+        }
+        other.nodes.into_values().for_each(|n| self.add_node(n));
+        let add = |to: &mut BTreeMap<String, usize>, more: BTreeMap<String, usize>| {
+            more.into_iter().for_each(|(what, n)| *to.entry(what).or_insert(0) += n);
+        };
+        add(&mut self.stats.counts, other.stats.counts);
+        add(&mut self.stats.calls_dropped, other.stats.calls_dropped);
+        self.stats.calls_external += other.stats.calls_external;
+        self.stats.imports_external += other.stats.imports_external;
     }
 
     /// The edges kept so far, sorted by type, from and to.
@@ -283,6 +331,81 @@ mod tests {
         assert_eq!(res.edges.len(), 2);
         assert_eq!(res.stats.get(EdgeType::Calls, "static"), 1);
         assert_eq!(res.stats.get(EdgeType::References, "static"), 1);
+    }
+
+    #[test]
+    fn a_type_that_is_also_used_as_a_value_is_no_mere_type_in_either_order() {
+        let named = || {
+            edge(
+                "a",
+                "b",
+                EdgeType::References,
+                Prov::SAME_FILE,
+                Evidence::line("f.py", 2),
+            )
+        };
+        for as_type in [[true, false], [false, true]] {
+            let mut out = Output::default();
+            for as_type in as_type {
+                out.add_reference(named(), as_type);
+            }
+            assert!(!out.is_only_as_type(&named()));
+        }
+        let mut out = Output::default();
+        out.add_reference(named(), true);
+        out.add_reference(named(), true);
+        assert!(out.is_only_as_type(&named()));
+    }
+
+    #[test]
+    fn two_parts_together_are_what_one_would_have_found() {
+        let reference = |line| {
+            edge(
+                "a",
+                "b",
+                EdgeType::References,
+                Prov::SAME_FILE,
+                Evidence::line("f.py", line),
+            )
+        };
+        let part = |calls_of: &[(Prov, i64)], as_type: bool, line: i64| {
+            let mut out = Output::default();
+            calls_of
+                .iter()
+                .for_each(|(prov, line)| out.add_edge(calls(*prov, *line)));
+            out.add_reference(reference(line), as_type);
+            out.add_unresolved_symbol("a", "render", EdgeType::Calls, Evidence::line("f.py", line));
+            out.stats.drop_call("get");
+            out.stats.imports_external += 1;
+            out
+        };
+        let one = || part(&[(Prov::INFERRED_BARE, 1), (Prov::SAME_FILE, 9)], true, 7);
+        let two = || part(&[(Prov::SAME_FILE, 4)], false, 8);
+        for [mut out, other] in [[one(), two()], [two(), one()]] {
+            out.merge(other);
+            assert!(!out.is_only_as_type(&reference(7)));
+            let found = out.finish();
+            assert_eq!(found.nodes.len(), 1);
+            assert_eq!(
+                found.edges,
+                [
+                    calls(Prov::SAME_FILE, 4),
+                    edge(
+                        "a",
+                        "unresolved:render",
+                        EdgeType::Calls,
+                        Prov::UNRESOLVED,
+                        Evidence::line("f.py", 7)
+                    ),
+                    reference(7),
+                ]
+            );
+            assert_eq!((found.stats.calls_external, found.stats.imports_external), (2, 2));
+            assert_eq!(found.stats.calls_dropped["get"], 2);
+        }
+        let mut out = one();
+        out.merge(one());
+        assert!(out.is_only_as_type(&reference(7)));
     }
 
     #[test]

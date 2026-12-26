@@ -155,9 +155,9 @@ def by_label(session, label):
     assert_eq!(
         found,
         [
-            // The constant itself sits at module level, as SQL does.
-            "r :User @graph sure",
-            "r [:FRIEND] @graph sure",
+            // The text of the constant is its own, as with SQL.
+            "r :User @FIND_FRIENDS sure",
+            "r [:FRIEND] @FIND_FRIENDS sure",
             "?r :User @find_friends sure",
             "?r [:FRIEND] @find_friends sure",
             "w :User @add_user sure",
@@ -275,7 +275,7 @@ def page(session, cache):
     return session.run(QUERY)
 "#,
     );
-    assert_eq!(found, ["r :Movie @graph sure", "?r :Movie @page sure"]);
+    assert_eq!(found, ["r :Movie @QUERY sure", "?r :Movie @page sure"]);
     let found = uses("def f(cache, graph):\n    cache.get(\"MATCH (x:Cached) RETURN x\")\n    graph.run(\"MATCH (y:Ran) RETURN y\")\n");
     assert_eq!(found, ["?r :Ran @f sure"]);
     let found = schema(
@@ -341,8 +341,8 @@ def not_run():
     assert_eq!(
         found,
         [
-            "migration :User (email, unique(email)) @setup",
-            "migration :User (name, index(name)) @setup",
+            "migration :User (email, unique(email)) @SCHEMA",
+            "migration :User (name, index(name)) @SCHEMA",
             "migration :City (name STRING not null, primary(name)) @setup",
             "migration? :Movie (title, index(title)) @setup",
         ]

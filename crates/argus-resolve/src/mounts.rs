@@ -13,9 +13,9 @@ use crate::routes::{has_hole, join_prefixes, join_route};
 use crate::symbols::{Index, Lang, Want};
 use crate::targets::{Named, Targets};
 use crate::written::{folder_of, Written};
-use argus_core::{fact, kind, lang, CallSite, FactSite, SymbolRec};
+use argus_core::{fact, kind, lang, normalize_route, FactSite, SymbolRec};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// How many mounts are followed from a route outwards.
 const LEVELS: usize = 8;
@@ -23,9 +23,15 @@ const LEVELS: usize = 8;
 /// A router with more prefixes than this is no router of a real program.
 const MOST_PREFIXES: usize = 256;
 
+/// Nor is one that is put into others in more ways than this.
+const MOST_WAYS: usize = 4096;
+
 /// What a function has on the router that it is given, as if that was a variable
 /// of it. No name is written like this.
 const GIVEN: &str = "(given)";
+
+/// The same for the controllers that a module of NestJS has itself.
+const CONTROLLERS: &str = "(controllers)";
 
 /// A prefix of a whole route, and how sure the way to it is.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +40,11 @@ pub(crate) struct Prefix {
     /// What the route begins with and does not have after all: the prefix of a
     /// blueprint that is registered with another one.
     cut: String,
+    /// The end of the text that a module of NestJS gives to its controllers: the version
+    /// of a route stands in front of that.
+    of_module: String,
+    /// The routes that do not get all of the text ([`fact::EXCEPT`]), and what they get.
+    except: Option<(String, String)>,
     pub prov: Prov,
 }
 
@@ -42,23 +53,56 @@ impl Prefix {
         Prefix {
             text: String::new(),
             cut: String::new(),
+            of_module: String::new(),
+            except: None,
             prov,
         }
     }
 
-    /// The whole route of one that is registered as `route`, and how sure it is.
-    pub fn of(&self, route: &str) -> (String, Prov) {
+    /// The whole route of one that is registered as `route` with a method, and how sure
+    /// it is.
+    pub fn of(&self, route: &str, method: &str) -> (String, Prov) {
+        if let Some(prefix) = self.of_exception(route, method) {
+            return prefix.of(route, method);
+        }
+        if let (Some(outer), Some((version, rest))) = (self.around_module(), route.split_once("//")) {
+            let behind = join_route(&self.of_module, rest);
+            return (format!("{outer}{version}{behind}"), self.prov);
+        }
         match route.strip_prefix(&self.cut) {
             Some(rest) => (join_route(&self.text, rest), self.prov),
             None => (join_route(&self.text, route), self.prov.weaker(Prov::INFERRED_BARE)),
         }
+    }
+
+    /// What this is for a route that does not get all of it. A version in front of the route
+    /// is not part of its name there.
+    fn of_exception(&self, route: &str, method: &str) -> Option<Prefix> {
+        let (left_out, text) = self.except.as_ref()?;
+        let route = route.split_once("//").map_or(route, |(_, rest)| rest);
+        let whole = normalize_route(&join_route(text, route));
+        let words: Vec<&str> = left_out.split(' ').collect();
+        let is_it =
+            |one: &[&str]| matches!(one, [of, path] if ["*", method].contains(of) && normalize_route(path) == whole);
+        words.chunks(2).any(is_it).then(|| Prefix {
+            text: text.clone(),
+            except: None,
+            ..self.clone()
+        })
+    }
+
+    /// What stands in front of the path that a module gives to its controllers.
+    fn around_module(&self) -> Option<&str> {
+        let outer = self.text.strip_suffix(&self.of_module);
+        outer.filter(|_| !self.of_module.is_empty())
     }
 }
 
 /// A router as the reader of the language tells it ([`fact::API_ROUTER`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Which<'a> {
-    /// In a variable of the file, its own or an imported one.
+    /// In a variable of the file, its own or an imported one. With a comma between
+    /// them all the names that other files can have for it: `router,default`.
     Variable(&'a str),
     /// Made by a function of the file.
     Made(&'a str),
@@ -66,6 +110,8 @@ enum Which<'a> {
     Given(&'a str),
     /// Held by a class of the file.
     Held(&'a str),
+    /// The controllers of a module of NestJS.
+    Controllers(&'a str),
 }
 
 impl<'a> Which<'a> {
@@ -73,10 +119,16 @@ impl<'a> Which<'a> {
         match written.split_once('(') {
             None => Which::Variable(written),
             Some((function, ")")) => Which::Made(function),
+            Some((module, ").controllers")) => Which::Controllers(module),
             Some((class, rest)) if rest.starts_with(").") => Which::Held(class),
             Some((function, _)) => Which::Given(function),
         }
     }
+}
+
+/// The names of a variable ([`Which::Variable`]).
+fn names_of(variable: &str) -> impl Iterator<Item = &str> {
+    variable.split(',')
 }
 
 /// The router on which something is registered.
@@ -94,7 +146,8 @@ type Told<'a> = (&'a str, On<'a>);
 struct Mount<'a> {
     prefix: &'a str,
     /// The variable whose routes get the prefix; "" for those of the whole symbol,
-    /// [`GIVEN`] for those on the router that a function is given.
+    /// [`GIVEN`] for those on the router that a function is given, [`CONTROLLERS`]
+    /// for those of its controllers.
     variable: &'a str,
     /// The file and the symbols where the mount is written: its own routes can be
     /// under a prefix too.
@@ -104,6 +157,8 @@ struct Mount<'a> {
     on: Vec<On<'a>>,
     /// The prefix takes the place of the one that the router has itself.
     replaces: bool,
+    /// The routes that do not get it ([`fact::EXCEPT`]), "" for none.
+    except: &'a str,
     prov: Prov,
     is_test: bool,
 }
@@ -127,8 +182,9 @@ impl<'a> Mounted<'a> {
     /// The mounts of the routes in one variable, or of all that there are.
     fn of(&self, variable: Option<&'a str>) -> impl Iterator<Item = &Mount<'a>> {
         self.mounts.iter().filter(move |m| match variable {
-            None => m.variable != GIVEN,
-            Some(variable) => m.variable == variable || (m.variable.is_empty() && variable != GIVEN),
+            None => ![GIVEN, CONTROLLERS].contains(&m.variable),
+            Some(GIVEN | CONTROLLERS) => Some(m.variable) == variable,
+            Some(variable) => m.variable.is_empty() || names_of(variable).any(|name| name == m.variable),
         })
     }
 }
@@ -207,8 +263,8 @@ pub(crate) struct Mounts<'a> {
 }
 
 impl<'a> Mounts<'a> {
-    /// `facts` are in a fixed order.
-    pub fn new(targets: &Targets<'_, 'a>, facts: &[&'a FactSite], calls: &[CallSite]) -> Mounts<'a> {
+    /// `facts` are in a fixed order, `called` is every name that is called.
+    pub fn new(targets: &Targets<'_, 'a>, facts: &[&'a FactSite], called: &HashSet<String>) -> Mounts<'a> {
         let ix = targets.resolver.ix;
         let mounts = || facts.iter().copied().filter(|f| f.kind == fact::API_MOUNT);
         let mut found = Mounts {
@@ -217,7 +273,7 @@ impl<'a> Mounts<'a> {
             on: HashMap::new(),
             of_several: HashSet::new(),
             unfollowed: HashSet::new(),
-            in_doubt: idle(ix, facts, calls),
+            in_doubt: idle(ix, facts, called),
             own: HashMap::new(),
             imported: HashMap::new(),
             mounting: HashSet::new(),
@@ -228,13 +284,15 @@ impl<'a> Mounts<'a> {
         let routers = || facts.iter().copied().filter(|f| f.kind == fact::API_ROUTER);
         let is_on = |f: &&FactSite| f.target.is_empty();
         for f in routers().filter(|f| !is_on(f)) {
-            let own = found.own.entry((&f.file_path, &f.key)).or_default();
-            own.push(Own {
-                prefix: &f.detail,
-                literal: f.literal,
-                // `()` is one without a name.
-                on: Some(f.target.as_str()).filter(|on| *on != "()").map(Which::of),
-            });
+            for name in names_of(&f.key) {
+                let own = found.own.entry((&f.file_path, name)).or_default();
+                own.push(Own {
+                    prefix: &f.detail,
+                    literal: f.literal,
+                    // `()` is one without a name.
+                    on: Some(f.target.as_str()).filter(|on| *on != "()").map(Which::of),
+                });
+            }
         }
         if mounts().next().is_none() && routers().next().is_none() && found.in_doubt.is_empty() {
             return found;
@@ -261,12 +319,14 @@ impl<'a> Mounts<'a> {
                 told.push((&f.detail, on));
             }
         }
+        let is_default = |f: &&FactSite| names_of(&f.key).any(|name| name == "default");
+        let defaults: HashSet<&str> = routers().filter(is_default).map(|f| f.file_path.as_str()).collect();
         for f in mounts() {
             let by = found.around.registrars(ix, f);
             let Some(user) = ix.sym(&f.symbol_id).or_else(|| by.first().copied()) else {
                 continue;
             };
-            let found_router = router(targets, user, f);
+            let found_router = router(targets, user, f, &defaults);
             let is_given = f.detail == fact::GIVEN;
             // What a `use` of Rust hands on is not read, so a router that is not
             // found can be of the project. In the others it is one of a package.
@@ -287,8 +347,12 @@ impl<'a> Mounts<'a> {
                 Named::One(router, prov) => {
                     let on = found.told(f);
                     let mounted = found.by_router.entry(&router.symbol.id).or_default();
-                    let variable = if is_given { GIVEN } else { router.variable };
-                    if !is_given {
+                    let variable = match f.detail.as_str() {
+                        fact::GIVEN => GIVEN,
+                        fact::CONTROLLERS => CONTROLLERS,
+                        _ => router.variable,
+                    };
+                    if variable == router.variable {
                         mounted.variables.insert(variable);
                     }
                     mounted.mounts.push(Mount {
@@ -297,6 +361,7 @@ impl<'a> Mounts<'a> {
                         file: &f.file_path,
                         on,
                         replaces: f.detail == fact::REPLACES,
+                        except: f.detail.strip_prefix(fact::EXCEPT).unwrap_or(""),
                         prov: prov.weaker(Prov::written(f.literal && !has_hole(&f.key))),
                         is_test: by.first().is_some_and(|s| s.is_test),
                         by,
@@ -355,16 +420,16 @@ impl<'a> Mounts<'a> {
                 let Some((module, name)) = written.rsplit_once('.') else {
                     continue;
                 };
-                if let Some(Slot::One(from)) = imports.module_path(ix, file, module) {
-                    let first = written.split('.').next().unwrap_or(written);
-                    found.push((file, written, from, name, imports.prov(file, first)));
+                if let Some(Slot::One((from, prov))) = imports.module_path(ix, file, module) {
+                    found.push((file, written, from, name, prov));
                 }
             }
         }
         for (file, alias, from, name, prov) in found {
-            let Some((origin, variable)) = imports.origin_of(from, name, &|_, _| false) else {
+            let Some((origin, variable, of_way)) = imports.origin_of(from, name, &|_, _| false) else {
                 continue;
             };
+            let prov = prov.weaker(of_way);
             let Some(router) = ix.module_of(origin).filter(|_| origin != file) else {
                 continue;
             };
@@ -526,9 +591,9 @@ impl<'a> Mounts<'a> {
     fn serves(&self, file: &str, router: Which<'a>) -> bool {
         match router {
             Which::Given(_) => false,
-            Which::Made(_) | Which::Held(_) => true,
-            Which::Variable(name) => {
-                let own = self.own.get(&(file, name));
+            Which::Made(_) | Which::Held(_) | Which::Controllers(_) => true,
+            Which::Variable(variable) => {
+                let own = names_of(variable).find_map(|name| self.own.get(&(file, name)));
                 !own.is_some_and(|own| own.iter().any(|own| own.on == Some(router)))
             }
         }
@@ -539,16 +604,12 @@ impl<'a> Mounts<'a> {
     fn ends_of(&mut self, ix: &Index<'a>, place: Place<'a>, step: &Step<'a>) -> Vec<End> {
         let id = (place.0.id.as_str(), place.1, step.is_served);
         if !self.known.contains_key(&id) {
-            let mut found = Vec::new();
-            let mut way = Way {
-                routers: vec![(id.0, id.1)],
-                prefixes: Vec::new(),
-                cut: "",
-            };
-            let complete = self.collect(ix, (place, step.is_served), &mut way, Prov::SAME_FILE, &mut found);
-            found.sort_by(order);
-            found.dedup_by(|b, a| is_same(a, b));
-            self.known.insert(id, complete.then_some(found));
+            let mut found = self.collect(ix, place, step.is_served);
+            if let Some(found) = &mut found {
+                found.sort_by(order);
+                found.dedup_by(|b, a| is_same(a, b));
+            }
+            self.known.insert(id, found);
         }
         let Some(found) = &self.known[&id] else {
             return vec![End {
@@ -557,15 +618,16 @@ impl<'a> Mounts<'a> {
             }];
         };
         let behind = found.iter().map(|end| {
-            let Prefix { text, cut, prov } = &end.prefix;
+            let Prefix { text, cut, prov, .. } = &end.prefix;
             let mut prefix = Prefix {
-                text: text.clone(),
-                cut: cut.clone(),
                 prov: prov.weaker(step.prov),
+                ..end.prefix.clone()
             };
             if !step.prefix.is_empty() {
-                let rest = step.prefix.strip_prefix(cut.as_str());
-                prefix.text = join_prefixes([text.as_str(), rest.unwrap_or(step.prefix)].into_iter());
+                let rest = step.prefix.strip_prefix(cut.as_str()).unwrap_or(step.prefix);
+                let behind = |text: &str| join_prefixes([text, rest].into_iter());
+                prefix.text = behind(text);
+                prefix.except = prefix.except.map(|(left_out, text)| (left_out, behind(&text)));
                 prefix.cut = String::new();
             }
             End {
@@ -597,6 +659,11 @@ impl<'a> Mounts<'a> {
             Some(Which::Variable(name)) => (ix.module_of(file)?, Some(name)),
             Some(Which::Given(function)) => (named(function)?, Some(GIVEN)),
             Some(Which::Made(name) | Which::Held(name)) => (named(name)?, None),
+            Some(Which::Controllers(module)) => {
+                let module = named(module)?;
+                let alone = Some((module, Some(CONTROLLERS)));
+                alone.filter(is_mounted).unwrap_or((module, None))
+            }
         };
         Some(place).filter(is_mounted)
     }
@@ -610,38 +677,74 @@ impl<'a> Mounts<'a> {
         }
     }
 
-    /// Follows every way from a router outwards. False when there are too many.
-    /// With the place it is told whether something is served there.
-    fn collect(
-        &self,
-        ix: &Index<'a>,
-        (place, is_served): (Place<'a>, bool),
-        way: &mut Way<'a>,
-        prov: Prov,
-        found: &mut Vec<End>,
-    ) -> bool {
-        let (router, variable) = place;
+    /// Where the ways from a router outwards end, `is_served` when something is served
+    /// at the router itself. None when there are too many. The shortest come first, and
+    /// one that says nothing new is not followed: the modules of a big program import
+    /// each other in more ways than can be counted.
+    fn collect(&self, ix: &Index<'a>, place: Place<'a>, is_served: bool) -> Option<Vec<End>> {
+        let mut found: Vec<End> = Vec::new();
+        let mut seen: HashMap<_, f64> = HashMap::new();
+        let mut ways = VecDeque::from([Way::new(place, is_served)]);
+        while let Some(way) = ways.pop_front() {
+            for (end, next) in self.outwards(ix, &way) {
+                let Some(next) = next else {
+                    if !found.contains(&end) {
+                        found.push(end);
+                    }
+                    continue;
+                };
+                let Prefix {
+                    text,
+                    of_module,
+                    except,
+                    ..
+                } = end.prefix;
+                let is_at = (next.routers.last().copied(), next.is_served);
+                let sure = seen.entry((is_at, text, of_module, except, next.cut)).or_insert(-1.0);
+                if *sure < next.prov.confidence {
+                    *sure = next.prov.confidence;
+                    ways.push_back(next);
+                }
+            }
+            if found.len() > MOST_PREFIXES || seen.len() > MOST_WAYS {
+                return None;
+            }
+        }
+        Some(found)
+    }
+
+    /// The ways that are one router longer than this one, each with what it would be if
+    /// it ended there, and those that do end.
+    fn outwards(&self, ix: &Index<'a>, way: &Way<'a>) -> Vec<(End, Option<Way<'a>>)> {
+        let (router, variable) = way.at;
         let mounted = &self.by_router[router.id.as_str()];
         let mut counted = mounted.of(variable).filter(|m| router.is_test || !m.is_test).peekable();
         if counted.peek().is_none() {
-            return way.ends(prov, is_served, found);
+            return vec![(way.end(way.prov, way.is_served), None)];
         }
+        let guess = way.prov.weaker(Prov::INFERRED_BARE);
         if way.routers.len() > LEVELS {
-            return way.ends(prov.weaker(Prov::INFERRED_BARE), true, found);
+            return vec![(way.end(guess, true), None)];
         }
         // Two routers in one file: which of them has the route has to be told.
         let prov = match variable {
-            None if mounted.variables.len() > 1 => prov.weaker(Prov::INFERRED_BARE),
-            _ => prov,
+            None if mounted.variables.len() > 1 => guess,
+            _ => way.prov,
         };
-        let mut goes_on = false;
+        let mut found = Vec::new();
         for mount in counted {
-            let (before, cut) = (way.prefixes.clone(), way.cut);
-            let mut prov = prov.weaker(mount.prov);
-            if mount.replaces && !way.cuts(self.own_prefix(router, mount)) {
-                prov = prov.weaker(Prov::INFERRED_BARE);
+            let mut outer = way.clone();
+            outer.prov = prov.weaker(mount.prov);
+            if mount.replaces && !outer.cuts(self.own_prefix(router, mount)) {
+                outer.prov = outer.prov.weaker(Prov::INFERRED_BARE);
             }
-            way.prefixes.push(mount.prefix);
+            if !mount.except.is_empty() {
+                outer.except = Some((mount.except, outer.prefixes.len()));
+            }
+            outer.prefixes.push(mount.prefix);
+            if mount.variable == CONTROLLERS {
+                outer.of_module = outer.prefixes.len();
+            }
             let mut steps: Vec<Step> = Vec::new();
             for on in &mount.on {
                 steps.extend(self.steps(ix, mount.file, &mount.by, Some(*on)));
@@ -649,36 +752,32 @@ impl<'a> Mounts<'a> {
             if mount.on.is_empty() {
                 steps.extend(self.steps(ix, mount.file, &mount.by, None));
             }
-            let mut is_complete = true;
             for step in steps {
                 let next = step.to.map(|(next, on)| (next.id.as_str(), on));
                 if next.is_some_and(|next| way.routers.contains(&next)) {
                     continue;
                 }
-                goes_on = true;
-                let prov = prov.weaker(step.prov);
-                way.prefixes.push(step.prefix);
-                is_complete &= match step.to.zip(next) {
-                    Some((to, next)) => {
-                        way.routers.push(next);
-                        let is_complete = self.collect(ix, (to, step.is_served), way, prov, found);
-                        way.routers.pop();
-                        is_complete
-                    }
-                    None => way.ends(prov.weaker(self.at_the_end(&mount.by)), step.is_served, found),
+                let mut outer = outer.clone();
+                outer.prov = outer.prov.weaker(step.prov);
+                outer.prefixes.push(step.prefix);
+                outer.is_served = step.is_served;
+                outer.routers.extend(next);
+                let next = step.to.map(|to| Way {
+                    at: to,
+                    ..outer.clone()
+                });
+                let sure = match next {
+                    Some(_) => outer.prov,
+                    None => outer.prov.weaker(self.at_the_end(&mount.by)),
                 };
-                way.prefixes.pop();
-                if !is_complete {
-                    break;
-                }
-            }
-            (way.prefixes, way.cut) = (before, cut);
-            if !is_complete {
-                return false;
+                found.push((outer.end(sure, step.is_served), next));
             }
         }
-        // Mounted only by what it mounts itself.
-        goes_on || way.ends(prov.weaker(Prov::INFERRED_BARE), is_served, found)
+        if found.is_empty() {
+            // Mounted only by what it mounts itself.
+            found.push((way.end(guess, way.is_served), None));
+        }
+        found
     }
 }
 
@@ -688,23 +787,27 @@ impl Step<'_> {
         End {
             prefix: Prefix {
                 text: self.prefix.to_string(),
-                cut: String::new(),
-                prov: self.prov,
+                ..Prefix::none(self.prov)
             },
             is_served: self.is_served,
         }
     }
 }
 
+/// What an end says, but for how sure it is.
+fn said(end: &End) -> (&str, &str, &str, bool, &Option<(String, String)>) {
+    let prefix = &end.prefix;
+    let is_open = !end.is_served;
+    (&prefix.text, &prefix.cut, &prefix.of_module, is_open, &prefix.except)
+}
+
 fn order(a: &End, b: &End) -> Ordering {
-    let key = |end: &End| (end.prefix.text.clone(), end.prefix.cut.clone(), !end.is_served);
-    key(a)
-        .cmp(&key(b))
-        .then(b.prefix.prov.confidence.total_cmp(&a.prefix.prov.confidence))
+    let surer = b.prefix.prov.confidence.total_cmp(&a.prefix.prov.confidence);
+    said(a).cmp(&said(b)).then(surer)
 }
 
 fn is_same(a: &End, b: &End) -> bool {
-    (&a.prefix.text, &a.prefix.cut, a.is_served) == (&b.prefix.text, &b.prefix.cut, b.is_served)
+    said(a) == said(b)
 }
 
 /// The prefixes of the ways that end where something is served. When none does, a
@@ -724,14 +827,36 @@ fn that_count(mut ends: Vec<End>) -> Vec<Prefix> {
 }
 
 /// The routers from a route outwards, and the prefixes they are given.
+#[derive(Clone)]
 struct Way<'a> {
+    /// The last of them, and whether something is served there.
+    at: Place<'a>,
+    is_served: bool,
+    prov: Prov,
     routers: Vec<(&'a str, Option<&'a str>)>,
     prefixes: Vec<&'a str>,
+    /// How many of these are in [`Prefix::of_module`].
+    of_module: usize,
+    /// The routes that do not get one of these, and which one.
+    except: Option<(&'a str, usize)>,
     /// What the route begins with and does not have ([`Prefix::cut`]).
     cut: &'a str,
 }
 
 impl<'a> Way<'a> {
+    fn new(at: Place<'a>, is_served: bool) -> Way<'a> {
+        Way {
+            at,
+            is_served,
+            prov: Prov::SAME_FILE,
+            routers: vec![(at.0.id.as_str(), at.1)],
+            prefixes: Vec::new(),
+            of_module: 0,
+            except: None,
+            cut: "",
+        }
+    }
+
     /// Takes away the prefix that the last router has itself. False when it is not
     /// known, or not at the beginning of what is there.
     fn cuts(&mut self, own: Option<&'a str>) -> bool {
@@ -749,16 +874,19 @@ impl<'a> Way<'a> {
         }
     }
 
-    fn ends(&self, prov: Prov, is_served: bool, found: &mut Vec<End>) -> bool {
-        found.push(End {
+    fn end(&self, prov: Prov, is_served: bool) -> End {
+        let joined = |prefixes: &[&str]| join_prefixes(prefixes.iter().rev().copied());
+        let without = |nth: usize| joined(&[&self.prefixes[..nth], &self.prefixes[nth + 1..]].concat());
+        End {
             prefix: Prefix {
-                text: join_prefixes(self.prefixes.iter().rev().copied()),
+                text: joined(&self.prefixes),
                 cut: self.cut.to_string(),
+                of_module: joined(&self.prefixes[..self.of_module]),
+                except: self.except.map(|(left_out, nth)| (left_out.to_string(), without(nth))),
                 prov,
             },
             is_served,
-        });
-        found.len() <= MOST_PREFIXES
+        }
     }
 }
 
@@ -766,14 +894,13 @@ impl<'a> Way<'a> {
 /// are not called, and no router names them. Only in a service with a `main` in
 /// which another one is followed to the end, because a program can also begin in
 /// a function that an attribute marks (`#[launch]`).
-fn idle<'a>(ix: &Index<'a>, facts: &[&'a FactSite], calls: &[CallSite]) -> HashSet<&'a str> {
+fn idle<'a>(ix: &Index<'a>, facts: &[&'a FactSite], called: &HashSet<String>) -> HashSet<&'a str> {
     let targets = |kind: &'static str| {
         let facts = facts.iter().filter(move |f| f.kind == kind);
         facts.filter_map(|f| Some(Written::of(&f.target)?.name))
     };
     let mounted: HashSet<&str> = targets(fact::API_MOUNT).collect();
     let handlers: HashSet<&str> = targets(fact::API_EXPOSE).collect();
-    let called: HashSet<&str> = calls.iter().map(|c| c.name.as_str()).collect();
     let registering = facts
         .iter()
         .filter(|f| f.kind == fact::API_MOUNT || f.kind == fact::API_EXPOSE)
@@ -788,15 +915,21 @@ fn idle<'a>(ix: &Index<'a>, facts: &[&'a FactSite], calls: &[CallSite]) -> HashS
     let programs: HashSet<&str> = mains.map(|s| s.service.as_str()).collect();
     let is_idle = |s: &&SymbolRec| {
         let name = s.name.as_str();
-        let is_named = is_main(s) || [&called, &mounted, &handlers].iter().any(|names| names.contains(name));
+        let is_named = is_main(s) || called.contains(name) || mounted.contains(name) || handlers.contains(name);
         !is_named && followed.contains(s.service.as_str()) && programs.contains(s.service.as_str())
     };
     registering.into_iter().filter(is_idle).map(|s| s.id.as_str()).collect()
 }
 
 /// What a mount names: a function, method or class that registers routes, or
-/// the file that has the router in a variable.
-fn router<'a>(targets: &Targets<'_, 'a>, user: &SymbolRec, f: &'a FactSite) -> Named<Router<'a>> {
+/// the file that has the router in a variable. `defaults` are the files that export a
+/// router and nothing else.
+fn router<'a>(
+    targets: &Targets<'_, 'a>,
+    user: &SymbolRec,
+    f: &'a FactSite,
+    defaults: &HashSet<&str>,
+) -> Named<Router<'a>> {
     let resolver: &Resolver<'_, 'a> = targets.resolver;
     let (ix, imports) = (resolver.ix, resolver.imports);
     let file = f.file_path.as_str();
@@ -810,35 +943,66 @@ fn router<'a>(targets: &Targets<'_, 'a>, user: &SymbolRec, f: &'a FactSite) -> N
         return of_file(ix, path, "", Prov::IMPORTED).or_else(|| of_file(ix, &near, "", Prov::IMPORTED));
     };
     let of_symbol = |symbol: &'a SymbolRec| Router { symbol, variable: "" };
+    // Django takes one list out of a file, which can have it from another one.
+    let of_list = |path: &'a str, prov: Prov| match imports.origin_of(path, fact::URL_PATTERNS, &|_, _| false) {
+        _ if path == file => Named::Nothing,
+        Some((origin, variable, of_way)) => of_file(ix, origin, variable, prov.weaker(of_way)),
+        None => Named::Several,
+    };
+    if let Some(path) = f
+        .target
+        .strip_suffix(fact::URL_PATTERNS)
+        .and_then(|p| p.strip_suffix(':'))
+    {
+        let found = imports.python_module(ix, file, path);
+        return found.map_or(Named::Nothing, |found| of_list(&found.file.path, found.prov));
+    }
     match targets.callable_near(user, At::fact(user, f), &written) {
+        // A constant that holds a router: the routes are on the variable.
+        Named::One(symbol, prov) if symbol.kind == kind::CONSTANT => {
+            return of_file(ix, &symbol.file_path, &symbol.name, prov);
+        }
         Named::One(symbol, prov) => return Named::One(of_symbol(symbol), prov),
         Named::Several => return Named::Several,
         Named::Nothing => {}
     }
-    // The first name of a path is the one that the file imports.
-    let sureness = |path: &str| imports.prov(file, path.split('.').next().unwrap_or(path));
-    let module = |module: Slot<&'a str>, prov| match module {
-        Slot::One(path) if path != file => of_file(ix, path, "", prov),
+    let is_function = f.detail == fact::GIVEN || f.target.ends_with(')');
+    let module = |module: Slot<(&'a str, Prov)>| match module {
+        Slot::One((path, prov)) if f.detail == fact::URL_PATTERNS => of_list(path, prov),
+        Slot::One((path, prov)) if path != file => {
+            // `require("./orders")(app)` of JavaScript calls what the file exports.
+            let exported = || imports.exported(ix, path, "default", "", Want::CallTarget);
+            if let Some((symbol, of_way)) = Some(()).filter(|()| is_function).and_then(|()| exported()) {
+                return Named::One(of_symbol(symbol), prov.weaker(of_way));
+            }
+            let variable = if defaults.contains(path) { "default" } else { "" };
+            of_file(ix, path, variable, prov)
+        }
         Slot::One(_) => Named::Nothing,
         Slot::Ambiguous => Named::Several,
     };
     let whole = f.target.trim().trim_end_matches("()");
     if let Some(found) = imports.module_path(ix, file, whole) {
-        return module(found, sureness(whole));
+        return module(found);
     }
     let bound = match written.prefix {
-        "" => imports.name(file, written.name),
+        "" => imports.name(file, written.name).map(|found| match found {
+            Slot::One((from, name)) => Slot::One((from, name, imports.prov(file, written.name))),
+            Slot::Ambiguous => Slot::Ambiguous,
+        }),
         prefix => imports.module_path(ix, file, prefix).map(|found| match found {
-            Slot::One(path) => Slot::One((path, written.name)),
+            Slot::One((path, prov)) => Slot::One((path, written.name, prov)),
             Slot::Ambiguous => Slot::Ambiguous,
         }),
     };
     match bound {
-        Some(Slot::One((from, name))) => {
+        Some(Slot::One((from, name, prov))) => {
             // Nothing tells where a variable is defined: it is in the file that
             // does not only hand it on.
             return match imports.origin_of(from, name, &|_, _| false) {
-                Some((origin, variable)) if origin != file => of_file(ix, origin, variable, sureness(whole)),
+                Some((origin, variable, of_way)) if origin != file => {
+                    of_file(ix, origin, variable, prov.weaker(of_way))
+                }
                 _ => Named::Nothing,
             };
         }
@@ -851,7 +1015,7 @@ fn router<'a>(targets: &Targets<'_, 'a>, user: &SymbolRec, f: &'a FactSite) -> N
     let lang = ix.lang(file);
     if lang == Lang::Python {
         if let Some(found) = imports.python_module(ix, file, whole) {
-            return module(Slot::One(&found.file.path), found.prov());
+            return module(Slot::One((&found.file.path, found.prov)));
         }
     }
     // In Python and JavaScript a name that is not imported is a variable here.

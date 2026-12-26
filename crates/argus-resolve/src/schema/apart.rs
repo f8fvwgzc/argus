@@ -16,6 +16,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// peewee, Tortoise.
 const MAKES_TABLES: [&str; 3] = ["create_all", "create_tables", "generate_schemas"];
 
+/// Whether a program makes the tables of its classes with this call. A test, an
+/// example or a script does it for itself.
+pub(crate) fn makes_tables(call: &CallSite) -> bool {
+    MAKES_TABLES.contains(&call.name.as_str()) && !is_aside(&call.file_path, false)
+}
+
 /// For a folder of migrations the services, besides its own, whose classes stand
 /// for its tables.
 #[derive(Default)]
@@ -44,7 +50,8 @@ type Class<'a> = (&'a SchemaSite, &'a TableDef);
 pub(crate) struct Known<'a, 's> {
     pub files: &'a [FileRec],
     pub sites: &'a [SchemaSite],
-    pub calls: &'a [CallSite],
+    /// Files with a call that [`makes_tables`].
+    pub making_tables: &'s HashSet<String>,
     /// The services that are no more than the database of the others
     /// ([`crate::shared`]): these need nothing from here.
     pub shared: &'s HashSet<&'s str>,
@@ -109,11 +116,8 @@ impl<'a> Apart<'a> {
         if chains.is_empty() {
             return found;
         }
-        let makes_tables = known.calls.iter().filter(|call| {
-            let path = call.file_path.as_str();
-            MAKES_TABLES.contains(&call.name.as_str()) && !is_aside(path, false)
-        });
-        describing.extend(makes_tables.filter_map(|call| service_of.get(call.file_path.as_str())));
+        let making_tables = known.making_tables.iter().map(String::as_str);
+        describing.extend(making_tables.filter_map(|path| service_of.get(path)));
         let imported = Imported::new(known.files, imports);
         for (folder, chain) in &chains {
             let columns = columns_in(&chain.sites);

@@ -1,6 +1,6 @@
-//! Routes that come from the folder a file is in (Next.js, SvelteKit), from the
-//! files to the endpoints, and which of them a request goes to. Every name here is
-//! invented.
+//! Routes that come from the folder a file is in (Next.js, SvelteKit) or from a router
+//! that another file puts under a path, from the files to the endpoints, and which of
+//! them a request goes to. Every name here is invented.
 
 use argus_core::{EdgeType, NodeLabel, ResolveInput, Resolved};
 
@@ -409,12 +409,14 @@ fn a_folder_of_the_path_can_be_called_tests() {
         NEXT,
         ("app/api/tests/route.ts", GET),
         ("app/api/tests/[id]/route.ts", GET),
+        ("app/api/test/route.ts", GET),
         ("pages/api/tests/index.ts", page),
     ]);
     assert_eq!(
         repo.routes(),
         [
             "ANY /api/tests < pages/api/tests/index.ts list",
+            "GET /api/test < app/api/test/route.ts GET",
             "GET /api/tests < app/api/tests/route.ts GET",
             "GET /api/tests/{} < app/api/tests/[id]/route.ts GET",
         ]
@@ -427,6 +429,9 @@ fn tests_stories_and_copies_are_no_routes() {
     for path in [
         "tests/app/api/books/route.ts",
         "tests/fixtures/shop/app/api/books/route.ts",
+        "test/app/api/books/route.ts",
+        "e2e/shop/app/api/books/route.ts",
+        "__fixtures__/shop/app/api/books/route.ts",
         "app/api/tests/route.test.ts",
         "app/api/books/route.test.ts",
         "app/api/books/route.stories.ts",
@@ -1020,4 +1025,120 @@ export function other() { useCache("/api/books", fetcher); useSWR("books", fetch
     for e in asked {
         assert_eq!((e.method.as_str(), e.confidence), ("inferred", 0.50));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Routers that code in another place puts under a path
+// ---------------------------------------------------------------------------
+
+/// What a method adds to the group that it is given stands right behind the path of that.
+#[test]
+fn a_group_of_aspnet_that_is_handed_over_gives_its_path_to_the_routes() {
+    let routes = r#"
+public static class OrderRoutes
+{
+    public static RouteGroupBuilder MapOrders(this RouteGroupBuilder group)
+    {
+        group.MapGet("/", List);
+        group.MapGet("/{id}", One);
+        group.MapGroup("/{id}/items").MapItems();
+        return group;
+    }
+    static string List() => "";
+    static string One(int id) => "";
+}
+public static class ItemRoutes
+{
+    public static void MapItems(this RouteGroupBuilder group) => group.MapDelete("/{item}", Remove);
+    static string Remove(int item) => "";
+}
+"#;
+    let program = r#"
+var app = WebApplication.CreateBuilder(args).Build();
+app.MapGroup("/orders").MapOrders();
+app.Run();
+"#;
+    let client = r#"
+public class Client
+{
+    private readonly HttpClient http = new();
+    public Task<string> All() => http.GetStringAsync("http://localhost:5000/orders");
+    public Task<string> First() => http.GetStringAsync("http://localhost:5000/orders/1");
+}
+"#;
+    let repo = read(&[
+        ("Api/OrderRoutes.cs", routes),
+        ("Api/Program.cs", program),
+        ("Api/Client.cs", client),
+    ]);
+    assert_eq!(
+        repo.routes(),
+        [
+            "?DELETE /orders/{}/items/{} < Api/OrderRoutes.cs Remove",
+            "?GET /orders < Api/OrderRoutes.cs List",
+            "?GET /orders/{} < Api/OrderRoutes.cs One",
+        ]
+    );
+    assert_eq!(
+        repo.requests(),
+        [
+            "Api/Client.cs All > GET /orders in Api/OrderRoutes.cs",
+            "Api/Client.cs First > GET /orders/{} in Api/OrderRoutes.cs",
+        ]
+    );
+}
+
+#[test]
+fn a_route_of_ktor_that_is_handed_over_gives_its_path_to_the_routes() {
+    let app = r#"
+package shop
+import io.ktor.server.application.*
+import io.ktor.server.routing.*
+
+fun Application.module() {
+    routing {
+        route("/orders") { itemRoutes() }
+    }
+}
+"#;
+    let items = r#"
+package shop
+import io.ktor.server.routing.*
+
+fun Route.itemRoutes() {
+    get("{order}") { }
+    route("/items") { delete("/{item}") { } }
+}
+"#;
+    let repo = read(&[("kt/App.kt", app), ("kt/Items.kt", items)]);
+    assert_eq!(
+        repo.routes(),
+        [
+            "?DELETE /orders/items/{} < kt/Items.kt itemRoutes",
+            "?GET /orders/{} < kt/Items.kt itemRoutes",
+        ]
+    );
+}
+
+#[test]
+fn a_resource_that_another_one_hands_back_stands_behind_its_path() {
+    let orders = r#"
+import jakarta.ws.rs.*;
+
+@Path("orders")
+public class OrderResource {
+    @Path("{id}/lines")
+    public LineResource lines() { return new LineResource(); }
+}
+"#;
+    let lines = r#"
+import jakarta.ws.rs.*;
+
+public class LineResource {
+    @GET @Path("{line}")
+    public String one() { return ""; }
+}
+"#;
+    let repo = read(&[("j/OrderResource.java", orders), ("j/LineResource.java", lines)]);
+    assert_eq!(repo.routes(), ["?GET /orders/{}/lines/{} < j/LineResource.java one"]);
 }

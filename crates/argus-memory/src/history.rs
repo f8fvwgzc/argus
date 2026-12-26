@@ -42,11 +42,9 @@ pub fn commit_key(sha: &str) -> String {
 fn text_of(c: &Commit) -> String {
     let short = &c.sha[..c.sha.len().min(7)];
     let what = if c.merge { "Merged" } else { "Commit" };
-    let mut text = format!(
-        "{what} {short} on {}: {}",
-        crate::recall::date(c.time),
-        c.subject.trim()
-    );
+    // A key can stand in a title as it can in code.
+    let subject = argus_index::withhold("commit.md", c.subject.trim());
+    let mut text = format!("{what} {short} on {}: {subject}", crate::recall::date(c.time));
     if !c.files.is_empty() {
         let named: Vec<&str> = c.files.iter().take(MAX_FILES_NAMED).map(String::as_str).collect();
         text.push_str(&format!(" (changed {}", named.join(", ")));
@@ -163,6 +161,14 @@ mod tests {
             text.starts_with("Merged 381f402 on 2026-11-12:") && text.ends_with("f7.py and 3 more)"),
             "{text}"
         );
+        // A key in a title is not remembered.
+        let key = ["ghp", "_9hK2mVt9LpW4cZb48XsQ7xR2bN5dF1gT3yU6"].concat();
+        let leaked = Commit {
+            subject: format!("Rotate the token {key}"),
+            ..many
+        };
+        let text = text_of(&leaked);
+        assert!(text.contains("Rotate the token <value not shown>"), "{text}");
         assert_eq!(commit_key("381f402ee3c8a1b2"), "commit:381f402ee3c8");
         assert_eq!(commit_key("abc"), "commit:abc");
     }

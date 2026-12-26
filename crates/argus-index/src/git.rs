@@ -1,8 +1,11 @@
 //! Git state of the indexed root: the commit an index run belongs to, and the
 //! files that differ from that commit.
 
+use crate::checkout::submodules;
+use crate::SKIP_DIRS;
 use anyhow::{Context, Result};
-use git2::{ErrorCode, Repository, Status, StatusOptions};
+use git2::{ErrorCode, IndexEntry, Repository, Status, StatusOptions};
+use rayon::prelude::*;
 use std::path::Path;
 
 /// The repository that contains `root`, or `None` when there is none.
@@ -14,49 +17,142 @@ fn discover(root: &Path) -> Result<Option<Repository>> {
     }
 }
 
+/// A checkout with files below some root: the one that holds the root, or a submodule.
+struct Checkout {
+    repo: Repository,
+    /// What the paths of git that are below the root start with.
+    inside: String,
+    /// What stands in front of the rest of them, seen from the root.
+    before: String,
+}
+
+impl Checkout {
+    /// A path as git writes it, relative to the root. `None` for one that is not below it.
+    fn seen_from_root(&self, path: &[u8]) -> Option<String> {
+        let path = String::from_utf8_lossy(path);
+        path.strip_prefix(&self.inside)
+            .map(|rest| format!("{}{rest}", self.before))
+    }
+
+    /// The files below the root that are not what `HEAD` has, relative to the root.
+    fn changed(&self) -> Result<Vec<String>> {
+        let mut opts = StatusOptions::new();
+        opts.include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .include_ignored(false)
+            // Each is a checkout of its own here.
+            .exclude_submodules(true);
+        let statuses = self.repo.statuses(Some(&mut opts)).context("git status")?;
+        let differs = statuses.iter().filter(|entry| entry.status().intersects(changed()));
+        Ok(differs
+            .filter_map(|entry| self.seen_from_root(entry.path_bytes()))
+            .collect())
+    }
+}
+
+/// The checkout that holds `root`, and the submodules below `root` that a scan goes to.
+/// Empty outside a git repository, and for one without working files.
+fn checkouts(root: &Path) -> Result<Vec<Checkout>> {
+    let Some(repo) = discover(root)? else {
+        return Ok(Vec::new());
+    };
+    let Some(top) = repo.workdir().map(Path::to_path_buf) else {
+        return Ok(Vec::new());
+    };
+    let inside = root_prefix(root, &top)?;
+    let mut all = vec![Checkout {
+        repo,
+        inside,
+        before: String::new(),
+    }];
+    for submodule in submodules(&top.canonicalize()?) {
+        // One that git cannot open is as if it was not checked out.
+        let (Ok(before), Ok(repo)) = (root_prefix(&submodule, root), Repository::open(&submodule)) else {
+            continue;
+        };
+        if before.split('/').any(|f| f.starts_with('.') || SKIP_DIRS.contains(&f)) {
+            continue;
+        }
+        all.push(Checkout {
+            repo,
+            inside: String::new(),
+            before,
+        });
+    }
+    Ok(all)
+}
+
+/// The files below `root` that git tracks, also those of submodules, relative to `root`. A
+/// link is not among them. Empty where git has nothing to say.
+pub(crate) fn tracked_files(root: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    for checkout in checkouts(root).unwrap_or_default() {
+        let Ok(index) = checkout.repo.index() else { continue };
+        let tracked = index.iter().filter(is_file);
+        files.extend(tracked.filter_map(|entry| checkout.seen_from_root(&entry.path)));
+    }
+    files
+}
+
+/// True when git tracks the file at `path`, or a file in the folder there.
+pub(crate) fn tracks(path: &Path) -> bool {
+    let tracked = || {
+        let path = path.canonicalize().ok()?;
+        let repo = discover(path.parent()?).ok()??;
+        let inside = root_prefix(&path, repo.workdir()?).ok()?;
+        let index = repo.index().ok()?;
+        let entry = index.get_path(Path::new(inside.strip_suffix('/')?), 0);
+        Some(entry.is_some_and(|entry| is_file(&entry)) || index.find_prefix(inside).is_ok())
+    };
+    tracked().unwrap_or(false)
+}
+
+/// Not a link, and not a submodule.
+fn is_file(entry: &IndexEntry) -> bool {
+    entry.mode & 0o170000 == 0o100000
+}
+
 /// Id of the commit `HEAD` points at. `None` outside a git repository and in a
 /// repository that has no commit yet.
 pub fn head_commit(root: &Path) -> Option<String> {
-    let repo = discover(root).ok()??;
+    head_of(&discover(root).ok()??)
+}
+
+fn head_of(repo: &Repository) -> Option<String> {
     let commit = repo.head().ok()?.peel_to_commit().ok()?;
     Some(commit.id().to_string())
 }
 
 /// Paths under `root` that differ from `HEAD`: modified, added, deleted and
-/// untracked files, staged or not. Ignored files are left out. Paths are relative
-/// to `root` with forward slashes and sorted; `root` may be a subdirectory of the
-/// repository. Outside a git repository the result is empty.
+/// untracked files, staged or not, also those of submodules. Ignored files are left
+/// out. Paths are relative to `root` with forward slashes and sorted; `root` may be a
+/// subdirectory of the repository. Outside a git repository the result is empty.
 pub fn changed_files(root: &Path) -> Result<Vec<String>> {
-    let Some(repo) = discover(root)? else {
-        return Ok(Vec::new());
-    };
-    // A bare repository has no working files to compare.
-    let Some(workdir) = repo.workdir() else {
-        return Ok(Vec::new());
-    };
-    let prefix = root_prefix(root, workdir)?;
+    Ok(look(root)?.changed)
+}
 
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .include_ignored(false)
-        .exclude_submodules(true);
-    let statuses = repo.statuses(Some(&mut opts)).context("git status")?;
+/// What git says about the files below a root. When it says the same at another moment,
+/// only a file of `changed` can have other bytes than then.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct State {
+    /// `HEAD` of the repository, and of each submodule below the root. "" for one
+    /// without a commit. Empty outside a git repository.
+    pub heads: Vec<String>,
+    /// See [`changed_files`].
+    pub changed: Vec<String>,
+}
 
-    let mut out = Vec::new();
-    for entry in statuses.iter() {
-        if !entry.status().intersects(changed()) {
-            continue;
-        }
-        // Git reports paths relative to the working directory, with forward slashes.
-        let path = String::from_utf8_lossy(entry.path_bytes());
-        if let Some(rel) = path.strip_prefix(&prefix) {
-            out.push(rel.to_string());
-        }
-    }
-    out.sort();
-    out.dedup();
-    Ok(out)
+/// One look at the repository that holds `root` and at its submodules, all at once.
+pub fn look(root: &Path) -> Result<State> {
+    let looked: Result<Vec<_>> = checkouts(root)?
+        .into_par_iter()
+        .map(|checkout| Ok((head_of(&checkout.repo).unwrap_or_default(), checkout.changed()?)))
+        .collect();
+    let (heads, changed): (Vec<_>, Vec<_>) = looked?.into_iter().unzip();
+    let mut changed: Vec<String> = changed.into_iter().flatten().collect();
+    changed.sort();
+    changed.dedup();
+    Ok(State { heads, changed })
 }
 
 /// Every status that means "the file is not what `HEAD` has".
@@ -260,5 +356,45 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(head_commit(root), Some(second.to_string()));
         assert_eq!(changed_files(root).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_submodule_is_looked_at_as_a_part_of_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let main = Repository::init(root).unwrap();
+        // No scan goes to a hidden folder.
+        let submodules = ["libs/shared", ".tools/lint"];
+        let mut heads = Vec::new();
+        for path in submodules {
+            write(root, &format!("{path}/main.py"), "x = 1\n");
+            let head = commit_all(&Repository::init(root.join(path)).unwrap(), "first");
+            heads.push(head.to_string());
+            let mut index = main.index().unwrap();
+            index.add_path(Path::new(path)).unwrap();
+            index.write().unwrap();
+        }
+        let named = submodules.map(|path| format!("[submodule \"{path}\"]\n\tpath = {path}\n"));
+        write(root, ".gitmodules", &named.concat());
+        heads.insert(0, commit_all(&main, "first").to_string());
+        heads.truncate(2);
+        let seen = |changed: &[&str]| State {
+            heads: heads.clone(),
+            changed: changed.iter().map(|file| file.to_string()).collect(),
+        };
+        assert_eq!(look(root).unwrap(), seen(&[]));
+
+        write(root, "app.py", "x = 1\n");
+        for path in submodules {
+            write(root, &format!("{path}/main.py"), "x = 2\n");
+            write(root, &format!("{path}/new.py"), "x = 1\n");
+        }
+        assert_eq!(
+            look(root).unwrap(),
+            seen(&["app.py", "libs/shared/main.py", "libs/shared/new.py"])
+        );
+        let libs = root.join("libs");
+        assert_eq!(look(&libs).unwrap(), seen(&["shared/main.py", "shared/new.py"]));
+        assert_eq!(changed_files(&libs.join("shared")).unwrap(), ["main.py", "new.py"]);
     }
 }

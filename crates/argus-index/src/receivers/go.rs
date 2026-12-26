@@ -35,6 +35,10 @@ const PLAIN: &[&str] = &[
     "uintptr",
 ];
 
+pub(super) fn is_of_language(name: &str) -> bool {
+    PLAIN.contains(&name)
+}
+
 /// Functions of the language itself, beside `new`, `make` and `append`.
 const FUNCTIONS: &[&str] = &[
     "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "max", "min", "panic", "print", "println",

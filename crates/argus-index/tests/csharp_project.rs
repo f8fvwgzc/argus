@@ -250,8 +250,9 @@ partial class ShippingContextModelSnapshot : ModelSnapshot
             "19: Harbour.Parcel.Stop shipping.stops",
         ]
     );
-    // The types of its receivers and its base class are noted as in every file.
-    let is_noted = |kind: &str| kind == fact::TYPED || kind == fact::INHERITS;
+    // The types of its receivers and parameters, its base class and that `b` is a parameter
+    // are noted as in every file.
+    let is_noted = |kind: &str| [fact::TYPED, fact::REFERENCE, fact::INHERITS, fact::BOUND].contains(&kind);
     assert!(parsed.facts.iter().all(|f| is_noted(&f.kind)));
 }
 

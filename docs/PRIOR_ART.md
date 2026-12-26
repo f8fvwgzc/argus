@@ -1,4 +1,4 @@
-# Prior art: what Argus takes from eight open-source projects
+# Prior art: what Argus takes from other open-source projects
 
 Studied from shallow clones kept outside this repository (`../references/`): the four
 context and memory projects below on 2026-11-15, Headroom and RTK for the proxy, and
@@ -303,7 +303,7 @@ read on the papers' own pages and not repeated. What was built is described in
 What the study found:
 
 - **The graph had to be repaired first.** 74 of 180 calls that were matched by name alone were
-  wrong (41%); after the repair it is 13 of 180 (7.2%). Of 75 that were read from the source none
+  wrong (41%); after the repair it was 13 of 180 (7.2%). Of 75 that were read from the source none
   was wrong, but that sample was too small: a review found bare names that were linked past a
   parameter or an import, and that is repaired too. Rules over wrong links only spread them.
 - **It is about correct answers, not tokens.** By estimate all of it together is below 1% of
@@ -328,6 +328,60 @@ stored derived facts; the proxy answering in the model's place; new MCP tools; a
 a map of the repository in every prompt; "nothing calls this" and lists of unused code (3% to 40%
 of the calls have no known target); sending claims back to the model by itself; a "tokens saved"
 number from an assumed constant.
+
+## 2026-12-26: SpannerCG (MIT), read in full for correct links
+
+[SpannerCG](https://github.com/cloudspannerecosystem/spannercg) (MIT, Google; it builds on codegraph by
+Colby Mchenry) puts a code graph for coding agents into Cloud Spanner or SQLite, so that a team can share
+one. Version 0.1.19 (commit `74ada9f`) was read completely and set beside Argus's code, file by file.
+Nothing of it was run, and its own figures are not repeated here. No code was copied: each idea below was
+checked on test projects first and then written for Argus's reader, resolver and database.
+
+What the comparison found: Argus missed links that a TypeScript project of today depends on. An import by
+an alias, a component made by a call, a type that is only named in a signature: none of them was in the
+graph, so "who uses Button" had no answer in a project with `@/components/ui/button`.
+
+| Idea | There | In Argus |
+|---|---|---|
+| Imports go by the project's own settings: `paths`, workspaces, `exports` | `src/resolution/path-aliases.ts`, `workspace-packages.ts` | `argus-resolve::script_modules`; what the settings do not say stays a guess |
+| A name from a package that is installed, or a global, is none of the repository | `src/resolution/import-resolver.ts` | `script_modules`, `argus-resolve::typed` |
+| A component made by a call (`forwardRef`, `memo`) is a function, and an element in JSX calls it | `src/extraction/tree-sitter.ts`, `src/resolution/callback-synthesizer.ts` | `argus-index::typescript::{constants, calls}` |
+| A type in a signature is a use of it | `src/extraction/tree-sitter.ts` | `argus-index::typescript::uses`, `names`, `type_uses`; `REFERENCES` |
+| Constants are symbols | `src/extraction/tree-sitter.ts` | the kind `constant`, only for what other files can import or what a call makes |
+| A call on an imported object or instance goes to its method | `src/resolution/import-resolver.ts` | `argus-resolve::typed::objects`; certain only when the constant is set once |
+| The functions in a store are symbols, and what a hook takes out of the store leads to them | `src/extraction/tree-sitter.ts`, `src/resolution/callback-synthesizer.ts` | `argus-index::typescript::stores`, `argus-resolve::typed::objects`; for zustand, Pinia, Redux Toolkit and tRPC, by the file's import |
+| A file of Vue, Svelte or Astro is a component, and its markup uses others: `<base-button>`, Nuxt's names from folders, `load` of SvelteKit | `src/extraction/{vue,svelte,astro}-extractor.ts`, `src/resolution/callback-synthesizer.ts` | `argus-index::markup` puts the code of the markup beside the script, so that the reader of TypeScript reads both; `argus-resolve::known_names`: what is known without an import stays a guess |
+| A path of Rust leads to the item of its module | `src/resolution/import-resolver.ts` | `argus-index::names::rust_uses`, `argus-resolve::rust_modules`; through `use`, renames, `*`, `pub use` and the crates of a workspace too |
+| Names that a Python package hands on | `src/resolution/import-resolver.ts` | `argus-resolve::python_names`, any number of files deep |
+| A function that Java, Kotlin or C# imports is found by its import | `src/resolution/import-resolver.ts` | `argus-resolve::typed::imported`; a guess where something else can have one of that name |
+| Django's `urls.py` and the REST framework's routers | `src/resolution/frameworks/python.ts` | `argus-index::python::django`, `argus-resolve::python_views`; with the prefix of every `include` |
+| A handler that is written in its route | `src/resolution/frameworks/express.ts` | a symbol of its own (`argus-index::typescript::routers`), and the prefixes of routers in other files |
+| A field name leads to the type that has it | `src/extraction/tree-sitter.ts`, `src/context/index.ts` | one fact for each type (`argus-index::members`), no node for each field |
+| Every definition of an overloaded function is shown | `src/mcp/tools.ts` | `argus-retrieve::definitions` |
+| Generated files are searched last | `src/extraction/generated-detection.ts` | `argus-index::role`: also copied, minified and example files |
+| Secrets in configuration files are not shown | `src/mcp/tools.ts`, `src/resolution/frameworks/java.ts` | `argus-index::withheld`: the line stays, the value goes; also for constants at the top of a file of Python, TypeScript or JavaScript |
+| The whole comment of a function is searched | `src/db/schema.sql` | `argus-index::prose`; the text is kept as stems |
+| A prompt gets context only when it is about the code | `src/index.ts`, `src/context/index.ts` | `argus-retrieve::said`: two words of the request in a name and its path, or three in all |
+| Whole functions by rank, each thing once, one line for what a change affects | `src/mcp/tools.ts` | `argus-retrieve::pack` |
+| The way between two names of a question | `src/mcp/tools.ts` | `argus-retrieve::pack::way`; each step with its place, a guess marked as one |
+| The impact of a class starts at its members too, and that of a file at its importers | `src/graph/traversal.ts`, `src/mcp/tools.ts` | `argus-retrieve::traverse` |
+| A call through a base class or an interface reaches the methods that may run | `src/resolution/callback-synthesizer.ts` | `argus-retrieve::may_run`: worked out when it is asked and told as "may run"; no link is stored for it |
+| A type fits an interface without naming it | `src/resolution/callback-synthesizer.ts` (Go) | `argus-retrieve::may_run::fits`: for a class of TypeScript and for a `Protocol` of Python, told as "may run" |
+| A name that several things have gets an answer for each, and a hit says how much it is used | `src/mcp/tools.ts` | `argus-mcp::namesakes`, `argus-retrieve::users` |
+| The first line of a server's instructions carries what matters | `src/mcp/server-instructions.ts` | `argus-mcp`: the call to begin with, in the 250 characters that Codex shows |
+| A file that changed is never cut at old line numbers | `src/mcp/tools.ts` | `argus-retrieve::file_now` reads it again |
+| After an edit only the links that differ are written | `src/index.ts` | `argus-store::resolved` |
+
+Found on the way, with nothing like it there: the section "Already there" of a pack (the tables and shared
+components a project has, before a request adds one more), Prisma clients under any name, queries on an
+imported table of Drizzle, Celery's `.delay`, a request that goes through a client, an address or a helper of
+another file, the fixtures of pytest, names that a Python package loads when they are asked for, a test that
+leads to what it calls, the tests behind a fixture or a helper, and a guess that says what it rests on.
+
+Not adopted: Spanner and SQLite (the database stays LadybugDB), links from a compiler or from SCIP (Argus
+runs no outside analyzer), one graph on a server for a whole team, one tool in place of ten, a number in
+front of every source line, a watcher on the files and hooks in git (Argus looks when it is asked), and the
+limit of 1 MB for a file.
 
 ## Deliberately not adopted
 

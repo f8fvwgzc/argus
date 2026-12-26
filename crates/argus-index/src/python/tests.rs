@@ -285,8 +285,8 @@ def load(cur, order_id, table):
     assert_eq!(
         facts_of(&p, fact::DB_READ),
         vec![
-            // The constant itself sits at module level.
-            row("svc.repo", "orders", "", true),
+            // The text of the constant is its own.
+            row("svc.repo.COUNT_SQL", "orders", "", true),
             row("svc.repo.load", "orders", "", true),
             // An f-string that interpolates only a value still names its table literally.
             row("svc.repo.load", "customers", "", true),
@@ -610,6 +610,49 @@ def enqueue(order_id):
 }
 
 #[test]
+fn a_function_that_a_worker_runs_is_a_task() {
+    let src = r#"
+from celery import shared_task
+import dramatiq
+
+@shared_task
+def send(): ...
+
+@app.task(bind=True, max_retries=3)
+def sync(self): ...
+
+@app.task(name="orders.close")
+def close(): ...
+
+@app.task(name=f"{PREFIX}.{kind}")
+def tidy(): ...
+
+@dramatiq.actor
+@log_errors
+def charge(): ...
+
+@task_failure.connect
+def on_failure(**kwargs): ...
+
+@pytest.fixture
+def task(): ...
+"#;
+    let p = parse("svc/tasks.py", src);
+    let mut tasks = facts_of(&p, fact::TASK);
+    tasks.sort();
+    assert_eq!(
+        tasks,
+        vec![
+            row("svc.tasks.charge", "dramatiq.actor", "", true),
+            row("svc.tasks.close", "orders.close", fact::HAS_NAME, true),
+            row("svc.tasks.send", "shared_task", "", true),
+            row("svc.tasks.sync", "app.task", "", true),
+            row("svc.tasks.tidy", "${PREFIX}.${kind}", fact::HAS_NAME, false),
+        ]
+    );
+}
+
+#[test]
 fn class_bases_are_inherits_facts() {
     let src = r#"
 from typing import Generic
@@ -650,6 +693,7 @@ from .handlers import on_created
 from . import handlers
 
 DEFAULT = 3
+default = 3
 
 def helper(x):
     return x
@@ -660,7 +704,8 @@ def helper(x):
 def view(request, callback):
     local = make()
     register(on_created, handlers.on_deleted, key=helper)
-    register(request, callback, local, DEFAULT, len, request.user)
+    register(request, callback, local, default, len, request.user)
+    register(DEFAULT)
     for item in items():
         register(item)
     run(lambda evt: register(evt))
@@ -694,7 +739,9 @@ class Worker:
             row("svc.views.view", "on_created", "", true),
             row("svc.views.view", "handlers.on_deleted", "", true),
             row("svc.views.view", "helper", "", true),
-            // Parameters, locals, loop and lambda variables, module variables and builtins are not symbols.
+            // Parameters, locals, loop and lambda variables, builtins and variables of the
+            // module that are no constants are not symbols.
+            row("svc.views.view", "DEFAULT", "", true),
             row("svc.views.view", "Order", "", true),
             // `self.handle` is a method of the class; `self.name` is data.
             row("svc.views.Worker.start", "self.handle", "", true),
@@ -702,14 +749,14 @@ class Worker:
             row("svc.views.Worker.title", "Worker", "", true),
         ]
     );
-    // A property and its setter share an id: the symbol is kept once.
-    assert_eq!(
-        p.symbols
-            .iter()
-            .filter(|s| s.qualified_name == "svc.views.Worker.title")
-            .count(),
-        1
-    );
+    // A property and its setter share an id: the symbol is kept once, and says what it is.
+    let title: Vec<&str> = p
+        .symbols
+        .iter()
+        .filter(|s| s.qualified_name == "svc.views.Worker.title")
+        .map(|s| s.signature.as_str())
+        .collect();
+    assert_eq!(title, ["@property def title(self)"]);
 }
 
 #[test]
@@ -735,14 +782,39 @@ def create_order():
         facts_of(&p, fact::API_EXPOSE),
         vec![row("svc.api.create_order", "/orders", "POST", true)]
     );
-    // The decorator calls themselves are still made by the enclosing scope.
+    // The decorator calls themselves are still made by the enclosing scope. The one that is
+    // a route is no call.
     let module_id = symbol_id("svc/api.py", "svc.api", kind::MODULE);
     let callers: Vec<(&str, bool)> = p
         .calls
         .iter()
         .map(|c| (c.name.as_str(), c.caller_id == module_id))
         .collect();
-    assert_eq!(callers, vec![("post", true), ("Depends", true), ("retry", true)]);
+    assert_eq!(callers, vec![("Depends", true), ("retry", true)]);
+}
+
+#[test]
+fn a_decorator_that_makes_a_route_is_no_call() {
+    let src = r#"
+router = APIRouter()
+
+@router.post("/orders", dependencies=[tools.post()])
+@app.route("/orders/new", methods=["POST"])
+def create_order():
+    client.post("/bills")
+
+def add_routes(app):
+    @app.patch("/orders/{id}")
+    def change_order(id): ...
+
+@mock.patch("shop.orders.send")
+@cache.delete("orders")
+def test_orders(send): ...
+"#;
+    let p = parse("svc/api.py", src);
+    let calls: Vec<String> = p.calls.iter().map(|c| format!("{}.{}", c.receiver, c.name)).collect();
+    let wanted = [".APIRouter", "tools.post", "client.post", "mock.patch", "cache.delete"];
+    assert_eq!(calls, wanted);
 }
 
 #[test]
@@ -851,4 +923,29 @@ fn deep_nesting_does_not_overflow_the_stack() {
     );
     let p = parse("svc/chain.py", &chain);
     assert_eq!(facts_of(&p, fact::DB_READ), vec![row("svc.chain", "orders", "", false)]);
+}
+
+#[test]
+fn a_test_is_known_by_its_name_or_by_a_folder() {
+    let are_tests = |path: &str| {
+        let p = parse(path, "def helper():\n    pass\n");
+        p.symbols.iter().map(|s| s.is_test).collect::<Vec<bool>>()
+    };
+    for path in [
+        "shop/test_cart.py",
+        "shop/cart_test.py",
+        "tests/conftest.py",
+        "shop/test/conftest.py",
+        "e2e/_lib/harness.py",
+    ] {
+        assert_eq!(are_tests(path), [true, true], "{path}");
+    }
+    for path in [
+        "shop/cart.py",
+        "shop/testing/cart.py",
+        "shop/e2e.py",
+        "app/test/exam.py",
+    ] {
+        assert_eq!(are_tests(path), [false, false], "{path}");
+    }
 }

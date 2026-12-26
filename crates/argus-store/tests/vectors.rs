@@ -304,7 +304,7 @@ fn facts_are_embedded_while_they_are_current() {
 }
 
 #[test]
-fn a_reindexed_symbol_loses_its_embedding() {
+fn an_embedding_goes_with_its_symbol_and_with_its_text() {
     let (_dir, store, fx, resolved) = indexed();
     let symbol = VectorTable::Symbol;
     let all = embeddable(&fx);
@@ -376,8 +376,31 @@ fn a_reindexed_symbol_loses_its_embedding() {
     assert!(store.missing_embeddings(symbol, 1000).unwrap().is_empty());
     assert_close(&nearest(&store, symbol, &unit(get), 5, 0.5), &[(&all[get].0, 1.0)]);
 
-    // A full re-index through the bulk path: every embedding is gone, the
-    // search is empty, and the table still takes vectors of its length only.
+    // Files that are written again: a symbol that stands elsewhere and has another
+    // body is described by the same text, and one with another doc line is not.
+    let mut edited = fx.files.clone();
+    let symbols = edited.iter_mut().flat_map(|p| &mut p.symbols);
+    for s in symbols.filter(|s| s.file_path == ROUTES_PY) {
+        s.start_line += 3;
+        s.end_line += 3;
+        s.body.push_str("\n    # done\n");
+        if s.id == all[create].0 {
+            s.doc = "Take an order.".to_string();
+        }
+    }
+    store.insert_parsed_bulk(&edited, COMMIT, NOW + 25).unwrap();
+    store.replace_edges(&resolved, COMMIT, NOW + 25).unwrap();
+    let again = store.missing_embeddings(symbol, 1000).unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].0, all[create].0);
+    assert!(again[0].1.ends_with("\nTake an order."), "{}", again[0].1);
+    assert!(nearest(&store, symbol, &unit(create), 5, 0.5).is_empty());
+    assert_close(&nearest(&store, symbol, &unit(get), 5, 0.5), &[(&all[get].0, 1.0)]);
+
+    // Every file goes and comes back: every embedding is gone, the search is
+    // empty, and the table still takes vectors of its length only.
+    let paths: Vec<String> = fx.files.iter().flat_map(|p| &p.file).map(|f| f.path.clone()).collect();
+    store.delete_files(&paths).unwrap();
     store.insert_parsed_bulk(&fx.files, COMMIT, NOW + 30).unwrap();
     store.replace_edges(&resolved, COMMIT, NOW + 30).unwrap();
     assert_eq!(store.missing_embeddings(symbol, 1000).unwrap(), all);

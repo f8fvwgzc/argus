@@ -2,36 +2,15 @@
 //! symbol lookup by name.
 
 use crate::schema::SYMBOL_FTS;
-use crate::values::{col_b, col_f, col_i, col_s, rows, st, Prepared, Row};
+use crate::values::{col_b, col_f, col_i, col_s, rows, st, strings, Prepared, Row};
 use anyhow::Result;
+use argus_core::words::{FUNCTION_WORDS, TASK_WORDS};
 use argus_core::Hit;
 use lbug::{Connection, Value};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) const HIT_COLS: &str =
     "s.id, s.name, s.qualified_name, s.kind, s.file_path, s.service, s.start_line, s.end_line, s.is_test";
-
-/// Words that say nothing about what a text is about.
-const FUNCTION_WORDS: &[&str] = &[
-    "the", "and", "for", "with", "that", "this", "from", "into", "when", "should", "not", "are", "can", "all", "any",
-];
-
-/// Words of a task description that name the work, not the code it is done
-/// on: `fix the bug in ...`, `add support for ...`.
-const TASK_WORDS: &[&str] = &[
-    "add",
-    "fix",
-    "update",
-    "change",
-    "make",
-    "new",
-    "bug",
-    "feature",
-    "implement",
-    "support",
-    "need",
-    "use",
-];
 
 /// A row that starts with [`HIT_COLS`].
 pub(crate) fn hit(row: &Row, score: f64) -> Hit {
@@ -122,6 +101,16 @@ pub(crate) fn search_in(
     search_substring(conn, fallback_words(&words), service, limit)
 }
 
+/// What the index reads of each of these symbols besides its raw columns.
+pub(crate) fn search_texts(conn: &Connection, ids: &[String]) -> Result<HashMap<String, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let q = "MATCH (s:Symbol) WHERE s.id IN $ids RETURN s.id, s.search_text;";
+    let found = rows(conn, q, vec![("ids", strings(ids))])?;
+    Ok(found.iter().map(|r| (col_s(r, 0), col_s(r, 1))).collect())
+}
+
 /// Words the substring fallback looks for at most. It reads the whole symbol
 /// table once per word, so a pasted page of text must not cost a scan per
 /// word of it: the first words of a question say what it is about.
@@ -150,8 +139,10 @@ fn with_service<'a>(mut params: Vec<(&'a str, Value)>, service: Option<&str>) ->
 fn search_fts(conn: &Connection, words: &[String], service: Option<&str>, limit: usize) -> Result<Vec<Hit>> {
     // The filter runs after the index is asked, so the index is not given a
     // `TOP`: it would cut the list before modules and other services are removed.
+    // The engine adds up the parts of a score in any order, and so its last digit
+    // is not the same each time: symbols that fit alike would change their places.
     let q = format!(
-        "CALL QUERY_FTS_INDEX('{}', '{}', $q) WITH node AS s, score WHERE {} \
+        "CALL QUERY_FTS_INDEX('{}', '{}', $q) WITH node AS s, round(score, 9) AS score WHERE {} \
          RETURN {HIT_COLS}, score ORDER BY score DESC, s.qualified_name, s.id LIMIT {limit};",
         SYMBOL_FTS.table,
         SYMBOL_FTS.name,
@@ -214,8 +205,7 @@ fn search_substring(conn: &Connection, words: &[String], service: Option<&str>, 
     hits.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
-            .then(a.is_test.cmp(&b.is_test))
-            .then(a.qualified_name.cmp(&b.qualified_name))
+            .then_with(|| (a.is_test, &a.qualified_name, &a.id).cmp(&(b.is_test, &b.qualified_name, &b.id)))
     });
     hits.truncate(limit);
     Ok(hits)

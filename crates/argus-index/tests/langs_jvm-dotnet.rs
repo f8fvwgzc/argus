@@ -594,10 +594,15 @@ fn kotlin_calls_resolve_with_provenance() {
         Some(0.95),
     );
     r.expect_edge("shop.Shop.checkout", "shop.Shop.Cart.total", method::STATIC, Some(0.95));
-    r.expect_edge("shop.Shop.checkout", "shop.Money.formatMoney", method::INFERRED, None);
+    // It is in another file of the package.
+    r.expect_edge(
+        "shop.Shop.checkout",
+        "shop.Money.formatMoney",
+        method::STATIC,
+        Some(0.9),
+    );
     // A local lambda is no symbol.
     assert!(r.call_edges().all(|e| r.qn(&e.to) != "fmt"));
-    r.expect_static_stays_in_its_file();
 }
 
 /// Inside `buildString { }`, `sb.apply { }` and `buildList { }` the lambda's

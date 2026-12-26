@@ -608,7 +608,7 @@ impl AskView {
             self.place(format!("ask-place-{group}-{ix}").into(), (&row.path, row.line), p, cx)
         };
         let open = self.open.contains(&(group, ix));
-        let (words, guessed) = step_text(&row.text);
+        let (words, why) = step_text(&row.text);
         self.chosen(
             format!("ask-row-{group}-{ix}").into(),
             Choice::Row(group, ix),
@@ -617,7 +617,7 @@ impl AskView {
             cx,
         )
         .child(text(format!("ask-text-{group}-{ix}"), words.to_string()))
-        .children(guessed.then(|| word(format!("ask-word-{group}-{ix}"), Certainty::Maybe, p)))
+        .children(why.map(|why| word(format!("ask-word-{group}-{ix}"), Certainty::Maybe, why, p)))
         .children(place)
         .child(div().flex_none().size(px(12.)).children(steps.then(|| {
             Icon::new(if open {
@@ -642,6 +642,7 @@ impl AskView {
         let step = &answer.groups[group].rows[row].chain[ix];
         let id = format!("{group}-{row}-{ix}");
         let sure = Certainty::parse(&step.certainty);
+        let why = Guess::parse(&step.guess);
         let place = self.place(format!("ask-step-place-{id}").into(), (&step.path, step.line), p, cx);
         div()
             .pl(theme::MD)
@@ -656,7 +657,7 @@ impl AskView {
                     .text_size(theme::CAPTION)
                     .text_color(p.dim)
                     .child(text(format!("ask-step-{id}"), format!("{}. {}", ix + 1, step.text)))
-                    .children((sure != Certainty::Certain).then(|| word(format!("ask-step-word-{id}"), sure, p)))
+                    .children((sure != Certainty::Certain).then(|| word(format!("ask-step-word-{id}"), sure, why, p)))
                     .children(place),
             )
             .into_any_element()
@@ -797,6 +798,7 @@ fn headline(understood: &str, text: &str, p: &Palette, cx: &App) -> AnyElement {
 fn group_line(answer: &Answer, ix: usize, p: &Palette) -> AnyElement {
     let group = &answer.groups[ix];
     let sure = Certainty::parse(&group.certainty);
+    let (title, why) = title(&group.title, sure);
     h_flex()
         .w_full()
         .px(theme::MD)
@@ -810,7 +812,7 @@ fn group_line(answer: &Answer, ix: usize, p: &Palette) -> AnyElement {
                 .truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.ink)
-                .child(title(&group.title, sure).to_string()),
+                .child(title.to_string()),
         )
         .child(
             div()
@@ -820,15 +822,16 @@ fn group_line(answer: &Answer, ix: usize, p: &Palette) -> AnyElement {
                 .child(widgets::n(group.rows.len() as i64 + group.more)),
         )
         .child(parts::spacer())
-        .child(word(format!("ask-group-{ix}"), sure, p))
+        .child(word(format!("ask-group-{ix}"), sure, why, p))
         .into_any_element()
 }
 
-/// How sure something is, in a word; the tooltip says what the word means.
-fn word(id: String, sure: Certainty, p: &Palette) -> AnyElement {
+/// How sure something is, in a word; the tooltip says what the word means, and of a guess
+/// what it rests on.
+fn word(id: String, sure: Certainty, why: Guess, p: &Palette) -> AnyElement {
     let (word, meaning) = match sure {
         Certainty::Certain => ("Certain", "Every link was read from the source."),
-        Certainty::Maybe => ("Maybe", "At least one link was matched by its name only."),
+        Certainty::Maybe => ("Maybe", why.meaning()),
         Certainty::Unknown => (
             "Unknown",
             "The code names something here, but what it leads to is not known.",
@@ -999,19 +1002,72 @@ fn segments(text: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// A step of a way, and whether it was matched by its name only: that is said with the word for it.
-fn step_text(text: &str) -> (&str, bool) {
-    match text.strip_suffix(" (matched by name only)") {
-        Some(text) => (text, true),
-        None => (text, false),
+/// What a guess rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Guess {
+    Name,
+    Base,
+    Path,
+    Route,
+    Other,
+}
+
+impl Guess {
+    /// Each with the words that the engine writes behind a step or a title.
+    const WORDS: [(Self, &str); 5] = [
+        (Self::Name, "matched by name only"),
+        (Self::Base, "through a base type"),
+        (Self::Path, "matched by path only"),
+        (Self::Route, "route not certain"),
+        (Self::Other, "not certain"),
+    ];
+
+    /// The word of a step; an unknown one reads as `Other`.
+    fn parse(word: &str) -> Self {
+        match word {
+            "name" => Self::Name,
+            "base" => Self::Base,
+            "path" => Self::Path,
+            "route" => Self::Route,
+            _ => Self::Other,
+        }
+    }
+
+    fn meaning(self) -> &'static str {
+        match self {
+            Self::Name => "At least one link was matched by its name only.",
+            Self::Base => {
+                "At least one call names the method of a base type, and another type may be the one that runs."
+            }
+            Self::Path => "At least one request was matched to an endpoint by its path only.",
+            Self::Route => "Where this route is served was not all read from the source.",
+            Self::Other => "At least one link is not certain.",
+        }
     }
 }
 
-/// The title of a group without what its word already says.
-fn title(title: &str, sure: Certainty) -> &str {
+/// `text` without the words for a guess behind it, which stand between `open` and `close`.
+fn without_words<'t>(text: &'t str, open: &str, close: &str) -> (&'t str, Option<Guess>) {
+    let of = |(guess, words): &(Guess, &str)| {
+        let text = text.strip_suffix(close)?.strip_suffix(words)?.strip_suffix(open)?;
+        Some((text, Some(*guess)))
+    };
+    Guess::WORDS.iter().find_map(of).unwrap_or((text, None))
+}
+
+/// A step of a way, and what it rests on when it is a guess: that is said with the word for it.
+fn step_text(text: &str) -> (&str, Option<Guess>) {
+    without_words(text, " (", ")")
+}
+
+/// The title of a group without what its word already says, and what its guesses rest on.
+fn title(title: &str, sure: Certainty) -> (&str, Guess) {
     match sure {
-        Certainty::Maybe => title.strip_suffix(", matched by name only").unwrap_or(title),
-        _ => title,
+        Certainty::Maybe => {
+            let (title, why) = without_words(title, ", ", "");
+            (title, why.unwrap_or(Guess::Other))
+        }
+        _ => (title, Guess::Other),
     }
 }
 
@@ -1355,10 +1411,37 @@ mod tests {
     #[test]
     fn a_title_does_not_repeat_its_word() {
         let long = "Endpoints, matched by name only";
-        assert_eq!(title(long, Certainty::Maybe), "Endpoints");
-        assert_eq!(title(long, Certainty::Certain), long);
-        assert_eq!(step_text("1. a calls b (matched by name only)"), ("1. a calls b", true));
-        assert_eq!(step_text("2. b calls c"), ("2. b calls c", false));
+        assert_eq!(title(long, Certainty::Maybe), ("Endpoints", Guess::Name));
+        assert_eq!(title(long, Certainty::Certain).0, long);
+        assert_eq!(title("Handled by, route not certain", Certainty::Maybe).0, "Handled by");
+        assert_eq!(title("Direct, not certain", Certainty::Maybe), ("Direct", Guess::Other));
+        assert_eq!(
+            title("Uses its model", Certainty::Maybe),
+            ("Uses its model", Guess::Other)
+        );
+        assert_eq!(
+            step_text("1. a calls b (matched by name only)"),
+            ("1. a calls b", Some(Guess::Name))
+        );
+        assert_eq!(
+            step_text("2. a requests GET /b (matched by path only)"),
+            ("2. a requests GET /b", Some(Guess::Path))
+        );
+        assert_eq!(
+            step_text("3. b calls Card.refund (through a base type)"),
+            ("3. b calls Card.refund", Some(Guess::Base))
+        );
+        assert_eq!(step_text("4. b calls c"), ("4. b calls c", None));
+    }
+
+    #[test]
+    fn every_reason_is_known_by_its_word_and_by_its_words() {
+        for (guess, words) in Guess::WORDS {
+            assert_eq!(step_text(&format!("a calls b ({words})")).1, Some(guess));
+        }
+        let known = ["name", "base", "path", "route", "other"].map(Guess::parse);
+        assert_eq!(known, Guess::WORDS.map(|(guess, _)| guess));
+        assert_eq!(Guess::parse(""), Guess::Other);
     }
 
     #[test]

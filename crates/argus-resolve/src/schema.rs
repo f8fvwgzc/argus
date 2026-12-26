@@ -23,7 +23,7 @@ mod replay;
 mod words;
 
 use crate::shared::owners;
-pub(crate) use apart::{Apart, Known};
+pub(crate) use apart::{makes_tables, Apart, Known};
 use argus_core::schema::{
     compared, Database, Key, NoTable, Schema, SchemaOp, SchemaSite, SchemaSource, TableDef, WhyNoTable,
 };

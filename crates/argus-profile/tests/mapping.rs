@@ -713,6 +713,45 @@ fn javascript_frames() {
 }
 
 #[test]
+fn a_function_without_a_name_belongs_to_the_constant_it_is_written_in() {
+    let text = "\
+import { withUser } from \"./user\";
+export const list = withUser(async (req) => {
+  return req.rows.map((r) => r.id);
+});
+export const routes = createRoutes({
+  first: publicRoute.query(async (req) => {
+    return req.rows[0];
+  }),
+}); setTimeout(() => list());
+export const MOST = 50; export const pick = pipe((rows) => rows[0]);
+[1].forEach((x) => list(x));
+function total(rows) { return rows.length; }
+";
+    let r = Repository::new(&[("src/api.ts", text)]);
+    let url = format!("file://{}/src/api.ts", r.root().display());
+    let column = |line: usize, start: &str| text.lines().nth(line - 1).unwrap().find(start).unwrap() as i64;
+    let one = |line: usize, start: &str| {
+        let p = read(&cpuprofile(&[("", &url, line as i64, column(line, start))], "")).unwrap();
+        found(&map(&p, &r.symbols, r.root()), 1)
+    };
+    assert_eq!(one(2, "async"), "src/api.ts:2 list Around");
+    assert_eq!(one(3, "(r)"), "src/api.ts:2 list Around");
+    assert_eq!(one(6, "async"), "src/api.ts:5 routes Around");
+    assert_eq!(one(10, "(rows)"), "src/api.ts:10 pick Around");
+    // Behind a constant, and outside of all of them.
+    assert_eq!(one(9, "() =>"), "src/api.ts:1 top level of api.ts Around");
+    assert_eq!(one(11, "(x)"), "src/api.ts:1 top level of api.ts Around");
+    // What runs in a constant is named on the way, and what runs in the file itself is not.
+    for (line, start, way) in [(2, "async", &["list", "total"][..]), (11, "(x)", &["total"])] {
+        let total = ("total", url.as_str(), 12, column(12, "(rows)"));
+        let calls = [("", url.as_str(), line as i64, column(line, start)), total, total];
+        let p = read(&cpuprofile(&calls, "")).unwrap();
+        assert_eq!(map(&p, &r.symbols, r.root()).way, way);
+    }
+}
+
+#[test]
 fn a_named_function_without_a_symbol_belongs_to_the_one_around_it() {
     let r = Repository::new(&[("src/cart.js", CART_JS)]);
     let has = |name: &str| r.symbols.iter().any(|s| s.name == name);

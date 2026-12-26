@@ -29,7 +29,7 @@ For programs: `POST /argus/api/ask` and `GET /argus/api/ask/forms`
 
 | Question | Example |
 |---|---|
-| Where something is defined | `where is create_order defined` |
+| Where something is defined | `where is create_order defined`, a field or a column too: `where is total_cents` |
 | Who calls or uses it | `who calls create_order` |
 | What it calls or uses | `what does create_order call` |
 | What a change of it affects | `what breaks if create_order changes` |
@@ -48,10 +48,17 @@ Each question can be put in a few other words ("what uses …", "where is … us
 be plain, in back-ticks, a path, `path:line`, or a full name such as `routes.create_order`. A
 word for the kind helps when a name is used twice: `table orders`, `service orders_api`.
 
+A constant can be asked about too: where it is, who uses it, and what a change of it affects. It
+does not run, so its tests are those of the code that uses it. The graph holds the constants that
+TypeScript or JavaScript gives out with `export` and those that Python names in capitals, without
+those of its test files and those that begin with `_`. `list constants` lists them; a question for
+functions or classes does not.
+
 **A question that fits none of these is not answered.** Argus says so and shows the questions it
 knows. It does not guess what you meant, because a guess would look like an answer. A name that
 fits several things gives a list to choose from, with the things this question can be asked about.
-An id that does not fit the name is refused, not passed over.
+When only one of them is written by people and the others are generated, copied or for tests, the answer is
+about that one and names the others below it. An id that does not fit the name is refused, not passed over.
 
 The same question on the same graph gives the same answer, byte for byte, unless the search was
 cut short. No new links and no new files are looked at once two seconds have passed; then the
@@ -64,6 +71,10 @@ for it from there. `argus ask` says that it has no graph of it until there is on
 works in it, it gets a graph of its own, like any repository Codex works in (`auto_index`). A
 submodule is a part of the checkout around it. An indexed folder that is no checkout itself and
 only holds repositories has one graph of all of them.
+
+What a `.gitignore` names is not in the graph, unless git tracks it: a file that was added all the
+same is a part of the project. To keep such a file out of the graph, name it in an `.ignore`, which
+`rg` reads too. A folder that Argus may not open is left out as well, and `argus index` names it.
 
 The graph of a new worktree starts from a copy of the main checkout's when that one is ready and
 fewer than a quarter of the files differ. Then only the files that differ are read, and the graph is
@@ -125,6 +136,9 @@ it, and the code that reads and writes it.
   tables it reads, a table that was renamed or dropped, or one that only a file nobody runs creates.
 - Files that are kept and not run (below a folder `docs`, `examples`, `backup`, `archive` and the
   like) are left out when the repository has others. They count when they are all there is.
+- A client of Prisma may have any name (`db`, `tx`, `this.store`, `PrismaService`). The code that
+  uses it belongs to the table for certain when the source shows that it is such a client, also in
+  another file. When only the name says so, as for `ctx.db`, it is a *maybe*.
 - The table between two classes that a library makes by itself (Prisma, Django, JPA) is given too.
   One of TypeORM or MikroORM is given when its name is written.
 - A key to a table in the database that several services share is not certain, because nothing says
@@ -133,6 +147,8 @@ it, and the code that reads and writes it.
   that is no table the three closest are given, and the command ends with exit code 1.
 - `--database` takes the folder of a database, the end of it, or its id (`migrations:shop/db`).
   With `--json` it lists only the uses of that database, as the text does.
+- Where only tests are known to read or to write a table, the answer names the question of
+  `argus ask` that also gives the lines with its name and without a link.
 
 The command asks the running Argus first and else reads the repository's own graph, as `argus ask` does.
 For programs: `POST /argus/api/schema` with `{"repo": "/path/to/shop"}`.
@@ -143,7 +159,7 @@ A graph database is read like a SQL one, so a label that is there already is fou
 one is made. A node label is the table `:Person` and a relationship type the table `[:ACTED_IN]`.
 Their properties are the columns. A relationship type has the keys `start :Person` and
 `end :Movie`, which say which labels it joins. The names keep their case and never meet a SQL
-table: `users` does not find `:User`, and `argus schema Person` offers `:Person`.
+table: `users` does not find `:User`, and `Person` finds `:Person` where no table is called so.
 
 ```bash
 argus schema                 # the labels and relationship types with the tables
@@ -250,7 +266,7 @@ argus same --json              # the same as JSON
 ```
 
 ```
-ticket_text (shop/tickets.py:2-7) is nearly the same as, likeness 0.85, shelf_label (shop/labels.py:2-7), used by 1 other file
+ticket_text (shop/tickets.py:2-7) is nearly the same as shelf_label (shop/labels.py:2-7), likeness 0.85, used by 1 other file
     they differ in: `" - "` / `" / "`
 
 1 pair found. Compared: 1 function in 1 file changed since the last commit, with 121 functions of the other files in the same language.
@@ -273,16 +289,17 @@ There are two levels:
 - **What is not compared:** functions under 14 words, tests and helpers for tests (`testing/`,
   `test-utils/`, `cypress/`, `*.mock.*`), generated files (also those whose first comment says so),
   copied libraries, examples, build scripts, migrations, code in a `legacy` folder, functions inside another
-  one, code that is only there under a condition (`#[cfg]`), and functions whose name a framework, a trait or
-  a base class gives. Files that git ignores and the files of a worktree or a clone inside the checkout are no
-  part of it either.
+  one, code that is only there under a condition (`#[cfg]`), functions whose name a framework, a trait or
+  a base class gives, and a file of Vue, Svelte or Astro as a whole (the functions in it are). Files that git
+  ignores and the files of a worktree or a clone inside the checkout are no part of it either.
 - **Which pairs are not listed although they look alike:** two in the same file; the same file in two copies of
   a folder; the same method of two classes with one base; a pair where a comment says that it is a copy;
   a pair where the first comment of a file says that it is a copy (a licence that speaks of copies does not count);
   two packages of which the new one's does not depend on the other (a folder with its own `requirements.txt`,
   `pyproject.toml` or `package.json` is a package); two methods that each use an object of their
-  own type; two that call different functions of one name; two that each have a type of their own in the
-  signature, or each render a component of their own. The answer gives the number for each reason.
+  own type, or what the component around them holds; two that call different functions of one name; two that
+  each have a type of their own in the signature, or each render a component of their own. The answer gives
+  the number for each reason.
 - When three or more functions of a file have the same code as those of one other file, they are one line.
 - "Used by 3 other files" counts uses that are certain; "perhaps by 2 more" counts files whose use was
   found by the name alone. When the new place cannot use the old function as it is, the line says why:
@@ -329,24 +346,39 @@ Every group of rows has one of three words:
 | Word | Meaning |
 |---|---|
 | **Certain** | Read from the source: the same file, an import, `self`, a name written out |
-| **Maybe** | At least one link was matched by a name alone, or two pieces of code meet at a table that may be two tables |
-| **Unknown** | A call without a known target, or a line that names the thing without a link. Shown so that you can look. Never a fact |
+| **Maybe** | At least one link is a guess. The answer says what it rests on: *matched by name only*, *through a base type* (the call names the method of a base type or an interface, and this is the only class below that has it), *matched by path only* (a request and its endpoint), or *route not certain*. Or two pieces of code meet at a table that may be two tables |
+| **Unknown** | A call without a known target, a call through a base type that may run the thing, or a line that names it without a link. Shown so that you can look. Never a fact |
 
 - A chain is as sure as its weakest link. One guessed link makes the whole chain a *maybe*, and
-  the step that was guessed is marked.
+  the step that was guessed is marked. Where the guesses of a list rest on different things, its
+  title says only *not certain*, and each row says its own.
+- **A route is not certain** when nothing is seen to put its router into an application, when a part
+  of its path is worked out at run time, or when its handler was found by its name only.
 - **A table is known by its name only.** That one function writes `orders` and another reads
   `orders` is certain for each of them. That both mean the same table is certain only for code in
   the same language in one service, or in two services of which one imports the other. Anything
   else is a *maybe*: two services can each have an `orders`, and a test fills tables that
   production code never sees.
 - When something is unknown, the answer says "at least 3 callers", not "3 callers".
+- "Without a link" stands only over lines that no link of the graph explains, not over the other
+  definitions of a function. `export { Card };` in the file of `Card` is left out, and
+  `export { Card as Tile };` is shown, for others know it by that name. A name on more than 600 lines
+  is told with their number, and that they were not told apart.
 - Numbers count things, not names. Two functions called `save` are two callers, and the sentence
   gives the file of each. "All of them are in tests" is said only when nothing else uses it, not
   even a *maybe*.
 - A file that is gone since the last index is left out, and the answer names it. When a listed
-  file has changed, the answer says which one to look at again.
+  file has changed, the answer says which one to look at again. A graph that another version of
+  Argus made is told as that, and not as if files had changed.
 - Argus never says "nothing calls this". It says "The graph knows no caller", and how many
-  calls with that name have no known target.
+  calls with that name have no known target. The context pack of a request does the same: "The
+  graph knows no user of `total`, but the name `total` is also in 2 files", with the lines. It says as
+  well when only tests are known to use a thing, when code that calls the same method of a base type
+  may run it, and that a change affects "at least 4 symbols" when it did not look at all.
+- What cannot have a known user is not told as if it had none. The graph has no link from who reads a
+  property: "`Cart.total` is a property, and the graph does not know who reads it." A method that runs
+  through a base type: "No known call names `StripeProvider.refund` itself. 1 call is of the same
+  method of a base type or an interface and may run this one."
 
 ## The vocabulary
 
@@ -371,8 +403,8 @@ these 15 relations, and each can be said in both directions.
 | service | depends on | service | is needed by |
 | table | refers to | table | is referred to by |
 
-A *symbol* is a function, a method, a class, a type or a module. A *service* is a top folder of
-the repository with code in it.
+A *symbol* is a function, a method, a class, a type, a constant or a module. A *service* is a top
+folder of the repository with code in it.
 
 ## The rules
 
@@ -389,7 +421,8 @@ Five rules say what follows from several links:
 Some questions use a rule with fewer steps. "Which tests cover X" follows *covers* for 6 steps and,
 for tests that get there by a request or a message, *flows to* for 8. "Which endpoints use X"
 follows *flows to* for 8 when X is code. *Reaches* does not follow messages on a queue; the answer
-names the queues it stopped at, and counts the requests whose endpoint is not known.
+names the queues it stopped at, and counts the requests whose endpoint is not known. The tests of a
+constant are those that a change of it *affects*.
 
 A fact from a rule carries its **premises**: the stored links, in order, from one end to the
 other. Before an answer shows such a fact, every premise is looked up again, and a chain that
@@ -399,6 +432,23 @@ in a terminal the chain is printed under the row. `argus impact X --why NAME` an
 
 Facts from rules are worked out when you ask. **None is stored**, so none can be out of date
 while the links under it are right.
+
+**A call through a base class or an interface** is told apart. `provider.refund()` names the method
+of the interface, and the method of the object runs; which object that is, the source does not say.
+So `argus ask "who calls StripeProvider.refund"` and `argus impact` name who calls the same method of
+the interface as callers that *may run* this one, and count them on their own. A call on an object that is
+written as a `CardProvider` is not among them: it never runs the method of a sister type. `argus trace` marks
+such a step `[may run]`, follows it only where one method is possible, and else names all of them.
+"How does A reach B" goes over one such call when there is no other way, and calls that way *unknown*.
+Where a class has to say what it implements and only one has the method, the graph has a link to that
+one. It is a guess, and the answer says *through a base type*.
+
+In TypeScript and Python a class can fit an interface or a `Protocol` without naming it. When it has all
+of the methods and is in the same package, the calls of the interface are told for it in the same way, and
+a note says so: "The class fits the interface `Shelf` by its methods, without naming it." Calls in tests are
+left out there, because a test makes the object that it calls. So is an interface with one method of one word,
+such as `run`, for too many classes have one, and of two interfaces with one name the one that the file of the
+class does not name, where it names the other.
 
 ## Checked claims in code reviews
 
@@ -439,29 +489,68 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
 
 **The graph**
 
-- *Certain* calls: a first sample had 0 wrong ones of 75, and it was too small. A review then found a
-  fault it had missed: a bare name was linked to the function of that name in the same file, also
-  when it was a parameter, a local value or an import. That is repaired. It took away or lowered 298
-  certain links in the repositories it was checked on; 60 of them were read by hand, 45 were wrong
-  and 15 had been right. In a new sample of 92 certain calls in four repositories (Python,
-  TypeScript, JavaScript, Go and Rust), read by a reader that had not written the rules, 1 was
-  wrong, 1.1% (95% interval 0.2% to 5.9%). It was one of 686 of its kind: a Python module was taken from an
-  old copy among the tests. That is repaired too. A module that is in several places counts only
-  when its folder is the one of the importing file, one above it, or a `src` beside those.
-- *Maybe* links: 13 of 180 guessed calls that were read by hand are wrong, 7.2% (95% interval
-  4.3% to 12.0%). Before this work it was 74 of 180, 41%. None of the 106 right ones in that
-  sample was lost. One reader judged them, in three repositories; Java, C# and PHP were not in it.
-- **3% to 40% of the calls to a name of the repository have no known target**: graphify 3%, rtk 14%,
-  headroom 15%, graphiti 21%, hindsight 22%, token-optimizer 36%, Argus itself 36%, omnigraph 40%.
-  This is why answers say "at least".
-- Python's search path is not known. A module that a script only finds because it changes
-  `sys.path` has no link, or a guessed one, when the repository has it in several places.
+- *Certain* links: 260 were drawn at random from ten repositories on 2026-12-26 (160 calls and 100
+  other uses; Python, TypeScript, JavaScript, Go and Rust) and read in the source by readers that had
+  not written the rules. None was wrong (95% interval 0% to 1.5%). A sample does not find a fault that
+  is rare. So programs that were written for this check followed the names of 539,000 certain links on
+  their own; for TypeScript and JavaScript the compiler did. 85 were wrong, and what they had in common
+  is repaired. Calls on an object (`store.save()`) were only sampled in that check.
+- *Maybe* links: 32 of 120 guessed calls from the same ten repositories were wrong, 27%. What they had
+  in common was repaired, and of a second sample of 120 from the repaired graph 15 were wrong, 12.5% (95%
+  interval 8% to 20%). So a *maybe* is worth a look, and no proof. For 0.3.0 this page said 7.2%. The two
+  cannot be compared: most of the easy guesses of that time are certain links today, and what is left
+  is the harder part. No Java, Kotlin, C# or PHP was in these samples.
+- **0.2% to 33% of the calls to a name of the repository have no known target.** Counted on 2026-12-27 in
+  eleven repositories, a name once for each function that calls it: graphify 0.2%, rtk and graphiti 2%,
+  SpannerCG 3%, hindsight and headroom 4%, Argus itself and caveman 6%, omnigraph 12%, codex 13%,
+  token-optimizer 33% (it loads its own modules in a way that is not read). Of the 671,000 calls 85% have a
+  certain target and 4% a guessed one. With 0.5.1 it was 10% for rtk and 13% for hindsight, counted in the
+  same way. A call of a very common name on an object of unknown type (`x.get()`) is in none of these
+  numbers, because no link is drawn for it. This is why answers say "at least".
+- **What a match by name is.** When nothing in the source says where a called name comes from, the
+  only thing of the repository that has this name is taken, as a *maybe*; of two nothing is taken. Left
+  out is what the code cannot call: a function inside another function, a private one of another file
+  (`private` in Java, Kotlin, Scala, Swift and C#, without `pub` in Rust, with a small letter in Go), one that
+  a module of TypeScript or JavaScript does not hand out, and one of a Rust crate that the
+  own `Cargo.toml` does not need. Nothing is taken for a global of the language or the browser (`new
+  DataView(bytes)`), for a name that an import takes from a library, or for a method that is called
+  straight on an object that a library made (`lock.locked()`). Behind a longer path
+  (`stripe.charges.refund()`) it can still be a wrong *maybe*. So can a function in an object that another
+  function returns directly, because that one is no symbol and its namesake is.
+- Python's search path is not known. The link to a module is certain when its folder is one that the
+  importing file is in, when a project of the repository that can be installed has it (`pyproject.toml`,
+  `setup.py`), or when a file around the importing one has the imported name at its top. Else it is a
+  *maybe*, and where the repository has the module in several places there is none: so it is with one that
+  a script only finds because it changes `sys.path`. What a program loads by its path
+  (`spec_from_file_location`) or takes out of `sys.modules` is matched by name only. A library that is
+  called like a folder of the repository (`agent_framework` beside `agent-framework/`) can be taken for
+  it, as a *maybe*.
+- A package of Python that loads its names when they are asked for (`def __getattr__(name)` in an
+  `__init__.py`) is read where the names stand there: with an `import` for each, or in a table of the
+  names and their modules. Not read are `lazy_loader.attach`, and a table that goes the other way round
+  (`{"shop.orders": ["Order", "close"]}`).
+- **pytest.** A test leads to the fixtures that it asks for by the names of its parameters, by
+  `usefixtures` and by `getfixturevalue`: to the one in its class, in its file, or in the nearest
+  `conftest.py` above it, as pytest does. The parameter then has the type of what the fixture gives, so
+  `order.close()` in the test leads to `Order.close`. Of a fixture with `autouse=True` the answer says for
+  which tests it runs, and does not list them one by one. Not read are `pytest_plugins`, a fixture that
+  comes in by `import *` or is imported under another name, and a `@patch` on a whole class.
 - **What a call on an object leads to.** In Java, Kotlin, C#, Go, Python, TypeScript, JavaScript and
   Rust, Argus reads the type where the source writes it: a field, a parameter, a variable, what a
   function returns (`mapper.map(x)` with `private final OwnerMapper mapper`). It follows fields and
   results step by step, and bases. Such a link is *certain* when each step is written, and a *maybe*
   when a type was found only by its name. Behind an interface with one implementation, the call
   leads to the method of the interface, and as a *maybe* to the one that runs.
+  In Python, TypeScript and JavaScript an object that one file makes and others import is followed
+  too: `export const client = new ApiClient()`, `service = OrderService()`, an object literal with
+  functions in it. What another file puts into such an object later is not seen. What a function
+  hands back is followed as well (`const { addItem } = useCart()`, `store = open_store()`), and
+  a function needs no written type when all its `return`s give the same. A variable that holds a method
+  (`save = store.save`) leads to it, and so does one that is handed on (`Thread(target=worker.loop)`). In
+  TypeScript a type that is written as `type Store = { save(): void }` is one as an `interface` is; what
+  stands in a `namespace` is found by its name only. The functions in a store of
+  zustand, Pinia, Redux Toolkit or tRPC are in the graph with their users. Not followed are the client
+  of tRPC, a store that a function makes, and one put together of several slices.
   On 22 projects that were not looked at while the rules were written (1,138 calls listed by reading
   their code), 881 calls are found, 696 of them as certain; 2 lead to a wrong function, and 36 of 390
   calls into a library are linked to a function of the repository all the same (0.3.0).
@@ -470,11 +559,35 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   generated code (Lombok, macros), and a dependency container that picks one of two
   implementations. In Python and TypeScript a call on an object whose class lacks the method
   is left out, also where an attribute holds a function (a field `ops: Ops` set to functions):
-  the old guess by name was sometimes right there. In Rust a type that another module hands on
-  (`pub use X as Y`) and a method reached through `Deref` are a *maybe* by name. A function written
-  more than once under one name (overloads, several `impl From`, `cfg` variants) is a *maybe*,
-  since which one runs is not worked out. Inside Kotlin's `apply`, `with` and `run`, a bare name
-  or `this` gets no link.
+  the old guess by name was sometimes right there. In Rust a method reached through `Deref` is a
+  *maybe* by name. Overloads and several `impl From` are a *maybe*, since which one runs is not
+  worked out. Of two functions of one name in one file, by `#[cfg]` or `if`, the first is named, and
+  the other stands among the lines. Inside Kotlin's `apply`, `with` and `run`, a bare name or `this`
+  is at most a *maybe*.
+- Python: an import that a function writes itself holds there and nowhere else. When the module
+  imports a name in more than one way, or sets it to something else than `None`, the link is a
+  *maybe*. Not seen: that a `from store import *` further down brings in another one of that name.
+- Rust: a function and a type are followed through `use`, `pub use` and `mod`, also into the other
+  crates of the repository, and such a link is certain. Where `#[cfg]` chooses between two things of
+  one name, none is chosen. A name that no module on the way has can be made by a macro: then it is
+  a *maybe*, when one function of the repository is called so.
+- Java, Kotlin and C#: a function that is called by its name alone is followed through `import static`
+  and `using static`, and in Kotlin through `import` and the package. Such a link is certain where
+  nothing that is not in the repository can have a function of that name: a base of a type around the
+  call, or a library that is imported with `*` beside it. Else it is a *maybe*. In Kotlin it is one too
+  where another package that the file sees has such a function, since the arguments are not compared,
+  and in each lambda, since what runs the lambda can give it an object with such a function.
+- A type that is written in several places is one thing: a type of Rust with `impl` blocks in other files
+  of its crate, and a `partial class` of C#. The answers take all of them together and name the other
+  places. Of two types of Rust with one name in one crate nobody says whose such a block is.
+- A class that is only named as a type has users too. In Python, TypeScript and JavaScript that is
+  everybody who names it. In C#, Go, Java, Kotlin and Rust it is the functions that have it in their
+  parameters or their result, and the classes that have it in a field; what a body names there is
+  found among the lines. A second name (`typealias` of Kotlin, `type Shelf = store.Shelf` of Go) and
+  a `delegate` of C# are types too, with users of their own.
+- Java, Kotlin and C#: a type nested in what a class extends comes before the one of the package, when
+  the base is in the repository. In C# none is taken where a `using` inside the namespace has a type
+  of the name too.
 - Go: a call through a package is certain when the import and `go.mod` (`module`, `replace` with a
   folder that has its own `go.mod`) lead to a folder of the repository that defines the name once.
   A package of the standard library (the list of Go 1.27.4) or of another repository is never a
@@ -555,7 +668,7 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   only the last part of a path fits is then a *maybe*. Not read: a `vendor` folder (`go` then
   builds from it), what modules from outside the repository require (they can raise a version
   further), `go.sum`, a folder in a `use` line that is a symbolic link, Go files that a
-  `.gitignore` leaves out (`go` builds them), files that Argus does not index (generated `.pb.go`
+  `.gitignore` leaves out and git does not track (`go` builds them), files that Argus does not index (generated `.pb.go`
   files, assembly files, an `.m` file that looks like MATLAB, folders it skips such as `build`),
   tags given with `-tags`,
   and settings of Go newer than 1.27.4. A name defined once per system in files for different
@@ -568,17 +681,27 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
 - Tables, queues and endpoints are read in Python, TypeScript, JavaScript, Rust, Go, Java, Kotlin
   and C#, for the frameworks the readers know. In the other languages there are calls and
   definitions.
-- Which table a line of code means is certain only when its own service, or a folder that holds
-  nothing but the database, describes it. A table of another service is a *maybe*, also when it is
-  the only one of that name.
+- Which table a line of code means is certain only when its own service describes it, or a folder
+  that holds nothing but the database does and nothing else in the repository describes a table of
+  that name. A table of another service is a *maybe*, also when it is the only one of that name.
+  Of several the one of the service whose code the file imports comes first: a test in `tests/`
+  that imports `src/db` means the tables of `src`.
 - Routes are read where code declares them in the way of a framework the readers know. Python:
   decorators as FastAPI and Flask have them (`@app.get`, `@app.route`, `@app.api_route`),
-  `app.add_api_route(path, handler)`, and `Route(path, handler)` of Starlette in a list or a `Mount`.
-  TypeScript and JavaScript: Express (`app.get(path, handler)`, `router.route(path)`) and NestJS
+  `app.add_api_route(path, handler)`, `Route(path, handler)` of Starlette in a list or a `Mount`,
+  and `urlpatterns` of Django.
+  TypeScript and JavaScript: Express, Fastify, Hono, Koa routers and Elysia
+  (`app.get(path, handler)`, `router.route(path)`, `app.route({ method, url, handler })`) and NestJS
   controllers. Rust: axum, actix-web, poem and rocket. Go: net/http, gin, echo, fiber, chi and
   gorilla/mux. Java and Kotlin: Spring, JAX-RS, Micronaut and Ktor. C#: ASP.NET controllers,
   minimal APIs and FastEndpoints. A route that is declared in another way (`@mcp.custom_route`, a
   table of paths) is not in the graph. Answers that list endpoints say so.
+- **Django.** A route is certain when the way to it is written from `ROOT_URLCONF` on; without that
+  setting it is a *maybe*, and so is a path with a part that is worked out when the program runs, or
+  with a pattern that can be several things (`(old|new)`). A view answers `ANY` when neither its
+  decorators, nor its methods, nor a known class of Django or its REST framework say more. Not read:
+  `request.method` inside of a view, `method_decorator`, django-ninja, and the pages of
+  `admin.site.urls` and of other packages.
 - **Next.js and SvelteKit** make a route from the folder of a file. Read are `app/**/route.ts`
   (one route for each exported method), `pages/api/**` (the default export, for any method) and
   `src/routes/**/+server.ts`, with groups, slots, private folders, `[id]`, `[...path]` (written
@@ -590,8 +713,8 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   that a module, an object or a class holds (`export const GET = books.list`). An export that is a
   text, a number, an object or a list is no route. With a wrapper (`withRole(createBook, ADMIN)`) the
   handler is the exported name, and `createBook` is a *maybe* when it is the only function among the
-  names; of two functions none is named. A file imported by `@/` is looked for in the project and its
-  `src`, as a *maybe*: `tsconfig.json` is not read.
+  names; of two functions none is named. A file imported by `@/` is found by the `paths` of
+  `tsconfig.json`. Without them it is looked for in the project and its `src`, as a *maybe*.
   Not read: pages (`page.tsx`), server actions (`"use server"`), middleware, `rewrites()` and
   `redirects()`, metadata files (`sitemap.ts`), folders whose name begins with a dot
   (`app/.well-known`) and those that are never indexed (`app/api/build`, `app/api/dist`), files that
@@ -605,11 +728,46 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   have stays open. A route that names the path comes before `{...}`. An address on the internet
   (`https://maps.example.com/api/books`) stays open when the path fits, and never goes to a `{...}`.
   Hosts without a dot, numbers, `localhost`, `.local`, `.internal` and `.test` can be the repository.
-- **Requests** are read where the address is written in the call: `fetch`, axios, got, ky and
-  superagent, and the key of `useSWR`. One whose address comes from a variable of another file or from
-  a function, one that goes through a function of the project (`api("/api/books")`), and everything in
-  `.svelte`, `.vue` and `.astro` files is not in the graph. "The graph knows no caller" is then no
-  proof that there is none, and the answer says so.
+- **The same method and path in two services** (`GET /health` in `orders/` and in `billing/`) are two
+  endpoints, each with its own handler, line and tables. Two programs in one service (`apps/orders`
+  and `apps/billing`) share one, unless Next.js or SvelteKit makes the route.
+- **Requests** are read where the address is written in the call: `fetch` and what stands for it
+  (`options.fetch ?? fetch`, an argument of the type `typeof fetch`), axios, got, ky, superagent and
+  openapi-fetch, the key of `useSWR`, `useFetch` of Nuxt, `new EventSource`, `navigator.sendBeacon`,
+  and what a test asks its own program (`request(app).get("/orders")` of supertest, `app.request` of
+  Hono, `app.inject` of Fastify). In TypeScript and JavaScript a part of a request can stand somewhere
+  else, and is followed there, also through the imports into another file:
+  - the client: `axios.create({ baseURL: "/api" })`, `ky.create`, `got.extend`, `ofetch.create`, one
+    that is made of another one, and one that a function gives (`useApi()`, `createApi("/api")`), also
+    as an object with the functions `get`, `post` and so on. What stands in front for a client that a
+    function is handed (`(client) => client.get("/orders")`) is not known;
+  - the address: a constant, a member of an object (`ROUTES.orders.list`) or of an enum, and a
+    function that only gives an address (`orderUrl(id)`);
+  - the function that sends it: `send("/orders", { method: "POST" })`, also a method of a class or of
+    an object, one that a hook gives (`const { get } = useApi()`), and one that hands the address on
+    to the next one. The request is then one of the caller. In front of it stands what the class is
+    made with, when its own file makes it, and what it hands to the class that it extends
+    (`super("/api")`).
+
+  In Python these are the client (`httpx.Client(base_url=...)`) and the constants, but no functions.
+  A name of another file that is given two values is not followed, nor is a function that sends what
+  it is given to two addresses, or one that puts the address together from two arguments. When only
+  the running program knows the front of an address (`process.env.API_URL`), the rest must be the
+  whole path of a route: that a longer route ends with it is no reason to name that one. Not read are
+  `axios.defaults.baseURL` for other files, `XMLHttpRequest`, `$.ajax`, the endpoints of RTK Query, and a
+  function that a hook makes with `useCallback`. "The graph knows no caller" is then no proof that
+  there is none, and the answer says so.
+- **Vue, Svelte and Astro.** A file is a component, and its script and the code in its markup are read
+  like TypeScript, so what it imports is certain. Without an import a link is a *maybe*, and there is one
+  only when exactly one thing has the name: a component that an app registers by a written name
+  (`app.component("BaseButton", BaseButton)`), and in a project of Nuxt what its folders make known.
+  `$cart` of Svelte is the store `cart`. A page of SvelteKit leads to `load` and to the actions of the
+  `+page.server.ts` and `+page.ts` beside it. Not read: markup in another language (`lang="pug"`), code with
+  signs written as `&quot;` in an attribute, components that are registered in a loop, a function under
+  another name in the options (`methods: { money: formatMoney }` is a use of it and no call), `mapActions`, a
+  call on another component (`this.$refs.list.reload()`, `modal.close()` behind `bind:this`), the settings of
+  `nuxt.config`, the data that a layout or `+page.server.ts` hands on to other files, `astro:actions`, content
+  collections and MDX. That a component renders itself is not told.
 - In Rust the route can stand above the handler (`#[utoipa::path(get, path = "/books")]`). It is a
   route where a router of utoipa-axum names the handler (`routes!(list_books)`), with the prefixes of
   `nest` and `context_path`, also through several files. While other handlers are named and one is
@@ -621,12 +779,32 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   of `register_blueprint` takes the place of the one that the blueprint has itself. An `APIRouter` or a
   `Blueprint` serves nothing alone: while nothing is seen to put it into an application, its path is a
   *maybe*, as written. A `StaticFiles` mount is no route, and `root_path` changes none.
+- In TypeScript and JavaScript a route has the prefixes of `app.use("/orders", orders)`, of `register`
+  with a `prefix` (Fastify), `route` and `basePath` (Hono), `group` (Elysia), the one that a router
+  has itself, and in NestJS those of `setGlobalPrefix` (but for the routes in its `exclude`), the
+  modules and `RouterModule`: also through
+  several files, through a function that is given the application (`addRoutes(app)`) or that makes the
+  router, and, as a *maybe*, through an object that holds it (`new Orders().router`). A prefix that is
+  a constant of the file makes the path a *maybe*, and one of another file is written `{}`. A router
+  serves nothing alone: while nothing is seen to put it into an application, its path is a *maybe*, as
+  written. Four more are only a *maybe*: a path with a version of NestJS (`/v1`), because the
+  application can take the version from somewhere else; what a loop over a list of the same file
+  registers (`routes.forEach((r) => app.use(r.path, r.router))`); the routes on a name that the file
+  has for two routers, because nobody tells them apart; and the routes of a plugin in
+  `fastify-plugin`, which are told without the prefix it is registered with, because Fastify gives them
+  none. Not followed are the folders that `@fastify/autoload` reads, a module of NestJS that a function
+  puts together (`{ module: X, controllers: [...] }`) and a loop over a list from another file.
+  The rest of a path (`/files/*path`) is written `{...}`, and a path with a part that can be left out
+  (`/orders/:page?`, `/orders{/:page}`) is two routes.
+  A function that is written in its route (`app.get("/orders/:id", async (req, res) => { ... })`) is a
+  symbol, `GET_orders_id`, with the whole registration as its text: what it calls, and what else the
+  route is given (`auth`, `validate(schema)`), belongs to this route and to no other one of the file.
 - A route that only a test registers is not what the program calls. When a test registers the path of a
   URL that names a host on the internet, nothing is said about which of the two the program means.
-- A `pub use` in Rust and the names of other crates are not followed. A router that is mounted
-  through one of them keeps its routes as they are written, without the prefix, and they are a
-  *maybe*. So is the route of a function that builds a router and that nobody calls, in a program
-  where the other routers are followed from `main`.
+- A router of Rust is followed through `use`, `pub use` and the names of the other crates in the
+  repository. Where `#[cfg]` chooses between two of one name, their routes stay as they are written,
+  without the prefix, and they are a *maybe*. So is the route of a function that builds a router and
+  that nobody calls, in a program where the other routers are followed from `main`.
 - In Go, the fields that a query of GORM names lead to their tables (`Preload("Author.Person")`,
   `Joins("Author")`, `clause.Associations`, `Association("Tags")`), also when the models are in other
   packages, and to the table between them (`many2many`). A field whose type the reader cannot tell
@@ -732,7 +910,7 @@ for code on LadybugDB; no code was copied and it is not a dependency:
 | Storing derived facts | They would go out of date, and one wrong guess would spread through all of them |
 | The proxy answering Codex in the model's place | A wrong answer would replace the model's work without you seeing it. In a trial, 3 of the 5 messages that were picked as simple questions were none |
 | New tools for Codex, or a map of the repository in every prompt | Each adds tokens to every request. A published study with Codex found 34% to 50% higher cost with such files and no reliable gain |
-| "Nothing calls this", lists of unused code | With 3% to 40% of the calls without a target that cannot be known |
+| "Nothing calls this", lists of unused code | With up to a third of the calls without a target that cannot be known |
 | Sending claims that were not found back to the model | It costs a turn, and the check can be wrong. First it is counted how often it happens |
 | A number for "tokens saved" | It would rest on an assumed constant, not on a measurement |
 

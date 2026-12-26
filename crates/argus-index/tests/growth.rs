@@ -61,6 +61,11 @@ const SHAPES: &[(&str, &str, usize, Make)] = &[
         let values = each(n, |i| format!("b{i},"));
         format!("const {{ {names} }} = g({values})\n")
     }),
+    ("constants in one pattern", "ts", 500, |n| {
+        let names = each(n, |i| format!("a{i},"));
+        let values = each(n, |i| format!("'b{i}',"));
+        format!("export const {{ {names} }} = g({values})\n")
+    }),
     ("calls of what a long function hands back", "ts", 250, |n| {
         let body = each(n, |i| format!("const x{i} = 1;\n"));
         let calls = each(n, |i| format!("const y{i} = make(); y{i}();\n"));
@@ -81,6 +86,91 @@ const SHAPES: &[(&str, &str, usize, Make)] = &[
         let functions = each(n, |i| format!("function h{i}() {{}}\n"));
         let uses = each(n, |i| format!("app.get('/{i}', h{i});\n"));
         format!("{functions}function f() {{\n{uses}}}\n")
+    }),
+    ("routes in one chain", "ts", 250, |n| {
+        let routes = each(n, |i| format!("  .get('/{i}', (c) => c.text('x'))\n"));
+        format!("const app = new Hono()\n{routes};\n")
+    }),
+    ("handlers that are written in their routes", "ts", 400, |n| {
+        each(n, |i| {
+            format!("app.get('/{i}', async (req, res) => res.json(await load({i})));\n")
+        })
+    }),
+    ("clients that are made of each other", "ts", 400, |n| {
+        let clients = each(n, |i| {
+            format!(
+                "const c{} = c{i}.$extends({{}});\nawait c{i}.order.create({{}});\n",
+                i + 1
+            )
+        });
+        format!("const c0 = new PrismaClient();\n{clients}")
+    }),
+    ("types that are made of each other", "ts", 400, |n| {
+        each(n, |i| {
+            let (next, more) = (i + 1, i + 2);
+            format!("type T{i} = T{next} & T{more};\nfunction f{i}(tx: T{i}) {{ tx.order.create({{}}); }}\n")
+        })
+    }),
+    ("types that lead back to each other", "ts", 50, |n| {
+        each(n, |i| {
+            let (next, more) = ((i + 1) % n, (i + 7) % n);
+            format!("type T{i} = T{next} | T{more} | T{next}[];\nfunction f{i}(x: T{i}) {{ x.run(); }}\n")
+        })
+    }),
+    ("types that lead back to each other", "py", 50, |n| {
+        each(n, |i| {
+            let (next, more) = ((i + 1) % n, (i + 7) % n);
+            format!("T{i} = T{next} | T{more} | list[T{next}]\ndef f{i}(x: T{i}):\n    x.run()\n")
+        })
+    }),
+    ("requests to a server", "ts", 400, |n| {
+        let requests = each(n, |i| format!("const r{i} = request(app).get('/{i}');\n"));
+        format!("const app = express();\n{requests}")
+    }),
+    ("addresses in one object", "ts", 500, |n| {
+        let addresses = each(n, |i| format!("a{i}: '/{i}',\n"));
+        let uses = each(n, |i| format!("const f{i} = () => fetch(URLS.a{i});\n"));
+        format!("const URLS = {{\n{addresses}}};\n{uses}")
+    }),
+    ("an address that gets longer and longer", "ts", 300, |n| {
+        let steps = each(n, |i| format!("url += '/{i}'; send(url);\n"));
+        format!("function f() {{\nlet url = '/a';\n{steps}return fetch(url); }}\n")
+    }),
+    ("clients that one long function makes", "ts", 300, |n| {
+        let functions = each(n, |i| format!("f{i}: (path) => fetch(base + '/{i}' + path),\n"));
+        let clients = each(n, |i| format!("const c{i} = make('/{i}');\nc{i}.get('/a');\n"));
+        format!("const make = (base) => ({{\n{functions}get: (path) => fetch(base + path) }});\n{clients}")
+    }),
+    ("requests of one function", "ts", 300, |n| {
+        let requests = each(n, |i| format!("run(() => fetch(path + '/{i}'));\n"));
+        let calls = each(n, |i| format!("f('/{i}');\n"));
+        format!("function f(path) {{\n{requests}}}\n{calls}")
+    }),
+    ("requests to what one argument has", "ts", 500, |n| {
+        let names = each(n, |i| format!("a{i}: {{ b{i} = '/a' }},"));
+        let requests = each(n, |i| format!("fetch(b{i});\n"));
+        format!("function f({{ {names} }}) {{\n{requests}}}\n")
+    }),
+    ("functions that hand an address on", "ts", 400, |n| {
+        let functions = each(n, |i| {
+            format!("const f{} = (path) => f{i}(path);\nf{i}('/{i}');\n", i + 1)
+        });
+        format!("const f0 = (path) => fetch(path);\n{functions}")
+    }),
+    ("addresses that are made of each other", "py", 400, |n| {
+        let addresses = each(n, |i| format!("A{} = f'{{A{i}}}/{i}'\n", i + 1));
+        let requests = each(n, |i| format!("def f{i}():\n    requests.get(A{i})\n"));
+        format!("A0 = '/a'\n{addresses}{requests}")
+    }),
+    ("functions that are given a server", "ts", 400, |n| {
+        each(n, |i| {
+            format!("function add{i}(app) {{ app.use('/{i}', b{i}); }}\nadd{i}(app);\n")
+        })
+    }),
+    ("routers in each other", "ts", 400, |n| {
+        let routers = each(n, |i| format!("const r{i} = Router();\n"));
+        let uses = each(n, |i| format!("r{i}.use('/{i}', r{});\n", i + 1));
+        format!("{routers}{uses}")
     }),
     ("variables made of each other", "py", 1000, |n| {
         format!(
@@ -123,6 +213,70 @@ const SHAPES: &[(&str, &str, usize, Make)] = &[
         each(n, |i| {
             format!("import {{ a{i} }} from 'm{i}'\nclient.emit('x{i}', 1)\n")
         })
+    }),
+    ("elements of a component", "vue", 500, |n| {
+        let row = |i| format!("<Row v-for=\"a{i} in b\" :key=\"a{i}\" @go=\"f{i}(a{i})\">{{{{ g(a{i}) }}}}</Row>\n");
+        let functions = each(n, |i| format!("function f{i}() {{}}\n"));
+        format!(
+            "<template>\n{}</template>\n<script setup>\n{functions}</script>\n",
+            each(n, row)
+        )
+    }),
+    ("elements in each other", "vue", 500, |n| {
+        let (start, end) = (each(n, |i| format!("<li v-for=\"a{i} in b\">\n")), "</li>".repeat(n));
+        format!("<template>{start}{end}</template>\n")
+    }),
+    ("markup that never ends", "vue", 4000, |n| {
+        format!("<template>\n{}</template>\n", "<p :a=\"b>{{ c <!-- <d \n".repeat(n))
+    }),
+    ("markup that is no code", "vue", 1000, |n| {
+        format!("<template>\n{}</template>\n", "<p :a=\"b c\">{{ d( }}</b>\n".repeat(n))
+    }),
+    ("functions of the options", "vue", 500, |n| {
+        let methods = each(n, |i| {
+            format!("f{i}() {{ this.f{}(); g(this.f{i}); this.f{i}.a; }},\n", i + 1)
+        });
+        format!("<script>\nexport default {{ methods: {{\n{methods}}} }}\n</script>\n")
+    }),
+    ("blocks of a component", "svelte", 500, |n| {
+        let block = |i| {
+            format!(
+                "{{#each $b as a{i} (a{i}.c)}}<Row {{a{i}}} on:go={{f{i}}}>{{g(a{i})}}</Row>{{:else}}{{d}}{{/each}}\n"
+            )
+        };
+        let functions = each(n, |i| format!("function f{i}() {{ $b = []; }}\n"));
+        format!("<script>\nlet b;\n{functions}</script>\n{}", each(n, block))
+    }),
+    ("blocks in each other", "svelte", 500, |n| {
+        let start = each(n, |i| format!("{{#if a{i}}}<p>{{#each b as a{i}}}\n"));
+        format!("{start}{}\n", "{/each}</p>{:else}{c}{/if}".repeat(n))
+    }),
+    ("blocks that never end", "svelte", 2000, |n| {
+        "{#each a as b}<p c={d} e={f <!-- {#if g\n".repeat(n)
+    }),
+    ("blocks that are no code", "svelte", 1000, |n| {
+        "{#each a b as c}<p d={e f}>{g(}</b>{/if}\n".repeat(n)
+    }),
+    ("markup in code", "astro", 500, |n| {
+        let row =
+            |i| format!("{{a.map((b{i}) => <Row {{b{i}}} c={{f{i}(b{i})}}>{{b{i} && <i>{{b{i}}}</i>}}</Row>)}}\n");
+        let functions = each(n, |i| format!("function f{i}() {{}}\n"));
+        format!("---\n{functions}---\n{}", each(n, row))
+    }),
+    ("much markup in one piece of code", "astro", 1000, |n| {
+        format!(
+            "{{a.map((b) => (<ul>\n{}</ul>))}}\n",
+            "<li {b}>{b ? <A/> : <B>{b}</B>}</li>\n".repeat(n)
+        )
+    }),
+    ("markup that never ends", "astro", 4000, |n| {
+        "{a.map((b) => <p c={d}><!-- {e\n".repeat(n)
+    }),
+    ("markup that is no code", "astro", 1000, |n| {
+        "{a b}<p c={d e}>{f(}</p>{<g>}\n".repeat(n)
+    }),
+    ("lines that could end the frontmatter", "astro", 4000, |n| {
+        format!("---\nconst a = `\n{}", "---\n\n".repeat(n))
     }),
 ];
 

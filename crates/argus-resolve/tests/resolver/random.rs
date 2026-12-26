@@ -4,11 +4,11 @@
 //! the same output for shuffled input) and through the checks below, which are
 //! worked out from the output and the input without the resolver's own rules.
 
-use crate::support::{exposes, run, tables_named, Repo};
+use crate::support::{assert_same, exposes, is_by_client, node, run, shuffled, tables_named, Repo, Ways};
 use argus_core::schema::{Key, KeyKind, Reference, SchemaOp, SchemaSource, TableDef};
 use argus_core::{
-    fact, file_id, kind, normalize_route, service_id, CallSite, EdgeRec, EdgeType, NodeLabel, ResolveInput, Resolved,
-    SymbolRec,
+    at_top, described, fact, file_id, kind, modules, normalize_route, service_id, CallSite, EdgeRec, EdgeType,
+    FactSite, NodeLabel, ResolveInput, Resolved, SymbolRec,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -86,6 +86,76 @@ const TS_MODULES: &[&str] = &[
     "./src/util",
     "../../../x",
 ];
+/// Specifiers that only the settings of a project explain.
+const NAMED_MODULES: &[&str] = &[
+    "@/util",
+    "@/app",
+    "@/src",
+    "~/lib",
+    "#util",
+    "#lib/app",
+    "src/util",
+    "util",
+    "@w/kit",
+    "@w/kit/util",
+    "@n/kit/lib",
+    "kit",
+    "$lib/util",
+    "express/app",
+    "node:util",
+];
+/// Settings, and what one line of them can say: its key, its detail, its places.
+const SETTINGS: &[(&str, &str, &str, &[&str])] = &[
+    ("tsconfig.json", modules::PATH, "@/*", &["./*", "./src/*", "./n/*"]),
+    ("tsconfig.json", modules::BASE, "", &[".", "w", "./n/"]),
+    (
+        "w/tsconfig.json",
+        modules::PATH,
+        "@/*",
+        &["./src/*", "../n/*", "./nowhere/*"],
+    ),
+    ("w/tsconfig.json", modules::PATH, "*", &["./src/*"]),
+    (
+        "w/tsconfig.json",
+        modules::EXTENDS,
+        "",
+        &["../tsconfig", "../tsconfig.json", "./tsconfig.json", "@n/kit"],
+    ),
+    (
+        "w/tsconfig.json",
+        modules::PARTS,
+        "",
+        &["./tsconfig.app.json", "../n", "."],
+    ),
+    (
+        "w/tsconfig.app.json",
+        modules::PATH,
+        "@/util",
+        &["./src/util.ts", "./src/util/index"],
+    ),
+    ("n/jsconfig.json", modules::BASE, "", &[".", "../w/src"]),
+    ("w/package.json", modules::PACKAGE, "", &["@w/kit", "kit"]),
+    (
+        "w/package.json",
+        modules::EXPORT,
+        ".",
+        &["./dist/index.js", "./src/index.ts", ""],
+    ),
+    ("w/package.json", modules::EXPORT, "./*", &["./src/*.ts", "./dist/*.js"]),
+    (
+        "w/package.json",
+        modules::OWN,
+        "#util",
+        &["./src/util.ts", "./dist/util.js"],
+    ),
+    ("w/package.json", modules::USES, "", &["express", "@n/kit"]),
+    ("n/package.json", modules::PACKAGE, "", &["@n/kit", "kit"]),
+    ("n/package.json", modules::MAIN, "", &["./lib.js", "dist/lib.js"]),
+    ("n/package.json", modules::OWN, "#lib/*", &["./*.ts"]),
+    ("n/package.json", modules::USES, "", &["@sveltejs/kit", "@w/kit"]),
+    ("n/package.json", modules::LINKED, "@w/kit", &["../w", ""]),
+    ("package.json", modules::WORKSPACE, "", &["*", "w", "!n"]),
+];
 const IMPORT_NAMES: &[&str] = &["", "*", "default", "helper", "Repo", "Base", "render", "util", "models"];
 const ALIASES: &[&str] = &["", "*", "util", "ns", "Repo", "lib", "dflt", "helper", "Base", "render"];
 const ROUTES: &[&str] = &[
@@ -154,6 +224,75 @@ const SCHEMA_PATHS: &[(&str, SchemaSource)] = &[
 const CREATED: &[&str] = &["orders", "public.Orders", "users", "auth.users", "shop.users", "items"];
 /// The properties of a context class, also of a name that a table has.
 const PROPERTIES: &[&str] = &["orders", "Orders", "users", "", ""];
+/// Schemas of Prisma: of a service, of its other folder, and of a folder with only this.
+const PRISMA_PATHS: &[&str] = &[
+    "w/prisma/schema.prisma",
+    "w/src/more.prisma",
+    "n/schema.prisma",
+    "prisma/schema.prisma",
+];
+const MODELS: &[&str] = &["Order", "User", "OrderItem", ""];
+/// The properties that a client has for its models, and others.
+const OF_CLIENTS: &[&str] = &["order", "user", "orderItem", "orders", "Order"];
+/// Clients as a file tells them, and as another one names them.
+const CLIENTS: &[&str] = &["util", "helper()", "render,default", "default", "Repo", "helper"];
+const IMPORTED_CLIENTS: &[&str] = &[
+    "util",
+    "ns.util",
+    "lib",
+    "helper()",
+    "dflt",
+    "Repo",
+    "render",
+    "ns.helper()",
+    "",
+];
+/// Requests as a reader writes them with the names of another file, and some that no reader
+/// writes.
+const REQUESTS: &[&str] = &[
+    "util.get(/orders)",
+    "util.get(orders/${})",
+    "ns.util.post(/orders)",
+    "render({url:/users,method:POST})",
+    "helper(/orders)",
+    "helper(/users/7,{method:PUT})",
+    "dflt(${util},${})",
+    "lib.helper(${ns.helper(/orders)})",
+    "this.save(GET,/orders)",
+    "helper().get(/orders)",
+    "${util}",
+    "${util}/orders",
+    "${util.orders}",
+    "${ns.util.orders}/${}",
+    "${helper(${},/items)}",
+    "${render}/users/${}",
+    "{url:/orders}",
+    "util.get(",
+];
+/// What a file says of its names and functions: addresses, and what is sent for a caller.
+const ADDRESSES: &[&str] = &[
+    "",
+    "/orders",
+    "/users/${0}",
+    "/orders/${0}${1=}",
+    "${util}/orders",
+    "${0}",
+    "${}${0}",
+    "${helper(${0})}",
+    "{orders:/orders,users:${util}}",
+    "{...${util}}",
+    "https://api.example.com/v1",
+];
+const SENT: &[&str] = &[
+    "${0}",
+    "/orders${0}",
+    "${util}${0}",
+    "helper(${0},${1})",
+    "util.get(${0})",
+    "${render(${0.url})}",
+    "this.save(${1})",
+];
+const SENT_BY: &[&str] = &["GET", "", "${1.method=GET}", "${0}", "ANY"];
 const QUEUES: &[&str] = &["q1", "q2", ""];
 const WRITTEN: &[&str] = &[
     "Base",
@@ -168,7 +307,7 @@ const WRITTEN: &[&str] = &[
     "Repo.save_all",
     "<T>",
 ];
-/// Routers as the reader of Python tells them.
+/// Routers as the readers of Python and of TypeScript tell them.
 const ROUTERS: &[&str] = &[
     "router",
     "api",
@@ -177,7 +316,20 @@ const ROUTERS: &[&str] = &[
     "save()",
     "save(app)",
     "Repo().router",
+    "Repo().controllers",
+    "router,default",
     "()",
+];
+/// What else a mount says about its router.
+const MOUNTED: &[&str] = &[
+    "",
+    "",
+    "",
+    "",
+    fact::CONTROLLERS,
+    fact::GIVEN,
+    fact::REPLACES,
+    "except GET /orders * /orders/{}",
 ];
 const FACT_KINDS: &[&str] = &[
     fact::API_EXPOSE,
@@ -237,6 +389,93 @@ fn random_table(rng: &mut Rng) -> SchemaOp {
         keys,
         ..TableDef::default()
     })
+}
+
+/// Schemas of Prisma, files that make a client of one or hand it on, what is read and
+/// written through it, and messages through queues that other files make.
+fn add_clients(r: &mut Repo, rng: &mut Rng, scripts: &[&str]) {
+    for path in PRISMA_PATHS {
+        if !rng.chance(50) {
+            continue;
+        }
+        r.file(path, service_of(path));
+        for _ in 0..1 + rng.below(3) {
+            let certain = rng.chance(85);
+            r.table_class(path, rng.pick(MODELS), rng.pick(CREATED), certain);
+            r.input.schema.last_mut().expect("just added").source = SchemaSource::Snapshot;
+        }
+    }
+    for _ in 0..rng.below(8) {
+        let module = r.id_of_module(scripts[rng.below(scripts.len())]);
+        r.fact(&module, fact::MODEL_CLIENT, rng.pick(CLIENTS), "", 1, true);
+        r.target(rng.pick(&["", "", "util", "helper()", "lib", "ns.util"]));
+    }
+    for line in 1..=rng.below(12) as i64 {
+        let path = scripts[rng.below(scripts.len())];
+        let of_file = r.input.symbols.iter().filter(|s| s.file_path == path);
+        let owners: Vec<String> = of_file.map(|s| s.id.clone()).collect();
+        let owner = owners[rng.below(owners.len())].clone();
+        let detail = rng.pick(&[fact::BY_CLIENT, described::BY_CLIENT, described::IF_CLIENT]);
+        let is_shown = rng.chance(30);
+        let kind = rng.pick(&[fact::DB_READ, fact::DB_WRITE]);
+        r.fact(&owner, kind, rng.pick(OF_CLIENTS), detail, line, is_shown);
+        if !is_shown {
+            r.target(rng.pick(IMPORTED_CLIENTS));
+        }
+        if rng.chance(30) {
+            r.fact(&owner, fact::QUEUE_PUBLISH, "", "queue", line, true);
+            r.target(rng.pick(IMPORTED_CLIENTS));
+            let module = r.id_of_module(scripts[rng.below(scripts.len())]);
+            let queue = rng.pick(&["q1", "q2"]);
+            r.fact(&module, fact::QUEUE_OBJECT, rng.pick(CLIENTS), queue, 1, rng.chance(80));
+        }
+    }
+}
+
+/// Requests that need another file, and what files say for those of others.
+fn add_requests(r: &mut Repo, rng: &mut Rng, scripts: &[&str]) {
+    let symbols = |r: &Repo, path: &str, rng: &mut Rng| {
+        let of_file: Vec<&SymbolRec> = r.input.symbols.iter().filter(|s| s.file_path == path).collect();
+        of_file[rng.below(of_file.len())].id.clone()
+    };
+    for line in 1..=rng.below(24) as i64 {
+        let path = scripts[rng.below(scripts.len())];
+        let module = r.id_of_module(path);
+        let literal = rng.chance(60);
+        match rng.below(6) {
+            0 => {
+                r.fact(
+                    &module,
+                    fact::HTTP_CLIENT,
+                    rng.pick(CLIENTS),
+                    rng.pick(ADDRESSES),
+                    line,
+                    literal,
+                );
+                r.target(rng.pick(&["", "", "util", "helper()", "lib", "ns.util"]));
+            }
+            1 => {
+                r.fact(&module, fact::ADDRESS, rng.pick(CLIENTS), "", line, literal);
+                r.target(rng.pick(ADDRESSES));
+            }
+            2 => {
+                let function = symbols(r, path, rng);
+                r.fact(&function, fact::ADDRESS, "()", "", line, literal);
+                r.target(rng.pick(ADDRESSES));
+            }
+            3 => {
+                let function = symbols(r, path, rng);
+                r.fact(&function, fact::SENDS, "", rng.pick(SENT_BY), line, literal);
+                r.target(rng.pick(SENT));
+            }
+            _ => {
+                let function = symbols(r, path, rng);
+                let key = if rng.chance(50) { rng.pick(ROUTES) } else { "" };
+                r.fact(&function, fact::API_CALL, key, rng.pick(METHODS), line, literal);
+                r.target(rng.pick(REQUESTS));
+            }
+        }
+    }
 }
 
 fn random_repo(seed: u64) -> Repo {
@@ -328,19 +567,67 @@ fn random_repo(seed: u64) -> Repo {
         };
         r.import(path, module, name, alias);
     }
+    let mut of_modules = Rng(rng.0 ^ 0x2545_F491_4F6C_DD1D);
+    let scripts: Vec<&str> = files.iter().filter(|f| !f.ends_with(".py")).copied().collect();
+    if of_modules.chance(60) && !scripts.is_empty() {
+        for (path, key, detail, places) in SETTINGS {
+            if of_modules.chance(40) {
+                r.setting(path, key, detail, &[of_modules.pick(places)]);
+            }
+        }
+        for _ in 0..1 + of_modules.below(8) {
+            let path = scripts[of_modules.below(scripts.len())];
+            let name = of_modules.pick(IMPORT_NAMES);
+            let alias = of_modules.pick(ALIASES);
+            r.import(path, of_modules.pick(NAMED_MODULES), name, alias);
+        }
+    }
+    let mut of_names = Rng(rng.0 ^ 0x1405_7B7E_F767_814F);
+    let scripts: Vec<&str> = files.iter().filter(|f| f.ends_with(".py")).copied().collect();
+    if of_names.chance(50) && !scripts.is_empty() {
+        for _ in 0..1 + of_names.below(8) {
+            let path = scripts[of_names.below(scripts.len())];
+            let name = of_names.pick(ALIASES);
+            match of_names.pick(&[
+                at_top::ALSO,
+                at_top::ALSO,
+                at_top::VALUE,
+                at_top::INSIDE,
+                at_top::SEVERAL,
+            ]) {
+                at_top::ALSO => r.other_name(path, name, of_names.pick(TARGETS)),
+                what => r.at_top(path, name, what),
+            }
+        }
+    }
+    let mut of_exports = Rng(rng.0 ^ 0x3C6E_F372_FE94_F82B);
+    let scripts: Vec<&str> = files.iter().filter(|f| !f.ends_with(".py")).copied().collect();
+    if of_exports.chance(50) && !scripts.is_empty() {
+        for _ in 0..1 + of_exports.below(8) {
+            let path = scripts[of_exports.below(scripts.len())];
+            r.handed_out(path, of_exports.pick(ALIASES), of_exports.pick(IMPORT_NAMES));
+        }
+    }
     for line in 1..=rng.below(24) as i64 {
         let fact_kind = rng.pick(FACT_KINDS);
         let (key, detail) = match fact_kind {
             fact::API_EXPOSE | fact::API_DOCUMENTED | fact::API_CALL => (rng.pick(ROUTES), rng.pick(METHODS)),
-            fact::API_MOUNT => (rng.pick(PREFIXES), rng.pick(&["", "", "", fact::GIVEN, fact::REPLACES])),
+            fact::API_MOUNT => (rng.pick(PREFIXES), rng.pick(MOUNTED)),
             fact::API_ROUTER => (rng.pick(ROUTERS), rng.pick(PREFIXES)),
             fact::DB_READ | fact::DB_WRITE if rng.chance(50) => ("", ""),
             fact::DB_READ | fact::DB_WRITE => (rng.pick(TABLES), ""),
             fact::TABLE_MODEL => (rng.pick(TABLES), of_schema.pick(PROPERTIES)),
             fact::QUEUE_PUBLISH | fact::QUEUE_CONSUME => (rng.pick(QUEUES), rng.pick(&["queue", "topic", ""])),
+            fact::REFERENCE => {
+                let details = &["", "", fact::AS_TYPE, fact::AS_VALUE];
+                (rng.pick(WRITTEN), of_names.pick(details))
+            }
             _ => (rng.pick(WRITTEN), ""),
         };
         let literal = rng.chance(60);
+        // An object that is used like a table of Drizzle.
+        let is_like_one = [fact::DB_READ, fact::DB_WRITE].contains(&fact_kind) && key.is_empty() && !literal;
+        let detail = if is_like_one { fact::BY_SHAPE } else { detail };
         if rng.chance(8) {
             let path = files[rng.below(files.len())];
             r.fact_in(path, "no-such-symbol", fact_kind, key, detail, line, literal);
@@ -370,11 +657,65 @@ fn random_repo(seed: u64) -> Repo {
             }));
         }
     }
+    let mut of_views = Rng(rng.0 ^ 0x6A09_E667_F3BC_C909);
+    for line in 30..30 + of_views.below(9) as i64 {
+        let owner = owners[of_views.below(owners.len())].clone();
+        let is_written = of_views.chance(80);
+        let list = of_views.pick(&[fact::URL_PATTERNS, "router"]);
+        match of_views.below(4) {
+            0 => {
+                let detail = of_views.pick(&["", fact::URL_PATTERNS]);
+                r.fact(
+                    &owner,
+                    fact::API_MOUNT,
+                    of_views.pick(PREFIXES),
+                    detail,
+                    line,
+                    is_written,
+                );
+                r.target(of_views.pick(&["a.util:urlpatterns", "b.a.util:urlpatterns", "util", "util.router"]));
+                r.fact(&owner, fact::API_ROUTER, list, "", line, false);
+            }
+            1 => {
+                let route = of_views.pick(&["/", "/{pk}/close", "/late"]);
+                r.fact(
+                    &owner,
+                    fact::API_ANSWERS,
+                    route,
+                    of_views.pick(METHODS),
+                    line,
+                    is_written,
+                );
+            }
+            _ => {
+                let action = format!("{}POST save_all", fact::OF_ACTION);
+                let detail = of_views.pick(&[fact::OF_VIEW, fact::OF_VIEW, fact::OF_VIEW_SET, action.as_str()]);
+                r.fact(
+                    &owner,
+                    fact::API_EXPOSE,
+                    of_views.pick(ROUTES),
+                    detail,
+                    line,
+                    is_written,
+                );
+                r.target(of_views.pick(TARGETS));
+                r.fact(&owner, fact::API_ROUTER, list, "", line, false);
+            }
+        }
+    }
     for _ in 0..rng.below(4) {
         let path = files[rng.below(files.len())];
         let class = rng.pick(&["Repo", "Thing", "ns.Base", "router", ""]);
         let certain = rng.chance(70);
         r.table_class(path, class, rng.pick(TABLES), certain);
+    }
+    let mut of_clients = Rng(rng.0 ^ 0x1656_67B1_9E37_79F9);
+    if of_clients.chance(50) && !scripts.is_empty() {
+        add_clients(&mut r, &mut of_clients, &scripts);
+    }
+    let mut of_requests = Rng(rng.0 ^ 0x5DEE_CE66_D1B5_4A32);
+    if of_requests.chance(50) && !scripts.is_empty() {
+        add_requests(&mut r, &mut of_requests, &scripts);
     }
     // Now and then the store hands the same sites over twice.
     if rng.chance(15) {
@@ -446,7 +787,12 @@ fn check_target_kinds(input: &ResolveInput, res: &Resolved) {
                 "call to a {k}: {e:?}"
             ),
             EdgeType::Inherits | EdgeType::Implements => {
-                assert!([kind::CLASS, kind::INTERFACE].contains(k), "base is a {k}: {e:?}")
+                let is_script = e.evidence_file.ends_with(".ts") || e.evidence_file.ends_with(".js");
+                let of_interface = kind_of.get(e.from.as_str()) == Some(&kind::INTERFACE);
+                // What a class of TypeScript implements can be a `type`, and what an interface extends.
+                let is_type = is_script && *k == kind::TYPE && (e.edge_type == EdgeType::Implements || of_interface);
+                let is_base = [kind::CLASS, kind::INTERFACE].contains(k) || is_type;
+                assert!(is_base, "base is a {k}: {e:?}")
             }
             _ => {}
         }
@@ -499,7 +845,7 @@ fn check_depends_on(input: &ResolveInput, res: &Resolved) {
     ] {
         for u in resolved.iter().filter(|e| e.edge_type == uses) {
             for p in resolved.iter().filter(|e| e.edge_type == provides && e.to == u.to) {
-                if uses == EdgeType::CallsApi && !is_test(input, &u.from) && is_of_test(input, p) {
+                if !is_test(input, &u.from) && is_of_test(input, p) {
                     continue;
                 }
                 propose(
@@ -533,7 +879,7 @@ fn is_of_test(input: &ResolveInput, e: &EdgeRec) -> bool {
 /// A stored `CALLS_API` edge is a guess at one endpoint of one service, and the
 /// caller wrote at least one path segment of it. What tests expose counts for
 /// tests only.
-fn check_api_calls(input: &ResolveInput, res: &Resolved) {
+fn check_api_calls(input: &ResolveInput, res: &Resolved, reasons: &mut BTreeSet<&'static str>) {
     let symbol_service: HashMap<&str, &str> = input
         .symbols
         .iter()
@@ -545,6 +891,10 @@ fn check_api_calls(input: &ResolveInput, res: &Resolved) {
         .iter()
         .map(|s| (s.id.as_str(), s.file_path.as_str()))
         .collect();
+    const SIGNS: [char; 9] = ['/', '$', '{', '}', '(', ')', ',', ':', '.'];
+    let for_others = [fact::HTTP_CLIENT, fact::ADDRESS, fact::SENDS];
+    let of_others = input.facts.iter().filter(|f| for_others.contains(&f.kind.as_str()));
+    let of_others: Vec<&FactSite> = of_others.collect();
     for e in of_type(res, EdgeType::CallsApi).filter(|e| e.method != "unresolved") {
         assert_eq!(e.method, "inferred", "{e:?}");
         let exposing: BTreeSet<&str> = of_type(res, EdgeType::ExposesApi)
@@ -559,6 +909,7 @@ fn check_api_calls(input: &ResolveInput, res: &Resolved) {
             .map(|n| n.qualified_name.clone())
             .unwrap_or_default();
         let declared: HashSet<&str> = route.split('/').filter(|s| !s.is_empty() && *s != "{}").collect();
+        let mut by_others = 0;
         let written = input
             .facts
             .iter()
@@ -568,8 +919,36 @@ fn check_api_calls(input: &ResolveInput, res: &Resolved) {
                     || (!symbols.contains(f.symbol_id.as_str())
                         && file_of.get(e.from.as_str()) == Some(&f.file_path.as_str()))
             })
-            .any(|f| normalize_route(&f.key).split('/').any(|s| declared.contains(s)));
+            .any(|f| {
+                let is_named = |text: &str| normalize_route(text).split('/').any(|s| declared.contains(s));
+                // What is asked for through another file stands in both.
+                let is_in = |text: &str| text.split(&SIGNS[..]).any(|s| declared.contains(s));
+                let of_others = || of_others.iter().any(|o| is_in(&o.target) || is_in(&o.detail));
+                let is_by_others = !is_named(&f.key) && !f.target.is_empty() && (is_in(&f.target) || of_others());
+                by_others += usize::from(is_by_others);
+                is_named(&f.key) || is_by_others
+            });
+        if by_others > 0 {
+            reasons.insert("a request over another file");
+        }
         assert!(written, "no api_call of the caller names a segment of {route}: {e:?}");
+    }
+}
+
+/// What two services answer under one path is an endpoint of each of them.
+fn check_endpoints(input: &ResolveInput, res: &Resolved) {
+    let service: HashMap<&str, &str> = input
+        .symbols
+        .iter()
+        .map(|s| (s.id.as_str(), s.service.as_str()))
+        .collect();
+    let mut of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for e in of_type(res, EdgeType::ExposesApi).filter(|e| !is_of_test(input, e)) {
+        of.entry(&e.to).or_default().insert(service[e.from.as_str()]);
+    }
+    for (id, services) in of {
+        assert_eq!(services.len(), 1, "{:?}", node(res, NodeLabel::ApiEndpoint, id));
+        assert!(services.contains(node(res, NodeLabel::ApiEndpoint, id).service.as_str()));
     }
 }
 
@@ -606,7 +985,8 @@ fn check_named_tables(input: &ResolveInput, res: &Resolved, reasons: &mut BTreeS
         let mut all = input.symbols.iter();
         all.find(|s| s.file_path == path && s.kind == kind::MODULE)
     };
-    for f in input.facts.iter().filter(|f| f.literal && !f.key.trim().is_empty()) {
+    let is_named = |f: &&FactSite| f.literal && !f.key.trim().is_empty() && !is_by_client(f);
+    for f in input.facts.iter().filter(is_named) {
         let edge_type = match f.kind.as_str() {
             fact::DB_READ => EdgeType::ReadsFrom,
             fact::DB_WRITE => EdgeType::WritesTo,
@@ -660,7 +1040,7 @@ fn name_candidates<'i>(input: &'i ResolveInput, caller: &SymbolRec, name: &str, 
 /// * 0.95: `self.x()` inside the one class that has `x`, or a bare name with
 ///   exactly one callable of that name in the file;
 /// * inferred: the name has exactly one candidate in the whole repository, or an
-///   import binds it that most likely means the file of the callee;
+///   import binds it that most likely leads to the file of the callee;
 /// * unresolved: the name has at least two.
 fn check_calls(input: &ResolveInput, res: &Resolved) {
     let by_id: HashMap<&str, &SymbolRec> = input.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
@@ -671,6 +1051,8 @@ fn check_calls(input: &ResolveInput, res: &Resolved) {
             .filter(|s| s.file_path == file && pred(s))
             .collect()
     };
+    let surely = Ways::of(res, |e| e.method == "static");
+    let all = Ways::of(res, |_| true);
     for e in of_type(res, EdgeType::Calls) {
         let caller = by_id[e.from.as_str()];
         let sites: Vec<&CallSite> = input.calls.iter().filter(|c| c.caller_id == caller.id).collect();
@@ -693,6 +1075,23 @@ fn check_calls(input: &ResolveInput, res: &Resolved) {
             continue;
         }
         let callee = by_id[e.to.as_str()];
+        // An import of the name leads to the file of the callee, and one on the way is
+        // a guess. A file that imports itself has no edge for it.
+        let is_likely = |c: &CallSite| {
+            let name = match c.receiver.trim_end_matches("()") {
+                "" => c.name.as_str(),
+                receiver => receiver.split('.').next().unwrap_or(receiver),
+            };
+            let mut imports = input.imports.iter().filter(|i| i.file_path == caller.file_path);
+            if !imports.any(|i| i.alias == name) {
+                return false;
+            }
+            let (from, to) = (file_id(&caller.file_path), file_id(&callee.file_path));
+            let reached = all.from(&from);
+            from == to
+                || (reached.contains(to.as_str()) && !surely.from(&from).contains(to.as_str()))
+                || of_type(res, EdgeType::Imports).any(|m| m.method == "inferred" && reached.contains(m.to.as_str()))
+        };
         if e.method == "inferred" && e.confidence == 0.60 {
             // The receiver names the type that has it, or the type implements the
             // interface that is called.
@@ -708,7 +1107,10 @@ fn check_calls(input: &ResolveInput, res: &Resolved) {
                     .is_some_and(|s| s.qualified_name == scope);
                 of_owner && [fact::IMPLEMENTS, fact::INHERITS].contains(&f.kind.as_str())
             });
-            assert!(is_named || implements, "a type that nothing names: {e:?}");
+            assert!(
+                is_named || implements || sites.iter().any(|c| is_likely(c)),
+                "a type that nothing names: {e:?}"
+            );
             continue;
         }
         if e.method == "inferred" {
@@ -716,27 +1118,7 @@ fn check_calls(input: &ResolveInput, res: &Resolved) {
             let only = sites.iter().any(|c| {
                 let found = name_candidates(input, caller, &c.name, c.receiver.is_empty());
                 let only = confidence(c) == e.confidence && found.len() == 1 && found[0].id == callee.id;
-                // Or it is in the file that an import most likely means.
-                let name = match c.receiver.trim_end_matches("()") {
-                    "" => c.name.as_str(),
-                    receiver => receiver,
-                };
-                let is_bare = c.receiver.is_empty();
-                let likely = e.confidence == 0.50
-                    && input.imports.iter().any(|i| {
-                        i.file_path == caller.file_path
-                            && i.alias == name
-                            && callee.name == if is_bare { i.name.as_str() } else { c.name.as_str() }
-                            && !i.module.starts_with('.')
-                            // A file that imports itself has no edge for it.
-                            && (callee.file_path == caller.file_path
-                                || of_type(res, EdgeType::Imports).any(|m| {
-                                    m.method == "inferred"
-                                        && m.evidence_file == caller.file_path
-                                        && m.to == file_id(&callee.file_path)
-                                }))
-                    });
-                only || likely
+                only || (e.confidence == 0.50 && is_likely(c))
             });
             assert!(only, "inferred without a single candidate: {e:?}");
             continue;
@@ -786,12 +1168,22 @@ fn check_calls(input: &ResolveInput, res: &Resolved) {
 }
 
 /// A static edge below the same-file band needs something in the caller's file
-/// that binds the name: an import with that alias, or (for `Repo().save()`) a
-/// class of that name in the file. A static base or reference needs a fact that
-/// is written as a name.
+/// that binds the name: an import with that alias, a second name of something, or
+/// (for `Repo().save()`) a class of that name in the file. A static base or reference needs a fact that
+/// is written as a name, or in Python a call with the name in front of it.
 fn check_static_bindings(input: &ResolveInput, res: &Resolved) {
     let by_id: HashMap<&str, &SymbolRec> = input.symbols.iter().map(|s| (s.id.as_str(), s)).collect();
-    let binds = |file: &str, alias: &str| input.imports.iter().any(|i| i.file_path == file && i.alias == alias);
+    let imports = |file: &str, alias: &str| input.imports.iter().any(|i| i.file_path == file && i.alias == alias);
+    let second = |f: &FactSite| f.kind == fact::AT_TOP && f.detail == at_top::ALSO;
+    let mut second_names: HashSet<(&str, &str)> = HashSet::new();
+    second_names.extend(
+        input
+            .facts
+            .iter()
+            .filter(|f| second(f))
+            .map(|f| (f.file_path.as_str(), f.key.as_str())),
+    );
+    let binds = |file: &str, name: &str| imports(file, name) || second_names.contains(&(file, name));
     for e in res.edges.iter().filter(|e| e.method == "static") {
         let from_file = by_id.get(e.from.as_str()).map(|s| s.file_path.as_str()).unwrap_or("");
         match e.edge_type {
@@ -827,7 +1219,21 @@ fn check_static_bindings(input: &ResolveInput, res: &Resolved) {
                         || (!by_id.contains_key(f.symbol_id.as_str()) && f.file_path == from_file);
                     f.kind == fact_kind && f.literal && owns
                 });
-                assert!(written, "static {} without a literal fact: {e:?}", e.edge_type);
+                let named = by_id[e.to.as_str()];
+                let in_front = input.calls.iter().filter(|c| c.caller_id == e.from).any(|c| {
+                    let first = c.receiver.split('.').next().unwrap_or("");
+                    let is_here = named.file_path == from_file && named.name == first;
+                    is_here || binds(from_file, first)
+                });
+                let is_in_front = in_front
+                    && from_file.ends_with(".py")
+                    && fact_kind == fact::REFERENCE
+                    && [kind::CLASS, kind::FUNCTION].contains(&named.kind.as_str());
+                assert!(
+                    written || is_in_front,
+                    "static {} without a literal fact: {e:?}",
+                    e.edge_type
+                );
             }
             _ => {}
         }
@@ -854,23 +1260,40 @@ fn bases_of<'a>(input: &'a ResolveInput, name: &str) -> BTreeSet<&'a str> {
     found
 }
 
+/// How many threads share the random repositories.
+const PARTS: u64 = 4;
+
 #[test]
 fn random_repositories_keep_every_invariant() {
+    let part = |first: u64| {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut reasons: BTreeSet<&'static str> = BTreeSet::new();
+        for seed in (first..1600).step_by(PARTS as usize) {
+            let repo = random_repo(seed);
+            let res = run(&repo);
+            check_calls(&repo.input, &res);
+            check_static_bindings(&repo.input, &res);
+            check_tested_by(&repo.input, &res);
+            check_unresolved(&res);
+            check_target_kinds(&repo.input, &res);
+            check_depends_on(&repo.input, &res);
+            check_api_calls(&repo.input, &res, &mut reasons);
+            check_endpoints(&repo.input, &res);
+            check_targets(&repo.input, &res);
+            check_named_tables(&repo.input, &res, &mut reasons);
+            seen.extend(res.stats.counts.keys().cloned());
+        }
+        (seen, reasons)
+    };
+    let parts: Vec<_> = std::thread::scope(|s| {
+        let running: Vec<_> = (0..PARTS).map(|first| s.spawn(move || part(first))).collect();
+        running.into_iter().map(|p| p.join().expect("a part")).collect()
+    });
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut reasons: BTreeSet<&str> = BTreeSet::new();
-    for seed in 0..1600 {
-        let repo = random_repo(seed);
-        let res = run(&repo);
-        check_calls(&repo.input, &res);
-        check_static_bindings(&repo.input, &res);
-        check_tested_by(&repo.input, &res);
-        check_unresolved(&res);
-        check_target_kinds(&repo.input, &res);
-        check_depends_on(&repo.input, &res);
-        check_api_calls(&repo.input, &res);
-        check_targets(&repo.input, &res);
-        check_named_tables(&repo.input, &res, &mut reasons);
-        seen.extend(res.stats.counts.keys().cloned());
+    for (of_part, reasons_of_part) in parts {
+        seen.extend(of_part);
+        reasons.extend(reasons_of_part);
     }
     // The generator must reach every kind of outcome, or the checks above prove little.
     for key in [
@@ -906,9 +1329,11 @@ fn random_repositories_keep_every_invariant() {
         assert!(seen.contains(key), "no random repository produced {key}: {seen:?}");
     }
     let all = [
+        "a request over another file",
         "equally near",
         "in several schemas",
         "in the schema that is not written",
+        "of what the file imports",
         "the nearest",
         "the only one",
         "the only one, not certain",
@@ -917,4 +1342,38 @@ fn random_repositories_keep_every_invariant() {
         "unknown",
     ];
     assert_eq!(reasons, BTreeSet::from(all));
+}
+
+/// The calls of a repository again and again, each time a line further down, until
+/// there are enough of them for several threads.
+fn with_many_calls(input: &ResolveInput) -> ResolveInput {
+    let mut many = input.clone();
+    let further = (1..=20_000).flat_map(|n| {
+        let calls = input.calls.iter().cloned();
+        calls.map(move |c| CallSite { line: c.line + n, ..c })
+    });
+    many.calls.extend(further.take(20_000));
+    many
+}
+
+#[test]
+fn many_calls_give_the_same_graph_on_any_number_of_threads() {
+    let on = |threads: usize, input: &ResolveInput| {
+        let each_call = |take: &mut dyn FnMut(CallSite)| {
+            input.calls.iter().cloned().for_each(take);
+            Ok::<(), ()>(())
+        };
+        argus_resolve::resolve_with(input, threads, each_call).unwrap()
+    };
+    let mut calls = 0;
+    for seed in 0..16 {
+        let input = with_many_calls(&random_repo(seed).input);
+        let one = on(1, &input);
+        calls += one.stats.total(EdgeType::Calls);
+        for threads in [2, 8] {
+            let what = format!("{threads} threads, seed {seed}");
+            assert_same(&one, &on(threads, &shuffled(&input, seed)), &what);
+        }
+    }
+    assert!(calls > 50, "only {calls} calls were found");
 }

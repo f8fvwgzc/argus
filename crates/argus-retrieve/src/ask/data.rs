@@ -134,12 +134,11 @@ pub(super) fn users(a: &mut Asking, asked: &Asked, x: &Subject) -> Result<Answer
         None
     };
     let mut more = 0;
+    let mut many_lines = None;
     let mut late = Vec::new();
     if let Some(lines) = lines {
-        if let Some(note) = lines.note(&x.node.name) {
-            a.note(note);
-        }
-        more = lines.count();
+        more = lines.rows.len();
+        many_lines = lines.not_told_apart();
         late = lines.late_for(asked.access);
         groups.push(a.group(
             "Lines that name the table without a link",
@@ -147,7 +146,7 @@ pub(super) fn users(a: &mut Asking, asked: &Asked, x: &Subject) -> Result<Answer
             lines.rows,
         ));
     }
-    let open = more > 0 || !late.is_empty() || a.stopped;
+    let open = more > 0 || many_lines.is_some() || !late.is_empty() || a.stopped;
     let (one, many, nothing) = match (table, reads, writes) {
         (true, true, false) => ("reader", "readers", "reader of"),
         (true, false, true) => ("writer", "writers", "writer of"),
@@ -163,6 +162,7 @@ pub(super) fn users(a: &mut Asking, asked: &Asked, x: &Subject) -> Result<Answer
             count_of(more, "more line of the source names", "more lines of the source name")
         ));
     }
+    headline.extend(many_lines);
     if !late.is_empty() {
         headline.push_str(&format!(" {} and may mean this one.", late_queries(late.len())));
         groups.push(a.group(LATE, Certainty::Unknown, late));
@@ -259,6 +259,7 @@ pub(super) fn endpoints(a: &mut Asking, access: Access, x: &Subject) -> Result<A
     let mut listed: HashSet<String> = rows.iter().map(|(_, r)| r.id.clone()).collect();
     // Code that names the table without a link, and what leads to it.
     let mut lines = 0;
+    let mut many_lines = None;
     let mut naming = Vec::new();
     let mut late = Vec::new();
     if table {
@@ -267,7 +268,8 @@ pub(super) fn endpoints(a: &mut Asking, access: Access, x: &Subject) -> Result<A
         let linked = a.store.edges(&x.ids(), access_types(Access::Any), Direction::In)?;
         users.extend(linked.into_iter().map(|e| e.from));
         if let Some(found) = a.unlinked_table_lines(&x.node, &users)? {
-            lines = found.count();
+            lines = found.rows.len();
+            many_lines = found.not_told_apart();
             late = found.late_for(access);
             let (rows, behind) = a.endpoints_behind(&found.rows, &x.node, &listed)?;
             listed.extend(rows.iter().map(|r| r.id.clone()));
@@ -327,6 +329,7 @@ pub(super) fn endpoints(a: &mut Asking, access: Access, x: &Subject) -> Result<A
                 path: l.path.clone(),
                 line: l.line,
                 certainty: Certainty::Unknown,
+                guess: None,
             });
             may.push(Row {
                 text: format!(
@@ -348,8 +351,9 @@ pub(super) fn endpoints(a: &mut Asking, access: Access, x: &Subject) -> Result<A
     }
     let behind: Vec<&NodeRec> = rows.iter().filter_map(|(_, r)| nodes.get(&r.id)).collect();
     let requests = a.open_requests(&behind)?;
-    let open = !may.is_empty() || lines > 0 || !late.is_empty() || !requests.is_empty() || a.stopped;
-    let Told { certain, maybe } = told(&rows, &nodes, &x.node);
+    let unread = lines > 0 || many_lines.is_some() || !late.is_empty();
+    let open = !may.is_empty() || unread || !requests.is_empty() || a.stopped;
+    let Told { certain, maybe, why } = told(&rows, &nodes, &x.node);
     let verb = match (table, access) {
         (true, Access::Read) => "read",
         (true, Access::Write) => "write",
@@ -359,9 +363,10 @@ pub(super) fn endpoints(a: &mut Asking, access: Access, x: &Subject) -> Result<A
     let mut headline = match (certain.len(), maybe.len()) {
         (0, 0) => format!("The graph knows no endpoint that leads to {}.", x.name()),
         (0, m) => format!(
-            "The graph knows no endpoint that certainly leads to {}. {} may, over a link that was matched by name only: {}.",
+            "The graph knows no endpoint that certainly leads to {}. {} may, {}: {}.",
             x.name(),
             count_of(m, "endpoint", "endpoints"),
+            why.over(),
             list(&maybe)
         ),
         (c, m) => format!(
@@ -373,8 +378,9 @@ pub(super) fn endpoints(a: &mut Asking, access: Access, x: &Subject) -> Result<A
             list(&certain),
             if m > 0 {
                 format!(
-                    " {}, over a link that was matched by name only: {}.",
+                    " {}, {}: {}.",
                     count_of(m, "more may", "more may"),
+                    why.over(),
                     list(&maybe)
                 )
             } else {
@@ -395,6 +401,7 @@ pub(super) fn endpoints(a: &mut Asking, access: Access, x: &Subject) -> Result<A
             }
         ));
     }
+    headline.extend(many_lines);
     if !late.is_empty() {
         headline.push_str(&format!(
             " {}; the endpoints that lead to {} are not counted.",
@@ -454,9 +461,9 @@ pub(super) const TABLES_KNOWN: &str =
 /// Where the graph's endpoints come from: what the readers of the languages take for a route.
 pub(super) const ROUTES_KNOWN: &str =
     "A route is read where code declares it in the way of a framework the readers know: a decorator in Python (as \
-     FastAPI and Flask have them), Express and NestJS in TypeScript and JavaScript, the folders of Next.js and \
-     SvelteKit, and the usual web frameworks of Rust, Go, Java, Kotlin and C#. One that is declared in another way is \
-     not in the graph.";
+     FastAPI and Flask have them) and `urlpatterns` of Django, Express, Fastify, Hono, Koa, Elysia and NestJS in \
+     TypeScript and JavaScript, the folders of Next.js and SvelteKit, and the usual web frameworks of Rust, Go, Java, \
+     Kotlin and C#. One that is declared in another way is not in the graph.";
 
 impl Asking<'_> {
     /// Says which of `code` is started by a message: the endpoints that lead to
@@ -553,6 +560,7 @@ impl Asking<'_> {
                 path: line.path.clone(),
                 line: line.line,
                 certainty: Certainty::Unknown,
+                guess: None,
             });
             rows.push(Row {
                 text: format!("{}: {by} names {}", from.name, table.name),
@@ -739,7 +747,7 @@ pub(super) fn tables(a: &mut Asking, access: Access, x: &Subject) -> Result<Answ
             });
         }
     }
-    let Told { certain, maybe } = told(&rows, &nodes, &x.node);
+    let Told { certain, maybe, why } = told(&rows, &nodes, &x.node);
     let verb = match access {
         Access::Any => "uses",
         Access::Read => "reads",
@@ -750,9 +758,10 @@ pub(super) fn tables(a: &mut Asking, access: Access, x: &Subject) -> Result<Answ
     let mut headline = match (certain.len(), maybe.len()) {
         (0, 0) => format!("The graph knows no table that {} {verb}.", x.name()),
         (0, m) => format!(
-            "The graph knows no table that {} certainly {verb}. It may use {}, over a link that was matched by name only: {}.",
+            "The graph knows no table that {} certainly {verb}. It may use {}, {}: {}.",
             x.name(),
             count_of(m, "table", "tables"),
+            why.over(),
             list(&maybe)
         ),
         (c, m) => format!(
@@ -762,8 +771,9 @@ pub(super) fn tables(a: &mut Asking, access: Access, x: &Subject) -> Result<Answ
             list(&certain),
             if m > 0 {
                 format!(
-                    " It may use {}, over a link that was matched by name only: {}.",
+                    " It may use {}, {}: {}.",
                     count_of(m, "more", "more"),
+                    why.over(),
                     list(&maybe)
                 )
             } else {

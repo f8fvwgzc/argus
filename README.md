@@ -55,7 +55,8 @@ service to the next, down to the route, the queue and the table.
 - `argus ask "who calls create_order"`, or ⌘K in the app, answers [14 kinds of question](#ask-the-code) with
   file and line, without a model.
 - Codex, Claude Code and other programs that speak MCP can use ten tools for the graph and the memory.
-- It reads functions and calls in 36 languages, and in eight of them also routes, requests, tables and queues.
+- It reads functions and calls in 36 languages and in the components of Vue, Svelte and Astro, and in eight
+  languages also routes, requests, tables and queues.
   Each git worktree has a graph of its own.
 
 **3. Ontology.** It says which things there are, how they are linked and which rules hold for the links. The one in
@@ -88,11 +89,15 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
-0.5.1 was tried out with Codex 0.180.0, the newest version, and repairs what that showed. The most important:
-an agent keeps to what its chat may do now, what you type goes out as you typed it, a question is not
-turned into an order, and the graph answers from the project that asks. 0.5.0 brought the chats with Codex,
-the earlier summary of long conversations and a rule for long outputs that no other rule knows. All of it, and
-every other version, is in [CHANGELOG.md](CHANGELOG.md).
+0.5.2 knows more of your code, and says first what a project has already: a request for a
+new table, component or type gets the closest ones that are there, with who uses them.
+Imports are followed as your project's own settings say, routes of Express, Fastify, Hono,
+NestJS and Django have their whole path, and constants, types and components, also those of
+Vue, Svelte and Astro, are in the graph with everyone who uses them. Passwords, keys and
+tokens in configuration files are not shown any more, and a run after an edit is quicker.
+0.5.1 was tried out with Codex 0.180.0 and repairs what that showed. 0.5.0 brought the chats
+with Codex, the earlier summary of long conversations and a rule for long outputs that no
+other rule knows. All of it, and every other version, is in [CHANGELOG.md](CHANGELOG.md).
 
 **Renamed in 0.1.0.** Argus was called lge (token-reasoner, the Local Graph Intelligence
 Engine) before. The old names still work and will until at least 0.7.0: the `lge` command (a link
@@ -437,7 +442,7 @@ Tools the agent gets over MCP:
 
 | Tool | Answers |
 |---|---|
-| `search_code_context` | The starting symbols for a task with their source, what they use, what uses them, the tests |
+| `search_code_context` | The starting points for a task with their source, what they use, what uses them, the tests, and which tables and components are there already |
 | `analyze_change_impact` | What a change to a symbol or file affects: code, tests, APIs, services |
 | `trace_execution_flow` | The call path from or to a symbol or endpoint, across services and queues |
 | `find_dependencies` | The direct edges of a symbol, file, service, endpoint, table or queue |
@@ -539,7 +544,8 @@ with their size and the exact line to add, and to which file: `.gitignore` insid
 repository, `.ignore` in a folder that is not one (such as a folder holding several
 repositories) and for a folder inside a repository nested below the folder you added,
 because `rg` reads `.gitignore` only inside a git repository and only up to the nearest
-repository root, while it reads `.ignore` everywhere. Nothing is wrong when the warning
+repository root, while it reads `.ignore` everywhere. It is `.ignore` as well when git tracks
+files in the folder: Argus reads those whatever a `.gitignore` says. Nothing is wrong when the warning
 shows: it only points at search output that could be smaller, and a folder you need
 searched should stay as it is. `argus index` prints the same warning.
 
@@ -806,13 +812,14 @@ test output. Each of these turns is sent again on every later turn of the conver
 2. **Argus refreshes the graph.** Files that changed since the last request (including the
    ones Codex just edited) are parsed again and their edges resolved again, so the graph
    always matches the code on disk. Unchanged files cost nothing.
-3. **Argus finds what your message is about** in the graph: symbols you named, then
+3. **Argus finds what your message is about** in the graph: names you wrote as code, then
    full-text search over names, split identifier words, signatures, docs and comments.
+   A message that is not about the code gets nothing.
 4. **Argus gathers the answer Codex would otherwise go looking for:** the files and line
-   ranges, the source of the starting symbols, what they call, what calls them, the tests
-   that cover them, the endpoints, queues and tables they reach, decisions remembered
-   from earlier sessions, and the recent commits and merged pull requests that touched
-   that code.
+   ranges, the source of the starting points, what they call, what calls them, the tests
+   that cover them, the endpoints, queues and tables they reach, which tables and shared
+   components are there already, decisions remembered from earlier sessions, and the
+   recent commits and merged pull requests that touched that code.
 5. **Argus adds that to your message** as one short context block, under a token budget,
    with the conclusions first ("the change starts at X, it affects Y, tests Z cover it").
 6. **Codex starts from the answer** instead of listing folders, grepping and reading
@@ -938,27 +945,27 @@ is stored".
 files ─► scan ─► parse (tree-sitter) ─► resolve ─► LadybugDB ─► rank ─► evidence pack
 ```
 
-1. **Scan.** Source in 36 languages, honouring `.gitignore`, plus HTML, CSS, Markdown,
+1. **Scan.** Source in 36 languages and the components of Vue, Svelte and Astro, honouring
+   `.ignore` and, for files that git does not track, `.gitignore`, plus HTML, CSS, Markdown,
    SQL, YAML, TOML and JSON as outlines (see the table below). Only new and changed files
    are parsed again (content hash), and a changed working tree is picked up before each
    answer.
 2. **Parse.** With tree-sitter, every function, method, class, interface and type with its
    signature, doc line, body and line range, and every call with its receiver. Python,
-   TypeScript and JavaScript go deeper: imports, HTTP routes and calls, SQL tables, ORM
-   models, queue publish and consume, base classes. Rust, Go, Java, Kotlin and C# have the
-   same except imports, for the usual frameworks. Migrations, schema files (SQL, Prisma, Cypher) and
-   model classes give every table with its columns and keys, and every label of a graph database. `NOTE:` / `WHY:` / `HACK:` comments are
-   kept with their symbol in every language. Documents are outlined: page titles, element
+   TypeScript, JavaScript, Rust, Go, Java, Kotlin and C# go deeper: imports, the written types,
+   base classes, HTTP routes, SQL tables, ORM models, queue publish and consume, for the usual
+   frameworks. Migrations, schema files (SQL, Prisma, Cypher) and model classes give every table
+   with its columns and keys, and every label of a graph database. `NOTE:` / `WHY:` / `HACK:` comments
+   are kept with their symbol in every language. Documents are outlined: page titles, element
    ids, headings, selectors, tables and top-level keys, each with its lines.
 
    | Depth | Languages |
    |---|---|
-   | Full (imports, routes, tables, queues) | Python, TypeScript, JavaScript |
-   | Routes, tables, queues, calls | Rust, Go, Java, Kotlin, C# |
+   | Full (imports, types, routes, tables, queues) | Python, TypeScript, JavaScript (also in the files of Vue, Svelte and Astro), Rust, Go, Java, Kotlin, C# |
    | Definitions and calls | Scala, Groovy, C, C++, CUDA, Swift, Objective-C, Dart, Ruby, PHP, Perl, Lua, Luau, Bash, PowerShell, R, Julia, Elixir, Erlang, Gleam, Haskell, OCaml, F#, Elm, Clojure, Zig, Nix, Solidity |
-   | Outline | HTML (also Vue, Svelte), CSS, SCSS, Less, Markdown, SQL, Cypher, Prisma, YAML, TOML, JSON |
+   | Outline | HTML, CSS, SCSS, Less, Markdown, SQL, Cypher, Prisma, YAML, TOML, JSON |
 
-   In the languages without import resolution, a call to the same file or to the own class
+   In the languages of the second row, a call to the same file or to the own class
    is verified; a call matched by name across files is marked inferred (one candidate) or
    unresolved (several), never verified.
 3. **Resolve.** Calls and imports are matched to their targets. Every edge records how it
@@ -967,7 +974,7 @@ files ─► scan ─► parse (tree-sitter) ─► resolve ─► LadybugDB ─
    | method | confidence | meaning |
    |---|---|---|
    | static | 0.90 to 0.95 | the source says so: same file, `self`/`this`, an import, a literal name |
-   | inferred | 0.40 to 0.60 | one match by name only; an HTTP call matched to a route is always inferred |
+   | inferred | 0.40 to 0.60 | one match by name only; an HTTP call matched to a route by its path; a route whose whole path was not read |
    | unresolved | 0 | several candidates; stored, never guessed |
 
    An HTTP client call is joined to the route that serves it, a publisher to the consumer
@@ -978,12 +985,17 @@ files ─► scan ─► parse (tree-sitter) ─► resolve ─► LadybugDB ─
    "order handler"), signatures, doc lines and those comments.
 5. **Rank.** PageRank over the call graph says which symbols the rest of the code depends
    on; Louvain groups symbols that work together.
-6. **Evidence pack.** For a task: find the starting symbols (names written in the task,
-   then search), walk what they use and what uses them, rank by personalized PageRank from
-   the starting points, and fill a token budget: the starting symbols with their source,
-   neighbours with their signature, the rest as one line each, the tests to run, the APIs,
-   tables and queues involved, and a list of edges that are not verified. The starting
-   symbols are never cut; a pack that leaves things out says so.
+6. **Evidence pack.** For a task: find the starting points (names that the task writes as
+   code, then search, where what people write comes before generated and copied code, and a
+   test leads to the code it calls), walk what they use and what uses them, rank by
+   personalized PageRank from the starting points, and fill a token budget: the source of
+   the starting points, the way between two names of the task, who uses them, the tests to
+   run, what they use, the APIs, tables and queues involved, and what to check because the
+   graph is not sure of it. A function is shown whole, or the text says which of its lines
+   are missing. A request about data or pages also gets what is **already there**: the
+   tables closest to it with their columns, and the components that are shared with the
+   number of files that use each. A pack that leaves things out says so and names the
+   nearest of them.
 
 ### Long-term memory
 
@@ -1013,8 +1025,8 @@ come back in its brief, whichever model does it.
 
 ### Where the ideas come from
 
-graphify (a code graph for coding agents), hindsight (agent memory), graphiti (facts that
-change over time), omnigraph (a typed graph database in Rust), Headroom (a
+graphify and SpannerCG (code graphs for coding agents), hindsight (agent memory), graphiti
+(facts that change over time), omnigraph (a typed graph database in Rust), Headroom (a
 context-optimizing proxy), RTK (command-output filtering), Caveman (terse replies) and
 Token Optimizer (measuring what a cut costs). No code was copied; what was taken from
 each, and what was left out on purpose, is in `docs/PRIOR_ART.md`.
@@ -1182,9 +1194,10 @@ Not covered yet:
 
 ## 10. Limits
 
-- **Languages:** 36 languages are indexed, at the depths in the table in section 6. Files
-  in other languages are not in the graph. Source files over 2 MiB (almost always
-  generated) keep their definitions but not their calls; files over 16 MiB are skipped.
+- **Languages:** 36 languages and the components of Vue, Svelte and Astro are indexed, at the
+  depths in the table in section 6. Files in other languages are not in the graph. Source files
+  over 2 MiB (almost always generated) keep their definitions but not their calls; files over
+  16 MiB are skipped.
 - `.h` headers are read as C, C++ or Objective-C by their content, and `.m` files that are
   MATLAB rather than Objective-C are left out, as graphify does.
 - **Proxy:** only the OpenAI Responses API is rewritten (Codex). Other APIs pass through

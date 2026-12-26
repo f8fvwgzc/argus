@@ -3,42 +3,117 @@
 
 use crate::dropped::{in_family, Dropped};
 use crate::edges::{edge, Evidence, Output, Prov};
+use crate::facts::is_inside;
 use crate::lookup::{At, Found, Resolver};
+use crate::schema::makes_tables;
 use crate::symbols::{Lang, Want};
 use crate::typed::{Member, Typed};
 use argus_core::{bound, kind, lang, CallSite, EdgeType, SymbolRec};
+use std::collections::HashSet;
 
 /// What a call means, and behind the method of an interface the one that runs.
-type Called<'a> = (Found<'a>, Option<(&'a SymbolRec, Prov)>);
+pub(crate) type Called<'a> = (Found<'a>, Option<(&'a SymbolRec, Prov)>);
 
-pub(crate) fn resolve(typed: &Typed, calls: &[CallSite], out: &mut Output) {
-    for call in calls {
-        let Some(caller) = typed.resolver.ix.sym(&call.caller_id) else {
-            continue;
-        };
-        // A call is written in its caller's file; a site without a path says nothing else.
-        let file = if call.file_path.is_empty() {
-            caller.file_path.as_str()
-        } else {
-            call.file_path.as_str()
-        };
-        let evidence = Evidence::line(file, call.line);
-        let (found, runs) = find(typed, caller, call, file);
-        if let Some((callee, prov)) = runs {
-            out.add_edge(edge(&caller.id, &callee.id, EdgeType::Calls, prov, evidence));
+/// What the other rules ask of the calls, which are gone by then.
+#[derive(Default)]
+pub(crate) struct Remembered {
+    /// Every name that is called.
+    pub names: HashSet<String>,
+    /// Files that make the tables of their classes themselves.
+    pub making_tables: HashSet<String>,
+}
+
+impl Remembered {
+    pub fn add(&mut self, call: CallSite) {
+        if makes_tables(&call) {
+            self.making_tables.insert(call.file_path);
         }
-        match found {
-            Found::Symbol(callee, prov) => {
-                out.add_edge(edge(&caller.id, &callee.id, EdgeType::Calls, prov, evidence));
-            }
-            Found::Ambiguous => out.add_unresolved_symbol(&caller.id, &call.name, EdgeType::Calls, evidence),
-            Found::External => out.stats.calls_external += 1,
-            Found::Dropped => out.stats.drop_call(&call.name),
-        }
+        self.names.insert(call.name);
+    }
+
+    pub fn merge(&mut self, other: Remembered) {
+        self.names.extend(other.names);
+        self.making_tables.extend(other.making_tables);
     }
 }
 
+pub(crate) fn resolve(typed: &Typed, call: &CallSite, out: &mut Output) {
+    let Some(caller) = typed.resolver.ix.sym(&call.caller_id) else {
+        return;
+    };
+    // A call is written in its caller's file; a site without a path says nothing else.
+    let file = if call.file_path.is_empty() {
+        caller.file_path.as_str()
+    } else {
+        call.file_path.as_str()
+    };
+    let evidence = Evidence::line(file, call.line);
+    if let Some((constant, prov)) = constant_in_front(typed.resolver, caller, call, file) {
+        out.add_reference(
+            edge(&caller.id, &constant.id, EdgeType::References, prov, evidence),
+            false,
+        );
+    }
+    let (found, runs) = find(typed, caller, call, file);
+    if let Some((callee, prov)) = runs {
+        out.add_edge(edge(&caller.id, &callee.id, EdgeType::Calls, prov, evidence));
+    }
+    if let Some((named, prov)) = named_in_front(typed.resolver, caller, call, file, &found) {
+        let named = edge(&caller.id, &named.id, EdgeType::References, prov, evidence);
+        // What is done with the table of a model has facts of its own.
+        out.add_reference(named, true);
+    }
+    match found {
+        Found::Symbol(callee, prov) => {
+            out.add_edge(edge(&caller.id, &callee.id, EdgeType::Calls, prov, evidence));
+        }
+        Found::Ambiguous => out.add_unresolved_symbol(&caller.id, &call.name, EdgeType::Calls, evidence),
+        Found::External => out.stats.calls_external += 1,
+        Found::Dropped => out.stats.drop_call(&call.name),
+    }
+}
+
+/// `orderSchema.parse(body)` uses `orderSchema`, whatever `parse` is. So does
+/// `useCart.setState({})` with a store, which is a function that is not called there.
+fn constant_in_front<'a>(
+    resolver: &Resolver<'_, 'a>,
+    caller: &SymbolRec,
+    call: &CallSite,
+    file: &str,
+) -> Option<(&'a SymbolRec, Prov)> {
+    let first = call.receiver.split(['.', '(', ':']).next().unwrap_or("");
+    if first.is_empty() || first == "self" {
+        return None;
+    }
+    let at = At {
+        user: &caller.id,
+        file,
+        line: call.line,
+    };
+    let (found, prov) = resolver.bare(at, first, Want::Value)?;
+    let is_called = call.receiver[first.len()..].starts_with('(');
+    let is_store = !is_called && resolver.ix.store(found).is_some() && !is_inside(caller, found);
+    ((found.kind == kind::CONSTANT || is_store) && found.id != caller.id).then_some((found, prov))
+}
+
 fn find<'a>(typed: &Typed<'_, 'a>, caller: &'a SymbolRec, call: &CallSite, file: &str) -> Called<'a> {
+    said(typed, caller, call, file).unwrap_or_else(|| {
+        // Nothing in the source says which symbol is meant: match by name alone.
+        let (user, line) = (caller.id.as_str(), call.line);
+        let is_other = typed.resolver.ix.lang(file) == Lang::Other;
+        let implicit = call.receiver.is_empty() && is_other && has_implicit_this(typed.resolver, file);
+        let found = by_name(typed.resolver, caller, call, At { user, file, line }, implicit);
+        (found, None)
+    })
+}
+
+/// What the source says that a call means. `None` when it leaves that open.
+pub(crate) fn said<'a>(
+    typed: &Typed<'_, 'a>,
+    caller: &'a SymbolRec,
+    call: &CallSite,
+    file: &str,
+) -> Option<Called<'a>> {
     let resolver = typed.resolver;
     let (name, receiver) = (call.name.as_str(), call.receiver.as_str());
     let bare = receiver.is_empty();
@@ -48,11 +123,14 @@ fn find<'a>(typed: &Typed<'_, 'a>, caller: &'a SymbolRec, call: &CallSite, file:
         line: call.line,
     };
     let other = resolver.ix.lang(file) == Lang::Other;
+    if let Some((task, prov)) = resolver.tasks.given_away(resolver, at, receiver, name) {
+        return Some((Found::Symbol(task, prov), None));
+    }
     // A type that is written for the value comes before everything its name could
-    // mean otherwise.
-    if !bare && receiver != "self" {
+    // mean otherwise. The module of `store::open()` is not the variable `store`.
+    if !bare && receiver != "self" && !resolver.is_module(file, receiver) {
         if let Some(known) = known(resolver, at, call, typed.of_value(caller, at, call)) {
-            return known;
+            return Some(known);
         }
     }
     // In a function inside of a method, `this` can be anything.
@@ -72,38 +150,47 @@ fn find<'a>(typed: &Typed<'_, 'a>, caller: &'a SymbolRec, call: &CallSite, file:
     } else if other && is_local_value(resolver, at, call) {
         // A closure or a parameter. What it holds is not written here, and it is
         // not the function of that name, which it hides.
-        return (Found::External, None);
+        return Some((Found::External, None));
     } else if bare && other {
-        bare_call(resolver, caller, at, name)
+        // In `fun Order.taxed()` of Kotlin what an order has comes before what the file has.
+        bare_call(resolver, caller, at, name).filter(|_| !typed.is_of_receiver(caller, at, name))
     } else if bare {
         resolver.bare(at, name, Want::Callable)
+    } else if resolver.ix.lang_name(file) == lang::RUST {
+        // A type of that name in the file can be one of a module that the code does not see.
+        None
     } else {
         resolver.on_receiver(at, receiver, name, Want::Callable, Want::CallTarget)
     };
     if let Some((callee, prov)) = near {
-        return (Found::Symbol(callee, prov), None);
+        return Some((Found::Symbol(callee, prov), None));
+    }
+    if is_other_this {
+        return None;
     }
     let implicit = bare && other && has_implicit_this(resolver, file);
-    if is_other_this {
-        return (by_name(resolver, caller, call, at, implicit), None);
-    }
     if receiver == "self" || implicit {
         // A member of a base class in another file.
         if let Member::Is(callee, prov, runs) = typed.of_own_type(caller, at, name) {
-            return (Found::Symbol(callee, prov), runs);
+            return Some((Found::Symbol(callee, prov), runs));
         }
     } else if !bare {
         if let Some(known) = known(resolver, at, call, typed.of_name(caller, at, call)) {
-            return known;
+            return Some(known);
         }
     }
-    if bare && other {
-        if let Some(known) = known(resolver, at, call, typed.of_bare_name(caller, at, name)) {
-            return known;
-        }
+    if !bare {
+        return None;
     }
-    // Nothing in the source says which symbol is meant: match by name alone.
-    (by_name(resolver, caller, call, at, implicit), None)
+    let member = match other {
+        true => typed.of_bare_name(caller, at, name),
+        false => match typed.of_variable(caller, at, name) {
+            // What a fixture gives is none that only has the name of the parameter.
+            Member::Unwritten if resolver.is_asked(caller, at, name) => Member::Outside,
+            found => found,
+        },
+    };
+    known(resolver, at, call, member)
 }
 
 /// What the type of the receiver says. `None` when the source does not write it.
@@ -119,6 +206,39 @@ fn known<'a>(resolver: &Resolver<'_, 'a>, at: At, call: &CallSite, member: Membe
     })
 }
 
+/// `OrderOut.model_validate(row)`, `Order.objects.filter(id=1)` and
+/// `get_settings.cache_clear()` in Python: the source names a class or a function of the
+/// repository, also where a library defines what is called. A member of the class that is
+/// called says it already.
+fn named_in_front<'a>(
+    resolver: &Resolver<'_, 'a>,
+    caller: &SymbolRec,
+    call: &CallSite,
+    file: &str,
+    found: &Found,
+) -> Option<(&'a SymbolRec, Prov)> {
+    if call.receiver.is_empty() || call.receiver == "self" || resolver.ix.lang(file) != Lang::Python {
+        return None;
+    }
+    let at = At {
+        user: &caller.id,
+        file,
+        line: call.line,
+    };
+    let mut parts = call.receiver.split('.');
+    let first = parts.next()?;
+    let named = resolver
+        .bare(at, first, Want::Class)
+        .or_else(|| resolver.bare(at, first, Want::Function))
+        // `models.Order.objects.filter(id=1)`, `limits.WRITERS.get(kind)`
+        .or_else(|| resolver.on_receiver(at, first, parts.next()?, Want::Value, Want::Class));
+    let is_called = |named: &SymbolRec| match found {
+        Found::Symbol(callee, _) => callee.id == named.id || is_inside(callee, named),
+        _ => false,
+    };
+    named.filter(|(named, _)| !is_inside(caller, named) && !is_called(named))
+}
+
 fn by_name<'a>(
     resolver: &Resolver<'_, 'a>,
     caller: &SymbolRec,
@@ -129,6 +249,9 @@ fn by_name<'a>(
     let name = call.name.as_str();
     if !call.receiver.is_empty() {
         return on_unknown(resolver, caller, call, at, Prov::INFERRED_RECEIVER);
+    }
+    if resolver.meanings.is_no_symbol(at, name) {
+        return Found::External;
     }
     let found = resolver.anywhere(caller, at, ("", name), Want::Callable, Prov::INFERRED_BARE);
     // Inside a type of a language with an implicit `this`, a bare name can be a
@@ -160,7 +283,7 @@ fn is_short_local(resolver: &Resolver, file: &str, name: &str) -> bool {
     resolver.ix.lang(file) == Lang::Script
         && in_family(resolver.ix.family(file), name) == Some(Dropped::Short)
         && !resolver.imports.binds(file, name)
-        && resolver.ix.in_file(file, name, Want::Any).is_empty()
+        && !resolver.ix.defines(file, name)
 }
 
 /// A member called on an object whose type is not known. A name that objects of
@@ -179,7 +302,8 @@ fn on_unknown<'a>(resolver: &Resolver<'_, 'a>, caller: &SymbolRec, call: &CallSi
 /// Whether a receiver is the name of what defines `member`, as a path or alone:
 /// the type of a method (`Money`, `crate::money::Money`), and in Rust the module
 /// of a function (`user_dirs::current_dir()`), which no import of it would say.
-fn names_owner(resolver: &Resolver<'_, '_>, receiver: &str, member: &SymbolRec) -> bool {
+pub(crate) fn names_owner(resolver: &Resolver<'_, '_>, receiver: &str, member: &SymbolRec) -> bool {
+    let receiver = receiver.trim_end_matches("::");
     let written = receiver.rsplit(['.', ':']).next().unwrap_or(receiver);
     let owner = member.qualified_name.rsplit('.').nth(1);
     let owned = match member.kind.as_str() {
@@ -216,17 +340,21 @@ pub(crate) fn has_implicit_this(resolver: &Resolver, file: &str) -> bool {
 /// A bare `name()` in a language read through a tags query. With an implicit
 /// `this`, a member of the enclosing type (or of a base the source resolves)
 /// is what the source names; then the one function or class of the file in
-/// scope at the call.
+/// scope at the call. For Rust see [`Resolver::in_rust_file`].
 pub(crate) fn bare_call<'a>(
     resolver: &Resolver<'_, 'a>,
     caller: &SymbolRec,
     at: At,
     name: &str,
 ) -> Option<(&'a SymbolRec, Prov)> {
-    // Rust's `use other::load;` inside a function or a module, or `let load =
-    // other::load;`: it is not the one the file has around it.
+    // Rust's `use other::load;` inside a function, or `let load = other::load;`: it is
+    // not the one the file has around it.
     if resolver.meanings.of(at, name) == bound::IMPORT {
         return None;
+    }
+    if resolver.ix.lang_name(at.file) == lang::RUST {
+        let found = resolver.in_rust_file(caller, at.file, name)?;
+        return Some((found, Prov::SAME_FILE));
     }
     // In a language where a method calls its siblings without `this`, a
     // member of the enclosing class comes before anything else in the file.
@@ -247,7 +375,9 @@ pub(crate) fn bare_call<'a>(
     };
     // A base the source does not resolve may define `name`, and its member
     // comes before a function of the file (C++ looks in the class first).
-    if implicit && callee.kind == kind::FUNCTION && resolver.has_unknown_base(caller) {
+    // In Kotlin a function that is imported by its name comes before it too.
+    let is_imported = || resolver.stands_alone(callee) && resolver.types.imports_by_name(at.file, name);
+    if implicit && callee.kind == kind::FUNCTION && (resolver.has_unknown_base(caller) || is_imported()) {
         return None;
     }
     Some((callee, Prov::SAME_FILE))

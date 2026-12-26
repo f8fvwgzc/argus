@@ -186,7 +186,7 @@ fn namespace_import_and_require_bind_a_module() {
 }
 
 #[test]
-fn re_exports_are_followed_one_step() {
+fn re_exports_are_followed() {
     let mut r = Repo::new();
     for path in [
         "lib/index.ts",
@@ -234,7 +234,7 @@ fn re_exports_are_followed_one_step() {
 }
 
 #[test]
-fn a_second_re_export_step_is_not_followed() {
+fn re_exports_are_followed_through_every_file() {
     let mut r = Repo::new();
     for path in ["lib/top.ts", "lib/mid.ts", "lib/leaf.ts", "app.ts"] {
         r.file(path, "svc");
@@ -246,8 +246,7 @@ fn a_second_re_export_step_is_not_followed() {
     let main = r.function("app.ts", "main");
     r.call(&main, "", "deep", 3);
     let res = run(&r);
-    // Still found, but only by its name.
-    expect(&res, EdgeType::Calls, &main, &deep, "inferred", 0.50);
+    expect(&res, EdgeType::Calls, &main, &deep, "static", 0.90);
 }
 
 #[test]

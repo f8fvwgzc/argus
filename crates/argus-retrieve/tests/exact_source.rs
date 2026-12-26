@@ -78,20 +78,15 @@ fn the_starting_symbol_is_shown_with_its_doc_comment_and_attributes_as_written()
     assert_eq!(pack.seeds[0].qualified_name, "src.cart.cart_total", "{:?}", pack.seeds);
     let text = &pack.text;
     assert_eq!(
-        block_after(text, "src.cart.cart_total"),
+        block_after(text, "cart_total"),
         "/// Totals a cart.\n///\n/// Prices are in cents.\n#[inline]\n#[must_use]\npub fn cart_total(items: &[u32]) -> u32 {\n    items.iter().sum()\n}",
         "{text}"
     );
     // The one-line summary is not repeated over the source that has the doc.
-    let seed_line = text.lines().find(|l| l.contains(" src.cart.cart_total")).unwrap();
+    let seed_line = text.lines().find(|l| l.contains(" function cart_total")).unwrap();
     assert!(!seed_line.contains("--"), "{seed_line}");
     assert!(!text.contains("-- Totals a cart."), "{text}");
-    // A neighbour keeps its one line with the doc.
-    assert!(
-        text.lines()
-            .any(|l| l.contains("src.cart.checkout") && l.contains("  -- Pays for a cart.")),
-        "{text}"
-    );
+    assert!(text.contains("\nhop 1 src/cart.rs: checkout 24-26 at 25\n"), "{text}");
     assert!(pack.tokens <= pack.budget && pack.tokens == budget::count(text));
     assert_eq!(
         pack.text,
@@ -105,7 +100,7 @@ fn an_attribute_over_several_lines_comes_whole() {
     let pack = pack(&store, "LineItem needs a quantity", 6000);
     assert_eq!(pack.seeds[0].qualified_name, "src.cart.LineItem", "{:?}", pack.seeds);
     assert_eq!(
-        block_after(&pack.text, "src.cart.LineItem"),
+        block_after(&pack.text, "LineItem"),
         "/// A line of the cart.\n#[derive(\n    Debug,\n    Clone,\n)]\npub struct LineItem {\n    pub cents: u32,\n}",
         "{}",
         pack.text
@@ -118,19 +113,19 @@ fn a_file_changed_since_it_was_indexed_falls_back_to_the_stored_body() {
     // Lines move: what was read above the symbol would be the wrong lines.
     std::fs::write(root.join("src/cart.rs"), format!("// moved\n\n{CART}")).unwrap();
     let pack = pack(&store, "cart_total must skip free items", 6000);
-    let block = block_after(&pack.text, "src.cart.cart_total");
+    let block = block_after(&pack.text, "cart_total");
     assert_eq!(
         block, "pub fn cart_total(items: &[u32]) -> u32 {\n    items.iter().sum()\n}",
         "{}",
         pack.text
     );
-    let seed_line = pack.text.lines().find(|l| l.contains(" src.cart.cart_total")).unwrap();
+    let seed_line = pack.text.lines().find(|l| l.contains(" function cart_total")).unwrap();
     assert!(!seed_line.contains("--"), "the source is shown: {seed_line}");
 
     // Deleted: the same.
     std::fs::remove_file(root.join("src/cart.rs")).unwrap();
     let pack = self::pack(&store, "cart_total must skip free items", 6000);
-    assert!(block_after(&pack.text, "src.cart.cart_total").starts_with("pub fn cart_total"));
+    assert!(block_after(&pack.text, "cart_total").starts_with("pub fn cart_total"));
 }
 
 #[test]
@@ -142,7 +137,7 @@ fn a_budget_too_small_for_the_source_keeps_the_limit() {
         let text = &pack.text;
         let seed_line = text
             .lines()
-            .find(|l| l.contains(" src.cart.cart_total") && l.starts_with("src/"))
+            .find(|l| l.starts_with("src/cart.rs:10-12  ") && l.contains("n cart_total"))
             .unwrap();
         if text.contains("```") {
             assert!(!seed_line.contains("--"), "{budget}: {text}");
@@ -178,13 +173,13 @@ fn indexed_files(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, Store) 
     (dir, root, store)
 }
 
-/// The source block that follows the "Start here" line of `qualified_name`.
-fn seed_block<'a>(text: &'a str, qualified_name: &str) -> Option<&'a str> {
+/// The source block that follows the "Start here" line of `name`.
+fn seed_block<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let start_here = text.find("## Start here\n")?;
     let rest = &text[start_here..];
     let line = rest
         .lines()
-        .find(|l| l.ends_with(&format!(" {qualified_name}")) || l.contains(&format!(" {qualified_name}  ")))?;
+        .find(|l| l.ends_with(&format!(" {name}")) || l.contains(&format!(" {name}  ")))?;
     let after = &rest[rest.find(line)? + line.len() + 1..];
     let block = after.strip_prefix("```\n")?;
     Some(&block[..block.find("\n```")?])
@@ -200,7 +195,7 @@ fn a_comment_at_the_end_of_the_previous_python_block_is_not_the_next_functions_d
         "{:?}",
         pack.seeds
     );
-    let block = seed_block(&pack.text, "shop.orders.refund_order").unwrap_or_else(|| panic!("{}", pack.text));
+    let block = seed_block(&pack.text, "refund_order").unwrap_or_else(|| panic!("{}", pack.text));
     assert!(block.starts_with("def refund_order(order):"), "{block}");
 }
 
@@ -209,7 +204,7 @@ fn a_python_comment_that_starts_with_a_bracket_does_not_pull_code_into_the_doc()
     let src = "#[note]\nLIMITS = [\n    1,\n    2,\n]\ndef refund_order(order):\n    return order.total\n";
     let (_dir, _root, store) = indexed_files(&[("shop/orders.py", src)]);
     let pack = pack(&store, "refund_order must refund the whole total", 6000);
-    let block = seed_block(&pack.text, "shop.orders.refund_order").unwrap_or_else(|| panic!("{}", pack.text));
+    let block = seed_block(&pack.text, "refund_order").unwrap_or_else(|| panic!("{}", pack.text));
     assert!(block.starts_with("def refund_order(order):"), "{block}");
 }
 
@@ -217,15 +212,13 @@ fn a_python_comment_that_starts_with_a_bracket_does_not_pull_code_into_the_doc()
 fn a_markdown_bullet_above_a_heading_is_not_part_of_the_section() {
     let src = "# Guide\n\n## Setup\n* install the toolchain\n## Deployment rollback\nRun the rollback script.\nThen check the dashboards.\n";
     let (_dir, _root, store) = indexed_files(&[("docs/guide.md", src)]);
-    let pack = pack(&store, "Deployment rollback section needs a step", 6000);
-    let Some(seed) = pack
-        .seeds
-        .iter()
-        .find(|s| s.qualified_name.ends_with("Deployment rollback"))
-    else {
-        panic!("the section is not a seed: {:?}\n{}", pack.seeds, pack.text);
+    // Without the whole document, which has the section in it.
+    let opts = PackOptions {
+        max_seeds: 1,
+        ..PackOptions::default()
     };
-    let block = seed_block(&pack.text, &seed.qualified_name).unwrap_or_else(|| panic!("{}", pack.text));
+    let pack = evidence_pack(&store, "Deployment rollback section needs a step", &opts).unwrap();
+    let block = seed_block(&pack.text, "guide.md.Deployment rollback").unwrap_or_else(|| panic!("{}", pack.text));
     assert!(!block.contains("install the toolchain"), "{block}");
 }
 

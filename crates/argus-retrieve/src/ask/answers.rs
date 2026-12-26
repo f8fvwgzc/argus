@@ -5,6 +5,7 @@ use super::calls::calls;
 use super::covers::tests;
 use super::data::{endpoints, tables, users};
 use super::forms::{Asked, Form};
+use super::guess::Guess;
 use super::impact::impact;
 use super::links::{is_common, Loose};
 use super::services::services;
@@ -16,6 +17,7 @@ use super::{
 };
 use crate::names::display_name;
 use crate::ontology::{Certainty, Derived, Given};
+use crate::second_names::{self, SecondName};
 use anyhow::Result;
 use argus_core::{kind, EdgeRec, NodeLabel, NodeRec};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -102,11 +104,13 @@ pub(super) struct Unknown {
     /// Calls with the name of a member of the class or a symbol of the file.
     members: usize,
     lines: usize,
+    /// What is said where there are too many lines to look at each.
+    many_lines: Option<String>,
 }
 
 impl Unknown {
     pub(super) fn any(&self) -> bool {
-        self.calls + self.members + self.lines > 0
+        self.calls + self.members + self.lines > 0 || self.many_lines.is_some()
     }
 
     /// "4 more calls with this name have no known target, and 2 lines name it without a link."
@@ -133,6 +137,7 @@ impl Unknown {
             (0, _) => format!(" {lines}."),
             _ => format!(" {calls}, and {lines}."),
         };
+        out.extend(self.many_lines.as_deref());
         if self.members > 0 {
             out.push_str(&format!(
                 " {} the name of something inside it and {} no known target.",
@@ -221,32 +226,37 @@ impl Asking<'_> {
         }
         self.language_note(&x.node);
         let lines = if own {
-            self.unlinked_lines(&x.node, &loose)?
+            self.unlinked_lines(&x.node, Some(&loose))?
         } else {
             None
         };
         if let Some(lines) = lines {
-            if let Some(note) = lines.note(name) {
-                self.note(note);
-                out.lines = lines.count();
-            } else {
-                let ids = lines.rows.iter().map(|r| r.id.clone()).filter(|id| !id.is_empty());
-                let nodes = self.nodes(ids)?;
-                let rows: Vec<Row> = lines
-                    .rows
-                    .into_iter()
-                    .filter(|r| {
-                        let test = nodes.get(&r.id).is_some_and(|n| n.is_test);
-                        keep(r, test)
-                    })
-                    .collect();
-                out.lines = rows.len();
-                out.groups.push(self.group(
-                    &format!("Lines that name `{name}` without a link"),
-                    Certainty::Unknown,
-                    rows,
-                ));
+            out.many_lines = lines.not_told_apart();
+            for (other, line) in &lines.known_as {
+                let is_said = format!("`{other}` is another name of ");
+                // It is when that name was asked for.
+                if !self.notes.iter().any(|note| note.starts_with(&is_said)) {
+                    let places = vec![format!("{}:{line}", x.node.file_path)];
+                    let node = x.node.clone();
+                    self.note(second_names::told(other, &[SecondName { node, places }]));
+                }
             }
+            let ids = lines.rows.iter().map(|r| r.id.clone()).filter(|id| !id.is_empty());
+            let nodes = self.nodes(ids)?;
+            let rows: Vec<Row> = lines
+                .rows
+                .into_iter()
+                .filter(|r| {
+                    let test = nodes.get(&r.id).is_some_and(|n| n.is_test);
+                    keep(r, test)
+                })
+                .collect();
+            out.lines = rows.len();
+            out.groups.push(self.group(
+                &format!("Lines that name `{name}` without a link"),
+                Certainty::Unknown,
+                rows,
+            ));
         }
         out.groups.retain(|g| !g.rows.is_empty());
         Ok(out)
@@ -286,6 +296,8 @@ pub(super) fn at_least(n: usize, one: &str, many: &str, open: bool) -> String {
 pub(super) struct Told {
     pub certain: Vec<String>,
     pub maybe: Vec<String>,
+    /// What those rest on that may be.
+    pub why: Guess,
 }
 
 impl Told {
@@ -307,7 +319,11 @@ pub(super) fn told(rows: &[(Certainty, Row)], nodes: &HashMap<String, NodeRec>, 
         things[i].1 |= *certainty == Certainty::Certain;
     }
     let all: Vec<&NodeRec> = things.iter().map(|(n, _)| *n).collect();
-    let mut out = Told::default();
+    let is_guess = |r: &Row| place.get(r.id.as_str()).is_some_and(|i| !things[*i].1);
+    let mut out = Told {
+        why: Guess::of_rows(rows.iter().filter(|(_, r)| is_guess(r))),
+        ..Told::default()
+    };
     for (name, (_, certain)) in told_apart(&all, subject).into_iter().zip(&things) {
         if *certain {
             out.certain.push(name);
@@ -355,18 +371,16 @@ pub(super) fn verdict(subject: &str, (one, many): (&str, &str), found: &Told, op
     match (found.certain.len(), found.maybe.len()) {
         (0, 0) => format!("The graph knows no {nothing} {subject}."),
         (0, m) => format!(
-            "The graph knows no certain {nothing} {subject}. {} may be, matched by name only: {maybe}.",
-            count_of(m, one, many)
+            "The graph knows no certain {nothing} {subject}. {} may be{}: {maybe}.",
+            count_of(m, one, many),
+            found.why.aside()
         ),
         (c, 0) => format!("{subject} has {}: {certain}.", at_least(c, one, many, open)),
         (c, m) => format!(
-            "{subject} has {}: {certain}. {}: {maybe}.",
+            "{subject} has {}: {certain}. {}{}: {maybe}.",
             at_least(c, one, many, true),
-            count_of(
-                m,
-                "more may be one, matched by its name only",
-                "more may be, matched by name only"
-            )
+            count_of(m, "more may be one", "more may be"),
+            found.why.aside()
         ),
     }
 }
@@ -413,7 +427,7 @@ pub(super) fn nearest_first(rows: &mut [(Certainty, Row)]) {
 }
 
 /// `a`, `a and b`, `a, b and c` for parts of a sentence.
-pub(super) fn in_words(parts: &[String]) -> String {
+pub(crate) fn in_words(parts: &[String]) -> String {
     match parts {
         [] => String::new(),
         [one] => one.clone(),
@@ -467,7 +481,7 @@ mod tests {
         assert_eq!(
             verdict("`x`", ("caller", "callers"), &found, false, "caller of"),
             "`x` has at least 3 callers: `save` (a.py), `save` (b.py:1) and `load` (b.py). 1 more may be one, matched \
-             by its name only: `save` (b.py:9)."
+             by name only: `save` (b.py:9)."
         );
         // Alone, a name needs no place.
         assert_eq!(told(&rows[4..], &nodes, &nodes["1"]).certain, ["`load`"]);

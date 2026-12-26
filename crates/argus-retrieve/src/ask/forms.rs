@@ -64,6 +64,7 @@ pub enum Things {
     Symbols,
     Functions,
     Classes,
+    Constants,
     Endpoints,
     Tables,
     Queues,
@@ -285,6 +286,8 @@ fn hint(word: &str) -> Option<Hint> {
         "interface" | "trait" => Hint::Kinds(&[kind::INTERFACE, kind::CLASS]),
         "type" => Hint::Kinds(&[kind::TYPE, kind::CLASS, kind::INTERFACE, kind::ENUM]),
         "enum" => Hint::Kinds(&[kind::ENUM]),
+        // `const Button = () => …` is a function in the graph.
+        "constant" | "const" | "variable" => Hint::Kinds(&[kind::CONSTANT, kind::FUNCTION]),
         "symbol" => Hint::Symbol,
         _ => return None,
     })
@@ -296,6 +299,7 @@ fn things(word: &str) -> Option<Things> {
         "symbol" | "symbols" => Things::Symbols,
         "function" | "functions" | "methods" => Things::Functions,
         "class" | "classes" => Things::Classes,
+        "constant" | "constants" => Things::Constants,
         "endpoint" | "endpoints" | "routes" | "apis" => Things::Endpoints,
         "table" | "tables" => Things::Tables,
         "queue" | "queues" | "topics" => Things::Queues,
@@ -631,6 +635,8 @@ mod tests {
             ("who reads and writes orders", TableUsers, vec!["orders"]),
             ("how many tests are there in this repository?", Count, vec![]),
             ("which endpoints are there", List, vec![]),
+            ("how many constants are there", Count, vec![]),
+            ("who uses the constant MAX_ITEMS", Callers, vec!["MAX_ITEMS"]),
             ("what is create_order?", Card, vec!["create_order"]),
         ] {
             let names: Vec<String> = names.into_iter().map(str::to_string).collect();
@@ -651,6 +657,9 @@ mod tests {
             hint("who calls the method send"),
             Some(Hint::Kinds(&["method", "function"]))
         );
+        for q in ["where is const MAX_ITEMS", "who uses the MAX_ITEMS variable"] {
+            assert_eq!(hint(q), Some(Hint::Kinds(&["constant", "function"])), "{q}");
+        }
         // A thing can be called like a kind.
         assert_eq!(form("who calls service"), Some((Form::Callers, vec!["service".into()])));
         assert_eq!(

@@ -107,6 +107,17 @@ fn the_type_says_which_class_is_called() {
 }
 
 #[test]
+fn a_variable_can_hold_a_field_of_a_class_of_another_file() {
+    let files = ["static Files.load_all"];
+    assert_eq!(python("files = store.files\nfiles.load_all()"), files);
+    assert_eq!(python("files = self.store.files\nfiles.load_all()"), files);
+    assert_eq!(
+        python("files = store.nothing\nfiles.load_all()"),
+        ["unresolved unresolved:load_all"]
+    );
+}
+
+#[test]
 fn a_protocol_leads_to_the_one_class_that_has_it() {
     let named = "static Source.read_all";
     assert_eq!(python("source.read_all()"), [named]);
@@ -175,4 +186,65 @@ fn what_has_another_type_is_not_called() {
     );
     // What is not written is still a guess by the name.
     assert_eq!(python("any.rows()"), ["inferred Store.rows"]);
+}
+
+#[test]
+fn a_type_is_the_one_that_is_imported_where_it_is_written() {
+    let app = r#"from shop.store import Store
+
+
+def make() -> Store: ...
+
+
+def of_the_module(store: Store):
+    store.load_all()
+
+
+def of_the_function():
+    from shop.old import Store
+    store = Store()
+    store.load_all()
+
+
+def of_a_library():
+    from redis import Store
+    store = Store()
+    store.load_all()
+
+
+def handed_back():
+    from shop.old import Store
+    Store()
+    make().keep_all()
+
+
+class Shop:
+    def __init__(self):
+        from shop.old import Store
+        self.store = Store()
+
+    def run(self):
+        self.store.load_all()
+"#;
+    let files = [STORE, CACHE, OLD, ("shop/app.py", app)];
+    let certain = |caller: &str| {
+        let mut found = calls(&files, caller);
+        found.retain(|call| call.starts_with("static") && call.ends_with("_all"));
+        found
+    };
+    assert_eq!(certain("app.of_the_module"), ["static Store.load_all"]);
+    assert_eq!(certain("app.of_a_library"), [""; 0]);
+    assert_eq!(certain("app.handed_back"), ["static Base.keep_all"]);
+    // Which of the two files is meant is said by the class that is made.
+    let of_old = [("shop/app.py", app), OLD, ("shop/store.py", "class Store: ...\n")];
+    for caller in ["app.of_the_function", "Shop.run"] {
+        assert!(
+            calls(&of_old, caller).contains(&"static Store.load_all".to_string()),
+            "{caller}"
+        );
+        assert!(
+            calls(&files, caller).contains(&"static Store.load_all".to_string()),
+            "{caller}"
+        );
+    }
 }

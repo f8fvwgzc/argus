@@ -1,17 +1,27 @@
 //! Import sites, and the one pass over the file that runs before the visitor:
-//! it reads every import and notes which variables hold a router, an HTTP
-//! client, a channel or a queue.
+//! it reads every import and notes which variables hold an HTTP client, a
+//! channel or a queue.
 
+use super::constants::{called, is_component};
 use super::strings::{dotted, plain_string};
-use super::{text, unwrap, Ctx};
+use super::{
+    arguments, children_of_kind, exports_target, function_of, is_function_value, member_name, text, unwrap, Ctx,
+    ExportsTarget,
+};
 use argus_core::{stable_id, ImportSite};
+use std::collections::HashSet;
 use tree_sitter::Node;
+
+/// Calls that make a component of a module that is loaded when it is first shown.
+const LOADERS: &[&str] = &["defineAsyncComponent", "dynamic", "lazy", "loadable"];
 
 /// Reads imports and role-giving bindings anywhere in the file, in source order.
 pub(super) fn prescan(root: Node, ctx: &mut Ctx) {
     // Bindings and types are judged after the walk, when every import is known.
     let mut bindings: Vec<(String, Node)> = Vec::new();
     let mut types: Vec<(String, Option<Node>)> = Vec::new();
+    // Modules that some code loads without a name for them in the file.
+    let mut loaded: Vec<String> = Vec::new();
     let mut cursor = root.walk();
     'walk: loop {
         let node = cursor.node();
@@ -33,6 +43,12 @@ pub(super) fn prescan(root: Node, ctx: &mut Ctx) {
                 if let (Some(name), Some(value)) = (name, node.child_by_field_name("right")) {
                     bindings.push((name, value));
                 }
+                handed_on(node, ctx);
+                true
+            }
+            // `{ path: "/orders", lazy: () => import("./Orders") }`
+            "call_expression" => {
+                loaded.extend(loaded_by(node, ctx.src));
                 true
             }
             // A class field is reached as `this.name`.
@@ -90,12 +106,16 @@ pub(super) fn prescan(root: Node, ctx: &mut Ctx) {
     for (name, value) in bindings {
         ctx.note_binding(&name, value);
     }
+    let named: HashSet<String> = ctx.out.imports.iter().map(|i| i.module.clone()).collect();
+    for module in loaded.into_iter().filter(|m| !named.contains(m)) {
+        ctx.import(&module, "", "", false);
+    }
 }
 
 impl Ctx<'_> {
     /// Records an import site. `binds` is false for a re-export, which gives the
-    /// file no local name.
-    fn import(&mut self, module: &str, name: &str, alias: &str, binds: bool) {
+    /// file no local name. A module that is only loaded has no name and no alias.
+    pub(super) fn import(&mut self, module: &str, name: &str, alias: &str, binds: bool) {
         if module.is_empty() {
             return;
         }
@@ -124,10 +144,15 @@ fn source_of(node: Node, src: &[u8]) -> Option<String> {
 }
 
 /// `import d from`, `import { a as b } from`, `import * as ns from`,
-/// `import x = require()`. An import for its side effects binds nothing and is skipped.
+/// `import x = require()`. An import for its side effects binds nothing.
 fn import_statement(node: Node, ctx: &mut Ctx) {
     let mut c = node.walk();
     let clauses: Vec<Node> = node.named_children(&mut c).collect();
+    if !clauses.iter().any(|c| c.kind().ends_with("_clause")) {
+        if let Some(module) = source_of(node, ctx.src) {
+            ctx.import(&module, "", "", false);
+        }
+    }
     for clause in clauses {
         match clause.kind() {
             "import_require_clause" => {
@@ -207,8 +232,42 @@ fn reexport(node: Node, ctx: &mut Ctx) {
     }
 }
 
+/// What `module.exports` and `exports` hand on of another file, as the export that says the
+/// same: `module.exports = require("./x")` is `export * from "./x"`, and `exports.open =
+/// require("./open")` is `export * as open from "./open"`.
+fn handed_on(assignment: Node, ctx: &mut Ctx) {
+    let (Some(left), Some(value)) = (
+        assignment.child_by_field_name("left"),
+        assignment.child_by_field_name("right").map(unwrap),
+    ) else {
+        return;
+    };
+    // `module.exports = { open: require("./open") }`
+    let mut parts: Vec<(String, Node)> = Vec::new();
+    match exports_target(left, ctx.src) {
+        Some(ExportsTarget::Whole) if value.kind() == "object" => {
+            for pair in children_of_kind(value, "pair") {
+                let key = member_name(pair.child_by_field_name("key"), ctx.src);
+                parts.extend(key.zip(pair.child_by_field_name("value").map(unwrap)));
+            }
+        }
+        Some(ExportsTarget::Whole) => parts.push((String::new(), value)),
+        Some(ExportsTarget::Named(name)) => parts.push((name, value)),
+        None => {}
+    }
+    for (name, value) in parts {
+        match loaded_module(value, ctx.src) {
+            // A promise of a module is none.
+            _ if text(value, ctx.src).starts_with("import") => {}
+            Some((module, None)) => ctx.import(&module, "*", &name, false),
+            Some((module, Some(member))) if !name.is_empty() => ctx.import(&module, &member, &name, false),
+            _ => {}
+        }
+    }
+}
+
 /// The module that `require("./x")` or `import("./x")` loads, when `call` is one of them.
-fn loaded_by(call: Node, src: &[u8]) -> Option<String> {
+pub(super) fn loaded_by(call: Node, src: &[u8]) -> Option<String> {
     if call.kind() != "call_expression" {
         return None;
     }
@@ -225,7 +284,7 @@ fn loaded_by(call: Node, src: &[u8]) -> Option<String> {
 
 /// The module an expression loads and the member taken from it:
 /// `require("./x")`, `await import("./x")`, `require("./x").helper`.
-fn loaded_module(value: Node, src: &[u8]) -> Option<(String, Option<String>)> {
+pub(super) fn loaded_module(value: Node, src: &[u8]) -> Option<(String, Option<String>)> {
     let value = unwrap(value);
     if value.kind() == "member_expression" {
         let module = loaded_by(unwrap(value.child_by_field_name("object")?), src)?;
@@ -237,19 +296,105 @@ fn loaded_module(value: Node, src: &[u8]) -> Option<(String, Option<String>)> {
     loaded_by(value, src).map(|module| (module, None))
 }
 
-/// True when the expression is a `require` or a dynamic `import`.
-pub(crate) fn loads_module(value: Node, src: &[u8]) -> bool {
-    loaded_module(value, src).is_some()
+/// The module that a component is loaded from when it is first shown, and what is taken
+/// from it: `lazy(() => import("./Page"))` takes the default export, and
+/// `dynamic(() => import("./Chart").then((m) => m.Chart))` a part.
+pub(super) fn loaded_later(name: &str, value: Node, src: &[u8]) -> Option<(String, String)> {
+    let call = unwrap(value);
+    let (_, by) = called(call, src)?;
+    if !LOADERS.contains(&by) && !is_component(name) {
+        return None;
+    }
+    let mut loader = unwrap(*arguments(call).first()?);
+    if loader.kind() == "object" {
+        // `defineAsyncComponent({ loader: () => import("./Page") })`
+        loader = property(loader, "loader", src)?;
+    }
+    let loads = result_of(loader)?;
+    if let Some(module) = loaded_by(loads, src) {
+        return Some((module, "default".to_string()));
+    }
+    let then = function_of(loads).filter(|f| f.kind() == "member_expression")?;
+    if text(then.child_by_field_name("property")?, src) != "then" {
+        return None;
+    }
+    let module = loaded_by(unwrap(then.child_by_field_name("object")?), src)?;
+    let takes = unwrap(*arguments(loads).first()?);
+    let mut taken = result_of(takes)?;
+    if taken.kind() == "object" {
+        // `.then((m) => ({ default: m.Chart }))`
+        taken = property(taken, "default", src)?;
+    }
+    match taken.kind() {
+        "member_expression" => Some((module, text(taken.child_by_field_name("property")?, src).to_string())),
+        "identifier" => Some((module, member_of_parameter(takes, text(taken, src), src)?)),
+        _ => None,
+    }
+}
+
+/// What the parameter of `.then` calls `name`: `default` when it is the module itself,
+/// `Chart` for `({ Chart: name }) => name`.
+fn member_of_parameter(takes: Node, name: &str, src: &[u8]) -> Option<String> {
+    let mut given = takes.child_by_field_name("parameter");
+    if let Some(list) = takes.child_by_field_name("parameters") {
+        let first = list.named_child(0)?;
+        given = first.child_by_field_name("pattern").or(Some(first));
+    }
+    let given = given?;
+    if given.kind() == "identifier" {
+        return (text(given, src) == name).then(|| "default".to_string());
+    }
+    let mut c = given.walk();
+    let mut parts = given.named_children(&mut c).filter_map(|p| match p.kind() {
+        "shorthand_property_identifier_pattern" => Some((p, p)),
+        "pair_pattern" => Some((p.child_by_field_name("key")?, p.child_by_field_name("value")?)),
+        _ => None,
+    });
+    let (key, _) = parts.find(|(_, local)| text(*local, src) == name)?;
+    Some(specifier_name(key, src))
+}
+
+/// The value of `key` in an object.
+fn property<'t>(object: Node<'t>, key: &str, src: &[u8]) -> Option<Node<'t>> {
+    let pairs = children_of_kind(object, "pair").into_iter();
+    let mut found = pairs.filter(|p| {
+        p.child_by_field_name("key")
+            .is_some_and(|k| specifier_name(k, src) == key)
+    });
+    found.next()?.child_by_field_name("value").map(unwrap)
+}
+
+/// What a function gives that does nothing else.
+fn result_of(function: Node) -> Option<Node> {
+    if !is_function_value(function) {
+        return None;
+    }
+    let body = function.child_by_field_name("body")?;
+    if body.kind() != "statement_block" {
+        return Some(unwrap(body));
+    }
+    let returned = children_of_kind(body, "return_statement");
+    returned.first()?.named_child(0).map(unwrap)
+}
+
+/// True when the value of `name` is a module, or a part of one: by `require`, a dynamic
+/// `import`, or a call that loads it when it is first shown.
+pub(crate) fn loads_module(name: &str, value: Node, src: &[u8]) -> bool {
+    loaded_module(value, src).is_some() || loaded_later(name, value, src).is_some()
 }
 
 /// `const x = require("./x")`, `const { a, b: c } = require("./x")`,
-/// `const m = await import("./x")`. Any other declarator may give its name a role.
+/// `const m = await import("./x")`, `const Page = lazy(() => import("./Page"))`. Any
+/// other declarator may give its name a role.
 fn declarator<'t>(node: Node<'t>, ctx: &mut Ctx, bindings: &mut Vec<(String, Node<'t>)>) {
     let (Some(name), Some(value)) = (node.child_by_field_name("name"), node.child_by_field_name("value")) else {
         return;
     };
-    let Some((module, member)) = loaded_module(value, ctx.src) else {
-        if name.kind() == "identifier" {
+    let is_whole = name.kind() == "identifier";
+    let later = || loaded_later(text(name, ctx.src), value, ctx.src).filter(|_| is_whole);
+    let loaded = loaded_module(value, ctx.src).or_else(|| later().map(|(module, member)| (module, Some(member))));
+    let Some((module, member)) = loaded else {
+        if is_whole {
             bindings.push((text(name, ctx.src).to_string(), value));
         }
         return;

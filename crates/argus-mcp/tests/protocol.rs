@@ -1,5 +1,5 @@
 //! The server over its real transport: JSON lines in, JSON lines out.
-use argus_mcp::{tools, Server, INSTRUCTIONS};
+use argus_mcp::{tools, Server, INSTRUCTIONS, INSTRUCTIONS_FOR_CODEX};
 use argus_retrieve::IndexOptions;
 use argus_store::Store;
 use serde_json::{json, Value};
@@ -146,6 +146,68 @@ fn what_every_session_pays_for_the_tools_stays_small() {
 }
 
 #[test]
+fn the_first_line_of_the_instructions_says_what_to_call_first() {
+    // Codex shows its model that line alone, and of a longer one 247 characters.
+    let [plain, codex] = [INSTRUCTIONS, INSTRUCTIONS_FOR_CODEX].map(|text| text.split_once('\n').unwrap());
+    for (first, _) in [plain, codex] {
+        assert!(
+            first.chars().count() <= 250 && first.trim() == first,
+            "{}: {first}",
+            first.len()
+        );
+    }
+    assert!(plain.0.contains(" run `search_code_context`: "), "{}", plain.0);
+    let call = " run `tools.mcp__local_graph__search_code_context({question})`: ";
+    assert!(codex.0.contains(call), "{}", codex.0);
+    assert_eq!(plain.1, codex.1, "the rest is for both");
+    // A script gives the name and the argument that the line says.
+    let first = &tools()[0];
+    assert_eq!(first.name, "search_code_context");
+    assert_eq!(first.input_schema["required"], json!(["question"]));
+
+    let (_dir, mut server) = server();
+    let mut said = |client: Value| {
+        let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": client } } });
+        exchange(&mut server, &[hello])[0]["result"]["instructions"].clone()
+    };
+    assert_eq!(said(json!("codex-mcp-client")), INSTRUCTIONS_FOR_CODEX);
+    assert_eq!(said(json!("claude-code")), INSTRUCTIONS);
+    assert_eq!(said(Value::Null), INSTRUCTIONS);
+}
+
+#[test]
+fn no_answer_is_longer_than_what_codex_passes_on() {
+    let (_dir, mut server) = server();
+    std::fs::write(server.root().join("long.py"), long_function("long_one").repeat(20)).unwrap();
+    let lines = json!({ "file": "long.py", "start_line": 1, "end_line": 9000, "budget": 20_000 });
+    let (text, err) = call(&mut server, 1, "get_relevant_source", lines);
+    assert!(!err && text.contains("... (cut)"), "{text}");
+    // As a script prints it: 10,000 tokens of four bytes.
+    let printed = json!({ "content": [{ "type": "text", "text": text }], "isError": false }).to_string();
+    assert!((25_000..=40_000).contains(&printed.len()), "{}", printed.len());
+
+    // Prose has more bytes for each token: it is cut at a number of bytes, and the source that
+    // was cut off is not taken for one that was sent.
+    let prose = "    # Understanding responsibility requires considerable documentation of organizations.\n";
+    let talk = format!("def talk():\n{}    return 1\n", prose.repeat(480));
+    std::fs::write(server.root().join("talk.py"), talk).unwrap();
+    for budget in [9000, 8999] {
+        let args = json!({ "symbols": ["talk"], "budget": budget });
+        let text = server.call_in(Some("s"), "get_relevant_source", &args).unwrap();
+        assert!((36_500..=37_500).contains(&text.len()), "{}", text.len());
+        let end =
+            " of organizations.\n... (cut)\n```\nNo answer is larger than this one: ask for a part of it.\ncommit ";
+        assert!(text.contains(end) && text.matches("```").count() == 2, "{text}");
+    }
+
+    // Both ways of a flow share the budget: each names the one of the call that shows all.
+    let flow = json!({ "symbol": "create_order", "direction": "both", "budget": 100 });
+    let (text, err) = call(&mut server, 2, "trace_execution_flow", flow);
+    let named = "not shown. Ask with a budget of about 600 tokens to see all.\n";
+    assert!(!err && text.matches(named).count() == 2, "{text}");
+}
+
+#[test]
 fn code_tools_answer_compactly_and_end_with_the_commit() {
     let (_dir, mut server) = server();
     let mut in_session = |tool: &str, args: Value| server.call_in(Some("s"), tool, &args).unwrap();
@@ -172,7 +234,7 @@ fn code_tools_answer_compactly_and_end_with_the_commit() {
     assert!(!again.contains("def create_order"), "{again}");
     // Another symbol is returned in full, once.
     let first = in_session("get_relevant_source", json!({ "symbols": ["insert_order"] }));
-    assert!(first.contains("orders_api/repo.py:13-20  function orders_api.repo.insert_order\n```\ndef insert_order(customer_id, total):"), "{first}");
+    assert!(first.contains("orders_api/repo.py:13-20  function orders_api.repo.insert_order\nused by 1 file (orders_api/routes.py)\n```\ndef insert_order(customer_id, total):"), "{first}");
     let second = in_session("get_relevant_source", json!({ "symbols": ["insert_order"] }));
     assert!(
         second.contains("returned earlier in this session") && !second.contains("def insert_order"),
@@ -238,7 +300,7 @@ fn code_tools_answer_compactly_and_end_with_the_commit() {
     assert!(arch.contains("- notifier: depends on orders_api"), "{arch}");
     let (vague, err) = call(&mut server, 11, "trace_execution_flow", json!({ "symbol": "render" }));
     assert!(
-        !err && vague.contains("names 2 things. Ask again with one qualified name"),
+        !err && vague.starts_with("`render` names 2 things, each is answered on its own.\n# Flow: "),
         "{vague}"
     );
     let (missing, err) = call(
@@ -264,7 +326,7 @@ fn an_edited_file_is_reindexed_before_the_next_answer() {
         "search_code_context",
         json!({ "question": "cancel_order" }),
     );
-    assert!(!before.contains("orders_api.routes.cancel_order"), "{before}");
+    assert!(!before.contains("def cancel_order"), "{before}");
     let file = dir.path().join("repo/orders_api/routes.py");
     let mut text = std::fs::read_to_string(&file).unwrap();
     text.push_str("\n\ndef cancel_order(order_id):\n    \"\"\"Cancel an order that was not shipped.\"\"\"\n    return find_order(order_id)\n");
@@ -275,11 +337,67 @@ fn an_edited_file_is_reindexed_before_the_next_answer() {
         "search_code_context",
         json!({ "question": "cancel_order" }),
     );
-    assert!(
-        after.contains("function orders_api.routes.cancel_order  def cancel_order(order_id)"),
-        "{after}"
-    );
-    assert!(after.contains("Cancel an order that was not shipped."), "{after}");
+    let start = "  function cancel_order\n```\ndef cancel_order(order_id):\n    \"\"\"Cancel an order that was not shipped.\"\"\"\n";
+    assert!(after.contains(start), "{after}");
+}
+
+/// The names that a pack prints with their lines, each with its place: `total`
+/// and `shop/cart.py:10` for `shop/cart.py: total 10-18`, and the starting points.
+fn names_in(pack: &str) -> Vec<(String, String)> {
+    let mut names = Vec::new();
+    let mut title = "";
+    for line in pack.lines() {
+        if let Some(next) = line.strip_prefix("## ") {
+            title = next;
+        } else if title == "Start here" {
+            // `shop/cart.py:10-18  function total`, and a note behind two more spaces.
+            let mut parts = line.split("  ");
+            let place = parts.next().filter(|place| place.contains(':'));
+            let name = parts.next().and_then(|what| what.split_once(' '));
+            if let (Some(place), Some((_, name))) = (place, name) {
+                names.push((name.to_string(), place.split('-').next().unwrap().to_string()));
+            }
+        } else if title.starts_with("Used by") || title == "Tests to run" {
+            let Some((head, list)) = line.split_once(": ") else {
+                continue;
+            };
+            let path = head.split(' ').find(|word| word.contains('/')).unwrap();
+            // The code outside of every function has the name of its file.
+            for entry in list.split(", ").filter(|entry| !entry.starts_with("top-level code")) {
+                let mut words = entry.split(' ');
+                let (name, lines) = (words.next().unwrap(), words.next().unwrap());
+                let first = lines.split('-').next().unwrap();
+                names.push((name.to_string(), format!("{path}:{first}")));
+            }
+        }
+    }
+    names
+}
+
+#[test]
+fn every_name_in_a_pack_is_a_name_the_tools_know() {
+    let (dir, mut server) = server();
+    let guide = "# Guide\n\n## Undo a shipment\nRun the script.\n";
+    std::fs::write(dir.path().join("repo/guide.md"), guide).unwrap();
+    let mut known = 0;
+    for question in [
+        "create_order must validate the payload",
+        "handleOrderCreated should retry the email",
+        "`AuditLog` and `AuditLog.recordDelivery` lose an order",
+        "explain in the guide how to undo a shipment",
+    ] {
+        let (pack, _) = call(&mut server, 1, "search_code_context", json!({ "question": question }));
+        let names = names_in(&pack);
+        assert!(!names.is_empty(), "{pack}");
+        for (name, place) in names {
+            let (answer, err) = call(&mut server, 2, "find_dependencies", json!({ "target": name }));
+            // Of several things with this name each has a line.
+            let title = format!("# Dependencies of {place}");
+            assert!(!err && answer.contains(&title), "{name} at {place}\n{answer}\n{pack}");
+            known += 1;
+        }
+    }
+    assert!(known >= 10, "{known}");
 }
 
 #[test]
@@ -400,6 +518,226 @@ fn source_calls_tolerate_absolute_paths_unknown_names_and_one_string() {
     assert!(text.contains("must be a path inside the repository"), "{text}");
 }
 
+/// A server that has read `files` too and then reads no change any more, as in the
+/// moment after an edit.
+fn server_that_is_behind(files: &[(&str, &str)]) -> (tempfile::TempDir, Server) {
+    let (dir, mut server) = server();
+    for (path, text) in files {
+        let path = server.root().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    call(&mut server, 1, "search_symbols", json!({ "query": "insert_order" }));
+    server.keep_fresh = false;
+    (dir, server)
+}
+
+/// A function that is too long to be kept whole in the graph.
+fn long_function(name: &str) -> String {
+    let steps: String = (1..=200).map(|i| format!("    total += step_{i}(total)\n")).collect();
+    format!("def {name}(total):\n{steps}    return total\n")
+}
+
+fn source_of(server: &mut Server, symbols: &[&str]) -> String {
+    let (text, err) = call(
+        server,
+        9,
+        "get_relevant_source",
+        json!({ "symbols": symbols, "budget": 9000 }),
+    );
+    assert!(!err, "{text}");
+    text
+}
+
+fn outline_of(server: &mut Server, file: &str) -> String {
+    let (text, err) = call(server, 9, "get_file_outline", json!({ "file": file }));
+    assert!(!err, "{text}");
+    text
+}
+
+#[test]
+fn a_changed_file_is_shown_with_the_lines_it_has_now() {
+    let first = long_function("first");
+    let second = long_function("second");
+    let (_dir, mut server) = server_that_is_behind(&[("jobs/long.py", &format!("{first}\n\n{second}"))]);
+    let file = server.root().join("jobs/long.py");
+    // `first` goes and three lines come, so that `second` stands somewhere else.
+    std::fs::write(&file, format!("import os\n\n\n{second}")).unwrap();
+    let text = source_of(&mut server, &["second"]);
+    assert!(
+        text.starts_with(
+            "jobs/long.py:4-205  function jobs.long.second\nthe graph knows no user\n```\ndef second(total):\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("step_200(total)\n    return total\n```\n"), "{text}");
+    let text = outline_of(&mut server, "jobs/long.py");
+    assert!(
+        text.starts_with(
+            "jobs/long.py: 205 lines, 1 symbols\n4-205  function jobs.long.second  def second(total)\ncommit"
+        ),
+        "{text}"
+    );
+
+    // A short one is in the graph as it was.
+    let file = server.root().join("orders_api/repo.py");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!(
+            "# one\n# two\n{}",
+            text.replace("(customer_id, total)", "(customer, total)")
+        ),
+    )
+    .unwrap();
+    let text = source_of(&mut server, &["insert_order"]);
+    assert!(
+        text.starts_with(
+            "orders_api/repo.py:15-22  function orders_api.repo.insert_order\nused by 1 file (orders_api/routes.py)\n```\ndef insert_order(customer, total):\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("        return cur.fetchone()[0]\n```\n"), "{text}");
+}
+
+#[test]
+fn every_definition_of_a_name_is_shown_also_after_an_edit() {
+    let orders = "\
+package shop;
+
+class Orders {
+    void cancel(int id) {
+        cancel(id, \"customer\");
+    }
+
+    void cancel(int id, String reason) {
+        audit(id, reason);
+    }
+
+    void audit(int id, String reason) {
+    }
+}
+";
+    let (_dir, mut server) = server_that_is_behind(&[("shop/Orders.java", orders)]);
+    let file = server.root().join("shop/Orders.java");
+    for above in ["", "// one\n// two\n"] {
+        std::fs::write(&file, format!("{above}{orders}")).unwrap();
+        let at = |line: usize| line + above.lines().count();
+        let head = format!("shop/Orders.java:{}-{}  method shop.Orders.Orders.cancel", at(4), at(6));
+        let also = format!("(also defined at {}-{})", at(8), at(10));
+        let text = source_of(&mut server, &["Orders.cancel"]);
+        let first = format!("{head}  {also}\nthe graph knows no user\n```\nvoid cancel(int id) {{\n");
+        let second = format!(
+            "\n```\nshop/Orders.java:{}-{}  method shop.Orders.Orders.cancel\n```\nvoid cancel(int id, String reason) {{\n        audit(id, reason);\n    }}\n```\ncommit",
+            at(8),
+            at(10)
+        );
+        assert!(text.starts_with(&first) && text.contains(&second), "{text}");
+        let text = outline_of(&mut server, "shop/Orders.java");
+        let row = format!(
+            "{}-{}  method shop.Orders.Orders.cancel  void cancel(int id)  {also}\n",
+            at(4),
+            at(6)
+        );
+        assert!(text.contains(&row), "{text}");
+    }
+}
+
+#[test]
+fn what_is_gone_from_the_files_is_not_shown_any_more() {
+    let (_dir, mut server) = server_that_is_behind(&[]);
+    let file = server.root().join("orders_api/repo.py");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("def insert_order", "def save_order")).unwrap();
+    let text = source_of(&mut server, &["insert_order", "find_order"]);
+    assert!(
+        text.starts_with(
+            "`orders_api.repo.insert_order`: nothing of that name is left in orders_api/repo.py as it is now; \
+             get_file_outline shows what is there.\norders_api/repo.py:23-27  function orders_api.repo.find_order\n"
+        ),
+        "{text}"
+    );
+    assert!(outline_of(&mut server, "orders_api/repo.py").contains("\n13-20  function orders_api.repo.save_order  "));
+
+    std::fs::remove_file(&file).unwrap();
+    let gone = "orders_api/repo.py: this file is gone, or it cannot be read.\n";
+    assert!(source_of(&mut server, &["find_order"]).starts_with(gone));
+    assert!(outline_of(&mut server, "orders_api/repo.py").starts_with(gone));
+    let range = json!({ "file": "orders_api/repo.py", "start_line": 1, "end_line": 9 });
+    let (text, _) = call(&mut server, 9, "get_relevant_source", range);
+    assert!(text.starts_with(gone), "{text}");
+}
+
+/// An agent writes a file in several steps, and one of them can leave half a function.
+#[test]
+fn a_file_in_the_middle_of_an_edit_gives_no_text_under_a_wrong_name() {
+    let (_dir, mut server) = server_that_is_behind(&[]);
+    let file = server.root().join("orders_api/repo.py");
+    let whole = std::fs::read_to_string(&file).unwrap();
+    let names = ["connect", "insert_order", "find_order", "find_customer"];
+    for (at, _) in whole.char_indices().step_by(23) {
+        std::fs::write(&file, format!("{}\n\n\ndef added():\n    return (\n", &whole[..at])).unwrap();
+        for name in names {
+            let text = source_of(&mut server, &[name]);
+            let first = text.split("```\n").nth(1).and_then(|code| code.lines().next());
+            let told = text.contains("nothing of that name is left") || text.contains("source returned earlier");
+            assert!(
+                first.map_or(told, |l| l.contains(&format!("def {name}"))),
+                "{at} {name}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_file_that_was_made_a_moment_ago_has_an_outline() {
+    let (_dir, mut server) = server_that_is_behind(&[]);
+    std::fs::write(
+        server.root().join("orders_api/extra.py"),
+        "def added():\n    return 1\n",
+    )
+    .unwrap();
+    let text = outline_of(&mut server, "orders_api/extra.py");
+    assert!(
+        text.starts_with(
+            "orders_api/extra.py: 2 lines, 1 symbols\n1-2  function orders_api.extra.added  def added()\n"
+        ),
+        "{text}"
+    );
+}
+
+/// What a project keeps out of the graph is not read for an answer either.
+#[test]
+fn a_file_that_is_kept_out_of_the_graph_has_no_outline() {
+    let files = [
+        ("orders_api/own.py", "def own():\n    return 1\n"),
+        (".ignore", "own.py\n"),
+    ];
+    let (_dir, mut server) = server_that_is_behind(&files);
+    let text = outline_of(&mut server, "orders_api/own.py");
+    assert!(
+        text.starts_with("orders_api/own.py: 2 lines, no symbols in the graph ("),
+        "{text}"
+    );
+}
+
+/// A path means the one below the folder of the agent only when the agent wrote it.
+#[test]
+fn a_symbol_is_read_from_its_own_file_and_not_from_the_same_path_below_the_folder_of_the_agent() {
+    let (root, web) = (long_function("start"), long_function("start_web"));
+    let (_dir, mut server) = server_that_is_behind(&[("src/app.py", &root), ("web/src/app.py", &web)]);
+    server.set_cwd(Some(server.root().join("web")));
+    let text = source_of(&mut server, &["src.app.start"]);
+    assert!(
+        text.starts_with("src/app.py:1-202  function src.app.start\nthe graph knows no user\n```\ndef start(total):\n"),
+        "{text}"
+    );
+    let named = server.root().join("src/app.py");
+    let range = json!({ "file": named.display().to_string(), "start_line": 1, "end_line": 1 });
+    let (text, _) = call(&mut server, 9, "get_relevant_source", range);
+    assert!(text.starts_with("src/app.py:1-1\n```\ndef start(total):\n"), "{text}");
+}
+
 #[test]
 fn a_file_outline_and_a_symbol_search_answer_without_reading_whole_files() {
     let (_dir, mut server) = server();
@@ -418,6 +756,92 @@ fn a_file_outline_and_a_symbol_search_answer_without_reading_whole_files() {
     );
     let (text, _) = call(&mut server, 3, "search_symbols", json!({ "query": "zzzz_nothing" }));
     assert!(text.starts_with("No symbol matches"), "{text}");
+}
+
+#[test]
+fn what_people_write_is_listed_before_what_a_program_wrote() {
+    let (dir, mut server) = server();
+    let write = |path: &str, text: &str| {
+        let file = dir.path().join("repo").join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    let refund = "def refund_basket(basket):\n    return basket\n";
+    write(
+        "api_client/baskets.py",
+        &format!("# Code generated by shopgen. DO NOT EDIT.\n{refund}"),
+    );
+    write("shop/baskets.py", refund);
+    write("shop/fixtures/baskets.py", refund);
+    write("web/app.js", &"function a(e,t){return e?a(t,e):t+1}".repeat(100));
+    let (text, err) = call(&mut server, 1, "search_symbols", json!({ "query": "refund_basket" }));
+    assert!(!err, "{text}");
+    assert_eq!(
+        text,
+        "function shop.baskets.refund_basket  shop/baskets.py:1-2  the graph knows no user\n\
+         function api_client.baskets.refund_basket  api_client/baskets.py:2-3  [generated]  the graph knows no user\n\
+         function shop.fixtures.baskets.refund_basket  shop/fixtures/baskets.py:1-2  [fixture]\n"
+    );
+    let (text, _) = call(
+        &mut server,
+        2,
+        "get_file_outline",
+        json!({ "file": "api_client/baskets.py" }),
+    );
+    assert!(
+        text.starts_with("api_client/baskets.py: 3 lines, 1 symbols  [generated]\n"),
+        "{text}"
+    );
+    let (text, _) = call(&mut server, 3, "get_file_outline", json!({ "file": "web/app.js" }));
+    assert!(text.starts_with("web/app.js: 1 lines, minified code: "), "{text}");
+}
+
+#[test]
+fn a_field_leads_to_the_type_that_has_it() {
+    let (dir, mut server) = server();
+    let folder = dir.path().join("repo/web");
+    std::fs::create_dir_all(&folder).unwrap();
+    let many: String = (0..7)
+        .map(|n| format!("export interface Part{n} {{ partCount: number }}\n"))
+        .collect();
+    std::fs::write(
+        folder.join("invoice.ts"),
+        format!(
+            "export interface Invoice {{\n  dueOn: string;\n}}\nexport enum InvoiceState {{ Open, Settled }}\n{many}"
+        ),
+    )
+    .unwrap();
+    let mut ask = |tool: &str, args: Value| {
+        let (text, err) = call(&mut server, 1, tool, args);
+        assert!(!err, "{tool}: {text}");
+        text
+    };
+    let text = ask("search_symbols", json!({ "query": "dueOn" }));
+    assert!(
+        text.starts_with("dueOn, a field of interface Invoice  web/invoice.ts:2\n"),
+        "{text}"
+    );
+    let text = ask("search_symbols", json!({ "query": "InvoiceState.Settled" }));
+    assert!(
+        text.starts_with("Settled, a member of enum InvoiceState  web/invoice.ts:4\n"),
+        "{text}"
+    );
+    let text = ask("search_symbols", json!({ "query": "partCount" }));
+    let rows: Vec<&str> = text.lines().collect();
+    assert_eq!(rows[4], "partCount, a field of interface Part4  web/invoice.ts:9");
+    assert_eq!(rows[5], "and 2 more with partCount");
+    // No edge leads to a field, so the other tools say what to ask about.
+    let told = "`dueOn` is a field of interface `Invoice` (web/invoice.ts:2). \
+                The graph does not know who uses a single field or column, so ask about `Invoice`.\n";
+    for tool in ["analyze_change_impact", "find_dependencies"] {
+        let text = ask(tool, json!({ "target": "dueOn" }));
+        assert!(text.contains(told), "{tool}: {text}");
+    }
+    let text = ask("get_relevant_source", json!({ "symbols": ["dueOn", "Invoice"] }));
+    assert!(
+        text.contains(told) && text.contains("export interface Invoice {"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -779,14 +1203,29 @@ fn names_written_the_way_a_model_writes_them_are_found() {
         "orders_api/./routes.py",
         "./orders_api/routes.py",
         "\"orders_api/routes.py\"",
-        "orders_api/",
-        "orders_api",
     ] {
         id += 1;
         for tool in ["analyze_change_impact", "find_dependencies"] {
             let (text, err) = call(&mut server, id, tool, json!({ "target": target }));
             assert!(
                 !err && (text.starts_with("# Impact of changing") || text.starts_with("# Dependencies of")),
+                "{tool} {target}: {text}"
+            );
+        }
+    }
+    // A folder is a service, and a package of Python too.
+    for target in ["orders_api/", "orders_api"] {
+        id += 1;
+        for (tool, title) in [
+            ("analyze_change_impact", "# Impact of changing"),
+            ("find_dependencies", "# Dependencies of"),
+        ] {
+            let (text, err) = call(&mut server, id, tool, json!({ "target": target }));
+            let first =
+                format!("`{target}` names 2 things, each is answered on its own.\n{title} service orders_api\n");
+            let second = format!("\n{title} orders_api/__init__.py");
+            assert!(
+                !err && text.starts_with(&first) && text.contains(&second),
                 "{tool} {target}: {text}"
             );
         }

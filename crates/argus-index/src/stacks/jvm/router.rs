@@ -2,7 +2,7 @@
 //! builder `route().GET("/x", handler::list).build()`, and Kotlin's
 //! `router { "/api".nest { GET("/x", handler::list) } }`.
 
-use super::routes::{verb, Path, UNKNOWN_PREFIX};
+use super::routes::{verb, Path};
 use super::syntax::{self, Link};
 use super::{Call, Ctx, Reader};
 use argus_core::fact;
@@ -110,7 +110,7 @@ impl<'a> Reader<'a> {
         match ctx.router {
             Some(r) => self.routers[r].prefix.clone(),
             None if ctx.bean => Path::new("", true),
-            None => Path::new(UNKNOWN_PREFIX, false),
+            None => Path::given(),
         }
     }
 
@@ -321,6 +321,7 @@ impl<'a> Reader<'a> {
             Handler::Named(name) => (ctx.owner, name.as_str()),
             Handler::Inline => (ctx.owner, ""),
         };
+        let path = path.clone().rooted();
         self.fact((owner, lines), fact::API_EXPOSE, &path.key, method, path.sure, target);
     }
 

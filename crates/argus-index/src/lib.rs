@@ -8,6 +8,7 @@
 //! returns is what is written in one file, and `argus-resolve` turns that into edges.
 
 mod bulky;
+mod cargo;
 mod checkout;
 mod cypher;
 mod ddl;
@@ -20,35 +21,46 @@ mod go;
 mod go_head;
 mod graph_calls;
 mod jvm_types;
+mod kept;
+mod markup;
+mod members;
 mod names;
 mod packages;
 mod prisma;
+mod prose;
 mod python;
 mod receivers;
+pub mod role;
 mod run;
 mod sites;
 mod stacks;
+mod type_uses;
 mod typescript;
+mod walk;
+mod withheld;
 pub mod wording;
 
-pub use bulky::{bulky_dirs, bulky_dirs_with, ignore_file, BulkyDir, BulkyLimits, BULKY_NAMES};
+pub use bulky::{bulky_dirs, bulky_dirs_with, BulkyDir, BulkyLimits, BULKY_NAMES};
 pub use checkout::{is_checkout, is_in_other_checkout, is_submodule, main_checkout};
 pub use cypher::{cypher_schema, cypher_uses, is_cypher};
 pub use document::is_document;
 pub use generic::parse_generic;
 pub use python::parse_python;
 pub use typescript::parse_typescript;
+pub use withheld::{withhold, withhold_source, ABOUT_NOT_SHOWN, NOT_SHOWN};
 
 use anyhow::{Context, Result};
 use argus_core::{content_hash, lang, ParsedFile};
 use rayon::prelude::*;
+use role::Role;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Counts the changes of what this crate takes out of a file. Raise it with every
 /// one: an unchanged file is not read again, so a graph stored by an older Argus
 /// keeps its old calls and facts until somebody sees that this number is another.
-pub const RULES: u32 = 24;
+pub const RULES: u32 = 25;
 
 /// A source file found by [`scan`].
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +71,19 @@ pub struct ScannedFile {
     pub service: String,
     /// One of `argus_core::lang`.
     pub lang: &'static str,
+}
+
+/// What [`scan_telling`] finds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scan {
+    pub files: Vec<ScannedFile>,
+    /// The folders that could not be opened, as paths below the root that end with
+    /// `/`, each with the reason. What is in them is not among the files.
+    pub closed: Vec<(String, String)>,
+    /// What the scan went by and git does not report when it changes: a link, whose file can
+    /// be anywhere, each `.ignore`, and a `go.mod` or `go.work` that a `.gitignore` names.
+    /// Those that count for all files are given when they are not there too.
+    pub unreported: Vec<PathBuf>,
 }
 
 /// Language of a file, decided by its extension, or by its name for `go.mod` and
@@ -78,14 +103,38 @@ pub fn lang_of(path: &str) -> Option<&'static str> {
     }
     match ext {
         "py" => Some(lang::PYTHON),
-        "ts" | "tsx" => Some(lang::TYPESCRIPT),
+        "ts" | "tsx" | "mts" | "cts" => Some(lang::TYPESCRIPT),
         "js" | "jsx" | "mjs" | "cjs" => Some(lang::JAVASCRIPT),
+        "vue" => Some(lang::VUE),
+        "svelte" => Some(lang::SVELTE),
+        "astro" => Some(lang::ASTRO),
         other => generic::lang_of_extension(other).or_else(|| document::lang_of_extension(other)),
     }
 }
 
 /// Directories that hold dependencies or build output, never source to index.
 const SKIP_DIRS: &[&str] = &["node_modules", "dist", "build", ".venv", "venv", "__pycache__"];
+
+/// Folders that hold nothing but code for the tests.
+const TEST_DIRS: [&str; 4] = ["tests", "__tests__", "__mocks__", "__fixtures__"];
+
+/// Whether one of these folders, from the top of the project down, is there for the
+/// tests. `test` and `e2e` are words of a product as well, an exam and a way to encrypt,
+/// or the address of a page (`app/test/page.tsx`): they do not count in the folders where
+/// the source of a product is. A folder `fixtures` does not say it: it can hold the
+/// matches of a league.
+fn is_of_tests<'p>(folders: impl IntoIterator<Item = &'p str>) -> bool {
+    let mut in_product = false;
+    for folder in folders {
+        match folder {
+            _ if TEST_DIRS.contains(&folder) => return true,
+            "test" | "e2e" if !in_product => return true,
+            "src" | "lib" | "app" | "pages" | "routes" => in_product = true,
+            _ => {}
+        }
+    }
+    false
+}
 
 /// Generated files that share an extension with real source.
 fn is_generated(file_name: &str) -> bool {
@@ -127,7 +176,7 @@ const MAX_GENERIC_BYTES: u64 = 16 * 1024 * 1024;
 /// True for a file of a language read through a tags query that is a
 /// dependency, generated, or too big to be written by hand.
 fn is_dependency_or_generated(rel: &str, lang: &str, bytes: u64) -> bool {
-    if matches!(lang, lang::PYTHON | lang::TYPESCRIPT | lang::JAVASCRIPT) {
+    if lang == lang::PYTHON || lang::is_script(lang) {
         return false;
     }
     let mut dirs = rel.split('/');
@@ -138,7 +187,8 @@ fn is_dependency_or_generated(rel: &str, lang: &str, bytes: u64) -> bool {
 }
 
 /// Walk `root`, honouring .gitignore, and return the source files of every
-/// supported language, sorted by path.
+/// supported language, sorted by path. A file that git tracks is one of them
+/// whatever a .gitignore says.
 ///
 /// `service_depth` 0 treats the whole root as one service; 1 uses the first
 /// path component (a directory of sibling service repos).
@@ -149,69 +199,28 @@ fn is_dependency_or_generated(rel: &str, lang: &str, bytes: u64) -> bool {
 ///
 /// The service of the root is called as the main checkout is: a worktree holds
 /// the same service in a folder of any name.
+///
+/// A page that is a link to another page of the root is not given: many projects
+/// have a `CLAUDE.md` that is their `AGENTS.md`, and its text is there already. Of
+/// several links to a page that is not there itself, the first one is.
+/// A link to code is given: the same file is another module in another folder.
 pub fn scan(root: &Path, service_depth: usize) -> Result<Vec<ScannedFile>> {
+    Ok(scan_telling(root, service_depth)?.files)
+}
+
+/// [`scan`] that tells which folders it could not look into.
+pub fn scan_telling(root: &Path, service_depth: usize) -> Result<Scan> {
     let root = root.canonicalize().context("root path")?;
     let root_name = main_checkout(&root)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
+    let below_root = |path: &Path| path.strip_prefix(&root).map(|p| p.to_string_lossy().replace('\\', "/"));
     let mut out = Vec::new();
-    let mut walk = ignore::WalkBuilder::new(&root);
-    // .gitignore counts even when the root is not inside a git repository.
-    walk.require_git(false);
-    if checkout::is_inside_another(&root) {
-        // What the checkout around this one ignores (often the folder of its
-        // worktrees, with all that is in it) is not said of this one.
-        walk.parents(false);
-    }
-    let of_one_checkout = is_checkout(&root);
-    walk.filter_entry(move |e| {
-        // The root is scanned whatever it is called.
-        let is_dir = e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir());
-        let skipped = || e.file_name().to_str().is_some_and(|n| SKIP_DIRS.contains(&n));
-        let of_another = || of_one_checkout && is_checkout(e.path()) && !is_submodule(e.path());
-        !(is_dir && (skipped() || of_another()))
-    });
-    let mut found = Vec::new();
-    for entry in walk.build() {
-        let entry = entry?;
-        let p = entry.path();
-        if p.is_file() {
-            found.push((p.to_path_buf(), entry.metadata().map(|m| m.len()).unwrap_or(0)));
-        }
-    }
-    // `go` reads a `go.mod` and a `go.work` that a `.gitignore` leaves out: those
-    // of the folders of the files and of the folders above them count.
-    let mut folders: BTreeSet<PathBuf> = found
-        .iter()
-        .filter_map(|(p, _)| p.parent().map(Path::to_path_buf))
-        .collect();
-    for folder in folders.clone() {
-        folders.extend(
-            folder
-                .ancestors()
-                .take_while(|f| f.starts_with(&root))
-                .map(Path::to_path_buf),
-        );
-    }
-    let known: HashSet<PathBuf> = found.iter().map(|(p, _)| p.clone()).collect();
-    for folder in folders {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let is_go = name
-                .to_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case("go.mod") || n.eq_ignore_ascii_case("go.work"));
-            let p = entry.path();
-            if is_go && p.is_file() && !known.contains(&p) {
-                found.push((p, entry.metadata().map(|m| m.len()).unwrap_or(0)));
-            }
-        }
-    }
-    for (p, bytes) in found {
-        let rel = p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
+    let mut linked = Vec::new();
+    let walked = walk::walk(&root)?;
+    for walk::Found { path, bytes, is_link } in walked.files {
+        let rel = below_root(&path)?;
         let Some(lang) = lang_of(&rel) else { continue };
         if is_generated(&rel) || is_dependency_or_generated(&rel, lang, bytes) {
             continue;
@@ -220,21 +229,40 @@ pub fn scan(root: &Path, service_depth: usize) -> Result<Vec<ScannedFile>> {
             (1, Some((first, _))) => first.to_string(),
             _ => root_name.clone(),
         };
-        out.push(ScannedFile {
+        let files = match is_link && document::is_page(lang) {
+            true => &mut linked,
+            false => &mut out,
+        };
+        files.push(ScannedFile {
             rel_path: rel,
-            abs_path: p,
+            abs_path: path,
             service,
             lang,
         });
     }
+    if !linked.is_empty() {
+        linked.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let mut known: HashSet<PathBuf> = out.iter().map(|f| f.abs_path.clone()).collect();
+        linked.retain(|f| f.abs_path.canonicalize().map_or(true, |to| known.insert(to)));
+        out.extend(linked);
+    }
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    Ok(out)
+    let mut closed = Vec::new();
+    for (path, why) in walked.closed {
+        closed.push((below_root(&path)? + "/", why));
+    }
+    Ok(Scan {
+        files: out,
+        closed,
+        unreported: walked.unreported.into_iter().collect(),
+    })
 }
 
 /// True for a file that [`scan`] would not give for `root` whatever is in it:
 /// one in another checkout inside of it, one in a hidden or skipped folder, and
-/// one that a `.gitignore` from the root down to it leaves out. For a file that
-/// is not in the graph yet, as one that was just written.
+/// one that an `.ignore` from the root down to it leaves out, or a `.gitignore`
+/// when git does not track the file. For a file that is not in the graph yet, as
+/// one that was just written.
 pub fn is_left_out(root: &Path, rel_path: &str) -> bool {
     let parts: Vec<&str> = rel_path.split('/').collect();
     let (file, folders) = parts.split_last().unwrap_or((&"", &[]));
@@ -248,15 +276,18 @@ pub fn is_left_out(root: &Path, rel_path: &str) -> bool {
     if file.eq_ignore_ascii_case("go.mod") || file.eq_ignore_ascii_case("go.work") {
         return false;
     }
-    (0..=folders.len()).any(|depth| {
-        let rules = root.join(folders[..depth].join("/")).join(".gitignore");
-        rules.is_file() && {
-            let (ignored, _) = ignore::gitignore::Gitignore::new(&rules);
-            ignored
-                .matched_path_or_any_parents(root.join(rel_path), false)
-                .is_ignore()
-        }
-    })
+    let named_in = |list: &str| {
+        (0..=folders.len()).any(|depth| {
+            let rules = root.join(folders[..depth].join("/")).join(list);
+            rules.is_file() && {
+                let (ignored, _) = ignore::gitignore::Gitignore::new(&rules);
+                ignored
+                    .matched_path_or_any_parents(root.join(rel_path), false)
+                    .is_ignore()
+            }
+        })
+    };
+    named_in(".ignore") || (named_in(".gitignore") && !git::tracks(&root.join(rel_path)))
 }
 
 pub fn hash_file(path: &Path) -> Result<(Vec<u8>, String)> {
@@ -271,21 +302,44 @@ pub fn parse_file(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Resu
     let (Some(lang), Some(comment)) = (lang_of(rel_path), comment_token(rel_path)) else {
         return Ok(None);
     };
+    let role = role::of(rel_path, src);
+    // Of code without line breaks only the file itself is kept: its names are single
+    // letters. It counts as read, so it is not looked at again on every run.
+    let src = if role == Role::Minified { b"" } else { src };
+    // No key that is written in code goes into the graph. Of a document more is left out, there.
+    let code = match document::is_document(lang) {
+        true => Cow::Borrowed(src),
+        false => withhold_source(rel_path, src),
+    };
     let mut parsed = match lang {
-        lang::PYTHON => parse_python(rel_path, service, src, hash)?,
-        lang::TYPESCRIPT | lang::JAVASCRIPT => parse_typescript(rel_path, service, src, hash)?,
+        lang::PYTHON => parse_python(rel_path, service, &code, hash)?,
+        lang::TYPESCRIPT | lang::JAVASCRIPT => parse_typescript(rel_path, service, &code, hash)?,
+        lang if lang::is_component(lang) => typescript::parse_component(rel_path, service, &code, hash)?,
         // `.cql` is Cypher or Cassandra's language; Cassandra's is not read.
         document::CYPHER if document::is_other_than_cypher(rel_path, src) => return Ok(None),
         doc if document::is_document(doc) => document::parse_document(rel_path, service, src, hash, doc)?,
         // `.m` is Objective-C or MATLAB; MATLAB read as Objective-C is garbage.
         lang::OBJC if rel_path.ends_with(".m") && !generic::is_objc_source(src) => return Ok(None),
-        other => parse_generic(rel_path, service, src, hash, other)?,
+        other => parse_generic(rel_path, service, &code, hash, other)?,
     };
-    let tokens: Vec<&str> = [Some(comment), generic::alt_comment_token(lang)]
-        .into_iter()
-        .flatten()
-        .collect();
+    let other = match lang::is_component(lang) {
+        true => Some(MARKUP_COMMENT),
+        false => generic::alt_comment_token(lang),
+    };
+    let tokens: Vec<&str> = [Some(comment), other].into_iter().flatten().collect();
     add_rationale(&mut parsed, rel_path, src, &tokens);
+    if let Some(module) = parsed.symbols.first().filter(|_| role != role::of_path(rel_path)) {
+        let said = facts::fact_site(
+            rel_path,
+            &module.id,
+            argus_core::fact::ROLE,
+            role.as_str(),
+            "",
+            (1, 1),
+            true,
+        );
+        parsed.facts.push(said);
+    }
     Ok(Some(parsed))
 }
 
@@ -294,7 +348,7 @@ pub fn parse_file(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Resu
 pub fn comment_token(path: &str) -> Option<&'static str> {
     match lang_of(path)? {
         lang::PYTHON => Some("#"),
-        lang::TYPESCRIPT | lang::JAVASCRIPT => Some("//"),
+        lang if lang::is_script(lang) => Some("//"),
         other => generic::comment_token(other).or_else(|| document::comment_token(other)),
     }
 }
@@ -377,19 +431,36 @@ pub fn leading_start(path: &str, lines: &[&str], start: usize) -> usize {
 /// worth more to a reader than the lines around it, so it is kept with the symbol.
 const RATIONALE_MARKERS: [&str; 7] = ["NOTE:", "WHY:", "HACK:", "IMPORTANT:", "RATIONALE:", "TODO:", "FIXME:"];
 
+/// What starts a comment in the markup of a component.
+const MARKUP_COMMENT: &str = "<!--";
+
 /// Attach every rationale comment to the innermost symbol that contains its
 /// line, as a `rationale` fact. Works on source lines, so it is the same for
 /// every language: a comment token (one of `comments`), optional spaces, then a marker.
 fn add_rationale(parsed: &mut ParsedFile, rel_path: &str, src: &[u8], comments: &[&str]) {
     let text = String::from_utf8_lossy(src);
+    let has_markup = lang_of(rel_path).is_some_and(lang::is_component);
+    let without_end = |note: String| match note.strip_suffix("-->") {
+        Some(note) if has_markup => note.trim_end().to_string(),
+        _ => note,
+    };
+    let note_of = |line: &str| comments.iter().find_map(|c| rationale_in(line, c)).map(without_end);
+    let with_note = text.lines().enumerate().filter(|(_, line)| note_of(line).is_some());
+    let with_note: Vec<usize> = with_note.map(|(i, _)| i).collect();
+    // A comment can have a value in it too.
+    let shown = match with_note.is_empty() {
+        true => Cow::Borrowed(""),
+        false => withhold(rel_path, &text),
+    };
+    let shown: Vec<&str> = shown.lines().collect();
     let mut coming: Vec<usize> = (0..parsed.symbols.len()).collect();
     coming.sort_by_key(|&i| parsed.symbols[i].start_line);
     let mut coming = coming.into_iter().peekable();
     // The symbols that start above the line, the innermost first: the one with the
     // smallest range; a definition before the module when both span the whole file.
     let mut open = BTreeSet::new();
-    for (i, line) in text.lines().enumerate() {
-        let Some(note) = comments.iter().find_map(|c| rationale_in(line, c)) else {
+    for i in with_note {
+        let Some(note) = shown.get(i).and_then(|line| note_of(line)) else {
             continue;
         };
         let line_no = i as i64 + 1;
@@ -441,23 +512,42 @@ fn rationale_in(line: &str, comment: &str) -> Option<String> {
         .then(|| after.trim_end_matches(closer).trim().chars().take(200).collect())
 }
 
-/// Read, hash and parse `files` in parallel. The result keeps the order of
+/// The cores that the work on many files gets: all but two, for whoever works on this machine.
+pub fn free_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1))
+}
+
+/// The room on the stack of a thread that reads files: that of the first thread of a program.
+/// A reader calls itself for each level of a file, up to 400 of them, and for functions in
+/// functions that is more than half of the 2 MB of other threads. Only what is used is taken.
+const STACK: usize = 8 << 20;
+
+/// What `work` gives for each file, in the order of `files`, on `threads` threads.
+fn on_each<T: Send>(files: &[ScannedFile], threads: usize, work: impl Fn(&ScannedFile) -> T + Send + Sync) -> Vec<T> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(STACK);
+    match pool.build() {
+        Ok(pool) => pool.install(|| files.par_iter().map(work).collect()),
+        // The threads cannot be started: this one does it all.
+        Err(_) => files.iter().map(work).collect(),
+    }
+}
+
+/// The hash of each file, in the order of `files`, read on `threads` threads.
+pub fn hash_many(files: &[ScannedFile], threads: usize) -> Vec<Result<String>> {
+    on_each(files, threads, |f| hash_file(&f.abs_path).map(|(_, hash)| hash))
+}
+
+/// Read, hash and parse `files` on the [`free_cores`]. The result keeps the order of
 /// `files` and pairs each relative path with its outcome; a file that cannot be
 /// read or parsed gives an `Err`, and a file in an unsupported language is left out.
 pub fn parse_many(files: &[ScannedFile]) -> Vec<(String, Result<ParsedFile>)> {
-    files
-        .par_iter()
-        .filter_map(|f| {
-            let parsed = hash_file(&f.abs_path)
-                .with_context(|| format!("read {}", f.rel_path))
-                .and_then(|(bytes, hash)| parse_file(&f.rel_path, &f.service, &bytes, &hash));
-            match parsed {
-                Ok(Some(p)) => Some((f.rel_path.clone(), Ok(p))),
-                Ok(None) => None,
-                Err(e) => Some((f.rel_path.clone(), Err(e))),
-            }
-        })
-        .collect()
+    let parse = |f: &ScannedFile| {
+        let parsed = hash_file(&f.abs_path)
+            .with_context(|| format!("read {}", f.rel_path))
+            .and_then(|(bytes, hash)| parse_file(&f.rel_path, &f.service, &bytes, &hash));
+        Some((f.rel_path.clone(), parsed.transpose()?))
+    };
+    on_each(files, free_cores(), parse).into_iter().flatten().collect()
 }
 
 /// Longest definition body kept on a symbol, in bytes.
@@ -547,6 +637,16 @@ mod tests {
     }
 
     #[test]
+    fn notes_in_the_markup_of_a_component_are_kept_like_those_in_its_script() {
+        let vue = b"<template>\n  <!-- TODO: show the tax -->\n  <a href=\"//shop.test/NOTE: a\">{{ total() }}</a>\n\
+                    </template>\n<script setup>\n// WHY: cents are exact\nconst total = () => 1;\n</script>\n";
+        let parsed = parse_file("web/Total.vue", "web", vue, "h").unwrap().unwrap();
+        let notes = parsed.facts.iter().filter(|f| f.kind == argus_core::fact::RATIONALE);
+        let notes: Vec<(&str, i64)> = notes.map(|f| (f.key.as_str(), f.line)).collect();
+        assert_eq!(notes, [("TODO: show the tax", 2), ("WHY: cents are exact", 6)]);
+    }
+
+    #[test]
     fn languages_come_from_the_extension() {
         assert_eq!(lang_of("a/b.py"), Some(lang::PYTHON));
         assert_eq!(lang_of("a/b.ts"), Some(lang::TYPESCRIPT));
@@ -558,6 +658,9 @@ mod tests {
         assert_eq!(lang_of("README.md"), Some("markdown"));
         assert_eq!(lang_of("web/x.json"), Some("json"));
         assert_eq!(lang_of("index.html"), Some("html"));
+        assert_eq!(lang_of("web/Card.vue"), Some(lang::VUE));
+        assert_eq!(lang_of("web/Card.svelte"), Some(lang::SVELTE));
+        assert_eq!(lang_of("web/card.astro"), Some(lang::ASTRO));
         for other in ["notes.txt", "Makefile", "a.py/readme", "x.pyc", "x.lock", ".py"] {
             assert_eq!(lang_of(other), None, "{other}");
         }
@@ -789,6 +892,35 @@ mod tests {
     }
 
     #[test]
+    fn many_files_are_hashed_in_their_order() {
+        let dir = tempfile::tempdir().unwrap();
+        (0..30).for_each(|i| write(dir.path(), &format!("a{i}.py"), &format!("x = {i}\n")));
+        let mut files = scan(dir.path(), 0).unwrap();
+        assert_eq!(files.len(), 30);
+        files[7].abs_path = dir.path().join("missing.py");
+        let one_by_one: Vec<Option<String>> = files
+            .iter()
+            .map(|f| hash_file(&f.abs_path).ok().map(|(_, hash)| hash))
+            .collect();
+        assert_eq!(one_by_one.iter().filter(|hash| hash.is_none()).count(), 1);
+        for threads in [1, 4] {
+            let many: Vec<Option<String>> = hash_many(&files, threads).into_iter().map(Result::ok).collect();
+            assert_eq!(many, one_by_one, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn as_many_threads_work_on_files_as_are_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        (0..9).for_each(|i| write(dir.path(), &format!("a{i}.py"), "x = 1\n"));
+        let files = scan(dir.path(), 0).unwrap();
+        for threads in [1, 3] {
+            let seen = on_each(&files, threads, |_| rayon::current_num_threads());
+            assert_eq!(seen, [threads; 9]);
+        }
+    }
+
+    #[test]
     fn parse_file_dispatches_on_language() {
         let py = parse_file("svc/a.py", "svc", b"def f():\n    pass\n", "h")
             .unwrap()
@@ -813,6 +945,44 @@ mod tests {
             .symbols
             .iter()
             .any(|s| s.kind == argus_core::kind::SECTION && s.name == "hi"));
+    }
+
+    /// What a file says of its role, as it is kept.
+    fn said(path: &str, src: &str) -> (Vec<String>, Vec<String>) {
+        let parsed = parse_file(path, "svc", src.as_bytes(), "h").unwrap().unwrap();
+        let module = parsed.symbols[0].id.clone();
+        let roles = parsed.facts.iter().filter(|f| f.kind == argus_core::fact::ROLE);
+        let roles = roles.map(|f| {
+            assert_eq!((&f.symbol_id, f.line), (&module, 1), "{path}");
+            f.key.clone()
+        });
+        let names = parsed.symbols[1..].iter().map(|s| s.name.clone());
+        (roles.collect(), names.collect())
+    }
+
+    #[test]
+    fn a_file_keeps_what_its_text_says_of_its_role() {
+        let text = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let made = "// Code generated by shopgen. DO NOT EDIT.\nexport function total() {}\n";
+        assert_eq!(said("svc/api.ts", made), (text(&["generated"]), text(&["total"])));
+        // Its path says so already.
+        assert_eq!(said("svc/api.gen.ts", made), (vec![], text(&["total"])));
+        let own = "// Adds up an order.\nexport function total() {}\n";
+        assert_eq!(said("svc/api.ts", own), (vec![], text(&["total"])));
+    }
+
+    #[test]
+    fn of_a_minified_file_only_the_file_is_kept() {
+        let bundle = "function a(e,t){return e?b(t,e):t+1}function b(e,t){return a(e,t)}".repeat(60);
+        let parsed = parse_file("web/app.js", "web", bundle.as_bytes(), "h")
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.file.as_ref().map(|f| f.content_hash.as_str()), Some("h"));
+        assert!(parsed.calls.is_empty() && parsed.imports.is_empty());
+        assert_eq!(said("web/app.js", &bundle), (vec!["minified".to_string()], vec![]));
+        // With line breaks it is code like any other.
+        let (roles, names) = said("web/app.js", &bundle.replace('}', "}\n"));
+        assert!(roles.is_empty() && names.contains(&"a".to_string()));
     }
 
     #[test]
@@ -855,6 +1025,15 @@ mod tests {
         assert_eq!(d.file.as_ref().map(|f| f.lang.as_str()), Some(lang::JAVASCRIPT));
         assert!(d.symbols.iter().any(|s| s.qualified_name == "svc.d.d"));
         assert!(parsed[4].1.is_err());
+    }
+
+    #[test]
+    fn functions_in_functions_have_room_on_the_threads_that_read_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (open, close) = ("const a = () => { ".repeat(3_000), " };".repeat(3_000));
+        write(dir.path(), "svc/a.ts", &format!("{open}b();{close}"));
+        let parsed = parse_many(&scan(dir.path(), 1).unwrap());
+        assert!(matches!(&parsed[..], [(_, Ok(file))] if file.symbols.len() > 300));
     }
 
     #[test]

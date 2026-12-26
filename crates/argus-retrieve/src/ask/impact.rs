@@ -3,12 +3,15 @@
 use super::answers::*;
 use super::data::{late_queries, LATE};
 use super::forms::{Access, Form};
+use super::guess::Guess;
+use super::uses::without_a_user;
 use super::{candidate, count_of, holds_members, Answer, Asking, Row, Subject};
+use crate::may_run::{calls_of_bases, calls_of_constructors};
 use crate::names::display_name;
 use crate::ontology::{Certainty, Derived, Given, Rule};
 use anyhow::Result;
 use argus_core::{EdgeType, NodeLabel, NodeRec};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use NodeLabel::{ApiEndpoint, DbTable, File, Queue, Service, Symbol};
 
 pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> {
@@ -23,18 +26,7 @@ pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> 
     let mut files = Vec::new();
     let mut data = Vec::new();
     let mut affected: Vec<NodeRec> = Vec::new();
-    // Test code that only serves other test code is not a test to run.
-    let helpers: HashSet<&str> = found
-        .facts
-        .iter()
-        .filter(|f| nodes.get(&f.to).is_some_and(|n| n.is_test))
-        .flat_map(|f| {
-            let ids = f.nodes().unwrap_or_default();
-            let last = ids.len().saturating_sub(1);
-            ids.into_iter().take(last).collect::<Vec<_>>()
-        })
-        .filter(|id| nodes.get(*id).is_some_and(|n| n.is_test))
-        .collect();
+    let helpers = helpers_on_the_way(&found.facts, &nodes);
     let mut left_out = 0;
     for f in &found.facts {
         let Some(far) = nodes.get(&f.to).filter(|_| !own.contains(&f.to)) else {
@@ -62,6 +54,18 @@ pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> 
         }
         if far.label == Symbol && !through_data(f) {
             affected.push(far.clone());
+        }
+    }
+    // `Cart(items)` names the class and runs its constructor. Who makes an object is told,
+    // and not what depends on that in turn.
+    let made = calls_of_constructors(a.store, std::slice::from_ref(&x.node))?;
+    let makers = a.nodes(made.iter().flat_map(|e| [e.from.clone(), e.to.clone()]))?;
+    for (certainty, row) in a.edge_rows(&made, &makers, |e| e.from.clone()) {
+        let maker = &makers[&row.id];
+        if affected.iter().all(|n| n.id != maker.id) {
+            affected.push(maker.clone());
+            let list = if maker.is_test { &mut tests } else { &mut direct };
+            list.push((certainty, row));
         }
     }
     for list in [
@@ -103,7 +107,11 @@ pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> 
             id: n.id,
         });
     }
+    let mut near: HashSet<String> = direct.iter().map(|(_, r)| r.id.clone()).collect();
+    near.extend(own.iter().cloned());
+    let (through_bases, may_run) = a.through_bases(x, calls_of_bases(a.store, &x.parts)?, &near)?;
     let mut groups = a.groups("Depends on it directly", direct.clone());
+    groups.push(through_bases);
     groups.extend(a.groups("Depends on it further away", further.clone()));
     groups.push(a.group(
         "The same method in types that extend or implement this one, or that it extends",
@@ -122,6 +130,7 @@ pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> 
     groups.extend(unknown.groups.iter().cloned());
     // A table is used by more than what is linked to it.
     let mut lines = 0;
+    let mut many_lines = None;
     let mut late = Vec::new();
     if x.node.label == DbTable {
         let users: HashSet<String> = found
@@ -131,10 +140,8 @@ pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> 
             .map(|f| f.to.clone())
             .collect();
         if let Some(naming) = a.unlinked_table_lines(&x.node, &users)? {
-            if let Some(note) = naming.note(&x.node.name) {
-                a.note(note);
-            }
-            lines = naming.count();
+            many_lines = naming.not_told_apart();
+            lines = naming.rows.len();
             late = naming.late_for(Access::Any);
             groups.push(a.group(
                 "Lines that name the table without a link",
@@ -147,8 +154,9 @@ pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> 
     let code: Vec<(Certainty, Row)> = direct.iter().chain(&further).cloned().collect();
     let certain = |list: &Rated| list.iter().filter(|(c, _)| *c == Certainty::Certain).count();
     let maybe = |list: &Rated| list.len() - certain(list);
-    let open =
-        unknown.any() || lines > 0 || !late.is_empty() || !onward.is_empty() || a.stopped || found.stopped.is_some();
+    let left = !onward.is_empty() || !may_run.is_empty() || !made.is_empty();
+    let unread = lines > 0 || many_lines.is_some() || !late.is_empty();
+    let open = unknown.any() || unread || left || a.stopped || found.stopped.is_some();
     let lists = [&code, &tests, &endpoints, &stores, &services, &files];
     let words = [
         ("place in the code", "places in the code"),
@@ -167,10 +175,12 @@ pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> 
             .collect()
     };
     let (sure, guess) = (parts(&|l| certain(l)), parts(&|l| maybe(l)));
+    let why = Guess::of_rows(lists.into_iter().flatten()).aside();
     let mut headline = match (sure.is_empty(), guess.is_empty()) {
-        (true, true) => format!("The graph knows nothing that depends on {}.", x.name()),
+        (true, true) => without_a_user(&x.node, &may_run)
+            .unwrap_or_else(|| format!("The graph knows nothing that depends on {}.", x.name())),
         (true, false) => format!(
-            "The graph knows nothing that certainly depends on {}. A change may affect {}{}, matched by name only.",
+            "The graph knows nothing that certainly depends on {}. A change may affect {}{}{why}.",
             x.name(),
             if open { "at least " } else { "" },
             in_words(&guess)
@@ -183,7 +193,7 @@ pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> 
             if none {
                 String::new()
             } else {
-                format!(" It may also affect {}, matched by name only.", in_words(&guess))
+                format!(" It may also affect {}{why}.", in_words(&guess))
             }
         ),
     };
@@ -195,10 +205,10 @@ pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> 
                 "more place reads a table or takes a message",
                 "more places read a table or take a message"
             ),
-            match (maybe(&data), data.len()) {
-                (0, _) => String::new(),
-                (n, all) if n == all => ", matched by name only".to_string(),
-                (n, _) => format!(", {} matched by name only", count_of(n, "of them", "of them")),
+            match (maybe(&data), data.len(), Guess::of_rows(&data).words()) {
+                (0, ..) => String::new(),
+                (n, all, why) if n == all => format!(", {why}"),
+                (n, _, why) => format!(", {} {why}", count_of(n, "of them", "of them")),
             }
         ));
     }
@@ -208,9 +218,11 @@ pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> 
             count_of(lines, "line of the source names", "lines of the source name")
         ));
     }
+    headline.extend(many_lines);
     if !late.is_empty() {
         headline.push_str(&format!(" {} and may mean this one.", late_queries(late.len())));
     }
+    headline.push_str(&may_run);
     headline.push_str(&unknown.sentence(!sure.is_empty() || !guess.is_empty()));
     headline.push_str(&a.note_outside_callers(&x.node, open || !sure.is_empty() || !guess.is_empty())?);
     if x.node.label == Symbol && !holds_members(&x.node) {
@@ -229,6 +241,22 @@ pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> 
         headline,
         groups,
     )
+}
+
+/// Test code that only serves other test code: a test comes after it on a way from what
+/// changes. It is not a test to run.
+pub(super) fn helpers_on_the_way<'f>(facts: &'f [Derived], nodes: &HashMap<String, NodeRec>) -> HashSet<&'f str> {
+    let is_test = |id: &str| nodes.get(id).is_some_and(|n| n.is_test);
+    facts
+        .iter()
+        .filter(|f| is_test(&f.to))
+        .flat_map(|f| {
+            let ids = f.nodes().unwrap_or_default();
+            let last = ids.len().saturating_sub(1);
+            ids.into_iter().take(last).collect::<Vec<_>>()
+        })
+        .filter(|id| is_test(id))
+        .collect()
 }
 
 /// True when a fact goes through data: something on the way writes a table or a

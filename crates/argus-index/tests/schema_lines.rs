@@ -69,6 +69,49 @@ fn a_text_over_several_lines_gives_the_lines_of_the_file() {
     assert_eq!(lines("src/store.ts", &typescript), EXPECTED, "typescript");
 }
 
+const OF_KUZU: &str = "CREATE NODE TABLE Buyer(id INT64 PRIMARY KEY);
+CREATE NODE TABLE Order (
+  id INT64,
+  total DOUBLE,
+  PRIMARY KEY (id)
+);
+CREATE REL TABLE Bought(
+  FROM Buyer TO Order,
+  since DATE
+);
+ALTER TABLE Order ADD note STRING;";
+
+#[test]
+fn a_table_of_a_graph_gives_the_lines_of_the_file() {
+    let expected = [
+        ":Buyer:4",
+        "id:4",
+        "Primary:4",
+        ":Order:5",
+        "id:6",
+        "total:7",
+        "Primary:8",
+        "[:Bought]:10",
+        "since:12",
+        "Foreign:11",
+        "Foreign:11",
+        "note:14",
+    ];
+    assert_eq!(
+        lines("db/001_orders.cypher", &format!("\n\n\n{OF_KUZU}\n")),
+        expected,
+        "cypher"
+    );
+    let python = format!("import kuzu\n\ndef open(db: kuzu.Connection):\n    db.execute(\"\"\"{OF_KUZU}\"\"\")\n");
+    assert_eq!(lines("shop/graph.py", &python), expected, "python");
+    let rust = format!("use kuzu::Connection;\n\npub fn open(db: &Connection) {{\n    db.query(\"{OF_KUZU}\");\n}}\n");
+    assert_eq!(lines("src/graph.rs", &rust), expected, "rust");
+    // A constraint of Neo4j is on the line where its statement starts.
+    let neo4j = "// first\nCREATE CONSTRAINT order_id IF NOT EXISTS\nFOR (o:Order) REQUIRE o.id IS UNIQUE;\n\nCREATE INDEX FOR (o:Order) ON (o.total);\n";
+    let expected = [":Order:2", "id:2", "Unique:2", ":Order:5", "total:5", "Index:5"];
+    assert_eq!(lines("db/002_keys.cypher", neo4j), expected);
+}
+
 /// `\n` inside of quotes makes a line of SQL and no line of the file.
 #[test]
 fn a_line_break_that_is_only_written_is_no_line_of_the_file() {

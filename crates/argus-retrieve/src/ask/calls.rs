@@ -4,6 +4,7 @@ use super::answers::*;
 use super::forms::Form;
 use super::links::{is_common, is_open};
 use super::{count_of, first_of, holds_members, named, Answer, Asking, Row, Subject};
+use crate::may_run::tell_bases;
 use crate::names::display_name;
 use crate::ontology::{relation, Certainty};
 use anyhow::Result;
@@ -70,6 +71,7 @@ pub(super) fn calls(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> {
             &b.from,
         ))
     });
+    tell_bases(a.store, edges.iter_mut())?;
     let mut nodes = a.nodes(edges.iter().flat_map(|e| [e.from.clone(), e.to.clone()]))?;
     nodes.extend(starts.iter().map(|n| (n.id.clone(), n.clone())));
     let called: HashSet<(&str, &str)> = edges
@@ -179,11 +181,7 @@ pub(super) fn calls(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> {
         // `list(x)` in Python is the language's own, whatever else has the name.
         let builtin = s.receiver.is_empty() && s.file_path.ends_with(".py") && PYTHON_OWN.contains(&s.name.as_str());
         let fits = !builtin && here.contains(&(s.name.clone(), super::links::family(&s.file_path)));
-        let written = if s.receiver.is_empty() {
-            s.name.clone()
-        } else {
-            format!("{}.{}", s.receiver, s.name)
-        };
+        let written = s.written();
         if fits && !is_common(&s.file_path, &s.name) {
             if seen.insert((s.caller_id.clone(), s.name.clone())) {
                 open.push(Row {
@@ -245,9 +243,10 @@ pub(super) fn calls(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> {
     let mut headline = match (called.certain.len(), called.maybe.len()) {
         (0, 0) => format!("The graph knows no call from {} to code of this repository.", x.name()),
         (0, m) => format!(
-            "{} may call {}, matched by name only: {}.",
+            "{} may call {}{}: {}.",
             x.name(),
             count_of(m, things.0, things.1),
+            called.why.aside(),
             list(&called.maybe)
         ),
         (c, m) => format!(
@@ -257,8 +256,9 @@ pub(super) fn calls(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> {
             list(&called.certain),
             if m > 0 {
                 format!(
-                    " {} be called, matched by name only: {}.",
+                    " {} be called{}: {}.",
                     count_of(m, "more may", "more may"),
+                    called.why.aside(),
                     list(&called.maybe)
                 )
             } else {
@@ -271,10 +271,7 @@ pub(super) fn calls(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> {
         headline.push_str(&format!(" It also uses {}.", list(&used.certain)));
     }
     if !used.maybe.is_empty() {
-        headline.push_str(&format!(
-            " It may also use {}, matched by name only.",
-            list(&used.maybe)
-        ));
+        headline.push_str(&format!(" It may also use {}{}.", list(&used.maybe), used.why.aside()));
     }
     if !open.is_empty() {
         headline.push_str(&format!(

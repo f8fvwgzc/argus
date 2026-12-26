@@ -449,7 +449,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             }
         }
         for (name, ty) in members {
-            let mut var = self.typed(name, ty);
+            let mut var = self.typed(ty);
             var.member = true;
             self.set(name, var);
         }
@@ -486,7 +486,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             frame.conditional = false;
         }
         for (name, ty) in list {
-            let var = ty.map_or_else(Var::default, |ty| self.typed(name, ty));
+            let var = ty.map_or_else(Var::default, |ty| self.typed(ty));
             self.set(name, var);
         }
         true
@@ -513,7 +513,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         for (name, ty) in list {
             let mut var = handed.next().unwrap_or_default();
             if let Some(ty) = ty {
-                let typed = self.typed(name, ty);
+                let typed = self.typed(ty);
                 var.ty = typed.ty;
                 if matches!(var.role, Role::None) {
                     var.role = typed.role;
@@ -524,18 +524,19 @@ impl<'s, 'a> Reader<'s, 'a> {
     }
 
     /// A variable of this type, which may say what it is there for.
-    fn typed(&mut self, name: &'a str, ty: Node<'a>) -> Var<'a> {
+    fn typed(&mut self, ty: Node<'a>) -> Var<'a> {
         let ty = Type::of(self.src, ty);
-        let unknown = || Prefix::unknown(name);
         let role = match ty.name {
             _ if ty.array => Role::None,
             "WebApplicationBuilder" => Role::AppBuilder,
             // It is the root of all routes wherever it goes.
             "WebApplication" => Role::Routes(Prefix::root()),
-            "IEndpointRouteBuilder" | "RouteGroupBuilder" | "IVersionedEndpointRouteBuilder" => Role::Routes(unknown()),
+            "IEndpointRouteBuilder" | "RouteGroupBuilder" | "IVersionedEndpointRouteBuilder" => {
+                Role::Routes(Prefix::given())
+            }
             // The host calls `Configure` with the whole pipeline.
             "IApplicationBuilder" if self.frame().method == "Configure" => Role::Pipeline(Prefix::root()),
-            "IApplicationBuilder" => Role::Pipeline(unknown()),
+            "IApplicationBuilder" => Role::Pipeline(Prefix::given()),
             "ModelBuilder" | "DbModelBuilder" => Role::Model,
             "EntityTypeBuilder" => self.entity_role(ty.arg(self.src, 0)),
             "MigrationBuilder" => Role::Migration(self.frame().method == "Up"),
@@ -554,7 +555,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         let ty = node.child_by_field_name("type").filter(|t| t.kind() != "implicit_type");
         let is_const = is_const(src, node);
         for (name, value) in declared(src, node) {
-            let mut var = ty.map_or_else(Var::default, |ty| self.typed(name, ty));
+            let mut var = ty.map_or_else(Var::default, |ty| self.typed(ty));
             if let Some(value) = value {
                 self.give(&mut var, value);
                 var.fixed = is_const;

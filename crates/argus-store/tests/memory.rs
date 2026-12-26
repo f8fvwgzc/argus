@@ -617,9 +617,9 @@ fn mentions_are_restored_when_a_file_is_reindexed() {
     store.replace_edges(&Resolved::default(), COMMIT, NOW + 12).unwrap();
     assert_eq!(mentions(&store, None), 6);
 
-    // Every file replaced in one go, as a full re-index does it.
+    // Every file written again, as a full re-index does it: the nodes stay.
     store.insert_parsed_bulk(&fx.files, COMMIT, NOW + 20).unwrap();
-    assert_eq!(mentions(&store, None), 1, "only the service was not rewritten");
+    assert_eq!(mentions(&store, None), 6);
     store.replace_edges(&resolved, COMMIT, NOW + 20).unwrap();
     assert_eq!(mentions(&store, None), 6);
     assert_eq!(
@@ -758,9 +758,11 @@ fn a_fact_mentions_thousands_of_nodes_and_thousands_of_facts_are_listed() {
     let all: Vec<String> = (0..300).map(|i| format!("small-{i:03}")).collect();
     assert_eq!(store.get_memories(&all).unwrap().len(), 300);
 
-    // A re-index of everything: all 5,900 edges are put back, once.
-    store.insert_parsed_bulk(&files, COMMIT, NOW + 1).unwrap();
+    // All files go and come back: all 5,900 edges are put back, once.
+    let paths: Vec<String> = files.iter().flat_map(|p| &p.file).map(|f| f.path.clone()).collect();
+    store.delete_files(&paths).unwrap();
     assert_eq!(mentions(&store, None), 0);
+    store.insert_parsed_bulk(&files, COMMIT, NOW + 1).unwrap();
     let started = std::time::Instant::now();
     store.replace_edges(&resolved, COMMIT, NOW + 1).unwrap();
     println!("resolve with 5,900 mentions to restore: {:?}", started.elapsed());

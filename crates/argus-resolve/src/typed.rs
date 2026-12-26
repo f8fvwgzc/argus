@@ -7,18 +7,26 @@
 //! of a base that it names. A step the source does not write ends it, and the
 //! call is then left to the match by name.
 
+mod fixtures;
+mod imported;
+mod objects;
+
 use crate::calls::has_implicit_this;
 use crate::edges::Prov;
 use crate::go::Package;
 use crate::imports::Slot;
 use crate::lookup::{At, Found, Resolver};
 use crate::receiver::{Step, Written};
+use crate::shapes::{shape_of, Shape};
 use crate::symbols::{Lang, Want};
-use crate::types::{is_trait_impl, Meant, Types};
+use crate::types::{is_for_any, is_trait_impl, Meant, Types};
 use crate::written::{folder_of, ITSELF};
 use argus_core::{bound, fact, kind, lang, CallSite, FactSite, SymbolRec};
-use std::cell::{OnceCell, RefCell};
+use objects::Object;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// What the member of a call with a known receiver is.
 #[derive(Debug, Clone)]
@@ -36,10 +44,13 @@ pub(crate) enum Member<'a> {
 #[derive(Debug, Clone)]
 enum Value<'a> {
     Of(Type<'a>),
-    /// A module of Python, TypeScript or JavaScript, by its file.
-    Module(&'a str),
+    /// A module of Python, TypeScript or JavaScript, by its file, and whether it is
+    /// surely this one.
+    Module(&'a str, bool),
     /// A package of Go, by its folder.
     Package(&'a str, bool),
+    /// An object literal of TypeScript or JavaScript that a constant holds.
+    Object(Object<'a>),
     /// `super`: the bases of this type.
     Bases(&'a SymbolRec),
     /// `Order.builder().id(1)`: the generated class that makes an object of this
@@ -249,6 +260,26 @@ const MADE_FROM_OTHERS: [&str; 9] = [
     "Arc", "Box", "Cow", "HashMap", "OsString", "PathBuf", "Rc", "String", "Vec",
 ];
 
+/// Functions and classes of libraries that give what the repository put in somewhere else: the
+/// value of a context, an object that is watched or made later, a module that a test loads.
+const HANDS_ON: [&str; 15] = [
+    "LocalProxy",
+    "ObjectProxy",
+    "SimpleLazyObject",
+    "esmock",
+    "getContext",
+    "importFresh",
+    "inject",
+    "observable",
+    "proxy",
+    "proxyquire",
+    "reactive",
+    "rewire",
+    "use",
+    "useContext",
+    "useOutletContext",
+];
+
 /// How many bases are followed, which also ends a circle of them.
 const BASES: u8 = 8;
 /// How many variables and functions are followed to a type.
@@ -263,9 +294,11 @@ type Added<'a> = HashMap<(&'a str, String, Option<&'a str>, String, bool), Membe
 /// (type, member) -> what the type has under that name.
 type Hits<'a> = HashMap<(&'a str, String), Hit<'a>>;
 
-pub(crate) struct Typed<'r, 'a> {
-    pub resolver: &'r Resolver<'r, 'a>,
-    types: &'r Types<'r, 'a>,
+/// (type, method of its interface) -> the one method that runs.
+type Runs<'a> = HashMap<(&'a str, &'a str), Option<&'a SymbolRec>>;
+
+/// What the files say about types, read once for all threads.
+pub(crate) struct Stated<'a> {
     uses: ByUse<'a>,
     /// (class, field) -> its type. `None` when two are written.
     fields: HashMap<(&'a str, &'a str), Option<Said<'a>>>,
@@ -274,67 +307,90 @@ pub(crate) struct Typed<'r, 'a> {
     returns: HashMap<&'a str, Option<(Said<'a>, &'a str)>>,
     /// Class -> its written bases.
     bases: HashMap<&'a str, Vec<Said<'a>>>,
+    /// Type -> the names of its fields and properties, with a space between, and those of
+    /// them that hold no function.
+    members: HashMap<&'a str, Vec<(&'a str, &'a str)>>,
     /// Type -> the embedded fields of Go: named like their type.
     embedded: HashMap<&'a str, Vec<&'a str>>,
+    /// Functions written more than once under one name: which of them runs is not
+    /// told by the type.
+    several: HashSet<&'a str>,
     /// Base -> the types that name it, worked out when it is first asked for.
-    below: OnceCell<HashMap<&'a str, Vec<&'a SymbolRec>>>,
+    below: OnceLock<HashMap<&'a str, Vec<&'a SymbolRec>>>,
+}
+
+impl<'a> Stated<'a> {
+    pub fn new(facts: &'a [FactSite]) -> Stated<'a> {
+        let mut stated = Stated {
+            uses: HashMap::new(),
+            fields: HashMap::new(),
+            returns: HashMap::new(),
+            bases: HashMap::new(),
+            members: HashMap::new(),
+            embedded: HashMap::new(),
+            several: HashSet::new(),
+            below: OnceLock::new(),
+        };
+        for f in facts {
+            let (symbol, key, detail) = (f.symbol_id.as_str(), f.key.as_str(), f.detail.as_str());
+            let said = |ty| Said { ty, from: &f.target };
+            match f.kind.as_str() {
+                fact::TYPED => once(&mut stated.uses, (symbol, key, f.line), said(detail)),
+                fact::FIELD => {
+                    once(&mut stated.fields, (symbol, key), said(detail));
+                    if detail.rsplit('.').next() == Some(key) {
+                        stated.embedded.entry(symbol).or_default().push(detail);
+                    }
+                }
+                fact::RETURNS => once(&mut stated.returns, symbol, (said(key), detail)),
+                fact::INHERITS | fact::IMPLEMENTS => {
+                    stated.bases.entry(symbol).or_default().push(said(key));
+                }
+                fact::MEMBERS => stated.members.entry(symbol).or_default().push((key, &f.target)),
+                fact::DEFINITIONS => {
+                    stated.several.insert(symbol);
+                }
+                _ => {}
+            }
+        }
+        for bases in stated.bases.values_mut() {
+            bases.sort_unstable();
+            bases.dedup();
+        }
+        for names in stated.embedded.values_mut() {
+            names.sort_unstable();
+            names.dedup();
+        }
+        stated
+    }
+}
+
+/// The types of a repository, and what one thread has worked out about them so far.
+pub(crate) struct Typed<'r, 'a> {
+    pub resolver: &'r Resolver<'r, 'a>,
+    types: &'r Types<'r, 'a>,
+    stated: &'r Stated<'a>,
     based_on: RefCell<HashMap<&'a str, Vec<Meant<'a>>>>,
     /// Asked for a member that most types have from a trait (`clone`, `fmt`),
     /// [`Self::added`] reads every member of that name: once for each type.
     added: RefCell<Added<'a>>,
     /// [`Self::has`]: a type is asked for one member by many calls.
     hits: RefCell<Hits<'a>>,
-    /// Functions written more than once under one name: which of them runs is not
-    /// told by the type.
-    several: HashSet<&'a str>,
+    /// [`Self::runs`]: an interface can have as many classes as calls.
+    runs: RefCell<Runs<'a>>,
 }
 
 impl<'r, 'a> Typed<'r, 'a> {
-    pub fn new(resolver: &'r Resolver<'r, 'a>, facts: &'a [FactSite]) -> Typed<'r, 'a> {
-        let mut typed = Typed {
+    pub fn new(resolver: &'r Resolver<'r, 'a>, stated: &'r Stated<'a>) -> Typed<'r, 'a> {
+        Typed {
             resolver,
             types: resolver.types,
-            uses: HashMap::new(),
-            fields: HashMap::new(),
-            returns: HashMap::new(),
-            bases: HashMap::new(),
-            embedded: HashMap::new(),
-            below: OnceCell::new(),
+            stated,
             based_on: RefCell::default(),
             added: RefCell::default(),
             hits: RefCell::default(),
-            several: HashSet::new(),
-        };
-        for f in facts {
-            let (symbol, key, detail) = (f.symbol_id.as_str(), f.key.as_str(), f.detail.as_str());
-            let said = |ty| Said { ty, from: &f.target };
-            match f.kind.as_str() {
-                fact::TYPED => once(&mut typed.uses, (symbol, key, f.line), said(detail)),
-                fact::FIELD => {
-                    once(&mut typed.fields, (symbol, key), said(detail));
-                    if detail.rsplit('.').next() == Some(key) {
-                        typed.embedded.entry(symbol).or_default().push(detail);
-                    }
-                }
-                fact::RETURNS => once(&mut typed.returns, symbol, (said(key), detail)),
-                fact::INHERITS | fact::IMPLEMENTS => {
-                    typed.bases.entry(symbol).or_default().push(said(key));
-                }
-                fact::DEFINITIONS => {
-                    typed.several.insert(symbol);
-                }
-                _ => {}
-            }
+            runs: RefCell::default(),
         }
-        for bases in typed.bases.values_mut() {
-            bases.sort_unstable();
-            bases.dedup();
-        }
-        for names in typed.embedded.values_mut() {
-            names.sort_unstable();
-            names.dedup();
-        }
-        typed
     }
 
     /// The member that `receiver.name()` calls, when the type of the first name of
@@ -356,7 +412,7 @@ impl<'r, 'a> Typed<'r, 'a> {
             || written.steps.first().is_some_and(|first| {
                 is_itself(first.name)
                     || is_super(first.name, self.resolver.ix.lang_name(at.file))
-                    || (!first.is_call && self.uses.contains_key(&(at.user, first.name, at.line)))
+                    || (!first.is_call && self.stated.uses.contains_key(&(at.user, first.name, at.line)))
             });
         if !is_value {
             return Member::Unwritten;
@@ -367,6 +423,13 @@ impl<'r, 'a> Typed<'r, 'a> {
     /// The same for every other receiver the source explains: a class, a package,
     /// what a function returns, a field of a base class.
     pub fn of_name(&self, caller: &'a SymbolRec, at: At, call: &CallSite) -> Member<'a> {
+        if let Some(label) = self.label_of_lambda(caller, &call.receiver) {
+            return self.in_lambda(caller, at, label, &call.name);
+        }
+        if self.resolver.is_module(at.file, &call.receiver) {
+            let path = format!("{}::{}", call.receiver.trim_end_matches("::"), call.name);
+            return self.of_path(caller, at, &self.with_use(at, &path));
+        }
         match Written::of(&call.receiver) {
             Some(written) => self.member_on(caller, at, &written, &call.name),
             None => Member::Unwritten,
@@ -438,15 +501,71 @@ impl<'r, 'a> Typed<'r, 'a> {
                 _ => Member::Unwritten,
             };
         }
-        let is_read = lang == lang::CSHARP || self.types.knows_packages(at.file);
-        if !is_read || !name.starts_with(char::is_uppercase) {
+        if lang == lang::RUST {
+            return self.of_rust_name(caller, at, name);
+        }
+        if lang != lang::CSHARP && !self.types.knows_packages(at.file) {
             return Member::Unwritten;
         }
-        match self.types.named(caller, at.file, name) {
-            Meant::One(class, true) => Member::Is(class, Prov::IMPORTED, None),
-            // A class of a library. In Kotlin and C# a function can be called so too.
-            Meant::Outside if lang == lang::JAVA => Member::Outside,
-            _ => Member::Unwritten,
+        if name.starts_with(char::is_uppercase) {
+            match self.types.named(caller, at.file, name) {
+                Meant::One(class, true) => return self.made(caller, at, class, name),
+                Meant::Several(_) | Meant::Unclear => return Member::Unwritten,
+                // A class of a library. In Kotlin and C# a function can be called so too.
+                Meant::Outside if lang == lang::JAVA => return Member::Outside,
+                Meant::Outside | Meant::One(_, false) => {}
+            }
+        }
+        self.imported(caller, at, name)
+    }
+
+    /// What a name alone calls in Rust: what a `use` in the function says, and else what
+    /// its module has or brings in.
+    fn of_rust_name(&self, caller: &'a SymbolRec, at: At, name: &str) -> Member<'a> {
+        let meanings = self.resolver.meanings;
+        match meanings.of(at, name) {
+            "" => match self.resolver.in_rust_function(caller, at.file, name).as_slice() {
+                [] => {}
+                [only] => return Member::Is(only, Prov::SAME_FILE, None),
+                _ => return Member::Unwritten,
+            },
+            bound::IMPORT if !meanings.path(at, name).is_empty() => {}
+            // `let load = other::load;`, or two things that are called so.
+            _ => return Member::Unwritten,
+        }
+        let path = self.with_use(at, name);
+        let found = self.of_path(caller, at, &path);
+        // `use crate::store::*` in the function: what that does not have is of the module
+        // around it, as far as it is known what that has.
+        if matches!(found, Member::Unwritten | Member::Outside) && meanings.path(at, name).ends_with("::*") {
+            return match self.of_path(caller, at, name) {
+                Member::Is(found, _, runs) if !self.types.is_not_at(caller, &path) => {
+                    Member::Is(found, Prov::INFERRED_HIGH, runs)
+                }
+                found => found,
+            };
+        }
+        found
+    }
+
+    /// The function that a path of Rust leads to: `crate::store::open`.
+    fn of_path(&self, caller: &'a SymbolRec, at: At, path: &str) -> Member<'a> {
+        match self.types.in_rust(caller, at.file, path, Want::Callable) {
+            Meant::One(found, sure) => self.is(at, None, found, sure),
+            Meant::Several(_) => Member::Several,
+            Meant::Outside => Member::Outside,
+            Meant::Unclear => Member::Unwritten,
+        }
+    }
+
+    /// A path of Rust with what a `use` in the function itself says of its first name:
+    /// `crate::store::open` for `store::open` below a `use crate::store;`.
+    fn with_use<'p>(&self, at: At, path: &'p str) -> Cow<'p, str> {
+        let (first, rest) = path.split_once("::").unwrap_or((path, ""));
+        match (self.resolver.meanings.path(at, first), rest) {
+            ("", _) => Cow::Borrowed(path),
+            (from, "") => Cow::Owned(from.replace('*', first)),
+            (from, rest) => Cow::Owned(format!("{from}::{rest}")),
         }
     }
 
@@ -472,11 +591,16 @@ impl<'r, 'a> Typed<'r, 'a> {
                 // name is not said to be it, and of two it is not known which.
                 Hit::Nothing if ix.lang(&ty.symbol.file_path) != Lang::Other => {
                     let named = (ty.symbol.name.as_str(), name);
-                    match self
-                        .resolver
-                        .anywhere(caller, at, named, Want::Member, Prov::INFERRED_HIGH)
-                    {
+                    let single = Prov::INFERRED_RECEIVER;
+                    match self.resolver.anywhere(caller, at, named, Want::Member, single) {
                         Found::Ambiguous => Member::Several,
+                        // `size: () => void` in `type Handlers = {...}`: somebody puts a
+                        // function there, and the only one of that name is a good guess.
+                        Found::Symbol(found, prov)
+                            if self.is_put_into(ty.symbol, name) && self.owner_of(found).is_none() =>
+                        {
+                            Member::Is(found, prov, None)
+                        }
                         _ => Member::Outside,
                     }
                 }
@@ -489,9 +613,19 @@ impl<'r, 'a> Typed<'r, 'a> {
                 Hit::Unclear => Member::Unwritten,
                 Hit::Nothing => Member::Outside,
             },
-            Value::Module(file) => match self.resolver.imports.exported(ix, file, name, name, Want::Callable) {
-                Some(found) => self.is(at, None, found, true),
-                None => Member::Unwritten,
+            Value::Module(file, sure) => match self.resolver.imports.exported(ix, file, name, name, Want::Callable) {
+                Some((found, prov)) => self.is(at, None, found, sure && prov == Prov::IMPORTED),
+                None => match self.whole(file, sure, FOLLOWED) {
+                    Some(value) => self.member(caller, at, value, name),
+                    None => Member::Unwritten,
+                },
+            },
+            Value::Object(object) => match self.function_in(object, name, FOLLOWED) {
+                Some((found, sure)) => self.is(at, None, found, sure),
+                None => match self.written_for(object) {
+                    Some(written) => self.member(caller, at, written, name),
+                    None => Member::Unwritten,
+                },
             },
             Value::Package(folder, sure) => match self.types.in_go_package(folder, name, Want::Callable).as_slice() {
                 [only] => self.is(at, None, only, sure),
@@ -519,14 +653,39 @@ impl<'r, 'a> Typed<'r, 'a> {
             }
             Value::Builder(_) => Member::Outside,
             Value::Outside(ty) => self.added(caller, at, &ty, None, name),
-            Value::Unwritten => Member::Unwritten,
+            Value::Unwritten => self.extension(caller, at, None, name).unwrap_or(Member::Unwritten),
         }
+    }
+
+    /// Whether a type of TypeScript that objects are written for has a field of this name
+    /// that can hold a function: which one is said where such an object is made.
+    fn is_put_into(&self, of: &'a SymbolRec, name: &str) -> bool {
+        let has = |names: &str| names.split(' ').any(|n| n == name);
+        let named = self.stated.members.get(of.id.as_str()).into_iter().flatten();
+        self.is_interface(of)
+            && self.resolver.ix.lang(&of.file_path) == Lang::Script
+            && named.into_iter().any(|(names, data)| has(names) && !has(data))
+            && !self.is_an_object(of, name)
+    }
+
+    /// Whether the field is written with a class, an interface or an enum of the repository.
+    fn is_an_object(&self, of: &'a SymbolRec, name: &str) -> bool {
+        let Some((part, said)) = self.field(of, name, 0) else {
+            return false;
+        };
+        let at = At {
+            user: &part.id,
+            file: &part.file_path,
+            line: part.start_line,
+        };
+        let is_one = |of: &SymbolRec| matches!(of.kind.as_str(), kind::CLASS | kind::ENUM | kind::INTERFACE);
+        matches!(self.of_fact(part, at, said, FOLLOWED), Value::Of(ty) if is_one(ty.symbol))
     }
 
     /// A member that was found on a value of the type `of`, with the one that runs
     /// when it is of an interface.
     fn is(&self, at: At, of: Option<&'a SymbolRec>, found: &'a SymbolRec, sure: bool) -> Member<'a> {
-        let prov = match sure && !self.several.contains(found.id.as_str()) {
+        let prov = match sure && !self.stated.several.contains(found.id.as_str()) {
             true if found.file_path == at.file => Prov::SAME_FILE,
             true => Prov::IMPORTED,
             false => Prov::INFERRED_HIGH,
@@ -536,14 +695,18 @@ impl<'r, 'a> Typed<'r, 'a> {
     }
 
     /// A member that is written outside the type: an extension of Kotlin or C#, a
-    /// method that a trait of Rust gives to other types. It is matched by its
-    /// name, so it is a guess. No other function can be called on a known type.
-    /// `symbol` is the type `ty` when it is of the repository.
+    /// method that a trait of Rust gives to other types. Where no import of Kotlin
+    /// leads to it, it is matched by its name, so it is a guess. No other function
+    /// can be called on a known type. `symbol` is the type `ty` when it is of the
+    /// repository.
     fn added(&self, caller: &SymbolRec, at: At, ty: &str, symbol: Option<&'a SymbolRec>, name: &str) -> Member<'a> {
         let ix = self.resolver.ix;
         let lang = ix.lang_name(at.file);
         if !matches!(lang, lang::KOTLIN | lang::CSHARP | lang::RUST) {
             return Member::Outside;
+        }
+        if let Some(found) = self.extension(caller, at, Some((ty, symbol)), name) {
+            return found;
         }
         let key = (
             lang,
@@ -608,7 +771,7 @@ impl<'r, 'a> Typed<'r, 'a> {
         let parts = self.types.parts(of);
         let mut written = parts
             .iter()
-            .flat_map(|(part, _)| self.bases.get(part.id.as_str()).into_iter().flatten());
+            .flat_map(|(part, _)| self.stated.bases.get(part.id.as_str()).into_iter().flatten());
         let is_named = written.any(|base| plain(base.ty).rsplit('.').next() == Some(name));
         let above = |base: &Meant<'a>| matches!(base, Meant::One(base, _) if self.names_base(base, name, depth - 1));
         is_named || (depth > 0 && self.bases_of(of).iter().any(above))
@@ -626,6 +789,17 @@ impl<'r, 'a> Typed<'r, 'a> {
     /// has it. A value of a class that can be made can be of that class itself,
     /// which runs the method it has from the interface.
     fn runs(&self, of: &'a SymbolRec, member: &'a SymbolRec) -> Option<&'a SymbolRec> {
+        let key = (of.id.as_str(), member.id.as_str());
+        if let Some(known) = self.runs.borrow().get(&key) {
+            return *known;
+        }
+        let one = self.the_one_that_runs(of, member);
+        self.runs.borrow_mut().insert(key, one);
+        one
+    }
+
+    /// [`Self::runs`], worked out anew.
+    fn the_one_that_runs(&self, of: &'a SymbolRec, member: &'a SymbolRec) -> Option<&'a SymbolRec> {
         let interface = self.owner_of(member).filter(|o| self.is_interface(o))?;
         if !self.is_interface(of) && !is_abstract(of) {
             return None;
@@ -636,8 +810,8 @@ impl<'r, 'a> Typed<'r, 'a> {
         }
     }
 
-    /// Whether a class that does not name the interface has the method too. Where a
-    /// class need not say what it implements, it can be the one that runs.
+    /// Whether a class or an object that does not name the interface has the method too.
+    /// Where nobody need say what he implements, it can be the one that runs.
     fn is_met_by_others(&self, interface: &SymbolRec, only: &SymbolRec) -> bool {
         let ix = self.resolver.ix;
         let is_silent = match ix.lang(&interface.file_path) {
@@ -647,23 +821,41 @@ impl<'r, 'a> Typed<'r, 'a> {
         };
         let family = ix.family(&interface.file_path);
         let is_other = |m: &&SymbolRec| m.id != only.id && !m.is_test && ix.family(&m.file_path) == family;
+        let is_of_a_class = |m: &SymbolRec| self.owner_of(m).is_some_and(|owner| !self.is_interface(owner));
         is_silent
             && ix
                 .named_iter(&only.name, Want::Member)
                 .filter(is_other)
-                .any(|m| self.owner_of(m).is_some_and(|owner| !self.is_interface(owner)))
+                .any(|m| is_of_a_class(m) || self.is_of_an_object(m))
     }
 
-    /// An interface, a trait, and in Python a class that says it is one.
+    /// Whether a function stands in an object that a constant holds.
+    fn is_of_an_object(&self, member: &SymbolRec) -> bool {
+        let scope = member.qualified_name.rsplit_once('.').map_or("", |(scope, _)| scope);
+        let around = self.resolver.ix.in_scope(&member.file_path, scope);
+        around.iter().any(|s| s.kind == kind::CONSTANT)
+    }
+
+    /// An interface, a trait, a type of TypeScript with members of its own, and in Python a
+    /// class that says it is one.
     fn is_interface(&self, ty: &SymbolRec) -> bool {
-        ty.kind == kind::INTERFACE
-            || (self.resolver.ix.lang(&ty.file_path) == Lang::Python && self.says_it_is(ty, &["ABC", "Protocol"]))
+        match self.resolver.ix.lang(&ty.file_path) {
+            _ if ty.kind == kind::INTERFACE => true,
+            Lang::Python => self.says_it_is(ty, &["ABC", "Protocol"]),
+            Lang::Script => self.shape(ty).is_some(),
+            Lang::Other => false,
+        }
+    }
+
+    fn shape(&self, ty: &SymbolRec) -> Option<Shape> {
+        shape_of(ty, self.resolver.ix.lang_name(&ty.file_path))
     }
 
     /// Whether a type names one of `markers` as a base.
     fn says_it_is(&self, ty: &SymbolRec, markers: &[&str]) -> bool {
         let is_marker = |base: &Said| plain(base.ty).rsplit('.').next().is_some_and(|b| markers.contains(&b));
-        self.bases
+        self.stated
+            .bases
             .get(ty.id.as_str())
             .is_some_and(|bases| bases.iter().any(is_marker))
     }
@@ -687,7 +879,7 @@ impl<'r, 'a> Typed<'r, 'a> {
             [(only, _)] => Some(*only),
             _ => None,
         };
-        let mut found = Vec::new();
+        let (mut found, mut ids) = (Vec::new(), HashSet::new());
         let (mut left, mut seen) = (vec![interface], HashSet::from([interface.id.as_str()]));
         while let Some(of) = left.pop() {
             for below in self.below().get(of.id.as_str()).into_iter().flatten().copied() {
@@ -707,7 +899,7 @@ impl<'r, 'a> Typed<'r, 'a> {
                     Hit::Several | Hit::Unclear => return None,
                 };
                 // Two classes can have it from one base.
-                if !found.iter().any(|f: &&SymbolRec| f.id == member.id) {
+                if ids.insert(member.id.as_str()) {
                     found.push(member);
                 }
             }
@@ -717,9 +909,9 @@ impl<'r, 'a> Typed<'r, 'a> {
 
     /// Base -> the types that name it.
     fn below(&self) -> &HashMap<&'a str, Vec<&'a SymbolRec>> {
-        self.below.get_or_init(|| {
+        self.stated.below.get_or_init(|| {
             let mut below: HashMap<&'a str, Vec<&'a SymbolRec>> = HashMap::new();
-            let mut classes: Vec<&&str> = self.bases.keys().collect();
+            let mut classes: Vec<&&str> = self.stated.bases.keys().collect();
             classes.sort_unstable();
             for class in classes.into_iter().filter_map(|id| self.resolver.ix.sym(id)) {
                 for base in self.bases_of(class) {
@@ -771,6 +963,7 @@ impl<'r, 'a> Typed<'r, 'a> {
             // What the type derefs to has methods too, and which type that is is
             // not read. What every value has (`clone`) is still its own.
             Hit::Nothing if self.derefs(of) && !SAME_VALUE.contains(&name) => Hit::Unclear,
+            Hit::Nothing if self.shape(of) == Some(Shape::Part) => Hit::Unclear,
             hit => hit,
         }
     }
@@ -901,7 +1094,7 @@ impl<'r, 'a> Typed<'r, 'a> {
         }
         let mut found = Vec::new();
         for (part, _) in self.types.parts(of) {
-            for base in self.bases.get(part.id.as_str()).into_iter().flatten() {
+            for base in self.stated.bases.get(part.id.as_str()).into_iter().flatten() {
                 let written = if base.from.is_empty() {
                     plain(base.ty)
                 } else {
@@ -910,7 +1103,7 @@ impl<'r, 'a> Typed<'r, 'a> {
                 found.push(self.types.named(part, &part.file_path, written));
             }
             if self.resolver.ix.lang_name(&part.file_path) == lang::GO {
-                for written in self.embedded.get(part.id.as_str()).into_iter().flatten() {
+                for written in self.stated.embedded.get(part.id.as_str()).into_iter().flatten() {
                     found.push(self.types.named(part, &part.file_path, written));
                 }
             }
@@ -922,7 +1115,7 @@ impl<'r, 'a> Typed<'r, 'a> {
     /// The type of the field `name` of a type or of a base of it.
     fn field(&self, of: &'a SymbolRec, name: &str, depth: u8) -> Option<(&'a SymbolRec, Said<'a>)> {
         for (part, _) in self.types.parts(of) {
-            if let Some(written) = self.fields.get(&(part.id.as_str(), name)) {
+            if let Some(written) = self.stated.fields.get(&(part.id.as_str(), name)) {
                 return written.map(|w| (part, w));
             }
         }
@@ -977,8 +1170,17 @@ impl<'r, 'a> Typed<'r, 'a> {
         match self.types.named(user, file, written) {
             Meant::One(symbol, sure) => Value::Of(Type::plain(symbol, sure)),
             Meant::Several(found) => Value::Several(found),
-            Meant::Outside => Value::Outside(written.rsplit(['.', ':']).next().unwrap_or(written).to_string()),
+            Meant::Outside => self.of_library(file, written.rsplit(['.', ':']).next().unwrap_or(written)),
             Meant::Unclear => Value::Unwritten,
+        }
+    }
+
+    /// Something of a library, by the name of its type or of the function that gives it. What
+    /// stands for an object of the repository is not known.
+    fn of_library(&self, file: &str, name: &str) -> Value<'a> {
+        match self.resolver.ix.lang(file) != Lang::Other && HANDS_ON.contains(&name) {
+            true => Value::Unwritten,
+            false => Value::Outside(name.to_string()),
         }
     }
 
@@ -988,6 +1190,9 @@ impl<'r, 'a> Typed<'r, 'a> {
         if let Some((around, ty)) = said.ty.trim_end_matches('>').rsplit_once('<') {
             let value = self.of_fact(user, at, Said { ty, ..said }, left);
             return in_wrapper(value, around);
+        }
+        if let Some(value) = self.of_own_name(at.file, said, left) {
+            return value;
         }
         if !said.ty.contains('(') {
             let written = if said.from.is_empty() { said.ty } else { said.from };
@@ -1000,6 +1205,11 @@ impl<'r, 'a> Typed<'r, 'a> {
         // like one of them (`store := store.Open()`) is not meant.
         let at = At { line: 0, ..at };
         let value = match written.steps.split_first() {
+            // `((Shop) _).store`: a field of a type.
+            _ if written.cast.is_some() && !said.from.is_empty() => {
+                let of = self.of_type(user, at.file, said.from);
+                self.behind(at, of, &written.steps, left - 1)
+            }
             Some((first, behind)) if !said.from.is_empty() && left > 1 => {
                 let value = match first.is_call {
                     true => match self.types.rust_function(user, at.file, said.from) {
@@ -1037,7 +1247,7 @@ impl<'r, 'a> Typed<'r, 'a> {
         }
         match self.has(class, "__new__") {
             Hit::One(new, _) => {
-                let gives = self.returns.get(new.id.as_str()).copied().flatten();
+                let gives = self.stated.returns.get(new.id.as_str()).copied().flatten();
                 !gives.is_some_and(|(said, _)| is_itself(said.ty) || said.ty == class.name)
             }
             Hit::Several => true,
@@ -1062,10 +1272,17 @@ impl<'r, 'a> Typed<'r, 'a> {
         if is_super(first.name, lang) {
             return (self.own_type(user).map_or(Value::Unwritten, Value::Bases), 1);
         }
-        if first.is_call {
-            return (self.called(user, at, first, left), 1);
+        if let Some(label) = first.name.strip_prefix("this@") {
+            return (self.labelled(user, label).unwrap_or(Value::Unwritten), 1);
         }
-        if let Some(typed) = self.uses.get(&(at.user, first.name, at.line)) {
+        if first.is_call {
+            let asked = self.asked_for(user, at, written, left);
+            return asked.unwrap_or_else(|| (self.called(user, at, first, left), 1));
+        }
+        if let Some(state) = self.state(at, written, left) {
+            return (state, 2);
+        }
+        if let Some(typed) = self.stated.uses.get(&(at.user, first.name, at.line)) {
             let value = typed.map_or(Value::Unwritten, |said| self.of_fact(user, at, said, left));
             return (value, 1);
         }
@@ -1085,14 +1302,8 @@ impl<'r, 'a> Typed<'r, 'a> {
             }
         }
         if is_script {
-            if let Some(module) = self.resolver.imports.module_path(ix, at.file, first.name) {
-                return match module {
-                    Slot::One(file) => (Value::Module(file), 1),
-                    Slot::Ambiguous => (Value::Unwritten, 1),
-                };
-            }
-            if self.resolver.imports.is_of_library(at.file, first.name) {
-                return (Value::Outside(first.name.to_string()), 1);
+            if let Some(value) = self.of_import(at.file, first.name, left) {
+                return (value, 1);
             }
         }
         if lang == lang::GO {
@@ -1110,7 +1321,8 @@ impl<'r, 'a> Typed<'r, 'a> {
             let called = written.steps.iter().position(|s| s.is_call);
             let path = called.and_then(|n| Some((n, written.steps.get(n)?)));
             if let Some((n, step)) = path.filter(|(_, step)| is_rust_function(step.path)) {
-                if let Some((found, sure)) = self.types.rust_function(user, at.file, step.path) {
+                let path = self.with_use(at, step.path);
+                if let Some((found, sure)) = self.types.rust_function(user, at.file, &path) {
                     return (self.returned(found, None, sure, left), n + 1);
                 }
             }
@@ -1128,13 +1340,21 @@ impl<'r, 'a> Typed<'r, 'a> {
                 continue;
             }
             let script = self.resolver.ix.lang(at.file) != Lang::Other;
-            return match self.types.named(user, at.file, step.path) {
+            let path = match self.resolver.ix.lang_name(at.file) {
+                lang::RUST => self.with_use(at, step.path),
+                _ => Cow::Borrowed(step.path),
+            };
+            return match self.types.named(user, at.file, &path) {
                 // An import of something that is no class, and a class elsewhere.
                 Meant::One(_, false) if script => (Value::Unwritten, n + 1),
                 Meant::One(symbol, sure) => (Value::Of(Type::plain(symbol, sure)), n + 1),
                 Meant::Several(found) => (Value::Several(found), n + 1),
                 // The name may be that of a constant or of a property.
                 Meant::Outside if self.types.imports_by_name(at.file, step.path) => {
+                    (Value::Outside(step.name.to_string()), n + 1)
+                }
+                // `Path::new(text)` behind a `use std::path::Path;`
+                Meant::Outside if is_rust_type(step.name) && self.types.is_of_library(user, &path) => {
                     (Value::Outside(step.name.to_string()), n + 1)
                 }
                 Meant::Outside | Meant::Unclear => (Value::Unwritten, n + 1),
@@ -1148,11 +1368,18 @@ impl<'r, 'a> Typed<'r, 'a> {
     fn called(&self, user: &'a SymbolRec, at: At, step: &Step, left: u8) -> Value<'a> {
         let resolver = self.resolver;
         if resolver.meanings.of(at, step.name) == bound::VALUE {
-            return Value::Unwritten;
+            return self.given_by_variable(user, at, step.name, left);
         }
         let is_script = resolver.ix.lang(at.file) != Lang::Other;
         if is_script && resolver.imports.is_of_library(at.file, step.name) {
-            return Value::Outside(step.name.to_string());
+            return self.of_library(at.file, step.name);
+        }
+        // Where `OrderId` of `OrderId(7)` is imported from is said for the line of the
+        // method that is called on it.
+        if resolver.ix.lang_name(at.file) == lang::RUST && step.name.starts_with(char::is_uppercase) {
+            if let Some(Some(said)) = self.stated.uses.get(&(at.user, step.name, at.line)).copied() {
+                return self.of_fact(user, at, said, left);
+            }
         }
         if has_implicit_this(resolver, at.file) {
             // The method of a class further out is called the same way.
@@ -1164,7 +1391,24 @@ impl<'r, 'a> Typed<'r, 'a> {
                 around = self.owner_of(own);
             }
         }
-        let found = match resolver.bare(at, step.name, Want::Callable) {
+        let near = match resolver.ix.lang_name(at.file) {
+            lang::RUST => match self.of_rust_name(user, at, step.name) {
+                Member::Is(found, prov, _) => Some((found, prov)),
+                // `take(&mut self.store)` gives what it is given.
+                Member::Outside | Member::Several => return Value::Unwritten,
+                Member::Unwritten => None,
+            },
+            lang::JAVA | lang::KOTLIN | lang::CSHARP => {
+                resolver
+                    .bare(at, step.name, Want::Callable)
+                    .or_else(|| match self.imported(user, at, step.name) {
+                        Member::Is(found, prov, _) => Some((found, prov)),
+                        _ => None,
+                    })
+            }
+            _ => resolver.bare(at, step.name, Want::Callable),
+        };
+        let found = match near {
             Some((found, prov)) => Some((found, prov.method == argus_core::method::STATIC)),
             None if resolver.ix.lang_name(at.file) == lang::GO => {
                 match self
@@ -1179,7 +1423,7 @@ impl<'r, 'a> Typed<'r, 'a> {
             None => None,
         };
         if let Some((found, sure)) = found {
-            return self.returned(found, None, sure, left);
+            return self.asked(at, found, step, sure, left);
         }
         let ty = match step.name.starts_with(char::is_uppercase) {
             true => self.of_type(user, at.file, step.name),
@@ -1205,7 +1449,7 @@ impl<'r, 'a> Typed<'r, 'a> {
                 false => Value::Of(Type::plain(function, sure)),
             };
         }
-        let Some(Some((written, around))) = self.returns.get(function.id.as_str()).copied() else {
+        let Some(Some((written, around))) = self.stated.returns.get(function.id.as_str()).copied() else {
             return Value::Unwritten;
         };
         let itself = on.or_else(|| self.owner_of(function));
@@ -1221,18 +1465,17 @@ impl<'r, 'a> Typed<'r, 'a> {
                 self.of_fact(function, at, written, left.max(1))
             }
         };
+        let value = match value {
+            // `return useContext(Cart)`: what a library hands on can be of the repository.
+            Value::Outside(_) if written.ty.contains('(') => Value::Unwritten,
+            value => value,
+        };
         // The error beside a value of Go is not around it.
         let value = match around {
             "" | "error" => value,
             around => in_wrapper(value, around.trim_end_matches('>')),
         };
-        match value {
-            Value::Of(ty) => Value::Of(Type {
-                sure: ty.sure && sure,
-                ..ty
-            }),
-            found => found,
-        }
+        value.on_way(sure)
     }
 
     fn of_field(&self, owner: &'a SymbolRec, said: Said<'a>, left: u8) -> Value<'a> {
@@ -1259,22 +1502,33 @@ impl<'r, 'a> Typed<'r, 'a> {
                     None => Value::Unwritten,
                 },
             },
-            Value::Module(file) => {
+            Value::Module(file, sure) => {
                 let imports = self.resolver.imports;
-                if let Some(found) = imports.exported(ix, file, step.name, step.name, Want::Type) {
-                    return self.returned(found, None, true, left);
+                let is_sure = |prov: Prov| sure && prov == Prov::IMPORTED;
+                if let Some((found, prov)) = imports.exported(ix, file, step.name, step.name, Want::Type) {
+                    return self.returned(found, None, is_sure(prov), left);
                 }
                 if step.is_call {
-                    return match imports.exported(ix, file, step.name, step.name, Want::Callable) {
-                        Some(found) => self.returned(found, None, true, left),
+                    let found = imports.exported(ix, file, step.name, step.name, Want::Callable);
+                    return match found.or_else(|| self.resolver.whole(file, step.name, Want::Callable)) {
+                        Some((found, prov)) => self.asked(at, found, step, is_sure(prov), left),
                         None => Value::Unwritten,
                     };
                 }
                 match imports.module_path(ix, file, step.name) {
-                    Some(Slot::One(file)) => Value::Module(file),
-                    _ => Value::Unwritten,
+                    Some(Slot::One((file, prov))) => return Value::Module(file, is_sure(prov)),
+                    Some(Slot::Ambiguous) => return Value::Unwritten,
+                    None => {}
+                }
+                if let Some(value) = self.of_module(file, step.name, sure, left) {
+                    return value;
+                }
+                match self.whole(file, sure, left) {
+                    Some(value) => self.step(at, value, step, left),
+                    None => Value::Unwritten,
                 }
             }
+            Value::Object(object) => self.step_in(at, object, step, left),
             Value::Package(folder, sure) => {
                 let want = if step.is_call { Want::Callable } else { Want::Type };
                 match self.types.in_go_package(folder, step.name, want).as_slice() {
@@ -1381,6 +1635,13 @@ impl<'r, 'a> Typed<'r, 'a> {
         }
         let scope = self.resolver.scope_of(user, false)?;
         type_at(&scope).or_else(|| {
+            // Kotlin: `fun Order.label()` is a function of an `Order` that is elsewhere.
+            if ix.lang_name(file) == lang::KOTLIN {
+                return match self.types.named(user, file, extended(user, lang::KOTLIN)?) {
+                    Meant::One(ty, true) => Some(ty),
+                    _ => None,
+                };
+            }
             // Go: the type is declared in another file of the package.
             let name = scope.rsplit('.').next().unwrap_or(&scope);
             let found = self.types.of_go(folder_of(file), "", name, Want::Type);
@@ -1459,7 +1720,7 @@ fn getter(field: &str) -> String {
 
 /// What type a function adds a member to, when it adds one: `Owner` of
 /// `fun Owner.label()` and of `Label(this Owner owner)`.
-fn extended<'a>(s: &'a SymbolRec, lang: &str) -> Option<&'a str> {
+pub(crate) fn extended<'a>(s: &'a SymbolRec, lang: &str) -> Option<&'a str> {
     let name_of = |written: &'a str| written.trim().trim_end_matches('?').rsplit('.').next();
     if lang == lang::CSHARP {
         let (_, behind) = s.signature.split_once("(this ")?;
@@ -1480,10 +1741,9 @@ fn is_abstract(class: &SymbolRec) -> bool {
     class.signature.split_whitespace().any(|word| word == "abstract")
 }
 
-/// `impl<T: Display> Label for T`
-fn is_for_any(owner: &SymbolRec) -> bool {
-    let ty = owner.signature.rsplit(" for ").next().unwrap_or("");
-    owner.signature.starts_with("impl<") && owner.signature.contains(&format!("<{}", ty.trim()))
+/// `Path`, and neither `T`, which any type can be, nor the constant `LIMITS`.
+fn is_rust_type(name: &str) -> bool {
+    name.starts_with(char::is_uppercase) && name.contains(char::is_lowercase)
 }
 
 /// `store::open` and not `Store::open`.

@@ -2,12 +2,16 @@
 
 use super::answers::*;
 use super::forms::{Asked, Form, Name};
+use super::guess::Guess;
 use super::links::Loose;
-use super::{count_of, edge_row, first_of, refused, steps, Answer, Asking, Group, Meant, Row};
-use crate::ontology::{Certainty, Given, Rule};
+use super::uses::fits;
+use super::{count_of, edge_row, first_of, number, refused, steps, Answer, Asking, Group, Meant, Row, Subject};
+use crate::may_run::{calls_of_bases, may_run, same_methods, MAY_RUN};
+use crate::names::display_name;
+use crate::ontology::{Certainty, Derived, Given, Rule};
 use anyhow::Result;
-use argus_core::{NodeLabel, NodeRec};
-use std::collections::HashSet;
+use argus_core::{kind, EdgeRec, NodeLabel, NodeRec};
+use std::collections::{HashMap, HashSet};
 use NodeLabel::{ApiEndpoint, DbTable, File, Queue, Symbol};
 
 pub(super) fn path(a: &mut Asking, asked: &Asked) -> Result<Answer> {
@@ -34,69 +38,20 @@ pub(super) fn path(a: &mut Asking, asked: &Asked) -> Result<Answer> {
     if from.node.id == to.node.id {
         return Ok(refused("Both names stand for the same thing."));
     }
+    if to.node.kind == kind::CONSTANT {
+        return Ok(refused(format!(
+            "{} is a constant: it does not run, so no way leads to it. Ask who uses it.",
+            to.name()
+        )));
+    }
     let found = a.derive(Rule::FlowsTo, &from.ids(), Given::From, &a.bounds(Rule::FlowsTo))?;
-    let nodes = facts_nodes(a, &found.facts)?;
     let best = found
         .facts
         .iter()
         .filter(|f| goal.contains(&f.to))
         .min_by_key(|f| (f.certainty, f.premises.len(), f.to.clone()));
     if let Some(f) = best {
-        let chain = steps(f, &nodes);
-        let ids = f.nodes().unwrap_or_default();
-        let mut rows: Vec<Row> = Vec::new();
-        for (i, e) in f.premises.iter().enumerate() {
-            let next = ids.get(i + 1).and_then(|id| nodes.get(*id));
-            let Some(next) = next else { continue };
-            let mut row = edge_row(e, next, &nodes);
-            row.text = format!("{}. {}", i + 1, row.text);
-            if Certainty::of(e) != Certainty::Certain {
-                row.text.push_str(" (matched by name only)");
-            }
-            rows.push(row);
-        }
-        if let Some(last) = rows.last_mut() {
-            last.chain = chain;
-        }
-        let guesses = f
-            .premises
-            .iter()
-            .filter(|e| Certainty::of(e) != Certainty::Certain)
-            .count();
-        let headline = format!(
-            "{} {} {} in {}{}.{}",
-            from.name(),
-            if f.certainty == Certainty::Certain {
-                "reaches"
-            } else {
-                "may reach"
-            },
-            to.name(),
-            count_of(f.premises.len(), "step", "steps"),
-            if f.premises.len() > 1 {
-                let between: Vec<&NodeRec> = ids[1..ids.len() - 1].iter().filter_map(|id| nodes.get(*id)).collect();
-                format!(", through {}", first_of(&told_apart(&between, &from.node), 6))
-            } else {
-                String::new()
-            },
-            match guesses {
-                0 => String::new(),
-                1 => " One of the steps was matched by name only.".to_string(),
-                n => format!(
-                    " {} matched by name only.",
-                    count_of(n, "of the steps was", "of the steps were")
-                ),
-            }
-        );
-        a.note("This is one shortest way; there may be others. A way without guesses comes before a shorter one with them.");
-        // The rows are the steps in order: the group is not cut.
-        let group = Group {
-            title: "The way, step by step".into(),
-            certainty: f.certainty,
-            rows,
-            more: 0,
-        };
-        return a.finish(Form::Path, understood, headline, vec![group]);
+        return told_way(a, &from, &to, f, understood);
     }
     // No way: where it may go on, over calls that have no known target.
     let mut walked: HashSet<String> = found.facts.iter().map(|f| f.to.clone()).collect();
@@ -106,6 +61,9 @@ pub(super) fn path(a: &mut Asking, asked: &Asked) -> Result<Answer> {
     leads.extend(facts_nodes(a, &behind.facts)?.into_values());
     leads.sort_by(|a, b| a.id.cmp(&b.id));
     leads.dedup_by(|a, b| a.id == b.id);
+    if let Some(f) = over_a_base(a, (&from.ids(), &found.facts), (&goal, &behind.facts), &leads)? {
+        return told_way(a, &from, &to, &f, understood);
+    }
     let gaps: Vec<Loose> = a
         .loose_calls(&leads, &HashSet::new(), false)?
         .into_iter()
@@ -149,6 +107,146 @@ pub(super) fn path(a: &mut Asking, asked: &Asked) -> Result<Answer> {
     let group = a.group("Calls that may lead there, target not known", Certainty::Unknown, rows);
     a.note("Calls, requests to an endpoint, messages on a queue and uses of a table are followed; a function that is only passed on is not.");
     a.finish(Form::Path, understood, headline, vec![group])
+}
+
+/// The answer that is this way.
+fn told_way(a: &mut Asking, from: &Subject, to: &Subject, f: &Derived, understood: String) -> Result<Answer> {
+    let nodes = facts_nodes(a, std::slice::from_ref(f))?;
+    let ids = f.nodes().unwrap_or_default();
+    let is_guess = |e: &EdgeRec| Certainty::of(e) == Certainty::Maybe;
+    let mut rows: Vec<Row> = Vec::new();
+    for (i, e) in f.premises.iter().enumerate() {
+        let next = ids.get(i + 1).and_then(|id| nodes.get(*id));
+        let Some(next) = next else { continue };
+        let mut row = edge_row(e, next, &nodes);
+        row.text = format!("{}. {}", i + 1, row.text);
+        if is_guess(e) {
+            row.text.push_str(&format!(" ({})", Guess::of(e).words()));
+        }
+        rows.push(row);
+    }
+    if let Some(last) = rows.last_mut() {
+        last.chain = steps(f, &nodes);
+    }
+    let mut headline = format!(
+        "{} {} {} in {}{}.{}",
+        from.name(),
+        if f.certainty == Certainty::Certain {
+            "reaches"
+        } else {
+            "may reach"
+        },
+        to.name(),
+        count_of(f.premises.len(), "step", "steps"),
+        if f.premises.len() > 1 {
+            let between: Vec<&NodeRec> = ids[1..ids.len() - 1].iter().filter_map(|id| nodes.get(*id)).collect();
+            format!(", through {}", first_of(&told_apart(&between, &from.node), 6))
+        } else {
+            String::new()
+        },
+        guessed_steps(f.premises.iter().filter(|e| is_guess(e)).map(Guess::of).collect())
+    );
+    let mut title = "The way, step by step".to_string();
+    let open = f.premises.iter().find(|e| e.method == MAY_RUN);
+    if let Some((named, runs)) = open.and_then(|e| nodes.get(&e.from).zip(nodes.get(&e.to))) {
+        let (call, one) = (display_name(named), display_name(runs));
+        title.push_str(", if that one runs");
+        let choices = a.same_method(named, false)?;
+        let is_one_of_them = choices.iter().any(|m| m.id == runs.id);
+        if !is_one_of_them {
+            a.note(fits("The class", &[named]));
+        }
+        let choices = choices.iter().filter(|m| runs.is_test || !m.is_test).count();
+        headline.push_str(&match choices {
+            n if n > 1 && is_one_of_them => format!(
+                " A call of `{call}` may run any of {} methods, and `{one}` is one of them.",
+                number(n)
+            ),
+            _ => format!(" A call of `{call}` may run `{one}`."),
+        });
+    }
+    a.note(
+        "This is one shortest way; there may be others. A way without guesses comes before a shorter one with them.",
+    );
+    // The rows are the steps in order: the group is not cut.
+    let group = Group {
+        title,
+        certainty: f.certainty,
+        rows,
+        more: 0,
+    };
+    a.finish(Form::Path, understood, headline, vec![group])
+}
+
+/// ` One of the steps was matched by name only.`
+fn guessed_steps(guesses: Vec<Guess>) -> String {
+    let why = Guess::of_all(guesses.iter().copied());
+    let steps = match guesses.len() {
+        0 => return String::new(),
+        1 => "One of the steps".to_string(),
+        n => format!("{} of the steps", number(n)),
+    };
+    let one = guesses.len() == 1;
+    match why {
+        Guess::Name | Guess::Path => format!(" {steps} {} {}.", if one { "was" } else { "were" }, why.words()),
+        Guess::Base => format!(" {steps} {} {}.", if one { "goes" } else { "go" }, why.words()),
+        Guess::Route | Guess::Other => format!(" {steps} {} not certain.", if one { "is" } else { "are" }),
+    }
+}
+
+/// The best way over one call of a method of a base type or an interface that may run the
+/// same method of a type below. It is no fact: the graph has no edge for that step.
+/// `before` are the starts and what is known to run after them, `behind` the goal and what
+/// is known to lead there, from one of `leads`.
+fn over_a_base(
+    a: &Asking,
+    (starts, before): (&[String], &[Derived]),
+    (goal, behind): (&HashSet<String>, &[Derived]),
+    leads: &[NodeRec],
+) -> Result<Option<Derived>> {
+    let before: HashMap<&str, &Derived> = before.iter().map(|f| (f.to.as_str(), f)).collect();
+    let behind: HashMap<&str, &Derived> = behind.iter().map(|f| (f.from.as_str(), f)).collect();
+    // The method that runs, the one of the base type, and its call. A start can be that one.
+    let mut open: Vec<(String, String, Option<EdgeRec>)> = Vec::new();
+    for (runs, call) in calls_of_bases(a.store, leads)? {
+        if starts.contains(&call.from) || before.contains_key(call.from.as_str()) {
+            open.push((runs, call.to.clone(), Some(call)));
+        }
+    }
+    for (runs, bases) in same_methods(a.store, leads, true)? {
+        let own = bases.into_iter().filter(|m| starts.contains(&m.id));
+        open.extend(own.map(|m| (runs.clone(), m.id, None)));
+    }
+    let leads: HashMap<&str, &NodeRec> = leads.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut ways = Vec::new();
+    for (runs, named, call) in open {
+        let Some(node) = leads.get(runs.as_str()) else {
+            continue;
+        };
+        let from = call.as_ref().map_or(&named, |call| &call.from);
+        let first = before.get(from.as_str()).filter(|_| !starts.contains(from));
+        let last = behind.get(runs.as_str()).filter(|_| !goal.contains(&runs));
+        let mut premises = first.map_or(Vec::new(), |f| f.premises.clone());
+        let (from, to) = (
+            first.map_or(from, |f| &f.from).clone(),
+            last.map_or(&runs, |f| &f.to).clone(),
+        );
+        let known = [first, last].into_iter().flatten().map(|f| f.certainty);
+        let sure = known.chain(call.as_ref().map(Certainty::of)).max();
+        premises.extend(call);
+        premises.push(may_run(&named, node));
+        premises.extend(last.map_or(Vec::new(), |f| f.premises.clone()));
+        let way = Derived {
+            rule: Rule::FlowsTo,
+            from,
+            to,
+            premises,
+            by_name: Vec::new(),
+            certainty: Certainty::Unknown,
+        };
+        ways.push(((sure, way.premises.len(), &node.qualified_name, named, runs), way));
+    }
+    Ok(ways.into_iter().min_by(|a, b| a.0.cmp(&b.0)).map(|(_, way)| way))
 }
 
 impl Asking<'_> {

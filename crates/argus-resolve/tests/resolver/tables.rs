@@ -252,6 +252,53 @@ fn a_folder_with_nothing_but_the_database_is_that_of_all_services() {
     assert_eq!(read(&with_own), "static");
 }
 
+/// A folder with a schema that a program puts into its database is one of several, as soon
+/// as something else in the repository describes a table of that name.
+#[test]
+fn the_table_of_all_services_is_a_guess_when_another_place_has_one_of_that_name() {
+    let mut r = Repo::new();
+    r.file("infra/schemas/orders.sql", "infra");
+    r.creates("infra/schemas/orders.sql", "orders");
+    let test = reader(&mut r, "tests/orders.test.ts", "tests", "orders");
+    let of_all = table_id_in("migrations:infra/schemas", "orders");
+    assert_eq!(read_by(&run(&r), &test), [(of_all.clone(), "static")]);
+    r.file("src/db/index.ts", "src");
+    r.function("src/db/index.ts", "open");
+    r.file("src/db/schema.sql", "src");
+    r.creates("src/db/schema.sql", "orders");
+    assert_eq!(read_by(&run(&r), &test), [(of_all.clone(), "inferred")]);
+    // The test opens the database of the service that it imports.
+    r.import("tests/orders.test.ts", "../src/db", "open", "open");
+    let of_service = table_id_in("migrations:src/db", "orders");
+    assert_eq!(read_by(&run(&r), &test), [(of_service.clone(), "inferred")]);
+    // Of two services that it imports nothing says which one is meant.
+    r.file("billing/index.ts", "billing");
+    r.function("billing/index.ts", "pay");
+    r.file("billing/db/1.sql", "billing");
+    r.creates("billing/db/1.sql", "orders");
+    r.import("tests/orders.test.ts", "../billing", "pay", "pay");
+    assert_eq!(read_by(&run(&r), &test), [(of_all, "inferred")]);
+}
+
+/// What a file imports chooses among guesses. It takes nothing from what is certain.
+#[test]
+fn an_import_changes_no_table_that_is_certain() {
+    let mut r = Repo::new();
+    r.file("migrations/0001_init.sql", "migrations");
+    r.creates("migrations/0001_init.sql", "orders");
+    r.file("src/models.py", "src");
+    r.table_class("src/models.py", "Order", "orders", true);
+    let load = reader(&mut r, "worker/run.py", "worker", "orders");
+    r.import("worker/run.py", "src.models", "Order", "Order");
+    let orders = table_id_in("migrations:migrations", "orders");
+    assert_eq!(read_by(&run(&r), &load), [(orders, "static")]);
+    // The own service has one: that is meant, whatever is imported.
+    r.file("worker/db/schema.sql", "worker");
+    r.creates("worker/db/schema.sql", "orders");
+    let own = table_id_in("migrations:worker/db", "orders");
+    assert_eq!(read_by(&run(&r), &load), [(own, "static")]);
+}
+
 #[test]
 fn a_class_is_joined_to_the_table_of_the_database_that_the_services_share() {
     let mut r = Repo::new();

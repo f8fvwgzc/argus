@@ -6,7 +6,7 @@
 //! process down.
 
 use anyhow::{Context, Result};
-use lbug::{Connection, LogicalType, PreparedStatement, Value};
+use lbug::{Connection, LogicalType, PreparedStatement, QueryResult, Value};
 
 pub(crate) type Row = Vec<Value>;
 
@@ -56,6 +56,16 @@ pub(crate) fn col_s(row: &[Value], i: usize) -> String {
     row.get(i).map(vs).unwrap_or_default()
 }
 
+/// As [`col_s`], and the row is left without it: a text of a big table is not
+/// there twice while the table is read.
+pub(crate) fn take_s(row: &mut [Value], i: usize) -> String {
+    match row.get_mut(i) {
+        Some(Value::String(s)) => std::mem::take(s),
+        Some(other) => vs(other),
+        None => String::new(),
+    }
+}
+
 pub(crate) fn col_i(row: &[Value], i: usize) -> i64 {
     row.get(i).map(vi).unwrap_or(0)
 }
@@ -72,8 +82,11 @@ pub(crate) fn col_list(row: &[Value], i: usize) -> Vec<String> {
     row.get(i).map(vlist).unwrap_or_default()
 }
 
+/// A text. A zero byte in it becomes a space: a full-text index takes a word in up to
+/// its zero byte and looks for another one when the row goes, which then never can
+/// (`FTS index 'sym_fts' is inconsistent: term 'x' is missing during delete`).
 pub(crate) fn st(s: &str) -> Value {
-    Value::String(s.to_string())
+    Value::String(s.replace('\0', " "))
 }
 
 pub(crate) fn int(i: i64) -> Value {
@@ -93,6 +106,10 @@ pub(crate) fn pairs<A: AsRef<str>, B: AsRef<str>>(items: &[(A, B)]) -> Value {
         child_type: Box::new(LogicalType::String),
     };
     Value::List(of_strings, items.iter().map(pair).collect())
+}
+
+pub(crate) fn ints(items: &[i64]) -> Value {
+    Value::List(LogicalType::Int64, items.iter().map(|i| Value::Int64(*i)).collect())
 }
 
 /// A `FLOAT[]` parameter: one embedding.
@@ -129,6 +146,18 @@ pub(crate) fn rows(conn: &Connection, q: &str, params: Vec<(&str, Value)>) -> Re
     Prepared::new(conn, q)?.rows(params)
 }
 
+/// Run a statement with parameters and hand over its rows one after another, for
+/// an answer that can be big. LadybugDB keeps the answer in its own pages, and only
+/// the row that is read is there besides.
+pub(crate) fn each(
+    conn: &Connection,
+    q: &str,
+    params: Vec<(&str, Value)>,
+    take: impl FnMut(Row) -> Result<()>,
+) -> Result<()> {
+    Prepared::new(conn, q)?.each(params, take)
+}
+
 /// First column of the first row as an integer; 0 when there is no row.
 pub(crate) fn count(conn: &Connection, q: &str, params: Vec<(&str, Value)>) -> Result<i64> {
     Ok(rows(conn, q, params)?.first().map(|r| col_i(r, 0)).unwrap_or(0))
@@ -155,18 +184,21 @@ impl<'c, 'db> Prepared<'c, 'db> {
         })
     }
 
+    fn execute(&mut self, params: Vec<(&str, Value)>) -> Result<QueryResult<'db>> {
+        let found = self.conn.execute(&mut self.stmt, params);
+        found.with_context(|| format!("query failed: {}", self.query))
+    }
+
     pub(crate) fn rows(&mut self, params: Vec<(&str, Value)>) -> Result<Vec<Row>> {
-        let result = self
-            .conn
-            .execute(&mut self.stmt, params)
-            .with_context(|| format!("query failed: {}", self.query))?;
-        Ok(result.collect())
+        Ok(self.execute(params)?.collect())
+    }
+
+    /// As [`each`].
+    pub(crate) fn each(&mut self, params: Vec<(&str, Value)>, take: impl FnMut(Row) -> Result<()>) -> Result<()> {
+        self.execute(params)?.try_for_each(take)
     }
 
     pub(crate) fn run(&mut self, params: Vec<(&str, Value)>) -> Result<()> {
-        self.conn
-            .execute(&mut self.stmt, params)
-            .with_context(|| format!("query failed: {}", self.query))?;
-        Ok(())
+        self.execute(params).map(drop)
     }
 }

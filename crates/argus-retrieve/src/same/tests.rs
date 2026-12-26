@@ -157,6 +157,18 @@ const LANGUAGES: &[(&str, &str)] = &[
         "export function NAME(ROWS: string[], MOST: number): string {\n  let OUT = \"\";\n  for (const LINE of ROWS) {\n    if (OUT.length + LINE.length > MOST) {\n      break;\n    }\n    OUT += LINE.trim().toLowerCase() + \"; \" + LINE.length;\n  }\n  return OUT.toUpperCase();\n}\n",
     ),
     (
+        "vue",
+        "<template>\n  <p>{{ NAME([], 9) }}</p>\n</template>\n\n<script setup>\nfunction NAME(ROWS, MOST) {\n  let OUT = \"\";\n  for (const LINE of ROWS) {\n    if (OUT.length + LINE.length > MOST) {\n      break;\n    }\n    OUT += LINE.trim() + \"; \" + LINE.length;\n  }\n  return OUT.toUpperCase();\n}\n</script>\n",
+    ),
+    (
+        "svelte",
+        "<script>\nfunction NAME(ROWS, MOST) {\n  let OUT = \"\";\n  for (const LINE of ROWS) {\n    if (OUT.length + LINE.length > MOST) {\n      break;\n    }\n    OUT += LINE.trim() + \"; \" + LINE.length;\n  }\n  return OUT.toUpperCase();\n}\n</script>\n\n<p>{NAME([], 9)}</p>\n",
+    ),
+    (
+        "astro",
+        "---\nfunction NAME(ROWS, MOST) {\n  let OUT = \"\";\n  for (const LINE of ROWS) {\n    if (OUT.length + LINE.length > MOST) {\n      break;\n    }\n    OUT += LINE.trim() + \"; \" + LINE.length;\n  }\n  return OUT.toUpperCase();\n}\n---\n\n<p>{NAME([], 9)}</p>\n",
+    ),
+    (
         "rb",
         "def NAME(ROWS, MOST)\n  OUT = \"\"\n  ROWS.each do |LINE|\n    if OUT.length + LINE.length > MOST\n      break\n    end\n    OUT += LINE.strip.squeeze + \"; \" + LINE.reverse\n  end\n  OUT.upcase.center(MOST).strip\nend\n",
     ),
@@ -327,6 +339,59 @@ fn a_function_inside_another_one_is_not_compared() {
         &[("shop/labels.py", LABEL), ("shop/tickets.py", TICKET)],
         &[("shop/labels.py", LABEL), ("shop/tickets.py", &nested)],
         Why::Nested,
+    );
+}
+
+/// A component with a function of its own.
+fn component(before: &str, function: &str) -> String {
+    format!("<script setup>\n{before}\n{function}</script>\n\n<template><p>{{{{ label([], 9) }}}}</p></template>\n")
+}
+
+const LABEL_VUE: &str = r#"
+function label(rows, most) {
+  const kept = rows.filter((row) => row.title.trim().length > 0);
+  const parts = kept.slice(0, most).map((row) => row.title.toUpperCase());
+  return parts.join(" / ") + " (" + kept.length + ")";
+}
+"#;
+
+#[test]
+fn a_function_that_stands_in_two_components_is_told() {
+    let files = [
+        ("web/Orders.vue", &*component("const page = ref(1);", LABEL_VUE)),
+        ("web/Bills.vue", &*component("const total = ref(9);", LABEL_VUE)),
+        ("web/text.ts", &format!("export {}", LABEL_VUE.trim_start())),
+    ];
+    let expected = [
+        "web/Bills.vue:label = web/text.ts:label",
+        "web/Orders.vue:label = web/text.ts:label",
+    ];
+    // The components themselves are no functions that could be used instead.
+    let report = repo(&files).report(&Asked::All);
+    assert_eq!(
+        (report.functions, report.unread, &report.left_out),
+        (3, 0, &BTreeMap::new())
+    );
+    let pairs: Vec<Same> = report.pairs.into_iter().map(|p| p.same).collect();
+    assert_eq!(names(&pairs), expected);
+    assert!(pairs.iter().all(|p| p.level() == Level::Same && p.old_is_reachable));
+
+    let pairs = repo(&files[..2]).same(&["web/Bills.vue"]);
+    assert_eq!(names(&pairs), ["web/Bills.vue:label = web/Orders.vue:label"]);
+    assert_eq!(pairs[0].apart, Some(Apart::OwnFile));
+}
+
+#[test]
+fn a_function_that_uses_what_its_component_holds_is_not_compared_with_another() {
+    let held = LABEL_VUE
+        .replace("most", "page.value")
+        .replace("rows, page.value", "rows");
+    let before = "const page = ref(1);";
+    let (orders, bills) = (component(before, &held), component(before, LABEL_VUE));
+    only_the_second_is_left_out(
+        &[("web/Orders.vue", &bills), ("web/Bills.vue", &bills)],
+        &[("web/Orders.vue", &orders), ("web/Bills.vue", &orders)],
+        Why::OwnObjects,
     );
 }
 
@@ -783,8 +848,8 @@ fn the_report_says_what_was_compared_and_what_was_left_out() {
     assert_eq!(
         render(&report, &asked),
         format!(
-            "ticket_text (shop/tickets.py:2-7) is nearly the same as, likeness {likeness:.2}, shelf_label \
-             (shop/labels.py:2-7), used by 1 other file\n    they differ in: `\" - \"` / `\" / \"`\n\n\
+            "ticket_text (shop/tickets.py:2-7) is nearly the same as shelf_label (shop/labels.py:2-7), \
+             likeness {likeness:.2}, used by 1 other file\n    they differ in: `\" - \"` / `\" / \"`\n\n\
              1 pair found. Compared: 1 function in 1 file under the path, with 121 functions of the other files in the same \
              language.\nThis finds copies, also with other names for the variables. A function that does the same in \
              other words is not found. Two that are alike can be meant to change apart.\n"

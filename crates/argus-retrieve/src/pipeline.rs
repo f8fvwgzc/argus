@@ -1,13 +1,15 @@
 //! The index pipeline: scan, hash, parse, store, resolve. This is the only place
 //! that calls both the indexer and the resolver.
 
+use crate::report::{basis, rank_symbols, write_pages, Ranked};
 use anyhow::{Context, Result};
-use argus_core::{AppRecord, EdgeStats, IndexRun, NodeLabel, ParsedFile};
-use argus_index::ScannedFile;
+use argus_core::{AppRecord, EdgeStats, IndexRun, ParsedFile};
+use argus_index::git::{self, State};
+use argus_index::{free_cores, ScannedFile};
 use argus_store::GraphStore;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::Metadata;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
@@ -32,7 +34,8 @@ pub struct IndexReport {
     pub indexed: usize,
     pub unchanged: usize,
     pub removed: usize,
-    /// Files that could not be read or parsed, with the reason. They are skipped.
+    /// Files that could not be read or parsed, and folders that could not be opened
+    /// (their path ends with `/`), with the reason. They are skipped.
     pub failed: Vec<(String, String)>,
     /// Edge counts of the resolve step; `None` when nothing changed.
     pub stats: Option<EdgeStats>,
@@ -58,11 +61,11 @@ pub fn index_repo(store: &dyn GraphStore, root: &Path, opts: &IndexOptions) -> R
     index_repo_with(store, root, opts, &|_| {})
 }
 
-/// [`index_repo`] that tells when the stored graph is not whole. A changed
-/// file is taken out and written back in transactions of its own, and the
-/// edges of the graph are resolved and replaced after that: between the
-/// first of those writes and the commit of the edges, the symbols of the
-/// changed files have no edges, and for a moment the files have no symbols.
+/// [`index_repo`] that tells when the stored graph is not whole. The files
+/// that changed are written in transactions of their own, and the edges of the
+/// graph are resolved and replaced after that: between the first of those writes
+/// and the commit of the edges, the new symbols of the changed files have no
+/// edges, and the edges of the others are those of the files as they were.
 /// `writing(true)` is called right before the first such write (every file
 /// is read and parsed by then) and `writing(false)` once the edges are
 /// stored. A reader on another thread must not present what it reads in
@@ -74,13 +77,24 @@ pub fn index_repo_with(
     opts: &IndexOptions,
     writing: &dyn Fn(bool),
 ) -> Result<IndexReport> {
+    Ok(index_telling(store, root, opts, writing)?.0)
+}
+
+/// [`index_repo_with`] that tells what it went by and git does not report, as it lay on the
+/// disk before a file was read.
+fn index_telling(
+    store: &dyn GraphStore,
+    root: &Path,
+    opts: &IndexOptions,
+    writing: &dyn Fn(bool),
+) -> Result<(IndexReport, Marked)> {
     let started = Instant::now();
     let now = unix_now();
     let whole = store.last_run()?.is_none_or(|r| r.status == FINISHED);
     let run = store.begin_run(now)?;
     let result = index_inner(store, root, opts, whole, now, writing);
     let (status, changed) = match &result {
-        Ok(r) => (FINISHED, (r.indexed + r.removed) as i64),
+        Ok((r, _)) => (FINISHED, (r.indexed + r.removed) as i64),
         Err(_) => ("failed", 0),
     };
     // The run record must not hide the real error.
@@ -88,14 +102,14 @@ pub fn index_repo_with(
     // A process stopped from here on leaves no log behind, whose rows would
     // be missing from the search index. A run is as good without it.
     let _ = store.checkpoint();
-    let mut report = result?;
+    let (mut report, unreported) = result?;
     finished?;
     report.seconds = started.elapsed().as_secs_f64();
-    Ok(report)
+    Ok((report, unreported))
 }
 
 /// A copied graph pays when fewer than one in this many files differ: each of
-/// those is taken out of it and read again.
+/// those is read again and brought in line on its own.
 const COPIED_WHEN_ONE_IN: usize = 4;
 
 /// Let the graph of `root`, which has none yet, start at `db` from the one of
@@ -109,20 +123,17 @@ pub fn start_from_copy(other: &dyn GraphStore, db: &Path, root: &Path, opts: &In
     }
     let files = argus_index::scan(root, opts.service_depth)?;
     let stored = other.file_hashes()?;
-    let nodes = other.nodes_by_label(NodeLabel::File, stored.len())?;
-    let services: HashMap<String, String> = nodes.into_iter().map(|n| (n.file_path, n.service)).collect();
     let (mut held, mut differ) = (0, 0);
-    for f in &files {
-        let Some((_, hash)) = stored.get(&f.rel_path) else {
+    for (f, now) in files.iter().zip(argus_index::hash_many(&files, free_cores())) {
+        let Some((service, hash)) = stored.get(&f.rel_path) else {
             differ += 1;
             continue;
         };
         held += 1;
-        if !argus_index::hash_file(&f.abs_path).is_ok_and(|(_, now)| now == *hash) {
+        if !now.is_ok_and(|now| now == *hash) {
             differ += 1;
-        } else if services.get(&f.rel_path) != Some(&f.service) {
-            // A file that is the same is not read again, and its service would
-            // stay that of the other checkout.
+        } else if *service != f.service {
+            // Another project, or one that is cut into services in another way.
             return Ok(false);
         }
     }
@@ -152,20 +163,28 @@ fn index_inner(
     whole: bool,
     now: i64,
     writing: &dyn Fn(bool),
-) -> Result<IndexReport> {
+) -> Result<(IndexReport, Marked)> {
     let root = root
         .canonicalize()
         .with_context(|| format!("cannot open {}", root.display()))?;
-    let commit = argus_index::git::head_commit(&root).unwrap_or_default();
+    let commit = git::head_commit(&root).unwrap_or_default();
+    let is_new_commit = store.repository()?.is_none_or(|(_, last)| last != commit);
     store.set_repository(&root.to_string_lossy(), &commit)?;
 
-    let scanned = argus_index::scan(&root, opts.service_depth)?;
+    let argus_index::Scan {
+        files: scanned,
+        closed,
+        unreported,
+    } = argus_index::scan_telling(&root, opts.service_depth)?;
+    let unreported = marks_of(unreported);
     let known = store.file_hashes()?;
-    // A file is read again when it changed, and also once when this Argus takes
-    // something else out of files or makes other edges than the one that stored it.
+    // A file is read again when it changed or is in another service now, and also once when
+    // this Argus takes something else out of files or makes other edges than the one that
+    // stored it.
     let current = !opts.force_resolve && made_with_these_rules(store);
     let mut report = IndexReport {
         commit: commit.clone(),
+        failed: closed,
         ..IndexReport::default()
     };
 
@@ -176,24 +195,33 @@ fn index_inner(
     drop(seen);
 
     let mut changed: Vec<ScannedFile> = Vec::new();
+    // The files that cannot be opened.
+    let mut closed: Vec<ScannedFile> = Vec::new();
     // The files that end up with nothing in the graph, and what they held.
     let mut unread: BTreeMap<String, String> = BTreeMap::new();
-    for f in scanned {
-        match argus_index::hash_file(&f.abs_path) {
-            Ok((_, hash)) if current && known.get(&f.rel_path).is_some_and(|(_, h)| *h == hash) => {
-                report.unchanged += 1
-            }
-            Ok((_, hash)) => {
+    let hashes = argus_index::hash_many(&scanned, free_cores());
+    let is_stored = |f: &ScannedFile, now: &str| {
+        let stored = known.get(&f.rel_path);
+        stored.is_some_and(|(service, hash)| *service == f.service && hash == now)
+    };
+    for (f, hash) in scanned.into_iter().zip(hashes) {
+        match hash {
+            Ok(hash) if current && is_stored(&f, &hash) => report.unchanged += 1,
+            Ok(hash) => {
                 unread.insert(f.rel_path.clone(), hash);
                 changed.push(f);
             }
             Err(e) => {
                 unread.insert(f.rel_path.clone(), String::new());
                 report.failed.push((f.rel_path.clone(), e.to_string()));
+                closed.push(f);
             }
         }
     }
 
+    if !(changed.is_empty() && removed.is_empty() && whole) {
+        store.check_room(room_for(&changed, removed.len(), known.is_empty()))?;
+    }
     let mut parsed: Vec<ParsedFile> = Vec::new();
     for (path, result) in argus_index::parse_many(&changed) {
         match result {
@@ -204,12 +232,17 @@ fn index_inner(
             Err(e) => report.failed.push((path, e.to_string())),
         }
     }
-    // What is stored of a changed file is no longer in it, also when the file as
-    // it is now cannot be parsed.
+    // What is stored of a file that cannot be opened or parsed as it is now is no longer
+    // in it. One that is in another service now is taken out too: the store could do that
+    // when it writes the file, but reads every table for each one then.
     report.removed = removed.len();
     let mut outdated = removed;
-    let changed = changed.into_iter().map(|f| f.rel_path);
-    outdated.extend(changed.filter(|path| known.contains_key(path)));
+    let is_outdated = |f: &ScannedFile| {
+        let stored = known.get(&f.rel_path);
+        stored.is_some_and(|(service, _)| unread.contains_key(&f.rel_path) || *service != f.service)
+    };
+    let changed = changed.into_iter().chain(closed).filter(is_outdated);
+    outdated.extend(changed.map(|f| f.rel_path));
     let writes = !outdated.is_empty() || !parsed.is_empty();
     if writes {
         writing(true);
@@ -219,7 +252,8 @@ fn index_inner(
     report.indexed = parsed.len();
 
     if writes || !current || !whole {
-        report.stats = Some(resolve_edges(store, &commit, now)?);
+        let (stats, links) = resolve(store, &commit, now)?;
+        report.stats = Some(stats);
         if !current {
             note(store, RULES_RECORD, rules(), now);
         }
@@ -227,14 +261,32 @@ fn index_inner(
             writing(false);
         }
         // Derived state may lag: a failure here must not fail the index run.
-        if let Err(e) = crate::report::refresh_graph_views(store, now) {
+        if let Err(e) = refresh_views(store, links, current, now) {
             report.warnings.push(format!("graph views not refreshed: {e}"));
+        }
+    } else if is_new_commit {
+        // The pages say which commit they are about.
+        if let Err(e) = refresh_pages(store, now) {
+            report.warnings.push(format!("graph pages not refreshed: {e}"));
         }
     }
     if unread != files_not_read(store) {
         note(store, UNREAD_RECORD, serde_json::to_string(&unread)?, now);
     }
-    Ok(report)
+    Ok((report, unreported))
+}
+
+const MB: u64 = 1 << 20;
+
+/// The bytes that a run which reads `files` and forgets `removed` ones can need on the
+/// disk. What it writes goes to the log first, and each page of the graph that differs is
+/// kept a second time while the log is written back: many small files take more than their
+/// size says, until most pages differ. The tables of a new graph take some too.
+fn room_for(files: &[ScannedFile], removed: usize, is_new: bool) -> u64 {
+    let sizes = files.iter().filter_map(|f| f.abs_path.metadata().ok()).map(|m| m.len());
+    let begin = if is_new { 26 * MB } else { 2 * MB };
+    let differ = (files.len() + removed).min(500) as u64;
+    begin + differ * MB / 10 + 6 * sizes.sum::<u64>()
 }
 
 /// The kind of the records that say how the stored graph was made.
@@ -259,6 +311,14 @@ fn made_with_these_rules(store: &dyn GraphStore) -> bool {
         .map_or(true, |r| r.is_some_and(|r| r.data == rules()))
 }
 
+/// Whether another version of Argus made the graph, one that reads files or finds links in
+/// another way: the graph is not current then, also when no file has changed.
+pub(crate) fn is_of_another_version(store: &dyn GraphStore) -> bool {
+    let (kind, id) = RULES_RECORD;
+    let record = store.get_record(kind, id).ok().flatten();
+    record.is_some_and(|r| r.data != rules())
+}
+
 /// The record of the files the last run found and took nothing out of (no
 /// permission, a language that is not read): path -> hash, "" for one that could
 /// not be opened.
@@ -270,6 +330,43 @@ fn files_not_read(store: &dyn GraphStore) -> BTreeMap<String, String> {
     record
         .and_then(|r| serde_json::from_str(&r.data).ok())
         .unwrap_or_default()
+}
+
+/// The record of the last ranking ([`Ranked`]).
+const RANKED_RECORD: (&str, &str) = (GRAPH_RECORDS, "ranked");
+
+/// Rank the symbols of a graph whose links have this [`basis`] and rebuild the
+/// generated pages. The ranks stay when the links are those they were computed
+/// from, unless `keep` is false.
+fn refresh_views(store: &dyn GraphStore, links: String, keep: bool, now: i64) -> Result<()> {
+    let ranked = match last_ranking(store)?.filter(|last| keep && last.basis == links) {
+        Some(last) if store.ranked_symbols()? == last.symbols => last,
+        _ => {
+            // Not there while the ranks are written. When that is stopped, the ranks
+            // are not those the record speaks of, and a later run must not trust it.
+            let (kind, id) = RANKED_RECORD;
+            store.delete_record(kind, id)?;
+            let ranked = rank_symbols(store, links)?;
+            note(store, RANKED_RECORD, serde_json::to_string(&ranked)?, now);
+            ranked
+        }
+    };
+    write_pages(store, &ranked.communities, now)
+}
+
+fn last_ranking(store: &dyn GraphStore) -> Result<Option<Ranked>> {
+    let (kind, id) = RANKED_RECORD;
+    let last = store.get_record(kind, id)?;
+    Ok(last.and_then(|r| serde_json::from_str(&r.data).ok()))
+}
+
+/// Rebuild the generated pages of a graph that stays as it is. Without a ranking the
+/// next run makes both.
+fn refresh_pages(store: &dyn GraphStore, now: i64) -> Result<()> {
+    match last_ranking(store)? {
+        Some(last) => write_pages(store, &last.communities, now),
+        None => Ok(()),
+    }
 }
 
 /// Written after the edges, so a run that was stopped is done again. A failure
@@ -285,12 +382,20 @@ fn note(store: &dyn GraphStore, (kind, id): (&str, &str), data: String, now: i64
     }]);
 }
 
-/// Rebuild every derived node and edge from the staged sites.
+/// Bring every derived node and edge in line with the staged sites.
 pub fn resolve_edges(store: &dyn GraphStore, commit: &str, now: i64) -> Result<EdgeStats> {
+    Ok(resolve(store, commit, now)?.0)
+}
+
+/// [`resolve_edges`], and the [`basis`] of the ranks of this graph.
+fn resolve(store: &dyn GraphStore, commit: &str, now: i64) -> Result<(EdgeStats, String)> {
     let input = store.load_resolve_input()?;
-    let resolved = argus_resolve::resolve(&input);
+    let resolved = argus_resolve::resolve_with(&input, free_cores(), |take| store.each_call(take))?;
+    // The edges are written without it.
+    drop(input);
     store.replace_edges(&resolved, commit, now)?;
-    Ok(resolved.stats)
+    let links = basis(&resolved.edges);
+    Ok((resolved.stats, links))
 }
 
 /// What the last freshness check saw, so the next one can be cheap.
@@ -312,58 +417,93 @@ const SLOW_CHECK_PAUSE: Duration = Duration::from_secs(30);
 /// The state of a working tree as one cheap look gives it.
 #[derive(Debug, Default, PartialEq)]
 struct Tree {
-    head: String,
-    /// Inside git: changed and untracked files with their modification times.
-    dirty: Vec<(String, u64)>,
+    /// Inside git: the commit of the repository, and of each submodule.
+    heads: Vec<String>,
+    /// Inside git: changed and untracked files, as they lie on the disk.
+    dirty: Vec<(String, Mark)>,
+    /// What the last run went by and git does not report ([`argus_index::Scan::unreported`]).
+    unreported: Marked,
     /// Outside git (a folder that holds several repositories, a plain
-    /// folder): one number over the path, size and modification time of every
-    /// file the index would read. No file is opened for it.
+    /// folder), and where git cannot tell: one number over the path and the
+    /// mark of every file the index would read. No file is opened for it.
     stamp: u64,
 }
 
 impl Tree {
-    fn read(root: &Path, opts: &IndexOptions) -> Tree {
-        let head = argus_index::git::head_commit(root).unwrap_or_default();
-        if head.is_empty() {
+    /// `last` is what was seen before this look.
+    fn read(root: &Path, opts: &IndexOptions, last: &Tree) -> Tree {
+        let unreported = marks_of(last.unreported.iter().map(|(_, path)| path.clone()));
+        let has_commit = |state: &State| state.heads.first().is_some_and(|head| !head.is_empty());
+        // Git says nothing at all when it comes to a folder that it cannot open.
+        let Some(state) = git::look(root).ok().filter(has_commit) else {
             return Tree {
-                head,
+                heads: git::head_commit(root).into_iter().collect(),
                 dirty: Vec::new(),
+                unreported,
                 stamp: stamp(root, opts),
             };
+        };
+        let marked = |path: String| {
+            let mark = Mark::of(&root.join(&path));
+            (path, mark)
+        };
+        Tree {
+            heads: state.heads,
+            dirty: state.changed.into_iter().map(marked).collect(),
+            unreported,
+            stamp: 0,
         }
-        let mut dirty: Vec<(String, u64)> = argus_index::git::changed_files(root)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| (p.clone(), modified(&root.join(&p))))
-            .collect();
-        dirty.sort();
-        Tree { head, dirty, stamp: 0 }
+    }
+}
+
+/// Files as they lie on the disk.
+type Marked = Vec<(Mark, PathBuf)>;
+
+fn marks_of(paths: impl IntoIterator<Item = PathBuf>) -> Marked {
+    paths.into_iter().map(|path| (Mark::of(&path), path)).collect()
+}
+
+/// What the disk says about a file that is not opened, all zero for one that is not
+/// there. Its size and the time of the last write do not tell it from every other one:
+/// `cp -p` and an unpacked archive keep an old time. When it was put in its place is
+/// written by the system alone.
+#[derive(Debug, Default, PartialEq, Eq, Hash)]
+struct Mark {
+    bytes: u64,
+    /// In nanoseconds, as the next one.
+    written: u128,
+    placed: i128,
+}
+
+impl Mark {
+    fn of(path: &Path) -> Mark {
+        let Ok(m) = std::fs::metadata(path) else {
+            return Mark::default();
+        };
+        let written = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        Mark {
+            bytes: m.len(),
+            written: written.map_or(0, |d| d.as_nanos()),
+            #[cfg(unix)]
+            placed: {
+                use std::os::unix::fs::MetadataExt;
+                i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec())
+            },
+            #[cfg(not(unix))]
+            placed: 0,
+        }
     }
 }
 
 fn stamp(root: &Path, opts: &IndexOptions) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut files: Vec<(String, u64, u64)> = argus_index::scan(root, opts.service_depth)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|f| {
-            let (size, at) = std::fs::metadata(&f.abs_path)
-                .map(|m| {
-                    let at = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(0);
-                    (m.len(), at)
-                })
-                .unwrap_or((0, 0));
-            (f.rel_path, size, at)
-        })
-        .collect();
-    files.sort();
+    let files = argus_index::scan(root, opts.service_depth).unwrap_or_default();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    files.hash(&mut h);
+    // They are sorted.
+    for f in files {
+        Mark::of(&f.abs_path).hash(&mut h);
+        f.rel_path.hash(&mut h);
+    }
     // Never 0: that is "not read yet".
     h.finish() | 1
 }
@@ -375,9 +515,10 @@ impl Freshness {
     /// a file that changes while the index runs, after it was read, is then
     /// different from what was seen here, and the next check indexes it.
     /// Taken after the run, such a file would count as indexed.
+    /// What git does not report is followed from the next run on.
     pub fn of(root: &Path, opts: &IndexOptions) -> Freshness {
         let started = Instant::now();
-        let seen = Tree::read(root, opts);
+        let seen = Tree::read(root, opts, &Tree::default());
         Freshness {
             cost: started.elapsed(),
             checked: Some(Instant::now()),
@@ -412,8 +553,9 @@ impl Freshness {
 /// the [`Freshness`] to start checking from. A file that changed while the
 /// index ran is indexed by the next check.
 pub fn index_repo_fresh(store: &dyn GraphStore, root: &Path, opts: &IndexOptions) -> Result<(IndexReport, Freshness)> {
-    let fresh = Freshness::of(root, opts);
-    let report = index_repo(store, root, opts)?;
+    let mut fresh = Freshness::of(root, opts);
+    let (report, unreported) = index_telling(store, root, opts, &|_| {})?;
+    fresh.seen.unreported = unreported;
     Ok((report, fresh))
 }
 
@@ -445,10 +587,6 @@ pub fn is_current(store: &dyn GraphStore, root: &Path) -> Result<bool> {
     Ok(held == known.len())
 }
 
-fn modified(path: &Path) -> u64 {
-    std::fs::metadata(path).map_or(0, |m| written(&m))
-}
-
 /// When a file was written, in milliseconds.
 fn written(m: &Metadata) -> u64 {
     let at = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
@@ -470,8 +608,9 @@ fn placed(m: &Metadata) -> u64 {
 
 /// Re-index when the working tree changed since the last check. Inside git
 /// the check is `HEAD` plus the modified and untracked files with their
-/// modification times; outside git (a folder of several repositories) it is
-/// the size and modification time of every file. Either way an unchanged
+/// sizes and times, those of submodules too, and the same of the files that the last run
+/// went by and git does not report; outside git (a folder of several
+/// repositories) it is the size and the times of every file. Either way an unchanged
 /// tree costs no hashing and no index run. The interval is counted from the
 /// end of a check, so calls that queued behind one do not each repeat it.
 /// Returns the report when an index run happened.
@@ -498,17 +637,17 @@ pub fn refresh_if_stale_with(
         return Ok(None);
     }
     let started = Instant::now();
-    let seen = Tree::read(root, opts);
+    let seen = Tree::read(root, opts, &state.seen);
     state.cost = started.elapsed();
     let first = state.checked.is_none();
     if seen == state.seen && !first {
         state.checked = Some(Instant::now());
         return Ok(None);
     }
-    let result = index_repo_with(store, root, opts, writing);
+    let result = index_telling(store, root, opts, writing);
     state.checked = Some(Instant::now());
-    let report = result?;
-    state.seen = seen;
+    let (report, unreported) = result?;
+    state.seen = Tree { unreported, ..seen };
     Ok(Some(report))
 }
 
@@ -535,5 +674,23 @@ mod tests {
             ..fresh
         };
         assert!(quick.due(interval) && quick.due_unhurried(interval));
+    }
+
+    #[test]
+    fn a_small_edit_asks_for_little_room_and_a_new_graph_for_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.py");
+        std::fs::write(&path, "x".repeat(MB as usize)).unwrap();
+        let file = ScannedFile {
+            rel_path: "a.py".into(),
+            abs_path: path,
+            service: String::new(),
+            lang: argus_core::lang::PYTHON,
+        };
+        let asked = |files: &[ScannedFile], removed, is_new| room_for(files, removed, is_new) / MB;
+        assert_eq!(asked(std::slice::from_ref(&file), 0, false), 8);
+        assert_eq!(asked(&[file], 0, true), 32);
+        assert_eq!(asked(&[], 100, false), 12);
+        assert_eq!(asked(&[], 9_000, false), 52);
     }
 }

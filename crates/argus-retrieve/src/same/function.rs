@@ -1,7 +1,7 @@
 //! One function as the comparison keeps it: numbers in place of words.
 
 use super::left_out::{self, Why};
-use argus_core::{content_hash, fact, kind, lang, NodeLabel, NodeRec, ParsedFile, SymbolRec};
+use argus_core::{content_hash, fact, kind, lang, store, FactSite, NodeLabel, NodeRec, ParsedFile, SymbolRec};
 use argus_index::wording::{Reach, Word, Wording};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -88,7 +88,7 @@ fn set(elements: impl Iterator<Item = u32>) -> Box<[u32]> {
 /// Languages that call each other's functions.
 fn family(lang: &'static str) -> &'static str {
     match lang {
-        lang::JAVASCRIPT => lang::TYPESCRIPT,
+        script if lang::is_script(script) => lang::TYPESCRIPT,
         lang::CUDA => lang::CPP,
         other => other,
     }
@@ -113,7 +113,11 @@ pub(super) fn read_file(path: &str, src: &[u8]) -> FileKept {
     let Ok(Some(parsed)) = argus_index::parse_file(path, "", src, &kept.hash) else {
         return kept;
     };
-    let functions: Vec<&SymbolRec> = parsed.symbols.iter().filter(|s| is_function(s)).collect();
+    // The component that a file is would be a function around all others.
+    let is_component = |f: &&FactSite| f.kind == fact::STORE && f.key == store::COMPONENT;
+    let component = parsed.facts.iter().find(is_component).map(|f| &f.symbol_id);
+    let is_compared = |s: &&SymbolRec| is_function(s) && component != Some(&s.id);
+    let functions: Vec<&SymbolRec> = parsed.symbols.iter().filter(is_compared).collect();
     let of_place = left_out::place(path, src);
     kept.says_copy = left_out::says_copy(&left_out::head_comment(src));
     let read = argus_index::wording::wording(path, src, &functions);
@@ -285,7 +289,7 @@ fn words_of(text: &str) -> impl Iterator<Item = &str> {
         .filter(|w| w.len() > 3)
 }
 
-pub(super) fn node_of(s: &SymbolRec) -> NodeRec {
+pub(crate) fn node_of(s: &SymbolRec) -> NodeRec {
     NodeRec {
         id: s.id.clone(),
         label: NodeLabel::Symbol,

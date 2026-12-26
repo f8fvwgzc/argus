@@ -3,6 +3,8 @@
 
 (type_spec name: (type_identifier) @name type: (struct_type)) @definition.class
 (type_spec name: (type_identifier) @name type: (interface_type)) @definition.interface
+; `type Order = model.Order` is a second name, `type Order model.Order` a type of its own.
+(type_alias name: (type_identifier) @name) @definition.type
 
 ; `Must[int](v)` with one type argument reads as a conversion to a generic type.
 (type_conversion_expression type: (generic_type type: (type_identifier) @name)) @reference.call

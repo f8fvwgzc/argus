@@ -544,7 +544,7 @@ impl<'a> Finder<'a> {
                 return around
                     .first()
                     .copied()
-                    .or_else(|| self.code.class_or_module(path, line))
+                    .or_else(|| self.code.holder(path, line))
                     .map(|s| (s, How::Around));
             }
             // Go names a closure of an inlined function after both functions.
@@ -629,7 +629,14 @@ impl<'a> Finder<'a> {
                 return Some(*symbol);
             }
         }
-        self.code.class_or_module(path, line)
+        // `export const list = withUser(async () => {`: the constant begins on this line too.
+        for constant in self.code.constants_at(path, line) {
+            let s = self.code.symbol(constant);
+            if frame.column.and_then(|at| self.holds_column(path, s, line, at)) == Some(true) {
+                return Some(constant);
+            }
+        }
+        self.code.holder(path, line)
     }
 
     /// Whether a column of the first or last line of a symbol is inside its text.
@@ -1129,7 +1136,8 @@ struct Sums {
 fn add_up(profile: &Profile, found: &[Found], mut finder: Finder) -> Mapped {
     let names: Vec<String> = profile.frames.iter().map(library::name).collect();
     let code = &finder.code;
-    let is_module = |s: u32| !is_callable(code.symbol(s));
+    let is_constant = |s: u32| code.symbol(s).kind == argus_core::kind::CONSTANT;
+    let is_module = |s: u32| !is_callable(code.symbol(s)) && !is_constant(s);
     let mut sums: BTreeMap<u32, Sums> = BTreeMap::new();
     let mut above: Vec<Above> = Vec::with_capacity(profile.nodes.len());
     // The calls that lead to the current node, and how often each symbol is among them.

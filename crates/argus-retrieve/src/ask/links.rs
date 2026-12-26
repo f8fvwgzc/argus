@@ -4,12 +4,20 @@
 //! keeps an answer from sounding complete when it is not.
 
 use super::forms::Access;
-use super::source::{code_of, doc_strings, has_word, in_a_name, late_table, lines_of_tables, lines_with, word_at, Hit};
-use super::{candidate, count_of, Asking, Row};
-use crate::names::display_name;
+use super::source::{
+    code_of, doc_strings, has_word, in_a_name, is_handed_out, late_table, lines_of_tables, lines_with, word_at, Hit,
+};
+use super::{candidate, count_of, holds_members, Asking, Row};
+use crate::file_now::FileNow;
+use crate::later::Later;
 pub(super) use crate::names::family;
+use crate::names::{display_name, local_name};
+use crate::traverse::with_members;
 use anyhow::Result;
-use argus_core::{kind, lang, method, unresolved_id, CallSite, Direction, EdgeType, ImportSite, NodeLabel, NodeRec};
+use argus_core::{
+    at_top, bound, fact, kind, lang, method, unresolved_id, CallSite, Direction, EdgeRec, EdgeType, FactSite,
+    ImportSite, NodeLabel, NodeRec,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Call sites read for the names of one question.
@@ -60,9 +68,14 @@ pub(super) fn is_code(path: &str) -> bool {
 /// Languages for which uses other than calls are read: a function passed on, a
 /// type in a signature, requests, tables, queues.
 pub(super) fn reads_all_uses(path: &str) -> bool {
+    argus_index::lang_of(path).is_some_and(|l| l == lang::PYTHON || lang::is_script(l))
+}
+
+/// Languages for which of those uses only the types in signatures and fields are read.
+fn reads_signatures(path: &str) -> bool {
     matches!(
         argus_index::lang_of(path),
-        Some(lang::PYTHON | lang::TYPESCRIPT | lang::JAVASCRIPT)
+        Some(lang::CSHARP | lang::GO | lang::JAVA | lang::KOTLIN | lang::RUST)
     )
 }
 
@@ -150,9 +163,14 @@ impl Asking<'_> {
                 _ => left.push(s),
             }
         }
-        let outside = self.imported_names(&left)?;
+        let outside = self.not_of_here(&left)?;
+        let linked = self.linked_under_another_name(&left)?;
         for s in left {
             if outside.contains(s.id.as_str()) {
+                *self.not_of_here.entry((s.file_path.clone(), s.line)).or_default() += 1;
+                continue;
+            }
+            if linked.contains(&written(s)) {
                 continue;
             }
             let why = if is_common(&s.file_path, &s.name) && !s.receiver.is_empty() {
@@ -194,10 +212,14 @@ impl Asking<'_> {
         else {
             return Ok(None);
         };
-        let Ok(text) = std::fs::read_to_string(root.join(&x.file_path)) else {
+        let Some(file) = FileNow::read(self.store, root, &x.file_path)? else {
             return Ok(None);
         };
-        let from = usize::try_from(x.start_line).unwrap_or(1).saturating_sub(1);
+        let Some(now) = file.place_of(self.store, x)? else {
+            return Ok(None);
+        };
+        let text = file.text();
+        let from = usize::try_from(now.start_line).unwrap_or(1).saturating_sub(1);
         let lines: Vec<&str> = text.lines().skip(from).take(60).collect();
         let Some(by) = registering(&lines) else {
             return Ok(None);
@@ -213,7 +235,20 @@ impl Asking<'_> {
     /// uses it is known, or may be. When nothing is, the sentence that comes
     /// back belongs in the headline.
     pub(super) fn note_outside_callers(&mut self, x: &NodeRec, found: bool) -> Result<String> {
-        if let Some(by) = self.registered_by(x)? {
+        let fixture = self.store.facts_of(std::slice::from_ref(&x.id), fact::FIXTURE)?.pop();
+        if let Some(fixture) = fixture {
+            // The graph has the tests that ask for it.
+            if fixture.detail == fact::AUTOUSE {
+                let (name, reach) = (display_name(x), reach_of_fixture(x));
+                self.note(format!(
+                    "`{name}` runs for every test in `{reach}`, also for those that do not ask for it \
+                     (`autouse=True`). They are not listed here."
+                ));
+                if !found {
+                    return Ok(format!(" pytest runs it for every test in `{reach}` by itself."));
+                }
+            }
+        } else if let Some(by) = self.registered_by(x)? {
             self.note(format!(
                 "`{}` is registered by `{by}`. What calls it through that (a command line, a framework, a test that \
                  runs it by its name) is not in the graph.",
@@ -269,21 +304,155 @@ impl Asking<'_> {
         Ok(said.map(|i| i.module).collect())
     }
 
-    /// The call sites whose name, or whose object, comes from outside.
-    fn imported_names<'s>(&self, sites: &[&'s CallSite]) -> Result<HashSet<&'s str>> {
+    /// The call sites that can mean nothing of the repository: their name, or their object,
+    /// comes from outside, is of the language, or is a function that the language hands over.
+    fn not_of_here<'s>(&self, sites: &[&'s CallSite]) -> Result<HashSet<&'s str>> {
         let names = self.names_from_outside(&sites.iter().map(|s| s.file_path.as_str()).collect())?;
+        let of_javascript = self.of_javascript(sites)?;
+        let handed_over = self.handed_over(sites)?;
         Ok(sites
             .iter()
             .filter(|s| {
-                let object = if s.receiver.is_empty() {
-                    s.name.as_str()
-                } else {
-                    s.receiver.split(['.', '(', '[']).next().unwrap_or("")
-                };
-                names.contains(&(s.file_path.clone(), object.to_string()))
+                let object = (s.file_path.clone(), first_name(s).to_string());
+                let is_of_rust = object.1 == "std" && s.receiver.contains("::");
+                is_of_rust
+                    || names.contains(&object)
+                    || of_javascript.contains(&object)
+                    || s.receiver.is_empty() && handed_over.contains(&(s.caller_id.clone(), s.line))
             })
             .map(|s| s.id.as_str())
             .collect())
+    }
+
+    /// The objects of JavaScript itself among the first names of `sites`, with their files:
+    /// `Promise` of `Promise.resolve()`. A file that imports or has something of the name means that.
+    fn of_javascript(&self, sites: &[&CallSite]) -> Result<HashSet<(String, String)>> {
+        let mut found: HashSet<(String, String)> = sites
+            .iter()
+            .filter(|s| argus_index::lang_of(&s.file_path).is_some_and(lang::is_script))
+            .map(|s| (s.file_path.clone(), first_name(s).to_string()))
+            .filter(|(_, name)| argus_resolve::is_of_javascript(name))
+            .collect();
+        if found.is_empty() {
+            return Ok(found);
+        }
+        let (paths, names): (BTreeSet<String>, BTreeSet<String>) = found.iter().cloned().unzip();
+        for i in self.store.imports_of(&Vec::from_iter(paths))? {
+            let local = local_name_of(&i);
+            found.remove(&(i.file_path, local));
+        }
+        for n in self.store.symbols_named(&Vec::from_iter(names), MAX_NAMESAKES)? {
+            found.remove(&(n.file_path, n.name));
+        }
+        Ok(found)
+    }
+
+    /// The callers and lines where a call by the bare name runs `resolve` or `reject` of a
+    /// Promise, or a value that the markup of a component gives.
+    fn handed_over(&self, sites: &[&CallSite]) -> Result<HashSet<(String, i64)>> {
+        let callers: BTreeSet<&String> = sites
+            .iter()
+            .filter(|s| s.receiver.is_empty())
+            .map(|s| &s.caller_id)
+            .collect();
+        let names: HashSet<&str> = sites.iter().map(|s| s.name.as_str()).collect();
+        let facts = self
+            .store
+            .facts_of(&callers.into_iter().cloned().collect::<Vec<_>>(), fact::BOUND)?;
+        let is_given = |f: &FactSite| [bound::IN_MARKUP, bound::OF_PROMISE].contains(&f.target.as_str());
+        Ok(facts
+            .into_iter()
+            .filter(|f| is_given(f) && names.contains(f.key.as_str()))
+            .map(|f| (f.symbol_id, f.line))
+            .collect())
+    }
+
+    /// The names that these files import: (file, name there) -> what it is called where it comes
+    /// from, "" when the import does not say it.
+    fn imported_as(&self, paths: BTreeSet<&str>) -> Result<HashMap<(String, String), String>> {
+        let paths: Vec<String> = paths.into_iter().map(str::to_string).collect();
+        let mut found = HashMap::new();
+        for i in self.store.imports_of(&paths)? {
+            let local = local_name_of(&i);
+            let is_said = !matches!(i.name.as_str(), "*" | "default") && i.name != local;
+            found.insert((i.file_path, local), if is_said { i.name } else { String::new() });
+        }
+        Ok(found)
+    }
+
+    /// The calls among `sites` that have a link, to something of another name: `Card` after
+    /// `import { BaseCard as Card }`, or of a file that hands `BaseCard` on as `Card`.
+    fn linked_under_another_name<'s>(&self, sites: &[&'s CallSite]) -> Result<HashSet<Written<'s>>> {
+        let imported = self.imported_as(sites.iter().map(|s| s.file_path.as_str()).collect())?;
+        let origin = |s: &CallSite| imported.get(&(s.file_path.clone(), first_name(s).to_string()));
+        // (caller, line) -> the calls there
+        let mut at: HashMap<(&str, i64), Vec<&'s CallSite>> = HashMap::new();
+        for s in sites.iter().copied().filter(|s| origin(s).is_some()) {
+            at.entry((&s.caller_id, s.line)).or_default().push(s);
+        }
+        let callers: BTreeSet<&str> = at.keys().map(|(caller, _)| *caller).collect();
+        let callers: Vec<String> = callers.into_iter().map(str::to_string).collect();
+        let mut edges = self.store.edges(&callers, &[EdgeType::Calls], Direction::Out)?;
+        edges.retain(|e| e.method == method::STATIC && at.contains_key(&(e.from.as_str(), e.start_line)));
+        let targets = self.nodes(edges.iter().map(|e| e.to.clone()))?;
+        // The other calls on these lines, which explain a link by their own name.
+        let names: BTreeSet<String> = targets.values().map(|n| n.name.clone()).collect();
+        let calls = self
+            .store
+            .calls_named(&names.into_iter().collect::<Vec<_>>(), MAX_SITES)?;
+        let by_name: HashSet<(&str, i64, &str)> = calls
+            .iter()
+            .map(|s| (s.caller_id.as_str(), s.line, s.name.as_str()))
+            .collect();
+        let mut found = HashSet::new();
+        for e in &edges {
+            let place = (e.from.as_str(), e.start_line);
+            let Some(target) = targets.get(&e.to) else { continue };
+            if by_name.contains(&(place.0, place.1, target.name.as_str())) {
+                continue;
+            }
+            for s in at.get(&place).into_iter().flatten() {
+                let is_it = |said: &String| said.is_empty() || !s.receiver.is_empty() || *said == target.name;
+                if origin(s).is_some_and(is_it) {
+                    // One link stands for all calls that are written like it.
+                    found.insert(written(s));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The same for the lines `hits` with a name: `<Card />` has a link to `BaseCard`, which
+    /// does not stand there.
+    fn links_under_another_name(&self, name: &str, hits: &[Hit]) -> Result<Vec<EdgeRec>> {
+        let imported = self.imported_as(hits.iter().map(|h| h.path.as_str()).collect())?;
+        let origin = |path: &str| imported.get(&(path.to_string(), name.to_string()));
+        let mut lines: BTreeMap<&str, BTreeMap<i64, &str>> = BTreeMap::new();
+        for h in hits.iter().filter(|h| !h.import && origin(&h.path).is_some()) {
+            lines.entry(&h.path).or_default().insert(h.line, &h.text);
+        }
+        let mut around = Vec::new();
+        for (path, lines) in &lines {
+            let mut symbols = self.store.symbols_of_file(path)?;
+            symbols.retain(|s| {
+                lines
+                    .range(s.start_line..=s.end_line.max(s.start_line))
+                    .next()
+                    .is_some()
+            });
+            around.extend(symbols.into_iter().map(|s| s.id));
+        }
+        let text = |e: &EdgeRec| lines.get(e.evidence_file.as_str())?.get(&e.start_line).copied();
+        let mut edges = self.store.edges(&around, &USES, Direction::Out)?;
+        edges.retain(|e| e.method == method::STATIC && text(e).is_some());
+        let targets = self.nodes(edges.iter().map(|e| e.to.clone()))?;
+        edges.retain(|e| {
+            let said = origin(&e.evidence_file).map_or("", String::as_str);
+            let target = targets.get(&e.to).map_or("", |n| n.name.as_str());
+            let is_there = text(e).is_some_and(|line| has_word(line, target));
+            target != name && !is_there && (said.is_empty() || said == target)
+        });
+        Ok(edges)
     }
 
     /// One row per loose call.
@@ -313,57 +482,100 @@ impl Asking<'_> {
     }
 
     /// Lines of the source that name `x` and are explained by nothing the graph
-    /// has: not inside something that is linked to a thing of that name (or is
-    /// listed in `shown` as a call that may be one), not its definition, not an
-    /// import, not a comment. `None` when the text was not read.
-    pub(super) fn unlinked_lines(&mut self, x: &NodeRec, shown: &[Loose]) -> Result<Option<Unlinked>> {
+    /// has: not inside something that is linked to a thing of that name, not its
+    /// definition, not an import, not a comment. An answer that tells of the calls
+    /// of this name without a known target gives those it lists in `shown`; without
+    /// it they are lines like the others. `None` when the text was not read.
+    pub(super) fn unlinked_lines(&mut self, x: &NodeRec, shown: Option<&[Loose]>) -> Result<Option<Unlinked>> {
         let Some(root) = self.opts.root.clone() else {
             self.note("The text of the files was not searched for uses that the graph has no link for.");
             return Ok(None);
         };
-        let own = family(&x.file_path);
-        let files: Vec<String> = self
-            .files
-            .iter()
-            .filter(|f| is_code(f) && family(f) == own)
-            .cloned()
-            .collect();
-        let read = lines_with(&root, &files, &x.name, self.until);
+        let read = lines_with(&root, &self.code_like(x), &x.name, self.until);
         if !read.complete {
             self.stopped = true;
         }
-        let hits = read.hits;
+        self.not_linked(x, read.hits, shown).map(Some)
+    }
+
+    /// The files with code in the language of `x`, or in one that shares its code.
+    pub(super) fn code_like(&self, x: &NodeRec) -> Vec<String> {
+        let own = family(&x.file_path);
+        let files = self.files.iter().filter(|f| is_code(f) && family(f) == own);
+        files.cloned().collect()
+    }
+
+    /// Those of `hits`, the lines with the name of `x`, that nothing the graph has explains:
+    /// see [`Asking::unlinked_lines`].
+    pub(super) fn not_linked(&self, x: &NodeRec, hits: Vec<Hit>, shown: Option<&[Loose]>) -> Result<Unlinked> {
         if hits.len() > MAX_LINES {
-            return Ok(Some(Unlinked {
+            return Ok(Unlinked {
                 too_many: hits.len(),
                 ..Unlinked::default()
-            }));
+            });
         }
         // Everything that is linked to any thing of this name, or to the
         // placeholder that stands for an unknown one.
         let namesakes = self.store.symbols_named(std::slice::from_ref(&x.name), MAX_NAMESAKES)?;
         let mut ids: Vec<String> = namesakes.iter().map(|n| n.id.clone()).collect();
-        ids.push(unresolved_id(&x.name));
-        let mut users: HashSet<String> = HashSet::new();
+        ids.extend(shown.map(|_| unresolved_id(&x.name)));
+        let (mut links, mut of_others) = (Linked::default(), Linked::default());
         for e in self.store.edges(&ids, &USES, Direction::In)? {
-            users.insert(e.from);
+            if e.to != x.id {
+                of_others.add(e.from.clone(), e.evidence_file.clone(), e.start_line);
+            }
+            links.add(e.from, e.evidence_file, e.start_line);
         }
-        users.extend(shown.iter().map(|l| l.from.id.clone()));
+        let mut elsewhere = false;
+        self.through_members(x, &mut links)?;
+        let is_used = !links.users.is_empty();
+        for e in self.links_under_another_name(&x.name, &hits)? {
+            of_others.add(e.from.clone(), e.evidence_file.clone(), e.start_line);
+            links.add(e.from, e.evidence_file, e.start_line);
+        }
+        for l in shown.unwrap_or_default() {
+            links.add(l.from.id.clone(), l.path.clone(), l.line);
+        }
+        let later = Later::read(self.store)?;
         let foreign = self.names_from_outside(&hits.iter().map(|h| h.path.as_str()).collect())?;
 
-        let mut rows = Vec::new();
+        let routes = self.routes_to(&namesakes)?;
+        let makes_route = |h: &Hit| {
+            (routes.iter()).any(|r| r.evidence_file == h.path && (r.start_line..=r.end_line).contains(&h.line))
+        };
+        let (mut rows, mut known_as) = (Vec::new(), Vec::new());
         let mut at = 0;
         while at < hits.len() {
             let path = hits[at].path.clone();
             let end = at + hits[at..].iter().take_while(|h| h.path == path).count();
-            let symbols = self.store.symbols_of_file(&path)?;
-            let mut defined: HashSet<&str> = HashSet::new();
+            let symbols = later.with(self.store.symbols_of_file(&path)?);
+            let mut defined: HashSet<(&str, i64)> = HashSet::new();
             let mut imported: Option<&Hit> = None;
-            let mut used = false;
+            // A known user in this file is what the name was brought in for, also under a second
+            // name: `from .edges import Versions as EdgeVersions`.
+            let mut used = symbols.iter().any(|s| links.users.contains(&s.id));
             let mut found: Vec<Row> = Vec::new();
-            let other = foreign.contains(&(path.clone(), x.name.clone()));
+            // In a question about `x`, which says of other names what they are.
+            let others = match shown.is_some() && path == x.file_path {
+                true => self.other_names(x, &symbols)?,
+                false => Vec::new(),
+            };
+            let is_foreign = |name: &str| foreign.contains(&(path.clone(), name.to_string()));
+            let other = is_foreign(&x.name);
+            let is_script = argus_index::lang_of(&path).is_some_and(lang::is_script);
             for h in &hits[at..end] {
-                if other && (h.import || stands_bare(&h.text, &x.name)) {
+                let of_std = |first: &str| first == "std" || is_foreign(first);
+                if is_in_a_sentence(&h.text, &x.name) {
+                    continue;
+                }
+                let others_here = self.not_of_here.get(&(h.path.clone(), h.line)).copied().unwrap_or(0);
+                if others_here > 0 && others_here >= times_in(&h.text, &x.name)
+                    || is_script && names_what_a_promise_gives(&h.text, &x.name)
+                    || h.import && is_name_for_another(&h.text, &x.name)
+                    || other && (h.import || stands_bare(&h.text, &x.name))
+                    || path.ends_with(".rs") && is_behind(&h.text, &x.name, of_std)
+                {
+                    elsewhere = true;
                     continue;
                 }
                 let around = |s: &&NodeRec| s.start_line <= h.line && h.line <= s.end_line;
@@ -376,15 +588,29 @@ impl Asking<'_> {
                     .iter()
                     .filter(around)
                     .filter(|s| s.name == x.name && s.kind != kind::MODULE)
-                    .any(|s| defined.insert(s.id.as_str()));
-                if defines || inner.is_some_and(|s| s.id == x.id) {
+                    .find(|s| defined.insert((s.id.as_str(), s.start_line)));
+                if defines.is_some() || inner.is_some_and(|s| s.id == x.id) {
+                    elsewhere |= defines.is_some_and(|s| s.id != x.id);
                     continue;
                 }
-                if inner.is_some_and(|s| users.contains(&s.id)) {
+                let is_told = |links: &Linked| inner.is_some_and(|s| links.users.contains(&s.id)) || links.has(h);
+                let is_impl = path.ends_with(".rs") && opens_its_impl(&h.text, &x.name);
+                if is_told(&links) || makes_route(h) || is_impl {
+                    elsewhere |= is_told(&of_others);
                     used = true;
                     continue;
                 }
-                if h.import {
+                // `export { Card };` and `export default Card;` in its own file hand it out. After
+                // `export { Card as Tile };` others know it as `Tile`, so that line is shown when
+                // the graph does not have the name.
+                let is_own = h.path == x.file_path;
+                if others.iter().any(|(_, line)| *line == h.line) {
+                    continue;
+                }
+                if is_own && !h.renamed && (h.import || is_handed_out(&h.text, &x.name)) {
+                    continue;
+                }
+                if h.import && !is_own {
                     imported = imported.or(Some(h));
                     continue;
                 }
@@ -401,8 +627,12 @@ impl Asking<'_> {
                 });
             }
             rows.extend(found);
-            // Imported and used nowhere that was read: passed on to others.
-            if let Some(h) = imported.filter(|_| !used) {
+            known_as.extend(others);
+            // Imported and used nowhere that was read: passed on to others. The links
+            // follow `export { Card } from "./Card"`, so its line says nothing more once
+            // there is one.
+            let hands_on = |h: &Hit| h.text.starts_with("export ") || h.text.starts_with("pub use ");
+            if let Some(h) = imported.filter(|h| !used && !(is_used && hands_on(h))) {
                 rows.push(Row {
                     text: cut(&h.text, &x.name),
                     path: h.path.clone(),
@@ -415,10 +645,57 @@ impl Asking<'_> {
             at = end;
         }
         rows.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
-        Ok(Some(Unlinked {
+        Ok(Unlinked {
             rows,
+            elsewhere,
+            known_as,
             ..Unlinked::default()
-        }))
+        })
+    }
+
+    /// The other names that the file of `x` gives it for the rest of the project, with their
+    /// lines: `export { Card as Tile };`, `export const Tile = Card;`. `there` is what is in it.
+    fn other_names(&self, x: &NodeRec, there: &[NodeRec]) -> Result<Vec<(String, i64)>> {
+        let module = there.iter().find(|n| n.kind == kind::MODULE);
+        let module: Vec<String> = module.map(|n| n.id.clone()).into_iter().collect();
+        let mut facts = self.store.facts_of(&module, fact::AT_TOP)?;
+        facts.retain(|f| {
+            [at_top::HANDED_OUT, at_top::ALSO].contains(&f.detail.as_str())
+                && f.target == local_name(x)
+                && ![f.target.as_str(), "default"].contains(&f.key.as_str())
+        });
+        Ok(facts.into_iter().map(|f| (f.key, f.line)).collect())
+    }
+
+    /// Adds the links to what is inside of a class: `Tracker::new()` names the class and
+    /// calls its method. A guess about a method says nothing of the other lines of its caller.
+    fn through_members(&self, x: &NodeRec, links: &mut Linked) -> Result<()> {
+        if !holds_members(x) {
+            return Ok(());
+        }
+        let inside = with_members(self.store, std::slice::from_ref(x))?.split_off(1);
+        let inside: Vec<String> = inside.into_iter().map(|n| n.id).collect();
+        let own: HashSet<&str> = inside.iter().map(String::as_str).collect();
+        for e in self.store.edges(&inside, &USES, Direction::In)? {
+            if e.method == method::STATIC && !own.contains(e.from.as_str()) {
+                links.users.insert(e.from);
+            }
+            links.lines.entry(e.evidence_file).or_default().insert(e.start_line);
+        }
+        Ok(())
+    }
+
+    /// The links of these things and of what is inside of them to the endpoints they
+    /// handle. `path("", OrderList.as_view())` makes one, so it is a line with a link.
+    fn routes_to(&self, things: &[NodeRec]) -> Result<Vec<EdgeRec>> {
+        let mut ids: Vec<String> = things.iter().map(|n| n.id.clone()).collect();
+        for class in things.iter().filter(|n| holds_members(n)) {
+            let inside = format!("{}.", class.qualified_name);
+            let near = self.store.symbols_of_file(&class.file_path)?;
+            let members = near.into_iter().filter(|n| n.qualified_name.starts_with(&inside));
+            ids.extend(members.map(|n| n.id));
+        }
+        self.store.edges(&ids, &[EdgeType::ExposesApi], Direction::Out)
     }
 
     /// Lines of SQL, or of text that looks like a table's name in quotes, that
@@ -460,10 +737,11 @@ impl Asking<'_> {
     /// One row per line, about the innermost thing around it.
     fn line_rows(&self, hits: Vec<Hit>, word: &str, via: &str) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
+        let later = Later::read(self.store)?;
         let mut symbols: (String, Vec<NodeRec>) = Default::default();
         for h in hits {
             if symbols.0 != h.path {
-                symbols = (h.path.clone(), self.store.symbols_of_file(&h.path)?);
+                symbols = (h.path.clone(), later.with(self.store.symbols_of_file(&h.path)?));
             }
             let inner = symbols
                 .1
@@ -547,14 +825,19 @@ impl Asking<'_> {
         }
         let mut found: BTreeMap<&str, Row> = BTreeMap::new();
         let mut late: Vec<(Access, Row)> = Vec::new();
-        for (path, mut inside) in by_file {
+        for (path, known) in by_file {
             if std::time::Instant::now() >= self.until {
                 self.stopped = true;
                 break;
             }
-            let Ok(text) = std::fs::read_to_string(root.join(path)) else {
+            let Some(file) = FileNow::read(self.store, &root, path)? else {
                 continue;
             };
+            let text = file.text();
+            let mut inside: Vec<&NodeRec> = Vec::new();
+            for n in known {
+                inside.extend(file.place_of(self.store, n)?);
+            }
             inside.sort_by(|a, b| (a.start_line, &a.id).cmp(&(b.start_line, &b.id)));
             let comment = argus_index::comment_token(path);
             let lines: Vec<&str> = text.lines().collect();
@@ -607,13 +890,21 @@ impl Asking<'_> {
 
     /// What the languages of `x` leave out, when they do.
     pub(super) fn language_note(&mut self, x: &NodeRec) {
-        if !x.file_path.is_empty() && is_code(&x.file_path) && !reads_all_uses(&x.file_path) {
-            self.note(format!(
-                "For {} the graph holds calls and inheritance only: a function that is passed on, or a type that is \
-                 named, shows up only among the lines that name it.",
-                argus_index::lang_of(&x.file_path).unwrap_or("this language")
-            ));
+        if x.file_path.is_empty() || !is_code(&x.file_path) || reads_all_uses(&x.file_path) {
+            return;
         }
+        let language = argus_index::lang_of(&x.file_path).unwrap_or("this language");
+        let (held, named) = match reads_signatures(&x.file_path) {
+            true => (
+                "calls, inheritance and the types of parameters, results and fields only",
+                "named in a body",
+            ),
+            false => ("calls and inheritance only", "named"),
+        };
+        self.note(format!(
+            "For {language} the graph holds {held}: a function that is passed on, or a type that is {named}, shows up \
+             only among the lines that name it."
+        ));
     }
 }
 
@@ -625,12 +916,37 @@ fn of_access(late: Vec<(Access, Row)>, access: Access) -> Vec<Row> {
         .collect()
 }
 
+/// What the links to a thing explain.
+#[derive(Default)]
+struct Linked {
+    /// All lines in what is linked to it.
+    users: HashSet<String>,
+    /// The lines of the links themselves, by file: one can stand outside of the first
+    /// definition of its user.
+    lines: HashMap<String, HashSet<i64>>,
+}
+
+impl Linked {
+    fn add(&mut self, user: String, path: String, line: i64) {
+        self.users.insert(user);
+        self.lines.entry(path).or_default().insert(line);
+    }
+
+    fn has(&self, h: &Hit) -> bool {
+        self.lines.get(&h.path).is_some_and(|lines| lines.contains(&h.line))
+    }
+}
+
 /// Lines that name a thing without a link to it.
 #[derive(Default)]
 pub(super) struct Unlinked {
     pub rows: Vec<Row>,
     /// More lines than can be told apart: their number, and no rows.
     pub too_many: usize,
+    /// Other lines have the name and mean something else that is called so, as far as is known.
+    pub elsewhere: bool,
+    /// The names that its own file gives it for others, with their lines.
+    pub known_as: Vec<(String, i64)>,
     /// For a table: queries that get the name of theirs when the program runs.
     pub late: Vec<(Access, Row)>,
 }
@@ -641,17 +957,12 @@ impl Unlinked {
         of_access(self.late.clone(), access)
     }
 
-    pub(super) fn count(&self) -> usize {
-        self.rows.len().max(self.too_many)
-    }
-
-    /// The note for a name that is a word of the project.
-    pub(super) fn note(&self, name: &str) -> Option<String> {
+    /// What a headline says of a name that is a word of the project: how many of its lines
+    /// have no link is not known.
+    pub(super) fn not_told_apart(&self) -> Option<String> {
         (self.too_many > 0).then(|| {
-            format!(
-                "The word `{name}` stands on {} of the source. A name this common cannot be followed by its text.",
-                count_of(self.too_many, "line", "lines")
-            )
+            let lines = count_of(self.too_many, "line", "lines");
+            format!(" Its name stands on {lines} of the source, too many to tell apart which of them have a link.")
         })
     }
 }
@@ -730,10 +1041,27 @@ fn cut(line: &str, word: &str) -> String {
     format!("{}{part}...", if from > 0 { "..." } else { "" })
 }
 
+/// The name that a call starts with: `store` of `store.open()` and of Rust's `store::open()`.
+fn first_name(s: &CallSite) -> &str {
+    match s.receiver.trim_start_matches("::") {
+        "" => &s.name,
+        receiver => receiver.split(['.', '(', '[', ':']).next().unwrap_or(""),
+    }
+}
+
+/// A call as its caller writes it: the caller, the object and the name.
+type Written<'s> = (&'s str, &'s str, &'s str);
+
+fn written(s: &CallSite) -> Written<'_> {
+    (&s.caller_id, &s.receiver, &s.name)
+}
+
 /// The name an import binds in its file.
 fn local_name_of(i: &ImportSite) -> String {
     if !i.alias.is_empty() {
-        i.alias.clone()
+        // Rust: `tests::fs` for a `use` in `mod tests`, `pub open` for one that hands it on.
+        let last = i.alias.rsplit([':', ' ']).next();
+        last.unwrap_or(&i.alias).to_string()
     } else if !i.name.is_empty() && i.name != "*" && i.name != "default" {
         i.name.clone()
     } else {
@@ -754,6 +1082,131 @@ fn stands_bare(line: &str, word: &str) -> bool {
     true
 }
 
+/// How often `word` stands in the line.
+fn times_in(line: &str, word: &str) -> usize {
+    let (mut times, mut rest) = (0, line);
+    while let Some(at) = word_at(rest, word) {
+        times += 1;
+        rest = &rest[at + word.len()..];
+    }
+    times
+}
+
+/// `it("should resolve a path", ...)`: `word` is plain English, and each time it stands in the
+/// line it is a word of a sentence in quotes.
+fn is_in_a_sentence(line: &str, word: &str) -> bool {
+    if !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let (mut from, mut is_there) = (0, false);
+    while let Some(at) = word_at(&line[from..], word).map(|at| from + at) {
+        let (before, after) = (&line[..at], &line[at + word.len()..]);
+        // `"from shop import settle"` and `"await settle(1)"` are code.
+        let last = before.split_whitespace().next_back().unwrap_or("");
+        let is_code = after.starts_with('(') || ["await", "from", "import", "new", "return"].contains(&last);
+        let is_behind_a_word = before.ends_with(' ')
+            && last.ends_with(|c: char| c.is_alphanumeric() || matches!(c, ',' | ':' | ';' | ')'));
+        let is_before_a_word = after
+            .strip_prefix(' ')
+            .is_some_and(|rest| rest.starts_with(char::is_alphabetic));
+        if is_code || !(is_behind_a_word || is_before_a_word) || !is_in_quotes(before) {
+            return false;
+        }
+        (from, is_there) = (at + word.len(), true);
+    }
+    is_there
+}
+
+/// True when the text behind `before` stands in quotes, and in no hole of them (`${...}`, `{...}`).
+fn is_in_quotes(before: &str) -> bool {
+    let mut open: Option<(char, usize)> = None;
+    let (mut last, mut is_escaped) = (' ', false);
+    for (at, c) in before.char_indices() {
+        match open {
+            _ if is_escaped => is_escaped = false,
+            Some(_) if c == '\\' => is_escaped = true,
+            Some((quote, _)) if c == quote => open = None,
+            // Not the one of `don't`.
+            None if matches!(c, '"' | '\'' | '`') && !(c == '\'' && last.is_alphanumeric()) => open = Some((c, at)),
+            _ => {}
+        }
+        last = c;
+    }
+    open.is_some_and(|(_, at)| before[at..].matches('{').count() <= before[at..].matches('}').count())
+}
+
+/// `return new Promise((resolve) => {`: `word` is what the language hands over there.
+fn names_what_a_promise_gives(line: &str, word: &str) -> bool {
+    line.contains("new Promise") && stands_bare(line, word)
+}
+
+/// True when every `word` in a line of an import is the name that another thing gets there:
+/// `Card` of `import { BaseCard as Card }`. What a file has as its default says no other name.
+fn is_name_for_another(line: &str, word: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = word_at(&line[from..], word).map(|at| from + at) {
+        let said = line[..at].trim_end().strip_suffix(" as").unwrap_or("").trim_end();
+        let other = said.rsplit([' ', ',', '{', '(', ':']).next().unwrap_or("");
+        if matches!(other, "" | "default" | "*") {
+            return false;
+        }
+        from = at + word.len();
+    }
+    true
+}
+
+/// True when every `word` in the line stands behind a path of Rust that starts with a name
+/// that `is_foreign`: `fs::write(path)`, `std::fs::write(path)`.
+fn is_behind(line: &str, word: &str, is_foreign: impl Fn(&str) -> bool) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(at) = word_at(&line[from..], word).map(|at| from + at) {
+        let mut start = at;
+        while let Some(before) = line[..start].strip_suffix("::") {
+            start = before.trim_end_matches(is_word).len();
+        }
+        let path = line[start..at].trim_start_matches("::");
+        if !path.split_once("::").is_some_and(|(first, _)| is_foreign(first)) {
+            return false;
+        }
+        from = at + word.len();
+    }
+    true
+}
+
+/// `impl Cart {` and `impl Label for Cart {` of Rust: the methods of `Cart` are written there,
+/// so that is no use of it, as `impl From<Cart> for Total {` is one.
+fn opens_its_impl(line: &str, name: &str) -> bool {
+    let line = line.strip_prefix("unsafe ").unwrap_or(line);
+    let Some(rest) = line.strip_prefix("impl") else {
+        return false;
+    };
+    let of = match rest.rsplit_once(" for ") {
+        Some((_, of)) => of,
+        None => behind_generics(rest),
+    };
+    let path = of.trim_start().split(['<', ' ', '{']).next().unwrap_or("");
+    path.rsplit("::").next() == Some(name)
+}
+
+/// ` Cart<T> {` of `<T: Fn(&str) -> bool> Cart<T> {`.
+fn behind_generics(rest: &str) -> &str {
+    let mut open = 0;
+    let mut before = ' ';
+    for (at, c) in rest.char_indices() {
+        match c {
+            '<' => open += 1,
+            '>' if before != '-' => open -= 1,
+            _ => {}
+        }
+        if open == 0 {
+            return rest[at..].trim_start_matches('>');
+        }
+        before = c;
+    }
+    ""
+}
+
 /// The folders and file names (without extension) of a path.
 fn segments(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').map(|p| p.split_once('.').map_or(p, |(stem, _)| stem))
@@ -762,7 +1215,8 @@ fn segments(path: &str) -> impl Iterator<Item = &str> {
 /// True when an import is surely of something that is not in the repository: a
 /// relative path never is, and a package that shares its first word with a
 /// folder or a file here may be it. A package of Go is told by the `modules` of
-/// the repository; without one, only the standard library is known.
+/// the repository; without one, only the standard library is known. Of Rust only
+/// that is known too, since the folder of a crate can have another name.
 fn is_outside(i: &ImportSite, here: &HashSet<&str>, modules: &[String]) -> bool {
     let m = i.module.as_str();
     if m.is_empty() || m.starts_with(['.', '/', '~', '#']) {
@@ -778,11 +1232,7 @@ fn is_outside(i: &ImportSite, here: &HashSet<&str>, modules: &[String]) -> bool 
             modules => !modules.iter().any(is_below),
         };
     }
-    let script = matches!(
-        argus_index::lang_of(&i.file_path),
-        Some(lang::TYPESCRIPT | lang::JAVASCRIPT)
-    );
-    if script {
+    if argus_index::lang_of(&i.file_path).is_some_and(lang::is_script) {
         // `@scope/pkg` and `@/x` may be a workspace package or an alias.
         let first = m
             .trim_start_matches('@')
@@ -798,7 +1248,11 @@ fn is_outside(i: &ImportSite, here: &HashSet<&str>, modules: &[String]) -> bool 
         !m.starts_with("@/") && !here.contains(name) && !here.contains(first)
     } else {
         let first = m.split(['.', ':', '/']).find(|p| !p.is_empty()).unwrap_or("");
-        argus_index::lang_of(&i.file_path) == Some(lang::PYTHON) && !here.contains(first)
+        match argus_index::lang_of(&i.file_path) {
+            Some(lang::PYTHON) => !here.contains(first),
+            Some(lang::RUST) => first == "std",
+            _ => false,
+        }
     }
 }
 
@@ -849,6 +1303,18 @@ const PLAIN_DECORATORS: [&str; 32] = [
     "wraps",
 ];
 
+/// The class, the file or the folder for whose tests a fixture is there.
+pub(super) fn reach_of_fixture(x: &NodeRec) -> String {
+    if let Some((class, _)) = display_name(x).rsplit_once('.') {
+        return class.to_string();
+    }
+    match x.file_path.strip_suffix("conftest.py") {
+        Some("") => "the whole repository".to_string(),
+        Some(folder) => folder.to_string(),
+        None => x.file_path.clone(),
+    }
+}
+
 /// The first decorator among the lines above a definition that may hand the
 /// thing to something else: `@app.command("run")`, `@on_event`, `@fixture`.
 fn registering(lines: &[&str]) -> Option<String> {
@@ -877,6 +1343,23 @@ pub(super) fn is_open(how: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_of_an_import_can_give_a_name_to_another_thing() {
+        for (line, wanted) in [
+            ("import { BaseCard as Card } from './BaseCard';", true),
+            ("    BaseCard as Card,", true),
+            ("from shop import base_card as Card", true),
+            ("use shop::BaseCard as Card;", true),
+            ("import { Card } from './Card';", false),
+            ("import { Card as Old } from './Card';", false),
+            ("import { default as Card } from './Card';", false),
+            ("import * as Card from './Card';", false),
+            ("import { BaseCard as Card } from './Card';", false),
+        ] {
+            assert_eq!(is_name_for_another(line, "Card"), wanted, "{line}");
+        }
+    }
 
     #[test]
     fn a_table_is_named_by_sql_or_by_what_is_about_tables() {
@@ -934,6 +1417,8 @@ mod tests {
             ("a.ts", "@acme/ui", false),
             ("a.ts", "@tanstack/react-query", true),
             ("a.rs", "serde", false),
+            ("a.rs", "std::fs", true),
+            ("a.rs", "crate::store", false),
         ] {
             assert_eq!(is_outside(&import(file, module), &here, &[]), outside, "{module}");
         }
@@ -960,6 +1445,90 @@ mod tests {
             ("tools/wait.ts", "queue", false),
         ] {
             assert_eq!(is_of_python(&import(file, module), &files), outside, "{file} {module}");
+        }
+    }
+
+    #[test]
+    fn a_name_behind_a_module_of_rusts_library_is_not_the_one_here() {
+        let behind = |line: &str| is_behind(line, "write", |first| first == "fs" || first == "std");
+        for line in [
+            "fs::write(path, text)?;",
+            "std::fs::write(&path, text)",
+            "::std::fs::write(a, b).and_then(|_| fs::write(c, d))",
+        ] {
+            assert!(behind(line), "{line}");
+        }
+        for line in [
+            "write(path, text)?;",
+            "store::write(path)",
+            "fs::write(path, write(text))",
+            "file.write(text)",
+            "<Tee as Sink>::write(text)",
+            "tools::fs::write(path)",
+        ] {
+            assert!(!behind(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_line_that_opens_the_methods_of_a_type_is_no_use_of_it() {
+        for line in [
+            "impl Cart {",
+            "impl Label for Cart {",
+            "unsafe impl Send for Cart {}",
+            "impl<T: Clone> Cart<T> {",
+            "impl<F: Fn(&str) -> Option<String>> Cart<F> {",
+            "impl<T> fmt::Display for shop::Cart<T> where T: for<'a> Read<'a> {",
+        ] {
+            assert!(opens_its_impl(line, "Cart"), "{line}");
+        }
+        for line in [
+            "impl From<Cart> for Total {",
+            "impl Cart for Total {",
+            "impl Total<Cart> {",
+            "impl<T: Cart> Total<T> {",
+            "impl Label for Vec<Cart> {",
+            "implement(Cart);",
+            "let cart = Cart::new();",
+            "impl",
+        ] {
+            assert!(!opens_its_impl(line, "Cart"), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_import_binds_the_last_name_of_its_alias() {
+        for (alias, local) in [
+            ("start", "start"),
+            ("pub start", "start"),
+            ("tests::start", "start"),
+            ("", "load"),
+        ] {
+            let import = ImportSite {
+                name: "load".into(),
+                alias: alias.into(),
+                ..ImportSite::default()
+            };
+            assert_eq!(local_name_of(&import), local, "{alias}");
+        }
+    }
+
+    #[test]
+    fn a_call_starts_with_the_name_in_front() {
+        for (receiver, first) in [
+            ("", "write"),
+            ("fs::", "fs"),
+            ("std::fs", "std"),
+            ("::std::fs", "std"),
+            ("store.files", "store"),
+            ("open(path)", "open"),
+        ] {
+            let site = CallSite {
+                name: "write".into(),
+                receiver: receiver.into(),
+                ..CallSite::default()
+            };
+            assert_eq!(first_name(&site), first, "{receiver}");
         }
     }
 

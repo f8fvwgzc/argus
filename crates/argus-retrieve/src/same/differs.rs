@@ -60,6 +60,7 @@ pub(super) fn all(root: &Path, pairs: &[Same]) -> Vec<Option<Differences>> {
 
 fn read_functions(root: &Path, path: &str, ids: &BTreeSet<&str>) -> Vec<(String, Wording)> {
     let src = std::fs::read(root.join(path)).unwrap_or_default();
+    let src = argus_index::withhold_source(path, &src);
     let parsed = argus_index::parse_file(path, "", &src, "").ok().flatten();
     let Some(parsed) = parsed else { return Vec::new() };
     let wanted: Vec<&SymbolRec> = parsed.symbols.iter().filter(|s| ids.contains(s.id.as_str())).collect();

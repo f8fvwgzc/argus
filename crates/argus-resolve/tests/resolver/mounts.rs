@@ -1,7 +1,7 @@
 //! Routes of a router that another symbol puts under a prefix.
 
 use crate::support::*;
-use argus_core::{endpoint_id, fact, EdgeType, NodeLabel, Resolved};
+use argus_core::{endpoint_id, fact, kind, EdgeType, FactSite, NodeLabel, Resolved};
 
 /// `symbol METHOD route`, and whether the edge is static, for every route.
 fn routes(res: &Resolved) -> Vec<(String, &str)> {
@@ -936,4 +936,258 @@ fn a_function_of_rust_that_nobody_asks_for_its_routes() {
     // Somebody calls it, from wherever.
     r.call(&main, "", "routes_before", line + 1);
     expect_routes(&r, &[("/api/new", "static"), ("/cars", "static"), ("/old", "static")]);
+}
+
+/// An application of Node in `web/app`, and `web/orders` beside it.
+fn express(extension: &str) -> (Repo, String, String) {
+    let mut r = Repo::new();
+    let [app, orders] = ["app", "orders"].map(|name| r.file(&format!("web/{name}.{extension}"), "web"));
+    (r, app, orders)
+}
+
+#[test]
+fn other_files_know_a_router_by_each_of_its_names() {
+    // `export { router as orders }; export default router;`
+    for (name, expected) in [
+        ("default", ("/orders/{}", "static")),
+        ("orders", ("/orders/{}", "static")),
+        ("items", ("/{}", "inferred")),
+    ] {
+        let (mut r, app, orders) = express("ts");
+        on_router(&mut r, &orders, "/:id", "router,default,orders", false);
+        r.import("web/app.ts", "./orders", name, "ordersRouter");
+        r.mount(&app, "/orders", "ordersRouter", 5);
+        expect_routes(&r, &[expected]);
+    }
+}
+
+#[test]
+fn a_file_that_is_loaded_whole_stands_for_what_it_exports() {
+    // `app.use("/orders", require("./orders"))`, and `module.exports = router` there.
+    let (mut r, app, orders) = express("js");
+    on_router(&mut r, &orders, "/:id", "router,default", false);
+    r.import("web/app.js", "./orders", "*", "1_orders");
+    r.mount(&app, "/orders", "1_orders", 5);
+    expect_routes(&r, &[("/orders/{}", "static")]);
+    // Another router of that file is not what it exports.
+    let setup = r.function("web/orders.js", "setup");
+    on_router(&mut r, &setup, "/staff", "staff", false);
+    expect_routes(&r, &[("/orders/{}", "static"), ("/staff", "inferred")]);
+}
+
+#[test]
+fn a_function_that_a_file_exports_is_called_through_the_file() {
+    // `require("./orders")(app)` and `module.exports = (app) => { app.get("/orders", list); }`
+    let (mut r, app, _) = express("js");
+    let exported = r.function("web/orders.js", "default");
+    r.fact(&exported, fact::DEFAULT_EXPORT, "default", "", 1, true);
+    on_router(&mut r, &exported, "/orders", "default(app)", false);
+    r.import("web/app.js", "./orders", "*", "1_orders");
+    expect_routes(&r, &[("/orders", "inferred")]);
+    r.fact(&app, fact::API_MOUNT, "/v1", fact::GIVEN, 5, true);
+    r.target("1_orders");
+    expect_routes(&r, &[("/v1/orders", "static")]);
+    // `app.use("/shop", require("./orders")(db))`: the function makes the router.
+    let (mut r, app, _) = express("js");
+    let exported = r.function("web/orders.js", "default");
+    r.fact(&exported, fact::DEFAULT_EXPORT, "default", "", 1, true);
+    on_router(&mut r, &exported, "/orders", "default()", false);
+    r.import("web/app.js", "./orders", "*", "1_orders");
+    r.mount(&app, "/shop", "1_orders()", 5);
+    expect_routes(&r, &[("/shop/orders", "static")]);
+}
+
+#[test]
+fn a_constant_that_holds_a_router_is_the_variable_of_its_file() {
+    let (mut r, app, orders) = express("ts");
+    r.def("web/orders.ts", "orders", kind::CONSTANT);
+    on_router(&mut r, &orders, "/:id", "orders,default", false);
+    r.import("web/app.ts", "./orders", "orders", "orders");
+    r.mount(&app, "/orders", "orders", 5);
+    expect_routes(&r, &[("/orders/{}", "static")]);
+}
+
+#[test]
+fn an_object_that_is_made_for_its_router_is_followed() {
+    // `new Orders().router`: a class can hold more than one.
+    let (mut r, app, _) = express("ts");
+    let class = r.class("web/orders.ts", "Orders");
+    r.symbol(&class).end_line = 60;
+    let make = r.method("web/orders.ts", "Orders", "makeRouter");
+    on_router(&mut r, &make, "/:id", "Orders().router", false);
+    r.import("web/app.ts", "./orders", "Orders", "Orders");
+    r.fact(&app, fact::API_MOUNT, "/orders", "", 5, false);
+    r.target("Orders()");
+    expect_routes(&r, &[("/orders/{}", "inferred")]);
+    // `new Orders().makeRouter()`: a function gives one.
+    let (mut r, app, _) = express("ts");
+    r.class("web/orders.ts", "Orders");
+    let make = r.method("web/orders.ts", "Orders", "makeRouter");
+    on_router(&mut r, &make, "/:id", "makeRouter()", false);
+    r.import("web/app.ts", "./orders", "Orders", "Orders");
+    r.mount(&app, "/orders", "Orders().makeRouter()", 5);
+    expect_routes(&r, &[("/orders/{}", "static")]);
+}
+
+/// A module of NestJS and what it says in its first line: the modules it imports, the
+/// controllers it has, and the paths that it gives to those of other modules.
+fn nest_module(r: &mut Repo, name: &str, imports: &[&str], controllers: &[&str], paths: &[(&str, &str)]) {
+    let file = format!("api/{name}.ts");
+    r.file(&file, "api");
+    let module = r.class(&file, name);
+    let line = r.symbol(&module).start_line;
+    for class in imports
+        .iter()
+        .chain(controllers)
+        .chain(paths.iter().map(|(_, class)| class))
+    {
+        r.import(&file, &format!("./{class}"), class, class);
+    }
+    for class in imports {
+        r.mount(&module, "", class, line);
+    }
+    for (path, class) in paths {
+        r.fact(&module, fact::API_MOUNT, path, fact::CONTROLLERS, line, true);
+        r.target(class);
+        r.fact(&module, fact::API_ROUTER, &format!("{name}()"), path, line, false);
+    }
+    r.fact(&module, fact::API_ROUTER, &format!("{name}()"), "", line, false);
+    for class in controllers {
+        r.mount(&module, "/", class, line);
+    }
+    r.fact(
+        &module,
+        fact::API_ROUTER,
+        &format!("{name}().controllers"),
+        "/",
+        line,
+        false,
+    );
+}
+
+/// `@Controller("orders") class Orders { @Get() list() {} }`
+fn nest_controller(r: &mut Repo, name: &str, route: &str) {
+    let file = format!("api/{name}.ts");
+    r.file(&file, "api");
+    let class = r.class(&file, name);
+    r.symbol(&class).end_line += 20;
+    let list = r.method(&file, name, "list");
+    let line = r.symbol(&list).start_line + 1;
+    // Which versions there are in a path is a setting, so none is sure.
+    r.fact(&list, fact::API_EXPOSE, route, "GET", line, !route.contains("//"));
+    r.fact(&list, fact::API_ROUTER, &format!("{name}()"), "", line, false);
+}
+
+/// `const app = await NestFactory.create(ShopModule); app.setGlobalPrefix("api");`
+fn nest_program(r: &mut Repo, file: &str, prefix: &str, module: &str) {
+    r.file(file, "api");
+    let start = r.function(file, "bootstrap");
+    let line = r.symbol(&start).start_line + 1;
+    r.import(file, &format!("./{module}"), module, module);
+    r.mount(&start, prefix, module, line);
+    r.fact(&start, fact::API_ROUTER, "bootstrap()", "", line, true);
+}
+
+/// `app.setGlobalPrefix("api", { exclude: ["health", { path: "admin/users", method: RequestMethod.GET }] })`
+#[test]
+fn a_route_that_an_application_leaves_out_does_not_get_its_prefix() {
+    let shop = |left_out: &str| {
+        let mut r = Repo::new();
+        nest_controller(&mut r, "Health", "/health");
+        nest_controller(&mut r, "Orders", "/orders");
+        nest_controller(&mut r, "Checks", "v1//health");
+        nest_controller(&mut r, "Users", "/users");
+        nest_module(&mut r, "AdminModule", &[], &["Users"], &[]);
+        let paths = [("admin", "AdminModule")];
+        let controllers = ["Health", "Orders", "Checks"];
+        nest_module(&mut r, "ShopModule", &["AdminModule"], &controllers, &paths);
+        nest_program(&mut r, "api/main.ts", "api", "ShopModule");
+        let of_program = |f: &&mut FactSite| f.kind == fact::API_MOUNT && f.file_path == "api/main.ts";
+        let mount = r.input.facts.iter_mut().find(of_program);
+        mount.expect("the mount of the program").detail = left_out.to_string();
+        r
+    };
+    let expected = [
+        ("/admin/users", "static"),
+        ("/api/orders", "static"),
+        ("/health", "static"),
+        ("/v1/health", "inferred"),
+    ];
+    expect_routes(&shop("except * /health GET /admin/users"), &expected);
+    // The path of the module is a part of the route, and so is its method.
+    let expected = [
+        ("/api/admin/users", "static"),
+        ("/api/health", "static"),
+        ("/api/orders", "static"),
+        ("/api/v1/health", "inferred"),
+    ];
+    expect_routes(&shop("except * /users POST /health"), &expected);
+}
+
+#[test]
+fn the_controllers_of_a_module_can_have_a_path_that_its_imports_do_not_have() {
+    let mut r = Repo::new();
+    nest_controller(&mut r, "Users", "/users");
+    nest_controller(&mut r, "Items", "/items");
+    nest_controller(&mut r, "Old", "/old");
+    nest_module(&mut r, "ItemsModule", &[], &["Items"], &[]);
+    nest_module(&mut r, "AdminModule", &["ItemsModule"], &["Users"], &[]);
+    let paths = [("admin", "AdminModule")];
+    nest_module(&mut r, "ShopModule", &["AdminModule"], &[], &paths);
+    // A controller that is in no module is not served.
+    let expected = [
+        ("/admin/users", "inferred"),
+        ("/items", "inferred"),
+        ("/old", "inferred"),
+    ];
+    expect_routes(&r, &expected);
+    nest_program(&mut r, "api/main.ts", "api", "ShopModule");
+    let expected = [
+        ("/api/admin/users", "static"),
+        ("/api/items", "static"),
+        ("/old", "inferred"),
+    ];
+    expect_routes(&r, &expected);
+}
+
+#[test]
+fn a_version_stands_in_front_of_the_path_that_a_module_gives_its_controllers() {
+    let mut r = Repo::new();
+    nest_controller(&mut r, "Users", "/v2//users");
+    nest_controller(&mut r, "Items", "/v1//items");
+    nest_module(&mut r, "ItemsModule", &[], &["Items"], &[]);
+    nest_module(&mut r, "AdminModule", &["ItemsModule"], &["Users"], &[]);
+    let paths = [("admin", "AdminModule")];
+    nest_module(&mut r, "ShopModule", &["AdminModule"], &[], &paths);
+    nest_program(&mut r, "api/main.ts", "api", "ShopModule");
+    let expected = [("/api/v1/items", "inferred"), ("/api/v2/admin/users", "inferred")];
+    expect_routes(&r, &expected);
+}
+
+#[test]
+fn a_module_that_two_programs_import_is_served_by_both() {
+    let mut r = Repo::new();
+    nest_controller(&mut r, "Health", "/health");
+    nest_module(&mut r, "CommonModule", &[], &["Health"], &[]);
+    nest_module(&mut r, "ShopModule", &["CommonModule"], &[], &[]);
+    nest_module(&mut r, "WorkerModule", &["CommonModule"], &[], &[]);
+    nest_program(&mut r, "api/main.ts", "api", "ShopModule");
+    nest_program(&mut r, "api/worker.ts", "", "WorkerModule");
+    expect_routes(&r, &[("/api/health", "static"), ("/health", "static")]);
+}
+
+#[test]
+fn modules_that_import_each_other_in_very_many_ways_are_followed_to_the_end() {
+    let mut r = Repo::new();
+    nest_controller(&mut r, "Health", "/health");
+    // Each imports all the ones behind it: from the first to the last there are more
+    // than a million ways, and all say the same.
+    let names: Vec<String> = (0..22).map(|n| format!("Module{n}")).collect();
+    for (n, name) in names.iter().enumerate() {
+        let behind: Vec<&str> = names[n + 1..].iter().map(String::as_str).collect();
+        let controllers: &[&str] = if behind.is_empty() { &["Health"] } else { &[] };
+        nest_module(&mut r, name, &behind, controllers, &[]);
+    }
+    nest_program(&mut r, "api/main.ts", "api", "Module0");
+    expect_routes(&r, &[("/api/health", "static")]);
 }

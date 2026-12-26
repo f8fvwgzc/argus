@@ -6,6 +6,8 @@
 //! names the thing is either explained by the graph or shown as not known.
 
 use super::forms::Access;
+use argus_core::lang;
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::Instant;
 
@@ -22,6 +24,8 @@ pub(crate) struct Hit {
     pub text: String,
     /// The line brings the word into the file and does not use it.
     pub import: bool,
+    /// The line gives the word out under a second name, by which other files know it.
+    pub renamed: bool,
     /// The line asks a table whose name is made when the program runs: how.
     pub late: Option<Access>,
 }
@@ -56,46 +60,66 @@ pub(crate) fn word_at(line: &str, word: &str) -> Option<usize> {
 /// Every line of `files` (paths under `root`) that holds `word` as a word of
 /// its own, outside comments and Python's doc strings.
 pub(crate) fn lines_with(root: &Path, files: &[String], word: &str, until: Instant) -> Read {
-    read_lines(root, files, word, false, until)
+    read_one(root, files, word, false, until)
 }
 
 /// [`lines_with`], and with them the lines that ask a table whose name is made
 /// when the program runs. `word` can be empty: then only those.
 pub(crate) fn lines_of_tables(root: &Path, files: &[String], word: &str, until: Instant) -> Read {
-    read_lines(root, files, word, true, until)
+    read_one(root, files, word, true, until)
 }
 
-fn read_lines(root: &Path, files: &[String], word: &str, tables: bool, until: Instant) -> Read {
-    if (word.is_empty() && !tables) || files.is_empty() {
-        return Read {
-            hits: Vec::new(),
-            complete: true,
-        };
+/// [`lines_with`] for several words. The files are read once, and all of them: what
+/// comes back does not depend on how fast that goes.
+pub(crate) fn lines_with_each(root: &Path, files: &[String], words: &[&str]) -> Vec<Read> {
+    read_lines(root, files, words, false, None)
+}
+
+fn read_one(root: &Path, files: &[String], word: &str, tables: bool, until: Instant) -> Read {
+    let mut read = read_lines(root, files, &[word], tables, Some(until));
+    read.pop().unwrap_or_default()
+}
+
+/// What `files` have of each of `words`.
+fn read_lines(root: &Path, files: &[String], words: &[&str], tables: bool, until: Option<Instant>) -> Vec<Read> {
+    let nothing = || Read {
+        hits: Vec::new(),
+        complete: true,
+    };
+    let mut all: Vec<Read> = words.iter().map(|_| nothing()).collect();
+    if (words.iter().all(|word| word.is_empty()) && !tables) || files.is_empty() {
+        return all;
     }
     let share = files.len().div_ceil(THREADS);
-    let parts: Vec<Read> = std::thread::scope(|scope| {
+    let parts: Vec<Vec<Read>> = std::thread::scope(|scope| {
         let running: Vec<_> = files
             .chunks(share)
-            .map(|part| scope.spawn(move || read_part(root, part, word, tables, until)))
+            .map(|part| scope.spawn(move || read_part(root, part, words, tables, until)))
             .collect();
         // A thread that fell over read nothing, and the answer says so.
-        running.into_iter().map(|t| t.join().unwrap_or_default()).collect()
+        let of_none = || words.iter().map(|_| Read::default()).collect();
+        running
+            .into_iter()
+            .map(|t| t.join().unwrap_or_else(|_| of_none()))
+            .collect()
     });
-    let mut hits: Vec<Hit> = Vec::new();
-    let mut complete = true;
-    for part in parts {
-        complete &= part.complete;
-        hits.extend(part.hits);
+    for (of_word, part) in parts.into_iter().flat_map(|part| part.into_iter().enumerate()) {
+        all[of_word].complete &= part.complete;
+        all[of_word].hits.extend(part.hits);
     }
-    hits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
-    Read { hits, complete }
+    for read in &mut all {
+        read.hits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    }
+    all
 }
 
-fn read_part(root: &Path, files: &[String], word: &str, tables: bool, until: Instant) -> Read {
-    let mut hits = Vec::new();
+fn read_part(root: &Path, files: &[String], words: &[&str], tables: bool, until: Option<Instant>) -> Vec<Read> {
+    let mut hits: Vec<Vec<Hit>> = words.iter().map(|_| Vec::new()).collect();
+    let mut complete = true;
     for path in files {
-        if Instant::now() >= until {
-            return Read { hits, complete: false };
+        if until.is_some_and(|until| Instant::now() >= until) {
+            complete = false;
+            break;
         }
         let full = root.join(path);
         // Gone since it was indexed, or not a file to read: nothing to find.
@@ -104,12 +128,13 @@ fn read_part(root: &Path, files: &[String], word: &str, tables: bool, until: Ins
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
-        let named = !word.is_empty() && text.contains(word);
+        let named: Vec<bool> = words.iter().map(|w| !w.is_empty() && text.contains(w)).collect();
         let late = tables && may_ask_a_table(&text);
-        if !named && !late {
+        if !named.contains(&true) && !late {
             continue;
         }
         let token = argus_index::comment_token(path);
+        let text = without_comments_of_markup(path, argus_index::withhold(path, &text));
         let lines: Vec<&str> = text.lines().collect();
         let docs = if path.ends_with(".py") {
             doc_strings(&lines)
@@ -120,20 +145,44 @@ fn read_part(root: &Path, files: &[String], word: &str, tables: bool, until: Ins
             if docs.get(i) == Some(&true) {
                 continue;
             }
-            let named = named && line.contains(word) && has_word(code_of(line, token), word);
             let late = late.then(|| late_table(code_of(line, token), &lines)).flatten();
-            if named || late.is_some() {
-                hits.push(Hit {
-                    path: path.clone(),
-                    line: i as i64 + 1,
-                    text: line.trim().to_string(),
-                    import: named && is_import(&lines, i, word),
-                    late,
-                });
+            for (at, word) in words.iter().enumerate() {
+                let named = named[at] && line.contains(word) && has_word(code_of(line, token), word);
+                if named || late.is_some() {
+                    let import = named && is_import(&lines, i, word, token);
+                    hits[at].push(Hit {
+                        path: path.clone(),
+                        line: i as i64 + 1,
+                        text: line.trim().to_string(),
+                        import,
+                        renamed: import && is_renamed(&lines, i, word, token),
+                        late,
+                    });
+                }
             }
         }
     }
-    Read { hits, complete: true }
+    hits.into_iter().map(|hits| Read { hits, complete }).collect()
+}
+
+/// The text of a component without `<!-- ... -->`, with as many lines as before.
+fn without_comments_of_markup<'t>(path: &str, text: Cow<'t, str>) -> Cow<'t, str> {
+    let has_markup = argus_index::lang_of(path).is_some_and(lang::is_component);
+    if !has_markup || !text.contains("<!--") {
+        return text;
+    }
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text.as_ref();
+    while let Some(start) = rest.find("<!--") {
+        let Some(end) = rest[start..].find("-->").map(|len| start + len + 3) else {
+            break;
+        };
+        kept.push_str(&rest[..start]);
+        kept.extend(rest[start..end].chars().filter(|c| *c == '\n'));
+        rest = &rest[end..];
+    }
+    kept.push_str(rest);
+    Cow::Owned(kept)
 }
 
 /// A line without its comment: empty when it is only a comment. `token` starts
@@ -329,9 +378,40 @@ fn is_constant(name: &str, lines: &[&str]) -> bool {
         })
 }
 
+/// Whether a line only says that `name` is what the file is about: `export default Card;`.
+pub(crate) fn is_handed_out(line: &str, name: &str) -> bool {
+    ["export default ", "module.exports = "]
+        .iter()
+        .filter_map(|start| line.strip_prefix(start))
+        .any(|what| what.trim_end_matches(';').trim_end() == name)
+}
+
+/// Whether line `at` gives `word`, a thing of the same file, out under a second name:
+/// `export { Base as Old };`, also with a line for each name, and `module.exports = { old: base };`.
+/// `default` is no name, and `export { Base as Old } from "./base"` is about another file.
+fn is_renamed(lines: &[&str], at: usize, word: &str, token: Option<&str>) -> bool {
+    let code = |line: usize| code_of(lines[line], token).trim();
+    let has_second_name = code(at).split([',', '{', '}']).any(|part| {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        match words.as_slice() {
+            [.., name, "as", second] => *name == word && *second != "default",
+            [second, name] => *name == word && second.ends_with(':'),
+            _ => false,
+        }
+    });
+    let opens = (0..=at).rev().take(200).find(|line| code(*line).contains('{'));
+    let ends = (at..lines.len()).take(200).find(|line| code(*line).contains('}'));
+    let gives_out = |line: usize| {
+        ["export ", "module.exports "]
+            .iter()
+            .any(|start| code(line).starts_with(start))
+    };
+    has_second_name && opens.is_some_and(gives_out) && ends.is_some_and(|line| !code(line).contains(" from "))
+}
+
 /// True when line `at` only brings `word` into the file: an import, or one name
-/// of an import that goes over several lines.
-fn is_import(lines: &[&str], at: usize, word: &str) -> bool {
+/// of an import that goes over several lines. `token` starts a comment, see [`code_of`].
+fn is_import(lines: &[&str], at: usize, word: &str, token: Option<&str>) -> bool {
     let opens = |text: &str| {
         let first = text.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
         matches!(first, "import" | "from" | "use" | "using" | "include")
@@ -339,13 +419,19 @@ fn is_import(lines: &[&str], at: usize, word: &str) -> bool {
             || text.starts_with("export {")
             || text.starts_with("export *")
             || text.starts_with("export type {")
+            || text.starts_with("module.exports = {")
     };
-    let text = lines[at].trim();
+    let text = code_of(lines[at], token).trim();
     if opens(text) {
         // `import(name)` and `from = name(...)` are code.
         return !text.contains(&format!("{word}("));
     }
-    if text.contains("= require(") && word_at(text, word) < text.find("= require(") {
+    // `const Page = lazy(() => import("./Page"));` loads it under this name.
+    let loads = ["= require(", "import(\"", "import('"]
+        .iter()
+        .find_map(|w| text.find(w));
+    let given_to = loads.and_then(|loads| text[..loads + 2].find(" = "));
+    if given_to.is_some_and(|end| has_word(&text[..end], word)) {
         return true;
     }
     // `    y,` or `    y as z,` between the brackets of an import above.
@@ -371,7 +457,7 @@ fn is_import(lines: &[&str], at: usize, word: &str) -> bool {
         .iter()
         .rev()
         .take(200)
-        .map(|l| l.trim())
+        .map(|l| code_of(l, token).trim())
         .find(|l| !l.is_empty() && !l.starts_with(['#', '/', '*']) && (opens(l) || !is_name(l)))
         .is_some_and(|l| opens(l) && (l.ends_with(['(', '{', ',']) || !l.contains([')', '}', ';'])))
 }
@@ -408,6 +494,7 @@ mod tests {
                 line: 2,
                 text: "render(render)".into(),
                 import: false,
+                renamed: false,
                 late: None
             }
         );
@@ -443,6 +530,14 @@ mod tests {
             doc_strings(&text),
             [true, true, true, false, false, false, false, true, false]
         );
+    }
+
+    #[test]
+    fn a_comment_in_markup_does_not_use_a_name() {
+        let text = "<Card/>\n<!-- <Card/>\n <Card/> --> <b>Card</b>\n<!-- Card\n";
+        let kept = without_comments_of_markup("a/Shop.vue", text.into());
+        assert_eq!(kept, "<Card/>\n\n <b>Card</b>\n<!-- Card\n");
+        assert_eq!(without_comments_of_markup("a/shop.tsx", text.into()), text);
     }
 
     #[test]
@@ -483,32 +578,68 @@ mod tests {
 
     #[test]
     fn an_import_is_told_from_a_use() {
+        let comment = |text: &str| Some(if text.contains('#') { "#" } else { "//" });
         for (text, at) in [
             ("from .views import render", 0),
             ("import { render } from \"./views\";", 0),
             ("pub use views::render;", 0),
             ("use crate::views::{page, render};", 0),
             ("const { render } = require(\"./views\");", 0),
+            ("const { render } = await import(\"./views\");", 0),
+            ("const render = lazy(() => import('./render'));", 0),
             ("from .views import (\n    page,\n    # the one\n    render,\n)", 3),
+            (
+                "from .views import (  # noqa: F401\n    page,  # an old name, gone in 2.0\n    render,\n)",
+                2,
+            ),
+            ("from .views import (\n    render,  # for the shop\n)", 1),
+            ("import {\n  page, // the whole one\n  render,\n} from \"./views\";", 2),
             ("import {\n  page,\n  render as paint,\n} from \"./views\";", 2),
             ("import React, {\n  render,\n} from \"./views\";", 1),
             ("use crate::{\n    page, render,\n};", 1),
             ("export {\n  render,\n};", 1),
+            ("module.exports = {\n  page,\n  render,\n};", 2),
         ] {
             let lines: Vec<&str> = text.lines().collect();
-            assert!(is_import(&lines, at, "render"), "{text}");
+            assert!(is_import(&lines, at, "render", comment(text)), "{text}");
         }
         for (text, at) in [
             ("render(x)", 0),
             ("app.use(render)", 0),
+            ("{ path: \"/\", lazy: () => import(\"./render\") },", 0),
+            ("render(() => import(\"./views\"));", 0),
             ("x = render", 0),
             ("useEffect(render)", 0),
             ("from . import page\nadd(\n    render,\n)", 2),
             ("import x from \"x\";\nrender", 1),
             ("const views = {\n  page,\n  render,\n};", 2),
+            ("page = [\n    render,  # import it\n]", 1),
         ] {
             let lines: Vec<&str> = text.lines().collect();
-            assert!(!is_import(&lines, at, "render"), "{text}");
+            assert!(!is_import(&lines, at, "render", comment(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_second_name_is_told_from_the_first_one() {
+        for (text, at, wanted) in [
+            ("export { render as paint };", 0, true),
+            ("export type { page, render as Paint };", 0, true),
+            ("module.exports = { page, paint: render };", 0, true),
+            ("export {\n  page,\n  render as paint, // the old name\n};", 2, true),
+            ("export { render };", 0, false),
+            ("export { render as default };", 0, false),
+            ("export { paint as render };", 0, false),
+            ("module.exports = { render: paint, page };", 0, false),
+            ("export { render as paint } from \"./views\";", 0, false),
+            ("export {\n  render as paint,\n} from \"./views\";", 1, false),
+            ("import { render as paint } from \"./views\";", 0, false),
+            ("import {\n  render as paint,\n} from \"./views\";", 1, false),
+            ("from .views import render as paint", 0, false),
+            ("export {\n  render as paint,", 1, false),
+        ] {
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(is_renamed(&lines, at, "render", Some("//")), wanted, "{text}");
         }
     }
 }

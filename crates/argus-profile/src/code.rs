@@ -102,6 +102,7 @@ struct FileSymbols {
     /// For each of them, the place in `callables` of the one it is written in.
     outer: Vec<Option<u32>>,
     types: Vec<u32>,
+    constants: Vec<u32>,
     module: Option<u32>,
 }
 
@@ -173,6 +174,8 @@ impl<'a> Code<'a> {
                 if !is_block(s) && !is_alias(s) {
                     code.types.entry(&s.name).or_default().push(i);
                 }
+            } else if s.kind == kind::CONSTANT {
+                file.constants.push(i);
             } else if s.kind == kind::MODULE {
                 // The module of the file itself has the shortest name of those in it.
                 let length = |m: u32| symbols[m as usize].qualified_name.len();
@@ -258,19 +261,24 @@ impl<'a> Code<'a> {
             .min_by_key(|i| self.symbol(*i).end_line - self.symbol(*i).start_line)
     }
 
-    /// What code outside of every function belongs to: the class whose text holds
-    /// the line, or the file.
-    pub fn class_or_module(&self, path: &str, line: i64) -> Option<u32> {
+    /// What code outside of every function belongs to: the class or the constant whose
+    /// text holds the line (`export const list = withUser(async () => { ... })`), or the
+    /// file.
+    pub fn holder(&self, path: &str, line: i64) -> Option<u32> {
         let file = self.files.get(path)?;
-        let classes = file
-            .types
-            .iter()
-            .copied()
-            .filter(|i| self.symbol(*i).kind == kind::CLASS);
-        classes
+        let is_class = |i: &&u32| self.symbol(**i).kind == kind::CLASS;
+        let holders = file.types.iter().filter(is_class).chain(&file.constants).copied();
+        holders
             .filter(|i| self.symbol(*i).start_line < line && line < self.symbol(*i).end_line)
             .min_by_key(|i| self.symbol(*i).end_line - self.symbol(*i).start_line)
             .or(file.module)
+    }
+
+    /// The constants that begin or end at a line.
+    pub fn constants_at(&self, path: &str, line: i64) -> Vec<u32> {
+        let constants = self.files.get(path).map_or(&[][..], |file| &file.constants);
+        let is_at = |i: &u32| [self.symbol(*i).start_line, self.symbol(*i).end_line].contains(&line);
+        constants.iter().copied().filter(is_at).collect()
     }
 
     /// The functions and methods of a file that have this name.

@@ -10,7 +10,7 @@ pub fn parse(path: &str, src: &str) -> ParsedFile {
 
 /// The facts of one kind as `symbol:line key = detail`, in the order of the lines, and
 /// behind it the path of what comes from another crate.
-fn facts(path: &str, src: &str, kind: &str) -> Vec<String> {
+pub fn facts(path: &str, src: &str, kind: &str) -> Vec<String> {
     let parsed = parse(path, src);
     let name = |id: &str| {
         let symbol = parsed.symbols.iter().find(|s| s.id == id).expect("a symbol");

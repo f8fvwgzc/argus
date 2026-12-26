@@ -174,7 +174,7 @@ impl Collector {
             }
             // `const x = require("./x")` and `const { a } = require("./x")` are
             // imports. Only what is taken apart further is a variable.
-            Some(v) if loads_module(v, src) => {
+            Some(v) if loads_module(text(name, src), v, src) => {
                 let mut c = name.walk();
                 for part in name.named_children(&mut c).filter(|_| !plain) {
                     let taken_apart = match part.kind() {
@@ -196,9 +196,10 @@ impl Collector {
             _ => {}
         }
         if plain {
+            // A node looks for its parent from the root, so it is asked last.
             let pieces = value
-                .filter(|_| is_const(declarator, src))
                 .and_then(|v| text_of(v, src))
+                .filter(|_| is_const(declarator, src))
                 .map(|t| t.pieces);
             self.bind(text(name, src), pieces);
         } else {
@@ -247,6 +248,14 @@ fn is_const(declarator: Node, src: &[u8]) -> bool {
 }
 
 impl<'p> Bindings<'p> {
+    /// These names have a symbol, so that using one is using that and not a variable.
+    /// The text that such a constant holds stays known.
+    pub(super) fn have_symbols<'n>(&mut self, names: impl Iterator<Item = &'n str>) {
+        for name in names {
+            self.names.remove(name);
+        }
+    }
+
     pub(super) fn holds(&self, name: &str) -> bool {
         let outside = || !self.definitions.contains(name) && self.around.is_some_and(|b| b.holds(name));
         self.names.contains(name) || outside()

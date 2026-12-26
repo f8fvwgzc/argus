@@ -7,8 +7,8 @@ use crate::near::{Near, Whose, MOST_TIED};
 use crate::schema::{is_aside, Apart};
 use crate::symbols::Index;
 use argus_core::schema::{compared, is_graph_name, last_part, Key, KeyKind, Schema, SchemaOp, SchemaSite, Table};
-use argus_core::{table_id, table_id_in, EdgeType, NodeLabel, NodeRec};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use argus_core::{table_id, table_id_in, EdgeRec, EdgeType, NodeLabel, NodeRec};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Schemas that hold what a product keeps for itself (PostgreSQL, MySQL, SQL
 /// Server, SQLite, Supabase): no table without a schema is meant by one of them.
@@ -68,6 +68,10 @@ pub(crate) struct Tables<'a> {
     /// Tables and the services that have them by nothing but their names
     /// ([`Apart`]).
     perhaps_of: HashSet<(usize, &'a str)>,
+    /// The services that are no more than a database of the others.
+    shared: HashSet<String>,
+    /// The other services whose code a file imports, by its path.
+    imported: HashMap<&'a str, BTreeSet<&'a str>>,
 }
 
 /// The table, or the tables, a name in some file stands for.
@@ -122,8 +126,14 @@ impl<'a> Meant<'a> {
 impl<'a> Tables<'a> {
     /// `shared`: the services that are no more than a database of the others
     /// ([`crate::shared`]). `apart`: the migrations whose classes are in another
-    /// service.
-    pub fn new(ix: &Index<'a>, schema: &'a Schema, shared: &HashSet<&str>, apart: &Apart<'a>) -> Tables<'a> {
+    /// service. `edges` are those between files, among others.
+    pub fn new<'e>(
+        ix: &Index<'a>,
+        schema: &'a Schema,
+        shared: &HashSet<&str>,
+        apart: &Apart<'a>,
+        edges: impl Iterator<Item = &'e EdgeRec>,
+    ) -> Tables<'a> {
         let mut found = Tables {
             tables: Vec::new(),
             databases: Vec::new(),
@@ -132,7 +142,17 @@ impl<'a> Tables<'a> {
             ids: HashSet::new(),
             schemas: HashSet::new(),
             perhaps_of: HashSet::new(),
+            shared: shared.iter().map(|service| service.to_string()).collect(),
+            imported: HashMap::new(),
         };
+        for edge in edges.filter(|e| e.edge_type == EdgeType::Imports && !schema.databases.is_empty()) {
+            let (Some(from), Some(to)) = (ix.file_by_id(&edge.from), ix.file_by_id(&edge.to)) else {
+                continue;
+            };
+            if from.service != to.service && !shared.contains(to.service.as_str()) {
+                found.imported.entry(&from.path).or_default().insert(&to.service);
+            }
+        }
         for database in &schema.databases {
             let database_id = database.id();
             let first = found.tables.len();
@@ -208,8 +228,11 @@ impl<'a> Tables<'a> {
     /// * Every database of the repository that has such a table is a candidate.
     /// * The only one in the service of the file is meant; without one in that
     ///   service, the only one of those that the services share
-    ///   ([`crate::shared`]). Without one there, that of another service, as a
-    ///   guess: the own service can have a database that nothing here describes.
+    ///   ([`crate::shared`]), when no other place of the repository has one.
+    ///   Otherwise that of another service, as a guess: the own service can have a
+    ///   database that nothing here describes. The service whose code the file
+    ///   imports comes first, when one alone of these has such a table: a test fills
+    ///   the database of what it calls.
     /// * Of several the nearest is meant, which is a guess: first those of the
     ///   same service, then those whose table is written in the folder that
     ///   shares the longest path with the file. So a database of another service
@@ -222,7 +245,13 @@ impl<'a> Tables<'a> {
     ///
     /// Sure is a choice that was none, of a table that is certain.
     pub fn meant<'n>(&'n self, name: &'n str, service: &str, path: &str) -> Meant<'n> {
-        match self.nearest(name, service, path) {
+        let nearest = self.nearest(name, service, path);
+        let is_open = |(_, is_sure, whose): &(_, bool, Whose)| !is_sure && *whose != Whose::Service(service);
+        let nearest = match &nearest {
+            Some(hit) if is_open(hit) => self.of_imported(name, path).or(nearest),
+            _ => nearest,
+        };
+        match nearest {
             Some((tables, is_sure, _)) if tables.len() <= MOST_TIED => Meant::Described { tables, is_sure },
             Some(_) => Meant::Named { name, is_sure: false },
             None => Meant::Named {
@@ -230,6 +259,18 @@ impl<'a> Tables<'a> {
                 is_sure: !self.unclear.contains(&compared(name)),
             },
         }
+    }
+
+    /// The nearest tables of the only service that has some, of those whose code the
+    /// file at `path` imports.
+    fn of_imported<'s>(&'s self, name: &str, path: &str) -> Option<(&'s [usize], bool, Whose<'s>)> {
+        let services = self.imported.get(path).filter(|all| all.len() <= MOST_TIED)?;
+        let of = |service: &&'s str| {
+            let (tables, _, whose) = self.nearest(name, service, path)?;
+            (whose == Whose::Service(service)).then_some((tables, false, whose))
+        };
+        let mut found = services.iter().filter_map(of);
+        found.next().filter(|_| found.next().is_none())
     }
 
     /// The nearest tables, whether the name says which one is meant, and whose
@@ -245,6 +286,8 @@ impl<'a> Tables<'a> {
         let hit = self.near.find(&wanted, service, path).or_else(in_no_written_schema)?;
         let is_sure = hit.is_only
             && hit.whose != Whose::Any
+            // Some database can have it in several schemas, and is not among these.
+            && !(hit.whose == Whose::Shared && self.unclear.contains(&wanted))
             && hit.things.iter().all(|t| {
                 let table = self.tables[*t].table;
                 let is_of_service = hit.whose != Whose::Service(service) || !self.perhaps_of.contains(&(*t, service));
@@ -275,6 +318,11 @@ impl<'a> Tables<'a> {
                 out.add_edge(edge(user, &id, edge_type, prov.unless_literal(*is_sure), ev));
             }
         }
+    }
+
+    /// Whether a service is no more than a database of the others.
+    pub fn is_shared(&self, service: &str) -> bool {
+        self.shared.contains(service)
     }
 
     /// Whether a node stands for a table of a database, and not for a name.

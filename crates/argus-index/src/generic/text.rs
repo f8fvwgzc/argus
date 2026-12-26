@@ -3,6 +3,9 @@
 //! is the same for every language; what differs is passed in.
 
 use super::grammars::CallSyntax;
+use crate::is_of_tests;
+use crate::prose::Doc;
+use crate::role::{begins_like_a_test, in_front_of_product};
 use std::cell::OnceCell;
 
 /// Receivers that stand for the object a method runs on: PHP's `static::`
@@ -308,6 +311,27 @@ pub(crate) fn receiver_before(src: &[u8], at: usize, syntax: CallSyntax, self_va
         lossy(&before[end..before.len()])
     } else {
         receiver_text(&run, None)
+    }
+}
+
+/// The path to a module of Rust in front of a name that starts at byte `at`, where the
+/// receiver without its signs would say less: `store::` of `store::open()` is no variable
+/// `store`, and `::shop_core::total` starts with a crate, whatever else is called so.
+/// `None` for `Store::open()` and `crate::store::open()`.
+pub(crate) fn module_before(src: &[u8], at: usize) -> Option<&str> {
+    // Name by name, so that the `id:` of `Order { id:store::next() }` is no part of it.
+    let mut start = at;
+    while let Some(before) = src.get(..start)?.strip_suffix(b"::") {
+        start = before.iter().rposition(|b| !is_ident(*b)).map_or(0, |i| i + 1);
+    }
+    let path = std::str::from_utf8(&src[start..at]).ok()?;
+    let names = path.strip_suffix("::")?;
+    let last = names.rsplit("::").next().unwrap_or(names);
+    let is_module = last.starts_with(|c: char| c.is_lowercase() || c == '_');
+    match names.trim_start_matches("::") == last {
+        _ if !is_module => None,
+        true => Some(path),
+        false => names.starts_with("::").then_some(names),
     }
 }
 
@@ -716,6 +740,15 @@ pub(crate) fn first_doc_line<'a>(lines: impl IntoIterator<Item = &'a str>) -> St
         .unwrap_or_default()
 }
 
+/// The doc line of a comment, and the words of its other lines.
+pub(crate) fn doc_of<'a>(lines: impl IntoIterator<Item = &'a str>) -> Doc {
+    let lines: Vec<&str> = lines.into_iter().collect();
+    Doc::new(
+        first_doc_line(lines.iter().copied()),
+        lines.iter().map(|l| comment_text(l)),
+    )
+}
+
 /// Block comments and docstrings that span lines: (opener, closer).
 const BLOCKS: [(&str, &str); 5] = [
     ("<#", "#>"),
@@ -753,23 +786,22 @@ impl<'a> SourceLines<'a> {
     /// The doc line of a block comment (or docstring) that ends on line `last`:
     /// its first line with text, without markers and without help keywords
     /// (PowerShell's `.SYNOPSIS`). `None` when that line ends no block.
-    fn block_doc(&self, last: usize) -> Option<String> {
+    fn block_doc(&self, last: usize) -> Option<Doc> {
         let line = self.text[last].trim();
         let block = BLOCKS
             .iter()
             .position(|(o, c)| line.ends_with(c) && !line[..line.len() - c.len()].contains(o))?;
         let (opener, closer) = BLOCKS[block];
         let open = self.last_before(last, &self.openers[block], |l| l.contains(opener))?;
-        let doc = self.text[open..=last]
-            .iter()
-            .map(|l| {
-                let t = l.trim();
-                let t = t.split_once(opener).map_or(t, |(_, rest)| rest);
-                let t = t.strip_suffix(closer).unwrap_or(t);
-                comment_text(t.trim_start_matches(['|', '*', '!']))
-            })
-            .find(|t| !t.is_empty() && !t.starts_with('.'))?;
-        Some(doc.trim_matches('"').trim().chars().take(200).collect())
+        let lines = self.text[open..=last].iter().map(|l| {
+            let t = l.trim();
+            let t = t.split_once(opener).map_or(t, |(_, rest)| rest);
+            let t = t.strip_suffix(closer).unwrap_or(t);
+            comment_text(t.trim_start_matches(['|', '*', '!']))
+        });
+        let said: Vec<String> = lines.filter(|t| !t.is_empty() && !t.starts_with('.')).collect();
+        let doc = said.first()?.trim_matches('"').trim().chars().take(200).collect();
+        Some(Doc::new(doc, &said))
     }
 
     /// The doc line of a definition that starts on line `index` (0-based): the
@@ -778,7 +810,7 @@ impl<'a> SourceLines<'a> {
     /// the same name (`total : Cart -> Int`) may sit between them. Elixir's
     /// `@doc "..."` counts, and so does a block comment or docstring over several
     /// lines (`<# .SYNOPSIS ... #>`, `{-| ... -}`, `""" ... """`).
-    pub fn leading_doc(&self, index: usize, comment: &str, name: &str) -> String {
+    pub fn leading_doc(&self, index: usize, comment: &str, name: &str) -> Doc {
         let mut block: Vec<&str> = Vec::new();
         let mut k = index.min(self.text.len());
         while k > 0 {
@@ -793,7 +825,7 @@ impl<'a> SourceLines<'a> {
             }
             if let Some(doc) = t.strip_prefix("@doc ") {
                 if block.is_empty() {
-                    return first_doc_line([doc.trim()]);
+                    return doc_of([doc.trim()]);
                 }
                 break;
             }
@@ -814,7 +846,7 @@ impl<'a> SourceLines<'a> {
             block.push(t);
         }
         block.reverse();
-        first_doc_line(block)
+        doc_of(block)
     }
 }
 
@@ -872,32 +904,31 @@ pub(crate) fn trim_trailing_comments(src: &[u8], lines: &Lines, name_start: usiz
     }
 }
 
-/// True for a test file: under a `tests/`, `test/`, `spec/`, `__tests__/` or
-/// SwiftPM `Tests/` directory, or named like `*_test.*`, `*_tests.*`, `*Test.*`,
-/// `*Tests.*`, `*_spec.*`, `test_*.*`, `*.spec.*` or `*.Tests.*`.
+/// True for a test file: in a folder for tests ([`is_of_tests`]), under a `test/`, `spec/`
+/// or SwiftPM `Tests/` directory, or named like `*_test.*`, `*_tests.*`, `*Test.*`,
+/// `*Tests.*`, `test_*.*` ([`begins_like_a_test`]), `*.spec.*` or `*.Tests.*`, in Ruby and
+/// Lua like `*_spec.*`, and in Rust `tests.rs`.
 pub(crate) fn is_test_path(path: &str) -> bool {
-    let rooted = format!("/{path}");
-    if ["/tests/", "/test/", "/spec/", "/__tests__/", "/Tests/"]
-        .iter()
-        .any(|d| rooted.contains(d))
-    {
+    let telling = in_front_of_product(path).unwrap_or(path);
+    let (folders, base) = telling.rsplit_once('/').unwrap_or(("", telling));
+    let mut each = folders.split('/');
+    if is_of_tests(each.clone()) || each.any(|f| matches!(f, "test" | "spec" | "Tests")) {
         return true;
     }
-    let base = path.rsplit('/').next().unwrap_or(path);
     let mut parts: Vec<&str> = base.split('.').collect();
-    if parts.len() > 1 {
-        parts.pop();
-    }
+    let extension = if parts.len() > 1 { parts.pop() } else { None };
     let stem = parts[0];
     // `Cart.spec.luau` (TestEZ, Jest-Lua) and `Cart.Tests.ps1` (Pester).
     let marked = parts[1..]
         .iter()
         .any(|p| matches!(*p, "spec" | "test" | "tests" | "Tests"));
-    marked
-        || stem.starts_with("test_")
-        || stem.ends_with("_test")
-        || stem.ends_with("_tests")
-        || stem.ends_with("Test")
-        || stem.ends_with("Tests")
-        || stem.ends_with("_spec")
+    let ends = ["_test", "_tests", "Test", "Tests"];
+    let in_its_language = match extension {
+        // `tool_spec.rs` describes a tool.
+        Some("rb" | "lua" | "luau") => stem.ends_with("_spec"),
+        // `#[cfg(test)] mod tests;`
+        Some("rs") => matches!(stem, "tests" | "testutil" | "testutils"),
+        _ => false,
+    };
+    marked || ends.iter().any(|end| stem.ends_with(end)) || in_its_language || begins_like_a_test(path, stem)
 }

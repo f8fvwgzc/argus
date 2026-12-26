@@ -1,14 +1,15 @@
 //! Doc comments: the comment above a definition, and the one that opens a file.
 
 use super::{children_of_kind, is_class_value, is_function_value, text, unwrap};
+use crate::prose::Doc;
 use tree_sitter::Node;
 
 /// Longest doc line kept on a symbol, in chars.
 const DOC_CHARS: usize = 200;
 
-/// The first line of a comment that says something: comment markers, JSDoc tags
-/// and tool directives are passed over.
-fn comment_line(raw: &str) -> String {
+/// The lines of a comment that say something, without its marks. JSDoc tags and
+/// what is meant for a tool are passed over.
+fn comment_lines(raw: &str) -> impl Iterator<Item = &str> {
     let body = match raw.strip_prefix("/*") {
         Some(block) => block.strip_suffix("*/").unwrap_or(block),
         None => raw.trim_start_matches('/'),
@@ -30,9 +31,13 @@ fn comment_line(raw: &str) -> String {
     };
     body.lines()
         .map(|line| line.trim().trim_start_matches('*').trim())
-        .find(|line| !line.is_empty() && !directive(line))
-        .map(|line| line.chars().take(DOC_CHARS).collect())
-        .unwrap_or_default()
+        .filter(move |line| !line.is_empty() && !directive(line))
+}
+
+/// The first of these lines, as it is shown.
+fn first_line<'a>(mut lines: impl Iterator<Item = &'a str>) -> String {
+    let first = lines.next().unwrap_or_default();
+    first.chars().take(DOC_CHARS).collect()
 }
 
 fn is_block_comment(comment: Node, src: &[u8]) -> bool {
@@ -41,7 +46,7 @@ fn is_block_comment(comment: Node, src: &[u8]) -> bool {
 
 /// Doc of a definition that starts at `first`: the JSDoc block or the run of
 /// `//` lines directly above it.
-pub(super) fn leading_doc(first: Node, src: &[u8]) -> String {
+pub(super) fn leading_doc(first: Node, src: &[u8]) -> Doc {
     let mut block: Vec<Node> = Vec::new();
     let mut below = first;
     let mut cur = first.prev_named_sibling();
@@ -64,24 +69,23 @@ pub(super) fn leading_doc(first: Node, src: &[u8]) -> String {
         below = comment;
         cur = comment.prev_named_sibling();
     }
-    block
-        .iter()
-        .rev()
-        .map(|c| comment_line(text(*c, src)))
-        .find(|line| !line.is_empty())
-        .unwrap_or_default()
+    let lines = || block.iter().rev().flat_map(|c| comment_lines(text(*c, src)));
+    Doc::new(first_line(lines()), lines())
 }
 
 /// Doc of the module: the comment that opens the file, unless it sits directly
 /// on top of the first definition and documents that instead.
 pub(super) fn module_doc(root: Node, src: &[u8]) -> String {
+    let mut c = root.walk();
+    let statements = root.named_children(&mut c);
+    opening_comment(statements.skip_while(|n| n.kind() == "hash_bang_line"), src)
+}
+
+/// The same for some of the statements of a file: a script that stands in markup.
+pub(super) fn opening_comment<'t>(statements: impl Iterator<Item = Node<'t>>, src: &[u8]) -> String {
     let mut block: Vec<Node> = Vec::new();
     let mut next = None;
-    let mut c = root.walk();
-    for child in root.named_children(&mut c) {
-        if child.kind() == "hash_bang_line" && block.is_empty() {
-            continue;
-        }
+    for child in statements {
         let joins = child.kind() == "comment"
             && block.last().is_none_or(|prev: &Node| {
                 !is_block_comment(*prev, src)
@@ -102,11 +106,7 @@ pub(super) fn module_doc(root: Node, src: &[u8]) -> String {
     if documents_next {
         return String::new();
     }
-    block
-        .iter()
-        .map(|c| comment_line(text(*c, src)))
-        .find(|line| !line.is_empty())
-        .unwrap_or_default()
+    first_line(block.iter().flat_map(|c| comment_lines(text(*c, src))))
 }
 
 /// True for a statement whose leading comment is the doc of a symbol:

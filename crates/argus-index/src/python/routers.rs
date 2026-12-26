@@ -819,7 +819,7 @@ impl Ctx<'_> {
     }
 
     /// A route decorator on the symbol `def_id`. `object` is what the decorator
-    /// was called on (`app`, `router`, `bp`).
+    /// was called on (`app`, `router`, `bp`). Tells whether it is one.
     pub(super) fn expose(
         &mut self,
         at: Node,
@@ -828,17 +828,17 @@ impl Ctx<'_> {
         route: Option<Node>,
         scope: &Scope,
         def_id: &str,
-    ) {
+    ) -> bool {
         let Some((route, literal)) = route.and_then(|n| self.key_of(n, scope.locals)) else {
-            return;
+            return false;
         };
         // `@mock.patch("pkg.mod.name")` has the same shape; a route starts with a slash.
         if !is_path(&route) {
-            return;
+            return false;
         }
         let router = router_at(object, self);
         if route.is_empty() && !router.as_ref().is_some_and(|r| self.routers.own.contains_key(r)) {
-            return;
+            return false;
         }
         let home = Home {
             prefix: (String::new(), true),
@@ -847,6 +847,7 @@ impl Ctx<'_> {
         };
         let scope = &Scope {
             owner_id: def_id,
+            user_id: def_id,
             ..*scope
         };
         let ways = ways_from(home, &self.routers);
@@ -878,5 +879,6 @@ impl Ctx<'_> {
                 }
             }
         }
+        true
     }
 }

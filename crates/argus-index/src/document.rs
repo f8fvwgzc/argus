@@ -13,7 +13,7 @@
 //! sites.
 
 use crate::stacks::schema_site;
-use crate::{cap_body, cypher, ddl, go, prisma, sites, unique_ids};
+use crate::{cap_body, cypher, ddl, go, is_of_tests, prisma, sites, unique_ids, withhold};
 use anyhow::Result;
 use argus_core::schema::{SchemaOp, SchemaSite, SchemaSource};
 use argus_core::{file_id, kind, symbol_id, FileRec, ParsedFile, SymbolRec};
@@ -43,7 +43,7 @@ const MAX_SECTIONS: usize = 300;
 /// The document type of an extension.
 pub fn lang_of_extension(ext: &str) -> Option<&'static str> {
     Some(match ext.to_ascii_lowercase().as_str() {
-        "html" | "htm" | "vue" | "svelte" => HTML,
+        "html" | "htm" => HTML,
         "css" | "scss" | "sass" | "less" => CSS,
         "md" | "markdown" | "mdx" => MARKDOWN,
         "sql" => SQL,
@@ -62,6 +62,12 @@ pub fn is_document(lang: &str) -> bool {
         lang,
         HTML | CSS | MARKDOWN | SQL | CYPHER | PRISMA | YAML | TOML | JSON | GO_MOD | GO_WORK
     )
+}
+
+/// Text for a reader or a browser. Nothing in the graph says that a file needs a page,
+/// so it does not matter by which of two paths one is known.
+pub(crate) fn is_page(lang: &str) -> bool {
+    matches!(lang, HTML | CSS | MARKDOWN)
 }
 
 /// Whether a file that [`lang_of_extension`] takes for Cypher is something else:
@@ -130,7 +136,11 @@ fn is_test(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let (folders, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
     let stem = file.split('.').next().unwrap_or(file);
-    folders.split('/').any(|f| FOLDERS.contains(&f)) || stem.starts_with("test_") || stem.ends_with("_test")
+    let mut each = folders.split('/');
+    is_of_tests(each.clone())
+        || each.any(|f| FOLDERS.contains(&f))
+        || stem.starts_with("test_")
+        || stem.ends_with("_test")
 }
 
 /// Whether a file of SQL or Cypher is the whole schema or one step of a chain,
@@ -440,7 +450,8 @@ fn script_sites(
     for script in scripts {
         let lines = (script.first as i64 + 1, script.last as i64 + 1);
         let owner = by_line.get(&lines.0).copied().unwrap_or(document);
-        for op in script.ops {
+        for mut op in script.ops {
+            ddl::for_each_line(&mut op, |line| *line += 1);
             let seq = out.len() as i64;
             out.push(schema_site(path, owner, lines, seq, source, true, op));
         }
@@ -655,8 +666,10 @@ fn keys(lines: &[&str], lang: &str) -> Vec<Section> {
     let mut sections = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         let name = match lang {
-            // [table] and [[array.of.tables]]
-            TOML if line.starts_with('[') => line.trim().trim_matches(['[', ']']).to_string(),
+            // [table] and [[array.of.tables]], but not `["a", "b"],` of a list over many lines.
+            TOML if line.starts_with('[') && !line.trim_end().ends_with(',') => {
+                line.trim().trim_matches(['[', ']']).to_string()
+            }
             TOML => continue,
             // Top-level keys only: no indentation.
             YAML if !line.starts_with([' ', '\t', '-', '#']) && line.contains(':') => {
@@ -690,9 +703,16 @@ fn keys(lines: &[&str], lang: &str) -> Vec<Section> {
 
 /// Outline one document file.
 pub fn parse_document(rel_path: &str, service: &str, src: &[u8], hash: &str, lang: &'static str) -> Result<ParsedFile> {
-    let text = decode(src);
+    let whole = decode(src);
+    let total = whole.lines().count().max(1) as i64;
+    // Of settings that are too many for an outline only the first lines are kept.
+    let read = match lang {
+        YAML | TOML | JSON => whole.floor_char_boundary(MAX_OUTLINED_BYTES),
+        _ => whole.len(),
+    };
+    // No value of a setting goes into the graph.
+    let text = withhold(rel_path, &whole[..read]);
     let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len().max(1) as i64;
     let module = rel_path
         .rsplit_once('.')
         .map(|(stem, _)| stem)
@@ -717,6 +737,7 @@ pub fn parse_document(rel_path: &str, service: &str, src: &[u8], hash: &str, lan
             kind: k.to_string(),
             signature,
             doc,
+            prose: String::new(),
             body,
             file_path: rel_path.to_string(),
             service: service.to_string(),
@@ -830,11 +851,22 @@ pub fn parse_document(rel_path: &str, service: &str, src: &[u8], hash: &str, lan
         out.imports = match src {
             // `go` reads them as bytes of UTF-8.
             [0xff, 0xfe, ..] | [0xfe, 0xff, ..] => go::unreadable(rel_path),
-            _ => go::module_sites(rel_path, &text),
+            _ => go::module_sites(rel_path, &whole),
         };
     }
+    let module = out.symbols[0].id.clone();
+    if file_name == "Cargo.toml" {
+        out.facts.extend(crate::cargo::needs(rel_path, &module, &whole));
+    }
     if file_name == "package.json" {
-        out.facts = crate::typescript::dependencies(rel_path, &out.symbols[0].id, &text);
+        out.facts = crate::typescript::dependencies(rel_path, &module, &whole);
+    }
+    if lang == JSON {
+        out.facts
+            .extend(crate::typescript::module_names(rel_path, &module, &whole));
+    }
+    if file_name == "pnpm-workspace.yaml" {
+        out.facts = crate::typescript::workspace_folders(rel_path, &module, &whole);
     }
     unique_ids(&mut out);
     Ok(out)
@@ -1025,6 +1057,7 @@ mod tests {
             "db/U1__a.sql",
             "db/undo/a.sql",
             "tests/fixtures/a.sql",
+            "e2e/a.sql",
             "db/test_a.sql",
         ] {
             assert!(sites(path, sql).is_empty(), "{path}");

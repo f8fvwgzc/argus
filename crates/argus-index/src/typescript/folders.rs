@@ -9,6 +9,7 @@
 use super::strings::{dotted, plain_string};
 use super::{arguments, children_of_kind, exports_target, is_function_value, lines, text, unwrap, Ctx, ExportsTarget};
 use crate::facts::{fact_about, fact_site};
+use crate::{is_of_tests, TEST_DIRS};
 use argus_core::{fact, folders, kind, project, FactSite};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
@@ -89,8 +90,10 @@ pub(super) fn way_of(path: &str) -> Option<&'static str> {
     };
     // A project in a folder `tests` is there for the tests. Below the project the
     // folder is a part of the path: `app/api/tests/route.ts`.
-    let is_for_tests = |(i, f): (usize, &&str)| *f == "__tests__" || (*f == "tests" && i < at);
-    (!folders.iter().enumerate().any(is_for_tests)).then_some(way)
+    let (above, below) = folders.split_at(at);
+    let is_for_tests =
+        is_of_tests(above.iter().copied()) || below.iter().any(|f| f.starts_with("__") && TEST_DIRS.contains(f));
+    (!is_for_tests).then_some(way)
 }
 
 /// The method that a file answers with what it exports under `name`.

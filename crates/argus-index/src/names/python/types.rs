@@ -1,9 +1,10 @@
 //! How Python writes types: annotations, also as text, and the calls that make an
 //! object. What `isinstance` finds out is left out.
 
-use super::super::types::{holds_others, is_iterator, is_later, Reader, Source, Type};
+use super::super::types::{holds_others, is_iterator, is_later, of_fixture, Event, Reader, Source, Type, CALLED};
 use super::super::{Bound, Scopes, This};
 use super::{children, has_token};
+use crate::python::fixtures;
 use tree_sitter::Node;
 
 pub(super) static READER: Reader = Reader { written, value };
@@ -66,7 +67,7 @@ const AROUND: &[&str] = &[
 #[derive(Debug, PartialEq)]
 enum Expr<'s> {
     Name(&'s str),
-    /// `list[Store]`
+    /// `list[Store]`. Without a name: `[Store]` in `Callable[[Store], None]`.
     Applied(&'s str, Vec<Expr<'s>>),
     /// `Store | None`
     Union(Vec<Expr<'s>>),
@@ -107,6 +108,15 @@ fn parse_one<'s>(text: &mut &'s str, depth: usize) -> Expr<'s> {
         *text = rest;
         return Expr::More;
     }
+    // `(Order | Line)`, which can go over several lines. `(Order, Line)` is no type.
+    if let Some(mut rest) = text.strip_prefix('(') {
+        let inside = parse(&mut rest, depth + 1);
+        let Some(rest) = rest.trim_start().strip_prefix(')') else {
+            return Expr::Other;
+        };
+        *text = rest.trim_start();
+        return inside;
+    }
     let end = text
         .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
         .unwrap_or(text.len());
@@ -125,10 +135,7 @@ fn parse_one<'s>(text: &mut &'s str, depth: usize) -> Expr<'s> {
         // Something that is not read (a call in `Annotated`): the rest of the
         // brackets says nothing about the first argument.
         skip_brackets(text);
-        return match name {
-            "" => Expr::Other,
-            name => Expr::Applied(name, inside),
-        };
+        return Expr::Applied(name, inside);
     }
     match name {
         "" => Expr::Other,
@@ -174,19 +181,80 @@ fn last(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
-/// Decorators that give back the function, or one that returns what it returns.
-const KEEPS_RESULT: [&str; 11] = [
+pub(super) fn first_name(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
+}
+
+/// Every name in a type as it is written, also inside of others and in quotes: `list`,
+/// `Order` and `Line` in `list[Order | "Line"]`. A text that is a value is none.
+pub(super) fn classes_in(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    whole(text, 0).classes(&mut found);
+    found
+}
+
+/// The one class that is meant when a type says no more than that: `Session` of
+/// `Annotated[Session, Depends(get_db)]` and of `Session | None`.
+pub(super) fn only_class(text: &str) -> Option<&str> {
+    let mut of = whole(text, 0);
+    loop {
+        let mut inside = match of {
+            Expr::Name(name) => return Some(name),
+            Expr::Applied(name, inside) if last(name) == "Annotated" => inside.into_iter().take(1).collect(),
+            Expr::Applied(name, inside) if last(name) == "Optional" => inside,
+            Expr::Union(parts) => parts,
+            _ => return None,
+        };
+        inside.retain(|part| *part != Expr::None);
+        if inside.len() != 1 {
+            return None;
+        }
+        of = inside.remove(0);
+    }
+}
+
+impl<'s> Expr<'s> {
+    fn classes(self, found: &mut Vec<&'s str>) {
+        let inside = match self {
+            Expr::Name(name) => {
+                found.push(name);
+                return;
+            }
+            Expr::Applied(name, mut inside) => {
+                found.extend(Some(name).filter(|name| !name.is_empty()));
+                match last(name) {
+                    "Literal" => inside.clear(),
+                    // What follows the type is said about it.
+                    "Annotated" => inside.truncate(1),
+                    _ => {}
+                }
+                inside
+            }
+            Expr::Union(parts) => parts,
+            Expr::None | Expr::More | Expr::Other => return,
+        };
+        for part in inside {
+            part.classes(found);
+        }
+    }
+}
+
+/// Decorators that give back the function, or one that returns what it returns. Nobody
+/// calls a fixture, and what it gives is noted for the tests that ask for it.
+const KEEPS_RESULT: [&str; 13] = [
     "abstractmethod",
     "asynccontextmanager",
     "cache",
     "classmethod",
     "contextmanager",
     "final",
+    "fixture",
     "lru_cache",
     "overload",
     "override",
     "staticmethod",
     "wraps",
+    "yield_fixture",
 ];
 
 /// Whether what a call of a function gives is what it is written to return. Any
@@ -245,6 +313,7 @@ fn of_expr<'s>(scopes: &mut Scopes<'s, '_>, expr: Expr<'s>, frames: usize) -> Ty
         Expr::Applied(name, mut inside) => {
             let called = last(name);
             match called {
+                "" => Type::Unknown,
                 "Optional" => of_expr(scopes, inside.remove(0), frames),
                 _ if AROUND.contains(&called) => of_expr(scopes, inside.remove(0), frames),
                 "Union" => one_of(scopes, inside, frames),
@@ -277,15 +346,22 @@ fn named<'s>(scopes: &mut Scopes<'s, '_>, name: &'s str, frames: usize) -> Type<
         Some((_, Bound::Class(node))) if root == name => Type::Own(node.id(), name),
         // `Db = Annotated[Session, ...]`, `T = TypeVar("T", bound=Store)`
         Some((scope, Bound::Given(given))) if root == name => match given.value.kind() {
-            "identifier" | "attribute" | "subscript" | "binary_operator" => scopes.written(given.value, scope + 1),
+            "identifier" | "attribute" | "subscript" | "binary_operator" => scopes.stands_for(given.value, scope + 1),
             "call" if last(given.from) == "TypeVar" => match keyword(given.value, "bound", scopes) {
-                Some(bound) => scopes.written(bound, scope + 1),
+                Some(bound) => scopes.stands_for(bound, scope + 1),
                 None => Type::Unknown,
             },
             _ => Type::Unknown,
         },
+        // The same for what is imported.
+        Some((0, Bound::Import(..))) if scopes.top.is_other_name(name) => match scopes.top.meant(name) {
+            name if is_plain(name) => Type::Unknown,
+            name => Type::Named(name.to_string()),
+        },
         None if ["Error", "Exception", "Warning"].iter().any(|end| name.ends_with(end)) => Type::Unknown,
-        Some((_, Bound::Class(_) | Bound::Import(..))) | None if !is_plain(name) => Type::Named(name.to_string()),
+        Some((_, Bound::Class(_) | Bound::Import(..))) | None if !is_plain(name) => {
+            Type::Named(scopes.marked(name, frames))
+        }
         _ => Type::Unknown,
     }
 }
@@ -384,10 +460,14 @@ fn called<'s, 't>(scopes: &mut Scopes<'s, 't>, call: Node<'t>, function: Node<'t
                 Some(class) => scopes.written(class, frames),
                 None => Type::Unknown,
             },
-            Some((_, Bound::Import(..))) => made(name.to_string()),
+            Some((_, Bound::Import(..))) => made(name, scopes, frames),
             // `cls()`
             Some((scope, bound)) if name == "cls" && bound.is_variable() => {
                 scopes.variable(scope, name, function.start_byte())
+            }
+            // `make_order(7)` with a fixture `make_order`, `scorer(text)` with an object
+            Some((scope, bound)) if bound.is_variable() => {
+                scopes.variable(scope, name, function.start_byte()).result(CALLED)
             }
             Some(_) => Type::Unknown,
             // What gives the same things, in a list or one by one.
@@ -419,24 +499,28 @@ fn called<'s, 't>(scopes: &mut Scopes<'s, 't>, call: Node<'t>, function: Node<'t
                     None => Type::Unknown,
                 };
             }
-            return made(format!("{written}.{method}"));
+            return made(&format!("{written}.{method}"), scopes, frames);
         }
     }
     let method = scopes.text(method);
+    if let Some(name) = fixtures::asked_for(call, method, scopes.src) {
+        return of_fixture(&name);
+    }
     object_of(scopes, object, frames).result(method)
 }
 
 /// What calling this name of another file gives.
-fn made<'s>(name: String) -> Type<'s> {
-    if is_class_name(&name) {
-        Type::Named(name)
+fn made<'s>(name: &str, scopes: &mut Scopes<'s, '_>, frames: usize) -> Type<'s> {
+    let written = scopes.marked(name, frames);
+    if is_class_name(name) {
+        Type::Named(written)
     } else {
-        Type::Returned(name)
+        Type::Returned(written)
     }
 }
 
 /// `shop.money` as it is written, and the name it starts with.
-fn dotted<'s>(node: Node, scopes: &Scopes<'s, '_>) -> Option<(&'s str, &'s str)> {
+pub(super) fn dotted<'s>(node: Node, scopes: &Scopes<'s, '_>) -> Option<(&'s str, &'s str)> {
     let mut root = node;
     while root.kind() == "attribute" {
         root = root.child_by_field_name("object")?;
@@ -493,13 +577,51 @@ pub(super) fn is_decorated(decorators: &[Node], by: &str, scopes: &Scopes) -> bo
     })
 }
 
-/// Notes what a function is written to return. A property is a field of its class.
+/// Notes what one `return` or `yield` gives.
+pub(super) fn given<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
+    if !scopes.types.is_giving() {
+        return;
+    }
+    let value = node.named_child(0);
+    let of = match value {
+        Some(value) => scopes.value(value, scopes.frames.len()),
+        None => Type::Nothing,
+    };
+    if node.kind() == "yield" {
+        // `yield from orders()` gives what that gives in its turn.
+        let of = match has_token(node, "from") {
+            true => Type::Each(Box::new(of)),
+            false => of,
+        };
+        scopes.types.yields(of);
+        return;
+    }
+    let itself = value.is_some_and(|value| is_first_parameter(value, scopes));
+    scopes.types.gives(of, !itself);
+}
+
+/// `self` in a method, where that is the object it is called on, and `cls()` for another one
+/// of its class.
+fn is_first_parameter(value: Node, scopes: &Scopes) -> bool {
+    let name = match value.kind() {
+        "call" => value
+            .child_by_field_name("function")
+            .filter(|f| scopes.text(*f) == "cls"),
+        _ => Some(value).filter(|value| scopes.text(*value) == "self"),
+    };
+    let known = name.and_then(|name| scopes.lookup(scopes.text(name), scopes.frames.len()));
+    known.is_some_and(|(_, bound)| bound.is_variable())
+}
+
+/// Notes what a function returns: the type that is written, or what its `return`s give when
+/// all of them give the same. A property is a field of its class.
 pub(super) fn returns<'t>(
     node: Node<'t>,
     decorators: &[Node<'t>],
     method_of: Option<This>,
     scopes: &mut Scopes<'_, 't>,
 ) {
+    let given = scopes.types.ends().unwrap_or_default();
     let Some(name) = node.child_by_field_name("name") else {
         return;
     };
@@ -511,32 +633,41 @@ pub(super) fn returns<'t>(
     let frames = scopes.frames.len();
     let line = node.start_position().row as i64 + 1;
     let written = node.child_by_field_name("return_type");
+    let (is_generator, is_async) = (given.is_generator, has_token(node, "async"));
+    let itself = written.map_or(!given.is_other, |w| scopes.text(w).contains("Self"));
     let mut of = match written {
         Some(written) => scopes.written(written, frames),
-        // `def __enter__(self): return self`
-        None if matches!(name, "__enter__" | "__aenter__") && gives_itself(node, scopes) => scopes.this_class(frames),
-        None => Type::Unknown,
+        None if given.types.is_empty() => Type::Unknown,
+        None => match (is_generator, is_async) {
+            (false, _) => Type::OneOf(given.types),
+            (true, false) => Type::In("Iterator", Box::new(Type::OneOf(given.types))),
+            (true, true) => Type::In("AsyncIterator", Box::new(Type::OneOf(given.types))),
+        },
     };
-    let is_async = has_token(node, "async");
     let gives_later = match &of {
         // An async generator is there at once.
         Type::In(around, _) => !is_iterator(around) || is_later(around),
         _ => true,
     };
-    if is_async && gives_later && written.is_some() {
+    if fixtures::is_one(decorators, scopes.src) {
+        // pytest waits for it, and takes the one value out of a generator.
+        of = match of {
+            Type::In(around, inner) if is_generator && is_iterator(around) => *inner,
+            of => of,
+        };
+    } else if is_async && gives_later && of != Type::Unknown {
         of = Type::In("Coroutine", Box::new(of));
     }
     let property = ["property", "cached_property"]
         .iter()
         .any(|by| is_decorated(decorators, by, scopes));
     match class.filter(|_| property) {
-        Some(class) => scopes.types.field(class, name, line, of, true),
+        Some(class) => scopes.types.field(class, name, line, of, written.is_some()),
         None => {
             if let Some(class) = class {
                 scopes.types.method(class, name, node.id());
             }
             if of != Type::Unknown && keeps_result(decorators, scopes) {
-                let itself = written.is_some_and(|w| scopes.text(w).contains("Self"));
                 let is_context = ["contextmanager", "asynccontextmanager"]
                     .iter()
                     .any(|by| is_decorated(decorators, by, scopes));
@@ -544,29 +675,6 @@ pub(super) fn returns<'t>(
             }
         }
     }
-}
-
-/// Whether every `return` of a method hands back its first parameter.
-fn gives_itself(method: Node, scopes: &Scopes) -> bool {
-    let itself = method
-        .child_by_field_name("parameters")
-        .and_then(|p| p.named_child(0))
-        .map_or("", |p| scopes.text(p));
-    let mut stack: Vec<Node> = method.child_by_field_name("body").into_iter().collect();
-    let mut found = false;
-    while let Some(n) = stack.pop() {
-        match n.kind() {
-            "function_definition" | "class_definition" | "lambda" => {}
-            "return_statement" => {
-                found = n.named_child(0).is_some_and(|v| scopes.text(v) == itself);
-                if !found {
-                    return false;
-                }
-            }
-            _ => stack.extend(children(n)),
-        }
-    }
-    found
 }
 
 /// Notes the fields that the body of a class sets.
@@ -583,6 +691,25 @@ pub(super) fn class<'t>(node: Node<'t>, body: Node<'t>, scopes: &mut Scopes<'_, 
             .filter(|l| l.kind() == "identifier")
         {
             assigned(assignment, node.id(), field, None, scopes);
+        }
+    }
+}
+
+/// Notes what the names of the module are for the files that import them, when `once` is
+/// all that sets them: `service = OrderService()`. A function can say `global service`.
+pub(super) fn fields_of_module<'s, 't>(
+    module: Node<'t>,
+    once: Vec<(&'s str, Event<'s, 't>)>,
+    scopes: &mut Scopes<'s, 't>,
+) {
+    scopes.types.module = module.id();
+    for (name, event) in once {
+        let (Source::Value(node) | Source::Written(node)) = event.source else {
+            continue;
+        };
+        if let Some(of) = scopes.constant(name) {
+            let line = node.start_position().row as i64 + 1;
+            scopes.types.field(module.id(), name, line, of, false);
         }
     }
 }

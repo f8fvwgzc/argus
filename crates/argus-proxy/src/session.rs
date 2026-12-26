@@ -27,8 +27,11 @@ use crate::shorten::{
 use crate::wrapped;
 use argus_core::names::{self, Marker};
 use argus_core::{content_hash, split_words, NodeLabel, NodeRec};
+use argus_retrieve::already::TOLD;
 use argus_retrieve::budget::count;
-use argus_retrieve::{dependents_of, evidence_pack, find_seeds, PackOptions, SeedOptions, WalkOptions};
+use argus_retrieve::said::Said;
+use argus_retrieve::{already_pack, dependents_of, evidence_pack, starting_points};
+use argus_retrieve::{EvidencePack, PackOptions, Seed, SeedOptions, StartingPoints, WalkOptions};
 use argus_store::GraphStore;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -863,7 +866,8 @@ pub struct Before<'a> {
 struct Built {
     /// The pack's text; `None` when it does not fit in the cap.
     text: Option<String>,
-    /// Ids and files of its starting points, and the files it names.
+    /// Ids of its starting points and marks of what it tells of what is there
+    /// already, the files of the starting points, and the files it names.
     seeds: Vec<String>,
     seed_files: Vec<String>,
     files: Vec<String>,
@@ -880,7 +884,8 @@ struct Decided {
     files: Vec<String>,
 }
 
-/// What a pack is about: the ids of its starting points, and the files it names.
+/// What a pack is about: the ids of its starting points with the marks of what
+/// it tells of what is there already, and the files it names.
 #[derive(Debug, Default)]
 struct About {
     seeds: Vec<String>,
@@ -1117,29 +1122,33 @@ pub const LOCAL_CONTEXT_BUDGET: usize = 600;
 /// budget otherwise. A smaller configured budget is never raised. Decided from
 /// the graph alone: the same graph and message give the same budget.
 pub fn pack_budget(store: &dyn GraphStore, user_text: &str, opts: &Options) -> usize {
-    if only_one_file(store, user_text).unwrap_or(false) {
+    let start = starting_points(store, user_text, &pack_seeds()).ok();
+    budget_from(store, start.as_ref(), opts)
+}
+
+/// The starting points that a pack for a message has.
+fn pack_seeds() -> SeedOptions {
+    SeedOptions {
+        max_seeds: PACK_SEEDS,
+        ..SeedOptions::default()
+    }
+}
+
+fn budget_from(store: &dyn GraphStore, start: Option<&StartingPoints>, opts: &Options) -> usize {
+    if start.and_then(|start| only_one_file(store, start)).unwrap_or(false) {
         opts.context_budget.min(LOCAL_CONTEXT_BUDGET)
     } else {
         opts.context_budget
     }
 }
 
-/// True when the pack's starting points for `user_text` are all in one file
+/// True when the starting points of a pack are all in one file
 /// and every symbol that depends on them is in that file too. Anything else
 /// that depends on them (an endpoint, a table, a queue), an unresolved edge
 /// from another file, or a walk cut short, means it is not.
-fn only_one_file(store: &dyn GraphStore, user_text: &str) -> Option<bool> {
+fn only_one_file(store: &dyn GraphStore, start: &StartingPoints) -> Option<bool> {
     let pack = PackOptions::default();
-    let seeds = find_seeds(
-        store,
-        user_text,
-        &SeedOptions {
-            max_seeds: pack.max_seeds,
-            service: pack.service.clone(),
-            ..SeedOptions::default()
-        },
-    )
-    .ok()?;
+    let seeds = &start.seeds;
     let file = seeds.first()?.hit.file_path.clone();
     if file.is_empty() || seeds.iter().any(|s| s.hit.file_path != file) {
         return Some(false);
@@ -1829,30 +1838,32 @@ impl Session {
         opts: &Options,
         measured: Option<&str>,
     ) -> Option<Decided> {
-        let seeds = find_seeds(graph.store, user_text, &SeedOptions::default()).ok()?;
-        let strong = seeds.iter().any(|s| {
-            s.exact || {
-                let name_words: BTreeSet<String> =
-                    split_words(&format!("{} {}", s.hit.qualified_name, s.hit.file_path))
-                        .into_iter()
-                        .collect();
-                name_words.intersection(words).count() >= 2
-            }
-        });
-        if !strong {
-            return None;
+        // The starting points the pack will have.
+        let start = starting_points(graph.store, user_text, &pack_seeds()).ok()?;
+        let seeds = &start.seeds;
+        // The words of a name that is written say nothing about other symbols.
+        let written = seeds.iter().filter(|s| s.exact).map(|s| s.hit.name.as_str());
+        let said = Said::of_words(words.iter().map(String::as_str)).without(written);
+        let ids: Vec<String> = seeds.iter().map(|s| s.hit.id.clone()).collect();
+        let texts = graph.store.search_texts(&ids).unwrap_or_default();
+        let text_of = |id: &String| texts.get(id).map_or("", String::as_str);
+        let is_meant = |s: &&Seed| s.exact || said.is_about(&s.hit, text_of(&s.hit.id));
+        let meant: Vec<&Seed> = seeds.iter().filter(is_meant).collect();
+        if meant.is_empty() {
+            return self.decide_already(graph, id, user_text, before, opts, measured);
         }
         if self.request.packs >= opts.max_contexts {
             self.saved.contexts_at_limit += 1;
             return None;
         }
-        // Nothing new to say: the packs before the message give these starting
-        // points already. Read from the packs inserted before it in the
-        // request, so a pack retired or dropped from the history counts as
+        // Nothing new to say: the packs before the message give the starting
+        // points it is about already. Read from the packs inserted before it in
+        // the request, so a pack retired or dropped from the history counts as
         // not given, after a restart the same.
-        if seeds.iter().all(|s| self.request.present_seeds.contains(&s.hit.id)) {
-            self.saved.contexts_known += 1;
-            return None;
+        if meant.iter().all(|s| self.request.present_seeds.contains(&s.hit.id)) {
+            let already = self.decide_already(graph, id, user_text, before, opts, measured);
+            self.saved.contexts_known += usize::from(already.is_none());
+            return already;
         }
         let PackRoom { room, follow_up, cap } = self.room_for_pack(before, opts);
         if room < MIN_PACK_ROOM {
@@ -1860,13 +1871,15 @@ impl Session {
             return None;
         }
         let new_file = |built: &Built| built.seed_files.iter().any(|f| !f.is_empty() && !(before.mentions)(f));
-        let built = self.build_pack(graph, user_text, opts, Some(cap), PACK_SEEDS, true, measured)?;
+        let start = Some(&start);
+        let built = self.build_pack(graph, user_text, opts, Some(cap), PACK_SEEDS, true, measured, start)?;
         if follow_up && !new_file(&built) {
-            self.saved.contexts_known += 1;
-            return None;
+            let already = self.decide_already(graph, id, user_text, before, opts, measured);
+            self.saved.contexts_known += usize::from(already.is_none());
+            return already;
         }
         // Starting points the full build found: a build with as many or more gives the same pack.
-        let found = built.seeds.len();
+        let found = built.seed_files.len();
         let mut kept = built.text.is_some().then_some((built, PACK_SEEDS));
         // Too large with every starting point: fewer of them. The pack kept
         // must still start in a file not named before.
@@ -1878,7 +1891,7 @@ impl Session {
             if seeds >= found {
                 continue;
             }
-            let Some(fewer) = self.build_pack(graph, user_text, opts, Some(cap), seeds, true, measured) else {
+            let Some(fewer) = self.build_pack(graph, user_text, opts, Some(cap), seeds, true, measured, start) else {
                 break;
             };
             if fewer.text.is_none() {
@@ -1911,6 +1924,46 @@ impl Session {
         })
     }
 
+    /// The pack for a message that is about something new ("create a table for
+    /// the fines"), so that no starting point is meant, or about code that the
+    /// conversation knows: the tables and shared parts there are already, as
+    /// far as no pack before the message told them.
+    fn decide_already(
+        &mut self,
+        graph: &Graph,
+        id: &str,
+        user_text: &str,
+        before: &Before,
+        opts: &Options,
+        measured: Option<&str>,
+    ) -> Option<Decided> {
+        // What was measured goes alone then.
+        if measured.is_some() {
+            return None;
+        }
+        let PackRoom { room, cap, .. } = self.room_for_pack(before, opts);
+        let budget = cap.saturating_sub(self.frame_cost());
+        let pack = already_pack(graph.store, user_text, &self.pack_options(budget, PACK_SEEDS)).ok()??;
+        if self.request.packs >= opts.max_contexts {
+            self.saved.contexts_at_limit += 1;
+            return None;
+        }
+        if room < MIN_PACK_ROOM {
+            self.saved.contexts_over_budget += 1;
+            return None;
+        }
+        let built = self.framed(graph, user_text, Some(cap), true, pack);
+        let text = built.text?;
+        self.remember_pack(id, &built.seeds, &built.files);
+        Some(Decided {
+            text,
+            cap,
+            max_seeds: PACK_SEEDS,
+            seeds: built.seeds,
+            files: built.files,
+        })
+    }
+
     /// The pack of a message that got one before the daemon restarted and
     /// whose text the ledger does not keep (an older version), built to the
     /// size and with the starting points it had then: the switch, the cap and
@@ -1930,7 +1983,7 @@ impl Session {
         if user_text.len() > 8000 {
             return None;
         }
-        let built = self.build_pack(graph, user_text, opts, cap, seeds, false, None)?;
+        let built = self.build_pack(graph, user_text, opts, cap, seeds, false, None, None)?;
         let text = built.text.clone()?;
         self.remember_pack(id, &built.seeds, &built.files);
         self.ledger.pack_texts.insert(
@@ -1951,7 +2004,8 @@ impl Session {
     /// conversation of an older version the message itself. The same graph,
     /// facts, cap and starting points give the same bytes. In a `new` pack no
     /// text of the project can end the frame; one that was sent before keeps
-    /// the bytes it had.
+    /// the bytes it had. `start` are the [`PACK_SEEDS`] starting points of the
+    /// message, when they were looked for already.
     #[allow(clippy::too_many_arguments)]
     fn build_pack(
         &self,
@@ -1962,32 +2016,48 @@ impl Session {
         max_seeds: usize,
         new: bool,
         measured: Option<&str>,
+        start: Option<&StartingPoints>,
     ) -> Option<Built> {
+        let mut budget = match start {
+            Some(_) => budget_from(graph.store, start, opts),
+            None => pack_budget(graph.store, user_text, opts),
+        };
+        if let Some(cap) = cap {
+            budget = budget.min(cap.saturating_sub(self.frame_cost()));
+        }
+        let options = PackOptions {
+            measured: measured.map(str::to_string),
+            start: start.filter(|_| max_seeds == PACK_SEEDS).cloned(),
+            ..self.pack_options(budget, max_seeds)
+        };
+        let pack = evidence_pack(graph.store, user_text, &options).ok()?;
+        (!pack.seeds.is_empty()).then(|| self.framed(graph, user_text, cap, new, pack))
+    }
+
+    /// Tokens of the lines around a pack.
+    fn frame_cost(&self) -> usize {
+        let (open, close) = context_frame(self.marker());
+        count(&format!("{open}\n{close}"))
+    }
+
+    fn pack_options(&self, budget: usize, max_seeds: usize) -> PackOptions {
+        let present = self.request.present_seeds.iter();
+        PackOptions {
+            budget,
+            max_seeds,
+            header: (self.ledger.pack_format >= 1).then(|| PACK_HEADER.to_string()),
+            told: present.filter(|mark| mark.starts_with(TOLD)).cloned().collect(),
+            ..PackOptions::default()
+        }
+    }
+
+    /// A pack in its frame, with the facts remembered for the message.
+    fn framed(&self, graph: &Graph, user_text: &str, cap: Option<usize>, new: bool, pack: EvidencePack) -> Built {
         let inside = |text: &str| match new {
             true => without_context_tags(text.trim_end()),
             false => text.trim_end().to_string(),
         };
         let (open, close) = context_frame(self.marker());
-        let frame = count(&format!("{open}\n{close}"));
-        let mut budget = pack_budget(graph.store, user_text, opts);
-        if let Some(cap) = cap {
-            budget = budget.min(cap.saturating_sub(frame));
-        }
-        let pack = evidence_pack(
-            graph.store,
-            user_text,
-            &PackOptions {
-                budget,
-                max_seeds,
-                header: (self.ledger.pack_format >= 1).then(|| PACK_HEADER.to_string()),
-                measured: measured.map(str::to_string),
-                ..PackOptions::default()
-            },
-        )
-        .ok()?;
-        if pack.seeds.is_empty() {
-            return None;
-        }
         let body = inside(&pack.text);
         let bare = format!("{open}{body}\n{close}");
         // Decisions and conventions stored in earlier sessions: the model uses
@@ -2020,12 +2090,13 @@ impl Session {
             Some(with_memory) if fits(&with_memory) => Some(with_memory),
             _ => Some(bare).filter(|t| fits(t)),
         };
-        Some(Built {
+        let ids = pack.seeds.iter().map(|s| s.id.clone());
+        Built {
             text,
-            seeds: pack.seeds.iter().map(|s| s.id.clone()).collect(),
+            seeds: ids.chain(pack.tells).collect(),
             seed_files: pack.seeds.iter().map(|s| s.file_path.clone()).collect(),
             files: pack.files,
-        })
+        }
     }
 
     /// What the pack of the message `id`, which is kept, is about.
@@ -3766,7 +3837,7 @@ mod tests {
 
         // An earlier version sent the tag: its pack is repeated as it was, from
         // the ledger and, where that has no text, from the graph.
-        let sent = session.build_pack(&graph, request, &opts, None, PACK_SEEDS, false, None);
+        let sent = session.build_pack(&graph, request, &opts, None, PACK_SEEDS, false, None, None);
         let sent = sent.and_then(|built| built.text).unwrap();
         assert!(sent.matches(CONTEXT_CLOSE).count() > 1, "{sent}");
         let key = session.ledger.pack_texts.keys().next().unwrap().clone();

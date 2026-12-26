@@ -224,6 +224,42 @@ fn a_class_of_the_tests_or_of_another_language_is_not_meant() {
 }
 
 #[test]
+fn a_call_like_one_on_a_table_is_certain_when_the_import_leads_to_one() {
+    let mut r = Repo::new();
+    r.file("web/schema.ts", "web");
+    r.table_class("web/schema.ts", "orders", "shop_orders", true);
+    r.table_class("web/schema.ts", "items", "shop_items", false);
+    r.file("web/orders.ts", "web");
+    r.import("web/orders.ts", "./schema", "orders", "orders");
+    r.import("web/orders.ts", "./schema", "items", "items");
+    r.file("web/other.ts", "web");
+    let found = |r: &Repo, symbol: &str| {
+        let res = run(r);
+        let of = |(id, method, prov)| (node(&res, NodeLabel::DbTable, id).name.clone(), method, prov);
+        read_by(&res, symbol)
+            .iter()
+            .map(|(id, m, p)| of((id, *m, *p)))
+            .collect::<Vec<_>>()
+    };
+    for (path, object, table, expected) in [
+        ("web/orders.ts", "orders", "shop_orders", ("static", 0.90)),
+        // The name of this table is made by a rule.
+        ("web/orders.ts", "items", "shop_items", ("inferred", 0.50)),
+        // Nothing but the name leads to this one.
+        ("web/other.ts", "orders", "shop_orders", ("inferred", 0.50)),
+    ] {
+        let load = r.function(path, &format!("load_{object}"));
+        r.fact(&load, fact::DB_READ, "", fact::BY_SHAPE, 30, false);
+        r.target(object);
+        assert_eq!(
+            found(&r, &load),
+            [(table.to_string(), expected.0, expected.1)],
+            "{path} {object}"
+        );
+    }
+}
+
+#[test]
 fn a_class_of_a_snapshot_is_found_from_any_language() {
     let mut r = Repo::new();
     r.file("db/schema.prisma", "web");
@@ -261,10 +297,10 @@ fn a_property_of_a_generated_client_is_the_table_of_its_class_or_one_of_its_own_
     r.input.schema[0].source = argus_core::schema::SchemaSource::Snapshot;
     let known = r.function("web/orders.ts", "known");
     let unknown = r.function("web/orders.ts", "unknown");
-    r.fact(&known, fact::DB_READ, "orderItem", "", 30, false);
-    r.target("prisma.orderItem");
-    r.fact(&unknown, fact::DB_READ, "payment", "", 31, false);
-    r.target("prisma.payment");
+    r.fact(&known, fact::DB_READ, "orderItem", fact::BY_CLIENT, 30, false);
+    r.target("prisma");
+    r.fact(&unknown, fact::DB_READ, "payment", fact::BY_CLIENT, 31, false);
+    r.target("prisma");
     let res = run(&r);
     assert_eq!(
         read_by(&res, &known),

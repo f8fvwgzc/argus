@@ -2,7 +2,7 @@
 //! functions that extend `Route`, which somebody else puts under a path.
 
 use super::router::{Handler, Router};
-use super::routes::{verb, Path, UNKNOWN_PREFIX};
+use super::routes::{verb, Path};
 use super::syntax::{self, last_segment, Chain, Link};
 use super::{Call, Ctx, Reader};
 use argus_core::fact;
@@ -90,7 +90,7 @@ impl<'a> Reader<'a> {
         }
         self.imports.from(ty, ROUTING)?;
         if last_segment(ty) == "Route" {
-            self.add_router(Path::new(UNKNOWN_PREFIX, false), None)
+            self.add_router(Path::given(), None)
         } else {
             self.add_router(Path::new("", true), None)
         }
@@ -181,7 +181,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         self.imports.from(link.name, ROUTING)?;
-        self.add_router(Path::new(UNKNOWN_PREFIX, false), None)
+        self.add_router(Path::given(), None)
     }
 
     fn ktor_path(&self, node: Node<'a>, ctx: &Ctx<'a>) -> Path {

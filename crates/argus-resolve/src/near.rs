@@ -15,7 +15,7 @@ pub(crate) struct Near<'a, T> {
     /// much.
     things: Vec<Vec<T>>,
     #[cfg(test)]
-    looked: std::cell::Cell<usize>,
+    looked: std::sync::atomic::AtomicUsize,
 }
 
 /// (whose things; a folder or the file itself) -> the place in [`Near::things`].
@@ -37,7 +37,8 @@ pub(crate) struct Hit<'n, 's, T> {
     /// Where they were found: in the service of the file that asks, or else among
     /// those that the services share, or else in another service.
     pub whose: Whose<'s>,
-    /// True when there was nothing to choose from there.
+    /// True when there was nothing to choose from there, and for what the services share
+    /// nowhere else either.
     pub is_only: bool,
 }
 
@@ -109,14 +110,14 @@ impl<'a, T> Near<'a, T> {
             .find(|whose| places.contains_key(&(*whose, "")))?;
         let nearest = upwards(path).find_map(|at| {
             #[cfg(test)]
-            self.looked.set(self.looked.get() + 1);
+            self.looked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             places.get(&(whose, at)).copied()
         })?;
-        let all = places.get(&(whose, "")).copied()?;
+        let is_alone = |whose: Whose| places.get(&(whose, "")).is_some_and(|all| self.things[*all].len() == 1);
         Some(Hit {
             things: &self.things[nearest],
             whose,
-            is_only: self.things[all].len() == 1,
+            is_only: is_alone(whose) && (whose != Whose::Shared || is_alone(Whose::Any)),
         })
     }
 }
@@ -149,7 +150,18 @@ mod tests {
         assert_eq!(found(&near, "d", "d/x.go"), Some((vec![4], true)));
         near.share("x", "db/1.sql", 4);
         assert_eq!(found(&near, "a", "db/x.go"), Some((vec![1], true)));
-        assert_eq!(found(&near, "c", "a/x.go"), Some((vec![4], true)));
+        // It can also be one of the others.
+        assert_eq!(found(&near, "c", "a/x.go"), Some((vec![4], false)));
+    }
+
+    #[test]
+    fn what_all_share_is_the_only_one_when_no_service_has_one() {
+        let mut near = Near::new();
+        near.add("x", "db", "db/1.sql", 1);
+        near.share("x", "db/1.sql", 1);
+        assert_eq!(found(&near, "a", "a/x.go"), Some((vec![1], true)));
+        near.add("x", "b", "b/1.sql", 2);
+        assert_eq!(found(&near, "a", "a/x.go"), Some((vec![1], false)));
     }
 
     #[test]
@@ -179,6 +191,7 @@ mod tests {
             assert_eq!(hit.is_only, n % 4_000 < 2_000);
         }
         // The file, its two folders and the root.
-        assert!(near.looked.get() <= 4 * 20_000, "{}", near.looked.get());
+        let looked = near.looked.into_inner();
+        assert!(looked <= 4 * 20_000, "{looked}");
     }
 }

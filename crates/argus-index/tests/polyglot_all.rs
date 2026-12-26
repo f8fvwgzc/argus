@@ -124,6 +124,7 @@ fn polyglot_fixture_extracts_every_service() {
         fx.symbols("web_gateway/src/routes.ts"),
         vec![
             ("web_gateway.src.routes", kind::MODULE),
+            ("web_gateway.src.routes.router", kind::CONSTANT),
             ("web_gateway.src.routes.getOrderHandler", kind::FUNCTION),
             ("web_gateway.src.routes.createOrderHandler", kind::FUNCTION),
         ]
@@ -452,14 +453,23 @@ fn polyglot_fixture_extracts_every_service() {
     assert_eq!(
         fx.facts(fact::REFERENCE),
         vec![
+            ("notifier.src.audit.AuditLog", "Delivery", "type", true),
+            ("notifier.src.consumer.handleOrderCreated", "templates", "value", true),
             ("notifier.src.consumer.start", "handleOrderCreated", "", true),
+            ("notifier.src.consumer.start", "Channel", "type", true),
             ("orders_api", "router", "", true),
             // Column types, imported from SQLAlchemy.
             ("orders_api.models.Customer", "Integer", "", true),
             ("orders_api.models.Customer", "String", "", true),
+            ("orders_api.repo.connect", "DSN", "", true),
             ("orders_api.repo.find_customer", "Customer", "", true),
+            ("web_gateway.src.ordersClient.createOrder", "NewOrder", "type", true),
             ("web_gateway.src.routes", "getOrderHandler", "", true),
             ("web_gateway.src.routes", "createOrderHandler", "", true),
+            ("web_gateway.src.routes.getOrderHandler", "Request", "type", true),
+            ("web_gateway.src.routes.getOrderHandler", "Response", "type", true),
+            ("web_gateway.src.routes.createOrderHandler", "Request", "type", true),
+            ("web_gateway.src.routes.createOrderHandler", "Response", "type", true),
         ]
     );
     assert_eq!(fx.facts(fact::DEFAULT_EXPORT), vec![]);

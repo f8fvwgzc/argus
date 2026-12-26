@@ -78,7 +78,10 @@ fn of_jvm(text: &str) -> Vec<(&str, &str, &str)> {
         if let Some(written) = behind(line, "package").filter(|w| is_name(w)) {
             package = written;
         } else if let Some(written) = behind(line, "import") {
-            let written = behind(written, "static").unwrap_or(written);
+            let (written, all) = match behind(written, "static") {
+                Some(written) => (written, "static"),
+                None => (written, "*"),
+            };
             let (written, renamed) = match written.split_once(" as ") {
                 Some((written, renamed)) => (written.trim_end(), Some(renamed.trim())),
                 None => (written, None),
@@ -87,7 +90,7 @@ fn of_jvm(text: &str) -> Vec<(&str, &str, &str)> {
                 continue;
             };
             match name {
-                "*" => found.push((module, "*", "*")),
+                "*" => found.push((module, "*", all)),
                 name if is_name(name) => found.push((module, name, renamed.unwrap_or(name))),
                 _ => {}
             }
@@ -100,17 +103,29 @@ fn of_jvm(text: &str) -> Vec<(&str, &str, &str)> {
 /// `using var file = open();` in a function is no `using` of a namespace.
 fn of_csharp(text: &str) -> Vec<(&str, &str, &str)> {
     let mut found = Vec::new();
-    for line in code(text) {
-        let (line, alias) = match behind(line, "global") {
+    // Whether the lines stand in a namespace, or below `namespace Shop.Web;`.
+    let mut everything = "*";
+    for whole in code(text) {
+        if behind(whole, "namespace").is_some() {
+            everything = "namespace";
+        }
+        let (line, alias) = match behind(whole, "global") {
             Some(rest) => (rest, "global"),
-            None => (line, "*"),
+            None => (whole, everything),
         };
         let Some(written) = behind(line, "using") else { continue };
+        let (written, alias) = match (behind(written, "static"), alias) {
+            (Some(class), "global") => (class, "global static"),
+            (Some(class), _) => (class, "static"),
+            (None, alias) => (written, alias),
+        };
         if let Some((name, stands_for)) = written.split_once('=') {
             let stands_for = stands_for.trim().trim_start_matches("global::");
             if let Some((namespace, last)) = stands_for.rsplit_once('.').filter(|_| is_name(stands_for)) {
                 if is_name(name.trim()) {
-                    found.push((namespace, last, name.trim()));
+                    // Every file of the project has the name of `global using Bought = ..`.
+                    let written = whole.split('=').next().filter(|_| alias == "global");
+                    found.push((namespace, last, written.unwrap_or(name).trim()));
                 }
             }
         } else if let Some(namespace) = Some(written).filter(|w| is_name(w)) {
@@ -136,7 +151,7 @@ mod tests {
 
     #[test]
     fn java_names_its_package_and_classes() {
-        let text = "/* import old.Order; */\n/**\n * import older.Order;\n import oldest.Order;\n */\npackage shop.web; // the web\n\nimport java.util.*;\nimport shop.model.Order;\nimport static shop.Tools.make;\n\nclass A { String importer = \"import a.B\"; }";
+        let text = "/* import old.Order; */\n/**\n * import older.Order;\n import oldest.Order;\n */\npackage shop.web; // the web\n\nimport java.util.*;\nimport shop.model.Order;\nimport static shop.Tools.make;\nimport static shop.Money.*;\n\nclass A { String importer = \"import a.B\"; }";
         assert_eq!(
             read(lang::JAVA, text),
             rows(&[
@@ -144,6 +159,7 @@ mod tests {
                 ("java.util", "*", "*"),
                 ("shop.model", "Order", "Order"),
                 ("shop.Tools", "make", "make"),
+                ("shop.Money", "*", "static"),
             ])
         );
         assert_eq!(read(lang::JAVA, "class A {}"), rows(&[("", "", "")]));
@@ -164,15 +180,29 @@ mod tests {
 
     #[test]
     fn csharp_names_namespaces_and_no_resource() {
-        let text = "global using Shop.Core;\nusing System;\nusing static Shop.Tools;\nusing Bought = Shop.Models.Order;\nclass A { void F() {\n using var file = Open();\n using (file) {}\n} }";
+        let text = "global using Shop.Core;\nglobal using static Shop.Checks;\nglobal using Sold = Shop.Models.Order;\nusing System;\nusing static Shop.Tools;\nusing Bought = Shop.Models.Order;\nclass A { void F() {\n using var file = Open();\n using (file) {}\n} }";
         assert_eq!(
             read(lang::CSHARP, text),
             rows(&[
                 ("Shop.Core", "*", "global"),
+                ("Shop.Checks", "*", "global static"),
+                ("Shop.Models", "Order", "global using Sold"),
                 ("System", "*", "*"),
+                ("Shop.Tools", "*", "static"),
                 ("Shop.Models", "Order", "Bought"),
             ])
         );
+    }
+
+    #[test]
+    fn csharp_says_which_using_stands_in_a_namespace() {
+        for text in [
+            "using Shop.Core;\nnamespace Shop.Web\n{\n    using Shop.Models;\n    class A {}\n}",
+            "using Shop.Core;\nnamespace Shop.Web;\nusing Shop.Models;\nclass A {}",
+        ] {
+            let found = rows(&[("Shop.Core", "*", "*"), ("Shop.Models", "*", "namespace")]);
+            assert_eq!(read(lang::CSHARP, text), found, "{text}");
+        }
     }
 
     #[test]

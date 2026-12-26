@@ -1093,7 +1093,7 @@ fn the_map_names_what_the_conversation_made_first() {
             "- src/cart.rs (changed): Money.show 4-6, Cart 9-11",
             "- db/schema.sql (changed): table carts 1-4, index carts_owner 5",
             "- db/models.py (changed): Refund (table refund_rows) 7-13",
-            "- db/schema.ts (changed): table refunds 3, table order_items 8",
+            "- db/schema.ts (changed): table refunds 3-6, table order_items 8-10",
             "- web/CartSheet.tsx (changed): CartSheet 3-9, CartLine 11-13",
         ],
         "{map}"
@@ -1162,7 +1162,7 @@ fn a_file_that_was_only_read_names_its_tables_too() {
         lines,
         [
             "- shop/models.py: Invoice (table invoice_rows) 4-8",
-            "- db/schema.ts: table refunds 3, table order_items 8",
+            "- db/schema.ts: table refunds 3-6, table order_items 8-10",
             "- db/models.py: Refund (table refund_rows) 7-13",
         ],
         "{map}"
@@ -1204,7 +1204,7 @@ fn what_was_made_in_earlier_windows_is_named_in_every_later_map() {
     };
     let opts = notes_only(Trial::On);
     let sheet = "- web/CartSheet.tsx (changed): CartSheet 3-9, CartLine 11-13";
-    let tables = "- db/schema.ts (changed): table refunds 3, table order_items 8";
+    let tables = "- db/schema.ts (changed): table refunds 3-6, table order_items 8-10";
     let mut session = Session::default();
     let mut items = vec![environment(&root), message(TASK)];
     items.extend(patched("p1", "web/CartSheet.tsx", CART_SHEET));
@@ -1291,7 +1291,7 @@ fn a_map_names_only_files_of_the_folder_the_work_is_in() {
     turn(&mut session, Some(&here), &items, &opts);
     let map = map_of(&mut session, Some(&here), &compacted(&root, "One."));
     assert!(
-        map.contains("CartSheet 3-9") && map.contains("table refunds 3"),
+        map.contains("CartSheet 3-9") && map.contains("table refunds 3-6"),
         "{map}"
     );
 
@@ -1308,7 +1308,7 @@ fn a_map_names_only_files_of_the_folder_the_work_is_in() {
     assert_eq!(map, "");
     let map = map_of(&mut session, Some(&here), &compacted(&root, "Four."));
     assert!(
-        map.contains("CartSheet 3-9") && map.contains("table refunds 3"),
+        map.contains("CartSheet 3-9") && map.contains("table refunds 3-6"),
         "{map}"
     );
 }

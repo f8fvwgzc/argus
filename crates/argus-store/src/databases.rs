@@ -4,12 +4,12 @@
 //! Each table is a DbTable node that holds its definition. What a database
 //! says as a whole is one DbSchema row, which also keeps the order of its tables.
 
-use crate::nodes::ID_CHUNK;
-use crate::values::{col_s, int, json_list, parse_json_list, rows, run, st, strings, Prepared, Row};
+use crate::nodes::set_rows;
+use crate::values::{col_s, int, json_list, parse_json_list, rows, run, st, Row};
 use anyhow::{anyhow, Context, Result};
 use argus_core::schema::{Database, EnumDef, Extension, Schema, Table};
 use argus_core::{table_id_in, NodeLabel, Resolved};
-use lbug::{Connection, Value};
+use lbug::Connection;
 use serde_json::to_string as json;
 use std::collections::{HashMap, HashSet};
 
@@ -27,11 +27,11 @@ const TABLE_COLS: &[&str] = &[
 ];
 const DATABASE_COLS: &[&str] = &["id", "seq", "name", "source", "tables", "enums", "unread"];
 
-/// Make the stored tables and databases those of `resolved`. The edges of the
-/// tables must be gone. Must run inside a transaction.
+/// Make the stored tables and databases those of `resolved`. The edges of a table
+/// that is another one now go with its old row. Must run inside a transaction.
 pub(crate) fn replace(conn: &Connection, resolved: &Resolved) -> Result<()> {
-    set_rows(conn, "DbTable", TABLE_COLS, &table_rows(resolved)?)?;
-    set_rows(conn, "DbSchema", DATABASE_COLS, &database_rows(&resolved.schema)?)
+    set_rows(conn, "DbTable", "", TABLE_COLS, &table_rows(resolved)?)?;
+    set_rows(conn, "DbSchema", "", DATABASE_COLS, &database_rows(&resolved.schema)?)
 }
 
 /// One row for each table: the nodes the resolver gives, with the definition of
@@ -107,38 +107,6 @@ fn database_rows(schema: &Schema) -> Result<Vec<Row>> {
         ]);
     }
     Ok(out)
-}
-
-/// Make the rows of a node table the `wanted` ones, whose ids are all different.
-///
-/// A row that is there as it is wanted is left alone: a run follows every
-/// edited file, most tables are the same after it, and the place of a deleted
-/// row is not used again, so writing all of them anew would make the database
-/// grow by their size with every edit.
-fn set_rows(conn: &Connection, table: &str, columns: &[&str], wanted: &[Row]) -> Result<()> {
-    let read: Vec<String> = columns.iter().map(|c| format!("n.{c}")).collect();
-    let stored = rows(conn, &format!("MATCH (n:{table}) RETURN {};", read.join(", ")), vec![])?;
-    let stored: HashMap<String, Row> = stored.into_iter().map(|r| (col_s(&r, 0), r)).collect();
-    let (same, missing): (Vec<&Row>, Vec<&Row>) = wanted.iter().partition(|r| stored.get(&col_s(r, 0)) == Some(*r));
-    let same: HashSet<String> = same.into_iter().map(|r| col_s(r, 0)).collect();
-    let gone: Vec<&String> = stored.keys().filter(|id| !same.contains(*id)).collect();
-    if !gone.is_empty() {
-        let q = format!("UNWIND $ids AS x MATCH (n:{table} {{id:x}}) DELETE n;");
-        let mut delete = Prepared::new(conn, &q)?;
-        for chunk in gone.chunks(ID_CHUNK) {
-            delete.run(vec![("ids", strings(chunk))])?;
-        }
-    }
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let written: Vec<String> = columns.iter().map(|c| format!("{c}:${c}")).collect();
-    let mut create = Prepared::new(conn, &format!("CREATE (:{table} {{{}}});", written.join(", ")))?;
-    for row in missing {
-        let params: Vec<(&str, Value)> = columns.iter().copied().zip(row.iter().cloned()).collect();
-        create.run(params)?;
-    }
-    Ok(())
 }
 
 /// The databases as they were given to [`replace`].

@@ -1515,7 +1515,9 @@ fn name_things(
     let mut named: Vec<&NodeRec> = Vec::new();
     if is_read && file.is_changed() {
         named = made::written(&symbols, &text, &file.added);
-        let is_known = |s: &&NodeRec| file.names.iter().any(|name| name == name_of(s));
+        // Up to 0.5.1 a table that is a constant was kept as `table orders`.
+        let is_name = |kept: &str, s: &NodeRec| kept == name_of(s) || kept.strip_prefix("table ") == Some(name_of(s));
+        let is_known = |s: &&NodeRec| file.names.iter().any(|name| is_name(name, s));
         named.extend(symbols.iter().filter(is_known));
         named.retain(|s| can_be_named(s));
         let mut seen = HashSet::new();
@@ -1532,7 +1534,8 @@ fn name_things(
     let is_table = |s: &&NodeRec| tables.contains_key(&s.id);
     let of_tables: Vec<&NodeRec> = symbols.iter().filter(is_table).filter(is_head_read).collect();
     let is_in = |s: &NodeRec, n: &NodeRec| n.start_line <= s.start_line && s.end_line <= n.end_line;
-    for s in symbols_read(&symbols, &file.ranges, until) {
+    let is_value = |s: &NodeRec| s.kind == kind::CONSTANT && !tables.contains_key(&s.id);
+    for s in symbols_read(&symbols, &file.ranges, is_value, until) {
         let s = of_tables.iter().find(|table| is_in(s, table)).copied().unwrap_or(s);
         if (is_read || has_word(&text, &s.name)) && !named.iter().any(|n| is_in(s, n)) {
             named.push(s);
@@ -1546,7 +1549,13 @@ fn name_things(
     // Line numbers in the graph are only right for the content it has read, and
     // where a table that is a constant ends is not in it.
     let shown = |s: &&NodeRec| {
-        let table = match tables.get(&s.id).map(Vec::as_slice) {
+        let of_it = tables.get(&s.id).map(Vec::as_slice);
+        // A class says what it is, a constant called like its table does not.
+        let sign = match of_it {
+            Some([]) if s.kind == kind::CONSTANT => "table ",
+            _ => "",
+        };
+        let table = match of_it {
             None | Some([]) => String::new(),
             Some([table]) => format!(" (table {table})"),
             Some(tables) => format!(
@@ -1560,7 +1569,7 @@ fn name_things(
             (true, NodeLabel::Symbol) if s.start_line != s.end_line => format!(" {}-{}", s.start_line, s.end_line),
             (true, _) => format!(" {}", s.start_line),
         };
-        (s.start_line, format!("{}{table}{lines}", name_of(s)))
+        (s.start_line, format!("{sign}{}{table}{lines}", name_of(s)))
     };
     entry.names = named.iter().map(shown).collect();
     if named.is_empty() {
@@ -1585,10 +1594,15 @@ fn most_used(graph: &Graph, symbols: &[NodeRec]) -> Vec<String> {
 
 /// The symbols the line ranges (newest first) show, at most [`MAP_NAMES`]: of
 /// nested ones the innermost, those of the newest range first, and within one
-/// range the ones it shows most of. A test says less about the work than what
-/// it tests, and comes after everything else. A range not looked at `until`
-/// then is left out.
-fn symbols_read<'a>(symbols: &'a [NodeRec], ranges: &[(i64, i64)], until: Instant) -> Vec<&'a NodeRec> {
+/// range the ones it shows most of, a mere value (`is_value`) after the others. A
+/// test says less about the work than what it tests, and comes after everything
+/// else. A range not looked at `until` then is left out.
+fn symbols_read<'a>(
+    symbols: &'a [NodeRec],
+    ranges: &[(i64, i64)],
+    is_value: impl Fn(&NodeRec) -> bool,
+    until: Instant,
+) -> Vec<&'a NodeRec> {
     // By their first line, and of those that start together the longest first:
     // what lies inside a symbol stands behind it.
     let mut sorted: Vec<&NodeRec> = symbols.iter().collect();
@@ -1617,7 +1631,7 @@ fn symbols_read<'a>(symbols: &'a [NodeRec], ranges: &[(i64, i64)], until: Instan
             }
         }
         inner.reverse();
-        inner.sort_by_key(|s| (Reverse(shown(s)), s.start_line));
+        inner.sort_by_key(|s| (is_value(s), Reverse(shown(s)), s.start_line));
         for s in inner {
             let is_new = can_be_named(s) && !named.iter().chain(&tests).any(|o| o.name == s.name);
             let list = if s.is_test { &mut tests } else { &mut named };
@@ -1866,9 +1880,9 @@ const SECRET_NAMES: [&str; 12] = [
 ];
 
 /// Files a command may name that are gone since it ran: source code only.
-const SOURCES: [&str; 30] = [
-    "rs", "py", "pyi", "go", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "vue", "svelte", "java", "kt",
-    "kts", "scala", "groovy", "c", "h", "cc", "cpp", "cxx", "hpp", "cs", "fs", "rb", "php", "swift",
+const SOURCES: [&str; 31] = [
+    "rs", "py", "pyi", "go", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "vue", "svelte", "astro", "java",
+    "kt", "kts", "scala", "groovy", "c", "h", "cc", "cpp", "cxx", "hpp", "cs", "fs", "rb", "php", "swift",
 ];
 
 /// Where a command ran: a folder, and the repository it is in. Both without links.
@@ -2442,7 +2456,7 @@ mod tests {
     fn a_range_over_a_file_of_very_many_functions_is_read_in_one_pass() {
         let all: Vec<NodeRec> = (1..=20_000).map(|i| symbol(&format!("limit_{i}"), i, i)).collect();
         let started = Instant::now();
-        let read = symbols_read(&all, &[(1, 20_000)], soon());
+        let read = symbols_read(&all, &[(1, 20_000)], |_| false, soon());
         let names: Vec<&str> = read.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["limit_1", "limit_2", "limit_3"]);
         assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
@@ -2455,7 +2469,7 @@ mod tests {
             let mut all = all.clone();
             all.iter_mut().for_each(change);
             let started = Instant::now();
-            assert!(symbols_read(&all, &[(1, 20_000)], soon()).len() <= MAP_NAMES);
+            assert!(symbols_read(&all, &[(1, 20_000)], |_| false, soon()).len() <= MAP_NAMES);
             assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
         }
     }
@@ -2471,9 +2485,12 @@ mod tests {
             .collect();
         let ranges = vec![(1, 20_000); 100_000];
         let started = Instant::now();
-        assert_eq!(symbols_read(&all, &ranges, started + MAP_TIME).len(), MAP_NAMES);
+        assert_eq!(
+            symbols_read(&all, &ranges, |_| false, started + MAP_TIME).len(),
+            MAP_NAMES
+        );
         assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
-        assert!(symbols_read(&all, &ranges, started).is_empty());
+        assert!(symbols_read(&all, &ranges, |_| false, started).is_empty());
     }
 
     /// What [`symbols_read`] finds, said the long way: of the symbols a range
@@ -2531,7 +2548,7 @@ mod tests {
             expected.truncate(MAP_NAMES);
             let ids = |of: &[&NodeRec]| of.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
             assert_eq!(
-                ids(&symbols_read(&all, &ranges, soon())),
+                ids(&symbols_read(&all, &ranges, |_| false, soon())),
                 ids(&expected),
                 "case {case}: {ranges:?}"
             );
@@ -2549,7 +2566,7 @@ mod tests {
             symbol("five", 82, 99),
         ];
         let names = |ranges: &[(i64, i64)]| -> Vec<String> {
-            symbols_read(&all, ranges, soon())
+            symbols_read(&all, ranges, |_| false, soon())
                 .iter()
                 .map(|s| s.name.clone())
                 .collect()
@@ -2565,7 +2582,7 @@ mod tests {
         all[3].is_test = true;
         all[4].is_test = true;
         let names = |ranges: &[(i64, i64)]| -> Vec<String> {
-            symbols_read(&all, ranges, soon())
+            symbols_read(&all, ranges, |_| false, soon())
                 .iter()
                 .map(|s| s.name.clone())
                 .collect()

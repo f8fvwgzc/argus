@@ -68,7 +68,7 @@ fn answer(args: &SchemaArgs, mut known: Known) -> Result<String> {
     if args.json {
         return pretty(&json!({ "ok": true, "fresh": known.fresh, "tables": found }));
     }
-    Ok(render_found(&found, known.fresh))
+    Ok(render_found(&found, &known))
 }
 
 fn pretty(value: &Value) -> Result<String> {

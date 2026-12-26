@@ -3,9 +3,9 @@
 
 mod common;
 
-use argus_core::kind;
+use argus_core::{kind, lang, ImportSite, ParsedFile};
 use argus_store::GraphStore;
-use common::{ids, indexed};
+use common::{file, ids, indexed, open, COMMIT, NOW};
 
 #[test]
 fn call_sites_are_found_by_the_called_name_and_by_the_caller() {
@@ -74,6 +74,14 @@ fn many_names_are_found_with_one_read() {
         "placeholders of unresolved names are not symbols"
     );
     assert_eq!(store.symbols_named(&ids(&["render"]), 1).unwrap().len(), 1);
+
+    // A long list is looked up in another way, and it finds the same.
+    let few = ids(&["render", "send"]);
+    let many: Vec<String> = (0..300).map(|i| format!("no_such_{i}")).chain(few.clone()).collect();
+    for most in [50, 2] {
+        let found = store.symbols_named(&many, most).unwrap();
+        assert_eq!(found, store.symbols_named(&few, most).unwrap(), "at most {most}");
+    }
     assert!(store.symbols_named(&[], 50).unwrap().is_empty());
 }
 
@@ -94,4 +102,43 @@ fn the_imports_of_a_file_are_read_by_its_path() {
         ]
     );
     assert!(store.imports_of(&[]).unwrap().is_empty());
+}
+
+#[test]
+fn imports_that_give_another_name_are_found() {
+    let (_dir, store) = open();
+    let site = |id: &str, name: &str, alias: &str| ImportSite {
+        id: id.into(),
+        file_path: "shop/lib.rs".into(),
+        module: "crate::store".into(),
+        name: name.into(),
+        alias: alias.into(),
+    };
+    let imports = vec![
+        site("1", "open", "open"),
+        site("2", "open", "pub open"),
+        site("3", "open", "tests::open"),
+        site("4", "open", "open_store"),
+        site("5", "Button", "OldButton"),
+        site("6", "open", "pub(crate) open_all"),
+        site("7", "", "np"),
+        site("8", "*", "pub"),
+        site("9", "open", ""),
+    ];
+    let parsed = ParsedFile {
+        file: Some(file("shop/lib.rs", "shop", lang::RUST)),
+        imports,
+        ..ParsedFile::default()
+    };
+    store.insert_parsed(&parsed, COMMIT, NOW).unwrap();
+    let found = store.renamed_imports().unwrap();
+    let found: Vec<(&str, &str)> = found.iter().map(|i| (i.name.as_str(), i.alias.as_str())).collect();
+    assert_eq!(
+        found,
+        [
+            ("Button", "OldButton"),
+            ("open", "open_store"),
+            ("open", "pub(crate) open_all")
+        ]
+    );
 }

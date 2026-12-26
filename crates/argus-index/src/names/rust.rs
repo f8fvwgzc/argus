@@ -3,11 +3,16 @@
 //!
 //! A variable of Rust keeps its type and is bound from its `let` on, so one walk
 //! in the order of the source knows at each call what a name stands for. Names of
-//! types are written with the path that a `use` gives them, since nothing else of
-//! the file tells the resolver about its imports.
+//! types are written with the path that a `use` gives them, so that the resolver has
+//! no need of the `use`s of types ([`super::rust_uses`]). The same walk tells what a
+//! `use` in a function brings in for the calls there, and which types a declaration
+//! names ([`crate::type_uses`]).
 
+use super::rust_uses;
 use super::types::{FileTypes, Type, Types, OPEN};
 use super::{children, has_token, Ask, Use};
+use crate::type_uses;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -106,22 +111,6 @@ const MARKERS: &[&str] = &[
     "Sized",
     "Sync",
     "Unpin",
-];
-
-/// Types of the standard library that are a text, a number or a time for this
-/// purpose: their methods are no functions of a repository.
-const STD_VALUES: &[&str] = &[
-    "Cell",
-    "Duration",
-    "Formatter",
-    "Instant",
-    "Ordering",
-    "OsStr",
-    "OsString",
-    "Path",
-    "PathBuf",
-    "Range",
-    "SystemTime",
 ];
 
 /// Libraries that most repositories use. Their types are written with their path,
@@ -240,9 +229,40 @@ pub(crate) struct Receiver<'s> {
     pub name: &'s str,
 }
 
-/// The types of one file, and the calls on variables among `calls`, which are byte
-/// offsets of called names. Definitions are told by the byte offsets of their names.
-pub(crate) fn types<'s>(src: &'s [u8], root: Node, calls: &HashSet<usize>) -> (FileTypes, Vec<Receiver<'s>>) {
+/// A call whose first name a `use` brings in that the resolver is told of in no other
+/// way: one in the function itself, or one of a type that is called (`OrderId(7)`).
+pub(crate) struct Brought<'s> {
+    /// Byte offset of the called name.
+    pub call: usize,
+    /// The first name: `store` of `store::open()`, `open` of `open()`.
+    pub name: &'s str,
+    /// The path that the `use` gives it. It ends with `::*` for a name that the function
+    /// has from there or from the module around it, and is "" where two can have it.
+    pub path: String,
+}
+
+/// A type that a declaration names.
+pub(crate) struct NamedType {
+    /// Byte offset of the name of the function or the type that names it.
+    pub owner: usize,
+    /// `Order` for one of the file, and `crate::model::Order` for one that is imported.
+    pub path: String,
+    pub line: i64,
+}
+
+/// What [`read`] finds.
+pub(crate) struct Read<'s> {
+    pub types: FileTypes,
+    /// The calls on variables.
+    pub receivers: Vec<Receiver<'s>>,
+    pub brought: Vec<Brought<'s>>,
+    pub named: Vec<NamedType>,
+}
+
+/// The types of one file, and what is known of the names that its `calls` start with,
+/// which are byte offsets of called names. Definitions are told by the byte offsets of
+/// their names.
+pub(crate) fn read<'s>(src: &'s [u8], root: Node, calls: &HashSet<usize>) -> Read<'s> {
     let mut walk = Walk {
         src,
         calls,
@@ -254,13 +274,20 @@ pub(crate) fn types<'s>(src: &'s [u8], root: Node, calls: &HashSet<usize>) -> (F
         elsewhere: HashMap::new(),
         variants: HashMap::new(),
         receivers: Vec::new(),
+        brought: Vec::new(),
+        named: Vec::new(),
         depth: 0,
     };
     walk.enter(root, true);
     for n in children(root) {
         walk.node(n);
     }
-    (walk.types.finish(), walk.receivers)
+    Read {
+        types: walk.types.finish(),
+        receivers: walk.receivers,
+        brought: walk.brought,
+        named: walk.named,
+    }
 }
 
 /// The calls as the questions [`FileTypes::facts`] answers. `owner` gives the symbol
@@ -308,8 +335,25 @@ struct Items<'s, 't> {
     defined: HashMap<&'s str, Item<'t>>,
     /// Name -> the path it is imported from.
     imported: HashMap<&'s str, String>,
+    /// Those of them that `#[cfg]` imports from one path or another.
+    several: HashSet<&'s str>,
+    /// The modules of which everything is imported.
+    globs: Vec<String>,
+    is_module: bool,
+    /// The resolver is told what is imported here ([`rust_uses::sites`]): a file or a
+    /// `mod` in one, and nothing in a function.
+    is_told: bool,
     /// A module that does not see what is around it.
     closed: bool,
+}
+
+impl Items<'_, '_> {
+    /// Whether a path means something else in a module further in: `super::store::Order`,
+    /// `store::Order` beside a `mod store;`.
+    fn is_near(&self, path: &str) -> bool {
+        let first = path.split("::").next().unwrap_or(path);
+        matches!(first, "self" | "super") || self.defined.contains_key(first) || self.imported.contains_key(first)
+    }
 }
 
 struct Walk<'s, 't, 'c> {
@@ -326,6 +370,8 @@ struct Walk<'s, 't, 'c> {
     /// (enum, name) -> a variant, which is a class with the fields of it.
     variants: HashMap<(usize, &'s str), usize>,
     receivers: Vec<Receiver<'s>>,
+    brought: Vec<Brought<'s>>,
+    named: Vec<NamedType>,
     depth: usize,
 }
 
@@ -346,6 +392,8 @@ impl<'s, 't> Walk<'s, 't, '_> {
     /// Opens the scope of the items that are written directly in `list`.
     fn enter(&mut self, list: Node<'t>, is_module: bool) {
         let mut items = Items {
+            is_module,
+            is_told: is_module && self.items.iter().all(|around| around.is_told),
             closed: is_module && !self.items.is_empty(),
             ..Items::default()
         };
@@ -383,49 +431,20 @@ impl<'s, 't> Walk<'s, 't, '_> {
 
     /// Reads a `use`.
     fn import(&self, argument: Node<'t>, items: &mut Items<'s, 't>) {
-        // What is read yet, with the path in front of it and the last name of that.
-        let mut stack = vec![(argument, String::new(), "")];
-        while let Some((node, before, module)) = stack.pop() {
-            let path = |node: Node| {
-                let written: String = self.text(node).split_whitespace().collect();
-                match before.as_str() {
-                    "" => written,
-                    _ => format!("{before}::{written}"),
-                }
-            };
-            match node.kind() {
-                "use_list" => stack.extend(children(node).into_iter().map(|n| (n, before.clone(), module))),
-                "scoped_use_list" => {
-                    if let (Some(of), Some(list)) = (node.child_by_field_name("path"), node.child_by_field_name("list"))
-                    {
-                        let name = of.child_by_field_name("name").unwrap_or(of);
-                        stack.push((list, path(of), self.text(name)));
-                    }
-                }
-                // `use super::*` in the tests of a file.
-                "use_wildcard" => {
-                    let of = children(node).first().map(|n| path(*n)).unwrap_or_default();
-                    if of == "super" {
+        for (name, path) in rust_uses::names(argument, self.src) {
+            match name {
+                "*" => {
+                    // `use super::*` in the tests of a file.
+                    if path == "super" {
                         items.closed = false;
                     }
+                    items.globs.push(path);
                 }
-                "use_as_clause" => {
-                    if let (Some(of), Some(alias)) =
-                        (node.child_by_field_name("path"), node.child_by_field_name("alias"))
-                    {
-                        items.imported.insert(self.text(alias), path(of));
+                name if name != path => {
+                    if items.imported.get(name).is_some_and(|other| *other != path) {
+                        items.several.insert(name);
                     }
-                }
-                // `use shop::{self, Store}`
-                "self" if !before.is_empty() => {
-                    items.imported.insert(module, before);
-                }
-                "identifier" | "scoped_identifier" => {
-                    let name = node.child_by_field_name("name").unwrap_or(node);
-                    let of = path(node);
-                    if of.contains("::") {
-                        items.imported.insert(self.text(name), of);
-                    }
+                    items.imported.insert(name, path);
                 }
                 _ => {}
             }
@@ -438,7 +457,10 @@ impl<'s, 't> Walk<'s, 't, '_> {
             "struct_item" | "union_item" => {
                 if let Some((id, name)) = self.name_of(node) {
                     self.types.class(id, name);
-                    self.with_generics(node, |walk| walk.fields(node, id));
+                    self.with_generics(node, |walk| {
+                        walk.fields(node, id);
+                        walk.note_types(id, node);
+                    });
                 }
             }
             "enum_item" => {
@@ -446,6 +468,7 @@ impl<'s, 't> Walk<'s, 't, '_> {
                 self.types.class(id, name);
                 let variants = node.child_by_field_name("body").map(children).unwrap_or_default();
                 self.with_generics(node, |walk| {
+                    walk.note_types(id, node);
                     for variant in variants.into_iter().filter(|v| v.kind() == "enum_variant") {
                         if let Some((at, name)) = walk.name_of(variant) {
                             walk.variants.insert((id, name), at);
@@ -454,6 +477,11 @@ impl<'s, 't> Walk<'s, 't, '_> {
                         }
                     }
                 });
+            }
+            "type_item" => {
+                if let Some((id, _)) = self.name_of(node) {
+                    self.with_generics(node, |walk| walk.note_types(id, node));
+                }
             }
             "trait_item" => {
                 if let Some((id, name)) = self.name_of(node) {
@@ -593,16 +621,61 @@ impl<'s, 't> Walk<'s, 't, '_> {
         None
     }
 
-    fn imported(&self, name: &str) -> Option<&String> {
+    /// The path that a `use` gives a name, as code at this place can write it.
+    fn imported(&self, name: &str) -> Option<Cow<'_, str>> {
+        let mut levels = 0;
         for items in self.items.iter().rev() {
-            if let Some(found) = items.imported.get(name) {
-                return Some(found);
+            if let Some(path) = items.imported.get(name) {
+                // What `use super::store::Order` brings into the file is `super::Order`
+                // for its tests with their `use super::*`.
+                return Some(match levels > 0 && items.is_near(path) {
+                    true => Cow::Owned(format!("{}{name}", "super::".repeat(levels))),
+                    false => Cow::Borrowed(path),
+                });
             }
             if items.closed || items.defined.contains_key(name) {
                 return None;
             }
+            levels += usize::from(items.is_module);
         }
         None
+    }
+
+    /// Notes the types that a declaration names in its parameters, its result, its fields
+    /// and its bounds.
+    fn note_types(&mut self, owner: usize, declaration: Node<'t>) {
+        for name in type_uses::names_of_rust(declaration) {
+            if let Some(path) = self.type_path(name) {
+                let line = line(name);
+                self.named.push(NamedType { owner, path, line });
+            }
+        }
+    }
+
+    /// The path of a type that the repository can have. `None` where a `use store::*` in
+    /// the function itself can bring in the name.
+    fn type_path(&self, node: Node<'t>) -> Option<String> {
+        if node.kind() == "scoped_type_identifier" {
+            return self.path(node).filter(|path| !is_of_library(path));
+        }
+        let name = self.text(node);
+        if matches!(name, "Self" | "_") || self.generic(name).is_some() {
+            return None;
+        }
+        let has_name = |items: &Items| items.defined.contains_key(name) || items.imported.contains_key(name);
+        let mut near = self.items.iter().rev().take_while(|items| !items.is_told);
+        if near
+            .find(|items| has_name(items) || !items.globs.is_empty())
+            .is_some_and(|items| !has_name(items) || items.several.contains(name))
+        {
+            return None;
+        }
+        match (self.item(name), self.imported(name)) {
+            (Some(Item::Type(_) | Item::Several), _) => Some(name.to_string()),
+            (Some(_), _) => None,
+            (None, Some(path)) => (!is_of_library(&path)).then(|| path.into_owned()),
+            (None, None) => (!is_of_language(name)).then(|| name.to_string()),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -653,7 +726,7 @@ impl<'s, 't> Walk<'s, 't, '_> {
         };
         let name = match self.imported(self.text(of)) {
             // `use crate::error::Result as ShopResult`
-            Some(path) if last(path) == "Result" => "Result",
+            Some(path) if last(&path) == "Result" => "Result",
             _ => last(self.text(of)),
         };
         if self.is_own(of, name) {
@@ -748,7 +821,10 @@ impl<'s, 't> Walk<'s, 't, '_> {
             Some(Item::Several) => Type::Named(name.to_string()),
             Some(_) => Type::Unknown,
             None => match self.imported(name) {
-                Some(path) => self.at_path(path.clone()),
+                Some(path) => {
+                    let path = path.into_owned();
+                    self.at_path(path)
+                }
                 None if is_of_language(name) => Type::Unknown,
                 None => Type::Named(name.to_string()),
             },
@@ -771,7 +847,7 @@ impl<'s, 't> Walk<'s, 't, '_> {
 
     fn at_path(&mut self, path: String) -> Type<'s> {
         let name = last(&path);
-        let of_library = (is_of_language(name) || STD_VALUES.contains(&name)) && is_of_library(&path);
+        let of_library = is_of_language(name) && is_of_library(&path);
         // `crate::error::Result` without arguments does not say what is in it.
         match of_library || name == "Result" {
             true => Type::Unknown,
@@ -969,8 +1045,8 @@ impl<'s, 't> Walk<'s, 't, '_> {
                     Some(_) => Type::Unknown,
                     None if is_type_name(name) => Type::Unknown,
                     None => match self.imported(name) {
-                        Some(path) if is_of_library(path) => Type::Unknown,
-                        Some(path) => Type::Returned(path.clone()),
+                        Some(path) if is_of_library(&path) => Type::Unknown,
+                        Some(path) => Type::Returned(path.into_owned()),
                         None => Type::Returned(name.to_string()),
                     },
                 }
@@ -1284,10 +1360,13 @@ impl<'s, 't> Walk<'s, 't, '_> {
                 let function = function.map(|f| f.child_by_field_name("function").unwrap_or(f));
                 match function.map(|f| (f.kind(), f)) {
                     Some(("field_expression", member)) => self.note(member),
+                    Some(("identifier", name)) => self.note_brought(name, name),
                     Some(("scoped_identifier", path)) => {
-                        let of = path.child_by_field_name("path").filter(|of| of.kind() == "identifier");
-                        if let (Some(of), Some(called)) = (of, path.child_by_field_name("name")) {
-                            self.note_imported(of, called);
+                        if let (Some(first), Some(called)) = (first_of(path), path.child_by_field_name("name")) {
+                            if path.child_by_field_name("path") == Some(first) {
+                                self.note_imported(first, called);
+                            }
+                            self.note_brought(first, called);
                         }
                     }
                     _ => {}
@@ -1330,6 +1409,15 @@ impl<'s, 't> Walk<'s, 't, '_> {
 
     fn function(&mut self, node: Node<'t>) {
         self.with_generics(node, |walk| {
+            let owner = match (node.kind(), &walk.this) {
+                // A function of a trait that has no body is no symbol.
+                ("function_signature_item", Type::Own(id, _)) => Some(*id),
+                ("function_signature_item", _) => None,
+                _ => walk.name_of(node).map(|(at, _)| at),
+            };
+            if let Some(owner) = owner {
+                walk.note_types(owner, node);
+            }
             if let (Some((at, _)), Some(written)) = (walk.name_of(node), node.child_by_field_name("return_type")) {
                 let mut of = walk.written(written);
                 let modifiers = children(node).into_iter().find(|n| n.kind() == "function_modifiers");
@@ -1442,7 +1530,9 @@ impl<'s, 't> Walk<'s, 't, '_> {
                 "unary_expression" if has_token(of, "*") => of.named_child(0),
                 _ => None,
             };
-            let Some(inner) = inner else { return };
+            let Some(inner) = inner else {
+                return self.note_made(of, called);
+            };
             of = inner;
         };
         then.reverse();
@@ -1450,16 +1540,42 @@ impl<'s, 't> Walk<'s, 't, '_> {
         self.receiver(first, called, then);
     }
 
+    /// Notes the type that a call starts with and that no variable has: `Step::First.name()`,
+    /// `OrderId(7).show()`, `Store::open(path)` with the `.load()` on a line of its own.
+    fn note_made(&mut self, of: Node<'t>, called: Node<'t>) {
+        let made = match of.kind() {
+            "call_expression" => of.child_by_field_name("function"),
+            "struct_expression" => of.child_by_field_name("name"),
+            _ => Some(of),
+        };
+        let made = made.map(|made| made.child_by_field_name("function").unwrap_or(made));
+        let first = made.and_then(|made| match made.kind() {
+            "type_identifier" => Some(made),
+            _ => first_of(made),
+        });
+        if let Some(first) = first {
+            self.note_type(first, called);
+        }
+    }
+
+    /// Notes where such a type is imported from, but for those of a library.
+    fn note_type(&mut self, first: Node<'t>, called: Node<'t>) {
+        let path = self.imported(self.text(first));
+        if path.is_some_and(|path| !is_of_library(&path)) {
+            self.note_imported(first, called);
+        }
+    }
+
     /// Notes where the type of `Store::open()` is imported from: two modules can have
-    /// a `Store`, and the resolver sees no `use`. A variant (`Event::Opened(1)`) is no
-    /// function.
+    /// a `Store`, and the resolver is not told every `use` of a type
+    /// ([`rust_uses::sites`]). A variant (`Event::Opened(1)`) is no function.
     fn note_imported(&mut self, of: Node<'t>, called: Node<'t>) {
         let name = self.text(of);
         let is_asked = self.calls.contains(&called.start_byte()) && is_type_name(name);
         if !is_asked || is_type_name(self.text(called)) || self.generic(name).is_some() {
             return;
         }
-        if let Some(path) = self.imported(name).cloned() {
+        if let Some(path) = self.imported(name).map(Cow::into_owned) {
             let of_path = self.at_path(path);
             self.types.found(called.start_byte(), of_path, Vec::new());
             self.receivers.push(Receiver {
@@ -1468,6 +1584,65 @@ impl<'s, 't> Walk<'s, 't, '_> {
                 name,
             });
         }
+    }
+
+    /// Notes that a `use` in the function itself brings in the `first` name of what is
+    /// called, a function or a module. Also where a `use` anywhere brings in what
+    /// `OrderId(7)` makes. For `Store::open()` [`Self::note_imported`] does it.
+    fn note_brought(&mut self, first: Node<'t>, called: Node<'t>) {
+        let name = self.text(first);
+        let call = called.start_byte();
+        if !self.calls.contains(&call) {
+            return;
+        }
+        let is_bare = first == called;
+        if is_type_name(name) {
+            let path = match self.is_open(name) {
+                true => Some(String::new()),
+                false => self.imported(name).map(Cow::into_owned),
+            };
+            if let Some(path) = path.filter(|_| is_bare) {
+                self.brought.push(Brought { call, name, path });
+            }
+            return;
+        }
+        // A variable hides a function, and no module.
+        if is_bare && self.variables.iter().any(|scope| scope.contains_key(name)) {
+            return;
+        }
+        for items in self.items.iter().rev().take_while(|items| !items.is_told) {
+            if items.defined.contains_key(name) {
+                return;
+            }
+            let of_modules = || items.globs.iter().filter(|path| !is_type_name(last(path)));
+            let path = match (items.imported.get(name), of_modules().count()) {
+                (Some(_), _) if items.several.contains(name) => String::new(),
+                (Some(path), _) => path.clone(),
+                (None, 1) if is_bare => of_modules().map(|path| format!("{path}::*")).collect(),
+                (None, 2..) if is_bare => String::new(),
+                _ if items.closed => return,
+                _ => continue,
+            };
+            self.brought.push(Brought { call, name, path });
+            return;
+        }
+    }
+
+    /// Whether the function itself says that a type or a variant can be another one than
+    /// its module has: `use Shape::*`, or two `use` of the name.
+    fn is_open(&self, name: &str) -> bool {
+        if matches!(name, "Some" | "Ok" | "Err") {
+            return false;
+        }
+        for items in self.items.iter().rev().take_while(|items| !items.is_told) {
+            if items.defined.contains_key(name) || items.imported.contains_key(name) {
+                return items.several.contains(name);
+            }
+            if items.globs.iter().any(|path| is_type_name(last(path))) {
+                return true;
+            }
+        }
+        false
     }
 
     fn receiver(&mut self, first: Node<'t>, called: Node<'t>, then: Vec<&'s str>) {
@@ -1512,21 +1687,34 @@ impl<'s, 't> Walk<'s, 't, '_> {
             if n.kind() != "identifier" || !starts {
                 continue;
             }
-            if kind(i + 1) == "::" && kind(i + 2) == "identifier" {
-                self.note_imported(*n, all[i + 2]);
+            let mut end = i;
+            while kind(end + 1) == "::" && kind(end + 2) == "identifier" {
+                end += 2;
             }
-            if !are_known {
+            if end == i + 2 {
+                self.note_imported(*n, all[end]);
+            }
+            self.note_brought(*n, all[end]);
+            let mut then = Vec::new();
+            let mut at = end + 1;
+            // `Store::open(path)?.load()`, `Step::First.name()`
+            let is_made = is_type_name(self.text(*n)) && (end > i || kind(at) == "token_tree");
+            if is_made {
+                at += usize::from(kind(at) == "token_tree");
+                at += usize::from(kind(at) == "?");
+            } else if end > i || !are_known {
                 continue;
             }
-            let mut then = Vec::new();
-            let mut at = i + 1;
             while kind(at) == "." && matches!(kind(at + 1), "identifier" | "integer_literal") {
                 let called = all[at + 1];
                 at += 2;
                 then.push(self.text(called));
                 if kind(at) == "token_tree" && self.text(all[at]).starts_with('(') {
                     if self.calls.contains(&called.start_byte()) {
-                        self.receiver(*n, called, then.clone());
+                        match is_made {
+                            true => self.note_type(*n, called),
+                            false => self.receiver(*n, called, then.clone()),
+                        }
                     }
                     at += 1;
                 }
@@ -1555,13 +1743,23 @@ fn last(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path).trim()
 }
 
+/// The first name of a path: `store` of `store::files::open`. None for one that starts
+/// with `crate`, `self` or `super`.
+fn first_of(path: Node) -> Option<Node> {
+    let mut first = path;
+    while first.kind() == "scoped_identifier" {
+        first = first.child_by_field_name("path")?;
+    }
+    (first.kind() == "identifier").then_some(first)
+}
+
 /// `Vec` of `Vec::<Store>` and `Vec<Store>`.
 fn without_arguments(path: &str) -> &str {
     let name = path.split('<').next().unwrap_or(path);
     name.strip_suffix("::").unwrap_or(name)
 }
 
-fn is_type_name(name: &str) -> bool {
+pub(super) fn is_type_name(name: &str) -> bool {
     name.starts_with(char::is_uppercase)
 }
 

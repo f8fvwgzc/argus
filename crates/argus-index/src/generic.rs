@@ -6,21 +6,25 @@
 //! ...) and call sites (`@reference.call`), each with its `@name`. That is
 //! enough for symbols with line ranges, qualified names from how definitions
 //! nest, and call sites with their receiver. Import sites are extracted for Go
-//! ([`crate::go`]), and for Java, Kotlin and C# ([`crate::packages`]), where they
-//! say which package or namespace a name is of. Argus does not resolve the module
-//! systems of the others, so a call into another file is matched by name and is
-//! at most `inferred` there.
+//! ([`crate::go`]), for Rust ([`crate::names::rust_uses`]), and for Java, Kotlin
+//! and C# ([`crate::packages`]), where they say which package or namespace a name
+//! is of. Argus does not resolve the module systems of the others, so a call into
+//! another file is matched by name and is at most `inferred` there.
 
+mod chains;
 mod grammars;
 mod hidden;
 mod tags;
 mod text;
 
-use crate::facts::fact_site;
-use crate::names::{blocks, rust};
+use crate::facts::{fact_about, fact_site};
+use crate::names::{blocks, rust, rust_uses};
+use crate::type_uses::{self, TypeUse};
 use crate::{cap_body, go, unique_ids};
 use anyhow::{anyhow, Context, Result};
-use argus_core::{fact, file_id, kind, lang, stable_id, symbol_id, CallSite, FactSite, FileRec, ParsedFile, SymbolRec};
+use argus_core::{
+    bound, fact, file_id, kind, lang, stable_id, symbol_id, CallSite, FactSite, FileRec, ParsedFile, SymbolRec,
+};
 use grammars::{by_extension, position, Grammar, Qualifier, Query, GRAMMARS};
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -177,6 +181,8 @@ struct File<'a> {
     path: &'a str,
     service: &'a str,
     src: &'a [u8],
+    /// The source as the receivers of calls are read from it ([`chains`]).
+    chained: Cow<'a, [u8]>,
     lines: Lines,
     /// The text of each line, for doc comments.
     text: SourceLines<'a>,
@@ -196,6 +202,7 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
         path: rel_path,
         service,
         src,
+        chained: chains::with_points_below(src, GRAMMARS[i].lang, GRAMMARS[i].comment),
         lines: Lines::new(src),
         text: SourceLines::new(text.lines().collect()),
         grammar: &GRAMMARS[i],
@@ -240,6 +247,8 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
             packages = go::PackageUses::of(&text, code, &names);
         }
         out.imports = imports;
+    } else if file.grammar.lang == lang::RUST {
+        out.imports = rust_uses::sites(rel_path, file.tree.root_node(), src);
     } else {
         out.imports = crate::packages::imports(rel_path, file.grammar.lang, &text);
     }
@@ -261,7 +270,12 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
         crate::jvm_types::add(&mut out, rel_path, file.grammar.lang, file.grammar.language.into(), src);
         let hidden = hidden::receivers(&file, &calls, &defs, &ids, &module_id, &out);
         out.facts.extend(hidden);
+        crate::type_uses::add(&mut out, rel_path, file.grammar.lang, file.tree.root_node(), src);
         crate::stacks::add(&mut out, rel_path, file.grammar.lang, file.grammar.language.into(), src);
+    }
+    crate::members::add(&mut out, rel_path, file.grammar.lang, file.tree.root_node(), src);
+    if file.grammar.lang == lang::RUST {
+        crate::kept::add(&mut out, rel_path, lang::RUST, file.tree.root_node(), src, false);
     }
     unique_ids(&mut out);
     Ok(out)
@@ -290,9 +304,13 @@ fn tags_for<'q>(query: &'q TagsQuery, grammar: &Grammar, src: &[u8]) -> Result<(
 /// and a declaration the file also defines is that definition.
 fn definition_symbols(file: &File, defs: &[Definition], ids: &[String]) -> Vec<SymbolRec> {
     let defined: HashSet<&str> = defs.iter().filter(|d| !d.declaration).map(|d| d.id.as_str()).collect();
+    // The block can come first, and has the id that the type has.
+    let of_itself = defs.iter().filter(|d| d.def != Def::Impl && !d.def.is_marker());
+    let types: HashSet<&str> = of_itself.map(|d| d.id.as_str()).collect();
     defs.iter()
         .enumerate()
         .filter(|(k, d)| d.id == ids[*k] && !d.def.is_marker())
+        .filter(|(_, d)| d.def != Def::Impl || !types.contains(d.id.as_str()))
         .filter(|(_, d)| !(d.declaration && defined.contains(d.id.as_str())))
         .map(|(k, d)| symbol(file, d, defs.get(k + 1)))
         .collect()
@@ -390,6 +408,7 @@ fn module_symbol(file: &File, module: &str, id: &str, defs: &[Definition]) -> Sy
         kind: kind::MODULE.into(),
         signature: String::new(),
         doc: text::module_doc(&file.text.text, file.grammar.comment, &starts),
+        prose: String::new(),
         body: String::new(),
         file_path: file.path.to_string(),
         service: file.service.to_string(),
@@ -404,7 +423,7 @@ fn module_symbol(file: &File, module: &str, id: &str, defs: &[Definition]) -> Sy
 fn symbol(file: &File, d: &Definition, next: Option<&Definition>) -> SymbolRec {
     let start_line = file.lines.line(d.range.start);
     let doc = match d.docs.as_deref() {
-        Some(docs) => text::first_doc_line(docs.lines()),
+        Some(docs) => text::doc_of(docs.lines()),
         None => file
             .text
             .leading_doc((start_line - 1) as usize, file.grammar.comment, &d.name),
@@ -419,7 +438,8 @@ fn symbol(file: &File, d: &Definition, next: Option<&Definition>) -> SymbolRec {
         qualified_name: d.qualified_name.clone(),
         kind: d.kind.into(),
         signature: text::signature(file.src, &file.lines, d.range.start, d.name_start, header_end),
-        doc,
+        doc: doc.line,
+        prose: doc.prose,
         body: cap_body(&file.src[d.range.clone()]),
         file_path: file.path.to_string(),
         service: file.service.to_string(),
@@ -456,13 +476,19 @@ fn call_site(file: &File, t: &Tag, owner: Option<&Definition>, caller_id: &str) 
         "new" => String::new(),
         // A cascade (`sb..write(a)`) calls on what it starts with.
         "cascade" => text::cascade_target(file.src, t.range.start, t.name_range.start, self_var),
-        _ => text::receiver_before(file.src, t.name_range.start, file.grammar.calls, self_var),
+        _ => text::receiver_before(&file.chained, t.name_range.start, file.grammar.calls, self_var),
     };
     // One token that holds its package (Perl's `Shop::Money::fmt`).
     if file.grammar.lang == lang::PERL {
         if let Some((package, last)) = name.clone().rsplit_once("::") {
             receiver = package.to_string();
             name = last.to_string();
+        }
+    }
+    // `store::open()` calls a function of a module, whatever a variable `store` holds.
+    if file.grammar.lang == lang::RUST {
+        if let Some(path) = text::module_before(file.src, t.name_range.start) {
+            receiver = path.to_string();
         }
     }
     // Elixir's `user.email` on a variable, without parentheses, reads a field.
@@ -473,7 +499,11 @@ fn call_site(file: &File, t: &Tag, owner: Option<&Definition>, caller_id: &str) 
     // is not known (`sb.apply { append(x) }` appends to `sb`). It is written as
     // Kotlin writes that receiver: `this@apply`.
     if let Some(lambda) = owner.filter(|o| o.def == Def::Lambda && receiver.is_empty()) {
-        receiver = format!("this@{}", text::lambda_label(file.src, lambda.range.start));
+        let label = text::lambda_label(file.src, lambda.range.start);
+        // In a class `Row`, `this@Row` is the row itself and not what `Row { cell() }` gives.
+        let is_around = lambda.qualified_name.split('.').any(|name| name == label);
+        let is_taken = is_around && label.starts_with(char::is_uppercase);
+        receiver = format!("this@{}", if is_taken { "lambda" } else { &label });
     }
     let line = file.lines.line(t.name_range.start);
     let col = t.column.to_string();
@@ -487,11 +517,10 @@ fn call_site(file: &File, t: &Tag, owner: Option<&Definition>, caller_id: &str) 
     })
 }
 
-/// A `bound` fact for each bare call of a local value (a closure, a parameter),
-/// or of a name a Rust `use` inside a function or a module brings in. One too
-/// where a variable has the name of one of the `packages` of a Go file. The tags
-/// do not say it, so the file is walked a second time, but only when a called name
-/// is also written somewhere as no call.
+/// A `bound` fact for each bare call of a local value (a closure, a parameter).
+/// One too where a variable has the name of one of the `packages` of a Go file. The
+/// tags do not say it, so the file is walked a second time, but only when a called
+/// name is also written somewhere as no call.
 fn local_calls<'t, 'q: 't>(
     file: &File,
     calls: impl Iterator<Item = &'t &'t Tag<'q>>,
@@ -504,15 +533,9 @@ fn local_calls<'t, 'q: 't>(
     let Some(src) = std::str::from_utf8(file.src).ok().filter(|_| blocks::reads(lang)) else {
         return Vec::new();
     };
-    // `->` is a member of something in C, and the start of a lambda's body in Kotlin.
-    let arrow = matches!(lang, lang::C | lang::CPP | lang::CUDA | lang::OBJC);
-    let is_bare = |r: &Range<usize>| {
-        let before = src[..r.start].trim_end();
-        !before.ends_with(['.', ':']) && !(arrow && before.ends_with("->"))
-    };
     let bare = calls
         .map(|t| &t.name_range)
-        .filter(|r| is_bare(r))
+        .filter(|r| !is_member(lang, &file.chained[..r.start]))
         .filter_map(|r| Some((r.start, src.get(r.clone())?)));
     let calls = blocks::Calls {
         at: bare.chain(packages.at.iter().copied()).collect(),
@@ -537,20 +560,69 @@ fn local_calls<'t, 'q: 't>(
         .collect()
 }
 
-/// What a Rust file says of the types of variables, fields and results.
+/// Whether the text `before` a called name makes it a member of something: `sink.load`,
+/// `util::load`, and `sink:load` in Lua. One colon is the end of a key, of a case or of a
+/// label in the other languages (`Arm { with: load(1) }`), and two points make a range
+/// (`0..load(3)`), join two texts or copy the rest of a value.
+fn is_member(lang: &str, before: &[u8]) -> bool {
+    let mut before = before;
+    while let [rest @ .., b' ' | b'\t'] = before {
+        before = rest;
+    }
+    let is_path = before.ends_with(b"::");
+    let is_behind_sign = match lang {
+        // `->` is the start of a lambda's body in Kotlin.
+        lang::C | lang::CPP | lang::CUDA | lang::OBJC => is_path || before.ends_with(b"->"),
+        // `::again::` is a label.
+        lang::LUA | lang::LUAU => before.ends_with(b":") && !is_path,
+        // `1 :: load(1)` is a list with one more in front.
+        lang::SCALA => false,
+        _ => is_path,
+    };
+    is_behind_sign || (before.ends_with(b".") && !before.ends_with(b".."))
+}
+
+/// What a Rust file says of the types of variables, fields and results, of the types that
+/// its declarations name, and of what a `use` in a function brings in for the calls there.
 fn rust_types(file: &File, calls: &[&Tag], defs: &[Definition], ids: &[String], module_id: &str) -> Vec<FactSite> {
     let called: HashSet<usize> = calls.iter().map(|t| t.name_range.start).collect();
-    let (types, receivers) = rust::types(file.src, file.tree.root_node(), &called);
-    let at: Vec<usize> = receivers.iter().map(|r| r.call).collect();
+    let read = rust::read(file.src, file.tree.root_node(), &called);
+    let asked = read.receivers.iter().map(|r| r.call);
+    let at: Vec<usize> = asked.chain(read.brought.iter().map(|b| b.call)).collect();
     let owners = innermost(defs, at.iter().copied());
     let owners: HashMap<usize, Option<usize>> = at.into_iter().zip(owners).collect();
-    let asks = rust::asks(&types, receivers, |call| {
+    let owner = |call: usize| {
         let owner = owners.get(&call).copied().flatten();
         let id = owner.map_or(module_id, |o| ids[o].as_str());
         (id.to_string(), file.lines.line(call))
-    });
+    };
+    let asks = rust::asks(&read.types, read.receivers, owner);
     let defined = defs.iter().zip(ids).map(|(d, id)| (d.name_start, id.clone())).collect();
-    types.facts(file.path, &asks, &defined)
+    let mut facts = read.types.facts(file.path, &asks, &defined);
+    facts.extend(read.brought.iter().map(|brought| {
+        let (owner, line) = owner(brought.call);
+        let says = fact_site(
+            file.path,
+            &owner,
+            fact::BOUND,
+            brought.name,
+            bound::IMPORT,
+            (line, line),
+            true,
+        );
+        fact_about(&brought.path, says)
+    }));
+    facts.extend(type_uses::facts(
+        file.path,
+        read.named.iter().filter_map(|named| {
+            Some(TypeUse {
+                owner: defined.get(&named.owner)?,
+                name: &named.path,
+                line: named.line,
+            })
+        }),
+    ));
+    facts
 }
 
 /// PowerShell command names are case-insensitive: a call written `get-tax`

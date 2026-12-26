@@ -4888,7 +4888,7 @@ impl Daemon {
         let bulky: Vec<Value> = lock(&repo.bulky)
             .iter()
             .map(|d| {
-                let file = repo.root.join(argus_index::ignore_file(&repo.root, &d.path));
+                let file = repo.root.join(d.ignore_file(&repo.root));
                 json!({ "path": d.path, "bytes": d.bytes, "files": d.files, "reason": d.reason, "ignore_line": d.ignore_line(), "ignore_file": file.to_string_lossy() })
             })
             .collect();
@@ -7478,7 +7478,7 @@ mod tests {
         let known = brief();
         let text = known.text.unwrap();
         assert!(known.whole && text.contains("Make warm_cache fast"), "{text}");
-        assert!(text.contains("a.py:1-2  function a.warm_cache"), "{text}");
+        assert!(text.contains("a.py:1-2  function warm_cache"), "{text}");
         if let RepoState::Ready(server) = &*lock(&daemon.holding(&project).unwrap().state) {
             server.set_rebuilding(true);
         }

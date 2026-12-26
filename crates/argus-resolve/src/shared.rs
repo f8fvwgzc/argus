@@ -8,7 +8,7 @@
 use crate::schema::{is_aside, is_numbered};
 use crate::written::folder_of;
 use argus_core::schema::SchemaSource;
-use argus_core::{fact, kind, ResolveInput};
+use argus_core::{described, fact, kind, FactSite, ResolveInput};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Stands for the service of a table that the services of the repository share.
@@ -31,9 +31,13 @@ pub(crate) fn working_files(input: &ResolveInput) -> HashSet<&str> {
                 | fact::QUEUE_CONSUME
         )
     };
-    // Many a function is given something that is called `app`.
-    let working = input.facts.iter();
-    let working = working.filter(|f| is_work(&f.kind) && f.detail != fact::GIVEN);
+    // Many a function is given something that is called `app`, and what is only one when
+    // another file says so is none here.
+    let is_open = |f: &FactSite| {
+        let is_queue = f.kind == fact::QUEUE_PUBLISH && f.key.is_empty();
+        is_queue || [fact::GIVEN, described::IF_CLIENT].contains(&f.detail.as_str())
+    };
+    let working = input.facts.iter().filter(|f| is_work(&f.kind) && !is_open(f));
     working.map(|f| f.file_path.as_str()).collect()
 }
 

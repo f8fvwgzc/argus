@@ -254,7 +254,7 @@ fn assert_empty_graph(store: &Store) {
     assert!(store.file_hashes().unwrap().is_empty());
     assert_eq!(store.repository().unwrap(), None);
     assert_eq!(store.last_run().unwrap(), None);
-    let input = store.load_resolve_input().unwrap();
+    let input = resolver_input(store);
     assert!(input.files.is_empty() && input.symbols.is_empty() && input.calls.is_empty());
     assert!(input.imports.is_empty() && input.facts.is_empty() && input.schema.is_empty());
     assert_eq!(store.schema().unwrap(), argus_core::schema::Schema::default());

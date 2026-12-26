@@ -111,6 +111,39 @@ fn identifiers_are_found_by_their_words() {
 }
 
 #[test]
+fn the_words_of_a_whole_comment_find_the_symbol_and_are_not_shown() {
+    on_both_backends(|store| {
+        let f = file("library/overdue.py", "library", lang::PYTHON);
+        let days = argus_core::SymbolRec {
+            doc: "The days a book is overdue.".into(),
+            prose: "nobody pays late fee overdue renewal covered".into(),
+            ..sym(&f, "library.overdue.overdue_days", kind::FUNCTION, 3, 12)
+        };
+        let other = sym(&f, "library.overdue.title_of", kind::FUNCTION, 14, 20);
+        let p = ParsedFile {
+            file: Some(f),
+            symbols: vec![days.clone(), other],
+            ..ParsedFile::default()
+        };
+        store.insert_parsed(&p, COMMIT, NOW).unwrap();
+        assert_eq!(
+            names(&search_in(store, "a late fee after the renewal", None, 5)),
+            vec!["overdue_days"]
+        );
+        // A word the names have already is not stored again.
+        assert_eq!(
+            stored_search_text(store, &days.id),
+            format!("{} nobody pays late fee renewal covered", base_search_text(&days))
+        );
+        let shown = store.nodes(std::slice::from_ref(&days.id)).unwrap();
+        assert_eq!(shown[0].doc, "The days a book is overdue.");
+        let texts = store.search_texts(&[days.id.clone(), "nothing".into()]).unwrap();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[&days.id], stored_search_text(store, &days.id));
+    });
+}
+
+#[test]
 fn rationale_comments_are_searched_as_the_symbol_they_explain() {
     on_both_backends(|store| {
         let f = file("billing/tax.py", "billing", lang::PYTHON);
@@ -337,6 +370,14 @@ fn facts_keep_awkward_text_and_come_in_thousands() {
     assert_eq!(facts, expected, "key, detail and the literal flag come back as staged");
     assert_eq!(store.facts_of(&asked, fact::DB_READ).unwrap().len(), 1667);
     assert_eq!(store.facts_of(&asked[..3], fact::RATIONALE).unwrap().len(), 1);
+    // The whole of a kind needs no ids, and comes in the same order.
+    assert_eq!(store.facts_of_kind(fact::RATIONALE).unwrap(), facts);
+    let reads = store.facts_of_kind(fact::DB_READ).unwrap();
+    assert_eq!(reads, store.facts_of(&asked, fact::DB_READ).unwrap());
+    assert_eq!(reads.len(), 1667);
+    for kind in [fact::ROLE, "", AWKWARD[0]] {
+        assert!(store.facts_of_kind(kind).unwrap().is_empty(), "{kind:?}");
+    }
 }
 
 #[test]
@@ -597,8 +638,16 @@ fn top_ranked_orders_real_symbols_by_rank() {
     assert_eq!(ranked(None, Some(-1), 100).len(), expected.len() - 4);
     assert!(ranked(None, Some(99), 10).is_empty());
 
-    // Limits, and services that do not exist.
+    // Limits, and services that do not exist. Of equal ranks the first by name stay.
     assert_eq!(ranked(None, None, 1), named(&[("save_order", 0.4)]));
+    assert_eq!(
+        ranked(None, None, 2),
+        named(&[("save_order", 0.4), ("create_order", 0.3)])
+    );
+    assert_eq!(
+        ranked(Some("orders_api"), None, 3),
+        named(&[("save_order", 0.4), ("create_order", 0.3), ("publish_created", 0.0)])
+    );
     assert!(ranked(None, None, 0).is_empty());
     for service in ["billing", ""].iter().chain(AWKWARD) {
         assert!(ranked(Some(service), None, 10).is_empty(), "{service:?}");
@@ -659,7 +708,7 @@ fn metrics_take_thousands_of_rows() {
 }
 
 #[test]
-fn metrics_survive_a_resolve_and_start_over_when_a_file_is_reindexed() {
+fn metrics_go_with_their_symbol_and_survive_all_else() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("graph.lbug");
     let store = Store::open(&path).unwrap();
@@ -711,12 +760,11 @@ fn metrics_survive_a_resolve_and_start_over_when_a_file_is_reindexed() {
         })
         .collect();
     assert_eq!(store.metrics(&all).unwrap(), expected);
-    // The same through the bulk path, for every file at once.
+    assert_eq!(store.ranked_symbols().unwrap(), untouched.len());
+    // Files that are written again keep their symbols, and the symbols their numbers.
     store.insert_parsed_bulk(&fx.files, COMMIT, NOW + 30).unwrap();
     store.replace_edges(&resolved, COMMIT, NOW + 30).unwrap();
-    assert!(store
-        .metrics(&all)
-        .unwrap()
-        .iter()
-        .all(|m| (m.rank, m.community, m.degree) == (0.0, -1, 0)));
+    assert_eq!(store.metrics(&all).unwrap(), expected);
+    store.set_metrics(&rows).unwrap();
+    assert_eq!(store.ranked_symbols().unwrap(), rows.len());
 }

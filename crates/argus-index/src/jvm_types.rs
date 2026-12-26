@@ -106,6 +106,12 @@ const MAPS: &[&str] = &[
     "TreeMap",
 ];
 
+/// Whether every file of Java or Kotlin has a type of that name, as long as it says
+/// nothing else of it: `String`, `List`.
+pub(crate) fn is_of_language(name: &str) -> bool {
+    [PLAIN, LISTS, MAPS].iter().any(|names| names.contains(&name))
+}
+
 /// What a function returns one thing in, and its caller takes off at once.
 const WRAPPERS: &[&str] = &[
     "CompletableFuture",

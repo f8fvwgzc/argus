@@ -202,8 +202,9 @@ code**, answers questions about the code of one folder from the graph, without a
   questions that can be asked are listed; a click puts one in the field with the name selected, so
   you only type yours.
 - The answer is one or two sentences and, under them, the places with file and line. Each group says
-  **Certain** (read from the source), **Maybe** (matched by its name alone) or **Unknown** (the graph
-  has no link; a place to look at, not a fact).
+  **Certain** (read from the source), **Maybe** (a guess, most often matched by its name alone; hold
+  the pointer over the word to read why) or **Unknown** (the graph has no link; a place to look at,
+  not a fact).
 - A row with an arrow follows from several links: click it to see them in order. A click on a file
   shows it in the Finder.
 - When a name fits several things, choose the one you mean. A question that fits none of the forms
@@ -435,8 +436,8 @@ graph). The last two use the width of the list too; it comes back with the other
 3. **Branches.** The commit graph of all local and remote branches (up to 300 commits) with
    ref pills, a "WIP" row for each worktree with uncommitted changes, and a chip on commits
    made by Codex; the chip opens the session that made it. A commit is linked to a session
-   for certain when the session's own `git commit` printed it, and as a guess (marked so) when
-   exactly one session of that worktree was active at the time.
+   for certain when the session's own `git commit` printed it, and as a guess when exactly one
+   session of that worktree was active at the time. Then the chip's tooltip says "Perhaps".
 4. **Review.** Pick a worktree: Argus compares it with the merge base of the default branch,
    including uncommitted work (read through a temporary index, never the agent's own). You
    get the commits, the changed files with +/− counts (generated files folded), and a diff per

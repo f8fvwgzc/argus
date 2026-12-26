@@ -11,20 +11,25 @@
 pub(crate) mod blocks;
 pub(crate) mod python;
 pub(crate) mod rust;
+pub(crate) mod rust_uses;
 pub(crate) mod script;
 mod types;
 
 use crate::facts::{fact_about, fact_site};
-use argus_core::{bound, fact, kind, FactSite, ParsedFile};
+use crate::markup::Notes;
+use argus_core::{at_top, bound, fact, kind, FactSite, ImportSite, ParsedFile};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use tree_sitter::Node;
-use types::{Event, Events, FileTypes, Reader, Types};
+use types::{Event, Events, FileTypes, Reader, Type, Types};
 
 /// Deepest syntax nesting that is followed, as in the extractors.
 const MAX_DEPTH: usize = 400;
+
+/// Names of names at the top of a file that are followed, which also ends a circle of them.
+const MOST_NAMES: usize = 16;
 
 /// What a scope binds a name to.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -39,6 +44,8 @@ enum Bound<'s, 't> {
     Given(Given<'s, 't>),
     /// A parameter, a loop variable, or a variable that is set more than once.
     Value,
+    /// A parameter that is a function of the language ([`bound::OF_PROMISE`]).
+    OfPromise,
     Several,
 }
 
@@ -74,7 +81,7 @@ enum Part<'s> {
 impl<'t> Bound<'_, 't> {
     /// Whether it is a value, and no function, class or import.
     fn is_variable(self) -> bool {
-        matches!(self, Bound::Given(_) | Bound::Value)
+        matches!(self, Bound::Given(_) | Bound::Value | Bound::OfPromise)
     }
 
     /// What other code of the file can replace by assigning to the name.
@@ -82,7 +89,7 @@ impl<'t> Bound<'_, 't> {
         match self {
             Bound::Function(node) | Bound::Class(node) | Bound::Import(node, _) => Some(node),
             Bound::Given(given) => Some(given.name),
-            Bound::Value | Bound::Several => None,
+            Bound::Value | Bound::OfPromise | Bound::Several => None,
         }
     }
 
@@ -94,7 +101,7 @@ impl<'t> Bound<'_, 't> {
             // the resolver tells them apart, because it knows what they lead to.
             (Function(_), Function(_)) | (Class(_), Class(_)) | (Import(..), Import(..)) => self,
             (Given(a), Given(b)) if a.is_like(b) => self,
-            (Given(_) | Value, Given(_) | Value) => Value,
+            (Given(_) | Value | OfPromise, Given(_) | Value | OfPromise) => Value,
             _ => Several,
         }
     }
@@ -135,12 +142,26 @@ pub(crate) enum Use {
 
 impl Ask {
     pub fn new(name: Node, src: &[u8], owner: &str, line: i64, used: Use) -> Ask {
+        let written = name.utf8_text(src).unwrap_or("");
+        Ask::for_place(name.start_byte(), written, owner, line, used)
+    }
+
+    /// For the `name` that stands at the byte `at`.
+    pub fn for_place(at: usize, name: &str, owner: &str, line: i64, used: Use) -> Ask {
         Ask {
-            at: name.start_byte(),
-            name: name.utf8_text(src).unwrap_or("").to_string(),
+            at,
+            name: name.to_string(),
             owner: owner.to_string(),
             line,
             used,
+        }
+    }
+
+    /// The fact that is written down when the name can stand for a symbol.
+    pub fn said(&self) -> Option<&FactSite> {
+        match &self.used {
+            Use::Mentioned { said, .. } => Some(said),
+            _ => None,
         }
     }
 }
@@ -157,7 +178,17 @@ struct Frame<'s, 't> {
     this: This,
     /// The names of types, in TypeScript: an interface, an alias, a parameter.
     types: HashMap<&'s str, Node<'t>>,
+    /// The function or class whose body this is, by its node, in Python.
+    of: Option<usize>,
+    /// The only names that code in it sees of the scopes around it.
+    sees: Option<HashSet<&'s str>>,
+    /// The imports of the scope that bind one of [`Scopes::several_imports`]. Few scopes have
+    /// one, and each block of a deep file has a frame.
+    imports: Option<Box<Imported<'s>>>,
 }
+
+/// Names, and the imports that bind them: `from shop.things import load`. In Python.
+type Imported<'s> = HashMap<&'s str, BTreeSet<String>>;
 
 /// The class that `self` or `this` is an object of in a scope.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -179,6 +210,10 @@ enum Meaning {
     /// over it is more often a value (`email = user.email`).
     Taken,
     Value,
+    /// A value that the markup of a component gives its name ([`bound::IN_MARKUP`]).
+    InMarkup,
+    /// See [`bound::OF_PROMISE`].
+    OfPromise,
     Several,
     Unbound,
 }
@@ -206,23 +241,199 @@ struct Scopes<'s, 't> {
     found: HashMap<usize, (Meaning, Vec<usize>)>,
     /// Definitions, imports and variables that code of the file assigns to later.
     replaced: HashSet<usize>,
+    /// The names of variables that have a symbol, by their nodes.
+    constants: HashSet<usize>,
+    /// The names that the file imports in more than one way: a function can have another
+    /// `load` than the next one.
+    several_imports: Imported<'s>,
+    /// The imports that bind a name that was asked for, where the file has others of it, by
+    /// its byte offset.
+    imported_by: HashMap<usize, String>,
     /// What the walk learns of types, when it is told how the language writes them.
     types: Types<'s>,
+    /// The classes that are named as types, in Python.
+    type_uses: Vec<TypeUse>,
+    top: Top,
+    /// What the file says besides its text when it has markup.
+    notes: Option<&'s Notes>,
+    /// How many scopes are around the markup of a component, while the walk is in it.
+    around_markup: Option<usize>,
+    /// The function that a `new Promise(...)` is made with, by its node, once the walk is there.
+    makes_promise: Option<usize>,
     scopes: usize,
     depth: usize,
+}
+
+/// A class that is named where a type is written.
+struct TypeUse {
+    /// The node of the function or class that writes it; none for the module.
+    owner: Option<usize>,
+    /// As the file names it from its top: `Order`, `models.Order`, `Order.Line`.
+    written: String,
+    lines: (i64, i64),
+    /// The node that binds the name.
+    rests_on: Option<usize>,
+}
+
+/// Facts of Python that name a type have the import that binds its name as their target,
+/// where the file has several of that name. It is told like for every use of the name.
+fn with_imports(path: &str, mut facts: Vec<FactSite>) -> Vec<FactSite> {
+    let is_import = |f: &&mut FactSite| f.target.starts_with("from ") || f.target.starts_with("import ");
+    let mut told = Vec::new();
+    for f in facts.iter_mut().filter(is_import) {
+        let import = std::mem::take(&mut f.target);
+        let in_key = matches!(f.kind.as_str(), fact::RETURNS | fact::REFERENCE);
+        let written = if in_key { &f.key } else { &f.detail };
+        let name = written.split(['.', '(']).next().unwrap_or(written);
+        let at = (f.line, f.line);
+        let said = fact_site(path, &f.symbol_id, fact::BOUND, name, bound::IMPORT, at, true);
+        told.push(fact_about(&import, said));
+    }
+    facts.extend(told);
+    facts
+}
+
+/// The names at the top of a file, which other files can take from there.
+#[derive(Default)]
+struct Top {
+    names: BTreeMap<String, TopName>,
+}
+
+/// What such a name is (see [`at_top`]).
+enum TopName {
+    /// A symbol or an import, which is told as such.
+    Said,
+    /// Another name of something, as it is written, with the nodes that this rests on.
+    Also {
+        written: String,
+        line: i64,
+        rests_on: Vec<usize>,
+    },
+    /// The name for other files of what the file itself calls `local`.
+    HandedOut {
+        local: String,
+        line: i64,
+    },
+    Value,
+    Several,
+}
+
+impl Top {
+    /// A name that code of the file replaces later is only a variable.
+    fn without(mut self, replaced: &HashSet<usize>) -> Top {
+        for what in self.names.values_mut() {
+            let is_replaced = match what {
+                TopName::Also { rests_on, .. } => rests_on.iter().any(|n| replaced.contains(n)),
+                _ => false,
+            };
+            if is_replaced {
+                *what = TopName::Value;
+            }
+        }
+        self
+    }
+
+    fn is_other_name(&self, name: &str) -> bool {
+        matches!(self.names.get(name), Some(TopName::Also { .. }))
+    }
+
+    /// The name that a second name, and a second name of that one, is of.
+    fn meant<'n>(&'n self, mut name: &'n str) -> &'n str {
+        for _ in 0..MOST_NAMES {
+            match self.names.get(name) {
+                Some(TopName::Also { written, .. }) => name = written,
+                _ => break,
+            }
+        }
+        name
+    }
 }
 
 /// What the walk found, by the byte offset of each name that was asked for.
 pub(crate) struct Meanings {
     found: HashMap<usize, Meaning>,
+    /// For a name that the file imports in more than one way, the imports that bind it there.
+    imported_by: HashMap<usize, String>,
     types: FileTypes,
+    type_uses: Vec<TypeUse>,
+    top: Top,
 }
 
 impl Meanings {
+    /// Whether nothing in the file binds the name that is asked for.
+    pub fn is_unbound(&self, ask: &Ask) -> bool {
+        self.found.get(&ask.at) == Some(&Meaning::Unbound)
+    }
+
     /// The facts about types. `defined` gives the symbol recorded for a definition node.
     pub fn type_facts(&self, path: &str, asks: &[Ask], defined: &HashMap<usize, String>) -> Vec<FactSite> {
-        self.types.facts(path, asks, defined)
+        with_imports(path, self.types.facts(path, asks, defined))
     }
+
+    /// The classes that are named as types: one fact for each class and each symbol that
+    /// names it. What is written at the top of the file is of the module.
+    pub fn type_uses(&self, path: &str, module_id: &str, defined: &HashMap<usize, String>) -> Vec<FactSite> {
+        let mut seen = HashSet::new();
+        let owned = self.type_uses.iter().filter_map(|used| match used.owner {
+            Some(node) => Some((defined.get(&node)?.as_str(), used)),
+            None => Some((module_id, used)),
+        });
+        let uses = owned
+            .filter(|(owner, used)| seen.insert((*owner, used.written.as_str())))
+            .map(|(owner, used)| {
+                let (name, target) = self.types.without_import(&used.written);
+                FactSite {
+                    target,
+                    ..fact_site(path, owner, fact::REFERENCE, &name, fact::AS_TYPE, used.lines, true)
+                }
+            })
+            .collect();
+        with_imports(path, uses)
+    }
+
+    /// What the file says of the names at its top besides its symbols and `imports`: the
+    /// [`fact::AT_TOP`] of its module symbol. `lazy` are the names that it imports when they
+    /// are asked for.
+    pub fn top_facts(
+        &self,
+        path: &str,
+        module_id: &str,
+        imports: &[ImportSite],
+        lazy: &HashSet<String>,
+    ) -> Vec<FactSite> {
+        let is_package = path == "__init__.py" || path.ends_with("/__init__.py");
+        // `import a.b` binds `a`.
+        let imported = imports.iter().map(|i| i.alias.split('.').next().unwrap_or(""));
+        let imported: BTreeSet<&str> = imported.filter(|name| !name.is_empty()).collect();
+        let said = |name: &str, detail: &str, line: i64| {
+            fact_site(path, module_id, fact::AT_TOP, name, detail, (line, line), true)
+        };
+        let mut facts = Vec::new();
+        for (name, what) in &self.top.names {
+            match what {
+                TopName::Also { written, line, .. } => facts.push(fact_about(written, said(name, at_top::ALSO, *line))),
+                TopName::HandedOut { local, line } => {
+                    facts.push(fact_about(local, said(name, at_top::HANDED_OUT, *line)));
+                }
+                TopName::Several => facts.push(said(name, at_top::SEVERAL, 1)),
+                TopName::Value if imported.contains(name.as_str()) || (is_package && !is_special(name)) => {
+                    facts.push(said(name, at_top::VALUE, 1));
+                }
+                TopName::Value | TopName::Said => {}
+            }
+        }
+        if is_package {
+            let is_bound = |name: &str| self.top.names.contains_key(name) || lazy.contains(name);
+            let inside = imported.into_iter().filter(|name| !is_bound(name));
+            facts.extend(inside.map(|name| said(name, at_top::INSIDE, 1)));
+        }
+        facts
+    }
+}
+
+/// `__all__` and `__version__`: no module is called so.
+fn is_special(name: &str) -> bool {
+    name.starts_with("__") && name.ends_with("__")
 }
 
 impl<'s, 't> Scopes<'s, 't> {
@@ -235,7 +446,15 @@ impl<'s, 't> Scopes<'s, 't> {
             wanted: wanted.collect(),
             found: HashMap::new(),
             replaced: HashSet::new(),
+            constants: HashSet::new(),
+            several_imports: HashMap::new(),
+            imported_by: HashMap::new(),
             types: Types::default(),
+            type_uses: Vec::new(),
+            top: Top::default(),
+            notes: None,
+            around_markup: None,
+            makes_promise: None,
             scopes: 0,
             depth: 0,
         }
@@ -257,12 +476,17 @@ impl<'s, 't> Scopes<'s, 't> {
     /// What `name` is bound to for code in the innermost of the first `frames`
     /// scopes, and the number of the scope that binds it.
     fn lookup(&self, name: &str, frames: usize) -> Option<(usize, Bound<'s, 't>)> {
-        let in_reach = |i: usize| {
+        for i in (0..frames.min(self.frames.len())).rev() {
             let frame = &self.frames[i];
             let hidden = frame.class && i + 1 < frames;
-            frame.names.get(name).filter(|_| !hidden).map(|b| (i, *b))
-        };
-        (0..frames.min(self.frames.len())).rev().find_map(in_reach)
+            if let Some(bound) = frame.names.get(name).filter(|_| !hidden) {
+                return Some((i, *bound));
+            }
+            if frame.sees.as_ref().is_some_and(|names| !names.contains(name)) {
+                break;
+            }
+        }
+        None
     }
 
     /// The function, class or import `name` stands for in the first `frames`
@@ -316,31 +540,80 @@ impl<'s, 't> Scopes<'s, 't> {
         let name = self.text(identifier);
         let mut trail = Vec::new();
         let meaning = match self.definition(name, self.frames.len(), &mut trail) {
+            Some(Bound::Function(node) | Bound::Class(node)) if self.is_in_markup(node) => Meaning::InMarkup,
             Some(Bound::Function(node) | Bound::Class(node)) => Meaning::Symbol(node.id()),
             // The resolver knows an import by the name it binds.
             Some(Bound::Import(_, local)) if local == name => Meaning::Import,
             _ => match self.lookup(name, self.frames.len()) {
+                Some((_, Bound::Given(given))) if self.constants.contains(&given.name.id()) => {
+                    Meaning::Symbol(given.name.id())
+                }
                 Some((_, Bound::Given(Given { taken: true, .. }))) => Meaning::Taken,
                 Some((_, Bound::Several)) => Meaning::Several,
+                Some((_, Bound::OfPromise)) => Meaning::OfPromise,
+                Some((scope, _)) if self.around_markup.is_some_and(|around| scope >= around) => Meaning::InMarkup,
                 Some(_) => Meaning::Value,
                 None => Meaning::Unbound,
             },
         };
+        let imports = self.own_imports(name, self.frames.len());
+        if let Some(imports) = imports.filter(|_| meaning == Meaning::Import) {
+            self.imported_by.insert(at, imports);
+        }
         self.found.insert(at, (meaning, trail));
-        if matches!(meaning, Meaning::Value | Meaning::Taken) {
-            if let Some((scope, _)) = self.lookup(name, self.frames.len()).filter(|(_, b)| b.is_variable()) {
+        if !matches!(meaning, Meaning::Import | Meaning::Several | Meaning::Unbound) {
+            if let Some((scope, bound)) = self.lookup(name, self.frames.len()).filter(|(_, b)| b.is_variable()) {
                 self.note_type(scope, name, at);
+                match bound {
+                    Bound::Given(given) => self.note_called(scope, name, at, Some(given.name)),
+                    // A parameter can hold a method, or an object that is called.
+                    _ if self.types.calls_objects => self.note_called(scope, name, at, None),
+                    _ => {}
+                }
             }
         }
     }
 
-    /// Runs `inside` with one more scope.
-    fn within(&mut self, mut frame: Frame<'s, 't>, inside: impl FnOnce(&mut Self)) {
+    /// Begins a scope. Its frame is made here, so that it takes no room in a function that
+    /// goes from block to block.
+    fn open(&mut self) {
+        self.frames.push(Frame::default());
+    }
+
+    /// The imports that bind `name` in the innermost of the `frames` that binds it, one on a
+    /// line, when the file has several of that name.
+    fn own_imports(&self, name: &str, frames: usize) -> Option<String> {
+        self.several_imports.get(name)?;
+        let (scope, _) = self.lookup(name, frames)?;
+        let own = self.frames[scope].imports.as_ref()?.get(name)?;
+        Some(own.iter().map(String::as_str).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// Whether a function stands in the markup of a component, where none is a symbol:
+    /// `{#snippet row(note)}` of Svelte.
+    fn is_in_markup(&self, function: Node) -> bool {
+        self.notes
+            .is_some_and(|notes| notes.script(function.start_byte()).is_none())
+    }
+
+    /// Adds one more scope, up to its [`Scopes::leave`]. What calls itself for every level of
+    /// the tree uses these two, so that nothing of a scope lies on the stack of the thread
+    /// while the walk goes deeper.
+    fn enter(&mut self, mut frame: Frame<'s, 't>) {
         self.scopes += 1;
         frame.number = self.scopes;
         self.frames.push(frame);
-        inside(self);
+    }
+
+    fn leave(&mut self) {
         self.frames.pop();
+    }
+
+    /// Runs `inside` with one more scope.
+    fn within(&mut self, frame: Frame<'s, 't>, inside: impl FnOnce(&mut Self)) {
+        self.enter(frame);
+        inside(self);
+        self.leave();
     }
 
     /// Runs `inside` one level deeper in the tree; nothing below [`MAX_DEPTH`].
@@ -349,22 +622,33 @@ impl<'s, 't> Scopes<'s, 't> {
             self.depth += 1;
             inside(self);
             self.depth -= 1;
+        } else {
+            // There can be another `return` in what is not read.
+            self.types.gives(Type::Unknown, true);
         }
     }
 
     /// The meanings, when every assignment of the file has been seen: a function
     /// that is replaced somewhere is not surely the one that is called.
     fn finish(self) -> Meanings {
-        let replaced = self.replaced;
+        let (replaced, mut types) = (self.replaced, self.types);
         let settle = |(at, (meaning, trail)): (usize, (Meaning, Vec<usize>))| match meaning {
             Meaning::Symbol(_) | Meaning::Import if trail.iter().any(|n| replaced.contains(n)) => {
                 (at, Meaning::Several)
             }
             _ => (at, meaning),
         };
+        let found = self.found.into_iter().map(settle).collect();
+        let mut type_uses = self.type_uses;
+        type_uses.retain(|used| !used.rests_on.is_some_and(|n| replaced.contains(&n)));
+        let top = self.top.without(&replaced);
+        types.assigned.extend(replaced);
         Meanings {
-            found: self.found.into_iter().map(settle).collect(),
-            types: self.types.finish(),
+            found,
+            imported_by: self.imported_by,
+            types: types.finish(),
+            type_uses,
+            top,
         }
     }
 }
@@ -380,6 +664,8 @@ struct Bindings<'s, 't> {
     events: Vec<(&'s str, Event<'s, 't>)>,
     /// The interfaces and the aliases of types.
     types: Vec<(&'s str, Node<'t>)>,
+    /// See [`Frame::imports`].
+    imports: Option<Box<Imported<'s>>>,
 }
 
 impl<'s, 't> Bindings<'s, 't> {
@@ -391,10 +677,12 @@ impl<'s, 't> Bindings<'s, 't> {
     fn frame(mut self) -> Frame<'s, 't> {
         let events = Events::of_scope(std::mem::take(&mut self.events));
         let types = std::mem::take(&mut self.types).into_iter().collect();
+        let imports = self.imports.take();
         Frame {
             names: self.settle(),
             events,
             types,
+            imports,
             ..Frame::default()
         }
     }
@@ -455,11 +743,13 @@ pub(crate) fn tell(
         }
     }
     // `import a.b` binds `a`.
-    let imported: HashSet<&str> = out
+    let imports: HashSet<&str> = out
         .imports
         .iter()
         .map(|i| i.alias.split('.').next().unwrap_or(""))
         .collect();
+    // `run = tasks.run` at the top of a file is as good as an import.
+    let is_imported = |name: &str| imports.contains(name) || meanings.top.is_other_name(name);
     let mut mentions: Vec<(usize, FactSite)> = Vec::new();
     let mut told = Vec::new();
     for ask in asks {
@@ -467,8 +757,12 @@ pub(crate) fn tell(
             continue;
         };
         let name = ask.name.as_str();
+        let imported_by = meanings
+            .imported_by
+            .get(&ask.at)
+            .filter(|_| *meaning == Meaning::Import);
         let ids = here.get(name).map(Vec::as_slice).unwrap_or_default();
-        let known = !ids.is_empty() || imported.contains(name);
+        let known = !ids.is_empty() || is_imported(name);
         let symbol = match meaning {
             Meaning::Symbol(node) => defined.get(node).map(String::as_str),
             _ => None,
@@ -477,9 +771,9 @@ pub(crate) fn tell(
         // defines or imports.
         let names_something = match meaning {
             Meaning::Symbol(_) => symbol.is_some(),
-            Meaning::Import => imported.contains(name),
+            Meaning::Import => is_imported(name),
             Meaning::Several => known,
-            Meaning::Taken | Meaning::Value | Meaning::Unbound => false,
+            Meaning::Taken | Meaning::Value | Meaning::InMarkup | Meaning::OfPromise | Meaning::Unbound => false,
         };
         let called = matches!(ask.used, Use::Called);
         match ask.used {
@@ -492,8 +786,11 @@ pub(crate) fn tell(
                 }
                 mentions.push((place, said));
             }
-            // A name that nothing in the file binds can come from a star import.
-            Use::Mentioned { said, place } if names_something || *meaning == Meaning::Unbound => {
+            // A name that nothing in the file binds can come from a star import. One that
+            // is only read is most often known everywhere (`window`).
+            Use::Mentioned { said, place }
+                if names_something || (*meaning == Meaning::Unbound && said.detail != fact::AS_VALUE) =>
+            {
                 mentions.push((place, said));
             }
             Use::Mentioned { .. } => continue,
@@ -519,27 +816,25 @@ pub(crate) fn tell(
         }
         let detail = match meaning {
             Meaning::Symbol(_) => match symbol {
-                Some(id) if ids == [id] && !imported.contains(name) => continue,
+                Some(id) if ids == [id] && !is_imported(name) => continue,
                 Some(id) => id,
                 // A function that is no symbol of its own (`run(function walk() {})`).
                 None => bound::VALUE,
             },
-            Meaning::Import | Meaning::Taken if ids.is_empty() => continue,
+            Meaning::Import | Meaning::Taken if ids.is_empty() && imported_by.is_none() => continue,
             Meaning::Import | Meaning::Taken => bound::IMPORT,
-            Meaning::Value if known || called => bound::VALUE,
+            Meaning::Value | Meaning::InMarkup | Meaning::OfPromise if known || called => bound::VALUE,
             Meaning::Several if known => bound::SEVERAL,
             Meaning::Unbound if known => bound::NONE,
-            Meaning::Value | Meaning::Several | Meaning::Unbound => continue,
+            Meaning::Value | Meaning::InMarkup | Meaning::OfPromise | Meaning::Several | Meaning::Unbound => continue,
         };
-        told.push(fact_site(
-            path,
-            &ask.owner,
-            fact::BOUND,
-            name,
-            detail,
-            (ask.line, ask.line),
-            true,
-        ));
+        let said = fact_site(path, &ask.owner, fact::BOUND, name, detail, (ask.line, ask.line), true);
+        told.push(match (meaning, imported_by) {
+            (Meaning::InMarkup, _) => fact_about(bound::IN_MARKUP, said),
+            (Meaning::OfPromise, _) => fact_about(bound::OF_PROMISE, said),
+            (_, Some(imports)) => fact_about(imports, said),
+            _ => said,
+        });
     }
     let mut mentions = mentions.into_iter().peekable();
     let mut facts = Vec::with_capacity(out.facts.len() + mentions.len() + told.len());

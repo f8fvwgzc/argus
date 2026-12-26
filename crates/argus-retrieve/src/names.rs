@@ -5,7 +5,11 @@
 //! `orders_api/routes.py:12`, `create_order()`. [`meanings`] gives everything a
 //! spelling can stand for; who asked decides what to do with several.
 
+use crate::components;
+use crate::roles::Roles;
+use crate::second_names;
 use crate::traverse::resources_named;
+use crate::whole_type::one_of_each;
 use anyhow::Result;
 use argus_core::{file_id, kind, lang, normalize_route, NodeLabel, NodeRec};
 use argus_store::GraphStore;
@@ -120,7 +124,7 @@ pub fn clean_target(raw: &str) -> Target {
 /// The languages that can call each other by name. (The resolver's families.)
 pub(crate) fn family(path: &str) -> &'static str {
     match argus_index::lang_of(path) {
-        Some(lang::TYPESCRIPT | lang::JAVASCRIPT) => "script",
+        Some(script) if lang::is_script(script) => "script",
         Some(lang::C | lang::CPP | lang::OBJC | lang::CUDA | lang::SWIFT) => "c",
         Some(lang::JAVA | lang::KOTLIN | lang::SCALA | lang::GROOVY) => "jvm",
         Some(lang::ELIXIR | lang::ERLANG) => "beam",
@@ -142,8 +146,12 @@ pub fn local_name(n: &NodeRec) -> &str {
         _ => n.file_path.as_str(),
     };
     let module = stem.replace('/', ".");
-    // A package is its folder: `shop/__init__.py` is `shop`.
-    let package = module.strip_suffix(".__init__").unwrap_or(&module);
+    // A package is its folder: `shop/__init__.py` is `shop`, and so is `shop/index.ts`.
+    let index = match argus_index::lang_of(&n.file_path) {
+        Some(script) if lang::is_script(script) => ".index",
+        _ => ".__init__",
+    };
+    let package = module.strip_suffix(index).unwrap_or(&module);
     [module.as_str(), package]
         .iter()
         .find_map(|m| whole.strip_prefix(m)?.strip_prefix('.'))
@@ -166,8 +174,10 @@ pub fn display_name(n: &NodeRec) -> String {
 /// Everything in the graph that `raw` can stand for, as a person or a model
 /// writes it: an id, a name, a qualified name or the end of one, a path or the
 /// end of one, `path::name`, `path:line`, a service, an endpoint (with or
-/// without its HTTP method), a table, a queue. A module is given as its file.
-/// Production code first, then by qualified name. Empty when nothing fits.
+/// without its HTTP method), a table, a queue, the tag of a component, or else the name
+/// that another file has for it. A module is given as its file.
+/// First what people write, then what is generated or copied, last what is for
+/// tests; then by qualified name. Empty when nothing fits.
 pub fn meanings(store: &dyn GraphStore, raw: &str) -> Result<Vec<NodeRec>> {
     let target = clean_target(raw);
     let text = target.text.as_str();
@@ -226,7 +236,13 @@ pub fn meanings(store: &dyn GraphStore, raw: &str) -> Result<Vec<NodeRec>> {
         let ids: Vec<String> = files_called(store, text)?.iter().map(|p| file_id(p)).collect();
         found = store.nodes(&ids)?;
     }
-    ordered(store, found)
+    if found.is_empty() {
+        found = components::called(store, text)?;
+    }
+    if found.is_empty() {
+        found = second_names::called(store, text)?;
+    }
+    ordered(store, one_of_each(store, found)?)
 }
 
 /// True when `name` is the symbol's name or the end of its qualified name.
@@ -276,7 +292,7 @@ fn endpoints_at(store: &dyn GraphStore, text: &str) -> Result<Vec<NodeRec>> {
 
 /// The indexed files a path stands for: itself, or those whose path ends with
 /// it. An absolute path inside the repository loses the repository's own part.
-fn files_called(store: &dyn GraphStore, text: &str) -> Result<Vec<String>> {
+pub(crate) fn files_called(store: &dyn GraphStore, text: &str) -> Result<Vec<String>> {
     let root = store.repository()?.map(|(root, _)| root).unwrap_or_default();
     let path = text
         .strip_prefix(root.as_str())
@@ -298,7 +314,7 @@ fn files_called(store: &dyn GraphStore, text: &str) -> Result<Vec<String>> {
     Ok(found.into_iter().collect())
 }
 
-/// Without repeats and placeholders, a module as its file, production first.
+/// Without repeats and placeholders, a module as its file, what people write first.
 fn ordered(store: &dyn GraphStore, found: Vec<NodeRec>) -> Result<Vec<NodeRec>> {
     let is_file =
         |n: &NodeRec| matches!(n.kind.as_str(), kind::MODULE | kind::DOCUMENT) && n.label == NodeLabel::Symbol;
@@ -331,6 +347,10 @@ fn ordered(store: &dyn GraphStore, found: Vec<NodeRec>) -> Result<Vec<NodeRec>> 
                 &b.id,
             ))
     });
+    if out.len() > 1 {
+        let roles = Roles::read(store)?;
+        out.sort_by_key(|n| roles.place(n));
+    }
     Ok(out)
 }
 
@@ -356,6 +376,8 @@ mod tests {
         for (qualified, kind, path, want) in [
             ("shop.cart.Cart.total", kind::METHOD, "shop/cart.py", "Cart.total"),
             ("shop.helper", kind::FUNCTION, "shop/__init__.py", "helper"),
+            ("shop.helper", kind::FUNCTION, "shop/index.ts", "helper"),
+            ("ui.card.Card.save", kind::FUNCTION, "ui/card/index.vue", "Card.save"),
             (
                 "crates.shop-core.src.lib.Cart.total",
                 kind::METHOD,

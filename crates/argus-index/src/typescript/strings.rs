@@ -71,7 +71,7 @@ fn is_plus(node: Node) -> bool {
 
 /// Operands of a left-nested `a + b + c` chain, in source order, and the ids of
 /// the `+` nodes inside it. Iterative, because such chains can be very long.
-fn concat_operands(node: Node) -> (Vec<Node>, Vec<usize>) {
+pub(super) fn concat_operands(node: Node) -> (Vec<Node>, Vec<usize>) {
     let mut operands = Vec::new();
     let mut chain = Vec::new();
     let mut cur = node;

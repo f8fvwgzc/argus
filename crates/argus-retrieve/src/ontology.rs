@@ -20,6 +20,7 @@
 //! a chain that does not connect. (The idea of derived facts that carry their
 //! proof comes from the author's onto-intelli.)
 
+use crate::may_run::BY_BASE;
 use crate::names::family;
 use anyhow::Result;
 use argus_core::{kind, method, Direction, EdgeRec, EdgeType, NodeLabel, NodeRec};
@@ -224,8 +225,9 @@ impl Rule {
 pub enum Certainty {
     /// Every premise was read from the source.
     Certain,
-    /// At least one premise was matched by a name alone, or two premises meet
-    /// at a table that is known by its name alone.
+    /// At least one premise is a guess (a name, the path of a request, a route
+    /// that was not all read), or two premises meet at a table that is known by
+    /// its name alone.
     Maybe,
     /// The graph does not know the target, or does not have the edge.
     Unknown,
@@ -236,7 +238,7 @@ impl Certainty {
     pub fn of(edge: &EdgeRec) -> Certainty {
         match edge.method.as_str() {
             method::STATIC => Certainty::Certain,
-            method::INFERRED => Certainty::Maybe,
+            method::INFERRED | BY_BASE => Certainty::Maybe,
             _ => Certainty::Unknown,
         }
     }

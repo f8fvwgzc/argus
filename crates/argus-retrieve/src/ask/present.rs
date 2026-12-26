@@ -6,9 +6,10 @@
 //! check of its proof and not by a count.
 
 use anyhow::{bail, Result};
+use argus_core::schema::{Schema, SchemaSite};
 use argus_core::{
-    CallSite, Direction, EdgeRec, EdgeType, FileInfo, HandoffNote, Hit, ImportSite, IndexRun, NodeLabel, NodeRec,
-    ParsedFile, ResolveInput, Resolved, UsageRecord,
+    CallSite, Direction, EdgeRec, EdgeType, FactSite, FileInfo, HandoffNote, Hit, ImportSite, IndexRun, NodeLabel,
+    NodeRec, ParsedFile, ResolveInput, Resolved, SymbolMetrics, UsageRecord,
 };
 use argus_store::GraphStore;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -89,6 +90,23 @@ impl GraphStore for Present<'_> {
     fn last_run(&self) -> Result<Option<IndexRun>> {
         self.graph.last_run()
     }
+    fn facts_of(&self, symbol_ids: &[String], kind: &str) -> Result<Vec<FactSite>> {
+        let mut facts = self.graph.facts_of(symbol_ids, kind)?;
+        facts.retain(|f| self.is_here(&f.file_path));
+        Ok(facts)
+    }
+    fn facts_of_kind(&self, kind: &str) -> Result<Vec<FactSite>> {
+        let mut facts = self.graph.facts_of_kind(kind)?;
+        facts.retain(|f| self.is_here(&f.file_path));
+        Ok(facts)
+    }
+    fn schema(&self) -> Result<Schema> {
+        let mut schema = self.graph.schema()?;
+        for database in &mut schema.databases {
+            database.tables.retain(|t| self.is_here(&t.place.file));
+        }
+        Ok(schema)
+    }
     fn fts_enabled(&self) -> bool {
         self.graph.fts_enabled()
     }
@@ -100,6 +118,47 @@ impl GraphStore for Present<'_> {
     }
     fn find_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<Hit>> {
         Ok(self.hits(self.graph.find_prefix(prefix, limit)?))
+    }
+    fn search_in(&self, text: &str, service: Option<&str>, limit: usize) -> Result<Vec<Hit>> {
+        Ok(self.hits(self.graph.search_in(text, service, limit)?))
+    }
+    fn search_texts(&self, ids: &[String]) -> Result<HashMap<String, String>> {
+        self.graph.search_texts(ids)
+    }
+    fn top_ranked(&self, service: Option<&str>, community: Option<i64>, limit: usize) -> Result<Vec<Hit>> {
+        Ok(self.hits(self.graph.top_ranked(service, community, limit)?))
+    }
+    fn metrics(&self, ids: &[String]) -> Result<Vec<SymbolMetrics>> {
+        self.graph.metrics(ids)
+    }
+    /// A name says nothing of its file, so one of a file that is gone can be among them.
+    fn symbol_names(&self, kinds: &[&str]) -> Result<Vec<String>> {
+        self.graph.symbol_names(kinds)
+    }
+    fn users_of(&self, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
+        let mut users = self.graph.users_of(id, most)?;
+        users.retain(|(file, _)| self.is_here(file));
+        Ok(users)
+    }
+    fn guessed_users_of(&self, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
+        let mut users = self.graph.guessed_users_of(id, most)?;
+        users.retain(|(file, _)| self.is_here(file));
+        Ok(users)
+    }
+    fn used_by(&self, id: &str, most: usize) -> Result<Vec<(String, String)>> {
+        let mut used = self.graph.used_by(id, most)?;
+        used.retain(|(_, file)| self.is_here(file));
+        Ok(used)
+    }
+    fn uses_of_files(&self, endings: &[&str]) -> Result<Vec<(String, String)>> {
+        let mut uses = self.graph.uses_of_files(endings)?;
+        uses.retain(|(_, file)| self.is_here(file));
+        Ok(uses)
+    }
+    fn schema_sites(&self) -> Result<Vec<SchemaSite>> {
+        let mut sites = self.graph.schema_sites()?;
+        sites.retain(|s| self.is_here(&s.file_path));
+        Ok(sites)
     }
     fn nodes(&self, ids: &[String]) -> Result<Vec<NodeRec>> {
         self.left(self.graph.nodes(ids)?, false)
@@ -141,6 +200,11 @@ impl GraphStore for Present<'_> {
     }
     fn imports_of(&self, paths: &[String]) -> Result<Vec<ImportSite>> {
         let mut imports = self.graph.imports_of(paths)?;
+        imports.retain(|i| self.is_here(&i.file_path));
+        Ok(imports)
+    }
+    fn renamed_imports(&self) -> Result<Vec<ImportSite>> {
+        let mut imports = self.graph.renamed_imports()?;
         imports.retain(|i| self.is_here(&i.file_path));
         Ok(imports)
     }

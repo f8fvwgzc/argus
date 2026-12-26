@@ -147,14 +147,22 @@ static LANGS: &[Syntax] = &[
             "using_statement",
             "switch_section",
             "switch_expression_arm",
+            "query_expression",
             "declaration_list",
         ],
         binders: &[
             binds("parameter", &["name"]),
             binds("lambda_expression", &["implicit_parameter"]),
             binds("variable_declarator", &["name", "tuple_pattern"]),
-            binds("declaration_pattern", &["name"]),
+            binds("declaration_pattern", &["name", "parenthesized_variable_designation"]),
+            binds("recursive_pattern", &["name"]),
             binds("declaration_expression", &["name"]),
+            // `from order in orders let total = order.Total join line in lines on ..`
+            binds("from_clause", &["name"]),
+            binds("let_clause", &["0"]),
+            binds("join_clause", &["0", "join_into_clause"]),
+            // `group order by order.Customer into orders`
+            binds("query_expression", &["identifier"]),
             Binder {
                 node: "foreach_statement",
                 names: &["left"],
@@ -175,6 +183,7 @@ static LANGS: &[Syntax] = &[
             "for_statement",
             "when_expression",
             "catch_block",
+            "setter",
         ],
         binders: &[
             binds("class_parameter", &["identifier"]),
@@ -188,6 +197,9 @@ static LANGS: &[Syntax] = &[
                 &["variable_declaration", "multi_variable_declaration"],
             ),
             binds("for_statement", &["variable_declaration", "multi_variable_declaration"]),
+            // `when (val order = load()) { .. }`
+            binds("when_subject", &["variable_declaration"]),
+            binds("setter", &["identifier"]),
         ],
     },
     Syntax {
@@ -410,68 +422,53 @@ impl<'s, 't> Walk<'s, 't, '_> {
             self.scopes.see(node);
             return;
         }
-        let binders = || self.syntax.binders.iter().filter(|b| b.node == node.kind());
-        if !self.syntax.scopes.contains(&node.kind()) {
-            let names: Vec<Node> = binders().flat_map(|b| parts(node, b.names)).collect();
-            if names.is_empty() {
-                self.children(node);
-                return;
-            }
+        let names = self.parts_of(node, |b| b.names);
+        if self.syntax.scopes.contains(&node.kind()) {
+            self.scope(node, &names);
+        } else if names.is_empty() {
+            self.children(node);
+        } else {
             // What is written inside the declaration does not see it yet, and the
             // parameters in a type end with it.
-            self.scopes.frames.push(Frame::default());
+            self.scopes.open();
             self.children(node);
-            self.scopes.frames.pop();
+            self.scopes.leave();
             self.bind(node, &names);
-            return;
         }
-        let names: Vec<Node> = binders().flat_map(|b| parts(node, b.names)).collect();
-        let first: Vec<Node> = binders().flat_map(|b| parts(node, b.first)).collect();
+    }
+
+    /// A node that is a scope of its own, with the names that it binds.
+    fn scope(&mut self, node: Node<'t>, names: &[Node<'t>]) {
         // A function of Rust sees the items around it and none of their variables.
         let outer = match node.kind() {
             "function_item" => std::mem::take(&mut self.scopes.frames),
             _ => Vec::new(),
         };
-        self.scopes.frames.push(Frame::default());
+        self.scopes.open();
         self.items(node);
+        let first = self.parts_of(node, |b| b.first);
         self.all(&first);
-        self.bind(node, &names);
-        let rest: Vec<Node> = children(node).into_iter().filter(|n| !first.contains(n)).collect();
+        self.bind(node, names);
+        let mut rest = children(node);
+        rest.retain(|n| !first.contains(n));
         self.all(&rest);
-        self.scopes.frames.pop();
+        self.scopes.leave();
         self.scopes.frames.splice(0..0, outer);
     }
 
-    /// The functions and the `use`s written directly in a block hold in all of it.
+    /// The parts of `node` that `which` names of its kind.
+    fn parts_of(&self, node: Node<'t>, which: fn(&Binder) -> &'static [&'static str]) -> Vec<Node<'t>> {
+        let binders = self.syntax.binders.iter().filter(|b| b.node == node.kind());
+        binders.flat_map(|b| parts(node, which(b))).collect()
+    }
+
+    /// The functions written directly in a block hold in all of it.
     fn items(&mut self, block: Node<'t>) {
         for n in children(block) {
             let name = n.child_by_field_name("name");
             if let Some(name) = name.filter(|name| self.defined.contains(&name.start_byte())) {
                 let text = self.scopes.text(name);
                 self.frame().names.insert(text, Bound::Function(name));
-            }
-            if n.kind() == "use_declaration" {
-                let path = self.scopes.text(n);
-                self.imports(path, n);
-            }
-        }
-    }
-
-    /// `use crate::other::load;` in a function or a module. What comes from
-    /// `super` or `self` is what the file has.
-    fn imports(&mut self, written: &'s str, node: Node<'t>) {
-        let path = written
-            .trim_start_matches("pub ")
-            .trim_start_matches("use ")
-            .trim_start();
-        if path.starts_with("super::") || path.starts_with("self::") {
-            return;
-        }
-        for item in path.trim_end_matches(';').split([',', '{', '}']) {
-            let last = item.rsplit("::").next().unwrap_or(item);
-            let name = last.rsplit(" as ").next().unwrap_or(last).trim();
-            if !name.is_empty() {
-                self.frame().names.insert(name, Bound::Import(node, name));
             }
         }
     }
@@ -487,7 +484,8 @@ impl<'s, 't> Walk<'s, 't, '_> {
 
     /// Binds the name written at `leaf`, which is a part of `binder`.
     fn bind_name(&mut self, binder: Node<'t>, leaf: Node<'t>) {
-        if !leaf.kind().ends_with("identifier") {
+        // `order => order.Total` of C#
+        if !leaf.kind().ends_with("identifier") && leaf.kind() != "implicit_parameter" {
             return;
         }
         let name = self.scopes.text(leaf);

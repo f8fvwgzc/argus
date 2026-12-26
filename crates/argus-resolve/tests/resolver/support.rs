@@ -2,8 +2,9 @@
 
 use argus_core::schema::{KeyKind, SchemaOp, SchemaSite, SchemaSource, TableDef};
 use argus_core::{
-    fact, file_id, kind, normalize_route, queue_id, service_id, stable_id, symbol_id, table_id, table_id_in, CallSite,
-    EdgeRec, EdgeType, FactSite, FileRec, ImportSite, NodeLabel, NodeRec, ResolveInput, Resolved, SymbolRec,
+    at_top, described, fact, file_id, kind, normalize_route, queue_id, service_id, stable_id, symbol_id, table_id,
+    table_id_in, CallSite, EdgeRec, EdgeType, FactSite, FileRec, ImportSite, NodeLabel, NodeRec, ResolveInput,
+    Resolved, SymbolRec,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -17,7 +18,7 @@ pub struct Repo {
 fn lang_of(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or("") {
         "py" => "python",
-        "ts" | "tsx" => "typescript",
+        "ts" | "tsx" | "mts" | "cts" => "typescript",
         "js" | "jsx" | "mjs" | "cjs" => "javascript",
         // A few of the languages read through a grammar and a tags query.
         "go" => "go",
@@ -192,6 +193,37 @@ impl Repo {
     /// Names the symbol the fact added last is about, as it is written.
     pub fn target(&mut self, written: &str) {
         self.input.facts.last_mut().expect("add a fact first").target = written.to_string();
+    }
+
+    /// What a file of settings says about the names that imports use, as the indexer
+    /// tells it. The file is added when it is not there.
+    pub fn setting(&mut self, path: &str, key: &str, detail: &str, places: &[&str]) {
+        if !self.input.files.iter().any(|f| f.path == path) {
+            self.file(path, "");
+        }
+        let module = self.id_of_module(path);
+        let line = self.next();
+        self.fact_in(path, &module, fact::MODULES, key, detail, line, true);
+        self.target(&places.join("\n"));
+    }
+
+    /// What a name at the top of a file is ([`argus_core::at_top`]), besides its
+    /// symbols and imports.
+    pub fn at_top(&mut self, path: &str, name: &str, what: &str) {
+        let module = self.id_of_module(path);
+        self.fact_in(path, &module, fact::AT_TOP, name, what, 1, true);
+    }
+
+    /// `name = written` at the top of a Python file.
+    pub fn other_name(&mut self, path: &str, name: &str, written: &str) {
+        self.at_top(path, name, at_top::ALSO);
+        self.target(written);
+    }
+
+    /// `export { local as name }` in a TypeScript file.
+    pub fn handed_out(&mut self, path: &str, local: &str, name: &str) {
+        self.at_top(path, name, at_top::HANDED_OUT);
+        self.target(local);
     }
 
     /// A route that `by` registers for a handler it names.
@@ -471,8 +503,13 @@ fn is_only_a_database(input: &ResolveInput, service: &str) -> bool {
             fact::QUEUE_PUBLISH,
             fact::QUEUE_CONSUME,
         ];
-        let mut facts = input.facts.iter();
-        facts.any(|f| f.file_path == path && kinds.contains(&f.kind.as_str()) && f.detail != fact::GIVEN)
+        // Another file has to say what these are about.
+        let is_open = |f: &FactSite| {
+            let is_queue = f.kind == fact::QUEUE_PUBLISH && f.key.is_empty();
+            is_queue || f.detail == fact::GIVEN || f.detail == described::IF_CLIENT
+        };
+        let mut facts = input.facts.iter().filter(|f| !is_open(f));
+        facts.any(|f| f.file_path == path && kinds.contains(&f.kind.as_str()))
     };
     let has_code = |path: &str| {
         let mut symbols = input.symbols.iter();
@@ -491,8 +528,13 @@ fn is_only_a_database(input: &ResolveInput, service: &str) -> bool {
 /// The tables `name` means in the file at `path`, worked out by looking at every
 /// table of every database.
 pub fn tables_named(input: &ResolveInput, res: &Resolved, name: &str, path: &str) -> Meaning {
+    tables_beside(input, res, name, path, &imported_services(input, res, path))
+}
+
+/// The same with the `imported` services, whose tables come before those of the others.
+fn tables_beside(input: &ResolveInput, res: &Resolved, name: &str, path: &str, imported: &BTreeSet<&str>) -> Meaning {
     let wanted = plain_name(name);
-    let found = tables_by_name(input, res, name, &wanted, path);
+    let found = tables_by_name(input, res, name, &wanted, path, imported);
     // A schema that no table is written in, and that no product keeps for itself.
     let schema = wanted.rsplit_once('.').map(|(before, _)| last_part(before).to_string());
     let is_free = |schema: &String| {
@@ -513,7 +555,7 @@ pub fn tables_named(input: &ResolveInput, res: &Resolved, name: &str, path: &str
     for database in &mut bare.schema.databases {
         database.tables.retain(|t| !t.name.contains('.'));
     }
-    let guess = tables_by_name(input, &bare, name, last_part(&wanted), path);
+    let guess = tables_by_name(input, &bare, name, last_part(&wanted), path, imported);
     match guess.why {
         "unknown" => found,
         "too many" => guess,
@@ -525,10 +567,31 @@ pub fn tables_named(input: &ResolveInput, res: &Resolved, name: &str, path: &str
     }
 }
 
-fn tables_by_name(input: &ResolveInput, res: &Resolved, name: &str, wanted: &str, path: &str) -> Meaning {
+/// The other services whose code the file at `path` imports.
+fn imported_services<'i>(input: &'i ResolveInput, res: &Resolved, path: &str) -> BTreeSet<&'i str> {
+    let from = file_id(path);
+    let imports = res
+        .edges
+        .iter()
+        .filter(|e| e.edge_type == EdgeType::Imports && e.from == from);
+    let services = imports.filter_map(|e| input.files.iter().find(|f| f.id == e.to));
+    let services = services.map(|f| f.service.as_str());
+    services.filter(|service| *service != service_of(input, path)).collect()
+}
+
+fn tables_by_name(
+    input: &ResolveInput,
+    res: &Resolved,
+    name: &str,
+    wanted: &str,
+    path: &str,
+    imported: &BTreeSet<&str>,
+) -> Meaning {
     let service = service_of(input, path);
     // (id, its service, folders it shares with the file, whether it is sure)
     let mut candidates: Vec<(String, &str, usize, bool)> = Vec::new();
+    // The imported services that have each of them.
+    let mut of_imported: Vec<BTreeSet<&str>> = Vec::new();
     let mut is_unclear = false;
     for database in &res.schema.databases {
         let exact = database.tables.iter().filter(|t| plain_name(&t.name) == wanted);
@@ -547,11 +610,17 @@ fn tables_by_name(input: &ResolveInput, res: &Resolved, name: &str, wanted: &str
         let [table] = found.as_slice() else { continue };
         let of_file = service_of(input, &table.place.file);
         // The migrations of another service make the tables of its classes.
-        let mut classes = database.tables.iter().flat_map(|t| &t.models);
-        let is_joined = classes.any(|class| service_of(input, &class.file) == service);
+        let classes = database.tables.iter().flat_map(|t| &t.models);
+        let mut having: BTreeSet<&str> = classes.map(|class| service_of(input, &class.file)).collect();
+        if is_only_a_database(input, of_file) {
+            having.clear();
+        } else {
+            having.insert(of_file);
+        }
+        of_imported.push(having.iter().copied().filter(|of| imported.contains(of)).collect());
         candidates.push((
             table_id_in(&database.id(), &table.name),
-            match is_joined && !is_only_a_database(input, of_file) {
+            match having.contains(service) {
                 true => service,
                 false => of_file,
             },
@@ -561,13 +630,22 @@ fn tables_by_name(input: &ResolveInput, res: &Resolved, name: &str, wanted: &str
     }
     let is_of_service = candidates.iter().any(|c| c.1 == service);
     let is_shared = |c: &(String, &str, usize, bool)| is_only_a_database(input, c.1);
-    let is_elsewhere = !is_of_service && !candidates.iter().any(is_shared);
+    let is_shared_by_all = !is_of_service && candidates.iter().any(is_shared);
+    // The only one that a folder of databases has is meant when nobody else has one.
+    let is_sure_of_all = is_shared_by_all && !is_unclear && candidates.len() == 1 && candidates[0].3;
+    let having: BTreeSet<&str> = of_imported.iter().flatten().copied().collect();
+    let is_imported = !is_of_service && !is_sure_of_all && having.len() == 1;
+    let is_elsewhere = is_imported || (!is_of_service && !is_shared_by_all);
+    let is_among_others = is_shared_by_all && (is_unclear || candidates.len() > 1);
     if is_of_service {
         candidates.retain(|c| c.1 == service);
-    } else if !is_elsewhere {
+    } else if is_imported {
+        let mut of_imported = of_imported.iter();
+        candidates.retain(|_| of_imported.next().is_some_and(|of| !of.is_empty()));
+    } else if is_shared_by_all {
         candidates.retain(is_shared);
     }
-    let is_only = candidates.len() == 1;
+    let is_only = candidates.len() == 1 && !is_among_others;
     let nearest = candidates.iter().map(|c| c.2).max();
     candidates.retain(|c| Some(c.2) == nearest);
     if candidates.is_empty() || candidates.len() > 16 {
@@ -591,6 +669,7 @@ fn tables_by_name(input: &ResolveInput, res: &Resolved, name: &str, wanted: &str
         is_of_service,
         is_shared: !is_of_service && !is_elsewhere,
         why: match (is_only, candidates.len()) {
+            _ if is_imported => "of what the file imports",
             (true, _) if is_elsewhere => "the only one, of another service",
             (true, _) if candidates[0].3 && !is_of_service => "the only one, shared",
             (true, _) if candidates[0].3 => "the only one",
@@ -628,7 +707,8 @@ pub fn keys_between_tables(input: &ResolveInput, res: &Resolved) -> BTreeMap<(St
                         } else {
                             &key.file
                         };
-                        let meaning = tables_named(input, res, &to.table, file);
+                        // What the file of a class imports says nothing about a key.
+                        let meaning = tables_beside(input, res, &to.table, file, &BTreeSet::new());
                         // A class can be about a table the services share; a file of
                         // SQL is run in one database.
                         let is_class = table.models.iter().any(|m| m.file == table.place.file);
@@ -759,18 +839,23 @@ fn last_name(written: &str) -> &str {
 }
 
 /// The names that `written` in a file can stand for: its own, and the ones that
-/// an import gives another name to, through files that hand it on. "default"
-/// stands for a symbol of any name.
+/// an import or an assignment gives another name to, through files that hand it on.
+/// "default" stands for a symbol of any name.
 fn names_for<'i>(input: &'i ResolveInput, written: &'i str) -> HashSet<&'i str> {
     let mut names = HashSet::from([last_name(written)]);
-    for _ in 0..4 {
+    for _ in 0..8 {
         let more: Vec<&str> = input
             .imports
             .iter()
             .filter(|i| !i.name.is_empty() && names.contains(i.alias.as_str()))
             .map(|i| i.name.as_str())
             .collect();
-        names.extend(more);
+        let second = input.facts.iter().filter(|f| f.kind == fact::AT_TOP);
+        let second: Vec<&str> = second
+            .filter(|f| names.contains(f.key.as_str()))
+            .map(|f| last_name(&f.target))
+            .collect();
+        names.extend(more.into_iter().chain(second));
     }
     names
 }
@@ -836,6 +921,61 @@ fn tables_of(input: &ResolveInput, res: &Resolved, f: &FactSite) -> BTreeSet<Str
     tables
 }
 
+/// Whether a table is read or written through a client that has a property for each model.
+pub fn is_by_client(f: &FactSite) -> bool {
+    [fact::BY_CLIENT, described::BY_CLIENT, described::IF_CLIENT].contains(&f.detail.as_str())
+}
+
+/// The tables that a use of a client of Prisma names without a doubt. The file shows that
+/// it is one, or the imports of the file lead to one that makes a client. `reached` are the
+/// ids of the files that they lead to.
+fn tables_by_client(input: &ResolveInput, res: &Resolved, f: &FactSite, reached: &HashSet<&str>) -> BTreeSet<String> {
+    let makes_one = |path: &str| {
+        let mut facts = input.facts.iter().filter(|m| m.file_path == path);
+        facts.any(|m| m.kind == fact::MODEL_CLIENT && m.target.is_empty())
+    };
+    let is_made_in = |path: &&str| match f.literal {
+        true => *path == f.file_path,
+        false => (*path == f.file_path || reached.contains(file_id(path).as_str())) && makes_one(path),
+    };
+    let files = input.files.iter().map(|file| file.path.as_str());
+    let tables = files
+        .filter(is_made_in)
+        .map(|path| tables_of_model(input, res, &f.key, path));
+    tables.flatten().collect()
+}
+
+/// The table of the only model of Prisma that a client in the file at `path` can have under
+/// this property: one of its service, or else of the folders that are only a database.
+fn tables_of_model(input: &ResolveInput, res: &Resolved, property: &str, path: &str) -> BTreeSet<String> {
+    let is_named = |class: &str| {
+        let mut letters = class.chars();
+        let first = letters.next().map(|c| c.to_ascii_lowercase().to_string());
+        first.unwrap_or_default() + letters.as_str() == property
+    };
+    let models = input.schema.iter().filter_map(|s| match &s.op {
+        SchemaOp::CreateTable(def) if s.file_path.ends_with(".prisma") && is_named(&def.type_name) => {
+            Some((service_of(input, &s.file_path), s, def.name.as_str()))
+        }
+        _ => None,
+    });
+    let models: Vec<(&str, &SchemaSite, &str)> = models.collect();
+    let of_service = |(service, ..): &&(&str, &SchemaSite, &str)| *service == service_of(input, path);
+    let is_shared = |(service, ..): &&(&str, &SchemaSite, &str)| is_only_a_database(input, service);
+    let own: Vec<_> = models.iter().filter(of_service).collect();
+    let in_reach = match own.is_empty() {
+        true => models.iter().filter(is_shared).collect(),
+        false => own,
+    };
+    match in_reach.as_slice() {
+        [(_, site, table)] if site.certain => {
+            let meaning = tables_named(input, res, table, &site.file_path);
+            meaning.ids.into_iter().filter(|_| meaning.is_sure).collect()
+        }
+        _ => BTreeSet::new(),
+    }
+}
+
 /// True when `rest` is made of the prefixes of mounts and routers, all of them
 /// written out when `literal` is asked for.
 fn is_mounted_at(input: &ResolveInput, rest: &str, literal: bool) -> bool {
@@ -860,6 +1000,40 @@ fn is_mounted_at(input: &ResolveInput, rest: &str, literal: bool) -> bool {
     false
 }
 
+/// What a route of Django leaves to its view: the paths that can be behind it, and the
+/// HTTP method, unless the route says it itself. `None` for all other routes.
+fn left_to_the_view<'i>(input: &'i ResolveInput, f: &'i FactSite) -> Option<(Vec<&'i str>, Option<&'i str>)> {
+    let said = f.detail.strip_prefix(fact::OF_ACTION);
+    let said = said.and_then(|way| way.split(' ').next());
+    let is_set = f.detail == fact::OF_VIEW_SET;
+    let actions = input.facts.iter().filter(|a| is_set && a.kind == fact::API_ANSWERS);
+    let of_set = [""].into_iter().chain(is_set.then_some("/{pk}"));
+    let behind = of_set.chain(actions.map(|a| a.key.as_str())).collect();
+    (is_set || said.is_some() || f.detail == fact::OF_VIEW).then_some((behind, said))
+}
+
+/// Whether a function is one of the class that a route of Django names, or of a base of it.
+fn is_in_the_view(input: &ResolveInput, f: &FactSite, function: &SymbolRec) -> bool {
+    let mut names = names_for(input, &f.target);
+    let name_of = |id: &str| {
+        input
+            .symbols
+            .iter()
+            .find(|s| s.id == id)
+            .map_or("", |s| s.name.as_str())
+    };
+    for _ in 0..8 {
+        let bases = input.facts.iter().filter(|b| b.kind == fact::INHERITS);
+        let more: Vec<&str> = bases
+            .filter(|b| names.contains(name_of(&b.symbol_id)))
+            .flat_map(|b| names_for(input, &b.key))
+            .collect();
+        names.extend(more);
+    }
+    let class = function.qualified_name.rsplit('.').nth(1).unwrap_or("");
+    left_to_the_view(input, f).is_some() && (names.contains(class) || names.contains("default"))
+}
+
 /// Whether an `api_expose` fact, with the prefixes some mounts put in front,
 /// gives this endpoint.
 pub fn exposes(input: &ResolveInput, res: &Resolved, f: &FactSite, endpoint: &str, literal: bool) -> bool {
@@ -880,12 +1054,19 @@ pub fn exposes(input: &ResolveInput, res: &Resolved, f: &FactSite, endpoint: &st
     });
     let cut = own.filter_map(|own| routes[0].strip_prefix(normalize_route(&own.detail).as_str()));
     let routes: Vec<&str> = routes.iter().map(String::as_str).chain(cut).collect();
+    let (behind, is_method) = match left_to_the_view(input, f) {
+        Some((behind, said)) => (behind, said.is_none_or(|said| said == endpoint.kind)),
+        None => (vec![""], method.eq_ignore_ascii_case(&endpoint.kind)),
+    };
     let fits = |route: &&str| {
-        let rest = whole.strip_suffix(route);
-        rest.is_some_and(|rest| is_mounted_at(input, rest, literal))
+        behind.iter().any(|behind| {
+            let front = whole.strip_suffix(&bare(&normalize_route(behind)));
+            let rest = front.and_then(|front| front.strip_suffix(route));
+            rest.is_some_and(|rest| is_mounted_at(input, rest, literal))
+        })
     };
     let is_route = f.kind == fact::API_EXPOSE || f.kind == fact::API_DOCUMENTED;
-    is_route && method.eq_ignore_ascii_case(&endpoint.kind) && routes.iter().any(fits)
+    is_route && is_method && routes.iter().any(fits)
 }
 
 /// Whether a path of Rust (`super::books::list`) is the end of a qualified name.
@@ -944,6 +1125,55 @@ fn names_the_type(input: &ResolveInput, e: &EdgeRec) -> bool {
         || facts.any(|f| is_owner(&f.key) || is_owner(&f.detail))
 }
 
+/// Whether a `use` in the file of a call of Rust names the target, or everything of a
+/// module, also where files on the way hand it on under another name.
+fn is_brought_in(input: &ResolveInput, e: &EdgeRec) -> bool {
+    let of = |id: &str| input.symbols.iter().find(|s| s.id == id).expect("a symbol");
+    let (caller, target) = (of(&e.from), of(&e.to));
+    let uses = input.imports.iter().filter(|i| i.file_path.ends_with(".rs"));
+    let uses: Vec<(&str, &str, bool)> = uses
+        .map(|i| {
+            let alias = i.alias.rsplit([' ', ':']).next().unwrap_or("");
+            (i.name.as_str(), alias, i.file_path == caller.file_path)
+        })
+        .collect();
+    let mut names: BTreeSet<&str> = target.qualified_name.split('.').collect();
+    loop {
+        let more: Vec<&str> = uses.iter().filter(|u| names.contains(u.0)).map(|u| u.1).collect();
+        let before = names.len();
+        names.extend(more);
+        if names.len() == before {
+            break;
+        }
+    }
+    uses.iter()
+        .any(|(name, _, is_here)| *is_here && (*name == "*" || names.contains(name)))
+}
+
+/// Whether the file of a call of Java, Kotlin or C# has the target from where that is: an
+/// import names it, or everything of its class or package, or both files are in one
+/// package of Kotlin.
+fn is_in_reach(input: &ResolveInput, e: &EdgeRec) -> bool {
+    let of = |id: &str| input.symbols.iter().find(|s| s.id == id).expect("a symbol");
+    let (caller, target) = (of(&e.from), of(&e.to));
+    let package = |file: &str| {
+        let mut sites = input.imports.iter().filter(|i| i.file_path == file);
+        sites
+            .find(|i| i.name.is_empty() && i.alias.is_empty())
+            .map(|i| i.module.as_str())
+    };
+    let owner = target.qualified_name.rsplit('.').nth(1);
+    let is_of = |place: &str| package(&target.file_path) == Some(place) || place.rsplit('.').next() == owner;
+    let is_read = |file: &str| [".cs", ".java", ".kt"].iter().any(|end| file.ends_with(end));
+    let mut sites = input.imports.iter().filter(|i| {
+        let is_own = i.file_path == caller.file_path || i.alias.starts_with("global");
+        is_own && is_read(&caller.file_path)
+    });
+    let own = package(&caller.file_path).filter(|_| caller.file_path.ends_with(".kt"));
+    let is_one_package = || own.is_some() && own == package(&target.file_path);
+    sites.any(|i| (i.name == target.name || i.name == "*") && is_of(&i.module)) || is_one_package()
+}
+
 /// True when the Go file `a` imports the folder of `b`: the path a `go.mod` gives
 /// its own folder, or the one it replaces with another, and the way from there.
 fn is_go_import(input: &ResolveInput, a: &str, b: &str) -> bool {
@@ -972,29 +1202,66 @@ fn is_go_import(input: &ResolveInput, a: &str, b: &str) -> bool {
     })
 }
 
+/// True when what the call comes from sends a task by the name or the path that the
+/// target has (`app.send_task("shop.tasks.send")`).
+fn sends_the_task(input: &ResolveInput, e: &EdgeRec) -> bool {
+    let of = |id: &'static str| input.facts.iter().filter(move |f| f.kind == id);
+    let names = |sent: &str| {
+        of(fact::TASK)
+            .filter(|f| f.symbol_id == e.to)
+            .any(|f| match f.detail.as_str() {
+                fact::HAS_NAME => f.literal && f.key == sent,
+                _ => input
+                    .symbols
+                    .iter()
+                    .any(|s| s.id == e.to && s.qualified_name.ends_with(sent)),
+            })
+    };
+    of(fact::QUEUE_PUBLISH).any(|f| f.symbol_id == e.from && f.literal && names(&f.key))
+}
+
+/// Which files lead to which through imports, directly or through others that hand a
+/// name on.
+pub struct Ways<'r>(HashMap<&'r str, Vec<&'r str>>);
+
+impl<'r> Ways<'r> {
+    /// Through the imports that fit.
+    pub fn of(res: &'r Resolved, fits: impl Fn(&EdgeRec) -> bool) -> Ways<'r> {
+        let mut ways: HashMap<&str, Vec<&str>> = HashMap::new();
+        for e in res.edges.iter().filter(|e| e.edge_type == EdgeType::Imports && fits(e)) {
+            ways.entry(&e.from).or_default().push(&e.to);
+        }
+        Ways(ways)
+    }
+
+    /// The ids of the files that one leads to.
+    pub fn from(&self, file: &str) -> HashSet<&'r str> {
+        let next = |file: &str| self.0.get(file).cloned().unwrap_or_default();
+        let mut found: HashSet<&str> = HashSet::new();
+        let mut open = next(file);
+        while let Some(file) = open.pop() {
+            if found.insert(file) {
+                open.extend(next(file));
+            }
+        }
+        found
+    }
+}
+
 /// A static edge must follow from the source: the two symbols share a file, the
-/// file of one imports the file of the other (directly or through one
-/// re-exporting file) or its package of Go, or a literal fact names the target. Worked out here
-/// from the input, without the resolver's own rules.
+/// file of one surely imports the file of the other (directly or through files that
+/// re-export it) or its package of Go, or a literal fact names the target. Worked out
+/// here from the input, without the resolver's own rules.
 pub fn assert_static_is_justified(input: &ResolveInput, res: &Resolved) {
     let file_of: HashMap<&str, &str> = input
         .symbols
         .iter()
         .map(|s| (s.id.as_str(), s.file_path.as_str()))
         .collect();
-    let path_of: HashMap<&str, &str> = input.files.iter().map(|f| (f.id.as_str(), f.path.as_str())).collect();
-    let imports: HashSet<(&str, &str)> = res
-        .edges
-        .iter()
-        .filter(|e| e.edge_type == EdgeType::Imports)
-        .map(|e| (path_of[e.from.as_str()], path_of[e.to.as_str()]))
-        .collect();
+    let ways = Ways::of(res, |e| e.method == "static");
     let reaches = |a: &str, b: &str| {
-        imports.contains(&(a, b))
-            || is_go_import(input, a, b)
-            || imports
-                .iter()
-                .any(|(from, mid)| *from == a && imports.contains(&(*mid, b)))
+        let is_imported = ways.from(&file_id(a)).contains(file_id(b).as_str());
+        is_imported || is_go_import(input, a, b)
     };
     for e in res.edges.iter().filter(|e| e.method == "static") {
         match e.edge_type {
@@ -1002,7 +1269,13 @@ pub fn assert_static_is_justified(input: &ResolveInput, res: &Resolved) {
                 let (a, b) = (file_of[e.from.as_str()], file_of[e.to.as_str()]);
                 let folder = |path: &str| path.rsplit_once('/').map_or("", |(f, _)| f).to_string();
                 let is_package = a.ends_with(".go") && b.ends_with(".go") && folder(a) == folder(b);
-                let written = || is_package || names_the_type(input, e);
+                let is_named = || {
+                    is_brought_in(input, e)
+                        || is_in_reach(input, e)
+                        || names_the_type(input, e)
+                        || sends_the_task(input, e)
+                };
+                let written = || is_package || is_named();
                 assert!(
                     a == b || reaches(a, b) || written(),
                     "static edge between unrelated files: {e:?}"
@@ -1019,6 +1292,13 @@ pub fn assert_static_is_justified(input: &ResolveInput, res: &Resolved) {
             | EdgeType::WritesTo
             | EdgeType::Publishes
             | EdgeType::Consumes => {
+                // The file of the table is one that the imports surely lead to.
+                let leads_to_a_table = |f: &FactSite| {
+                    let mut sites = input.schema.iter().filter(|s| reaches(&f.file_path, &s.file_path));
+                    let is_named = |def: &TableDef| stands_for(input, &f.target, last_name(&def.type_name));
+                    f.detail == fact::BY_SHAPE
+                        && sites.any(|s| matches!(&s.op, SchemaOp::CreateTable(def) if s.certain && is_named(def)))
+                };
                 // The fact names the symbol, or names no symbol and sits in its
                 // file, or its target does: a symbol its file can see.
                 let file = file_of[e.from.as_str()];
@@ -1026,7 +1306,8 @@ pub fn assert_static_is_justified(input: &ResolveInput, res: &Resolved) {
                 let name = named.map_or("", |s| s.name.as_str());
                 let whole_name = named.map_or("", |s| s.qualified_name.as_str());
                 let owns = |f: &FactSite| {
-                    let named = stands_for(input, &f.target, name);
+                    let of_view = named.is_some_and(|s| s.kind == kind::METHOD && is_in_the_view(input, f, s));
+                    let named = of_view || stands_for(input, &f.target, name);
                     f.symbol_id == e.from
                         || (!file_of.contains_key(f.symbol_id.as_str()) && file == f.file_path)
                         || (named && (f.file_path == file || reaches(&f.file_path, file)))
@@ -1035,8 +1316,33 @@ pub fn assert_static_is_justified(input: &ResolveInput, res: &Resolved) {
                 let literal = input
                     .facts
                     .iter()
-                    .filter(|f| f.literal && owns(f))
+                    .filter(|f| (f.literal || leads_to_a_table(f)) && !is_by_client(f) && owns(f))
                     .any(|f| justifies(input, res, f, e.edge_type, &e.to));
+                // Or a client of Prisma has a property for the model of the table.
+                let is_of_client = || {
+                    let is_kind = |f: &FactSite| match e.edge_type {
+                        EdgeType::ReadsFrom => f.kind == fact::DB_READ,
+                        _ => f.kind == fact::DB_WRITE && e.edge_type == EdgeType::WritesTo,
+                    };
+                    let mut uses = input.facts.iter().filter(|f| is_kind(f) && is_by_client(f) && owns(f));
+                    uses.any(|f| {
+                        let reached = ways.from(&file_id(&f.file_path));
+                        tables_by_client(input, res, f, &reached).contains(&e.to)
+                    })
+                };
+                // Or a message is given to a queue that another file makes.
+                let is_of_queue = || {
+                    let is_it = |f: &FactSite| f.kind == fact::QUEUE_PUBLISH && f.key.is_empty() && owns(f);
+                    input.facts.iter().filter(|f| is_it(f)).any(|f| {
+                        let reached = ways.from(&file_id(&f.file_path));
+                        let is_made = |q: &FactSite| {
+                            let is_seen =
+                                q.file_path == f.file_path || reached.contains(file_id(&q.file_path).as_str());
+                            q.kind == fact::QUEUE_OBJECT && q.literal && is_seen && queue_id(&q.detail) == e.to
+                        };
+                        input.facts.iter().any(is_made)
+                    })
+                };
                 // Or the class itself is what a certain site gives the table to.
                 let is_model = || {
                     let mut sites = input.schema.iter().filter(|s| s.certain && s.file_path == file);
@@ -1060,7 +1366,7 @@ pub fn assert_static_is_justified(input: &ResolveInput, res: &Resolved) {
                     })
                 };
                 assert!(
-                    literal || is_model() || is_view(),
+                    literal || is_of_client() || is_of_queue() || is_model() || is_view(),
                     "static edge without a literal fact: {e:?}"
                 );
             }

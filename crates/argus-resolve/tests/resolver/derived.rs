@@ -217,6 +217,26 @@ fn reading_a_table_another_service_writes_is_a_dependency() {
 }
 
 #[test]
+fn a_table_that_only_a_test_writes_is_no_dependency_of_the_program() {
+    let mut r = Repo::new();
+    r.file("client/cache.py", "client");
+    r.test_file("tests/test_cache.py", "tests");
+    let read = r.function("client/cache.py", "read_cache");
+    let fill = r.function("tests/test_cache.py", "fill_cache");
+    r.fact(&read, fact::DB_READ, "cache", "", 6, true);
+    r.fact(&fill, fact::DB_WRITE, "cache", "", 5, true);
+    assert_eq!(run(&r).stats.total(EdgeType::DependsOn), 0);
+    // Another test reads what this one writes.
+    r.test_file("e2e/test_all.py", "e2e");
+    let other = r.function("e2e/test_all.py", "test_all");
+    r.fact(&other, fact::DB_READ, "cache", "", 9, true);
+    let res = run(&r);
+    let (from, to) = (service_id("e2e"), service_id("tests"));
+    expect(&res, EdgeType::DependsOn, &from, &to, "inferred", 0.60);
+    assert_eq!(res.stats.total(EdgeType::DependsOn), 1);
+}
+
+#[test]
 fn symbols_and_files_without_a_service_take_no_part() {
     let mut r = Repo::new();
     r.file("setup.py", "");

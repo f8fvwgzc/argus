@@ -43,7 +43,7 @@ fn kotlin_a_lambda_without_its_own_this_sees_the_properties_of_the_class() {
 }
 
 // ---------------------------------------------------------------------------
-// Rust: `super::` is a module, a type can be renamed where it is used again, and
+// Rust: `super::` is a module, a type can be renamed where it is handed on, and
 // a type can lead to the methods of another.
 // ---------------------------------------------------------------------------
 
@@ -100,12 +100,12 @@ fn rust(caller: &str) -> Vec<String> {
 
 #[test]
 fn rust_super_is_the_module_above() {
-    assert_eq!(rust("Session.history"), ["inferred local.home_shelf_label"]);
+    assert_eq!(rust("Session.history"), ["static local.home_shelf_label"]);
 }
 
 #[test]
-fn rust_a_type_used_again_under_another_name_is_still_of_the_repository() {
-    assert_eq!(rust("main.report"), ["inferred RealOutcome.has_all_parcels"]);
+fn rust_a_type_handed_on_under_another_name_is_followed() {
+    assert_eq!(rust("main.report"), ["static RealOutcome.has_all_parcels"]);
     // A crate that is not of the repository has its own.
     assert_eq!(rust("main.of_library"), [""; 0]);
 }

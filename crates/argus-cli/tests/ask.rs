@@ -74,7 +74,7 @@ fn without_a_daemon_the_own_graph_answers() {
 
     // A question nobody can answer is no failure, and the forms follow.
     let no = text(&f.argus(NOBODY, &["ask", "is this good code"]));
-    assert!(no.contains("who calls create_order"), "{no}");
+    assert!(no.contains("\n  who calls save\n  what does keep call\n"), "{no}");
 
     // The way to one result of an impact.
     let why = text(&f.argus(NOBODY, &["impact", "save", "--why", "keep"]));

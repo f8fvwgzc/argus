@@ -2,17 +2,46 @@
 //! holds the `var`s of all its blocks, and members of classes and objects are
 //! never reached by a bare name. Types bind no value and are left out.
 
+mod globals;
+mod markup;
+mod objects;
 mod types;
 
 use super::types::{Event, Source};
 use super::{children, Ask, Bindings, Bound, Frame, Given, Made, Meanings, Part, Scopes, This};
-use crate::typescript::{is_class_value, is_function_value, loads_module, unwrap};
+use crate::markup::Notes;
+use crate::typescript::{is_class_value, is_function_value, loads_module, parameter, unwrap, Component, Place, Store};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-/// `typed` for TypeScript, whose compiler checks the types that are written.
-pub(crate) fn meanings(root: Node, src: &[u8], asks: &[Ask], typed: bool) -> Meanings {
-    let mut scopes = Scopes::with_types(src, asks, origin, &types::READER, typed);
+pub(crate) use globals::globals;
+
+/// A file, and what its reader knows of it.
+pub(crate) struct File<'f, 't> {
+    pub root: Node<'t>,
+    /// It is TypeScript, whose compiler checks the types that are written.
+    pub is_typed: bool,
+    /// The variables that hold what a library keeps.
+    pub stores: &'f [Store<'t>],
+    /// The component that it is, when it has markup.
+    pub component: Option<&'f Component<'t>>,
+    pub notes: Option<&'f Notes>,
+}
+
+impl File<'_, '_> {
+    fn place(&self, statement: Node) -> Place {
+        self.component
+            .map_or(Place::Module, |c| c.place(statement.start_byte()))
+    }
+}
+
+/// `constants` are the names of the variables that have a symbol, by their nodes.
+pub(crate) fn meanings(file: &File, src: &[u8], asks: &[Ask], constants: HashSet<usize>) -> Meanings {
+    let root = file.root;
+    let mut scopes = Scopes::with_types(src, asks, origin, &types::READER, file.is_typed);
+    scopes.constants = constants;
+    scopes.notes = file.notes;
+    scopes.types.follow_called(asks);
     let mut found = Bindings::default();
     variables_of_function(root, &scopes, &mut found);
     declarations(root, &scopes, &mut found);
@@ -20,7 +49,13 @@ pub(crate) fn meanings(root: Node, src: &[u8], asks: &[Ask], typed: bool) -> Mea
         this: This::Nothing,
         ..found.frame()
     };
-    scopes.within(module, |s| walk_children(root, s));
+    scopes.within(module, |s| {
+        objects::note(file, s);
+        match file.component {
+            Some(component) => markup::walk_children(file, component, s),
+            None => walk_children(root, s),
+        }
+    });
     scopes.finish()
 }
 
@@ -36,7 +71,7 @@ fn walk_children<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
 /// for every level of the tree, stays small.
 fn walk<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
     match node.kind() {
-        "identifier" => scopes.see(node),
+        "identifier" | "shorthand_property_identifier" => scopes.see(node),
         "assignment_expression" => {
             assignment(node, scopes);
             walk_children(node, scopes);
@@ -45,6 +80,10 @@ fn walk<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
             function(node, This::Nothing, scopes)
         }
         "arrow_function" | "method_definition" => function(node, This::Around, scopes),
+        "return_statement" => {
+            types::given(node, scopes);
+            walk_children(node, scopes);
+        }
         "object" => scopes.deeper(|s| {
             for member in children(node) {
                 // There, `this` can be anything.
@@ -55,6 +94,10 @@ fn walk<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
             }
         }),
         "class" | "class_declaration" | "abstract_class_declaration" => class(node, scopes),
+        "new_expression" => {
+            scopes.makes_promise = made_with(node, scopes);
+            walk_children(node, scopes);
+        }
         "interface_declaration" | "type_alias_declaration" => shape(node, scopes),
         "statement_block" | "switch_body" | "class_static_block" | "for_statement" => {
             block(node, scopes, |found, s| declarations(node, s, found))
@@ -75,12 +118,23 @@ fn walk<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
     }
 }
 
+/// The function that a `new Promise(...)` is made with, by its node.
+fn made_with(made: Node, scopes: &Scopes) -> Option<usize> {
+    let class = made.child_by_field_name("constructor")?;
+    let first = made.child_by_field_name("arguments")?.named_child(0)?;
+    (scopes.text(class) == "Promise" && is_function_value(first)).then(|| first.id())
+}
+
 /// `patch(other)` with `load = other` in it: the function `load` of the file is not
 /// always the one that is called.
 fn assignment<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
     let Some(left) = node.child_by_field_name("left") else {
         return;
     };
+    // `$cart = []` of Svelte sets what the store holds, and `cart` is the store as before.
+    if scopes.notes.is_some_and(|notes| notes.is_store(left)) {
+        return;
+    }
     let mut names = Bindings::default();
     let right = node.child_by_field_name("right");
     let from = right.map_or(Source::Unknown, Source::Value);
@@ -95,9 +149,20 @@ fn assignment<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
         scopes.set_outside(name, event);
     }
     types::field_of_this(left, right, scopes);
+    objects::replaced(left, scopes);
 }
 
 fn function<'t>(node: Node<'t>, this: This, scopes: &mut Scopes<'_, 't>) {
+    let around = enter_function(node, this, scopes);
+    walk_children(node, scopes);
+    scopes.leave();
+    types::ends(node, around, scopes);
+    scopes.leave();
+}
+
+/// Adds the two scopes of a function: its own name and type parameters, and what is in it.
+/// Gives the function around it, for [`types::ends`].
+fn enter_function<'s, 't>(node: Node<'t>, this: This, scopes: &mut Scopes<'s, 't>) -> &'s str {
     // The name of a function expression is known only inside of it.
     let mut found = Bindings::default();
     if let Some(own) = node.child_by_field_name("name").filter(|_| is_function_value(node)) {
@@ -107,17 +172,24 @@ fn function<'t>(node: Node<'t>, this: This, scopes: &mut Scopes<'_, 't>) {
         types: types::parameters(node, scopes),
         ..found.frame()
     };
-    scopes.within(own, |s| {
-        types::returns(node, s);
-        let inside = Frame {
-            this,
-            ..of_function(node, s).frame()
-        };
-        s.within(inside, |s| walk_children(node, s));
-    });
+    let around = types::begins(node, scopes);
+    scopes.enter(own);
+    let inside = Frame {
+        this,
+        ..of_function(node, scopes).frame()
+    };
+    scopes.enter(inside);
+    types::given_at_once(node, scopes);
+    around
 }
 
 fn class<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
+    enter_class(node, scopes);
+    walk_children(node, scopes);
+    scopes.leave();
+}
+
+fn enter_class<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
     let mut found = Bindings::default();
     if let Some(own) = node.child_by_field_name("name").filter(|_| node.kind() == "class") {
         found.add(scopes.text(own), Bound::Class(node));
@@ -127,10 +199,8 @@ fn class<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
         types: types::parameters(node, scopes),
         ..found.frame()
     };
-    scopes.within(inside, |s| {
-        types::class(node, s);
-        walk_children(node, s)
-    });
+    scopes.enter(inside);
+    types::class(node, scopes);
 }
 
 /// An interface, or the alias of a type.
@@ -140,7 +210,11 @@ fn shape<'t>(node: Node<'t>, scopes: &mut Scopes<'_, 't>) {
         types: types::parameters(node, scopes),
         ..Frame::default()
     };
-    scopes.within(inside, |s| types::shape(node, s));
+    scopes.within(inside, |s| {
+        types::shape(node, s);
+        // `z.infer<typeof orderSchema>`
+        walk_children(node, s)
+    });
 }
 
 /// A scope with the names that `bind` finds.
@@ -149,9 +223,15 @@ fn block<'s, 't>(
     scopes: &mut Scopes<'s, 't>,
     bind: impl FnOnce(&mut Bindings<'s, 't>, &Scopes<'s, 't>),
 ) {
+    enter_block(scopes, bind);
+    walk_children(node, scopes);
+    scopes.leave();
+}
+
+fn enter_block<'s, 't>(scopes: &mut Scopes<'s, 't>, bind: impl FnOnce(&mut Bindings<'s, 't>, &Scopes<'s, 't>)) {
     let mut found = Bindings::default();
     bind(&mut found, scopes);
-    scopes.within(found.frame(), |s| walk_children(node, s));
+    scopes.enter(found.frame());
 }
 
 /// What a function binds outside of its blocks: its parameters and its `var`s.
@@ -159,11 +239,26 @@ fn of_function<'s, 't>(node: Node<'t>, scopes: &Scopes<'s, 't>) -> Bindings<'s, 
     let mut found = Bindings::default();
     // `x => x()` has a parameter without a list.
     if let Some(only) = node.child_by_field_name("parameter") {
-        pattern(only, scopes, None, Source::Unknown, &mut found);
+        match scopes.makes_promise == Some(node.id()) {
+            true => found.add(scopes.text(only), Bound::OfPromise),
+            false => pattern(only, scopes, None, Source::Unknown, &mut found),
+        }
     }
-    for p in node.child_by_field_name("parameters").map(children).unwrap_or_default() {
+    let makes_store = scopes.types.states.contains_key(&node.id());
+    let get = parameter(node, 1).filter(|_| makes_store);
+    let makes_promise = scopes.makes_promise == Some(node.id());
+    let parameters = node.child_by_field_name("parameters").map(children);
+    for p in parameters.unwrap_or_default() {
         let target = p.child_by_field_name("pattern").unwrap_or(p);
-        pattern(target, scopes, None, types::of_parameter(p), &mut found);
+        if makes_promise && target.kind() == "identifier" {
+            found.add(scopes.text(target), Bound::OfPromise);
+            continue;
+        }
+        let (value, from) = match get == Some(target) {
+            true => (Some(node), Source::State(node.id())),
+            false => (None, types::of_parameter(p)),
+        };
+        pattern(target, scopes, value, from, &mut found);
     }
     if let Some(body) = node.child_by_field_name("body") {
         variables_of_function(body, scopes, &mut found);
@@ -262,7 +357,7 @@ fn variables<'s, 't>(declaration: Node<'t>, scopes: &Scopes<'s, 't>, found: &mut
         let whole = name.kind() == "identifier";
         for (local, bound) in names.all {
             let bound = match value {
-                Some(v) if loads_module(v, scopes.src) => Bound::Import(declarator, local),
+                Some(v) if loads_module(local, v, scopes.src) => Bound::Import(declarator, local),
                 Some(v) if whole && is_function_value(v) => Bound::Function(v),
                 Some(v) if whole && is_class_value(v) => Bound::Class(v),
                 _ => bound,

@@ -2,18 +2,38 @@
 //! starts, in one compact text under a token budget.
 //!
 //! Order of work: seeds, expansion in both directions, ranking by proximity to
-//! the seeds, then filling the budget in rank order. Seeds are never cut; a
-//! pack that had to leave things out says how much and what budget shows all.
+//! the seeds, then filling the budget in rank order. The line of a seed is never
+//! cut; a pack that had to leave things out names the nearest of them.
+
+mod around;
+mod short;
+mod source;
+mod way;
 
 use crate::algo::pagerank;
-use crate::budget::{count, truncate_lines, Budget, DEFAULT_PACK_BUDGET};
-use crate::seeds::{find_seeds, Seed, SeedOptions};
-use crate::traverse::{dependencies_of, dependents_of, Reached, WalkOptions};
+use crate::already::already_there;
+use crate::ask::{word_at, Names};
+use crate::budget::{count, Budget, DEFAULT_PACK_BUDGET};
+use crate::definitions;
+use crate::far_tests::{far_tests, FarTests};
+use crate::file_now::FileNow;
+use crate::may_run::{is_constructor, tell_bases};
+use crate::names::display_name;
+use crate::near_tables::words;
+use crate::render::{describe, entry, site};
+use crate::seeds::{starting_points, Seed, SeedOptions, StartingPoints};
+use crate::traverse::{
+    beyond_dependents, dependencies_of, dependents_of_parts, with_members, Beyond, Reached, Walk, WalkOptions,
+};
+use crate::whole_type::where_the_rest_is;
 use anyhow::Result;
-use argus_core::{fact, method, EdgeRec, Hit, NodeLabel, NodeRec};
+use argus_core::{fact, kind, method, EdgeRec, Hit, NodeLabel, NodeRec};
 use argus_store::GraphStore;
+use around::{left_out_line, Entry, Place, Section};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use short::{about_names, about_users, in_short, Around, Links, FEW_PLACES};
+use source::Source;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -40,6 +60,12 @@ pub struct PackOptions {
     /// tokens come out of the budget of the rest. A starting point whose source
     /// it shows does not get that source again.
     pub measured: Option<String>,
+    /// The marks of what the conversation was told before about what the
+    /// project has already ([`EvidencePack::tells`]). It is not told again.
+    pub told: BTreeSet<String>,
+    /// The [`starting_points`] of the same task with `max_seeds` and `service`, when the caller
+    /// has them. Finding them takes a good part of the time of a pack.
+    pub start: Option<StartingPoints>,
 }
 
 /// Said instead of a source the session already received, unchanged.
@@ -57,6 +83,8 @@ impl Default for PackOptions {
             header: None,
             shown: HashMap::new(),
             measured: None,
+            told: BTreeSet::new(),
+            start: None,
         }
     }
 }
@@ -86,12 +114,41 @@ pub struct EvidencePack {
     pub full_sources: Vec<(String, String)>,
     /// Seeds given [`SHOWN_EARLIER`] instead of their source.
     pub pointed: Vec<String>,
+    /// Marks of what the text tells of what the project has already, for
+    /// [`PackOptions::told`] of the next pack.
+    pub tells: Vec<String>,
 }
 
-/// Share of the budget the seed bodies may take together.
-const SEED_BODY_SHARE: f64 = 0.5;
-/// Neighbours shown with their signature; the rest get one short line.
-const FULL_LINES: usize = 12;
+/// Tokens of the section about what is there already at most, and the share of
+/// a small pack it may take.
+const ALREADY_TOKENS: usize = 400;
+const ALREADY_SHARE: f64 = 0.3;
+/// Share of the budget the source of the seeds may take together.
+const SOURCE_SHARE: f64 = 0.6;
+/// Share of it that the source leaves for the lines about what is around them,
+/// when there are as many.
+const AROUND_SHARE: f64 = 0.2;
+/// Share of it for the ways between things that the request names.
+const WAY_SHARE: f64 = 0.15;
+/// Tokens of the lines around a piece of source.
+const FENCE: usize = 8;
+/// Tokens of the closing lines, which name what is not shown.
+const CLOSING: usize = 150;
+/// Lines of a section at most, apart from the users of the seeds.
+const MOST_LINES: usize = 12;
+/// Tests of one file that are named at most.
+const FEW_TESTS: usize = 3;
+/// A line that is longer gets no further name of a test.
+const LONG_LINE: usize = 100;
+/// Files that are named of tests which are further away than users are followed.
+const FEW_FILES: usize = 3;
+/// A pack with fewer tokens names one place where another names a few.
+const SMALL_PACK: usize = 800;
+/// A seed with more direct users than this is a shared part: a button, an
+/// entity. A list of them would fill the pack and still not be whole.
+const MANY_USERS: usize = 20;
+/// Direct users of a shared part that are listed.
+const FEW_USERS: usize = 5;
 
 fn location(n: &NodeRec) -> String {
     if n.file_path.is_empty() {
@@ -133,45 +190,45 @@ fn symbol_head(n: &NodeRec, full: bool) -> String {
     line
 }
 
-/// The source of a symbol exactly as its file has it: the doc comments and
-/// attributes right above it, then its own lines (at most
-/// [`argus_index::BODY_CAP`] bytes of them, as much as the index keeps of a
-/// body). `None` when the file on disk is not the one that was indexed
-/// (changed, deleted, unreadable) or its lines do not hold the symbol's
-/// range: the stored body stands in then.
-fn exact_source(store: &dyn GraphStore, root: Option<&Path>, n: &NodeRec) -> Option<String> {
+/// The source of a symbol exactly as its file has it but for the values that are
+/// not shown ([`argus_index::withhold`]), with the doc comments and attributes
+/// right above it. `None` when the file on disk is not the one that was indexed
+/// (changed, deleted, unreadable) or its lines do not hold the symbol's range:
+/// the stored body stands in then.
+fn exact_source(store: &dyn GraphStore, root: Option<&Path>, n: &NodeRec) -> Option<Source> {
     let root = root?;
     if n.file_path.is_empty() || n.start_line < 1 || n.end_line < n.start_line {
         return None;
     }
-    let indexed = store.file_info(&n.file_path).ok()??;
-    let bytes = std::fs::read(root.join(&n.file_path)).ok()?;
-    if argus_core::content_hash(&bytes) != indexed.content_hash {
+    let file = FileNow::read(store, root, &n.file_path).ok()??;
+    if !file.is_indexed() {
         return None;
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = file.text().lines().collect();
     let (start, end) = (n.start_line as usize - 1, n.end_line as usize);
     if end > lines.len() {
         return None;
     }
     let first = argus_index::leading_start(&n.file_path, &lines, start);
-    let mut out = String::new();
-    for line in &lines[first..start] {
-        out.push_str(line);
-        out.push('\n');
+    Some(Source {
+        file: n.file_path.clone(),
+        lines: lines[first..end].iter().map(|line| line.to_string()).collect(),
+        first: first + 1,
+        start: start + 1,
+        end,
+    })
+}
+
+/// The source of a symbol, from its file or else as the index keeps it. Only a
+/// symbol whose body is stored has one: a module's whole file is not its source.
+fn source_of(store: &dyn GraphStore, root: Option<&Path>, n: &NodeRec) -> Result<Option<Source>> {
+    let stored = store.symbol_body(&n.id)?.unwrap_or_default();
+    if stored.trim().is_empty() {
+        return Ok(None);
     }
-    let mut used = 0usize;
-    for (i, line) in lines[start..end].iter().enumerate() {
-        if i > 0 && used + line.len() > argus_index::BODY_CAP {
-            out.push_str("    ... (cut)\n");
-            break;
-        }
-        used += line.len() + 1;
-        out.push_str(line);
-        out.push('\n');
-    }
-    Some(out)
+    // An older graph has the values in its bodies.
+    let stored = || argus_index::withhold(&n.file_path, stored.trim_end());
+    Ok(exact_source(store, root, n).or_else(|| Source::stored(n, &stored())))
 }
 
 /// One line for an endpoint, table or queue.
@@ -184,16 +241,68 @@ pub(crate) fn resource_line(n: &NodeRec) -> String {
     }
 }
 
+/// The members of the seeds that are a class or a file, by id, each with the seed
+/// it belongs to. Who uses one of them uses the seed, though no edge leads to
+/// that itself.
+#[derive(Default)]
+struct Members(HashMap<String, (String, NodeRec)>);
+
+impl Members {
+    fn read(store: &dyn GraphStore, seeds: &[&NodeRec]) -> Result<Members> {
+        let known: HashSet<&str> = seeds.iter().map(|n| n.id.as_str()).collect();
+        let mut members = HashMap::new();
+        for seed in seeds {
+            for member in with_members(store, std::slice::from_ref(*seed))?.split_off(1) {
+                if !known.contains(member.id.as_str()) {
+                    members.entry(member.id.clone()).or_insert((seed.id.clone(), member));
+                }
+            }
+        }
+        Ok(Members(members))
+    }
+
+    /// These seeds and all members, in the order of their ids.
+    fn with(&self, seeds: &[String]) -> Vec<String> {
+        let mut all: Vec<String> = seeds.iter().chain(self.0.keys()).cloned().collect();
+        all.sort();
+        all
+    }
+
+    /// The seed that `id` is a member of, and else `id` itself.
+    fn whole<'a>(&'a self, id: &'a str) -> &'a str {
+        self.0.get(id).map_or(id, |(seed, _)| seed)
+    }
+
+    /// Which of several `names` it is that code of a file uses: ` (uses Cart.total)`. Of one
+    /// seed alone it says which of its members is used: ` (total)`.
+    fn used(&self, id: &str, names: &HashMap<&str, String>, file: &str) -> String {
+        let is_code = |(_, n): &&(String, NodeRec)| n.label == NodeLabel::Symbol && n.kind != kind::MODULE;
+        match self.0.get(id).filter(is_code) {
+            Some((_, n)) if names.len() == 1 => format!(" ({})", n.name),
+            Some((_, n)) => format!(" (uses {})", display_name(n)),
+            None if names.len() == 1 => String::new(),
+            None => names.get(self.whole(id)).map_or(String::new(), |name| {
+                // Within its own file a name needs no file behind it.
+                let own = format!(" ({file})");
+                format!(" (uses {})", name.strip_suffix(own.as_str()).unwrap_or(name))
+            }),
+        }
+    }
+}
+
 /// Proximity of every walked node to the seeds: personalized PageRank over the
 /// walked edges, restarted at the seeds in proportion to their relevance. Rank
 /// flows mostly towards what a node depends on and half as much back.
-fn proximity(seeds: &[Seed], nodes: &[&NodeRec], edges: &[&EdgeRec]) -> HashMap<String, f64> {
+fn proximity(seeds: &[Seed], members: &Members, nodes: &[&NodeRec], edges: &[&EdgeRec]) -> HashMap<String, f64> {
     let index: HashMap<&str, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
     let mut links: Vec<(usize, usize, f64)> = Vec::new();
     for e in edges {
-        let (Some(&a), Some(&b)) = (index.get(e.from.as_str()), index.get(e.to.as_str())) else {
+        let (Some(&a), Some(&b)) = (index.get(members.whole(&e.from)), index.get(members.whole(&e.to))) else {
             continue;
         };
+        if a == b {
+            continue;
+        }
         let Some(from_depends) = e.edge_type.from_depends_on_to() else {
             continue;
         };
@@ -236,6 +345,88 @@ fn pick<'a>(
     v
 }
 
+/// The two ends of an edge as (who uses, what is used).
+fn use_of(e: &EdgeRec) -> (&str, &str) {
+    match e.edge_type.from_depends_on_to() {
+        Some(false) => (&e.to, &e.from),
+        _ => (&e.from, &e.to),
+    }
+}
+
+/// What depends on the seeds and their members, and the seeds that are shared
+/// parts with the number of their direct users ([`MANY_USERS`]). Those are
+/// followed one step: behind the users of a button lies the whole program.
+fn users_of(
+    store: &dyn GraphStore,
+    seeds: &[&NodeRec],
+    members: &Members,
+    walk: &WalkOptions,
+) -> Result<(Walk, HashMap<String, usize>)> {
+    let asked: Vec<String> = seeds.iter().map(|n| n.id.clone()).collect();
+    let all = members.with(&asked);
+    let metrics = store.metrics(&all).unwrap_or_default();
+    let mut degrees: HashMap<&str, i64> = HashMap::new();
+    for m in &metrics {
+        *degrees.entry(members.whole(&m.id)).or_default() += m.degree;
+    }
+    // Who makes an object is a user of the constructor and linked to the class.
+    let constructors: HashSet<&str> = seeds
+        .iter()
+        .filter(|n| is_constructor(n))
+        .map(|n| n.id.as_str())
+        .collect();
+    let is_likely = |id: &&String| {
+        let whole = members.whole(id);
+        constructors.contains(whole) || degrees.get(whole).is_some_and(|d| *d > MANY_USERS as i64)
+    };
+    let likely: Vec<String> = all.iter().filter(is_likely).cloned().collect();
+    if likely.is_empty() {
+        return Ok((dependents_of_parts(store, &all, &asked, walk)?, HashMap::new()));
+    }
+    let direct = WalkOptions {
+        depth: 1,
+        max_nodes: usize::MAX,
+        ..walk.clone()
+    };
+    let direct = dependents_of_parts(store, &likely, &asked, &direct)?;
+    let code: HashSet<&str> = direct
+        .reached
+        .iter()
+        .filter(|r| r.node.label == NodeLabel::Symbol && !r.node.is_test)
+        .map(|r| r.node.id.as_str())
+        .collect();
+    let mut users: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (user, used) in direct.edges.iter().map(use_of) {
+        users.entry(members.whole(used)).or_default().insert(user);
+    }
+    let mut shared = HashMap::new();
+    for (seed, users) in &users {
+        let number = users.intersection(&code).count();
+        if number > MANY_USERS {
+            shared.insert(seed.to_string(), number);
+        }
+    }
+    let is_shared = |id: &str| shared.contains_key(members.whole(id));
+    let others: Vec<String> = all.iter().filter(|id| !is_shared(id)).cloned().collect();
+    let mut found = match others.is_empty() {
+        true => Walk::default(),
+        false => dependents_of_parts(store, &others, &asked, walk)?,
+    };
+    let known: HashSet<String> = found.reached.iter().map(|r| r.node.id.clone()).collect();
+    let is_new = |r: &Reached| {
+        let uses = |seed: &String| {
+            let users = users.get(seed.as_str());
+            users.is_some_and(|users| users.contains(r.node.id.as_str()))
+        };
+        !known.contains(&r.node.id) && shared.keys().any(uses)
+    };
+    let new: Vec<Reached> = direct.reached.iter().filter(|r| is_new(r)).cloned().collect();
+    let edges = direct.edges.iter().filter(|e| is_shared(use_of(e).1));
+    found.edges.extend(edges.cloned());
+    found.reached.extend(new);
+    Ok((found, shared))
+}
+
 /// A task as the first line of an answer names it: its first line, cut at
 /// [`HEADLINE_CHARS`]. The client has the whole text already; sending a long
 /// one back costs its tokens a second time. For [`PackOptions::header`].
@@ -251,6 +442,28 @@ pub fn headline(task: &str) -> String {
     format!("{cut}… ({total} characters)")
 }
 
+/// A pack without a starting point, for a request about something new: only
+/// what the project has already for it. `None` when that is nothing.
+pub fn already_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> Result<Option<EvidencePack>> {
+    let (_, commit) = store.repository()?.unwrap_or_default();
+    let header = opts.header.clone().unwrap_or_else(|| format!("# Context for: {task}"));
+    let end = commit_line(&commit);
+    let room = opts.budget.saturating_sub(count(&header) + count(&end) + 3);
+    let Some(already) = already_there(store, task, &[], &opts.told, room.min(ALREADY_TOKENS))? else {
+        return Ok(None);
+    };
+    let text = format!("{header}\n\n{}\n\n{end}", already.text);
+    Ok(Some(EvidencePack {
+        task: task.to_string(),
+        tokens: count(&text),
+        text,
+        budget: opts.budget,
+        commit,
+        tells: already.tells,
+        ..EvidencePack::default()
+    }))
+}
+
 /// Build the evidence pack for a task.
 pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> Result<EvidencePack> {
     let (root, commit) = store.repository()?.unwrap_or_default();
@@ -260,16 +473,27 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
         service: opts.service.clone(),
         ..SeedOptions::default()
     };
-    let seeds = find_seeds(store, task, &seed_opts)?;
+    let start = match &opts.start {
+        Some(start) => start.clone(),
+        None => starting_points(store, task, &seed_opts)?,
+    };
+    let seeds = &start.seeds;
     let mut pack = EvidencePack {
         task: task.to_string(),
         budget: opts.budget,
         commit: commit.clone(),
         ..EvidencePack::default()
     };
+    let for_already = ALREADY_TOKENS.min((opts.budget as f64 * ALREADY_SHARE) as usize);
     if seeds.is_empty() {
+        let already = already_there(store, task, &[], &opts.told, for_already)?.unwrap_or_default();
+        let section = match already.text.as_str() {
+            "" => String::new(),
+            text => format!("\n{text}\n"),
+        };
+        pack.tells = already.tells;
         pack.text = format!(
-            "{}\nNo symbol in the code graph matches this task. Search with other words, or name a file or symbol.\n{}",
+            "{}\nNo symbol in the code graph matches this task. Search with other words, or name a file or symbol.\n{section}{}",
             opts.header.clone().unwrap_or_else(|| format!("# Context for: {task}")),
             commit_line(&commit)
         );
@@ -279,33 +503,45 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
 
     let seed_ids: Vec<String> = seeds.iter().map(|s| s.hit.id.clone()).collect();
     let seed_nodes: HashMap<String, NodeRec> = store.nodes(&seed_ids)?.into_iter().map(|n| (n.id.clone(), n)).collect();
-    let uses = dependencies_of(
-        store,
-        &seed_ids,
-        &WalkOptions {
-            depth: opts.depth_uses,
-            max_nodes: opts.max_nodes,
-            ..WalkOptions::default()
+    let walk = |depth: u8| WalkOptions {
+        depth,
+        max_nodes: opts.max_nodes,
+        ..WalkOptions::default()
+    };
+    let starts: Vec<&NodeRec> = seed_ids.iter().filter_map(|id| seed_nodes.get(id)).collect();
+    let members = Members::read(store, &starts)?;
+    let uses = dependencies_of(store, &seed_ids, &walk(opts.depth_uses))?;
+    let (mut used_by, shared) = users_of(store, &starts, &members, &walk(opts.depth_used_by))?;
+    used_by.follow_tests(store, opts.max_nodes)?;
+    tell_bases(store, used_by.reached.iter_mut().map(|r| &mut r.via))?;
+    let parts = members.with(&seed_ids);
+    // Behind the users of a shared part nobody looks.
+    let beyond = match shared.is_empty() {
+        true => beyond_dependents(store, &parts, &used_by)?,
+        false => Beyond {
+            code: true,
+            tests: true,
+            ..Beyond::default()
         },
-    )?;
-    let used_by = dependents_of(
-        store,
-        &seed_ids,
-        &WalkOptions {
-            depth: opts.depth_used_by,
-            max_nodes: opts.max_nodes,
-            ..WalkOptions::default()
-        },
-    )?;
+    };
 
     // Rank everything by proximity to the seeds.
-    let mut all_nodes: Vec<&NodeRec> = seed_ids.iter().filter_map(|id| seed_nodes.get(id)).collect();
+    let mut all_nodes: Vec<&NodeRec> = starts.clone();
     all_nodes.extend(uses.reached.iter().chain(&used_by.reached).map(|r| &r.node));
     let all_edges: Vec<&EdgeRec> = uses.edges.iter().chain(&used_by.edges).collect();
-    let near = proximity(&seeds, &all_nodes, &all_edges);
-    let uses_symbols = pick(&uses.reached, false, &seed_nodes, &near);
+    let near = proximity(seeds, &members, &all_nodes, &all_edges);
+    let mut uses_symbols = pick(&uses.reached, false, &seed_nodes, &near);
     let used_by_symbols = pick(&used_by.reached, false, &seed_nodes, &near);
-    let tests = pick(&used_by.reached, true, &seed_nodes, &near);
+    let mut tests = pick(&used_by.reached, true, &seed_nodes, &near);
+    tests.retain(|r| !used_by.is_helper(&r.node.id));
+    let mut far = match tests.is_empty() && starts.iter().any(|n| is_code(n)) {
+        true => far_tests(store, &parts)?,
+        false => FarTests::default(),
+    };
+    let steps = far.tests.iter_mut().chain(&mut far.between);
+    tell_bases(store, steps.map(|r| &mut r.via))?;
+    let is_far = tests.is_empty();
+    tests.extend(far.tests.iter().filter(|r| !seed_nodes.contains_key(&r.node.id)));
     let mut resources: Vec<(&'static str, &Reached)> = Vec::new();
     for (role, list) in [("uses", &uses.reached), ("affects", &used_by.reached)] {
         for r in list.iter().filter(|r| r.node.label != NodeLabel::Symbol) {
@@ -345,12 +581,8 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
     // ---- fill the budget ---------------------------------------------------
     let mut budget = Budget::new(opts.budget);
     let mut text = String::new();
-    let mut shown = 0usize;
-    let mut full_sources: Vec<(String, String)> = Vec::new();
-    let mut pointed: Vec<String> = Vec::new();
-    let mut omitted = 0usize;
     // Kept back for the closing lines, which must always fit.
-    let reserve = 60usize.min(opts.budget / 4);
+    let reserve = CLOSING.min((opts.budget / 10).max(60)).min(opts.budget / 4);
     budget.force(reserve);
     let emit_forced = |text: &mut String, budget: &mut Budget, line: &str| {
         budget.force(count(line) + 1);
@@ -360,27 +592,43 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
 
     let header = opts.header.clone().unwrap_or_else(|| format!("# Context for: {task}"));
     emit_forced(&mut text, &mut budget, &header);
-    emit_forced(
-        &mut text,
-        &mut budget,
-        &format!(
-            "{} file(s), {} service(s), {} test(s) reach the starting points.",
-            files.len(),
-            services.len(),
-            tests.len()
-        ),
-    );
 
     // The conclusions the graph has already worked out, first: the model can
     // start from them instead of deriving them in its reasoning.
-    for line in in_short(
-        &seed_nodes,
-        &seeds,
-        &used_by_symbols,
-        &tests,
-        &resources,
-        unresolved.len() + inferred.len(),
-    ) {
+    let defined = definitions::others(store, &seed_ids);
+    let sources = Names::new(store, root.as_deref())?;
+    let of_starts = names_of(&starts);
+    let links = Links {
+        starts: &starts,
+        names: &of_starts,
+        members: &members,
+        uses: &uses,
+        used_by: &used_by,
+        defined: &defined,
+    };
+    let (about, may_run) = about_users(store, &sources, &links, opts.budget < SMALL_PACK)?;
+    let more_tests = if is_far { far.is_cut } else { beyond.tests };
+    // Whether a call may be one more user is only looked for where a number can still be all.
+    let is_open = may_run || beyond.code && more_tests || links.has_open_calls(&sources)?;
+    let on_the_way: Vec<&Reached> = used_by.reached.iter().chain(&far.between).collect();
+    let found = Around {
+        starts: &starts,
+        users: &used_by_symbols,
+        tests: &tests,
+        more_users: beyond.code || is_open,
+        more_tests: is_open || more_tests,
+        on_the_way: &on_the_way,
+        is_far,
+    };
+    let ways = way::ways(store, seeds, &seed_nodes)?;
+    let mut first = start.second_names.clone();
+    first.extend(about_names(&start));
+    let places = if opts.budget < SMALL_PACK { 1 } else { FEW_PLACES };
+    first.extend(where_the_rest_is(store, &starts, places)?);
+    if ways.is_empty() {
+        first.extend(way::no_way(store, task, seeds, &seed_nodes)?);
+    }
+    for line in in_short(&found, &first, &about) {
         emit_forced(&mut text, &mut budget, &line);
     }
     emit_forced(
@@ -389,306 +637,514 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
         "Edges without a mark were resolved from the source and need no re-checking; only those marked inferred or unresolved do.",
     );
 
-    let measured = opts.measured.as_deref().map_or("", str::trim);
+    let already = already_there(store, task, &starts, &opts.told, for_already)?.unwrap_or_default();
+    if !already.text.is_empty() {
+        emit_forced(&mut text, &mut budget, &format!("\n{}", already.text));
+    }
+    pack.tells = already.tells;
+
+    // It has lines of code in it, as the files have them.
+    let measured = argus_index::withhold("measured.rs", opts.measured.as_deref().map_or("", str::trim));
     if !measured.is_empty() {
         emit_forced(&mut text, &mut budget, &format!("\n{measured}"));
     }
 
+    let for_code = opts.budget.saturating_sub(count(&measured) + count(&already.text));
+    let share = |part: f64| (for_code as f64 * part) as usize;
+    let mut left = share(WAY_SHARE);
+    for way in ways {
+        let cost = count(&way) + 1;
+        if cost <= left && budget.take(cost) {
+            left -= cost;
+            text.push_str(&way);
+        }
+    }
+
+    // What stands around the starting points. A type in the signature of one
+    // comes first among what they use: a caller has to know it. Constants come
+    // last: a function can read hundreds of them, and its source names them.
+    let in_signature: HashSet<&str> = starts.iter().flat_map(|n| identifiers(&n.signature)).collect();
+    uses_symbols.sort_by_key(|r| match r.node.kind.as_str() {
+        _ if is_type(&r.node) && in_signature.contains(r.node.name.as_str()) => 0,
+        kind::CONSTANT => 2,
+        _ => 1,
+    });
+    let names: HashMap<&str, String> = all_nodes.iter().map(|n| (n.id.as_str(), display_name(n))).collect();
+    let sections = [
+        used_by_section(&used_by_symbols, &shared, &members, &used_by.edges, &of_starts),
+        section("Tests to run", "tests", test_entries(&to_run(&tests, is_far))),
+        section(
+            "Uses (what the starting points call or depend on)",
+            "uses",
+            uses_symbols.iter().map(|r| used_entry(r)).collect(),
+        ),
+        section("APIs, tables and queues", "", resource_entries(&resources)),
+        section(
+            "Check before relying on these (not verified by the graph)",
+            "",
+            unresolved.iter().map(|e| unresolved_entry(e, &names)).collect(),
+        ),
+    ];
+
+    // The starting points: a line for each, never cut, and their source.
     emit_forced(&mut text, &mut budget, "\n## Start here");
+    // Behind each of them stand its further definitions, with what fits of their source.
+    let others = |n: &NodeRec| defined.get(&n.id).map_or(&[][..], Vec::as_slice);
+    let further: Vec<Vec<NodeRec>> = starts.iter().map(|n| definitions::with_source(n, others(n))).collect();
+    let places: Vec<&NodeRec> = starts
+        .iter()
+        .zip(&further)
+        .flat_map(|(n, further)| std::iter::once(*n).chain(further))
+        .collect();
+    let is_start = |n: &NodeRec| seed_nodes.contains_key(&n.id);
+    let also = |n: &NodeRec| definitions::named(others(n));
+    let heads: Vec<String> = places.iter().map(|n| describe(n, false) + &also(n)).collect();
+    let first_lines = places.iter().zip(&heads).filter(|(n, _)| is_start(n));
+    budget.force(first_lines.map(|(_, head)| count(head) + 1).sum());
     let measured_source = measured.split("```").nth(1).map_or("", |code| code.trim_matches('\n'));
-    let for_code = opts.budget.saturating_sub(count(measured));
-    let body_allowance = ((for_code as f64 * SEED_BODY_SHARE) as usize / seeds.len()).max(40);
-    let rationale = rationale_by_symbol(store, &seed_ids);
-    for seed in &seeds {
-        let Some(node) = seed_nodes.get(&seed.hit.id) else {
-            continue;
+    let mut sources: Vec<Option<Source>> = Vec::new();
+    let mut shown: Vec<Shown> = Vec::new();
+    for node in &places {
+        // The index keeps no text of a further definition.
+        let source = match is_start(node) {
+            true => source_of(store, root.as_deref(), node)?,
+            false => exact_source(store, root.as_deref(), node),
         };
-        // The line is never cut; its doc comes after the notes and the
-        // source, and only when the source is not shown (it has the doc as
-        // written, which is what an edit has to match).
-        let head = symbol_head(node, true);
-        let head_cost = count(&head) + 1;
-        budget.force(head_cost);
-        shown += 1;
-        let mut notes = String::new();
-        for why in rationale.get(&node.id).into_iter().flatten().take(3) {
-            let line = format!("  note: {why}");
-            if budget.take(count(&line) + 1) {
-                notes.push_str(&line);
-                notes.push('\n');
-            }
-        }
-        // Only a symbol whose source the pack shows gets it from the file: a
-        // module has no stored body, and its whole file is not its source.
-        let stored = store.symbol_body(&node.id)?.unwrap_or_default();
-        let body = match stored.trim().is_empty() {
-            true => stored,
-            false => exact_source(store, root.as_deref(), node).unwrap_or(stored),
-        };
+        let whole = source.as_ref().and_then(Source::whole);
+        let whole = whole.as_deref().map_or("", str::trim_end);
         // The measured section has the lines of the symbol without its doc.
-        let body = match !measured_source.is_empty() && body.trim_end().ends_with(measured_source) {
-            true => String::new(),
-            false => body,
-        };
-        let mut block = String::new();
-        let seen = !body.trim().is_empty()
-            && opts.shown.get(&node.id) == Some(&argus_core::content_hash(body.trim_end().as_bytes()));
-        if seen && budget.take(count(SHOWN_EARLIER)) {
-            block = SHOWN_EARLIER.to_string();
-            pointed.push(node.id.clone());
-        } else if !seen && !body.trim().is_empty() {
-            let (cut, tokens) = truncate_lines(
-                body.trim_end(),
-                body_allowance.min(budget.remaining().saturating_sub(8)),
-            );
-            // A body cut down to its marker tells nothing.
-            if cut.lines().count() > 1 && budget.take(tokens + 8) {
-                if cut == body.trim_end() {
-                    full_sources.push((node.id.clone(), argus_core::content_hash(body.trim_end().as_bytes())));
+        shown.push(if !measured_source.is_empty() && whole.ends_with(measured_source) {
+            Shown::There("above")
+        } else if !whole.is_empty() && opts.shown.get(&node.id) == Some(&hash_of(whole)) {
+            budget.force(count(SHOWN_EARLIER));
+            pack.pointed.push(node.id.clone());
+            Shown::Earlier
+        } else {
+            Shown::Nothing
+        });
+        // One line says what a value is.
+        let is_wanted = matches!(shown.last(), Some(Shown::Nothing)) && node.kind != kind::CONSTANT;
+        sources.push(source.filter(|_| is_wanted));
+    }
+    let kept = around::cost(&sections).min(share(AROUND_SHARE));
+    let room = share(SOURCE_SHARE).min(budget.remaining().saturating_sub(kept));
+    let said: BTreeSet<String> = argus_store::tokens(task).iter().flat_map(|w| words(w)).collect();
+    let rationale = rationale_by_symbol(store, &seed_ids);
+    let mut copies = copies_by_seed(seeds);
+    show_sources(&sources, &mut shown, room, &said);
+    // What was chosen has its room before the longer line of another one takes it.
+    budget.force(shown.iter().map(Shown::cost).sum());
+    for (at, shown) in shown.into_iter().enumerate() {
+        let (node, head) = (places[at], &heads[at]);
+        let is_there = matches!(shown, Shown::There(_));
+        if !is_start(node) {
+            // Its lines are named already.
+            if is_there || matches!(shown, Shown::Nothing) {
+                continue;
+            }
+            budget.force(count(head) + 1);
+        }
+        let whole_line = described(node) + &also(node);
+        let more = (count(&whole_line) + 1).saturating_sub(count(head));
+        let (mut line, mut block) = (head.clone(), String::new());
+        match shown {
+            Shown::Whole(code) | Shown::Part(code) => {
+                let about = match code.contains(argus_index::NOT_SHOWN) && !text.contains(argus_index::ABOUT_NOT_SHOWN)
+                {
+                    true => format!("{}\n", argus_index::ABOUT_NOT_SHOWN),
+                    false => String::new(),
+                };
+                budget.force(count(&about));
+                if sources[at].as_ref().and_then(Source::whole).as_ref() == Some(&code) {
+                    pack.full_sources.push((node.id.clone(), hash_of(&code)));
                 }
-                block = format!("```\n{cut}\n```\n");
+                block = format!("```\n{code}\n```\n{about}");
+            }
+            Shown::There(place) => {
+                let there = format!("  (in the source {place})");
+                budget.force(count(&there));
+                line.push_str(&there);
+            }
+            Shown::Earlier => block = SHOWN_EARLIER.to_string(),
+            // The signature and the doc stand in the source, when it is shown.
+            Shown::Nothing if budget.take(more) => line = whole_line,
+            Shown::Nothing => {}
+        }
+        text.push_str(&line);
+        text.push('\n');
+        for copy in copies.remove(node.id.as_str()).into_iter().flatten() {
+            let note = format!("  note: {copy} has the same content");
+            if budget.take(count(&note) + 1) {
+                text.push_str(&note);
+                text.push('\n');
             }
         }
-        let with_doc = symbol_line(node, true);
-        if block.is_empty() && with_doc != head && budget.take((count(&with_doc) + 1).saturating_sub(head_cost)) {
-            text.push_str(&with_doc);
-        } else {
-            text.push_str(&head);
+        for why in rationale.get(&node.id).into_iter().flatten().take(3) {
+            let note = format!("  note: {why}");
+            if !is_there && !block.contains(why.as_str()) && budget.take(count(&note) + 1) {
+                text.push_str(&note);
+                text.push('\n');
+            }
         }
-        text.push('\n');
-        text.push_str(&notes);
         text.push_str(&block);
     }
 
-    let mut section = |text: &mut String, budget: &mut Budget, title: &str, lines: Vec<String>, count_symbols: bool| {
-        if lines.is_empty() {
-            return;
-        }
-        let header = format!("\n## {title}");
-        if !budget.take(count(&header) + 1) {
-            if count_symbols {
-                omitted += lines.len();
-            }
-            return;
-        }
-        text.push_str(&header);
-        text.push('\n');
-        for line in lines {
-            if budget.take(count(&line) + 1) {
-                text.push_str(&line);
-                text.push('\n');
-                if count_symbols {
-                    shown += 1;
-                }
-            } else if count_symbols {
-                omitted += 1;
-            }
-        }
-    };
-
-    let uses_lines: Vec<String> = uses_symbols
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            format!(
-                "{}{}",
-                symbol_line(&r.node, i < FULL_LINES),
-                provenance(&r.method, r.confidence)
-            )
-        })
-        .collect();
-    section(
-        &mut text,
-        &mut budget,
-        "Uses (what the starting points call or depend on)",
-        uses_lines,
-        true,
-    );
-
-    let used_by_lines: Vec<String> = used_by_symbols
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let site = if r.hops == 1 && !r.via.evidence_file.is_empty() {
-                format!("  at {}:{}", r.via.evidence_file, r.via.start_line)
-            } else {
-                String::new()
-            };
-            format!(
-                "hop {}  {}{}{}",
-                r.hops,
-                symbol_line(&r.node, i < FULL_LINES),
-                site,
-                provenance(&r.method, r.confidence)
-            )
-        })
-        .collect();
-    section(
-        &mut text,
-        &mut budget,
-        "Used by (affected if the starting points change)",
-        used_by_lines,
-        true,
-    );
-
-    let test_lines: Vec<String> = tests
-        .iter()
-        .map(|r| format!("{}{}", symbol_line(&r.node, false), provenance(&r.method, r.confidence)))
-        .collect();
-    section(&mut text, &mut budget, "Tests to run", test_lines, true);
-
-    let mut resource_lines: Vec<String> = resources
-        .iter()
-        .map(|(role, r)| {
-            format!(
-                "{role} {}{}",
-                resource_line(&r.node),
-                provenance(&r.method, r.confidence)
-            )
-        })
-        .collect();
-    resource_lines.sort();
-    resource_lines.dedup();
-    section(&mut text, &mut budget, "APIs, tables and queues", resource_lines, false);
-
-    let names: HashMap<&str, &str> = all_nodes
-        .iter()
-        .map(|n| (n.id.as_str(), n.qualified_name.as_str()))
-        .collect();
-    let name_of = |id: &str| {
-        names
-            .get(id)
-            .copied()
-            .unwrap_or_else(|| id.strip_prefix("unresolved:").unwrap_or(id))
-            .to_string()
-    };
-    let mut unsure: Vec<String> = Vec::new();
-    for e in &inferred {
-        unsure.push(format!(
-            "{} -> {}  {} inferred {:.2}  at {}:{}",
-            name_of(&e.from),
-            name_of(&e.to),
-            e.edge_type,
-            e.confidence,
-            e.evidence_file,
-            e.start_line
-        ));
-    }
-    for e in &unresolved {
-        unsure.push(format!(
-            "{} -> {}  {} unresolved (several candidates)  at {}:{}",
-            name_of(&e.from),
-            name_of(&e.to),
-            e.edge_type,
-            e.evidence_file,
-            e.start_line
-        ));
-    }
-    section(
-        &mut text,
-        &mut budget,
-        "Check before relying on these (not verified by the graph)",
-        unsure,
-        false,
-    );
+    let printed = around::print(&sections, &mut budget);
+    text.push_str(&printed.text);
 
     // The closing lines come out of the reserve.
-    if omitted > 0 {
-        text.push_str(&format!(
-            "\n{omitted} more symbol(s) not shown. Ask for a budget of about {} tokens to see all, or query a symbol directly.\n",
-            opts.budget * 2
-        ));
+    let mut last = commit_line(&commit);
+    if text.contains(argus_index::NOT_SHOWN) && !text.contains(argus_index::ABOUT_NOT_SHOWN) {
+        last = format!("{}\n{last}", argus_index::ABOUT_NOT_SHOWN);
     }
-    text.push_str(&commit_line(&commit));
+    if !printed.left_out.is_empty() {
+        let room = (budget.limit + reserve).saturating_sub(budget.used + count(&last) + 2);
+        text.push('\n');
+        text.push_str(&left_out_line(&printed.left_out, room));
+    }
+    text.push_str(&last);
 
     pack.tokens = count(&text);
     pack.text = text;
-    pack.full_sources = full_sources;
-    pack.pointed = pointed;
-    pack.seeds = seeds.into_iter().map(|s| s.hit).collect();
+    pack.seeds = start.seeds.into_iter().map(|s| s.hit).collect();
     pack.files = files.into_iter().collect();
     pack.services = services.into_iter().collect();
     pack.tests = tests.iter().map(|r| r.node.qualified_name.clone()).collect();
-    pack.shown = shown;
-    pack.omitted = omitted;
+    pack.shown = starts.len() + printed.shown;
+    pack.omitted = printed.left_out.iter().map(|(_, place)| place.symbols).sum();
     pack.unresolved_edges = unresolved.len() as i64;
     pack.inferred_edges = inferred.len();
     Ok(pack)
 }
 
-/// Names of at most `n` nodes, then "and N more".
-fn some_names<'a>(names: impl Iterator<Item = &'a str>, n: usize) -> String {
-    let all: Vec<&str> = names.collect();
-    let mut out = all.iter().take(n).copied().collect::<Vec<_>>().join(", ");
-    if all.len() > n {
-        out.push_str(&format!(" and {} more", all.len() - n));
+/// How sentences name the starting points, by their ids: two of one name have their file
+/// behind it.
+fn names_of<'a>(starts: &[&'a NodeRec]) -> HashMap<&'a str, String> {
+    let names: Vec<String> = starts.iter().map(|n| display_name(n)).collect();
+    let is_double = |name: &String| names.iter().filter(|other| *other == name).count() > 1;
+    let named = starts.iter().zip(&names).map(|(n, name)| match is_double(name) {
+        true => (n.id.as_str(), format!("{name} ({})", n.file_path)),
+        false => (n.id.as_str(), name.clone()),
+    });
+    named.collect()
+}
+
+/// The copies of the files that the starting points are in, by the id of the first of each.
+fn copies_by_seed(seeds: &[Seed]) -> HashMap<&str, Vec<&str>> {
+    let mut said: HashSet<&str> = HashSet::new();
+    let mut out: HashMap<&str, Vec<&str>> = HashMap::new();
+    for seed in seeds {
+        let new = seed.copies.iter().map(String::as_str).filter(|path| said.insert(path));
+        out.insert(&seed.hit.id, new.collect());
     }
     out
 }
 
-/// The pack's conclusions in a few sentences: where the change starts, what it
-/// affects, which tests cover it, what it reaches outside the code, and how
-/// much of that is not verified. Every sentence comes from the graph.
-fn in_short(
-    seed_nodes: &HashMap<String, NodeRec>,
-    seeds: &[Seed],
-    used_by: &[&Reached],
-    tests: &[&Reached],
-    resources: &[(&'static str, &Reached)],
-    unverified: usize,
-) -> Vec<String> {
-    let mut out = vec!["\n## In short".to_string()];
-    let starts: Vec<String> = seeds
-        .iter()
-        .filter_map(|s| seed_nodes.get(&s.hit.id))
-        .map(|n| format!("{} ({}:{})", n.qualified_name, n.file_path, n.start_line))
-        .collect();
-    out.push(format!(
-        "- The change starts at {}.",
-        some_names(starts.iter().map(String::as_str), 3)
-    ));
-    // The nearest dependents: callers when there are any, otherwise whatever
-    // is closest (code that reaches it through an endpoint or a queue).
-    let nearest_hop = used_by.iter().map(|r| r.hops).min().unwrap_or(0);
-    let nearest: Vec<&&Reached> = used_by.iter().filter(|r| r.hops == nearest_hop).collect();
-    if used_by.is_empty() {
-        out.push("- Nothing else in the code calls or depends on it.".to_string());
-    } else {
-        let how = if nearest_hop == 1 {
-            "directly".to_string()
-        } else {
-            format!("nearest, {nearest_hop} steps away")
+/// What a source is remembered by.
+fn hash_of(source: &str) -> String {
+    argus_core::content_hash(source.trim_end().as_bytes())
+}
+
+/// What a pack shows of the source of a starting point.
+enum Shown {
+    Nothing,
+    /// The session has it already: [`SHOWN_EARLIER`].
+    Earlier,
+    /// Its lines are in a source that stands above or below.
+    There(&'static str),
+    Whole(String),
+    Part(String),
+}
+
+impl Shown {
+    /// What its lines of code take.
+    fn cost(&self) -> usize {
+        match self {
+            Shown::Whole(code) | Shown::Part(code) => count(code) + FENCE,
+            Shown::Nothing | Shown::Earlier | Shown::There(_) => 0,
+        }
+    }
+}
+
+/// Choose what is `shown` of the sources in `room` tokens together, the best
+/// starting point first: the whole source when it fits into what is left, and
+/// otherwise a part of it. `said` are the words of the request.
+fn show_sources(sources: &[Option<Source>], shown: &mut [Shown], room: usize, said: &BTreeSet<String>) {
+    let mut left = room;
+    for (at, source) in sources.iter().enumerate() {
+        let Some(source) = source else {
+            continue;
         };
-        out.push(format!(
-            "- Changing it affects {} symbol(s); {how}: {}.",
-            used_by.len(),
-            some_names(nearest.iter().map(|r| r.node.qualified_name.as_str()), 4)
-        ));
+        let room = left.saturating_sub(FENCE);
+        shown[at] = if is_in_one(source, sources, &shown[..at]) {
+            Shown::There("above")
+        } else if let Some(code) = source.fitting(room) {
+            Shown::Whole(code)
+        } else {
+            // A method of a class that is a starting point too has its own lines, and
+            // when it comes later, room for them.
+            let mut inside = held_by(source, &sources[at + 1..]);
+            let need = inside
+                .iter()
+                .map(|s| s.whole().map_or(room, |code| count(&code) + FENCE));
+            let kept = need.sum::<usize>().min(room / 2);
+            inside.extend(held_by(source, &sources[..at]));
+            let part = source.part(room - kept, said, &inside);
+            part.map_or(Shown::Nothing, Shown::Part)
+        };
+        left = left.saturating_sub(shown[at].cost());
     }
-    if tests.is_empty() {
-        out.push("- No test reaches it.".to_string());
+    // A method can be the better starting point, and its class is shown too.
+    for (at, source) in sources.iter().enumerate() {
+        let after = at + 1;
+        if source
+            .as_ref()
+            .is_some_and(|s| is_in_one(s, &sources[after..], &shown[after..]))
+        {
+            shown[at] = Shown::There("below");
+        }
+    }
+}
+
+/// Those of `others` whose lines are all in `source`.
+fn held_by<'a>(source: &Source, others: &'a [Option<Source>]) -> Vec<&'a Source> {
+    others.iter().flatten().filter(|other| source.holds(other)).collect()
+}
+
+/// Whether one of `sources` is shown whole and has the lines of `source` in it.
+fn is_in_one(source: &Source, sources: &[Option<Source>], shown: &[Shown]) -> bool {
+    sources.iter().zip(shown).any(|(other, shown)| {
+        matches!(shown, Shown::Whole(_)) && other.as_ref().is_some_and(|other| other.holds(source))
+    })
+}
+
+/// The identifiers in a line of code.
+fn identifiers(code: &str) -> impl Iterator<Item = &str> {
+    code.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+}
+
+fn is_type(n: &NodeRec) -> bool {
+    crate::members::is_type(&n.kind)
+}
+
+fn section(title: &'static str, role: &'static str, entries: Vec<Entry>) -> Section {
+    Section {
+        title,
+        role,
+        entries,
+        most: MOST_LINES,
+    }
+}
+
+/// Where a symbol is, what it is, its signature and the first line of its doc:
+/// `shop/cart.py:10-18  def Cart.total(self, rate)  -- The sum of a cart.` The name
+/// stands there once, and of a test nothing but the name.
+fn described(n: &NodeRec) -> String {
+    let line = describe(n, !n.is_test);
+    let name = display_name(n);
+    let Some(at) = word_at(&n.signature, &n.name) else {
+        return line;
+    };
+    let (before, after) = (&n.signature[..at], &n.signature[at + n.name.len()..]);
+    let twice = format!("  {} {name}  {}", n.kind, n.signature);
+    line.replacen(&twice, &format!("  {before}{name}{after}"), 1)
+}
+
+/// A symbol, and `others` of its file, in the list of what is not shown.
+fn place(n: &NodeRec, others: usize) -> Option<Place> {
+    let more = if others > 0 {
+        format!(" and {others} more")
     } else {
-        out.push(format!(
-            "- Covered by {} test(s): {}.",
-            tests.len(),
-            some_names(tests.iter().map(|r| r.node.qualified_name.as_str()), 3)
-        ));
+        String::new()
+    };
+    Some(Place {
+        file: n.file_path.clone(),
+        what: entry(n) + &more,
+        symbols: 1 + others,
+    })
+}
+
+/// The mark of what was not read from the source, with the line to look at.
+fn mark(r: &Reached) -> String {
+    let mark = provenance(&r.method, r.confidence);
+    match r.via.method == method::STATIC || r.via.evidence_file.is_empty() {
+        true => mark,
+        false => format!("{mark} at {}:{}", r.via.evidence_file, r.via.start_line),
     }
-    let mut outside: Vec<String> = resources.iter().map(|(_, r)| resource_line(&r.node)).collect();
-    outside.sort();
-    outside.dedup();
-    if !outside.is_empty() {
-        out.push(format!(
-            "- It reaches {}.",
-            some_names(outside.iter().map(String::as_str), 4)
-        ));
+}
+
+/// Who uses the starting points, which have the names `of_starts`: `hop 1 shop/cart.py:
+/// Cart.total 10-18 at 12`, and behind it which of them, or ` (add)` when that is the method
+/// of the class that is used. Of the users of a shared part the first few, and the number of
+/// the others.
+fn used_by_section(
+    users: &[&Reached],
+    shared: &HashMap<String, usize>,
+    members: &Members,
+    edges: &[EdgeRec],
+    of_starts: &HashMap<&str, String>,
+) -> Section {
+    let mut listed: BTreeMap<&str, usize> = shared.keys().map(|id| (id.as_str(), 0)).collect();
+    let mut named: HashSet<&str> = HashSet::new();
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut far: Vec<Entry> = Vec::new();
+    for r in users {
+        if let Some(n) = listed.get_mut(members.whole(&r.parent)) {
+            *n += 1;
+            if *n > FEW_USERS {
+                continue;
+            }
+        }
+        let is_far = r.hops > 1;
+        named.insert(&r.node.id);
+        let at = if is_far {
+            String::new()
+        } else {
+            site(&r.via, &r.node.file_path) + &members.used(&r.parent, of_starts, &r.node.file_path)
+        };
+        let entry = Entry {
+            head: format!(
+                "hop {} {}{}",
+                r.hops,
+                r.node.file_path,
+                provenance(&r.method, r.confidence)
+            ),
+            text: format!("{}{at}", entry(&r.node)),
+            place: place(&r.node, 0),
+            is_far,
+        };
+        if is_far { &mut far } else { &mut entries }.push(entry);
     }
-    if unverified > 0 {
-        out.push(format!(
-            "- {unverified} link(s) below are not verified; check them in the source before relying on them."
-        ));
+    for id in listed.into_keys() {
+        // One user can use several shared parts, and stands there for one of them.
+        let of_this = edges.iter().map(use_of).filter(|(_, used)| members.whole(used) == id);
+        let of_this: HashSet<&str> = of_this
+            .map(|(user, _)| user)
+            .filter(|user| named.contains(user))
+            .collect();
+        let others = shared[id].saturating_sub(of_this.len());
+        if others == 0 {
+            continue;
+        }
+        entries.push(Entry {
+            text: format!(
+                "and {others} more that use {} directly",
+                of_starts.get(id).map_or(id, String::as_str)
+            ),
+            ..Entry::default()
+        });
     }
-    out
+    entries.extend(far);
+    Section {
+        title: "Used by (affected if the starting points change)",
+        role: "used by",
+        entries,
+        most: usize::MAX,
+    }
+}
+
+/// The tests that a pack lists. Of those that are further away than users are followed it
+/// lists the nearest, in a few files: there can be hundreds.
+fn to_run<'a>(tests: &[&'a Reached], is_far: bool) -> Vec<&'a Reached> {
+    if !is_far {
+        return tests.to_vec();
+    }
+    let nearest = tests.first().map_or(0, |r| r.hops);
+    let nearest: Vec<&Reached> = tests.iter().copied().filter(|r| r.hops == nearest).collect();
+    let mut files: Vec<&str> = Vec::new();
+    for r in &nearest {
+        if !files.contains(&r.node.file_path.as_str()) {
+            files.push(&r.node.file_path);
+        }
+    }
+    files.truncate(FEW_FILES);
+    nearest
+        .into_iter()
+        .filter(|r| files.contains(&r.node.file_path.as_str()))
+        .collect()
+}
+
+/// A line for each file with tests, the one with the nearest first: `tests/test_cart.py:
+/// test_total 5-9, test_empty 12-15 and 4 more`.
+fn test_entries(tests: &[&Reached]) -> Vec<Entry> {
+    let mut files: Vec<(String, Vec<&Reached>)> = Vec::new();
+    for r in tests {
+        let file = format!("{}{}", r.node.file_path, provenance(&r.method, r.confidence));
+        match files.iter_mut().find(|(f, _)| *f == file) {
+            Some((_, tests)) => tests.push(r),
+            None => files.push((file, vec![r])),
+        }
+    }
+    let line = |(file, tests): (String, Vec<&Reached>)| {
+        let mut text = format!("{file}: {}", entry(&tests[0].node));
+        let mut named = 1;
+        for r in tests.iter().take(FEW_TESTS).skip(1) {
+            if text.len() > LONG_LINE {
+                break;
+            }
+            text.push_str(&format!(", {}", entry(&r.node)));
+            named += 1;
+        }
+        if tests.len() > named {
+            text.push_str(&format!(" and {} more", tests.len() - named));
+        }
+        Entry {
+            text,
+            place: place(&tests[0].node, tests.len() - 1),
+            ..Entry::default()
+        }
+    };
+    files.into_iter().map(line).collect()
+}
+
+/// Something the starting points use, with its signature and its doc.
+fn used_entry(r: &Reached) -> Entry {
+    Entry {
+        text: format!("{}{}", described(&r.node), mark(r)),
+        place: place(&r.node, 0),
+        ..Entry::default()
+    }
+}
+
+fn resource_entries(resources: &[(&'static str, &Reached)]) -> Vec<Entry> {
+    let line = |(role, r): &(&str, &Reached)| format!("{role} {}{}", resource_line(&r.node), mark(r));
+    let lines: BTreeSet<String> = resources.iter().map(line).collect();
+    let entry = |text| Entry {
+        text,
+        ..Entry::default()
+    };
+    lines.into_iter().map(entry).collect()
+}
+
+/// A call or a use whose target can be several things.
+fn unresolved_entry(e: &EdgeRec, names: &HashMap<&str, String>) -> Entry {
+    let name = |id: &str| match names.get(id) {
+        Some(name) => name.clone(),
+        None => id.strip_prefix("unresolved:").unwrap_or(id).to_string(),
+    };
+    Entry {
+        text: format!(
+            "{} -> {}  {} unresolved (several candidates)  at {}:{}",
+            name(&e.from),
+            name(&e.to),
+            e.edge_type,
+            e.evidence_file,
+            e.start_line
+        ),
+        ..Entry::default()
+    }
+}
+
+/// `1 file`, `3 files`.
+fn count_of(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Production code, about which "nobody uses it" and "no test" say something.
+fn is_code(n: &NodeRec) -> bool {
+    let is_a_file = matches!(n.kind.as_str(), kind::MODULE | kind::DOCUMENT | kind::SECTION);
+    n.label == NodeLabel::Symbol && !n.is_test && !is_a_file
 }
 
 /// The line every answer ends with, so the reader knows how fresh it is.

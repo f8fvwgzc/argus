@@ -11,8 +11,9 @@ use tree_sitter::Node;
 /// What stands in front of the routes a builder registers.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Prefix {
-    /// "" for the root, `/api/orders`, or `${routes}/orders` behind a builder
-    /// that came in from somewhere else.
+    /// "" for the root, or `/api/orders`. Behind a builder that came in from somewhere
+    /// else it is what stands behind the path of that: the call that hands it over says
+    /// the rest ([`Reader::mount`]).
     pub route: String,
     pub certain: bool,
 }
@@ -26,9 +27,9 @@ impl Prefix {
     }
 
     /// The prefix of a builder somebody else made.
-    pub fn unknown(name: &str) -> Prefix {
+    pub fn given() -> Prefix {
         Prefix {
-            route: format!("${{{name}}}"),
+            route: String::new(),
             certain: false,
         }
     }
@@ -36,7 +37,10 @@ impl Prefix {
     /// This prefix with a route behind it.
     pub fn with(&self, (route, certain): (String, bool)) -> Prefix {
         if self.route.len() + route.len() > LONGEST_NAME {
-            return Prefix::unknown("route");
+            return Prefix {
+                route: "/${route}".to_string(),
+                certain: false,
+            };
         }
         Prefix {
             route: match route.as_str() {
@@ -481,10 +485,7 @@ impl<'a> Reader<'_, 'a> {
 
     /// The routes of `target` stand below this prefix.
     fn mount(&mut self, prefix: &Prefix, target: &str, node: Node<'a>) {
-        // Nothing is known of a builder that only came in.
-        let nothing_known = prefix.route.starts_with("${") && !prefix.route.contains('/');
-        let key = if nothing_known { "" } else { prefix.route.as_str() };
-        self.fact_on(fact::API_MOUNT, key, "", node, prefix.certain, target);
+        self.fact_on(fact::API_MOUNT, &prefix.route, "", node, prefix.certain, target);
     }
 
     /// `OrderEndpoints.Register(app.MapGroup("/orders"))`.

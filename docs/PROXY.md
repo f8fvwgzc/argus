@@ -81,8 +81,8 @@ Only two kinds of item in the conversation, and nothing else in the body:
   remove it?") does. The templates of Argus have Codex commit and push only what the request says.
   "Rules I stated" in a template repeats what you forbade in the first paragraph ("never touch the
   API"); what stands below it is often pasted. And one context item may be added after the
-  message: the evidence pack for it, in `<argus_context>` tags, when it names a symbol or clearly
-  matches one (a search hit that shares at least two words with it). Small talk gets
+  message: the evidence pack for it, in `<argus_context>` tags, when it names a symbol, is
+  clearly about one, or makes something that the project may have already. Small talk gets
   no pack, and Codex's background requests get neither a template nor a new pack (see
   "Codex's background requests"). When a pack is added, how large it is and how long it
   stays: "Packs: when they are added and how long they stay".
@@ -288,11 +288,18 @@ only when all of these hold (in brackets, what the page counts when that check f
   frame: a tag of that name in a fact or a title loses its `<`;
 - the message is at most 8,000 bytes, and fewer than 6 packs stand before it in the
   request ("at the limit"): one that a compaction took away makes room for another;
-- the message names a symbol or clearly matches one (a search hit that shares at least
-  two words with it);
+- the message writes the name of a symbol as code (`check()`, `next_status`, "the Button"; the
+  plain word "check" is none, and a name that more than four symbols have only counts when another
+  word tells which), names a table ("the webhooks table", and not one on a page), or is clearly
+  about a symbol that the search finds: two of its words stand in the name or the path of that
+  symbol, or three in all that the index has of it (its signature and its comments too). Words are
+  compared by their stem (`renewed`, `renewal`). Words that say nothing about code (`the`,
+  `please`) or only what is to be done (`fix`, `add`) do not count, and the words of a name that is
+  written out speak for no other symbol. A message about something new has another way to a pack,
+  see below;
 - it is not a copy of a message typed earlier in the same request;
-- the packs present before it in the request do not already give all its starting points
-  ("already known");
+- the packs present before it in the request do not already give all the starting points
+  that it is about ("already known");
 - those packs leave at least 300 tokens of `pack_conversation_budget` (3,000 by default)
   ("no room", `over_budget`);
 - for a follow-up (any pack after the conversation's first pack or brief), one of its starting points
@@ -305,6 +312,15 @@ only when all of these hold (in brackets, what the page counts when that check f
   still start in a file nothing before the message named ("no room" when the room left
   in the budget was the limit, "too large", `too_large`, when a follow-up's 600 tokens
   was).
+
+A message about something new has no starting point: "create a table for the fines of a
+member". When one of the checks above finds none, or only known ones, the pack says what the
+project has already and nothing else (`## Already there`, also a section of every other pack):
+the tables whose names are closest to the message, with their columns and their place, the names
+of the others, and, for a message that makes something, the shared functions and components it
+names and those that the pages of the package use most. What a pack before it in the request has
+told is not told again; when nothing is left there is no pack. The limits of size and number are
+the same.
 
 Its size: the code-graph part is built to at most `context_budget` (1,500 by default), or
 600 when its starting points are all in one file that nothing outside it uses. The frame
@@ -417,7 +433,9 @@ argus profile delete ID
 The folder is the git repository of the current directory; `--path DIR` names another one. The
 commands need the running daemon: it reads the file and keeps the profile. `import` prints how much
 of the time is in the code of the folder and how much of that could be tied to a function. A name
-that fits several functions is tied to none. An `ID` can be shortened to its start.
+that fits several functions is tied to none. A function without a name counts for the function, the
+class or the constant it is written in (`export const list = withUser(async () => ...)`), else for
+its file. An `ID` can be shortened to its start.
 
 A file has at most 64 MB, also when it is unpacked. Many formats do not say when they were recorded
 (folded stacks, speedscope, a `.cpuprofile`); then the time the file was last written is taken, and
@@ -1309,8 +1327,7 @@ summary would look like something you typed. A map that an older version sent ke
 bytes.
 
 Some things it does not know by name. A file that a shell command wrote (`sed -i`, `cat > file`) is
-named like one that was read. A component in a wrapper (`memo(...)`, `forwardRef(...)`), and what
-stands in a `.vue` file, is not in the graph by name, so only its file is named.
+named like one that was read.
 
 **The window after a compaction.** In the 20 requests after a compaction Argus counts the
 reads of files that Codex had read since the summary before or changed at any time of the

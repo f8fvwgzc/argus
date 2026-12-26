@@ -199,6 +199,12 @@ fn recall_finds_facts_by_the_code_they_mention_and_keeps_to_its_budget() {
         tight.tokens,
         tight.omitted
     );
+    let all = RecallOptions {
+        budget: tight.needed,
+        ..opts.clone()
+    };
+    let all = recall(&store, "rotate the staging credentials", &all, None).unwrap();
+    assert_eq!((all.omitted, all.items.len()), (0, tight.items.len() + tight.omitted));
     let one = recall(
         &store,
         "rotate the staging credentials",

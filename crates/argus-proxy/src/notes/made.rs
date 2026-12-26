@@ -151,10 +151,10 @@ fn end_of_statement(lines: &[&str], from: i64) -> i64 {
 }
 
 /// The tables that `file`, with the lines `text`, defines: by the id of the
-/// class, the block or the function that has them, the names its own does not
-/// say, in the order they stand there; and, as symbols, those that stand in
-/// none (a table that is a constant of the code). Only what stands at its place
-/// in the file is one.
+/// class, the constant, the block or the function that has them, the names its own
+/// does not say, in the order they stand there; and, as symbols, those that stand
+/// in none (a constant that no other file can import). Only what stands at its
+/// place in the file is one.
 pub(super) fn tables_of(
     schema: &Schema,
     file: &str,

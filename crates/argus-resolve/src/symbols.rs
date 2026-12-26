@@ -3,11 +3,20 @@
 //! Every table is built from sorted, de-duplicated input, so a lookup gives the
 //! same answer whatever order the store returned the records in.
 
-use argus_core::{kind, lang, FileRec, ResolveInput, SymbolRec};
+use argus_core::{fact, kind, lang, FileRec, ResolveInput, SymbolRec};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Extensions a TypeScript or JavaScript import may leave out, in the order they are tried.
-pub(crate) const SCRIPT_EXTENSIONS: [&str; 6] = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
+pub(crate) const SCRIPT_EXTENSIONS: [&str; 8] = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
+
+/// Files with one component each, whose ending is written.
+const COMPONENT_EXTENSIONS: [&str; 3] = [".vue", ".svelte", ".astro"];
+
+/// Whether a file has the module system of TypeScript in it.
+pub(crate) fn is_script(path: &str) -> bool {
+    let mut endings = SCRIPT_EXTENSIONS.iter().chain(&COMPONENT_EXTENSIONS);
+    endings.any(|end| path.ends_with(end))
+}
 
 /// The import systems the resolver knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,10 +43,10 @@ impl Lang {
     pub fn of(file: &FileRec) -> Lang {
         match file.lang.as_str() {
             lang::PYTHON => Lang::Python,
-            lang::TYPESCRIPT | lang::JAVASCRIPT => Lang::Script,
+            lang if lang::is_script(lang) => Lang::Script,
             // A record without a language: the extension says the same thing.
             "" if file.path.ends_with(".py") => Lang::Python,
-            "" if SCRIPT_EXTENSIONS.iter().any(|ext| file.path.ends_with(ext)) => Lang::Script,
+            "" if is_script(&file.path) => Lang::Script,
             _ => Lang::Other,
         }
     }
@@ -51,7 +60,8 @@ impl Lang {
 pub(crate) enum Want {
     /// A function that is no member, and nothing else.
     Function,
-    /// What a bare call `f()` can reach: a function or a class (its constructor).
+    /// What a bare call `f()` can reach: a function, a class (its constructor) or a
+    /// constant that holds what is called (`const toCents = pipe(round, times(100))`).
     Callable,
     /// What `x.f()` can reach by name alone: a method or a function.
     Member,
@@ -63,10 +73,18 @@ pub(crate) enum Want {
     Scope,
     /// What a class can extend or implement.
     Base,
+    /// The same in Rust, where that is a trait and nothing else.
+    Trait,
+    /// The same with a `type`, which a class of TypeScript can implement and an interface of
+    /// it can extend.
+    BaseOrType,
     /// What a variable, a field or a result can be written to be.
     Type,
     /// What a bare identifier can name: anything but a method.
     Nameable,
+    /// What it can name in an expression of TypeScript, where a type can have the name
+    /// of a value (`const Order = z.object({})`, `type Order = z.infer<typeof Order>`).
+    Value,
     Any,
 }
 
@@ -74,14 +92,17 @@ impl Want {
     pub fn admits(self, k: &str) -> bool {
         match self {
             Want::Function => k == kind::FUNCTION,
-            Want::Callable => k == kind::FUNCTION || k == kind::CLASS,
+            Want::Callable => k == kind::FUNCTION || k == kind::CLASS || k == kind::CONSTANT,
             Want::Member => k == kind::METHOD || k == kind::FUNCTION,
             Want::CallTarget => k == kind::FUNCTION || k == kind::METHOD || k == kind::CLASS,
             Want::Class => k == kind::CLASS,
             Want::Scope => k == kind::CLASS || k == kind::ENUM || k == kind::INTERFACE,
             Want::Base => k == kind::CLASS || k == kind::INTERFACE,
+            Want::Trait => k == kind::INTERFACE,
+            Want::BaseOrType => Want::Base.admits(k) || k == kind::TYPE,
             Want::Type => Want::Scope.admits(k) || k == kind::TYPE,
             Want::Nameable => k != kind::METHOD,
+            Want::Value => !matches!(k, kind::METHOD | kind::INTERFACE | kind::TYPE),
             Want::Any => true,
         }
     }
@@ -105,6 +126,13 @@ pub(crate) struct Index<'a> {
     by_file_name: HashMap<(&'a str, &'a str), Vec<&'a SymbolRec>>,
     by_file_qn: HashMap<(&'a str, &'a str), Vec<&'a SymbolRec>>,
     by_name: HashMap<&'a str, Vec<&'a SymbolRec>>,
+    /// The constants that hold a store of an app, by their ids, and the library of each
+    /// ([`fact::STORE`]).
+    stores: HashMap<&'a str, &'a str>,
+    /// What stands in a store. It is reached through the store, so no match by name leads
+    /// to it: `clear()` in another file is any other `clear`, and `signOut` of a store is
+    /// most often what calls the `signOut` of a library.
+    kept: HashSet<&'a str>,
     /// Members declared inside an interface or a type: signatures with no body,
     /// so nothing to call. In the languages read through a tags query an
     /// interface member can have a body (a Java default method, a Rust trait
@@ -148,6 +176,8 @@ impl<'a> Index<'a> {
             by_file_name: HashMap::new(),
             by_file_qn: HashMap::new(),
             by_name: HashMap::new(),
+            stores: stores_of(input),
+            kept: HashSet::new(),
             signatures: HashSet::new(),
             declarations: HashSet::new(),
         };
@@ -157,6 +187,11 @@ impl<'a> Index<'a> {
                 ix.files_by_id.entry(&f.id).or_insert(f);
                 ix.families.insert(&f.path, family(f));
             }
+        }
+        // The places of the stores in each file: `src.cart.useCart`.
+        let mut places: HashMap<&str, Vec<&str>> = HashMap::new();
+        for s in symbols.iter().filter(|s| ix.stores.contains_key(s.id.as_str())) {
+            places.entry(&s.file_path).or_default().push(&s.qualified_name);
         }
         for s in symbols {
             // Placeholders of an earlier run are derived data, not input.
@@ -185,7 +220,12 @@ impl<'a> Index<'a> {
                 .entry((&s.file_path, &s.qualified_name))
                 .or_default()
                 .push(s);
-            ix.by_name.entry(&s.name).or_default().push(s);
+            let stores = places.get(s.file_path.as_str()).into_iter().flatten();
+            let mut behind = stores.filter_map(|store| s.qualified_name.strip_prefix(*store));
+            match behind.any(|rest| rest.starts_with('.')) {
+                true => _ = ix.kept.insert(&s.id),
+                false => ix.by_name.entry(&s.name).or_default().push(s),
+            }
             let member = s.kind == kind::METHOD || s.kind == kind::FUNCTION;
             if member && Lang::of_path(&ix.files, &s.file_path) == Lang::Other && is_declaration(s) {
                 ix.declarations.insert(&s.id);
@@ -258,6 +298,18 @@ impl<'a> Index<'a> {
         self.admitted(self.by_file_name.get(&(file, name)), want)
     }
 
+    /// The library of the store that a constant holds.
+    pub fn store(&self, constant: &SymbolRec) -> Option<&'a str> {
+        self.stores.get(constant.id.as_str()).copied()
+    }
+
+    /// Whether `file` defines something called `name` that code reaches by this name alone.
+    /// What stands in a store of it is not: `useCart.clear`.
+    pub fn defines(&self, file: &str, name: &str) -> bool {
+        let found = self.by_file_name.get(&(file, name)).into_iter().flatten();
+        found.into_iter().any(|s| !self.kept.contains(s.id.as_str()))
+    }
+
     /// The symbol called `name` in `file`, when there is exactly one.
     pub fn one_in_file(&self, file: &str, name: &str, want: Want) -> Option<&'a SymbolRec> {
         one(self.in_file(file, name, want))
@@ -267,14 +319,15 @@ impl<'a> Index<'a> {
     /// import. A function inside another one and a member of an object are not.
     pub fn at_top(&self, file: &str, name: &str, want: Want) -> Vec<&'a SymbolRec> {
         let mut found = self.in_file(file, name, want);
-        if let Some(module) = self.module_of(file) {
-            found.retain(|s| {
-                s.qualified_name
-                    .rsplit_once('.')
-                    .is_none_or(|(scope, _)| scope == module.qualified_name)
-            });
-        }
+        found.retain(|s| self.is_at_top(s));
         found
+    }
+
+    /// Whether a symbol stands at the top of its file, and in nothing else.
+    pub fn is_at_top(&self, s: &SymbolRec) -> bool {
+        let scope = s.qualified_name.rsplit_once('.').map(|(scope, _)| scope);
+        let module = self.module_of(&s.file_path);
+        scope.is_none_or(|scope| module.is_none_or(|module| scope == module.qualified_name))
     }
 
     /// The symbol with this qualified name in `file`, when there is exactly one.
@@ -304,14 +357,17 @@ impl<'a> Index<'a> {
     }
 
     /// [`Index::named`], one at a time: a match by name stops at its second
-    /// candidate, and a common name has thousands.
+    /// candidate, and a common name has thousands. A constant is none: a name like
+    /// `config` or `api` says nothing without the file or the import it is from.
     pub fn named_iter<'s>(&'s self, name: &str, want: Want) -> impl Iterator<Item = &'a SymbolRec> + 's {
+        let fits = move |s: &&SymbolRec| self.fits(s, want) && s.kind != kind::CONSTANT;
         self.by_name
             .get(name)
             .into_iter()
             .flatten()
             .copied()
-            .filter(move |s| self.fits(s, want) && !(want.is_call() && self.declarations.contains(s.id.as_str())))
+            .filter(fits)
+            .filter(move |s| !(want.is_call() && self.declarations.contains(s.id.as_str())))
     }
 
     fn admitted(&self, found: Option<&Vec<&'a SymbolRec>>, want: Want) -> Vec<&'a SymbolRec> {
@@ -325,6 +381,17 @@ impl<'a> Index<'a> {
     }
 }
 
+/// The library of each store by the id of its constant, the same for every order of the
+/// facts.
+fn stores_of(input: &ResolveInput) -> HashMap<&str, &str> {
+    let mut stores: HashMap<&str, &str> = HashMap::new();
+    for f in input.facts.iter().filter(|f| f.kind == fact::STORE) {
+        let library = stores.entry(&f.symbol_id).or_insert(&f.key);
+        *library = (*library).min(&f.key);
+    }
+    stores
+}
+
 /// The [`family_of`] the language of a file, from its extension when the record
 /// has no language.
 pub(crate) fn family(file: &FileRec) -> &str {
@@ -335,14 +402,14 @@ pub(crate) fn family(file: &FileRec) -> &str {
     }
 }
 
-/// The languages that call each other by name: TypeScript with JavaScript, C
-/// with C++, Objective-C, CUDA and Swift, the JVM languages, the BEAM languages,
+/// The languages that call each other by name: TypeScript with JavaScript and the files of
+/// Vue, Svelte and Astro, C with C++, Objective-C, CUDA and Swift, the JVM languages, the BEAM languages,
 /// Lua with Luau; every other language on its own. Python and JavaScript meet
 /// through HTTP, a queue or a process, never through a call. "" when the
 /// language is not known, which matches every family.
 pub(crate) fn family_of(lang: &str) -> &str {
     match lang {
-        lang::TYPESCRIPT | lang::JAVASCRIPT => "script",
+        lang if lang::is_script(lang) => "script",
         // Swift calls Objective-C (and C) of its target by the same names.
         lang::C | lang::CPP | lang::OBJC | lang::CUDA | lang::SWIFT => "c",
         lang::JAVA | lang::KOTLIN | lang::SCALA | lang::GROOVY => "jvm",

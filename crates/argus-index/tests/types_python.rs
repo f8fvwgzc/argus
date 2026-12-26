@@ -135,6 +135,7 @@ async def f():
             "f:30 h = Store.open()",
             "f:32 i = Cart",
             "f:34 j = Cart",
+            "f:36 k = Cart",
             "f:38 l = Store",
         ]
     );
@@ -415,6 +416,7 @@ def use(service: Service, files: Files):
             "run:15 more = Store",
             "run:17 base = Service.inherited()",
             "use:26 store = Store",
+            "use:28 path = ((Files) _).store",
         ]
     );
 }
@@ -455,6 +457,7 @@ def session() -> Iterator[Store]: ...
             "c:7 Store = Coroutine",
             "d:8 Store = Awaitable",
             "e:9 Store = Coroutine",
+            "k:15 Store = ",
             "m:18 Self = ",
             "n:19 Box = ",
             "o:21 Self = Coroutine",
@@ -505,7 +508,7 @@ fn what_a_class_of_another_file_has() {
     let src = r#"
 from shop import Service, open_shop
 def f(service: Service):
-    # What type a field of it has is not known here.
+    # What type a field of it has is only known there.
     store = service.store
     store.load()
     file = service.store.files.open()
@@ -516,6 +519,7 @@ def f(service: Service):
     assert_eq!(
         receivers("shop/a.py", src),
         [
+            "f:6 store = ((Service) _).store",
             "f:7 service = Service",
             "f:8 file = Service.store.files.open()",
             "f:10 link = open_shop().connect()",
@@ -524,14 +528,17 @@ def f(service: Service):
 }
 
 #[test]
-fn a_name_that_is_called_has_no_type_of_its_own() {
+fn an_object_that_is_called_runs_a_method_of_its_own() {
     let src = r#"
 from shop import Store
 def f(store: Store):
     store().load()
     store.files().load()
 "#;
-    assert_eq!(receivers("shop/a.py", src), ["f:5 store = Store"]);
+    assert_eq!(
+        receivers("shop/a.py", src),
+        ["f:4 store() = ((Store) _).__call__", "f:5 store = Store"]
+    );
 }
 
 #[test]
@@ -554,7 +561,7 @@ def f():
 fn a_very_deep_file_does_not_stop_the_reader() {
     let deep = 3000;
     let around = |open: &str, inner: &str, close: &str| format!("{}{inner}{}", open.repeat(deep), close.repeat(deep));
-    let nested = |line: &str| -> String { (0..60).map(|i| format!("{}{line}\n", "  ".repeat(i))).collect() };
+    let nested = |line: &str| -> String { (0..450).map(|i| format!("{}{line}\n", " ".repeat(i))).collect() };
     for src in [
         format!("def f(a: {}):\n    a.load()\n", around("list[", "Store", "]")),
         format!("def f(a: \"{}\"):\n    a.load()\n", around("Optional[", "Store", "]")),
@@ -562,10 +569,77 @@ fn a_very_deep_file_does_not_stop_the_reader() {
         format!("def f():\n    a = {}\n    a.load()\n", around("load(", "", ")")),
         format!("def f():\n    a = Store(){}\n    a.load()\n", ".load()".repeat(deep)),
         format!("def f():\n    a = {}\n    a.load()\n", "a or ".repeat(deep) + "Store()"),
+        format!(
+            "from django.urls import include, path\n\nurlpatterns = {}\n",
+            around("[path(\"a/\", include(", "[]", "))]")
+        ),
+        format!("a = {}b\n", "lambda: ".repeat(deep)),
+        format!("a = {}\n", around("load(lambda c: ", "b", ")")),
+        format!("a = {}\n", around("[", "b", " for b in c]")),
+        format!("a = {}\n", around("[b for b in ", "c", "]")),
         nested("def f(a: Store):"),
         nested("class A:"),
         nested("with a as a:"),
     ] {
         types::parse("shop/a.py", &src);
     }
+}
+
+#[test]
+fn what_other_files_import_of_a_module() {
+    let src = r#"
+import logging
+from shop.store import Store, open_store
+
+a = Store()
+b: Store = make()
+c = open_store()
+log = logging.getLogger(__name__)
+if DEBUG:
+    d = Store()
+names, numbers = [], 1
+
+def use():
+    e = Store()
+    a.load()
+"#;
+    assert_eq!(
+        fields("shop/a.py", src),
+        [
+            "a:5 a = Store",
+            "a:6 b = Store",
+            "a:7 c = open_store()",
+            "a:8 log = logging.getLogger()",
+            "a:10 d = Store",
+        ]
+    );
+}
+
+#[test]
+fn what_is_set_more_than_once_is_no_constant_of_a_module() {
+    let src = r#"
+from shop.store import Store
+a = Store()
+a = Store()
+b = None
+c: Store = None
+d = Store()
+try:
+    from shop.fast import e
+except ImportError:
+    e = Store()
+for f in [Store()]:
+    pass
+with Store() as g:
+    pass
+def h(): ...
+h = Store()
+i, j = Store(), Store()
+
+def use():
+    global b, d
+    b = Store()
+    d = Store()
+"#;
+    assert_eq!(fields("shop/a.py", src), NOTHING);
 }

@@ -6,8 +6,8 @@
 use crate::values::{col_b, col_i, col_s, rows, st, strings, Prepared, Row};
 use anyhow::Result;
 use argus_core::{file_id, NodeLabel, NodeRec};
-use lbug::Connection;
-use std::collections::HashSet;
+use lbug::{Connection, Value};
+use std::collections::{HashMap, HashSet};
 
 /// Ids looked up per query. A list parameter of a few thousand strings is
 /// cheap; chunking keeps one statement bounded however many ids are asked for.
@@ -98,23 +98,37 @@ fn located(n: NodeRec, r: &Row, at: usize) -> NodeRec {
 }
 
 /// Nodes of any label by id, through the primary-key index of each table.
-/// Unknown ids are skipped.
+/// Unknown ids are skipped. Nearly all ids are of symbols, so these are looked for first,
+/// and the other tables are only asked for the ids that are left: to ask all seven takes
+/// twice as long for a thousand ids and five times as long for one.
 pub(crate) fn by_ids(conn: &Connection, ids: &[String]) -> Result<Vec<NodeRec>> {
-    let ids = distinct(ids);
-    let mut out = Vec::new();
-    if ids.is_empty() {
-        return Ok(out);
-    }
-    for label in NodeLabel::ALL {
-        let q = format!(
-            "UNWIND $ids AS x MATCH (n:{} {{id:x}}) RETURN {};",
-            label.as_str(),
-            columns(label)
-        );
-        let mut stmt = Prepared::new(conn, &q)?;
-        for chunk in ids.chunks(ID_CHUNK) {
-            out.extend(stmt.rows(vec![("ids", strings(chunk))])?.iter().map(|r| node(label, r)));
+    let mut left = distinct(ids);
+    let mut out: Vec<NodeRec> = Vec::new();
+    let others = NodeLabel::ALL.into_iter().filter(|label| *label != NodeLabel::Symbol);
+    for label in std::iter::once(NodeLabel::Symbol).chain(others) {
+        if left.is_empty() {
+            break;
         }
+        let found = of_label(conn, label, &left)?;
+        let known: HashSet<&str> = found.iter().map(|n| n.id.as_str()).collect();
+        left.retain(|id| !known.contains(id));
+        out.extend(found);
+    }
+    out.sort_by_key(|n| n.label);
+    Ok(out)
+}
+
+/// The nodes of one label with these ids, each of which is given once.
+fn of_label(conn: &Connection, label: NodeLabel, ids: &[&str]) -> Result<Vec<NodeRec>> {
+    let q = format!(
+        "UNWIND $ids AS x MATCH (n:{} {{id:x}}) RETURN {};",
+        label.as_str(),
+        columns(label)
+    );
+    let mut stmt = Prepared::new(conn, &q)?;
+    let mut out = Vec::new();
+    for chunk in ids.chunks(ID_CHUNK) {
+        out.extend(stmt.rows(vec![("ids", strings(chunk))])?.iter().map(|r| node(label, r)));
     }
     Ok(out)
 }
@@ -131,16 +145,49 @@ pub(crate) fn by_label(conn: &Connection, label: NodeLabel, limit: usize) -> Res
     Ok(rows(conn, &q, vec![])?.iter().map(|r| node(label, r)).collect())
 }
 
-/// Every placeholder Symbol (kind `unresolved`).
-pub(crate) fn placeholders(conn: &Connection) -> Result<Vec<NodeRec>> {
-    let q = format!(
-        "MATCH (n:Symbol) WHERE n.kind = 'unresolved' RETURN {};",
-        columns(NodeLabel::Symbol)
-    );
-    Ok(rows(conn, &q, vec![])?
-        .iter()
-        .map(|r| node(NodeLabel::Symbol, r))
-        .collect())
+/// The statement that writes one row of a node table. Its parameters are named
+/// like the columns.
+pub(crate) fn insert(table: &str, columns: &[&str]) -> String {
+    let columns: Vec<String> = columns.iter().map(|c| format!("{c}:${c}")).collect();
+    format!("CREATE (:{table} {{{}}});", columns.join(", "))
+}
+
+/// Make the rows of a node table for which `which` holds (`WHERE n.kind = 'unresolved'`,
+/// "" for all of them) the `wanted` ones, whose ids are all different. A row has
+/// `columns`, the id first. The edges of a row that goes away go with it.
+///
+/// A row that is there as it is wanted is left alone, with its edges: a run follows
+/// every edited file, and nearly all rows are the same after it. The place of a
+/// deleted row is not used again, so writing all of them anew would make the
+/// database grow by their size with every edit.
+pub(crate) fn set_rows(conn: &Connection, table: &str, which: &str, columns: &[&str], wanted: &[Row]) -> Result<()> {
+    let read: Vec<String> = columns.iter().map(|c| format!("n.{c}")).collect();
+    let stored = rows(
+        conn,
+        &format!("MATCH (n:{table}) {which} RETURN {};", read.join(", ")),
+        vec![],
+    )?;
+    let stored: HashMap<String, Row> = stored.into_iter().map(|r| (col_s(&r, 0), r)).collect();
+    let (same, missing): (Vec<&Row>, Vec<&Row>) = wanted.iter().partition(|r| stored.get(&col_s(r, 0)) == Some(*r));
+    let same: HashSet<String> = same.into_iter().map(|r| col_s(r, 0)).collect();
+    let mut gone: Vec<&String> = stored.keys().filter(|id| !same.contains(*id)).collect();
+    gone.sort();
+    if !gone.is_empty() {
+        let q = format!("UNWIND $ids AS x MATCH (n:{table} {{id:x}}) DETACH DELETE n;");
+        let mut delete = Prepared::new(conn, &q)?;
+        for chunk in gone.chunks(ID_CHUNK) {
+            delete.run(vec![("ids", strings(chunk))])?;
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut create = Prepared::new(conn, &insert(table, columns))?;
+    for row in missing {
+        let params: Vec<(&str, Value)> = columns.iter().copied().zip(row.iter().cloned()).collect();
+        create.run(params)?;
+    }
+    Ok(())
 }
 
 /// Symbols defined in a file, ordered by start line; of two symbols that start
@@ -173,27 +220,51 @@ pub(crate) fn symbols_of_file(conn: &Connection, path: &str) -> Result<Vec<NodeR
         .collect())
 }
 
+/// The longest list of names that [`symbols_named`] compares with the name of each symbol.
+const FEW_NAMES: usize = 32;
+
 /// Symbols called one of `names`, by file and line, at most `most`: one scan
-/// per chunk of names, however many there are.
+/// per chunk of names, however many there are. A long list is joined with the symbols,
+/// which takes a quarter of the time (measured with 286 names: 22 ms and not 92).
+/// The scan reads only where each symbol stands. To read everything about all of them
+/// for the few that are found takes twice as long.
 pub(crate) fn symbols_named(conn: &Connection, names: &[String], most: usize) -> Result<Vec<NodeRec>> {
     let names = distinct(names);
-    let mut out: Vec<NodeRec> = Vec::new();
     if names.is_empty() || most == 0 {
-        return Ok(out);
+        return Ok(Vec::new());
     }
-    let q = format!(
-        "MATCH (n:Symbol) WHERE n.name IN $names AND n.kind <> 'unresolved' \
-         RETURN {} ORDER BY n.file_path, n.start_line, n.id LIMIT {most};",
-        columns(NodeLabel::Symbol)
-    );
+    let of_these = match names.len() <= FEW_NAMES {
+        true => "MATCH (n:Symbol) WHERE n.name IN $names",
+        false => "UNWIND $names AS x MATCH (n:Symbol) WHERE n.name = x",
+    };
+    let place = "n.file_path, n.start_line, n.id";
+    let q = format!("{of_these} AND n.kind <> 'unresolved' RETURN {place} ORDER BY {place} LIMIT {most};");
     let mut stmt = Prepared::new(conn, &q)?;
+    let mut places: Vec<(String, i64, String)> = Vec::new();
     for chunk in names.chunks(ID_CHUNK) {
         let found = stmt.rows(vec![("names", strings(chunk))])?;
-        out.extend(found.iter().map(|r| node(NodeLabel::Symbol, r)));
+        places.extend(found.iter().map(|r| (col_s(r, 0), col_i(r, 1), col_s(r, 2))));
     }
+    places.sort_unstable();
+    places.truncate(most);
+    let ids: Vec<&str> = places.iter().map(|(.., id)| id.as_str()).collect();
+    let mut out = of_label(conn, NodeLabel::Symbol, &ids)?;
     out.sort_by(|a, b| (&a.file_path, a.start_line, &a.id).cmp(&(&b.file_path, b.start_line, &b.id)));
-    out.truncate(most);
     Ok(out)
+}
+
+/// The names of functions, classes, types and constants outside tests, each
+/// once, in the order of the alphabet (measured: 25 ms for 9,700 names in a
+/// graph of 74,000 symbols).
+pub(crate) fn symbol_names(conn: &Connection, kinds: &[&str]) -> Result<Vec<String>> {
+    let found = rows(
+        conn,
+        "MATCH (n:Symbol) WHERE NOT n.is_test AND n.kind IN $kinds RETURN DISTINCT n.name;",
+        vec![("kinds", strings(kinds))],
+    )?;
+    let mut names: Vec<String> = found.iter().map(|r| col_s(r, 0)).collect();
+    names.sort_unstable();
+    Ok(names)
 }
 
 /// Stored source text of a symbol; `None` for an unknown id or a placeholder.

@@ -3,7 +3,8 @@
 //! `returns` on a function.
 
 use crate::support::{expect, run, Repo};
-use argus_core::{bound, fact, kind, unresolved_id, EdgeType};
+use argus_core::{bound, fact, kind, modules, unresolved_id, EdgeType};
+use std::time::{Duration, Instant};
 
 impl Repo {
     /// A file of Java or Kotlin, with the package it says it is in.
@@ -156,7 +157,7 @@ fn kotlin_a_function_can_be_called_like_a_class() {
     r.in_package("web/Main.kt", "shop.web");
     let main = r.function("web/Main.kt", "main");
     r.import("web/Main.kt", "shop.ui", "Greeting", "Greeting");
-    assert_eq!(r.meaning(&main, "", "Greeting"), ["inferred ui.Views.Greeting"]);
+    assert_eq!(r.meaning(&main, "", "Greeting"), ["static ui.Views.Greeting"]);
 }
 
 /// `Order`, which has a base class in another package, and `Invoice`, which has a
@@ -314,16 +315,45 @@ fn java_a_call_of_an_interface_also_reaches_the_one_class_that_implements_it() {
 }
 
 #[test]
-fn kotlin_a_function_that_is_added_to_a_type_is_a_guess_by_its_name() {
+fn the_classes_of_an_interface_are_looked_through_once_and_not_for_each_call() {
+    let many = 1_000;
+    let (mut r, caller, _) = store();
+    for i in 0..many {
+        let (path, class) = (format!("s/Store{i}.java"), format!("Store{i}"));
+        r.file(&path, "shop");
+        implements(&mut r, &path, &class);
+        r.typed(&caller, "store", "Store", 10 + i);
+        r.call(&caller, "store", "loadAll", 10 + i);
+    }
+    let began = Instant::now();
+    let res = argus_resolve::resolve(&r.input);
+    // Looked through for each call they take much longer than that.
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    expect(
+        &res,
+        EdgeType::Calls,
+        &caller,
+        &r.id("s.Store.Store.loadAll"),
+        "static",
+        0.90,
+    );
+}
+
+#[test]
+fn kotlin_a_function_that_is_added_to_a_type_is_a_guess_until_an_import_names_it() {
     let mut r = Repo::new();
     r.in_package("m/Order.kt", "shop");
     r.class("m/Order.kt", "Order");
-    let label = r.function("m/Order.kt", "labelled");
+    r.in_package("text/Labels.kt", "shop.text");
+    r.import("text/Labels.kt", "shop", "Order", "Order");
+    let label = r.function("text/Labels.kt", "labelled");
     r.signed(&label, "fun Order.labelled(): String");
     r.in_package("m/Shop.kt", "shop");
     let main = r.function("m/Shop.kt", "main");
     r.typed(&main, "order", "Order", 9);
-    assert_eq!(r.meaning(&main, "order", "labelled"), ["inferred m.Order.labelled"]);
+    assert_eq!(r.meaning(&main, "order", "labelled"), ["inferred text.Labels.labelled"]);
+    r.import("m/Shop.kt", "shop.text", "labelled", "labelled");
+    assert_eq!(r.meaning(&main, "order", "labelled"), ["static text.Labels.labelled"]);
     // A function with a parameter is not called on it.
     r.signed(&label, "fun labelled(order: Order): String");
     assert_eq!(r.meaning(&main, "order", "labelled"), ["external"]);
@@ -700,8 +730,7 @@ fn typescript_interfaces_aliases_and_fields() {
     r.input.files.retain(|f| f.path != "lib/index.ts");
     r.file("sdk/package.json", "web");
     assert_eq!(r.meaning(&main, "this.cache", "loadAll"), ["external"]);
-    let name = r.def("sdk/package.json", "name", kind::SECTION);
-    r.with_body(&name, "  \"name\": \"lib\",");
+    r.setting("sdk/package.json", modules::PACKAGE, "", &["lib"]);
     assert_eq!(
         r.meaning(&main, "this.cache", "loadAll"),
         ["inferred web.files.Files.loadAll"]
@@ -726,6 +755,7 @@ fn rust_types_results_and_impl_blocks() {
     // `impl Store` in another file of the crate.
     let more = r.class("shop/src/store/load.rs", "Store");
     r.signed(&more, "impl Store");
+    r.import("shop/src/store/load.rs", "crate::store", "Store", "Store");
     r.method("shop/src/store/load.rs", "Store", "load_all");
     let app = r.class("shop/src/app.rs", "App");
     r.field(&app, "store", "Store");
@@ -802,7 +832,7 @@ fn rust_a_path_starts_with_the_name_of_a_crate() {
     for (path, want) in [
         ("shop_core::store::Store", "static core.src.store.Store.load_all"),
         ("shop_old::store::Store", "static old.src.store.Store.load_all"),
-        // Not where the crate has it: handed on, which is not read.
+        // Not where the crate has it, and no `pub use` says that it is handed on.
         ("shop_core::Store", "inferred core.src.store.Store.load_all"),
         // The name of a folder is none of a crate.
         ("core::store::Store", "external"),
@@ -834,6 +864,14 @@ fn rust_a_type_has_no_method_of_another_one_of_its_name() {
         r.meaning(&main, "store", "show_it"),
         ["inferred app.src.main.Store.show_it"]
     );
+    // The file says of which one that block is.
+    r.import("app/src/main.rs", "shop_core::store", "Store", "Store");
+    assert_eq!(
+        r.meaning(&main, "store", "show_it"),
+        ["static app.src.main.Store.show_it"]
+    );
+    r.typed(&main, "past", "shop_old::store::Store", 9);
+    assert_eq!(r.meaning(&main, "past", "show_it"), ["external"]);
 }
 
 #[test]
@@ -969,11 +1007,12 @@ fn rust_a_method_of_the_type_comes_before_the_one_of_a_trait() {
         let block = r.class(path, "Store");
         r.signed(&block, signature);
         r.method(path, "Store", "post_it");
+        r.import(path, "crate::store", "Store", "Store");
     };
     add(&mut r, "core/src/one.rs", "impl Posts for Store");
     assert_eq!(
         r.meaning(&main, "store", "post_it"),
-        ["inferred core.src.one.Store.post_it"]
+        ["static core.src.one.Store.post_it"]
     );
     // Two traits have it.
     add(&mut r, "core/src/two.rs", "impl Sends for Store");
@@ -983,4 +1022,260 @@ fn rust_a_method_of_the_type_comes_before_the_one_of_a_trait() {
         r.meaning(&main, "store", "post_it"),
         ["static core.src.own.Store.post_it"]
     );
+}
+
+/// `src/api.ts` with a class `Orders` and the constant `orders`, which is one, and a
+/// function `run` of `src/page.ts` that calls it. `Users` has the same method.
+fn shared() -> (Repo, String, String) {
+    let mut r = Repo::new();
+    for path in ["src/api.ts", "src/users.ts", "src/page.ts", "src/index.ts"] {
+        r.file(path, "");
+    }
+    for (path, class) in [("src/api.ts", "Orders"), ("src/users.ts", "Users")] {
+        r.class(path, class);
+        r.method(path, class, "listAll");
+    }
+    let api = r.id_of_module("src/api.ts");
+    r.field(&api, "orders", "Orders");
+    let run = r.function("src/page.ts", "run");
+    (r, api, run)
+}
+
+#[test]
+fn script_a_constant_of_another_file_has_its_type() {
+    let (mut r, api, run) = shared();
+    let called = ["static src.api.Orders.listAll"];
+    assert_eq!(
+        r.meaning(&run, "orders", "listAll"),
+        ["unresolved unresolved:listAll"],
+        "nothing is imported"
+    );
+    let mut named = shared().0;
+    named.import("src/page.ts", "./api", "orders", "all");
+    assert_eq!(named.meaning(&run, "all", "listAll"), called);
+    // Through a file that hands it on, under another name, and through one that hands on all.
+    for (name, by) in [("orders", "orders"), ("orders", "made"), ("*", "")] {
+        let mut handed = shared().0;
+        handed.import("src/index.ts", "./api", name, by);
+        let taken = if by.is_empty() { "orders" } else { by };
+        handed.import("src/page.ts", "./index", taken, "orders");
+        assert_eq!(handed.meaning(&run, "orders", "listAll"), called, "{name} as {by}");
+    }
+    // Two things of one name say nothing.
+    r.import("src/page.ts", "./api", "orders", "orders");
+    r.field(&api, "orders", "Users");
+    assert_eq!(r.meaning(&run, "orders", "listAll"), ["unresolved unresolved:listAll"]);
+}
+
+#[test]
+fn script_a_constant_is_as_sure_as_the_way_to_its_file() {
+    let (mut r, _, run) = shared();
+    r.setting("tsconfig.json", modules::PATH, "@/*", &["./src/*"]);
+    // The settings below say nothing of `@/`, which the compiler then does not know.
+    r.setting("src/tsconfig.json", modules::BASE, "", &["."]);
+    r.import("src/page.ts", "@/api", "orders", "orders");
+    r.import("src/page.ts", "@/api", "*", "api");
+    let likely = ["inferred src.api.Orders.listAll"];
+    assert_eq!(r.meaning(&run, "orders", "listAll"), likely);
+    assert_eq!(r.meaning(&run, "api.orders", "listAll"), likely);
+}
+
+#[test]
+fn script_export_all_hands_on_no_default() {
+    let (mut r, api, run) = shared();
+    r.field(&api, "default", "Orders");
+    r.import("src/index.ts", "./api", "*", "");
+    r.import("src/page.ts", "./index", "default", "made");
+    assert_eq!(r.meaning(&run, "made", "listAll"), ["unresolved unresolved:listAll"]);
+    r.import("src/index.ts", "./api", "default", "default");
+    assert_eq!(r.meaning(&run, "made", "listAll"), ["static src.api.Orders.listAll"]);
+}
+
+#[test]
+fn script_an_object_has_the_functions_that_stand_in_it() {
+    let (mut r, api, run) = shared();
+    r.def("src/api.ts", "api.listAll", kind::FUNCTION);
+    r.def("src/api.ts", "api.deep.listAll", kind::FUNCTION);
+    r.function("src/users.ts", "loadAll");
+    r.import("src/api.ts", "./users", "loadAll", "loadAll");
+    for (name, ty) in [
+        ("api", "{api}Lists"),
+        ("api.deep", "{api.deep}"),
+        ("api.load", "=loadAll"),
+        ("api.made", "Orders"),
+        ("api.lost", "=lost"),
+    ] {
+        r.field(&api, name, ty);
+    }
+    r.def("src/api.ts", "Lists", kind::INTERFACE);
+    r.def("src/api.ts", "Lists.countAll", kind::METHOD);
+    r.import("src/page.ts", "./api", "api", "api");
+    for (receiver, name, found) in [
+        ("api", "listAll", "static src.api.api.listAll"),
+        ("api.deep", "listAll", "static src.api.api.deep.listAll"),
+        ("api", "load", "static src.users.loadAll"),
+        ("api.made", "listAll", "static src.api.Orders.listAll"),
+        // Not in the object, but in the type that is written for it.
+        ("api", "countAll", "static src.api.Lists.countAll"),
+        ("api.lost", "listAll", "unresolved unresolved:listAll"),
+        ("api.other", "listAll", "unresolved unresolved:listAll"),
+    ] {
+        assert_eq!(r.meaning(&run, receiver, name), [found], "{receiver}.{name}");
+    }
+}
+
+/// `useCart` of `src/api.ts` with a function `listAll` in it, and `return { listAll, load,
+/// orders }`. `load` is imported there.
+fn hook() -> (Repo, String, String) {
+    let (mut r, api, run) = shared();
+    let hook = r.function("src/api.ts", "useCart");
+    r.returns(&hook, "{useCart()}", "");
+    r.def("src/api.ts", "useCart.listAll", kind::FUNCTION);
+    r.def("src/api.ts", "useCart.countAll", kind::FUNCTION);
+    r.function("src/users.ts", "loadAll");
+    r.import("src/api.ts", "./users", "loadAll", "load");
+    for (name, ty) in [
+        ("listAll", "=useCart.listAll"),
+        ("load", "=load"),
+        ("orders", "Orders"),
+        ("lost", "=useCart.lost"),
+    ] {
+        r.field(&api, &format!("useCart().{name}"), ty);
+    }
+    (r, api, run)
+}
+
+#[test]
+fn script_a_variable_holds_a_function_that_is_handed_back() {
+    let (mut r, _, run) = hook();
+    r.import("src/page.ts", "./api", "useCart", "useCart");
+    for (variable, place) in [
+        ("listAll", "useCart().listAll"),
+        ("all", "useCart().listAll"),
+        ("load", "useCart().load"),
+        ("every", "useCart().orders.listAll"),
+        // Not in what is handed back, or no function.
+        ("countAll", "useCart().countAll"),
+        ("lost", "useCart().lost"),
+        ("orders", "useCart().orders"),
+    ] {
+        r.typed(&run, &format!("{variable}()"), place, 9);
+    }
+    for (receiver, name, found) in [
+        ("", "listAll", "static src.api.useCart.listAll"),
+        ("", "all", "static src.api.useCart.listAll"),
+        ("", "load", "static src.users.loadAll"),
+        ("", "every", "static src.api.Orders.listAll"),
+        ("", "countAll", "inferred src.api.useCart.countAll"),
+        ("", "lost", "external"),
+        ("", "orders", "external"),
+        ("useCart()", "listAll", "static src.api.useCart.listAll"),
+        ("useCart().orders", "listAll", "static src.api.Orders.listAll"),
+    ] {
+        assert_eq!(r.meaning(&run, receiver, name), [found], "{receiver}.{name}");
+    }
+}
+
+#[test]
+fn script_a_variable_that_is_called_is_none_that_something_is_called_on() {
+    let (mut r, _, run) = hook();
+    r.import("src/page.ts", "./api", "*", "api");
+    // `orders.listAll(orders())` with an `orders: api.Orders`.
+    r.typed(&run, "orders", "api.Orders", 9);
+    assert_eq!(r.meaning(&run, "orders", "listAll"), ["static src.api.Orders.listAll"]);
+    assert_eq!(r.meaning(&run, "", "orders"), ["external"]);
+}
+
+#[test]
+fn script_a_function_that_is_handed_back_is_as_sure_as_the_way_to_it() {
+    let (mut r, _, run) = hook();
+    r.setting("tsconfig.json", modules::PATH, "@/*", &["./src/*"]);
+    r.setting("src/tsconfig.json", modules::BASE, "", &["."]);
+    r.import("src/page.ts", "@/api", "useCart", "useCart");
+    r.typed(&run, "all()", "useCart().listAll", 9);
+    assert_eq!(r.meaning(&run, "", "all"), ["inferred src.api.useCart.listAll"]);
+    assert_eq!(
+        r.meaning(&run, "useCart()", "listAll"),
+        ["inferred src.api.useCart.listAll"]
+    );
+}
+
+#[test]
+fn script_functions_that_hand_back_each_other_end() {
+    let (mut r, api, run) = shared();
+    let index = r.id_of_module("src/index.ts");
+    // `const { load } = useB(); return { load };`, and the same the other way round.
+    for (module, path, name, other) in [
+        (&api, "src/api.ts", "useA", "useB"),
+        (&index, "src/index.ts", "useB", "useA"),
+    ] {
+        let hook = r.function(path, name);
+        r.returns(&hook, &format!("{{{name}()}}"), "");
+        r.field(module, &format!("{name}().load"), &format!("{other}().load"));
+    }
+    r.import("src/api.ts", "./index", "useB", "useB");
+    r.import("src/index.ts", "./api", "useA", "useA");
+    r.import("src/page.ts", "./api", "useA", "useA");
+    r.typed(&run, "load()", "useA().load", 9);
+    assert_eq!(r.meaning(&run, "", "load"), ["external"]);
+    assert_eq!(
+        r.meaning(&run, "useA().load", "listAll"),
+        ["unresolved unresolved:listAll"]
+    );
+}
+
+#[test]
+fn script_modules_that_lead_to_each_other_end() {
+    let (mut r, api, run) = shared();
+    let index = r.id_of_module("src/index.ts");
+    // `import * as b from "./b"` and `export default b`, and the same the other way round.
+    r.import("src/index.ts", "./api", "*", "other");
+    r.import("src/api.ts", "./index", "*", "other");
+    r.field(&index, "default", "=other");
+    r.field(&api, "default", "=other");
+    r.import("src/index.ts", "./api", "made", "made");
+    r.import("src/api.ts", "./index", "made", "made");
+    r.import("src/page.ts", "./index", "*", "all");
+    r.import("src/page.ts", "./index", "default", "one");
+    r.import("src/page.ts", "./index", "made", "made");
+    for receiver in [
+        "all",
+        "one",
+        "made",
+        "all.default.default",
+        "one.default.made",
+        "one.made",
+    ] {
+        assert_eq!(
+            r.meaning(&run, receiver, "listAll"),
+            ["unresolved unresolved:listAll"],
+            "{receiver}"
+        );
+    }
+}
+
+#[test]
+fn python_a_name_of_another_module_has_its_type() {
+    let mut r = Repo::new();
+    for path in ["app/services.py", "app/users.py", "app/page.py", "app/__init__.py"] {
+        r.file(path, "");
+    }
+    for (path, class) in [("app/services.py", "Orders"), ("app/users.py", "Users")] {
+        r.class(path, class);
+        r.method(path, class, "list_all");
+    }
+    let services = r.id_of_module("app/services.py");
+    r.field(&services, "orders", "Orders");
+    let run = r.function("app/page.py", "run");
+    r.import("app/page.py", "app.services", "orders", "orders");
+    r.import("app/page.py", "app", "services", "services");
+    r.import("app/__init__.py", "app.services", "orders", "made");
+    r.import("app/page.py", "app", "made", "made");
+    for receiver in ["orders", "services.orders", "made"] {
+        assert_eq!(
+            r.meaning(&run, receiver, "list_all"),
+            ["static app.services.Orders.list_all"],
+            "{receiver}"
+        );
+    }
 }

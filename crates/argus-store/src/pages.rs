@@ -83,7 +83,7 @@ pub(crate) fn search(conn: &Connection, fts: bool, text: &str, limit: usize) -> 
 
 fn search_fts(conn: &Connection, words: &[String], limit: usize) -> Result<Vec<(PageRec, f64)>> {
     let q = format!(
-        "CALL QUERY_FTS_INDEX('{}', '{}', $q) WITH node AS p, score \
+        "CALL QUERY_FTS_INDEX('{}', '{}', $q) WITH node AS p, round(score, 9) AS score \
          RETURN {PAGE_COLS}, score ORDER BY score DESC, p.slug LIMIT {limit};",
         PAGE_FTS.table, PAGE_FTS.name
     );

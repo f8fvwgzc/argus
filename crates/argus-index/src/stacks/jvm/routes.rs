@@ -47,6 +47,12 @@ impl Path {
         }
     }
 
+    /// The path of a router or a class that code in another place puts under one. What is
+    /// written here stands behind that, and the mount there says what it is.
+    pub fn given() -> Path {
+        Path::new("", false)
+    }
+
     pub fn of(value: &Value) -> Path {
         Path {
             key: plain_variables(&value.key()),
@@ -68,7 +74,7 @@ impl Path {
 
     /// A path a server handles starts with a slash, written or not. One that
     /// starts with an unknown part may have it there.
-    fn rooted(mut self) -> Path {
+    pub fn rooted(mut self) -> Path {
         if !self.key.starts_with(['/', '$']) {
             self.key.insert(0, '/');
         }
@@ -365,7 +371,7 @@ impl<'a> Reader<'a> {
         };
         let prefix = Mapping {
             // A class without a path is reached through a method of another one.
-            paths: on_class.map_or(vec![Path::new(UNKNOWN_PREFIX, false)], |(paths, _)| paths),
+            paths: on_class.map_or(vec![Path::given()], |(paths, _)| paths),
             ..Mapping::default()
         };
         let mut found = Vec::new();
@@ -438,7 +444,7 @@ impl<'a> Reader<'a> {
             Some(a) => self.paths(a, &["value"], at),
             None if client.is_some() => Vec::new(),
             // An interface that a controller and a client may share.
-            None => vec![Path::new(UNKNOWN_PREFIX, false)],
+            None => vec![Path::given()],
         };
         let on_class = Mapping {
             paths: prefix,
@@ -495,9 +501,6 @@ impl<'a> Reader<'a> {
         verb(syntax::last_segment(written).trim())
     }
 }
-
-/// Stands for the path a router or a class is put under by code in another place.
-pub(super) const UNKNOWN_PREFIX: &str = "${prefix}";
 
 /// `@Get`, `@Post`, ... of Micronaut, which are written like this and not in capitals.
 fn verb_annotation(name: &str) -> Option<&'static str> {

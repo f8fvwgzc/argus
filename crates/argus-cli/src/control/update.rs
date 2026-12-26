@@ -3,7 +3,9 @@
 //! **check** asks GitHub's REST API for `releases/latest` (drafts and pre-releases are never
 //! "latest"), with the ETag of the last answer, so an unchanged release costs nothing of the
 //! hourly limit. The answer and its ETag are kept in `update.json` in the data folder; how
-//! often to check is the desktop app's business. The method says how `apply` would update:
+//! often to check is the desktop app's business. GitHub counts these questions by address, and
+//! a whole company can have one: when they are used up, the releases page, which is not
+//! counted, says which release is the newest. The method says how `apply` would update:
 //!
 //! - `download`: the release has `argus-cli-v<version>-<arch>-apple-darwin.tar.gz` and a
 //!   SHA-256 for it (GitHub's `digest` of the asset, else a line of its `SHA256SUMS` asset);
@@ -39,6 +41,8 @@ use std::time::Duration;
 pub const LATEST_URL: &str = "https://api.github.com/repos/f8fvwgzc/argus/releases/latest";
 /// The releases page, when no release says its own.
 pub const RELEASES_PAGE: &str = "https://github.com/f8fvwgzc/argus/releases";
+/// Leads to the page of the newest release.
+pub const LATEST_PAGE: &str = "https://github.com/f8fvwgzc/argus/releases/latest";
 /// The cache of the last answer (and the hand-set `source_dir`), in the data folder.
 pub const CACHE_FILE: &str = "update.json";
 /// The checkout the install script ran from, in the data folder.
@@ -222,6 +226,27 @@ pub fn select(release: &Release, arch: &str) -> Option<Download> {
     })
 }
 
+/// The release whose page [`LATEST_PAGE`] leads to. That address says the version alone, so
+/// its files are the ones that each release has: the archive for Apple Silicon and the sums.
+fn release_at(page: &str) -> Option<Release> {
+    let tag = page.strip_prefix(RELEASES_PAGE)?.strip_prefix("/tag/")?;
+    let mut release = Release {
+        tag_name: tag.to_string(),
+        html_url: page.to_string(),
+        assets: Vec::new(),
+    };
+    Version::parse(tag)?;
+    for name in [asset_name(release.version(), "aarch64"), SUMS.to_string()] {
+        let browser_download_url = format!("{RELEASES_PAGE}/download/{tag}/{name}");
+        release.assets.push(Asset {
+            name,
+            browser_download_url,
+            ..Asset::default()
+        });
+    }
+    Some(release)
+}
+
 fn is_sha256_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -338,6 +363,8 @@ pub trait Releases {
 /// certificates and the proxy of every call that leaves this computer.
 pub struct GitHub {
     agent: outbound::Client,
+    /// The same without following redirects: where a page leads to is the answer.
+    page: outbound::Client,
 }
 
 impl GitHub {
@@ -348,7 +375,19 @@ impl GitHub {
                 .timeout_connect(Some(Duration::from_secs(15)))
                 .timeout_global(Some(Duration::from_secs(30 * 60)))
         });
-        GitHub { agent }
+        let page = outbound::client(|c| {
+            c.http_status_as_error(false)
+                .user_agent(format!("argus/{VERSION}"))
+                .max_redirects(0)
+                .timeout_global(Some(Duration::from_secs(15)))
+        });
+        GitHub { agent, page }
+    }
+
+    /// The newest release by where [`LATEST_PAGE`] leads to.
+    fn by_page(&self) -> Option<Release> {
+        let response = self.page.to(LATEST_PAGE).get(LATEST_PAGE).call().ok()?;
+        release_at(response.headers().get("location")?.to_str().ok()?)
     }
 }
 
@@ -387,7 +426,10 @@ impl Releases for GitHub {
             }
             304 => Ok(Fetched::NotModified),
             404 => Ok(Fetched::NotFound),
-            403 | 429 => Err("GitHub's rate limit for this address is used up; try again in an hour".into()),
+            403 | 429 => match self.by_page() {
+                Some(release) => Ok(Fetched::Release { etag: None, release }),
+                None => Err("GitHub's rate limit for this address is used up; try again in an hour".into()),
+            },
             status => Err(format!("GitHub answered {status}")),
         }
     }
@@ -919,6 +961,37 @@ mod tests {
 
     fn release() -> Release {
         serde_json::from_str(RELEASE).unwrap()
+    }
+
+    #[test]
+    fn the_address_of_a_release_says_what_to_download() {
+        let page = "https://github.com/f8fvwgzc/argus/releases/tag/v0.1.1";
+        let release = release_at(page).unwrap();
+        assert_eq!((release.version(), release.html_url.as_str()), ("0.1.1", page));
+        let download = select(&release, "aarch64").unwrap();
+        assert_eq!(
+            download.asset.browser_download_url,
+            "https://github.com/f8fvwgzc/argus/releases/download/v0.1.1/argus-cli-v0.1.1-aarch64-apple-darwin.tar.gz"
+        );
+        let Checksum::Sums(sums) = download.checksum else {
+            panic!("a file whose sum nobody says is not installed");
+        };
+        assert_eq!(
+            sums.browser_download_url,
+            "https://github.com/f8fvwgzc/argus/releases/download/v0.1.1/SHA256SUMS"
+        );
+        // No archive is made for the others.
+        assert_eq!(select(&release, "x86_64"), None);
+        // A page for signing in, another repository, no release, no version.
+        for page in [
+            "https://github.com/login",
+            "https://github.com/dev/argus/releases/tag/v0.1.1",
+            "https://github.com/f8fvwgzc/argus/releases",
+            "https://github.com/f8fvwgzc/argus/releases/tag/nightly",
+            "https://github.com/f8fvwgzc/argus/releases/tag/v0.1.1/../../x",
+        ] {
+            assert_eq!(release_at(page), None, "{page}");
+        }
     }
 
     #[test]

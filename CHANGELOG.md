@@ -1,5 +1,172 @@
 # Changelog
 
+## v0.5.2 (2026-12-27)
+
+Argus knows more of your code, and says first what a project has already. SpannerCG, Google's open-source code
+graph, was read in full and set beside Argus. What was better there is here now, written anew for Argus
+([docs/PRIOR_ART.md](docs/PRIOR_ART.md)). After the update the graph of each project is made again once, by itself.
+
+- **What a project has already is said first.** A request for something new (a table, a component, a hook, a type)
+  gets a short section "Already there": the tables whose names are closest to it, with their columns, and the
+  shared components, each with the number of files that use it. A request that names one of them gets that one, a
+  table with the code that writes and reads it. Nothing is told twice in a conversation.
+- **"Who uses Button" has an answer in a project of today**
+  - Imports are followed as the project's own settings say: `@/components/ui/button`, `paths` and `baseUrl` of a
+    `tsconfig.json`, the packages of a workspace, `exports` of a `package.json`, and any number of files that hand a
+    name on, also under another one (`export { BaseButton as Button }`). `const open = require("./open")` leads to
+    the function or class that the file hands out.
+  - Components and hooks that a call makes are in the graph (`forwardRef`, `memo`, `styled`, lazy pages), and so are
+    the constants that other files import. A component in JSX counts as a call of it, and a type that is written
+    counts as a use of it. `type Store = { save(): void }` counts like an interface.
+  - A call on an object that another file makes is found: `client.listOrders()` after
+    `export const client = new ApiClient()`, `const { addItem } = useCart()`, and in Python `service.create()` after
+    `service = OrderService()`. A function needs no written return type for that when all its `return`s give the same.
+  - A name that only another file gives a thing leads to the thing itself: ask who uses `Button` where a file has
+    `export { BaseButton as Button }`, and the answer is about `BaseButton` and says so. The same goes for
+    `import { open as openShelf }` and for `Config = Provider` in Python. The tools and the added code know it too.
+  - A function in a store has a name of its own: `useCart.addItem` in a store of zustand or Pinia, a reducer or an
+    endpoint of Redux Toolkit, a procedure of a tRPC router. `useCart((s) => s.addItem)`, `useCart.getState()`,
+    `cartSlice.actions` and `useGetOrderQuery` lead to it.
+- **Vue, Svelte and Astro.** A `.vue`, `.svelte` or `.astro` file is a component in the graph: its script, its
+  functions, and what its markup calls and shows. Components that a Vue app registers, and those and the functions
+  that Nuxt knows by their folders, are found without an import, as a maybe. A page of SvelteKit leads to `load` and
+  to the actions beside it. A component is found by its tag too (`base-button`).
+- **Servers and databases**
+  - Express, Fastify, Hono, Koa, Elysia and NestJS: a route has its whole path, also when another file mounts the
+    router, so requests in the code find it. So it is in ASP.NET, Ktor, Spring and JAX-RS where a function gets a
+    group of routes. A function that is written in its route has a name of its own (`GET_orders_id`). A route whose
+    router is nowhere seen in an application is marked as a maybe.
+  - Who calls an endpoint is known in the way web apps are written: through a client of another file
+    (`export const api = axios.create({ baseURL: "/api" })`), an address that a constant or a small function has
+    (`ORDERS`, `orderUrl(id)`), or a function that sends every request (`send("/orders", { method: "POST" })`).
+    Generated clients, `useFetch`, `EventSource` and `sendBeacon` are read, and in Python `httpx.Client(base_url=...)`
+    and a `BASE` of another file. A test that asks its own program (`request(app).get("/orders")`, `app.inject(...)`)
+    counts too, and a mock of msw no longer does. A link by a path stays a maybe, as before.
+  - Django: `urls.py` with every `include`, views, and the routers of the REST framework.
+  - A Prisma client is known under any name (`db`, `ctx.db`, `tx`), a query on an imported table of Drizzle is
+    certain, and a message through a BullMQ queue of another file leads to that queue.
+  - Two services that answer the same path have an endpoint each. When several schemas have a table of one name, the
+    one of the code that a file imports comes first, and only a table that no other place has is certain.
+- **Python**
+  - `from package import Name` is followed when the package loads the name only when it is asked for
+    (`__getattr__`), when it is installed from another project of the repository, and when a file beside the
+    importing one has the name. A name from a compiled module, or from one that the package does not have, is no
+    longer guessed.
+  - pytest: a test leads to the fixtures it asks for, in its class, its file, or a `conftest.py` above. The parameter
+    has the type of what the fixture gives, so `order.close()` in a test leads to `Order.close`.
+  - Names that a package hands on in its `__init__.py`, the classes in annotations and in `Depends(...)`, functions
+    and methods that are handed on (`serializer_class = OrderSerializer`, `Thread(target=worker.loop)`), a variable
+    that holds a method, constants, and the task behind Celery's `.delay()`, `.apply_async()` and `send_task`.
+- **Rust**: a path is followed from module to module, as the compiler does it: through `use` (renamed, with `*`, or
+  in a function), `pub use`, the files behind `mod`, and into the other crates of a workspace. Most calls that were
+  matched by name alone are certain now: in one project of 7,903 files 202,796 calls are certain (93,411 before) and
+  19,009 are guesses (114,336 before). A type with `impl` blocks in several files is one thing in every answer.
+- **Types are uses in Rust, Go, Java, Kotlin and C# too**: a type that a parameter, a result or a field has, also
+  inside of `List<Order>`, `Option<Order>` or `[]Order`, and also by a second name (`typealias`, `type X = Y`,
+  `global using`). And a function that Java or Kotlin imports by its name, or that `using static` of C# brings in,
+  is found by that import.
+- **Fewer wrong links.** A match by name alone leaves out what the code cannot call: a function inside another one,
+  a private one of another file, one of a crate that is not needed. A bare global such as `DataView`, a member of an
+  object of the language or the browser (`crypto.randomUUID()`), a name from a package that `package.json` names, or
+  a method called straight on an object that a library made (`lock.locked()`) is no longer linked to something of
+  the project that has the same name. A parameter or a local function that is called behind a colon or below a
+  comment is told from a function of that name in Rust, Go, C, C++, C#, Kotlin, Swift, Scala, Dart, Lua and Zig too.
+  Of 260 certain links from ten projects that were looked up one by one in the source none was wrong. Of 120 that
+  are a maybe 15 were; before the last repairs it was 32 of 120.
+- **"What breaks if this class changes" counts the users of its methods**, and for a file those who import it. A
+  class whose methods were used everywhere could be shown with "0 affected". Where more is known than was followed the
+  number says "at least". The tests to run are tests: for a fixture, a helper or a fake those that use it are listed,
+  and when none is near, the nearest are named with the number of steps. Who makes an object uses its constructor.
+- **The added code is easier to use**
+  - It begins with what a change affects and which tests cover it, and shows whole functions before parts of many.
+    Of a function that is too long it says which lines are missing. What found no room is counted, and the first of
+    it is named with its place.
+  - A request that names two things as code gets the way between them, step by step, when the graph knows one. One
+    that asks for the way is told when there is none.
+  - A file or a table that is named leads. Of a name that many things have the code starts at those that another
+    word of the request fits, or else at the most used, and says how many there are. A type of Rust or C# that is
+    written in many files counts as one, and the code starts at the place that fits the request.
+  - Up to three definitions of an overloaded function are shown, also by the tools, and the others are named.
+  - Code is added when a message is about the code. Words count in all their forms (renewed, renewal), a plain word
+    is not taken for the name of a function (write `filter` or `filter()` for that), and "yes, go on with the next
+    step" gets nothing.
+  - The search reads the whole comment of a function, not only its first line, and a test that fits the request leads
+    to the code it calls. It finds tables, queues and services as well.
+  - Of a part that very many places use, such as a common button, five are listed and the others counted.
+  - Argus no longer says that nothing uses a function when it only knows of no user. It says so, and names the files
+    in which the name also stands, or who may run it through its base type. A function that only tests use is told
+    as that, and how many of the users rest on a guess is said.
+  - "Add a test for `x`" starts at `x` and not at a helper of the tests, and `/health`, `--json` or a product that a
+    sentence names is not taken for a function of that name.
+  - The same request on the same graph gives the same text, also on a busy computer.
+- **The tools answer in one call where two or three were needed**
+  - A name that several things have gets an answer for each of up to three. Of more, up to twelve get a line with who
+    uses them, the most used first. Code comes before a heading or a key of that name, and a table or a queue comes
+    before both. Tables of one name in several schemas are told as one, with the place of each. Calls of the name
+    whose target is not known are counted once.
+  - Each search hit says who uses it: "used by 14 files and by tests in 3 files".
+  - In Python, TypeScript, Java, Kotlin and C# a call through a base class or an interface is told:
+    `provider.refund()` may run the `refund` of each class that has it, in TypeScript also of an object that is
+    written for the interface (`const stripe: Provider = { refund() {} }`). In TypeScript and Python a class counts
+    too that fits an interface or a `Protocol` without naming it. It is marked as "may run" and never counted as
+    certain.
+  - Dependencies tell first who uses a thing, and of a table who reads and who writes it. The overview gives each of
+    its parts a share, so that the tables are always in it.
+  - Where nothing uses a symbol, the lines of templates and configuration files that name it are shown.
+  - Codex shows its model only the start of what a set of tools says about itself. The first line now says which tool
+    to call first, and no answer is larger than what Codex passes on.
+- **`argus ask`**
+  - "Which tests cover X" follows fixtures: a test covers what its fixture calls, and a fixture that runs by itself is
+    told with the tests it runs for. Test code that names a thing without calling it is listed on its own.
+  - A name that is mistyped gets the ones that are close, also a table, a queue or an endpoint, and the examples have
+    names of your project.
+  - A line that has a link is not told a second time as a line without one. After `export { Card as Tile }` the answer
+    about `Card` says that `Tile` is another name of it.
+  - What JavaScript itself has (`Promise.resolve()`, `JSON.parse()`, the `resolve` of a `new Promise`) and a word in a
+    quoted sentence are no longer listed as a possible use of something of the project.
+  - Constants can be asked for (`list constants`), and "which tests cover orderSchema" gives the tests of the code
+    that uses it.
+- **A guess says what it rests on**: a name, a base type, the path of a request, or a route that was not all read.
+  Before, every guess was called "matched by name only".
+- **A field, a member of an enum or a column leads to the type or table that has it.** `where is totalCents` names
+  the type, with the line. A Python property is shown as one, and Argus says that it does not know who reads it.
+- **What people write comes before what a program wrote.** Generated, copied and minified files are known as such
+  and come behind it. Helpers in `tests/`, `__tests__/`, `__mocks__/` and `__fixtures__/`, and each `conftest.py`,
+  count as test code, and so do those in an `e2e/` that is not below `src/`, `lib/`, `app/`, `pages/` or `routes/`.
+- **Secrets in settings are not shown any more**: passwords, keys and tokens in `.env`, YAML, TOML, JSON and other
+  configuration files, and private keys. In the settings of one installation (`.env`, `application.yml`,
+  `appsettings.json`) every text goes, also the name of a host. In lists, outlines and packs it goes for constants
+  at the top of a Python, TypeScript or JavaScript file whose name says so; what a class or a function holds is code
+  and is shown as it stands. The names of the keys stay, and a line stays a line. An answer that leaves something
+  out says so. This goes by names and shapes, so it can miss one.
+- **Source and outlines are cut at the lines a file has at that moment**, also when it changed a second ago. What is
+  gone is said to be gone.
+- **A file that git tracks is in the graph also when a `.gitignore` names it**, such as `lib/` in a web app with the
+  Python template. An `.ignore` still hides every file.
+- **The graph follows an edit sooner, and is made more safely**
+  - After an edit only what differs is written. On two real projects a run after one edit took less than half of the
+    time (0.6 and not 1.4 seconds, 1.8 and not 4.3) and about 60% of the memory, and the graph file no longer grows
+    with the edits. The first run takes about as long as before. Files are read on all cores but two.
+  - A run that was stopped at any moment is mended when the graph is opened again, and nothing that Argus remembers of
+    the project is lost. So are graphs that an earlier version left broken in this way.
+  - On a disk that is nearly full a run says how much room it needs, and does not begin. An update there no longer
+    loses links, and Argus goes on answering and works again when there is room.
+  - A zero byte in a file no longer makes every later run fail, and an interface with thousands of classes no longer
+    makes a run take minutes.
+- **Smaller things**
+  - A folder that Argus may not open no longer stops the index: `argus index` names it. A `CLAUDE.md` that is a link
+    to `AGENTS.md` counts once. After a folder got another name, the services in the graph are the right ones.
+  - Changes in git submodules are seen at once, and so are files put in place with an old time, a changed file behind
+    a link, and a `go.work` or `go.mod` that a `.gitignore` names.
+  - `argus same` compares functions in `.vue`, `.svelte` and `.astro` files too, and `argus profile` finds those of
+    `.astro` files. A function written inside of a constant counts for that constant in a flame graph.
+  - The block that `argus init` writes into `AGENTS.md` also asks Codex to look what is there before it adds a
+    component, a table, a type or a helper.
+  - The overview names the new commit after a commit that changes no file, and equal search hits always come in the
+    same order.
+  - Of a commit that was only made at the time of a session the app says "Perhaps made in a Codex session".
+  - The check for a new version goes on when GitHub's limit for requests is used up.
+
 ## v0.5.1 (2026-12-25)
 
 Argus with Codex 0.180.0, the newest version: tried out with the real program, and repaired where something was
@@ -899,8 +1066,8 @@ Also new in 0.1.0:
   with or without its branch, so that work starts in a new one; nothing is deleted.
 - **Code review agent** (new crate `argus-agent`; `reviewer`, `reviews`): one agent written
   here, no agent framework, on the OpenAI or the Anthropic API with the user's own key and
-  model. It reviews a pull request, two branches, two commits or a worktree with 22 read-only
-  tools: the diff, files and history from git objects, the code graph, callers of an endpoint in
+  model. It reviews a pull request, two branches, two commits or a worktree with 22 tools, none of
+  which changes the code: the diff, files and history from git objects, the code graph, callers of an endpoint in
   other indexed repositories, CI checks and deployments through `gh`. The runtime refuses a
   finding whose quoted line is not in the file, and a verdict while a changed file is neither
   read nor named as skipped. It remembers past reviews and the reasons findings were dismissed

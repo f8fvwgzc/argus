@@ -13,7 +13,7 @@ use argus_core::schema::{
 use argus_core::{
     confidence, endpoint_id, fact, file_id, kind, lang, method, queue_id, service_id, symbol_id, table_id,
     unresolved_id, CallSite, EdgeRec, EdgeType, FactSite, FileRec, ImportSite, NodeLabel, NodeRec, ParsedFile,
-    Resolved, SymbolRec,
+    ResolveInput, Resolved, SymbolRec,
 };
 use argus_store::{GraphStore, Store};
 use tempfile::TempDir;
@@ -50,6 +50,7 @@ pub fn sym(f: &FileRec, qualified_name: &str, kind: &str, start_line: i64, end_l
             format!("{kind} {name}(...)")
         },
         doc: String::new(),
+        prose: String::new(),
         body: if is_module {
             String::new()
         } else {
@@ -74,6 +75,32 @@ pub fn call(caller: &SymbolRec, name: &str, receiver: &str, line: i64) -> CallSi
         name: name.to_string(),
         receiver: receiver.to_string(),
         line,
+    }
+}
+
+/// All that the resolver gets, with the calls in one order: they come in none.
+pub fn resolver_input(store: &Store) -> ResolveInput {
+    let mut input = store.load_resolve_input().expect("load the input");
+    store
+        .each_call(&mut |call| input.calls.push(call))
+        .expect("read the calls");
+    in_order(&mut input.calls);
+    input
+}
+
+pub fn in_order(calls: &mut [CallSite]) {
+    let place = |c: &CallSite| {
+        let c = c.clone();
+        (c.file_path, c.line, c.caller_id, c.name, c.receiver)
+    };
+    calls.sort_by_key(place);
+}
+
+/// A call as the resolver gets it.
+pub fn without_id(call: &CallSite) -> CallSite {
+    CallSite {
+        id: String::new(),
+        ..call.clone()
     }
 }
 

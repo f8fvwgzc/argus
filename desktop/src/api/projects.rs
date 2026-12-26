@@ -189,6 +189,9 @@ wire! {
         /// `"codex"` when attributed to an agent.
         pub agent: Option<String>,
         pub session: Option<String>,
+        /// `"static"` when the session printed this commit, `"inferred"` when it was the only
+        /// one at work there at that time.
+        pub session_method: Option<String>,
     }
 
     /// A dirty worktree, drawn as a WIP row.

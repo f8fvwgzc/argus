@@ -11,10 +11,12 @@
 //! other one a variable stays a name, so two copies that only call their
 //! variables otherwise look less alike than they are: never more.
 
+mod components;
 mod locals;
 
-use crate::{generic, typescript};
+use crate::{generic, markup, typescript};
 use argus_core::{kind, lang, SymbolRec};
+use components::Component;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use tree_sitter::{Language, Node, Parser, Point};
@@ -75,7 +77,7 @@ pub struct Wording {
     pub macros: BTreeSet<String>,
     /// The comments in it and right above it.
     pub comments: String,
-    /// It uses the object it belongs to.
+    /// It uses the object it belongs to, or what the component that it stands in holds.
     pub uses_self: bool,
     /// It is called on an object, as far as is known: no plain function, and not
     /// marked as one that belongs to its class.
@@ -89,10 +91,20 @@ pub struct Wording {
 }
 
 /// The wording of each of `functions`, symbols of the file `path` as
-/// [`crate::parse_file`] gives them. `None` for one whose syntax was not found.
+/// [`crate::parse_file`] gives them. `None` for one whose syntax was not found, and for
+/// the component that a file is.
 pub fn wording(path: &str, src: &[u8], functions: &[&SymbolRec]) -> Vec<Option<Wording>> {
     let nothing = || functions.iter().map(|_| None).collect();
-    let Some((lang, language, src)) = grammar_of(path, src) else {
+    let script = markup::script(path, src);
+    let found = match &script {
+        Some(script) => Some((
+            lang::TYPESCRIPT,
+            script.language.clone(),
+            Cow::Borrowed(script.text.as_slice()),
+        )),
+        None => grammar_of(path, src),
+    };
+    let Some((lang, language, src)) = found else {
         return nothing();
     };
     let src: &[u8] = &src;
@@ -115,6 +127,9 @@ pub fn wording(path: &str, src: &[u8], functions: &[&SymbolRec]) -> Vec<Option<W
             _ => HashSet::new(),
         },
         is_program: lang == lang::GO && text.lines().any(|l| l.trim_end() == "package main"),
+        component: script
+            .as_ref()
+            .and_then(|s| Component::of(path, &s.notes, tree.root_node(), src)),
     };
     functions.iter().map(|f| file.read(f)).collect()
 }
@@ -137,6 +152,7 @@ struct File<'a, 't> {
     exported: HashSet<String>,
     /// A Go program: no other package can import it.
     is_program: bool,
+    component: Option<Component>,
 }
 
 impl<'t> File<'_, 't> {
@@ -145,6 +161,10 @@ impl<'t> File<'_, 't> {
     }
 
     fn read(&self, f: &SymbolRec) -> Option<Wording> {
+        if self.component.as_ref().is_some_and(|c| c.is(f)) {
+            return None;
+        }
+        let component = self.component.as_ref().filter(|c| c.has(f));
         let (outer, function) = self.node_of(f)?;
         let body = body_of(function);
         let mut reader = Reader {
@@ -153,6 +173,7 @@ impl<'t> File<'_, 't> {
             itself: self.receiver(function),
             locals: locals::of(function, self.lang, self.src),
             implicit: f.kind == kind::METHOD && has_implicit_self(self.lang),
+            component,
             out: Wording {
                 words: Vec::new(),
                 blocks: Vec::new(),
@@ -202,8 +223,12 @@ impl<'t> File<'_, 't> {
             }),
             _ => f.kind == kind::METHOD && !of_class,
         };
-        out.named_by_others = is_named_by_others(function, f, &modifiers, self.src);
-        out.reach = self.reach(outer, f, &before, &modifiers);
+        out.named_by_others = is_named_by_others(function, f, &modifiers, self.src)
+            || component.is_some_and(|c| c.is_called_by_vue(f, function, self.src));
+        out.reach = match component {
+            Some(_) => Reach::File,
+            None => self.reach(outer, f, &before, &modifiers),
+        };
         Some(out)
     }
 
@@ -368,6 +393,8 @@ struct Reader<'f, 'a, 't> {
     locals: HashSet<String>,
     /// A bare name can be a member of the object.
     implicit: bool,
+    /// The component whose names it sees.
+    component: Option<&'f Component>,
     out: Wording,
     too_deep: bool,
 }
@@ -556,7 +583,8 @@ impl Reader<'_, '_, '_> {
         } else if text == self.own {
             Word::Own
         } else {
-            self.out.uses_self |= self.implicit && is_bare_member(node, text, self.file.lang);
+            self.out.uses_self |= self.implicit && is_bare_member(node, text, self.file.lang)
+                || can_be_local && self.component.is_some_and(|c| c.holds(text));
             Word::Name(text.to_string())
         };
         self.out.words.push(word);

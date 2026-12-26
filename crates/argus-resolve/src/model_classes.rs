@@ -1,10 +1,11 @@
 //! The classes that stand for tables, found by the name a query writes:
 //! `db.query(Order)`, `JpaRepository<Order, Long>`, `db.select().from(orders)`.
 
+use crate::clients::Told;
 use crate::edges::{Evidence, Prov};
 use crate::imports::Slot;
 use crate::lookup::{At, Resolver};
-use crate::near::{Near, MOST_TIED};
+use crate::near::{Near, Whose, MOST_TIED};
 use crate::schema::is_aside;
 use crate::symbols::{Index, Lang, Want};
 use crate::tables::{Meant, Tables};
@@ -64,6 +65,10 @@ pub(crate) struct ModelClasses<'a> {
     /// small first letter, as a client made from a snapshot calls them
     /// (`model OrderItem` of Prisma is `prisma.orderItem`).
     described: HashMap<String, Fitting<TableOf<'a>>>,
+    pub clients: Told<'a>,
+    /// The models of Prisma, by the property that a client has for each: `orderItem` for
+    /// `model OrderItem`.
+    of_clients: Near<'a, TableOf<'a>>,
     /// The properties that hold the rows of a table, by the language family and
     /// their name.
     properties: Near<'a, Property<'a>>,
@@ -217,7 +222,15 @@ impl<'a> ModelClasses<'a> {
         classes.sort_by_key(|(order, ..)| *order);
         let mut modeled: HashSet<&str> = tables.keys().map(|(_, class)| *class).collect();
         let mut described = HashMap::new();
+        let mut of_clients = Near::new();
         for (_, source, file, class, table) in classes {
+            if file.ends_with(".prisma") && !is_test(file) {
+                let (property, service) = (uncapitalized(class), service_of(ix, file));
+                of_clients.add(&property, service, file, table);
+                if known.is_shared(service) {
+                    of_clients.share(&property, file, table);
+                }
+            }
             if source == SchemaSource::Model {
                 modeled.insert(class);
             } else if modeled.contains(class) {
@@ -286,6 +299,8 @@ impl<'a> ModelClasses<'a> {
             by_place,
             by_name,
             described,
+            clients: Told::new(facts, fact::MODEL_CLIENT),
+            of_clients,
             properties,
             said_by,
             relations,
@@ -344,6 +359,15 @@ impl<'a> ModelClasses<'a> {
         Named::One(found, Prov::INFERRED_BARE)
     }
 
+    /// The table of the model that a client of Prisma has as `property`, when the client is
+    /// made in `file`: that of the nearest schema, or of each when several are equally
+    /// near. True when there was nothing to choose from.
+    pub fn of_client(&self, ix: &Index<'a>, file: &str, property: &str) -> Option<(&[TableOf<'a>], bool)> {
+        let hit = self.of_clients.find(property, service_of(ix, file), file)?;
+        let is_only = hit.is_only && hit.whose != Whose::Any;
+        (hit.things.len() <= MOST_TIED).then_some((hit.things, is_only))
+    }
+
     /// The class whose rows the property `name` holds, as [`ModelClasses::of_property`]
     /// finds its table.
     pub fn class_of_property(&self, ix: &Index<'a>, file: &str, name: &str) -> Named<&'a SymbolRec> {
@@ -386,27 +410,24 @@ impl<'a> ModelClasses<'a> {
             Named::Nothing
         };
         let imported = || {
-            let (from, original) = match prefix {
+            let (from, original, prov) = match prefix {
                 "" => match imports.name(file, name)? {
-                    Slot::One(bound) => bound,
+                    Slot::One((from, original)) => (from, original, imports.prov(file, name)),
                     Slot::Ambiguous => return Some(Named::Several),
                 },
                 _ => match imports.module_path(ix, file, prefix)? {
-                    Slot::One(module) => (module, name),
+                    Slot::One((module, prov)) => (module, name, prov),
                     Slot::Ambiguous => return Some(Named::Several),
                 },
             };
-            let first = match prefix {
-                "" => name,
-                _ => prefix.split('.').next().unwrap_or(prefix),
-            };
-            let prov = imports.prov(file, first);
             Some(match imports.exported(ix, from, original, name, Want::Nameable) {
-                Some(s) => self.at(&s.file_path, &s.name, prov),
+                Some((s, of_way)) => self.at(&s.file_path, &s.name, prov.weaker(of_way)),
                 None => {
                     let is_here = |file: &str, name: &str| self.by_place.contains_key(&(file, name));
-                    let origin = imports.origin_of(from, original, &is_here);
-                    origin.map_or(Named::Nothing, |(file, name)| self.at(file, name, prov))
+                    match imports.origin_of(from, original, &is_here) {
+                        Some((file, name, of_way)) => self.at(file, name, prov.weaker(of_way)),
+                        None => Named::Nothing,
+                    }
                 }
             })
         };

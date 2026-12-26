@@ -379,6 +379,7 @@ register({ onReady: () => started() });
     assert_eq!(
         kinds(&p),
         vec![
+            ("svc.handlers.handlers", kind::CONSTANT),
             ("svc.handlers.handlers.list", kind::FUNCTION),
             ("svc.handlers.handlers.create", kind::FUNCTION),
             ("svc.handlers.handlers.remove", kind::FUNCTION),
@@ -400,7 +401,7 @@ register({ onReady: () => started() });
             call("svc.handlers.handlers.create", "", "save"),
             // A computed key and an object passed as an argument give no symbol:
             // their callbacks run for the enclosing symbol.
-            call("svc.handlers", "", "skipped"),
+            call("svc.handlers.handlers", "", "skipped"),
             call("svc.handlers", "", "register"),
             call("svc.handlers", "", "started"),
         ]
@@ -532,6 +533,12 @@ fn test_files_and_test_blocks_are_tests() {
         "web/tests/orders.js",
         "tests/orders.js",
         "__tests__/orders.jsx",
+        "web/test/setup.ts",
+        "e2e/_lib/browser.ts",
+        "web/src/api/__mocks__/client.ts",
+        "web/src/__fixtures__/orders.ts",
+        // A project that is there for the tests.
+        "e2e/shop/app/api/orders/route.ts",
     ] {
         assert!(is_test_file(path), "{path}");
         let p = parse(path, "export function helper() {}\n");
@@ -542,8 +549,16 @@ fn test_files_and_test_blocks_are_tests() {
         "web/src/contest.ts",
         "web/latest/a.js",
         "web/src/test.ts",
+        // The address of a page, an exam, a way to encrypt, the matches of a league.
+        "web/app/test/page.tsx",
+        "web/src/routes/test/+page.ts",
+        "web/src/test/grade.ts",
+        "chat/src/e2e/keys.ts",
+        "web/fixtures/list.ts",
     ] {
         assert!(!is_test_file(path), "{path}");
+        let p = parse(path, "export function helper() {}\n");
+        assert!(p.symbols.iter().all(|s| !s.is_test), "{path}");
     }
 
     let src = r#"
@@ -751,6 +766,9 @@ export default function Counter({ start }: Props) {
             // The effect callback has no name: what it calls, the component calls.
             call(counter, "", "useEffect"),
             call(counter, "", "track"),
+            // What is rendered runs.
+            call(counter, "Layout", "Page"),
+            call(counter, "", "Button"),
             call(counter, "", "format"),
         ]
     );
@@ -893,7 +911,7 @@ module.exports = function start(app) { app.listen(3000); boot(); };
     );
     assert_eq!(
         facts_of(&p, fact::DEFAULT_EXPORT),
-        vec![row("web.widget.start", "start", "", true)]
+        vec![row("web.widget.start", "start", fact::WHOLE, true)]
     );
 }
 
@@ -922,7 +940,8 @@ import {} from "./nothing";
             ("react", "useState", "useState"),
             ("react", "useEffect", "onMount"),
             ("node:path", "*", "path"),
-            // `import "./polyfills"` binds nothing and is skipped.
+            // Nothing is bound, and the file still depends on it.
+            ("./polyfills", "", ""),
             ("./types", "Order", "Order"),
             ("../shared/customers", "Customer", "Customer"),
             ("../shared/customers", "loadCustomer", "loadCustomer"),
@@ -995,6 +1014,9 @@ async function load() {
             ("./pages/Home", "*", "page"),
             ("./pages/Admin", "default", "Admin"),
             ("./pages/Admin", "guard", "guard"),
+            // Loaded without a name.
+            ("./register", "", ""),
+            ("./unbound", "", ""),
         ]
     );
     // Loading a module is never a call site, even when the module is not known.
@@ -1053,7 +1075,11 @@ fn default_exports_mark_the_exported_symbol() {
     );
     assert_eq!(
         default_of("svc/a.ts", "class Legacy {}\nexport = Legacy;\n"),
-        vec![row("svc.a.Legacy", "Legacy", "", true)]
+        vec![row("svc.a.Legacy", "Legacy", fact::WHOLE, true)]
+    );
+    assert_eq!(
+        default_of("svc/a.js", "class Legacy {}\nmodule.exports = Legacy;\n"),
+        vec![row("svc.a.Legacy", "Legacy", fact::WHOLE, true)]
     );
     // A class and the interface merged with it: the value is what is exported.
     assert_eq!(
@@ -1075,11 +1101,16 @@ fn default_exports_mark_the_exported_symbol() {
     );
     assert_eq!(
         default_of("svc/a.js", "function main() {}\nmodule.exports = main;\n"),
-        vec![row("svc.a.main", "main", "", true)]
+        vec![row("svc.a.main", "main", fact::WHOLE, true)]
     );
-    // A variable, an import or an object has no symbol to mark.
+    // A constant that is exported so has a symbol.
     assert_eq!(
         default_of("svc/a.ts", "const router = Router();\nexport default router;\n"),
+        vec![row("svc.a.router", "router", "", true)]
+    );
+    // A variable, an import or an object has none to mark.
+    assert_eq!(
+        default_of("svc/a.ts", "let router = Router();\nexport default router;\n"),
         vec![]
     );
     assert_eq!(
@@ -1137,16 +1168,18 @@ export function register(server) {
             // A function is hoisted: the route can be written above it.
             row("web.src.routes.declaredBelow", "/early", "GET", true),
             row("web.src.routes.arrowHandler", "/arrow", "POST", true),
-            // An imported handler and an inline one leave the route with the enclosing symbol.
+            // An imported handler leaves the route with the enclosing symbol, and one that is
+            // written here is a symbol itself.
             row(m, "/imported", "PUT", true),
-            row(m, "/inline", "DELETE", true),
+            row("web.src.routes.DELETE_inline", "/inline", "DELETE", true),
             row(m, "/any", "ANY", true),
-            row("web.src.routes.arrowHandler", "/chain", "POST", true),
-            row("web.src.routes.declaredBelow", "/chain", "GET", true),
+            // The router is put into the application further down.
+            row("web.src.routes.arrowHandler", "/mounted/chain", "POST", true),
+            row("web.src.routes.declaredBelow", "/mounted/chain", "GET", true),
             // A constant is read through, and what is read through is not a literal.
-            row("web.src.routes.declaredBelow", "/v1/items/:id", "PATCH", false),
+            row("web.src.routes.declaredBelow", "/mounted/v1/items/:id", "PATCH", false),
             row("web.src.routes.register.local", "/local", "HEAD", true),
-            row("web.src.routes.register", "/shadowed", "OPTIONS", true),
+            row("web.src.routes.register.OPTIONS_shadowed", "/shadowed", "OPTIONS", true),
         ]
     );
     let references = facts_of(&p, fact::REFERENCE);
@@ -1162,8 +1195,7 @@ export function register(server) {
     assert!(references.contains(&row("web.src.routes.register", "local", "", true)));
     // `orders` and `app` are variables, not symbols.
     assert!(!references.iter().any(|r| r.1 == "orders" || r.1 == "app"));
-    // The inline handler's calls are the module's.
-    assert!(calls(&p).contains(&call(m, "", "load")));
+    assert!(calls(&p).contains(&call("web.src.routes.DELETE_inline", "", "load")));
     assert_eq!(facts_of(&p, fact::API_CALL), vec![]);
 
     let early = p.facts.iter().find(|f| f.key == "/early").unwrap();
@@ -1204,7 +1236,7 @@ module.exports = router;
         vec![
             row("api.routes.orders.getOrder", "/orders/:id", "GET", true),
             row("api.routes.orders", "/orders", "GET", true),
-            row("api.routes.orders", "/orders", "POST", true),
+            row("api.routes.orders.POST_orders", "/orders", "POST", true),
         ]
     );
     assert_eq!(
@@ -1276,7 +1308,8 @@ class NotAController { @Get("ignored") ignored() {} }
             ),
             row(&format!("{c}.OrdersController.remove"), "/orders/:id", "DELETE", true),
             row(&format!("{c}.OrdersController.any"), "/orders/*", "ANY", true),
-            row(&format!("{c}.AdminController.users"), "/admin/users", "GET", true),
+            // An application can take the version from somewhere else than the path.
+            row(&format!("{c}.AdminController.users"), "/v1//admin/users", "GET", false),
             row(&format!("{c}.RootController.index"), "/", "GET", true),
             row(&format!("{c}.RootController.health"), "/health", "GET", true),
             row(&format!("{c}.DynamicController.x"), "/${BASE}/x", "GET", false),
@@ -1286,12 +1319,77 @@ class NotAController { @Get("ignored") ignored() {} }
     let one = symbol(&p, &format!("{c}.OrdersController.one"));
     assert_eq!((one.start_line, one.end_line), (8, 10));
     assert_eq!(one.signature, "one(@Param(\"id\") id: string)");
-    // The class calls the decorators of its methods; the module calls the class's.
-    assert!(calls(&p).contains(&call(&format!("{c}.OrdersController"), "", "Get")));
+    // The module calls the decorator of the class.
     assert!(calls(&p).contains(&call(c, "", "Controller")));
     assert!(calls(&p).contains(&call(&format!("{c}.OrdersController.one"), "", "Param")));
     // What a decorator is given is about the method it decorates.
     assert!(facts_of(&p, fact::REFERENCE).contains(&row(&format!("{c}.OrdersController.one"), "AuthGuard", "", true)));
+}
+
+#[test]
+fn a_decorator_of_a_library_that_makes_a_route_is_no_call() {
+    let src = r#"
+import { Controller, Get, Post } from "@nestjs/common";
+import { Put } from "./decorators";
+import { limit, guard } from "./limit";
+
+@Controller("orders")
+export class OrdersController {
+  @Get()
+  list() {}
+  @Post(limit("x", guard))
+  add() {}
+  @Put()
+  replace() {}
+}
+
+class Other { @Get() list() {} }
+"#;
+    let p = parse("api/src/orders.controller.ts", src);
+    let c = "api.src.orders.controller";
+    let mut found = calls(&p);
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            call(c, "", "Controller"),
+            call(&format!("{c}.OrdersController"), "", "Put"),
+            call(&format!("{c}.OrdersController"), "", "limit"),
+            call(&format!("{c}.Other"), "", "Get"),
+        ]
+    );
+    let add = format!("{c}.OrdersController.add");
+    assert_eq!(facts_of(&p, fact::REFERENCE), [row(&add, "guard", "", true)]);
+}
+
+/// The grammar reads `await api.get<Order>("/orders")` as a call of `await api.get`.
+#[test]
+fn a_request_or_a_query_with_the_type_of_its_answer_is_read_as_one_without_it() {
+    let typed = r#"
+import axios from "axios";
+const api = axios.create({ baseURL: "/api" });
+
+export async function load(channel, pool, prisma) {
+  const { data } = await api.get<Order>("/orders");
+  await axios.post<Order>("/api/orders", data);
+  await fetch<Order>("/api/plain");
+  await pool.query<Order>("SELECT id FROM orders");
+  await channel.sendToQueue<Order>("paid", data);
+}
+"#;
+    let said = |src: &str| {
+        let p = parse("web/src/client.ts", src);
+        let load = symbol(&p, "web.src.client.load").id.clone();
+        let facts = p.facts.into_iter().filter(|f| f.symbol_id == load);
+        let kinds = [fact::API_CALL, fact::DB_READ, fact::QUEUE_PUBLISH];
+        let of_calls = facts.filter(|f| kinds.contains(&f.kind.as_str()));
+        let mut rows: Vec<_> = of_calls.map(|f| (f.line, f.kind, f.key, f.detail, f.literal)).collect();
+        rows.sort();
+        rows
+    };
+    let with_types = said(typed);
+    assert_eq!(with_types.len(), 5, "{with_types:?}");
+    assert_eq!(with_types, said(&typed.replace("<Order>", "")));
 }
 
 #[test]
@@ -1488,20 +1586,20 @@ async function work(prisma) {
     assert_eq!(
         facts_of(&p, fact::DB_READ),
         vec![
-            // The table name is derived from the property, so it is not a literal.
-            row("svc.orders.OrderRepo.all", "order", "", false),
+            // Only its name says that this is a client of Prisma.
+            row("svc.orders.OrderRepo.all", "order", fact::BY_CLIENT, false),
             row("svc.orders.OrderRepo.total", "Orders", "", true),
-            row("svc.orders.work", "user", "", false),
-            row("svc.orders.work", "user", "", false),
+            row("svc.orders.work", "user", fact::BY_CLIENT, false),
+            row("svc.orders.work", "user", fact::BY_CLIENT, false),
             row("svc.orders.work", "payments", "", true),
         ]
     );
     assert_eq!(
         facts_of(&p, fact::DB_WRITE),
         vec![
-            row("svc.orders.OrderRepo.add", "order", "", false),
-            row("svc.orders.work", "orderItem", "", false),
-            row("svc.orders.work", "invoice", "", false),
+            row("svc.orders.OrderRepo.add", "order", fact::BY_CLIENT, false),
+            row("svc.orders.work", "orderItem", fact::BY_CLIENT, false),
+            row("svc.orders.work", "invoice", fact::BY_CLIENT, false),
         ]
     );
 }
@@ -1755,6 +1853,50 @@ function onOrderCreated(message) {}
     assert!(references.contains(&row("svc.bus.subscribe", "importedHandler", "", true)));
     assert!(references.contains(&row("svc.bus.subscribe", "onOrderCreated", "", true)));
     assert!(calls(&p).contains(&call("svc.bus.subscribe", "", "handle")));
+}
+
+#[test]
+fn a_queue_can_be_given_to_other_files() {
+    let queues = parse(
+        "svc/queues.ts",
+        r#"
+import { Queue } from "bullmq";
+export const mailQueue = new Queue("mail", { connection });
+const reports = new Queue(`${stage}-reports`);
+export { reports as reportQueue };
+const own = new Queue("own");
+export const seen = new Set();
+export function local() { const seen = new Queue("local"); return seen.name; }
+"#,
+    );
+    assert_eq!(
+        facts_of(&queues, fact::QUEUE_OBJECT),
+        vec![
+            row("svc.queues", "mailQueue", "mail", true),
+            row("svc.queues", "reports,reportQueue", "${stage}-reports", false),
+        ]
+    );
+    let orders = parse(
+        "svc/orders.ts",
+        r#"
+import { mailQueue, seen } from "./queues";
+import * as queues from "./queues";
+export async function place(id: string) {
+  await mailQueue.add("receipt", { id });
+  await queues.reportQueue.addBulk([]);
+  seen.add(id);
+  other.add(id);
+}
+export function through(mailQueue: Queue) { mailQueue.add("other", {}); }
+"#,
+    );
+    let sent = orders.facts.iter().filter(|f| f.kind == fact::QUEUE_PUBLISH);
+    let sent: Vec<(&str, &str, i64)> = sent.map(|f| (f.key.as_str(), f.target.as_str(), f.line)).collect();
+    // Which of them is a queue the other file says.
+    assert_eq!(
+        sent,
+        [("", "mailQueue", 5), ("", "queues.reportQueue", 6), ("", "seen", 7)]
+    );
 }
 
 #[test]
@@ -2022,7 +2164,8 @@ class Display {
     assert_eq!(
         facts_of(&p, fact::REFERENCE),
         vec![
-            row("svc.display.Display", "Formatter", "", true),
+            // What a wrapper gives is a method too.
+            row("svc.display.Display.#handler", "Formatter", "", true),
             // A getter is read, not passed on: only the method is a reference.
             row("svc.display.Display.show", "this.write", "", true),
         ]

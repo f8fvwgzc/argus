@@ -47,53 +47,42 @@ fn a_named_symbol_is_the_seed_and_the_pack_follows_it_across_services() {
         pack.seeds
     );
     let text = &pack.text;
-    assert!(
-        text.starts_with("# Context for: create_order must validate the payload\n"),
-        "{text}"
+    let last = text.trim_end().lines().last().unwrap();
+    let expected = format!(
+        "# Context for: create_order must validate the payload
+
+## In short
+- Changing `create_order` affects at least 1 symbol(s) in 1 file, in 2 steps; matched by path only.
+- Covered by at least 1 test(s) in 1 file.
+Edges without a mark were resolved from the source and need no re-checking; only those marked inferred or unresolved do.
+
+## Start here
+orders_api/routes.py:10-15  function create_order
+```
+@router.post(\"\")
+def create_order(payload: dict):
+    \"\"\"Create an order and announce it.\"\"\"
+    order_id = insert_order(payload[\"customer_id\"], payload[\"total\"])
+    publish_order_created(order_id)
+    return {{\"id\": order_id}}
+```
+
+## Used by (affected if the starting points change)
+hop 2 web_gateway/src/ordersClient.ts [inferred 0.60]: createOrder 12-15
+
+## Tests to run
+orders_api/tests/test_routes.py: test_create_order 5-7
+
+## Uses (what the starting points call or depend on)
+orders_api/events.py:7-17  def publish_order_created(order_id)  -- Tell the other services that an order exists.
+orders_api/repo.py:13-20  def insert_order(customer_id, total)  -- Store a new order and return its id.
+
+## APIs, tables and queues
+affects endpoint POST /orders
+{last}
+"
     );
-    // The seed's source as the file has it; its one-line doc is not repeated
-    // over it. A neighbour keeps its one line with the doc.
-    assert!(
-        text.contains(
-            "## Start here\norders_api/routes.py:10-15  function orders_api.routes.create_order  def create_order(payload: dict)\n```\n@router.post(\"\")\ndef create_order(payload: dict):\n    \"\"\"Create an order and announce it.\"\"\"\n"
-        ),
-        "{text}"
-    );
-    assert!(!text.contains("-- Create an order and announce it."), "{text}");
-    assert!(
-        text.contains("def insert_order(customer_id, total)  -- Store a new order and return its id.\n"),
-        "{text}"
-    );
-    // The conclusions come first, worked out by the graph.
-    assert!(
-        text.contains(
-            "## In short\n- The change starts at orders_api.routes.create_order (orders_api/routes.py:10).\n"
-        ),
-        "{text}"
-    );
-    assert!(
-        text.contains(
-            "- Changing it affects 1 symbol(s); nearest, 2 steps away: web_gateway.src.ordersClient.createOrder.\n"
-        ),
-        "{text}"
-    );
-    assert!(text.contains("- Covered by 1 test(s): orders_api.tests.test_routes.test_create_order.\n- It reaches endpoint POST /orders.\n"), "{text}");
-    assert!(
-        text.contains("Edges without a mark were resolved from the source and need no re-checking"),
-        "{text}"
-    );
-    assert!(text.contains("orders_api.repo.insert_order"), "what it calls\n{text}");
-    assert!(
-        text.contains("## Tests to run") && text.contains("orders_api.tests.test_routes.test_create_order"),
-        "{text}"
-    );
-    // The handler is reached from another service through the endpoint it exposes,
-    // and that link is a name match: the pack says so.
-    assert!(text.contains("web_gateway.src.ordersClient.createOrder"), "{text}");
-    assert!(
-        text.contains("CALLS_API inferred 0.60  at web_gateway/src/ordersClient.ts:13"),
-        "{text}"
-    );
+    assert_eq!(*text, expected);
     assert!(
         pack.services.contains(&"orders_api".to_string()) && pack.services.contains(&"web_gateway".to_string()),
         "{:?}",
@@ -115,6 +104,34 @@ fn a_named_symbol_is_the_seed_and_the_pack_follows_it_across_services() {
 }
 
 #[test]
+fn the_way_between_two_names_crosses_the_services_and_marks_what_is_a_guess() {
+    let (_dir, store) = indexed();
+    let pack = |task: &str| evidence_pack(&store, task, &PackOptions::default()).unwrap().text;
+    let text = pack("how does createOrder reach insert_order");
+    let way = "do.
+
+## From createOrder to insert_order
+sends a request to endpoint POST /orders at web_gateway/src/ordersClient.ts:13 [inferred 0.60]
+is handled by create_order at orders_api/routes.py:10
+calls insert_order at orders_api/routes.py:13
+
+## Start here
+";
+    assert!(text.contains(way), "{text}");
+    let text = pack("sendEmail is late after create_order");
+    let way = "
+## From create_order to sendEmail
+calls publish_order_created at orders_api/routes.py:14
+publishes to queue order.created at orders_api/events.py:12
+is consumed by handleOrderCreated at notifier/src/consumer.ts:28
+calls sendEmail at notifier/src/consumer.ts:21
+
+## Start here
+";
+    assert!(text.contains(way), "{text}");
+}
+
+#[test]
 fn a_small_budget_keeps_the_seed_and_says_what_was_left_out() {
     let (_dir, store) = indexed();
     let opts = PackOptions {
@@ -124,7 +141,7 @@ fn a_small_budget_keeps_the_seed_and_says_what_was_left_out() {
     let pack = evidence_pack(&store, "handleOrderCreated should retry the email", &opts).unwrap();
     assert!(pack.tokens <= 260, "{} tokens\n{}", pack.tokens, pack.text);
     assert!(
-        pack.text.contains("notifier.src.consumer.handleOrderCreated"),
+        pack.text.contains("async function handleOrderCreated(message"),
         "{}",
         pack.text
     );
@@ -192,9 +209,8 @@ fn a_measured_section_stands_before_the_code_and_costs_the_rest_its_room() {
     let section = format!("{section}\nSource of 1:\n```\n{}\n```", lines.join("\n"));
     let with = pack(1500, Some(section));
     assert_eq!(with.text.matches(source).count(), 1, "{}", with.text);
-    assert!(with
-        .text
-        .contains("\n## Start here\norders_api/routes.py:10-15  function"));
+    let start = "\n## Start here\norders_api/routes.py:10-15  function create_order  (in the source above)\n";
+    assert!(with.text.contains(start), "{}", with.text);
 }
 
 #[test]
@@ -209,17 +225,16 @@ fn unverified_edges_are_listed_for_the_reader_to_check() {
     let text = &pack.text;
     assert!(text.contains("## Check before relying on these"), "{text}");
     assert!(
-        text.contains("-> customers  READS_FROM inferred 0.50  at notifier/src/consumer.ts:18"),
+        text.contains("uses table customers [inferred 0.50] at notifier/src/consumer.ts:18\n"),
         "{text}"
     );
     assert!(
-        text.contains("-> render  CALLS unresolved (several candidates)  at notifier/src/consumer.ts:20"),
+        text.contains(
+            "handleOrderCreated -> render  CALLS unresolved (several candidates)  at notifier/src/consumer.ts:20\n"
+        ),
         "{text}"
     );
-    assert!(
-        text.contains("uses table customers") && text.contains("uses queue order.created"),
-        "{text}"
-    );
+    assert!(text.contains("uses queue order.created\n"), "{text}");
     assert_eq!((pack.unresolved_edges, pack.inferred_edges >= 1), (1, true));
 }
 
@@ -420,6 +435,71 @@ fn the_architecture_summary_names_what_connects_the_services() {
 }
 
 #[test]
+fn the_overview_counts_the_guesses_by_the_kind_of_edge() {
+    let (_dir, store) = indexed();
+    let text = overview(&store, &[]).unwrap();
+    let unsure = text.split("\n## Where the graph is unsure\n").nth(1).unwrap();
+    assert_eq!(
+        unsure.split("commit ").next().unwrap(),
+        "Inferred: 2 EXPOSES_API, 2 CALLS_API, 2 READS_FROM, 1 DEPENDS_ON.\n\
+         Unresolved: 1 CALLS.\n\
+         Inferred edges are guesses: by a name, by the path of a request or through a base type. Unresolved edges \
+         have several candidates and no target.\n"
+    );
+}
+
+/// Who writes a table is no thing that the table uses, and a table that a function writes is
+/// no user of the function.
+#[test]
+fn a_table_and_a_queue_are_told_with_who_reads_and_who_writes_them() {
+    let (_dir, store) = indexed();
+    let text_of = |target: &str| {
+        let found = resolve_targets(&store, target).unwrap();
+        let deps = dependencies(&store, &found[0].id).unwrap().unwrap();
+        render_deps(&deps, "c0ffee1", 2000)
+    };
+    for (target, wanted) in [
+        (
+            "table orders",
+            "## Read by (1)\n\
+             READS_FROM orders_api/repo.py: find_order 23-27 at 26\n\
+             ## Written by (1)\n\
+             WRITES_TO orders_api/repo.py: insert_order 13-20 at 17\n\
+             commit c0ffee1\n",
+        ),
+        (
+            "order.created",
+            "## Taken by (1)\n\
+             CONSUMES notifier/src/consumer.ts: handleOrderCreated 16-23 at 28\n\
+             ## Sent by (1)\n\
+             PUBLISHES orders_api/events.py: publish_order_created 7-17 at 12\n\
+             commit c0ffee1\n",
+        ),
+        (
+            "insert_order",
+            "## Used by (1)\n\
+             CALLS orders_api/routes.py: create_order 10-15 at 13\n\
+             ## Uses (2), at lines of orders_api/repo.py\n\
+             CALLS orders_api/repo.py: connect 9-10 at 15\n\
+             WRITES_TO: table orders at 17\n\
+             commit c0ffee1\n",
+        ),
+        (
+            "publish_order_created",
+            "## Used by (1)\n\
+             CALLS orders_api/routes.py: create_order 10-15 at 14\n\
+             ## Uses (1), at lines of orders_api/events.py\n\
+             PUBLISHES: queue order.created at 12\n\
+             commit c0ffee1\n",
+        ),
+    ] {
+        let text = text_of(target);
+        let (_, lists) = text.split_once('\n').unwrap();
+        assert_eq!(lists, wanted, "{target}");
+    }
+}
+
+#[test]
 fn changing_a_table_affects_the_code_that_writes_it_too() {
     let (_dir, store) = indexed();
     let orders = resolve_targets(&store, "orders").unwrap();
@@ -580,8 +660,9 @@ fn an_answer_writes_a_path_once_and_marks_every_line() {
     assert_eq!(
         text,
         "# Impact of changing orders_api/repo.py: insert_order\n\
-         4 symbol(s) affected in 3 file(s), 2 service(s); 1 test(s).\n\
-         Not verified: 0 unresolved edge(s) near the targets, 1 affected symbol(s) reached only by a name match.\n\
+         at least 4 symbol(s) affected in 3 file(s), 2 service(s); at least 1 test(s).\n\
+         More lies behind the last step.\n\
+         Not verified: 0 unresolved edge(s) near the targets, 1 affected symbol(s) reached only by a guess.\n\
          ## Affected code (4)\n\
          hop 1 orders_api/routes.py: create_order 10-15 at 13\n\
          hop 2 orders_api/repo.py: find_order 23-27\n\
@@ -610,15 +691,15 @@ fn an_answer_writes_a_path_once_and_marks_every_line() {
     assert_eq!(
         render_deps(&deps, "c0ffee1", 2000),
         "# Dependencies of notifier/src/consumer.ts:16-23  function handleOrderCreated  async function handleOrderCreated(message, audit = auditLog, tpl = templates)  -- Email the customer of a new order.\n\
+         ## Used by (2)\n\
+         REFERENCES notifier/src/consumer.ts: start 26-29 at 28\n\
+         TESTED_BY notifier/src/consumer.test.ts: handleOrderCreated.records_the_delivery_of_the_email 6-14 at 11\n\
          ## Uses (5), at lines of notifier/src/consumer.ts\n\
          CALLS notifier/src/audit.ts: AuditLog.recordDelivery 14-16 at 22\n\
          CALLS notifier/src/mailer.ts: sendEmail 26-28 at 21\n\
          CONSUMES: queue order.created at 28\n\
          READS_FROM [inferred 0.50]: table customers at 18\n\
          CALLS [unresolved 0.00]: render at 20\n\
-         ## Used by (2)\n\
-         REFERENCES notifier/src/consumer.ts: start 26-29 at 28\n\
-         TESTED_BY notifier/src/consumer.test.ts: handleOrderCreated.records_the_delivery_of_the_email 6-14 at 11\n\
          commit c0ffee1\n"
     );
     let flow = trace(

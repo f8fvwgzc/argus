@@ -33,7 +33,7 @@ macro_rules! block_head {
 
 This repository is indexed by a local code graph, served by the `local_graph` MCP tools.
 
-- Before the first grep, directory listing or file read for a code question, call `search_code_context` with the task or question. Put this rule in every sub-agent prompt that explores code.
+- Before the first grep, directory listing or file read for a code question, and before you add a component, a table, a type or a helper, call `search_code_context` with the task or question. Put this rule in every sub-agent prompt that explores code.
 - Before editing a symbol or file, call `analyze_change_impact`: it lists the affected code and the tests to run.
 - Use `trace_execution_flow`, `find_dependencies` and `get_architecture_context` for how code connects, and `get_relevant_source` for exact lines.
 - Read raw files only for line ranges these tools located.
@@ -196,8 +196,8 @@ mod tests {
     #[test]
     fn token_counts_are_pinned() {
         // Every request pays for these: a change in their size is a decision.
-        assert_eq!(count(AGENTS_BLOCK), 245, "AGENTS_BLOCK");
-        assert_eq!(count(AGENTS_BLOCK_BATCH), 291, "AGENTS_BLOCK_BATCH");
+        assert_eq!(count(AGENTS_BLOCK), 261, "AGENTS_BLOCK");
+        assert_eq!(count(AGENTS_BLOCK_BATCH), 307, "AGENTS_BLOCK_BATCH");
         assert_eq!(count(TERSE_SECTION), 107, "TERSE_SECTION");
         assert_eq!(count(TERSE_SKILL), 302, "TERSE_SKILL");
         assert!(count(TERSE_SECTION) <= TERSE_SECTION_MAX_TOKENS);

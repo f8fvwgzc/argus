@@ -1,8 +1,8 @@
 //! Embeddings of symbols and facts, and the search over them.
 //!
 //! The store keeps the vectors and compares them; it does not make them. An
-//! embedding sits on the row it describes, so a re-indexed symbol (a new row)
-//! has none and is offered for embedding again.
+//! embedding sits on the row it describes. A symbol whose text to embed changed
+//! loses it and is offered for embedding again.
 //!
 //! The search is a full scan with `array_cosine_similarity`, computed inside
 //! the database. That function needs both sides to have one fixed length, so
@@ -13,6 +13,10 @@ use crate::values::{col_f, col_s, floats, rows, st, Prepared};
 use anyhow::{bail, Context, Result};
 use argus_core::VectorTable;
 use lbug::{Connection, Value};
+
+/// The columns that the text of a symbol is made of ([`missing`]): when one of them
+/// changes, its embedding is that of another text.
+pub(crate) const EMBEDDED_COLS: [&str; 3] = ["qualified_name", "signature", "doc"];
 
 fn table_name(table: VectorTable) -> &'static str {
     match table {

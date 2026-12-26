@@ -36,13 +36,14 @@ without risking quality.
   FTS index covers `name`, `qualified_name`, `signature`, `doc` and `search_text`.
   Query text is split the same way before it is sent to the index.
 - **Rank stored in the graph.** `Symbol.rank DOUBLE` holds a global PageRank computed in
-  Rust after each resolve (the `algo` extension does not load on macOS arm64, so the
-  algorithm is ours). It is the prior for ranking and the order of the repo map.
+  Rust after each resolve that changed a link (the `algo` extension does not load on
+  macOS arm64, so the algorithm is ours). It is the prior for ranking and the order of the
+  repo map.
 - **Traversal in the database.** `reach` (bounded variable-length match with a hop
   count) and `shortest_path` (Cypher shortest path) run inside LadybugDB; mixed-direction
   impact uses one-hop `edges` calls.
-- **Bulk load.** The first index of a repository goes through `COPY FROM`; incremental
-  updates use prepared statements in one transaction.
+- **Bulk load.** Where 2,000 or more edges of a type differ, and more than one in eight, they go
+  through `COPY FROM`; everything else through prepared statements, 200 files in a transaction.
 - **One process owns the file.** CLI commands open, work and close; the MCP server keeps
   the database open and does its own re-indexing.
 - **Vector index.** The `vector` extension loads on this platform, but embeddings need a
@@ -73,17 +74,21 @@ fn symbol_graph(&self) -> Result<Vec<(String, String, f64)>>;
 
 ```
 task text
-  -> seeds: exact names quoted or written in the task, BM25 over search_text, prefix matches
+  -> seeds: names the task writes as code (back ticks, `a_b`, `aB`, `A.b`, `a()`, a capital inside
+             a sentence), then BM25 over search_text; a plain word is only searched for. Of many
+             things of a name those that other words fit, or else the two used most when no file
+             and nothing else is named. What people write comes before what is generated or copied,
+             never a fixture (`roles.rs`); a test that the search finds leads to the code it calls
   -> expand: callees (what the seed needs), callers and tests (what the change affects),
              endpoints, tables and queues, bounded by depth and node cap
   -> rank:   personalized PageRank on the expanded subgraph, restarted at the seeds,
              edge weight = confidence; mixed with BM25 score and the stored global rank
-  -> tier:   1 = seeds: signature, doc, body
-             2 = strong neighbours: signature, doc, line range
-             3 = the rest: one line each (path:line name)
+  -> tier:   1 = seeds: the whole source, or a part that says which lines are missing
+             2 = what they use, the types of their signatures first: signature, doc, lines
+             3 = users and tests: name and lines, one line per file
   -> budget: tiktoken count, default 6,000, filled in rank order, never exceeded
-  -> pack:   compact text grouped by file, merged line ranges, edges listed once with
-             provenance; inferred and unresolved edges are marked so the model checks them
+  -> pack:   compact text grouped by file, each thing said once; inferred and unresolved
+             edges are marked so the model checks them
 ```
 
 - The pack is plain text, not JSON, with a stable order (rank, then path, then line).
@@ -144,7 +149,7 @@ Modelled on hindsight and graphiti (see `docs/PRIOR_ART.md`), without an LLM in 
 - **Pages**: markdown views. Memory pages are seeded by tag (`component`, `concept`,
   `convention`, `decision`, `feature-work`) and rebuilt, deterministically, only when a
   newer in-scope fact exists (`last_memory_seen_at` watermark). Graph pages
-  (`graph-overview`, one per community) are rebuilt after each index run. Pages are
+  (`graph-overview`, `graph-architecture`) are rebuilt after each index run. Pages are
   exported to `.argus/pages/<slug>.md` with YAML front matter and searched by keyword;
   a search returns 280-character snippets, never a list of titles.
 - **Vectors** are optional. The store keeps embeddings and answers cosine search; an

@@ -11,6 +11,24 @@ use lbug::Connection;
 
 const CALL_COLS: &str = "c.id, c.caller_id, c.file_path, c.name, c.receiver, c.line";
 
+const IMPORT_COLS: &str = "i.id, i.file_path, i.module, i.name, i.alias";
+
+fn import_site(r: &Row) -> ImportSite {
+    ImportSite {
+        id: col_s(r, 0),
+        file_path: col_s(r, 1),
+        module: col_s(r, 2),
+        name: col_s(r, 3),
+        alias: col_s(r, 4),
+    }
+}
+
+fn sort_imports(sites: &mut [ImportSite]) {
+    sites.sort_by(|a, b| {
+        (&a.file_path, &a.module, &a.name, &a.alias, &a.id).cmp(&(&b.file_path, &b.module, &b.name, &b.alias, &b.id))
+    });
+}
+
 fn call_site(r: &Row) -> CallSite {
     CallSite {
         id: col_s(r, 0),
@@ -57,22 +75,25 @@ pub(crate) fn imports_of(conn: &Connection, paths: &[String]) -> Result<Vec<Impo
     if paths.is_empty() {
         return Ok(out);
     }
-    let mut stmt = Prepared::new(
-        conn,
-        "MATCH (i:ImportSite) WHERE i.file_path IN $paths RETURN i.id, i.file_path, i.module, i.name, i.alias;",
-    )?;
+    let q = format!("MATCH (i:ImportSite) WHERE i.file_path IN $paths RETURN {IMPORT_COLS};");
+    let mut stmt = Prepared::new(conn, &q)?;
     for chunk in paths.chunks(ID_CHUNK) {
-        out.extend(stmt.rows(vec![("paths", strings(chunk))])?.iter().map(|r| ImportSite {
-            id: col_s(r, 0),
-            file_path: col_s(r, 1),
-            module: col_s(r, 2),
-            name: col_s(r, 3),
-            alias: col_s(r, 4),
-        }));
+        out.extend(stmt.rows(vec![("paths", strings(chunk))])?.iter().map(import_site));
     }
-    out.sort_by(|a, b| {
-        (&a.file_path, &a.module, &a.name, &a.alias, &a.id).cmp(&(&b.file_path, &b.module, &b.name, &b.alias, &b.id))
-    });
+    sort_imports(&mut out);
+    Ok(out)
+}
+
+/// The imports whose name in the file is not the one that the thing has. In Rust the name can
+/// have `pub` or a module in front.
+pub(crate) fn renamed_imports(conn: &Connection) -> Result<Vec<ImportSite>> {
+    let q = format!(
+        "MATCH (i:ImportSite) WHERE i.name <> '' AND i.name <> '*' AND i.alias <> '' AND i.alias <> i.name \
+         AND NOT i.alias ENDS WITH concat(' ', i.name) AND NOT i.alias ENDS WITH concat('::', i.name) \
+         RETURN {IMPORT_COLS};"
+    );
+    let mut out: Vec<ImportSite> = rows(conn, &q, vec![])?.iter().map(import_site).collect();
+    sort_imports(&mut out);
     Ok(out)
 }
 

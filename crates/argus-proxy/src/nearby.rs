@@ -5,6 +5,7 @@ use anyhow::Result;
 use argus_agent::{ChangedFile, Existing, Nearby};
 use argus_mcp::{Nearest, Reader};
 use argus_retrieve::same::{Candidate, NewFile, TableCandidate};
+use argus_retrieve::withhold;
 use std::path::Path;
 
 pub(crate) const BEING_READ: &str =
@@ -40,9 +41,10 @@ fn told(root: &Path, found: Nearest) -> Vec<Nearby> {
     functions.chain(tables).filter(|n| !n.near.is_empty()).collect()
 }
 
-/// Lines `from` to `to` of a file, as they are now.
+/// Lines `from` to `to` of a file, as they are now, without the values that are not shown.
 fn lines(root: &Path, file: &str, from: i64, to: i64) -> Option<String> {
     let text = std::fs::read_to_string(root.join(file)).ok()?;
+    let text = withhold(file, &text);
     let (from, to) = (usize::try_from(from).ok()?.max(1), usize::try_from(to).ok()?);
     let lines: Vec<&str> = text
         .lines()

@@ -31,13 +31,15 @@ fn resolved(e: &&EdgeRec) -> bool {
 }
 
 /// A symbol that calls or mentions an ORM model class touches the model's table.
-/// Whether it reads or writes is not known, so it is stored as an inferred read.
+/// Whether it reads or writes is not known, so it is stored as an inferred read. One
+/// that only writes the class as a type (`def price(order: Order)`) is given the rows
+/// by somebody else.
 fn model_reads(tables: &Tables, models: &ModelClasses, out: &mut Output) {
     let uses: Vec<EdgeRec> = out
         .edges()
         .filter(resolved)
         .filter(|e| matches!(e.edge_type, EdgeType::Calls | EdgeType::References))
-        .filter(|e| models.by_symbol.contains_key(e.to.as_str()))
+        .filter(|e| models.by_symbol.contains_key(e.to.as_str()) && !out.is_only_as_type(e))
         .cloned()
         .collect();
     for e in &uses {
@@ -71,7 +73,7 @@ fn tested_by(ix: &Index, out: &Output) -> Vec<EdgeRec> {
 ///
 /// Every underlying edge proposes a dependency; the strongest proposal for a pair
 /// of services is the one kept. An endpoint that only a test of B exposes is none
-/// that the program of A calls.
+/// that the program of A calls, and a table that only a test writes none that it reads.
 fn depends_on(ix: &Index, tables: &Tables, out: &Output) -> Vec<EdgeRec> {
     let symbol_service = |id: &str| ix.sym(id).map(|s| s.service.as_str()).unwrap_or("");
     let file_service = |id: &str| ix.file_by_id(id).map(|f| f.service.as_str()).unwrap_or("");
@@ -99,7 +101,7 @@ fn depends_on(ix: &Index, tables: &Tables, out: &Output) -> Vec<EdgeRec> {
         // weaker one of the same service could only propose a weaker dependency.
         let mut providers: HashMap<&str, BTreeMap<(&str, bool), &EdgeRec>> = HashMap::new();
         for p in out.edges_of(provides).filter(resolved) {
-            let is_stand_in = uses == EdgeType::CallsApi && is_of_test(p);
+            let is_stand_in = is_of_test(p);
             let surest = providers
                 .entry(&p.to)
                 .or_default()

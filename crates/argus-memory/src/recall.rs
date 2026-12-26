@@ -69,6 +69,8 @@ pub struct Recall {
     pub tokens: usize,
     /// Facts that matched but did not fit.
     pub omitted: usize,
+    /// The budget with which they would have fit as well.
+    pub needed: usize,
     /// Facts only the recency arm returned; withheld unless `admit_recent_only`.
     /// Filled in both modes, so the two behaviours can be compared from one call.
     pub recency_only: usize,
@@ -308,12 +310,14 @@ pub fn recall(
             budget.force(cost);
         } else if !budget.take(cost) {
             out.omitted += 1;
+            out.needed += cost;
             continue;
         }
         out.text.push_str(&line);
         out.text.push('\n');
         out.items.push(item);
     }
+    out.needed += budget.used;
     out.tokens = count(&out.text);
     Ok(out)
 }

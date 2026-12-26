@@ -31,7 +31,7 @@ argus-filter    local checks and output reduction              (standalone)
 argus-retrieve  index pipeline, traversal, evidence packs      -> core, index, resolve, store
 argus-router    reasoning router v0 and v1                     -> core, store, retrieve
 argus-session   prompt builder and session runner              -> core, store, retrieve, router, usage, filter
-argus-mcp       rmcp stdio server, six tools, watcher          -> core, store, retrieve
+argus-mcp       MCP server, ten tools                          -> core, store, retrieve, memory
 argus-bench     benchmark runner, argus ab, AGENTS.md texts       -> core, store, retrieve, router, session, usage
 argus-memory    long-term memory: retain, recall, pages, episodes -> core, store, retrieve, index
 argus-projects  Codex sessions, worktrees, traces, git steps   -> core, usage
@@ -48,11 +48,29 @@ argus-cli       the `argus` binary                               -> everything
 
 ```
 scan(root) -> hash -> parse_file -> store.insert_parsed          (per changed file)
-store.load_resolve_input -> argus_resolve::resolve -> store.replace_edges   (once per run)
+store.load_resolve_input, store.each_call -> argus_resolve::resolve_with -> store.replace_edges   (once per run)
+compute_metrics -> store.set_metrics                             (when a link is another one than before)
+overview, architecture -> store.put_page                         (once per run)
 ```
 
 Resolution is always repository-wide and always rebuilt from the staged call, import, fact
-and schema sites, so an incremental run and a full run give the same graph.
+and schema sites, so an incremental run and a full run give the same graph. The calls are read one
+by one and never held together: a large repository has a million of them, and each is needed once.
+Files are read and calls resolved on all cores but two, and the graph is the same on any number.
+A run that has something to write asks first how much is free on the disk of the graph, and ends with
+a sentence when that is less than it can need (`room_for`, by the number and size of the changed
+files): LadybugDB ends the whole program when a write finds no room. The opening of a graph whose log
+was left behind writes too, and asks too. So does every single write (`LadybugStore::write`): after a
+commit whose log found no room the next one waits for ever.
+A file is read again when its content, its service (the project folder can get another name) or the
+rules of this Argus are others than those it was stored with.
+
+Only what differs is written, because a run follows every edited file and most edits change no link.
+A symbol, a call, a node, an edge or a page that is stored as it should be keeps its row, and an
+edge says in `commit` and `created_at` which run wrote it as it is. The rows of a table are in the
+order of the edits that made them, so a query whose order shows has an order of its own.
+`crates/argus-retrieve/tests/incremental.rs` compares every column after a chain of edits with a
+graph made from nothing.
 
 ## argus-index
 
@@ -61,20 +79,60 @@ pub struct ScannedFile { pub rel_path: String, pub abs_path: PathBuf, pub servic
 pub fn lang_of(path: &str) -> Option<&'static str>;          // by extension
 pub fn scan(root: &Path, service_depth: usize) -> Result<Vec<ScannedFile>>;
 pub fn hash_file(path: &Path) -> Result<(Vec<u8>, String)>;
+pub fn free_cores() -> usize;                                // all but two
+pub fn hash_many(files: &[ScannedFile], threads: usize) -> Vec<Result<String>>;                         // rayon
 pub fn parse_file(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Result<Option<ParsedFile>>; // None: unsupported
 pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Result<ParsedFile>;
 pub fn parse_typescript(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Result<ParsedFile>;   // .ts .tsx .js .jsx .mjs .cjs
-pub fn parse_many(files: &[ScannedFile]) -> Vec<(String, Result<ParsedFile>)>;   // rayon; reads, hashes and parses
+pub fn parse_many(files: &[ScannedFile]) -> Vec<(String, Result<ParsedFile>)>;   // rayon, on free_cores(), each with 8 MB of stack; reads, hashes and parses
 pub mod git {
     pub fn head_commit(root: &Path) -> Option<String>;                 // None outside a git repository
-    pub fn changed_files(root: &Path) -> Result<Vec<String>>;          // modified, added, deleted and untracked paths, relative to root
+    pub fn changed_files(root: &Path) -> Result<Vec<String>>;          // modified, added, deleted and untracked paths, relative to root, also of submodules
+    pub fn look(root: &Path) -> Result<State>;                         // the same with HEAD of the repository and of each submodule
 }
 pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table, is_write) for SELECT/INSERT/UPDATE/DELETE/JOIN
+pub fn withhold<'a>(path: &str, text: &'a str) -> Cow<'a, str>;        // the text of a file without what is not shown
+pub mod role { pub fn of(path: &str, src: &[u8]) -> Role; pub fn of_path(path: &str) -> Role; } // what a file is for
 ```
+
+- **What of a file may be shown** (`withheld.rs`, `withheld/`). What in a configuration file can be a secret
+  goes into no graph, no pack and no answer of a tool. `withhold` puts `<value not shown>` in its place: in the
+  settings of one installation (`application*`, `appsettings*`, `values-prod.yaml`, `secrets*`,
+  `credentials*`, `.env`, the data of a Kubernetes `Secret`) that is every text, the name of a host too; in
+  other configuration, also in the `values.yaml` that a chart ships, it is what its key (`db_password`), its
+  shape (`ghp_...`, a private key, letters that a dice gave) or its place (`https://dev:...@host`,
+  `--password ...`, `${DB_PASSWORD:-...}`) says is a secret; in code and in documents only keys of known
+  services and private keys. Names of keys, numbers, yes and no, versions, paths and `${VARIABLES}` stay, and
+  so do the names in a `package.json`, a schema and a translation; of an example (`.env.example`) only a secret
+  goes, and no placeholder (`change-me`). A line stays a line, so every line number holds, and a second time
+  changes nothing. `parse_file` reads files through it; the pack, the answers and the tools take every line
+  from disk and every stored body through it too, so the bodies that an older Argus stored show no value
+  either. What it stored in names, signatures and comments goes when the graph is made again, which the daemon
+  and `argus mcp` do before they answer; the old bytes can stand in the file of the graph until it is deleted.
+  A constant at the top of a file of Python, TypeScript or JavaScript stands in lists as its line, so a text in
+  it that its name calls a secret is left out there (`withheld/constants.rs`); what a class or a function holds
+  is code and is shown as it stands. A pack or an answer of a tool that has such a place says once what it
+  means (`ABOUT_NOT_SHOWN`). The Reviewer reads the files of a change as they are.
+  It goes by names and shapes, so it can miss one: a password of plain words under a key that does not say so
+  (`greeting: open sesame`), or one in an address that is written in code.
+- **What a file is for** (`role.rs`): code, test, fixture (`__fixtures__/`, `testdata/`, `*.mock.*`),
+  vendored (`vendor/`, `third_party/`), generated (`*.gen.ts`, `*_pb2.py`, or its first comment says so:
+  `Code generated by ... DO NOT EDIT`) or minified (JavaScript and CSS whose lines nobody wrote). A folder
+  below `features/`, `api/` and the like is called after what the program is about and counts as code. Of a
+  minified file only the file is kept, so it counts as read and has no symbols. When the text says more than
+  the path, that is a fact on the module (`fact::ROLE`). A role orders what is shown and makes no edge.
 
 - `scan` honours `.gitignore` and also skips `node_modules`, `dist`, `build`, `.venv`,
   `venv`, `__pycache__`, `*.d.ts` and `*.min.js`. Languages: `.py` is python; `.ts`,
-  `.tsx` are typescript; `.js`, `.jsx`, `.mjs`, `.cjs` are javascript.
+  `.tsx` are typescript; `.js`, `.jsx`, `.mjs`, `.cjs` are javascript; `.vue`, `.svelte` and `.astro`
+  are languages of their own that the reader of TypeScript reads.
+- A file that git tracks is scanned whatever a `.gitignore` says (`walk.rs`): the walk is followed by
+  one to the tracked files that it did not find, by the same rules but for that. An `.ignore` counts
+  for all files.
+- A folder below the root that cannot be opened is passed over, and the report of the run names it
+  (`scan_telling`). A page (Markdown, HTML, CSS) that is reached through links is scanned once, so a
+  `CLAUDE.md` that is the `AGENTS.md` does not count. A link to code is scanned: the same file is
+  another module in another folder.
 - When the root is a checkout, another checkout inside it (a worktree, a clone) is left out; a
   submodule stays (`checkout.rs`). The service of files at the top is called like the folder of the
   main checkout, so a worktree has the ids of the checkout it belongs to.
@@ -85,32 +143,88 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
 - Every file gets a `module` symbol. Symbol ids use `argus_core::symbol_id`.
 - `SymbolRec.body` holds the definition's source text, cut at 4,000 bytes on a char
   boundary. Empty for modules.
-- `is_test`: Python as today; TS/JS when the file is `*.test.*`, `*.spec.*` or under
-  `__tests__/` or `tests/`, or the call is inside `describe`/`it`/`test` (the arrow
-  function passed to `it("name", ...)` becomes a function symbol named after the test).
+- `is_test`: Python when the file is `test_*.py` or `*_test.py`, TS/JS when it is `*.test.*` or
+  `*.spec.*` or the call is inside `describe`/`it`/`test` (the arrow function passed to
+  `it("name", ...)` becomes a function symbol named after the test). In every language also when
+  the file is in a folder for tests (`is_of_tests`): `tests/`, `__tests__/`, `__mocks__/`,
+  `__fixtures__/`, and `test/` or `e2e/` where no folder above is `src/`, `lib/`, `app/`,
+  `pages/` or `routes/`. The other languages have it in the name of a file too
+  (`is_test_path`): `cart_test.go`, `CartTest.java`, `test_cart.rb`, `cart_spec.lua`, and in
+  Rust `tests.rs`, `cart_tests.rs`, `testutil.rs` and `test_support.rs`, but not
+  `test_output.rs`. Below `src/main/` of Java and its relatives nothing is a test.
 - Call sites: `receiver` is `""` for a bare call, `"self"` for `self`, `cls` and `this`,
   otherwise the receiver text cut at 80 chars. `new Foo()` is a bare call to `Foo`;
-  `new Foo().bar()` has receiver `Foo()`.
+  `new Foo().bar()` has receiver `Foo()`. In Rust `store::open()` has the receiver `store::`, so
+  that a module is told from a variable.
 - Import sites: see the doc comment on `ImportSite`. `require("./x")` and
   `import x = require("./x")` are namespace imports (`name = "*"`).
-  `export { a } from "./b"` is recorded as an import of `a` (re-exports are followed one
-  step by the resolver). Go: every import is a site, and so are the `module` and `replace` lines of a
-  `go.mod` (`go.rs`).
+  `export { a } from "./b"` is recorded as an import of `a` (the resolver follows it from file to
+  file). `lazy(() => import("./Page"))` is an import of what it takes from the module; a module that
+  is loaded without a name for it (`import "./setup"`, `lazy: () => import("./Page")` of a route)
+  has an empty name and alias. Go: every import is a site, and so are the `module` and `replace` lines
+  of a `go.mod` (`go.rs`). Rust (`names/rust_uses.rs`): each name of a `use` that stands in a module,
+  with who can take it from there (`pub open`), and the file that a `#[path]` gives a module. What a
+  `use` in a function brings in is a `bound` fact of the calls there. So is, in Python, the import
+  that a function itself writes, where the file imports the name in more than one way. A file of
+  Python that has a `def __getattr__(name)` at its top gives some names only when they are asked for:
+  each name in the table that this function reads, and each that it imports itself, is an import of
+  the file (`python/lazy.rs`). A name that is a module of the package too stands for the module,
+  as in Python, unless the function puts something in its place (`globals()[name] = value`).
+- Components of Vue, Svelte and Astro (`markup.rs`, `markup/`, `typescript/component.rs`). There is no
+  second parser. The file is put onto a text of TypeScript that has as many bytes and the same line ends:
+  its scripts stay as they are, of the markup only what is code comes back at its own place (expressions,
+  handlers, the tag of a component as a bare name), and all else is blank, also markup that is not
+  understood. That text is only read: what is stored, shown and hashed is the file. The component is one
+  symbol of kind `function` from the first line to the last, called like the file (`index.vue` like its
+  folder), the default export, with a fact `store` whose key is `component`. What stands at the top of its
+  script and what its markup calls is its own, and its functions are symbols under it: those of the
+  script, and in the options API of Vue the hooks and those in `methods`, `computed` and `watch`. A
+  `<script>` beside `<script setup>`, and `<script module>`, are the top of the file. A name that the markup
+  gives (`v-for`, a slot, `{#each}`, `{#snippet}`) hides the one outside. A page of SvelteKit has a
+  `reference` to `load` in the `+page.server.ts` and `+page.ts` beside it, and to the actions there that its
+  forms name (`?/create`).
+- Constants of TypeScript and JavaScript (`typescript/constants.rs`). What a wrapper makes of a
+  component or a function (`memo`, `forwardRef`, `styled`, `debounce`, `withAuth`), a hook that is made
+  (`create<Cart>()(...)`) and a part of a library under a name of its own (`DialogPrimitive.Root`) is
+  a symbol of kind `function`. Any other value that other files can import (a schema, a client, a
+  limit) is one of kind `constant`. The settings of a page (`revalidate`) and stories are left out.
+- Stores (`typescript/stores.rs`): the functions that zustand, Pinia, Redux Toolkit (`createSlice`,
+  `createApi`) and a router of tRPC keep under a constant at the top of a file are symbols under its
+  name (`useCart.addItem`, `ordersApi.getOrder`), and what they call is theirs. The imports say which
+  library it is; a router is known by the procedures in it. The constant has a fact `store` with the
+  library.
+- Constants of Python (`python/constants.rs`): a variable in capitals at the top of a file that is
+  given one value (`MAX_ORDERS = 50`, `WRITERS = {"csv": to_csv}`) is a symbol of kind `constant`.
+  Not `_LIMIT`, another name of something, a type with a short name, the log of a file, and nothing
+  in a file of tests. What its value names and calls, and the tables in its text, belong to the
+  constant and no longer to the module. The signature is `NAME = value`, cut at 100 characters,
+  without a text that can be a secret.
 - Fact sites (`argus_core::fact`). `literal` is true only when the key is a plain string
   literal with no interpolation.
   - `api_expose`: Flask `@app.route("/x", methods=[...])`, `@bp.get("/x")`; FastAPI
     `@app.get("/x")`, `@router.post("/x")` (with the prefixes that the router has in the same
     file: its own, and those of `include_router`, `register_blueprint`, `mount` and `Mount`);
-    `add_api_route`, and `Route("/x", handler)` of Starlette; Express
+    `add_api_route`, and `Route("/x", handler)` of Starlette; Express, Fastify, Hono, Koa and Elysia
     `app.get("/x", handler)`, `router.post("/x", mw, handler)` (the fact belongs to the
-    handler symbol when it is a named function in the file or an import, otherwise to
-    the enclosing symbol); NestJS `@Controller("prefix")` with `@Get(":id")` and friends.
-  - `api_mount`, `api_router` (Python: `python/routers.rs`): a router of another file or one that a
-    function makes gets a prefix (detail `replaces`: in place of its own), or a function is given a
-    router (detail `given`); on which router something is registered (`books` a variable, `create()`
-    made by a function, `add_routes(app)` given to one, `Books().router` held by a class) and whether
-    that serves anything by itself (`literal`); and what a router is for the routes that other files
-    register on it: its prefix there, and what they can mount.
+    handler symbol when it is a named function in the file or an import; a function that is
+    written in the call is a symbol of its own, `GET_x`, and what else the call is given belongs
+    to it too; anything else leaves the fact with the enclosing symbol; with the prefixes that the
+    router has in the same file); NestJS `@Controller("prefix")` with `@Get(":id")` and friends.
+    A decorator that is read as a route is no call site.
+  - `api_mount`, `api_router` (`python/routers.rs`, `typescript/routers.rs`): a router of another
+    file or one that a function makes gets a prefix (detail `replaces`: in place of its own;
+    `controllers`: for the controllers of a module of NestJS alone; `except` and routes: for all but
+    these), or a function is given a router (detail `given`); on which router something is
+    registered (`books` a variable, with all the names that the file exports it under, `create()`
+    made by a function, `add_routes(app)` given to one, `Books().router` held by a class) and
+    whether that serves anything by itself (`literal`); and what a router is for the routes that
+    other files register on it: its prefix there, and what they can mount.
+  - The same for Django (`python/django.rs`): `path`, `re_path` and `include` in `urlpatterns` and
+    in the lists that it is made of, and `router.register` of the REST framework. A file is mounted
+    with that list only (`orders.urls:urlpatterns`), and first of all by `ROOT_URLCONF`. The detail
+    says how the view is named: `of_view`, `of_view_set`, or `of_action:GET list`.
+  - `api_answers`: what a view of Django says about its requests itself: `@api_view(["GET"])`,
+    `@require_POST`, `http_method_names`, and `@action(detail=True)` with the path behind the route.
   - `api_by_folder`: a method that a file answers because of its folder (Next.js, SvelteKit;
     `typescript/folders.rs`). The key is the way of the framework (`argus_core::folders`), not the
     path: that needs the project around it. On the exported function; `target` names one that is
@@ -122,22 +236,42 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
     depends on the framework, the `basePath`, other endings of route files (`argus_core::project`).
   - `api_call`: `requests.get/post/...`, `httpx.get/...`, `session.get/...` when the
     first argument looks like a URL or path; `fetch(url, { method })`,
-    `axios.get/post/...`, `axios({ url, method })`, `http.get`. The key is the URL as
+    `axios.get/post/...`, `axios({ url, method })`, `http.get`, and what stands for `fetch`
+    (`typescript/fetches.rs`). The key is the URL as
     written; for a template or concatenation, write the pieces with `${}` holes
     (`${BASE}/orders/${id}`) and set `literal = false`. Also the key of `useSWR("/orders", fetcher)`,
-    with `literal = false`: the fetcher sends the request.
+    with `literal = false`: the fetcher sends the request. When a part of the request stands in
+    another file or in a function (`typescript/requests.rs`, `python/requests.rs`), `target` has the
+    whole of it with the names that are looked for there: `${API_BASE}/orders`, `api.get(/orders)`,
+    `send(/orders,{method:POST})` (`argus_core::request` says how it is written). The key is then what
+    the call alone says, and `detail` is empty when nothing in the file says that it is a request.
+  - `http_client` and `address`: on the module, a name by which other files can import a client that
+    sends requests (`detail` is the address in front, `target` the client that it is made of, as
+    `createApi(/api)` with what a function is given for it), and a constant or an object that has
+    addresses (`target`). `address` with the key `()` is on a function that only gives an address.
+  - `sends`: on a function that sends a request to an address it is given. `target` is that request
+    with the numbers of the arguments (`/api${0}`), `detail` its method (`${1.method=GET}`). Such a
+    function has no `api_call` for it.
   - `db_read` / `db_write`: table names from SQL in string literals (`SELECT ... FROM t`,
     `JOIN t`, `INSERT INTO t`, `UPDATE t`, `DELETE FROM t`), via `facts::sql_tables`.
-    Prisma `prisma.order.findMany()` reads `order`; `create/update/delete/upsert` write it
-    (`literal = false`, because the table name is derived from the property). A string counts
-    when it gets to a call that runs SQL (`run.rs`), not when it is only data. A call on an object
-    (`owners.save(owner)`, `Plant.objects.filter()`, `session.add(x)`, `select(Leaf.id)`,
-    `leaf.state = "old"` on a loaded row, `Repository<Leaf>`) has
-    `detail = "by_object"`, no key, and the class of the object as its `target`; `literal` says
-    whether the source writes what the object is. The table is the one of that class.
+    A string counts when it gets to a call that runs SQL (`run.rs`), not when it is only data.
+    A call on a client of Prisma (`typescript/prisma.rs`), `db.orderItem.create(...)`, has the
+    property as its key and `detail = "by_client"`. `literal` says whether the file shows that `db`
+    is one, whatever it is called: made of `PrismaClient` or of a class that extends it, declared
+    with such a type, or what `$transaction` or `$extends` gives. Otherwise `target` is the name
+    that the file imports it or its class by. When only its name says that it is some database,
+    `detail` is `by_client_if_described`, and when nothing but the other file can say it,
+    `by_client_if_made`. A query of Drizzle, `db.insert(orders).values(...)`, has the imported
+    object as its `target`; in a file that does not import Drizzle `detail` is `by_shape`. A call on
+    an object (`owners.save(owner)`, `Plant.objects.filter()`, `session.add(x)`, `select(Leaf.id)`,
+    `leaf.state = "old"` on a loaded row, `Repository<Leaf>`) has `detail = "by_object"`, no key,
+    and the class of the object as its `target`; `literal` says whether the source writes what the
+    object is. The table is the one of that class.
     Where the fact holds only when a file describes the table, `detail` says so
     (`argus_core::described`): a word that a helper turns into a name, and SQL in small letters
     that nobody is seen to run.
+  - `model_client`: on the module, a name by which other files can import such a client, its class,
+    or a function that gives one (`connect()`). `target` is the imported client that it is made of.
   - `table_model`: SQLAlchemy `__tablename__ = "orders"`, Django `db_table = "orders"`,
     TypeORM `@Entity("orders")`, on the class symbol.
   - `queue_publish` / `queue_consume`: pika `basic_publish(exchange=..., routing_key=...)`
@@ -147,26 +281,79 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
     `channel.sendToQueue("q", ...)`, `channel.publish("ex", "key", ...)`,
     `channel.consume("q", handler)` (the fact belongs to the handler when it is a named
     function); NestJS `@EventPattern("x")`, `@MessagePattern("x")` consume and
-    `client.emit("x")`, `client.send("x")` publish (kind `topic`).
-  - `inherits` / `implements`: class bases, `extends` and `implements`.
+    `client.emit("x")`, `client.send("x")` publish (kind `topic`); BullMQ `new Queue("mail")` with
+    `add` and `new Worker("mail", send)`. A message through an object of another file
+    (`mailQueue.add(...)`) has no key, and the imported name as its `target`.
+  - `queue_object`: on the module, a name by which other files can import such a queue, with the
+    queue as `detail`.
+  - `task`: a Python function that a worker runs (`@shared_task`, `@app.task`, `@dramatiq.actor`),
+    with the name it is given.
+  - `fixture` and `asks_fixture` (`python/fixtures.rs`): a function that pytest calls for the tests
+    that ask for it, by the name they ask for, and on a test or another fixture each name that it
+    asks for: by a parameter, `usefixtures` or `getfixturevalue`, but not for a parameter that
+    `parametrize`, `given` or `patch` fills. `target` of a `fixture` is the function in it that it
+    hands out, and its detail is `autouse` when it runs without being asked for.
+  - `inherits` / `implements`: class bases, `extends` and `implements`. In TypeScript also a constant
+    with an object that has functions and is written for a type: `const stripe: Provider = { charge() {} }`,
+    `{ ... } satisfies Provider`.
   - `reference`: an identifier that names a function or class and is passed as an
-    argument or used as a decorator without being called.
+    argument or used as a decorator without being called. In TypeScript the detail `type` marks a
+    name that stands where a type is written, and `value` one that is only read (`{ ...defaults }`,
+    `Role.Admin`): `typescript/uses.rs`, once for each symbol and name. `held` is for a variable that
+    holds a function of an object and is handed on (`onClick={clear}` with
+    `const { clear } = useCart()`); the key says where that stands. An element (`<Card />`) is a
+    reference and a call: showing a component runs it.
   - `default_export`: on the symbol a TS/JS file exports as default
     (`export default function f`, `export default class C`, `export default f;`).
+  - `component`: an app of Vue makes a component known in all its templates
+    (`app.component("BaseButton", BaseButton)`), by the name that is the key.
   - `bound`: what a name means on one line of a symbol, where it is not simply the one
     function or class of the file called like it (`names.rs`): a parameter or another local
     value, an import, one of several, nothing of the file, or the id of the symbol meant. In
     Python, TypeScript and JavaScript the scopes of the language decide. In the languages of
     `names/blocks.rs` only bare calls are looked at, and a file is read a second time for it
-    only when a called name is also written where it is no call.
+    only when a called name is also written where it is no call. A module of TypeScript or
+    JavaScript has one more, with the key `*`: the names that it uses and neither declares nor
+    imports (`names/script/globals.rs`).
+  - `at_top`: what a name at the top of a Python file is, where no symbol and no import says it
+    (`names/python/top.rs`): another name of something (`run = tasks.run`), a variable that hides a
+    module or an import, one that only a function of an `__init__.py` imports, one bound in two ways.
+    `Db = Annotated[Session, Depends(get_db)]` is another name of `Session`. In TypeScript and
+    JavaScript (`names/script/objects.rs`): the name in the file of what other files get under another
+    one, with `export { BaseButton as Button }` or `export const Button = BaseButton`. It is told only
+    for other files; in the file itself `Button` can be one of a library.
+  - A type that is written in Python (`order: Order`, `-> list["Order"]`, a field of a class) is a
+    `reference` with the detail `type`, once for each owner and name (`names/python/uses.rs`). A
+    function or class that is handed on or read (`serializer_class = OrderOut`, `{"csv": to_csv}`,
+    `Status.PAID`, `except Refused`) is one with the detail `value` (`python/values.rs`), when the
+    file defines it or imports it. For `OrderOut.model_validate(row)`, `get_settings.cache_clear()` and
+    `save(Status.PAID)` the resolver adds a `REFERENCES` edge to what stands in front, unless the
+    member itself is found.
+  - In C#, Go, Java, Kotlin (`type_uses.rs`) and Rust (`names/rust.rs`) a `reference` with the detail
+    `type` is for each type that a function names in its parameters, its result and its bounds, and a
+    class in its fields and in what its base is made for (`Repository<Order>`). Left out are type
+    parameters and the types of the language, and what stands in a body is not read.
   - `typed` / `field` / `returns`: the type that the source writes for what a member is called
     on. Java, Kotlin, C#, Go, Python, TypeScript/JavaScript and Rust (`receivers/`, `names/`).
     `typed` is on the calling symbol and the line of the call: the first name of the receiver,
     and its type (`OwnerMapper`) or what gives it (`Store::open()`). `field` is on a class,
-    `returns` on a function, with the wrappers around the type (`Result`, `Promise`). None is
+    `returns` on a function, with the wrappers around the type (`Result`, `Promise`); in Python,
+    TypeScript and JavaScript also without a written type, when all its `return`s give the same.
+    A `field` on a module is what other files can import of it and is no symbol: a constant of
+    Python, TypeScript or JavaScript that is set once (`export const client = new ApiClient()`),
+    and what stands in an object literal, also in one that a function hands back
+    (`useCart().addItem`, `names/script/objects.rs`). A variable that is called itself has a
+    `typed` with the key `addItem()`, which says where its function stands (`save = store.save`). The
+    parameter of a test has what its fixture gives (`@order()`). What a hook is asked for
+    is in it: `useCart(.addItem)` for `useCart((s) => s.addItem)`, and `useCart(_)` when that is not
+    plain. None is
     written for a type that no repository has (numbers, text, lists), for a variable that is
     set to two types, or where no call asks for it. **They are for the resolver alone**:
     no edge, no search, no pack and no text has them (`argus-retrieve/tests/resolver_facts.rs`).
+  - `members` (`members.rs`; TypeScript, JavaScript, Python, Go, Java, Kotlin, C#, Rust, PHP): the names
+    of the fields of a type and of the members of an enum, which are no symbols, each with its line. One
+    fact for a type, with at most 2,000 names. In TypeScript `target` has those that hold data: a call
+    of such a name is not taken for a function that is called so. It makes no edge.
   - For SQL, `literal` describes the table name: a table written out in a template
     string or f-string that interpolates only values is still `literal = true`.
 
@@ -174,58 +361,126 @@ pub mod facts { pub fn sql_tables(sql: &str) -> Vec<(String, bool)>; } // (table
 
 ```rust
 pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; output sorted
+pub fn resolve_with<E>(                             // the same, with the calls handed over one by one
+    input: &ResolveInput, threads: usize,
+    each_call: impl FnOnce(&mut dyn FnMut(CallSite)) -> Result<(), E>,
+) -> Result<Resolved, E>;
 ```
 
 - **Imports.** Python rules are the ones in the original `Store::rebuild_edges`
   (dotted suffix lookup, relative imports), in `python_modules.rs`. A file is found by its last
   name only from a folder that can be on Python's path, and of several files that fit only one
-  whose root folder the importer is in, a `src` beside it, or an installed project of the same
-  service. It is certain when nothing else can be meant, and a guess otherwise. A module of the
-  standard library is a file of the repository only beside the script, and one that can only be
-  installed is none. TS/JS: a relative
+  whose root folder the importer is in, a `src` beside it, or a project that is installed
+  (`pyproject.toml`, `setup.py`); of several such, the one of the same service. It is certain when the
+  importer is in that folder or the project is installed, and when a file around the importer has the
+  imported name at its top. Else it is a guess, as `import redis` beside a `redis.py` in a package. A
+  module of the standard library is a file of the repository only beside the script. External is what
+  nothing here is called like, and what a package here does not have (`from shop._core import scan`, made
+  when it is built). No function of the repository is taken for a name that stands for a module
+  (`importlib.reload(orders)`), and what is imported stands at the top of a file, also for a guess.
+  `from shop import checkout` is what the `__init__.py` of `shop` binds to the name,
+  and a module `shop.checkout` only when it binds none (`python_names.rs`). A name is followed from file
+  to file, through imports and second names, to its definition. That is as sure as the least sure step:
+  what only a function there imports, or what is bound in two ways, is a guess. TS/JS
+  (`script_modules.rs`): a relative
   specifier is tried as written, then with `.ts .tsx .js .jsx .mjs .cjs`, then as a
-  directory with `index.*`; a bare specifier is external. A resolved import gives an
-  `IMPORTS` edge File -> File, `static`, confidence 0.90.
+  directory with `index.*`. Any other is looked for as the settings of the project say it: `paths` and
+  `baseUrl` of the nearest `tsconfig.json` or `jsconfig.json` with what they extend, `imports` (`#x`)
+  and the packages of the workspace by their names in `package.json`. Without settings `@/` and `~/`
+  are the project or its `src`, as a guess (0.60) when one file fits. What is left is external. A
+  resolved import gives an `IMPORTS` edge File -> File, `static`, confidence 0.90. A name that a file
+  only hands on is followed through any number of files, `export *` too, and is as sure as the
+  weakest step.
 - **Calls on a value of a written type** (`typed.rs`, `types.rs`). `mapper.map(x)` with
   `private final OwnerMapper mapper` goes to the `map` of `OwnerMapper`, before any name is
   matched. The type of the first name is followed field by field and call by call
   (`self.store.open()?.load()`), then to the member of the last type or of a base of it.
   - `static` (0.90, in the same file 0.95) only when the type is written and each step is
     found without a guess: the file itself, its package or namespace, an import, a path.
-  - `inferred` (0.50) when a type was found only because one class of the repository is called
-    so, or through a step that is not read (a `pub use` of Rust).
+  - `inferred` (0.60) when a type was found only because one class of the repository is called
+    so, or through a step that is not known.
   - The method of an interface or a trait gets the link, and a second one, `inferred`, goes to the
-    method that runs when exactly one class outside of the tests implements it. Only for a value
+    method that runs when exactly one class (in TypeScript also an object written for the interface)
+    outside of the tests implements it. Only for a value
     whose type is the interface or an abstract class, and only from the classes below that type:
     a value of a class that can be made runs what that class has, and `super` has no second link.
     A Python `Protocol` and an interface of TypeScript need no class to name them, so when another
-    class outside the tests has a method of that name, there is no second link.
+    class or object outside the tests has a method of that name, there is no second link.
+  - An object that another file makes (`client.load()`, `api.orders.load()`, `ns.client.load()`)
+    is followed through the import and the files that hand it on (`typed/objects.rs`). It is
+    `static` only for a constant: a `let`, a name that is set twice, and an object in which a
+    function is replaced say nothing. What a function hands back is followed in the same way
+    (`const { addItem } = useCart()`, `cart.addItem()`), also through a second function that hands it
+    on. A function that is written in that object itself is a symbol only in a store. Else a call of it
+    has no link.
+  - A store of zustand gives the part that it is asked for, and all of it with `getState()` and with
+    the `get` of its own functions. Any other hook gives what it gives, whatever it is asked. In an
+    action of Pinia `this` is the store. Nothing is certain of a store that a function makes, of one
+    whose function has several `return`s, and of what stands in front of a spread (`...slice(set)`).
   - Two types fit -> `unresolved`. A type of a library -> external: such a call is no longer
-    given to a function of the repository that has the same name.
+    given to a function of the repository that has the same name. So is what a function of a
+    library gives, but for a few that give what the repository put in (`useContext`, `inject`,
+    `LocalProxy`; `HANDS_ON` in `typed.rs`): there the match by name goes on.
   - A known type without the member: in Kotlin, C# and Rust it can be added from outside (an
-    extension, a trait for any type), matched by name -> `inferred`. In Python, TypeScript and
-    JavaScript an attribute can hold a function: external, or `unresolved` when the repository
-    has two or more functions of that name.
+    extension that no import leads to, a trait for any type), matched by name -> `inferred`. In
+    Python, TypeScript and JavaScript an attribute can hold a function: external, or `unresolved`
+    when the repository has two or more functions of that name.
   - Rust: the method of the type itself comes before the one of a trait. `PathBuf::from(x)` and
     the other conversions of a type the repository only gives traits to are the library's.
   - The answers for a type and a name are kept for the run (`Typed::has`, `Typed::added`): many
     calls ask the same, and a name such as `fmt` has thousands of members.
   - Which type a name means is the rule of each language: packages and imports (JVM),
-    namespaces and `global using` (C#), folders and the module path of `go.mod` (`go.rs`;
+    namespaces and `global using` (C#), and for these three the types nested in what a class extends,
+    as far as that is in the repository; folders and the module path of `go.mod` (`go.rs`;
     guessed from the imports by `go_modules.rs` only where no `go.mod` covers the file),
-    crates and modules (`crates.rs`, with the names in `Cargo.toml`), imports (Python,
-    TypeScript, with the names in `package.json`).
+    crates and modules (`rust_modules.rs`; `crates.rs`, with the names in `Cargo.toml`), imports
+    (Python, TypeScript, with the names in `package.json`).
+- **Names and paths of Rust** (`rust_modules.rs`), of functions and of types. `mod store;` leads to its
+  file, also through `#[path]`, and a `use` or `pub use` to the module that it names, through any number
+  of them, so `open()` below `use crate::store::open` is `static` (0.90, in the same file 0.95). What a
+  module has itself or names in a `use` comes before what `use store::*` brings in, which leaves out
+  what is not given to that module. `src/main.rs`, `src/lib.rs`, each file in `src/bin` and in `tests`
+  begins a crate of its own. A crate that has no `Cargo.toml` here is a library, and what comes from it
+  is external. `#[cfg]` is not decided: of two that a name can stand for none is chosen. Where a module
+  does not have the name, a macro can have made it, and the match by name goes on. Where a `mod` or a
+  crate is not found, the folders of the files tell the module, which is certain only for the very
+  place that the path says. An `impl Order` in another file than `Order` is of the type that the
+  name means there, so its members are told from those of another `Order` of the crate.
+- **Functions that stand elsewhere, of Java, Kotlin and C#** (`typed/imported.rs`). A bare name that no
+  type around the code has is the function that an import names (`import static shop.Money.roundUp`,
+  `import shop.text.slug as short`), then in Kotlin one of the same package, and then one that is
+  brought in with others (`import static shop.Money.*`, `import shop.text.*`, `using static
+  Shop.Money`). It is `static`, and `inferred` (0.60) where something that is not read here can have
+  one of that name before it or beside it: a base of a type around the code, the receiver of a lambda
+  of Kotlin, a class or a package of a library that is brought in with `*` too, Kotlin itself
+  (`check`). In Kotlin it is a guess too where a place further away has one, since the call is of that
+  one when the arguments do not fit the nearer one. A name that an import takes from a library is
+  external, and so is the one of a property that holds a function. Of two functions none is chosen, as
+  of those that Kotlin has for each platform (`expect`, `actual`). An extension of Kotlin that is found
+  in the same way is `static` on a value of the type that it is written for. `this@Page` is the class
+  of that name around the code.
 - **Other calls.** `self` receiver -> method of the same class (static 0.95); bare name -> the
   callable of the same file that is in reach there (static 0.95) or imported name (static
   0.90), as a `bound` fact says, and without one the only callable of the file with that
   name. A parameter or another local value is no static call, unless the file says which
-  function a variable holds (`read = load`, `_, load = make()`); an import takes only what
+  function a variable holds (`read = load`, `_, load = make()`), and `resolve` and `reject` of a
+  `new Promise((resolve, reject) => ...)` are of the language; an import takes only what
   stands at the top of its module; receiver that is an imported module -> callable in that module
   (static 0.90); receiver that names an imported or same-file class (`Repo()`, `Repo`) ->
   its method (static 0.90). Otherwise repository-wide by name: one candidate -> `inferred`
   (0.50 bare, 0.40 with a receiver); several -> `unresolved` to the placeholder
   `unresolved_id(name)`; none, or a too-common method name on a receiver -> external
-  (counted, not stored). In Go a bare name is looked for in the same folder and in packages
+  (counted, not stored). A name that a module of TypeScript or JavaScript neither declares nor
+  imports is a global (`new DataView(bytes)`), and so is such a type: nothing of another module is
+  meant, unless the project uses a tool that puts names into files (`nuxt`, `unplugin-auto-import`).
+  Behind something that a class of the repository holds (`Order.objects.create()`) no function that
+  stands alone is meant.
+  Some names are known without an import (`known_names.rs`): components that an app of Vue registers, and
+  in a project of Nuxt those in `components/` (`media/Card.vue` is `MediaCard`) and the functions in
+  `composables/`, `utils/` and `stores/`. Such a link is `inferred`, and there is one only when exactly
+  one thing has the name: 0.60 by the rule of Nuxt or of the own package, 0.50 by the name of the file
+  alone or where another package or tool (`unplugin-vue-components`, `unplugin-auto-import`) says it.
+  In Go a bare name is looked for in the same folder and in packages
   imported with a dot only, and `tax.Rate()` in the one folder the import of `tax` leads to
   (`go.rs`, static 0.90; into another module of the repository without a `replace` `inferred`
   0.40). A package that is none of the repository is external. `go.rs` is the one place that
@@ -235,10 +490,16 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
 - **Facts.**
   - `api_expose` -> ApiEndpoint node (`endpoint_id(method, route)`, name `"GET /orders/{}"`,
     service of the handler) and `EXPOSES_API`; `static` 0.90 if literal, else `inferred` 0.50.
+    Several services with the same method and route have an endpoint each (`endpoint_id_in`); what
+    only a test registers does not count for that.
   - `api_mount` -> no edge of its own: the routes of the router it names get its prefix
     (`mounts.rs`), from the innermost router outwards. A file with several routers says on which
     one a route or a mount is registered (`api_router`); without that it is a guess. So is a route
     on a router that serves nothing by itself and that nobody is seen to mount.
+  - A view of Django (`python_views.rs`) -> an endpoint for each HTTP method that it answers: by
+    `api_answers`, by the methods of its class and of its bases, and by what the known classes of
+    Django and the REST framework have (`ListCreateAPIView`). The handler is that method, or the
+    view when a library has it. Nothing known: `ANY`.
   - `api_documented` -> the same for a route that stands above its handler, under the prefixes of
     the `api_mount` facts that name the handler. Named by none while others of the service are:
     nothing. A router that is not found: the path as written, `inferred`. Paths of Rust are followed
@@ -247,18 +508,22 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
   - `api_by_folder` -> the same for a route that the folders make (`folders.rs`), when
     `web_project` facts or an import say that the folder is in a project of the framework;
     otherwise nothing. The rest of a path is `{...}` (`argus_core::REST`) and matches one segment
-    or more. Two projects that serve the same method and route have an endpoint each
-    (`endpoint_id_in`); all other ids stay `endpoint_id`. Facts with `literal = false` of one export
+    or more. Two projects that serve the same method and route have an endpoint each, as two
+    services do. Facts with `literal = false` of one export
     count only when they name one function between them.
-  - `api_call` -> match the normalized path against exposed endpoints segment by
-    segment (`{}` in the declaration matches any segment; methods must agree unless
-    either is `ANY`). What stands in front of the path (`routes.rs`, `Front`) says whose endpoints
-    count. Nothing: those of the program the call is written in (the nearest `package.json` or
-    project around a script), and in a program that goes by folders and has none, not those of
-    another such program. `${basePath}`: the same, with the base path of the settings in front; any
-    other hole: both readings, open when both fit. A host of the internet: no `{...}`, and the
-    others stay open. A route with `{...}` counts only when no other fits, and within one program
-    that goes by folders the closest route does (a written segment before `{}` before `{...}`).
+  - `api_call` -> first fill in what other files and functions say of it (`requests.rs`, with
+    `http_client`, `address` and `sends`): names are followed through the imports (`clients.rs`),
+    functions as those of a call are (`calls.rs`), and what is not found leaves a hole. When no
+    request comes of it, or none that an endpoint fits, what the call alone says counts. Then
+    match the normalized path against exposed endpoints segment by segment (`{}` in the
+    declaration matches any segment; methods must agree unless either is `ANY`). What stands in
+    front of the path (`routes.rs`, `Front`) says whose endpoints count. Nothing: those of the
+    program the call is written in (the nearest `package.json` or project around a script), and
+    in a program that goes by folders and has none, not those of another such program.
+    `${basePath}`: the same, with the base path of the settings in front; any other hole: both
+    readings, open when both fit. A host of the internet: no `{...}`, and the others stay open. A
+    route with `{...}` counts only when no other fits, and within one program that goes by
+    folders the closest route does (a written segment before `{}` before `{...}`).
     One endpoint -> `CALLS_API`, always `inferred` (0.60 when the call
     is literal, else 0.50): a URL path is a name match, not proof. Several ->
     `unresolved` edge to a placeholder ApiEndpoint (`unresolved:GET /x`, kind
@@ -273,6 +538,12 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
     `public.users`). What no file describes gets a node for its name, with an empty `kind`.
     A fact `by_object` takes the table of its class, also through a repository class that names
     it; without a class that has a table there is no edge.
+    A fact `by_shape` is `static` when its import surely leads to a table.
+    A fact `by_client` takes the table of the model that the nearest schema of Prisma has for the
+    property (`orderItem` is `model OrderItem`). It is `static` when the file, or the one that the
+    import leads to (`clients.rs`, by `model_client`), shows the client and only one schema can be
+    meant. A client that is only called like one is `inferred` 0.40, and one
+    `by_client_if_made` that the import does not lead to is none.
     With `counts_if_described` the use is `inferred`, and left out (external) when no file
     describes the table. With `sure_if_described` (Python: a call named as one of a database library,
     `cur.execute`, in a file that imports none) it is `static` only when a file describes the table.
@@ -280,12 +551,26 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
     0.90). Any symbol with a stored `CALLS` or `REFERENCES` edge to that class gets
     `READS_FROM` the table as `inferred` 0.50 (read or write is not known).
   - `queue_publish` / `queue_consume` -> Queue node and `PUBLISHES` / `CONSUMES`; `static`
-    0.90 if literal, else `inferred` 0.50.
-  - `inherits` / `implements` / `reference` -> in Java, Kotlin, C# and Rust the base of a class
-    is looked for by the same rules as a written type. Else looked up like a bare call but against
+    0.90 if literal, else `inferred` 0.50. Without a key it is the queue that the import leads
+    to (`clients.rs`, by `queue_object`), and nothing without one.
+  - `asks_fixture` (`python_fixtures.rs`, `typed/fixtures.rs`) -> `CALLS` of the fixture that the name
+    means there, `static`: pytest looks in the class of the test, in its file, where an import counts
+    too, and then in the `conftest.py` of its folder and of each one above. The nearest is meant. A
+    fixture of pytest or of a package that adds some is external. What the fixture gives is the type of
+    the parameter, and a function that it hands out is what a call of the parameter runs.
+  - `task` (`python_tasks.rs`) -> `send_mail.delay(7)`, `.apply_async()`, `.s()` and the like are
+    `CALLS` of the task when the name in front leads to it. `send_task("shop.tasks.send_mail")` calls
+    the task with this name or at this path. A task that the sender cannot import is a guess.
+  - `inherits` / `implements` / `reference` -> in Java, Kotlin, C# and Rust the base of a class, and in
+    TypeScript the type of an object, is looked for by the same rules as a written type. Else looked up like a bare call but against
     classes and interfaces (any symbol for `reference`): same file `static` 0.95,
     imported `static` 0.90, single repository-wide match `inferred` 0.50, several
-    `unresolved` (not stored for `reference`), none external.
+    `unresolved` (not stored for `reference`), none external. A `reference` with the detail `type` or
+    `value` counts only by what its file says, never by the name alone, and one with `type` does not
+    make its owner a reader of the table that the class stands for. `orderSchema.parse(x)` gives a
+    `REFERENCES` edge to the constant in front, and so does `limits.WRITERS.get(kind)` in Python.
+    An action of Redux Toolkit has one to its reducer (`const { addItem } = cartSlice.actions`), and a
+    hook one to its endpoint (`useGetOrderQuery` to `getOrder`), when both stand in one file.
 - **Databases** (`schema.rs` and its folder). `schema(files, sites)` replays what the migrations,
   schema files and model classes say into `Resolved.schema`: which files belong to one database and
   in which order they run (`order.rs`), what each statement changes (`replay.rs`), which schema file
@@ -313,7 +598,7 @@ pub fn resolve(input: &ResolveInput) -> Resolved;   // pure and deterministic; o
   standard library, on an object of unknown type (`dropped_name(lang, name)` is the rule, for
   answers too); Python and JavaScript/TypeScript with each other; a test symbol from production
   code; a name the source shows to be something else (a built-in object, a function of an
-  imported library).
+  imported library); what a store has, since `clear` is only reached through it.
 
 ## argus-store
 
@@ -339,10 +624,10 @@ model class, with its operation as JSON, and `FactSite.target` the column a fact
 lookup gives it as `kind`), `def` (the table as JSON, "" when no file describes it) and
 `comment`. `DbSchema` has one row for each database: its name, its source, the order of its
 tables, its enums and what could not be read. `replace_edges` writes them from
-`Resolved.schema` and `GraphStore::schema()` reads the same value back. A table or database
-that did not change keeps its row, because LadybugDB does not use the place of a deleted row
-again. `GraphStore::get_usage(id)` reads one record, which the proxy uses to
-continue a conversation's counters after a restart.
+`Resolved.schema` and `GraphStore::schema()` reads the same value back. What did not change
+keeps its row, also because LadybugDB does not use the place of a deleted row again.
+`GraphStore::get_usage(id)` reads one record, which the proxy uses to continue a conversation's
+counters after a restart.
 
 `Store::open` refuses a database with a higher version than it knows. 0.1.0 does so too: it writes
 into no graph of version 4, and the graphs it makes itself have version 3, so each is made again
@@ -350,11 +635,25 @@ as a whole when a later Argus opens it, whatever the record of the rules in it s
 `Store::open_records` is for a database that never holds a graph, the usage log: it keeps version 3,
 so the daemon of 0.1.0 starts when an update is taken back.
 
+A process can be stopped at any moment, also while a full-text index is made. LadybugDB 0.22.3
+cannot play the making of such an index back from its log: opening the database would end the
+process. So `log::mend` takes that one record out of a log that was left behind, before the open and
+under the lock LadybugDB itself takes on the file. Every row stays, and the indexes are made anew
+after the open, over the tables that the stopped one left (`schema::drop_left_over`). A graph that
+an earlier version left in this state is repaired the same way.
+
+The rows of a bulk load of edges are in no log either, only the deletion of those they replace. They
+are on the disk when the checkpoint after the commit has gone well. So stored edges are replaced in
+bulk only where that checkpoint has room for certain (`room::is_ample`), and by statements elsewhere;
+a run whose edges could not be written to the file has not finished, and the next one does it again.
+
+A zero byte in a text is stored as a space: a full-text index could not let go of the row again.
+
 `GraphStore::copy_code` (`copy.rs`) writes the graph to a new file for another checkout of the same
 repository, also while it is open and being read. The write lock is held and the log written back
 while `/bin/cp` copies the file (a clone on macOS): a process that closes any handle of
 the file itself loses its lock. The copy has no usage, notes, facts, pages, commits and runs, and
-says that its last run did not finish, so the index run behind it makes every edge again.
+says that its last run did not finish, so the index run behind it resolves every edge again.
 `argus_retrieve::start_from_copy` decides when that is worth it.
 
 ## argus-usage
@@ -414,20 +713,130 @@ filtered sizes so the saving can be measured. Never drops a failing test.
 
 - `index_repo(store, root, opts) -> IndexReport` and `reindex_stale(store, root) -> usize`
   (the pipeline above; the only place that calls both the indexer and the resolver).
+  `refresh_if_stale` runs it when the tree is another one than at the last look: other commits, or
+  other changed files by size, time of the write and time they were put in place. The files that a
+  run goes by and git does not report are looked at so too (`Scan::unreported`): what a link leads
+  to, each `.ignore`, and a `go.mod` or `go.work` that a `.gitignore` names. Outside git, and
+  where git cannot tell, every file is looked at so. No file is opened for it. Two things are not
+  seen before the next run: a change in a file that git was told to take as unchanged
+  (`git update-index --assume-unchanged`), and a new `.ignore` or `go.mod` below the top folder
+  that git ignores.
 - `impact(store, ids, opts) -> Impact`: who is affected by a change, walking dependency
   edges backwards (`EdgeType::from_depends_on_to`), bounded by depth and node cap, with
-  the path provenance (lowest confidence and weakest method on the path).
+  the path provenance (lowest confidence and weakest method on the path). Tests have a cap of their
+  own, so they take no place of code. Where a cap cuts a step, a guess and what only names the class
+  (`REFERENCES`) go first. What 50 or more pieces of code use is listed and not followed, and what
+  only a test fills or requests is not affected. One look behind the ends of the walk (`Beyond`) tells
+  whether the numbers are all; else they say "at least", and a line says what was not followed. Test
+  code that other test code uses is no test to run (`traverse/to_run.rs`): a fixture, a helper, a fake.
+  From the test code at the ends of the walk it goes on for up to three steps to who uses it, and from a
+  method of a class in the tests also to who makes an object of that class. An impact lists such code on
+  its own, for a new signature has to be written there too. When
+  no test is that near, the ones that lead there over more steps are given (`far_tests.rs`, the rule
+  `FlowsTo`). A class stands for itself and its methods, a file for everything in it (`with_members`),
+  so a class that is only used through its methods is not called unused; files that import one of them
+  without a use that the graph found are listed on their own.
 - `trace(store, id, direction, depth) -> Trace`: call paths with line references.
-- `dependencies(store, id) -> Deps`: upstream and downstream edges with provenance.
-- `evidence_pack(store, task, opts) -> EvidencePack`: seeds (BM25 plus exact and prefix
-  name matches), expansion, ordering (score, hops, confidence), compression (signature
-  and doc first, bodies for the top symbols, merged line ranges), token budget
-  (tiktoken-rs, default 6,000).
+- `whole_type.rs`: the places of a type that is written in several: the `impl` blocks of Rust in other
+  files of its crate, and the parts of a `partial class` of C#. Each is a symbol of its own in the graph.
+  A question, an impact, a list of dependencies and a tool take them together, and the type is named once.
+  A pack starts at the places that other words of the request fit, or else at the type itself, and names
+  the other files.
+- A call through a base class or an interface (`may_run.rs`): `provider.refund()` names the method
+  of the interface and runs that of the object. No edge says so. When somebody asks, the types
+  that extend or implement one another are read, and the call is told as one that "may run" the
+  same method below: in `impact` who calls it above, in `trace` a step marked `[may run]`, in
+  `ask` a step of the way from one to another. A flow follows only the one method there is; of
+  several none is picked, and they are named. A call by `super`, `Base.method(self)` or on a new
+  object runs exactly the method that it names, one on `self` that of its own type or of one
+  below, one on a variable that is written with a type (`fact::TYPED`: `card: CardProvider`) that of
+  this type or of one below, and a constructor is never meant. Go and Rust keep no symbol for a method of an interface
+  or a trait that has no body, so nothing is told there. A class of TypeScript or Python can fit an
+  interface or a `Protocol` that it does not name (`may_run/fits.rs`). It does when it has all the
+  methods that an object must have, when both are in one package (the next folder above with a
+  `package.json`, `pyproject.toml` or `setup.py`), and when these are more than one, or one with a name
+  of several words. Then who asks about the class is told of the certain calls of the interface outside
+  tests; a flow down from such a call does not name the class. A call that makes an object names the
+  class: it counts as a call of the constructor that runs, that of the class or of one above it.
+  Where another base or a decorator of Python can bring the constructor, none is named.
+- `users(store, things) -> Users` (`users.rs`): who uses a thing, in a few words, for
+  `search_symbols` and `get_relevant_source`: the files with a link that the source writes, those
+  with tests, and apart from them the ones that are linked by name alone or by a call that may run
+  it; for a thing that no other file uses, the endpoints it handles. Without any of it the words are
+  "the graph knows no user", for a missing link proves nothing. Who reads a property or a
+  getter is not in the graph, so of one without a user it says just that. The calls of its name
+  whose target is not known are counted beside the users, when they are written in a language that
+  can call it (`open_uses` in `traverse.rs`); in the order they count last. A list with several things
+  of one name tells them once, behind the list (`Users::in_a_list`).
+- `dependencies(store, id) -> Deps`: upstream and downstream edges with provenance, of a class or
+  a file with all its members, with the calls of its name that have no known target and those that
+  may run it through a base type. The answer names who uses it before what it uses, each list with a
+  share of the budget, and a thing that is used once, with how often. Of a table the two lists are who
+  reads and who writes it, of a queue who takes from it and who sends to it.
+- `evidence_pack(store, task, opts) -> EvidencePack`: seeds (names the task writes as code,
+  then BM25; a plain word names nothing, whatever symbol is called so), expansion, ordering
+  (hops, then proximity), token budget (tiktoken-rs, default 6,000). Of a name that more than four
+  things have, the seeds are those that another word of the task fits, or else, when nothing else is
+  named, the two used most beside the best of the search; a sentence says how many there are. What is
+  left of an address or an option (`/health`, `--json`) is no such name, and a product in a sentence
+  (OpenAI) means no heading of a guide. A table that is named stands for what makes it and for code
+  that writes it, a file of code for its best hit or what is used most in it, before any text.
+  Where a file, a table or code is named, the search adds only what one more word of the task
+  fits. The copy of a file starts nothing and is named in one line. At most 60% of a pack is
+  source (`pack/source.rs`): in the order of rank whole functions, and of one that finds no room
+  a part, whose markers give the numbers of the lines that are missing. The sections around the
+  seeds (`pack/around.rs`) take their lines in turn; what finds no room is named at the end.
+  Who uses a method uses the class: a seed that is a class or a file is followed from its members.
+  A function that is written more than once under one name (`pack/definitions.rs`) shows up to
+  three of its definitions and names the lines of the others.
+  A seed with more than 20 direct users shows 5 of them and the number of the others. When
+  the task writes two names as code, the way from one to the other comes first (`pack/way.rs`:
+  the rule `FlowsTo` of the ontology, at most 7 steps, each with its place); a task that asks for one is
+  told when there is none. The first sentences (`pack/short.rs`) say how much is affected and which
+  tests there are, "at least" where more is known or may be, and how many of them rest on a guess. Of
+  code that nobody or only a test is known to use they say who may run it through a base type, or which
+  files have its name (`ask/named.rs`: read once for all names, with limits by number and none by time,
+  so the same graph gives the same bytes); no sentence concludes anything from a missing link.
+- `already_there(store, request, starts, told, most)` (`already.rs`, `already/`): what a project
+  has already for a request: the tables closest to it by their names (one that it names with who writes
+  and reads it, `table_users.rs`), the shared functions, hooks and components it names, and the
+  components that the pages of a package use most. A word within a name of the code asks for none of
+  them (`get_db_path`). A section of each pack, and the whole pack (`already_pack`) for a request about
+  something new. `told` are the marks of what the conversation has. A component of Vue that needs no import has only likely users,
+  and the line says that.
+- `roles.rs`: what comes first. What people write stands before what is generated or copied, and that
+  before tests and fixtures: in search, in lists, in the map, and where a name has several meanings (when
+  one of them is written by people, that is the one a question is about, and the others are named below
+  it). A question is about an action of Redux and the reducer of this name together (`ask.rs`).
+  A pack starts at no fixture, and a hit in generated or copied code weighs 0.3, unless the request
+  says so (`fixture`, `mock`, `generated`, the name of the file) or gives a name that only they have. A
+  table or an endpoint is what it is, whatever its file is for.
+  A test that fits a request stands for the code it calls (`led_by_tests` in `seeds.rs`): its name often
+  has the words of the request where the code has only a few of them. What it calls for certain gets its
+  score on top of its own, and the test itself is no start, unless the request is about tests. One that
+  speaks of a test (`the test of a refund fails`) starts there.
+- `said.rs`: whether a request is about a symbol that the search found, by the stems of its words.
 - `architecture(store, service) -> Architecture`: services, their dependencies, APIs,
-  queues and tables.
+  queues and tables. `architecture_within` gives them in a budget (`sections.rs`): when not all fits,
+  each section has its share, with the names of the most used things first, and the names of the tables
+  stand before everything else.
 - `near_tables.rs`: pure functions over two states of the stored schema: the tables that are new
   (`added`), the old ones each is compared with (`old_tables`), and those in the order of how much
   of the rare words of name and columns they share (`closest`). An order and no verdict.
+- `components.rs`: a name that no symbol has can be the tag of a component: `base-button`, or `MediaCard`
+  for `components/media/Card.vue` of Nuxt. The lists of `already_there` say such a name too, when a
+  template has it.
+- `second_names.rs`: a name that no symbol has can be another name that a file gives something:
+  `export { BaseButton as Button }`, `export const Card = BaseCard`, `import Avatar from "./avatar"`,
+  `use files::open as open_shelf`, `Config = Provider` at the top of a Python file. The name is followed from
+  file to file as the imports say, at most four steps, and each step only to a file that the import can
+  mean. So `Button as LibButton` from a library is never taken for the `Button` of the project. A question, a tool
+  and a pack are then about the thing itself, and one sentence says so: "`Button` is another name of
+  `BaseButton` (src/ui/button.tsx:6)." Not found is a Rust name that no code of its file uses, as in `pub use`.
+- `members.rs`: a name that no symbol has can be a field, a member of an enum or a column. It leads to
+  the type or the table that has it: in a question (`where is totalCents`), in the tools, and at the start
+  of a pack when the request writes it as code is written (`due_on`, or in back-ticks): of more than four
+  that have it at those that other words of the request fit. Who uses a single field is not in the graph.
 - `ontology.rs`: the vocabulary (`RELATIONS`: what each edge type connects and how to say it)
   and the rules that derive facts (`RULES`). A `Derived` carries its premises and is certain
   only when every one is `static` and the code on both sides of a table surely means the same
@@ -435,7 +844,10 @@ filtered sizes so the saving can be measured. Never drops a failing test.
   up again. Nothing derived is stored.
 - `ask(store, question, opts) -> Answer` (`ask.rs`, `ask/`): a question of a fixed form,
   answered from the graph without a model: certain, maybe and unknown rows in groups of their own, each with its place
-  and its chain. A question that fits no form is refused with the list of forms. Same graph,
+  and its chain. A question that fits no form is refused with one
+  question of every form, about what is used most in the repository; one with a name that is
+  not there gets the names that are close (a slip of the finger first), and a table, a queue, a
+  service or an endpoint only the ones of its kind (`close.rs`, `ask/unknown.rs`). Same graph,
   same question, same bytes. `names.rs` says what a name can stand for. Guide:
   [ONTOLOGY.md](ONTOLOGY.md).
 - `same::same_code(store, root, files, opts)` (`same.rs`, `same/`): functions of some files that
@@ -503,11 +915,33 @@ writes a `UsageRecord` per attempt and a `HandoffNote` at the end.
 
 ## argus-mcp
 
-rmcp stdio server exposing `search_code_context`, `trace_execution_flow`,
-`analyze_change_impact`, `find_dependencies`, `get_relevant_source` and
-`get_architecture_context`. Every result carries the indexed commit. Before answering,
-files that changed since they were indexed are re-indexed. The server process owns all
-writes, including the file watcher.
+MCP server with ten tools: `search_code_context`, `trace_execution_flow`,
+`analyze_change_impact`, `find_dependencies`, `get_relevant_source`, `get_file_outline`,
+`search_symbols`, `get_architecture_context`, `recall_memory` and `retain_memory`. Answers about
+the code carry the indexed commit. Before answering, files that changed since they were indexed are
+re-indexed. The server process owns all writes. `get_relevant_source` and `get_file_outline` compare each
+file with the graph all the same, and read a changed one again (`FileNow` in
+`argus-retrieve`): no lines are cut at the places of an older text.
+
+The first line of the instructions names the one call to begin with, for Codex as its model writes
+it in a script (`tools.mcp__local_graph__search_code_context`): of a server whose tools it finds by
+a search, Codex shows no more than that line and 250 characters of it. No answer is larger than
+9,000 tokens or 37,500 bytes, since Codex takes the middle out of what is longer than about 40,000
+bytes. One that was cut names the budget that shows all of it, or says that there is no larger one.
+
+A name that several things have (`namesakes.rs`) is not answered as if it were one. Up to three get
+an answer each; of more, each gets a line with who uses it. A table, a queue or a service of the name
+comes first (`resources.rs` of `argus-retrieve`), then the code, the most used first. Those in tests,
+and headings and keys of documents, are only counted when code or a table has the name. A class and
+its constructor, a constant and its type, a file and the component in it that is called like it are
+one thing. So are the tables of one name in several schemas: the answer names their places, and each
+user once. `search_symbols` lists the tables, the queues and the services too, by their name or by a
+word of it.
+
+Where a change reaches nothing that the graph knows, `mentions.rs` looks through the files for lines
+with the name (a template, a configuration) and `analyze_change_impact` names the first of them. Texts
+are read up to 2 MB. That no other line has the name is said only when every file was read, or every
+file with code.
 
 ## argus-board
 

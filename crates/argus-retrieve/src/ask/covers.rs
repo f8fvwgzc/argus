@@ -2,13 +2,16 @@
 
 use super::answers::*;
 use super::forms::Form;
-use super::links::{is_common, is_open, Loose};
+use super::impact::{helpers_on_the_way, through_data};
+use super::links::{is_common, is_open, reach_of_fixture, Loose};
 use super::{candidate, count_of, first_of, step, steps, Answer, Asking, Row, Step, Subject};
+use crate::may_run::calls_of_bases;
 use crate::names::display_name;
 use crate::ontology::{Bounds, Certainty, Given, Rule};
+use crate::users::is_property;
 use anyhow::Result;
-use argus_core::{kind, Direction, EdgeRec, EdgeType, NodeLabel, NodeRec};
-use std::collections::{BTreeMap, HashSet};
+use argus_core::{fact, kind, Direction, EdgeRec, EdgeType, FactSite, NodeLabel, NodeRec};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use NodeLabel::{ApiEndpoint, DbTable, File, Symbol};
 
 /// More callers without a known target than this say that the name is used for
@@ -16,6 +19,9 @@ use NodeLabel::{ApiEndpoint, DbTable, File, Symbol};
 const MOST_CALLERS: usize = 40;
 
 pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
+    if x.node.kind == kind::CONSTANT {
+        return tests_of_users(a, x);
+    }
     // An endpoint and a table are covered through the code behind them.
     let mut starts = x.parts.clone();
     if x.node.label != Symbol && x.node.label != File {
@@ -59,14 +65,21 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
     let mut nodes = facts_nodes(a, &covers.facts)?;
     nodes.extend(facts_nodes(a, &flows.facts)?);
     let is_test = |id: &str| nodes.get(id).is_some_and(|n| n.is_test);
+    let fixtures = a.fixtures_among(&nodes)?;
     // Test code that only serves other test code is a helper, not a test.
-    let helpers: HashSet<&str> = covers
+    let mut helpers: HashSet<&str> = covers
         .facts
         .iter()
         .chain(&flows.facts)
         .filter(|f| is_test(&f.from))
         .flat_map(|f| f.nodes().unwrap_or_default().into_iter().skip(1))
         .filter(|id| is_test(id))
+        .collect();
+    helpers.extend(fixtures.iter().map(|f| f.symbol_id.as_str()));
+    let for_all: Vec<&NodeRec> = fixtures
+        .iter()
+        .filter(|f| f.detail == fact::AUTOUSE)
+        .filter_map(|f| nodes.get(&f.symbol_id))
         .collect();
     let left_out: HashSet<&str> = covers
         .facts
@@ -144,13 +157,7 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
         .into_iter()
         .filter(|l| l.from.is_test)
         .collect();
-    let fixtures = a.fixtures(
-        covers
-            .facts
-            .iter()
-            .chain(&flows.facts)
-            .filter_map(|f| nodes.get(&f.from)),
-    )?;
+    let named = a.named_in_tests(x, &known)?;
     let handed = a.handed_on(x, &known)?;
     // Other code can call it without a known target too, and have tests.
     let elsewhere: Vec<Loose> = if x.node.label == Symbol {
@@ -169,6 +176,7 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
                 path: l.path.clone(),
                 line: l.line,
                 certainty: Certainty::Unknown,
+                guess: None,
             };
             (l.from.id.clone(), step)
         })
@@ -178,20 +186,43 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
     } else {
         Vec::new()
     };
+    let through_base = a.tests_through_bases(x, &known)?;
     let all: Vec<(Certainty, Row)> = rows.iter().chain(&far).cloned().collect();
-    let Told { certain, maybe } = told(&all, &nodes, &x.node);
+    let Told { certain, maybe, why } = told(&all, &nodes, &x.node);
     let open = unknown.any()
+        || !through_base.is_empty()
         || !onward.is_empty()
-        || !fixtures.is_empty()
+        || !named.rows.is_empty()
+        || !for_all.is_empty()
         || !handed.is_empty()
         || !elsewhere.is_empty()
         || a.stopped;
+    let places = told(&named.rows, &named.nodes, &x.node).certain;
     let mut headline = match (certain.len(), maybe.len()) {
-        (0, 0) => format!("The graph knows no test that reaches {}.", x.name()),
+        (0, 0) if !places.is_empty() => format!(
+            "The graph knows no test that reaches {} through calls, but test code {} it{}: {}.",
+            x.name(),
+            if is_property(&x.node) { "reads" } else { "names" },
+            match places.len() {
+                1 => String::new(),
+                n => format!(" in {n} places"),
+            },
+            first_of(&places, HEADLINE_NAMES)
+        ),
+        (0, 0) => format!(
+            "The graph knows no test that reaches {}{}.",
+            x.name(),
+            if is_property(&x.node) {
+                ", a property: who reads it is not known"
+            } else {
+                ""
+            }
+        ),
         (0, m) => format!(
-            "The graph knows no test that certainly reaches {}. {} may, over a link that was matched by name only: {}.",
+            "The graph knows no test that certainly reaches {}. {} may, {}: {}.",
             x.name(),
             count_of(m, "test", "tests"),
+            why.over(),
             first_of(&maybe, HEADLINE_NAMES)
         ),
         (c, m) => format!(
@@ -200,15 +231,25 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
             at_least(c, "test", "tests", open || m > 0),
             first_of(&certain, HEADLINE_NAMES),
             if m > 0 {
-                format!(
-                    " {} reach it, over a link that was matched by name only.",
-                    count_of(m, "more may", "more may")
-                )
+                format!(" {} reach it, {}.", count_of(m, "more may", "more may"), why.over())
             } else {
                 String::new()
             }
         ),
     };
+    if !all.is_empty() && !places.is_empty() {
+        headline.push_str(&format!(
+            " Test code names it in {} without calling it.",
+            count_of(places.len(), "more place", "more places")
+        ));
+    }
+    headline.push_str(&run_for_all(&for_all));
+    if !through_base.is_empty() {
+        headline.push_str(&format!(
+            " {} a call of the same method of a base type or an interface, which may run this one.",
+            count_of(through_base.len(), "test reaches", "tests reach")
+        ));
+    }
     headline.push_str(&unknown.sentence(!all.is_empty()));
     if !elsewhere.is_empty() {
         headline.push_str(&format!(
@@ -221,18 +262,7 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
             }
         ));
     }
-    if !onward.is_empty() {
-        headline.push_str(&format!(
-            " {} in tests may lead to it, with a target that is not known.",
-            count_of(onward.len(), "call", "calls")
-        ));
-    }
-    if !fixtures.is_empty() {
-        headline.push_str(&format!(
-            " {} a fixture that reaches it.",
-            count_of(fixtures.len(), "test takes", "tests take")
-        ));
-    }
+    headline.push_str(&may_lead_to(onward.len()));
     if !handed.is_empty() {
         headline.push_str(&format!(
             " {} code that hands it on without calling it.",
@@ -245,10 +275,16 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
     let mut groups = a.groups("Tests that reach it through calls", rows);
     groups.extend(a.groups("Tests that reach it through a request or a message", far));
     groups.push(a.group(
-        "Tests that take a fixture which reaches it",
+        "Tests that reach a call of the same method of a base type or an interface, which may run this one",
         Certainty::Unknown,
-        fixtures,
+        through_base,
     ));
+    let title = match is_property(&x.node) {
+        true => "Test code that reads it",
+        false => "Test code that names it without calling it",
+    };
+    groups.extend(a.groups(title, named.rows));
+    groups.push(a.group("Tests that reach such test code", Certainty::Certain, named.through));
     groups.push(a.group(
         "Tests that reach code which hands it on; whether it runs then is not known",
         Certainty::Maybe,
@@ -263,11 +299,7 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
     ));
     groups.push(a.group("Tests that reach such a call", Certainty::Unknown, beyond));
     let onward = a.loose_rows(&onward);
-    groups.push(a.group(
-        "Calls in tests that may lead to it, target not known",
-        Certainty::Unknown,
-        onward,
-    ));
+    groups.push(a.group(MAY_LEAD, Certainty::Unknown, onward));
     a.note_helpers(left_out.len());
     a.note(
         "Set-up code of a test is listed under its own name; the tests that run after it are not linked to it. On the \
@@ -281,7 +313,137 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
     )
 }
 
+/// The tests of a constant. It does not run, so no test calls it: what tells of its value are
+/// the tests that a change of it can break, which are those of the code that uses it.
+fn tests_of_users(a: &mut Asking, x: &Subject) -> Result<Answer> {
+    let found = a.derive(Rule::Affects, &x.ids(), Given::From, &a.bounds(Rule::Affects))?;
+    let nodes = facts_nodes(a, &found.facts)?;
+    let helpers = helpers_on_the_way(&found.facts, &nodes);
+    let mut using: Vec<NodeRec> = Vec::new();
+    let mut rows = Vec::new();
+    let mut left_out = 0;
+    for f in found.facts.iter().filter(|f| !through_data(f)) {
+        let Some(user) = nodes.get(&f.to).filter(|n| n.label == Symbol) else {
+            continue;
+        };
+        using.push(user.clone());
+        if helpers.contains(f.to.as_str()) {
+            left_out += 1;
+        } else if user.is_test {
+            let text = |steps| {
+                format!(
+                    "{} reaches it in {steps} steps, through {}",
+                    display_name(user),
+                    passing(f, &nodes, true)
+                )
+            };
+            rows.push((f.certainty, derived_row(f, user, &nodes, text)));
+        }
+    }
+    nearest_first(&mut rows);
+    let mut known: HashSet<String> = using.iter().map(|n| n.id.clone()).collect();
+    known.extend(x.ids());
+    let onward = a.loose_calls(&using, &known, false)?;
+    let onward: Vec<Loose> = onward.into_iter().filter(|l| l.from.is_test).collect();
+    let mut headline = verdict(
+        &x.name(),
+        ("test of code that uses it", "tests of code that uses it"),
+        &told(&rows, &nodes, &x.node),
+        !onward.is_empty() || a.stopped || found.stopped.is_some(),
+        "test of code that uses",
+    );
+    headline.push_str(&may_lead_to(onward.len()));
+    let mut groups = a.groups("Tests of code that uses it", rows);
+    let onward = a.loose_rows(&onward);
+    groups.push(a.group(MAY_LEAD, Certainty::Unknown, onward));
+    a.note_helpers(left_out);
+    a.finish(
+        Form::Tests,
+        format!("Which tests cover {}", introduced(&x.node)),
+        headline,
+        groups,
+    )
+}
+
+/// The title of the calls in tests that may lead to a thing.
+const MAY_LEAD: &str = "Calls in tests that may lead to it, target not known";
+
+/// How many calls in tests may lead to a thing, as a sentence behind others.
+fn may_lead_to(calls: usize) -> String {
+    match calls {
+        0 => String::new(),
+        n => format!(
+            " {} in tests may lead to it, with a target that is not known.",
+            count_of(n, "call", "calls")
+        ),
+    }
+}
+
+/// The fixtures that reach a thing and run for tests that do not ask for them, as a sentence
+/// behind others.
+fn run_for_all(fixtures: &[&NodeRec]) -> String {
+    match fixtures {
+        [] => String::new(),
+        [one] => format!(
+            " The fixture `{}` reaches it, which pytest runs for every test in `{}` by itself.",
+            display_name(one),
+            reach_of_fixture(one)
+        ),
+        more => {
+            let names: Vec<String> = more.iter().map(|n| format!("`{}`", display_name(n))).collect();
+            format!(
+                " {} fixtures reach it that pytest runs by itself for the tests beside them: {}.",
+                more.len(),
+                first_of(&names, HEADLINE_NAMES)
+            )
+        }
+    }
+}
+
+/// Test code that names a thing without calling it.
+#[derive(Default)]
+struct Named {
+    rows: Vec<(Certainty, Row)>,
+    /// The tests that call such code.
+    through: Vec<Row>,
+    nodes: HashMap<String, NodeRec>,
+}
+
 impl Asking<'_> {
+    /// Which of these are fixtures of pytest: they serve the tests that ask for them.
+    pub(super) fn fixtures_among(&self, nodes: &HashMap<String, NodeRec>) -> Result<Vec<FactSite>> {
+        let mut ids: Vec<String> = nodes
+            .values()
+            .filter(|n| n.is_test && n.file_path.ends_with(".py"))
+            .map(|n| n.id.clone())
+            .collect();
+        ids.sort();
+        self.store.facts_of(&ids, fact::FIXTURE)
+    }
+
+    /// Test code that names the thing without calling it: a test hands a component to what
+    /// shows it (`mount(OrderCard)`), or a command to what runs it. Who is in `known` is left
+    /// out.
+    fn named_in_tests(&mut self, x: &Subject, known: &HashSet<String>) -> Result<Named> {
+        if x.node.label != Symbol {
+            return Ok(Named::default());
+        }
+        let mut naming = self.store.edges(&x.ids(), &[EdgeType::References], Direction::In)?;
+        naming.retain(|e| Certainty::of(e) == Certainty::Certain && !known.contains(&e.from));
+        let nodes = self.nodes(naming.iter().flat_map(|e| [e.from.clone(), e.to.clone()]))?;
+        naming.retain(|e| nodes.get(&e.from).is_some_and(|n| n.is_test));
+        let mut uses: BTreeMap<String, Step> = BTreeMap::new();
+        for e in &naming {
+            uses.entry(e.from.clone()).or_insert_with(|| step(e, &nodes));
+        }
+        let told: HashSet<String> = known.iter().chain(uses.keys()).cloned().collect();
+        Ok(Named {
+            rows: self.edge_rows(&naming, &nodes, |e| e.from.clone()),
+            through: self.reaching(&uses, &told, Certainty::Certain, "which names it")?,
+            nodes,
+        })
+    }
+
     /// Says how much test code was left out because it only serves other tests.
     pub(super) fn note_helpers(&mut self, n: usize) {
         if n > 0 {
@@ -313,6 +475,33 @@ impl Asking<'_> {
             }
         }
         self.reaching(&uses, known, Certainty::Maybe, "which hands it on")
+    }
+
+    /// Tests that call the same method of a type above, or reach code that does: which one runs
+    /// then is not known. Tests in `known` are left out.
+    fn tests_through_bases(&mut self, x: &Subject, known: &HashSet<String>) -> Result<Vec<Row>> {
+        let (calls, nodes) = self.not_told(calls_of_bases(self.store, &x.parts)?, known)?;
+        let is_test = |e: &&EdgeRec| nodes.get(&e.from).is_some_and(|n| n.is_test);
+        let (tests, code): (Vec<&EdgeRec>, Vec<&EdgeRec>) = calls.iter().partition(is_test);
+        let mut uses: BTreeMap<String, Step> = BTreeMap::new();
+        for e in code {
+            let as_unknown = Step {
+                certainty: Certainty::Unknown,
+                ..step(e, &nodes)
+            };
+            uses.entry(e.from.clone()).or_insert(as_unknown);
+        }
+        let tests: Vec<EdgeRec> = tests.into_iter().cloned().collect();
+        let rows = self.edge_rows(&tests, &nodes, |e| e.from.clone());
+        let mut rows: Vec<Row> = rows.into_iter().map(|(_, row)| row).collect();
+        let mut told = known.clone();
+        told.extend(tests.iter().map(|e| e.from.clone()));
+        let how = "which calls that of a base type or an interface";
+        rows.extend(self.reaching(&uses, &told, Certainty::Unknown, how)?);
+        if !rows.is_empty() {
+            self.note_fits(x, (&calls, &nodes))?;
+        }
+        Ok(rows)
     }
 
     /// Tests that reach one of `uses` (a piece of code, and the way it may use
@@ -356,89 +545,4 @@ impl Asking<'_> {
         nearest_first(&mut rows);
         Ok(rows.into_iter().map(|(_, r)| r).collect())
     }
-
-    /// Python tests that take a fixture from among `reached` as a parameter:
-    /// pytest calls the fixture, so no call in the source links the two.
-    pub(super) fn fixtures<'n>(&mut self, reached: impl Iterator<Item = &'n NodeRec>) -> Result<Vec<Row>> {
-        let mut rows: Vec<Row> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut looked = 0;
-        for n in reached {
-            if !n.is_test || !n.file_path.ends_with(".py") || n.kind != kind::FUNCTION || n.name.starts_with("test") {
-                continue;
-            }
-            let body = self.store.symbol_body(&n.id)?.unwrap_or_default();
-            let head: String = body
-                .lines()
-                .take_while(|l| !l.trim_start().starts_with("def "))
-                .collect();
-            if !head.contains("fixture") || !seen.insert(n.id.clone()) {
-                continue;
-            }
-            looked += 1;
-            if looked > 8 {
-                self.stopped = true;
-                break;
-            }
-            let Some(root) = self.opts.root.clone() else { break };
-            // A fixture is seen by the files under its own folder.
-            let folder = n.file_path.rsplit_once('/').map_or("", |(d, _)| d);
-            let own_file = !n.file_path.ends_with("conftest.py");
-            let files: Vec<String> = self
-                .files
-                .iter()
-                .filter(|f| f.ends_with(".py"))
-                .filter(|f| {
-                    if own_file {
-                        **f == n.file_path
-                    } else {
-                        f.starts_with(folder)
-                    }
-                })
-                .cloned()
-                .collect();
-            let read = super::source::lines_with(&root, &files, &n.name, self.until);
-            if !read.complete {
-                self.stopped = true;
-            }
-            let mut at: (String, Vec<NodeRec>) = Default::default();
-            for h in read.hits {
-                if at.0 != h.path {
-                    at = (h.path.clone(), self.store.symbols_of_file(&h.path)?);
-                }
-                let taker =
-                    at.1.iter()
-                        .filter(|s| s.start_line <= h.line && h.line <= s.end_line && s.id != n.id)
-                        .filter(|s| matches!(s.kind.as_str(), kind::FUNCTION | kind::METHOD))
-                        .min_by_key(|s| s.end_line - s.start_line);
-                let Some(t) = taker.filter(|t| t.is_test && takes(&t.signature, &n.name)) else {
-                    continue;
-                };
-                if seen.insert(t.id.clone()) {
-                    rows.push(Row {
-                        text: format!("{} takes the fixture {}", display_name(t), n.name),
-                        name: candidate(t).name,
-                        path: t.file_path.clone(),
-                        line: t.start_line,
-                        end_line: t.end_line,
-                        via: "takes the fixture".into(),
-                        chain: Vec::new(),
-                        id: t.id.clone(),
-                    });
-                }
-            }
-        }
-        rows.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
-        Ok(rows)
-    }
-}
-
-/// True when a Python signature has a parameter of that name.
-pub(super) fn takes(signature: &str, name: &str) -> bool {
-    let Some((_, parameters)) = signature.split_once('(') else {
-        return false;
-    };
-    parameters
-        .split(',')
-        .any(|p| p.split([':', '=', ')']).next().unwrap_or("").trim() == name)
 }

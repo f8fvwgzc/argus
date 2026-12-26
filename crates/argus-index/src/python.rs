@@ -1,29 +1,38 @@
 //! Python extraction: symbols, call sites, import sites and fact sites.
 
+mod constants;
+mod django;
+pub(crate) mod fixtures;
 mod given;
+mod lazy;
 mod objects;
+mod requests;
 mod routers;
 mod schema;
 mod scope;
 mod sql;
 mod strings;
+mod values;
 
-use crate::facts::{self, fact_site, Piece, UrlShape};
+use crate::facts::{self, fact_about, fact_site, Piece, UrlShape};
 use crate::names::{self, Ask, Use};
+use crate::prose::Doc;
 use crate::run::{who_runs, By};
 use crate::stacks::is_called_to_run;
-use crate::{cap_body, unique_ids};
+use crate::{cap_body, is_of_tests, unique_ids};
 use anyhow::{Context, Result};
 use argus_core::{
-    fact, file_id, kind, lang, stable_id, symbol_id, CallSite, FileRec, ImportSite, ParsedFile, SymbolRec,
+    fact, file_id, kind, lang, property, stable_id, symbol_id, CallSite, FileRec, ImportSite, ParsedFile, SymbolRec,
 };
 use given::Given;
+use requests::Requests;
 use routers::Routers;
 use scope::{bindings_of, is_builtin, method_names, Bindings};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use strings::{dotted, text_of};
 use tree_sitter::{Node, Parser};
+use values::Values;
 
 /// Deepest syntax nesting that is followed. Real code stays far below it; the
 /// limit keeps a generated file from overflowing the stack.
@@ -40,8 +49,12 @@ struct Ctx<'a> {
     routers: Routers,
     /// Variables bound to an HTTP session or client.
     http_clients: HashSet<String>,
+    /// What the file knows of the addresses of requests.
+    requests: Requests,
     /// Calls that are a decorator expression, by node id.
     decorator_calls: HashSet<usize>,
+    /// Those of them that are read as a route, by the id of their call site.
+    route_calls: HashSet<String>,
     /// Strings already searched for SQL (as part of a larger expression, or a
     /// docstring), by node id.
     sql_seen: HashSet<usize>,
@@ -60,6 +73,10 @@ struct Ctx<'a> {
     nodes_left: usize,
     /// Variables that were asked for a row that is changed, with their function.
     changed_rows: HashSet<(usize, String)>,
+    /// The names that can stand for a function or a class.
+    values: Values,
+    /// The variables at the top of the file that have a symbol, by the nodes of their names.
+    constants: HashSet<usize>,
     /// Names whose meaning depends on where they are written.
     asks: Vec<Ask>,
     /// Definitions by node id -> the symbol recorded for each.
@@ -80,6 +97,9 @@ struct Scope<'s> {
     /// inside a decorator: the enclosing scope makes that call, while what the
     /// decorator says is about the symbol it decorates.
     caller_id: &'s str,
+    /// Symbol that uses the names found here. Differs from `owner_id` only in the value of a
+    /// constant: what else is found there is about the module.
+    user_id: &'s str,
     /// Directly in a class body (not inside one of its methods).
     in_class: bool,
     /// Name of that class; "" elsewhere.
@@ -106,26 +126,36 @@ fn module_name(path: &str) -> String {
     p.replace('/', ".")
 }
 
+/// `test_*.py`, `*_test.py`, what pytest reads for them, or anything under a folder for tests.
+fn is_test_file(path: &str) -> bool {
+    let (folders, base) = path.rsplit_once('/').unwrap_or(("", path));
+    let is_named_so = base.starts_with("test_") || base.ends_with("_test.py") || base == "conftest.py";
+    is_named_so || is_of_tests(folders.split('/'))
+}
+
 /// Parse one Python file into symbols, call sites, import sites and fact sites.
 pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Result<ParsedFile> {
     let path = rel_path;
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
     let tree = parser.parse(src, None).context("tree-sitter parse failed")?;
-    let base = path.rsplit('/').next().unwrap_or(path);
     let root = tree.root_node();
+    let file_is_test = is_test_file(path);
+    let given = names::python::given_once(root, src);
+    // Nobody looks for what a file of tests has.
+    let of_program = if file_is_test { &[][..] } else { &given };
+    let constants = constants::of_file(of_program, src);
     let mut ctx = Ctx {
         src,
         path,
         service,
-        file_is_test: base.starts_with("test_")
-            || base.ends_with("_test.py")
-            || path.contains("/tests/")
-            || path.starts_with("tests/"),
+        file_is_test,
         module: bindings_of(root, src, None),
         routers: Routers::default(),
         http_clients: HashSet::new(),
+        requests: Requests::default(),
         decorator_calls: HashSet::new(),
+        route_calls: HashSet::new(),
         sql_seen: HashSet::new(),
         running: who_runs(root, src, &is_called_to_run),
         cypher_running: OnceCell::new(),
@@ -134,12 +164,17 @@ pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Re
         given: None,
         nodes_left: objects::MOST_NODES,
         changed_rows: HashSet::new(),
+        values: Values::default(),
+        constants: constants.iter().map(|name| name.id()).collect(),
         asks: Vec::new(),
         defined: HashMap::new(),
         depth: 0,
         out: ParsedFile::default(),
     };
-    ctx.prescan(root);
+    let clients = ctx.prescan(root);
+    requests::read(&given, &clients, &mut ctx);
+    ctx.values
+        .learn_constants(constants.iter().map(|name| text(*name, src)));
     ctx.out.file = Some(FileRec {
         id: file_id(path),
         path: path.to_string(),
@@ -155,7 +190,8 @@ pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Re
         qualified_name: module.clone(),
         kind: kind::MODULE.into(),
         signature: String::new(),
-        doc: docstring(root, src),
+        doc: docstring(root, src).line,
+        prose: String::new(),
         body: String::new(),
         file_path: path.to_string(),
         service: service.to_string(),
@@ -167,6 +203,7 @@ pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Re
         qn: &module,
         owner_id: &module_id,
         caller_id: &module_id,
+        user_id: &module_id,
         in_class: false,
         class_name: "",
         outer_class_id: None,
@@ -174,17 +211,31 @@ pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Re
         locals: None,
     };
     visit(root, &mut ctx, &scope);
+    // `@router.post("/orders")` calls no method `post` that some class here has.
+    let route_calls = std::mem::take(&mut ctx.route_calls);
+    ctx.out.calls.retain(|call| !route_calls.contains(&call.id));
     routers::tell_prefixes(&module_id, &mut ctx);
+    requests::tell_others(&module_id, &mut ctx);
+    django::read(root, &module_id, &mut ctx);
     ctx.out.schema = schema::read(root, &ctx);
-    let meanings = names::python::meanings(root, src, &ctx.asks);
+    ctx.defined.insert(root.id(), module_id.clone());
+    let constants = std::mem::take(&mut ctx.constants);
+    let meanings = names::python::meanings(root, src, &ctx.asks, constants, &ctx.out.imports, file_is_test);
     let types = meanings.type_facts(path, &ctx.asks, &ctx.defined);
+    let type_uses = meanings.type_uses(path, &module_id, &ctx.defined);
+    let lazy = lazy::exports(root, &mut ctx);
+    let at_top = meanings.top_facts(path, &module_id, &ctx.out.imports, &lazy);
     names::tell(path, ctx.asks, &meanings, &ctx.defined, &mut ctx.out);
+    crate::members::add(&mut ctx.out, path, lang::PYTHON, root, src);
+    crate::kept::add(&mut ctx.out, path, lang::PYTHON, root, src, false);
     ctx.out.facts.extend(types);
+    ctx.out.facts.extend(type_uses);
+    ctx.out.facts.extend(at_top);
     unique_ids(&mut ctx.out);
     Ok(ctx.out)
 }
 
-fn docstring(body: Node, src: &[u8]) -> String {
+fn docstring(body: Node, src: &[u8]) -> Doc {
     let mut c = body.walk();
     let first = body.named_children(&mut c).find(|n| n.kind() != "comment");
     if let Some(stmt) = first {
@@ -193,12 +244,12 @@ fn docstring(body: Node, src: &[u8]) -> String {
                 if s.kind() == "string" {
                     let t = text(s, src).trim_matches(|ch| ch == '"' || ch == '\'');
                     let line = t.trim().lines().next().unwrap_or("").trim();
-                    return line.chars().take(200).collect();
+                    return Doc::new(line.chars().take(200).collect(), t.lines());
                 }
             }
         }
     }
-    String::new()
+    Doc::default()
 }
 
 fn visit(node: Node, ctx: &mut Ctx, scope: &Scope) {
@@ -208,6 +259,7 @@ fn visit(node: Node, ctx: &mut Ctx, scope: &Scope) {
     ctx.depth += 1;
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
+        values::note(child, node, ctx, scope);
         match child.kind() {
             "decorated_definition" => {
                 // Decorator expressions are calls made by the enclosing scope.
@@ -220,8 +272,10 @@ fn visit(node: Node, ctx: &mut Ctx, scope: &Scope) {
                 // What a decorator says (a route, a task name, a dependency) is
                 // about the symbol it decorates, whose lines include it.
                 let decorated = def.and_then(|d| symbol_key(d, ctx, scope)).map(|k| k.id);
+                let decorated = decorated.as_deref().unwrap_or(scope.owner_id);
                 let inside = Scope {
-                    owner_id: decorated.as_deref().unwrap_or(scope.owner_id),
+                    owner_id: decorated,
+                    user_id: decorated,
                     ..*scope
                 };
                 for d in &decorators {
@@ -260,18 +314,29 @@ fn visit(node: Node, ctx: &mut Ctx, scope: &Scope) {
                 routers::list_facts(child, ctx, scope);
                 if scope.in_class {
                     model_table(child, ctx, scope);
+                    django::class_facts(child, ctx, scope.owner_id);
                 }
                 visit(child, ctx, scope);
             }
             "assignment" | "augmented_assignment" => {
                 objects::field_facts(child, ctx, scope);
-                visit(child, ctx, scope);
+                // What makes the value of a constant is its own, as the body of a function is.
+                let constant = constants::define(child, ctx, scope);
+                let inside = Scope {
+                    caller_id: constant.as_deref().unwrap_or(scope.caller_id),
+                    user_id: constant.as_deref().unwrap_or(scope.user_id),
+                    ..*scope
+                };
+                visit(child, ctx, &inside);
             }
             "string" | "concatenated_string" | "binary_operator" => {
                 sql::text_facts(child, ctx, scope);
                 // Interpolations can hold calls.
                 visit(child, ctx, scope);
             }
+            "type" => ctx.in_type(|ctx| visit(child, ctx, scope)),
+            // The bases of a class.
+            "argument_list" if node.kind() == "class_definition" => ctx.in_type(|ctx| visit(child, ctx, scope)),
             _ => visit(child, ctx, scope),
         }
     }
@@ -308,7 +373,13 @@ fn define(def: Node, outer: Node, ctx: &mut Ctx, scope: &Scope) -> Option<String
     ctx.defined.insert(def.id(), id.clone());
     let body = def.child_by_field_name("body");
     let sig_end = body.map(|b| b.start_byte()).unwrap_or(def.end_byte());
-    let signature: String = String::from_utf8_lossy(&ctx.src[def.start_byte()..sig_end])
+    let mut c = outer.walk();
+    let mark = outer
+        .named_children(&mut c)
+        .filter(|d| d.kind() == "decorator" && !is_class)
+        .find_map(|d| property::mark(text(decorator_expr(d)?, ctx.src)));
+    let signature: String = (mark.unwrap_or_default().to_string()
+        + &String::from_utf8_lossy(&ctx.src[def.start_byte()..sig_end]))
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -316,13 +387,15 @@ fn define(def: Node, outer: Node, ctx: &mut Ctx, scope: &Scope) -> Option<String
         .chars()
         .take(240)
         .collect();
+    let doc = body.map(|b| docstring(b, ctx.src)).unwrap_or_default();
     ctx.out.symbols.push(SymbolRec {
         id: id.clone(),
         name: name.clone(),
         qualified_name: qn.clone(),
         kind: kind.into(),
         signature,
-        doc: body.map(|b| docstring(b, ctx.src)).unwrap_or_default(),
+        doc: doc.line,
+        prose: doc.prose,
         body: cap_body(&ctx.src[outer.start_byte()..outer.end_byte()]),
         file_path: ctx.path.to_string(),
         service: ctx.service.to_string(),
@@ -339,6 +412,7 @@ fn define(def: Node, outer: Node, ctx: &mut Ctx, scope: &Scope) -> Option<String
             qn: &qn,
             owner_id: &id,
             caller_id: &id,
+            user_id: &id,
             in_class: true,
             class_name: &name,
             outer_class_id: scope.in_class.then_some(scope.owner_id),
@@ -347,11 +421,13 @@ fn define(def: Node, outer: Node, ctx: &mut Ctx, scope: &Scope) -> Option<String
         };
         visit(def, ctx, &inner);
     } else {
+        fixtures::facts(def, outer, ctx, &id);
         let locals = bindings_of(def, ctx.src, scope.locals);
         let inner = Scope {
             qn: &qn,
             owner_id: &id,
             caller_id: &id,
+            user_id: &id,
             in_class: false,
             class_name: "",
             outer_class_id: None,
@@ -361,6 +437,13 @@ fn define(def: Node, outer: Node, ctx: &mut Ctx, scope: &Scope) -> Option<String
         visit(def, ctx, &inner);
     }
     Some(id)
+}
+
+/// The id of a call site, of which a line can have several.
+fn call_id(call: Node, path: &str, caller_id: &str, name: &str) -> String {
+    let start = call.start_position();
+    let (line, column) = (start.row + 1, start.column);
+    stable_id(&["call", path, caller_id, name, &line.to_string(), &column.to_string()])
 }
 
 fn record_call(call: Node, ctx: &mut Ctx, owner_id: &str) {
@@ -387,11 +470,10 @@ fn record_call(call: Node, ctx: &mut Ctx, owner_id: &str) {
     if name.is_empty() {
         return;
     }
-    let line = call.start_position().row as i64 + 1;
-    let col = call.start_position().column.to_string();
+    let line = lines(call).0;
     ctx.ask(f, owner_id, line);
     ctx.out.calls.push(CallSite {
-        id: stable_id(&["call", ctx.path, owner_id, &name, &line.to_string(), &col]),
+        id: call_id(call, ctx.path, owner_id, &name),
         caller_id: owner_id.to_string(),
         file_path: ctx.path.to_string(),
         name,
@@ -537,7 +619,7 @@ fn decorator_expr(decorator: Node) -> Option<Node> {
 }
 
 /// The name that an expression starts with: `load` in `load()`, `util` in
-/// `util.slug()` and in `util.Repo().save()`.
+/// `util.slug()`, in `util.Repo().save()` and in `util.repos["a"].save()`.
 fn first_name(expr: Node) -> Option<Node> {
     first_in(expr).map(|(name, _)| name)
 }
@@ -549,6 +631,7 @@ fn first_in(expr: Node) -> Option<(Node, bool)> {
     while let Some(inner) = match root.kind() {
         "attribute" => root.child_by_field_name("object"),
         "call" => root.child_by_field_name("function"),
+        "subscript" => root.child_by_field_name("value"),
         _ => None,
     } {
         called = root.kind() == "call";
@@ -573,10 +656,12 @@ impl Ctx<'_> {
 
     /// Says that `owner` names what is `written` at `node` without calling it,
     /// when that can be a symbol: what the scopes around it bind the name to is
-    /// known when the whole file has been read.
-    fn mention(&mut self, node: Node, written: &str, kind: &str, owner: &str, at: (i64, i64)) {
+    /// known when the whole file has been read. `as_what` is the kind of the fact and
+    /// its detail.
+    fn mention(&mut self, node: Node, written: &str, as_what: (&str, &str), owner: &str, at: (i64, i64)) {
         if let Some(name) = first_name(node) {
-            let said = fact_site(self.path, owner, kind, written, "", at, true);
+            let (kind, detail) = as_what;
+            let said = fact_site(self.path, owner, kind, written, detail, at, true);
             let place = self.out.facts.len();
             let used = Use::Mentioned { said, place };
             self.asks.push(Ask::new(name, self.src, owner, at.0, used));
@@ -635,19 +720,23 @@ impl Ctx<'_> {
         None
     }
 
-    /// Finds routers and HTTP client variables anywhere in the file.
-    fn prescan(&mut self, root: Node) {
+    /// Finds routers and HTTP client variables anywhere in the file, and returns the latter
+    /// with what they are given.
+    fn prescan<'t>(&mut self, root: Node<'t>) -> Vec<(Node<'t>, Node<'t>)> {
+        let mut clients = Vec::new();
         let (mut of_routers, mut routes, mut aliases, mut is_web) = (Vec::new(), Vec::new(), Vec::new(), false);
         let mut stack = vec![root];
         while let Some(n) = stack.pop() {
+            self.values.learn(n, self.src);
             match n.kind() {
                 "assignment" => {
                     if let (Some(left), Some(right)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) {
-                        self.note_binding(left, right);
+                        clients.extend(self.note_binding(left, right).then_some((left, right)));
                     }
                     aliases.extend(Some(n).filter(|n| routers::is_alias(*n)));
                 }
                 "import_statement" | "import_from_statement" => {
+                    self.requests.learn(n, self.src);
                     self.imports_database |= sql::is_of_database(n, self.src);
                     self.imports_graph |= sql::imports_one_of(n, self.src, sql::GRAPH_LIBRARIES);
                     is_web |= routers::is_web(n, self.src);
@@ -658,7 +747,7 @@ impl Ctx<'_> {
                 "as_pattern" => {
                     let alias = n.child_by_field_name("alias").and_then(|a| a.named_child(0));
                     if let (Some(value), Some(alias)) = (n.named_child(0), alias) {
-                        self.note_binding(alias, value);
+                        clients.extend(self.note_binding(alias, value).then_some((alias, value)));
                     }
                 }
                 _ => {}
@@ -667,15 +756,19 @@ impl Ctx<'_> {
             stack.extend(n.named_children(&mut c));
         }
         routers::read(&of_routers, &routes, &aliases, is_web, self);
+        clients
     }
 
-    fn note_binding(&mut self, target: Node, value: Node) {
+    /// Whether a variable is given an HTTP session or client.
+    fn note_binding(&mut self, target: Node, value: Node) -> bool {
         if value.kind() != "call" {
-            return;
+            return false;
         }
-        let Some(name) = dotted(target, self.src) else { return };
+        let Some(name) = dotted(target, self.src) else {
+            return false;
+        };
         let Some(callee) = value.child_by_field_name("function").and_then(|f| dotted(f, self.src)) else {
-            return;
+            return false;
         };
         let class = callee.rsplit('.').next().unwrap_or("");
         if matches!(
@@ -683,7 +776,9 @@ impl Ctx<'_> {
             "Session" | "session" | "Client" | "AsyncClient" | "ClientSession"
         ) {
             self.http_clients.insert(name);
+            return true;
         }
+        false
     }
 
     /// `requests`, `httpx`, a variable bound to a session or client, or a name that says so.
@@ -713,22 +808,40 @@ impl Ctx<'_> {
         } else {
             (Some(method.to_string()), args.get(0, "url"))
         };
-        let Some((key, literal)) = url.and_then(|n| self.key_of(n, scope.locals)) else {
+        let Some(url) = url else { return };
+        // `cache.get("/k")` is not HTTP: a bare path needs an HTTP client in front, or the
+        // unmistakable `request("GET", "/k")`.
+        let is_sure = (method == "request" && verb.is_some()) || self.is_http_receiver(text(object, self.src));
+        let http_method = verb.map_or_else(|| "ANY".to_string(), |v| v.to_ascii_uppercase());
+        let said = self
+            .key_of(url, scope.locals)
+            .filter(|(key, _)| match facts::url_shape(key) {
+                Some(UrlShape::Absolute) => true,
+                Some(UrlShape::Path) => is_sure,
+                None => false,
+            });
+        let sure = if is_sure { http_method.as_str() } else { "" };
+        let written = said.as_ref().map(|(key, _)| key.as_str());
+        let asked = requests::asked((object, method, sure), url, written, self, scope.locals);
+        if said.is_none() && asked.is_none() {
             return;
-        };
-        let is_call = match facts::url_shape(&key) {
-            Some(UrlShape::Absolute) => true,
-            // `cache.get("/k")` is not HTTP: a bare path needs an HTTP client in
-            // front, or the unmistakable `request("GET", "/k")`.
-            Some(UrlShape::Path) => {
-                (method == "request" && verb.is_some()) || self.is_http_receiver(text(object, self.src))
-            }
-            None => false,
-        };
-        if is_call {
-            let http_method = verb.map_or_else(|| "ANY".to_string(), |v| v.to_ascii_uppercase());
-            self.fact(scope.owner_id, fact::API_CALL, &key, &http_method, lines(call), literal);
         }
+        let is_plain = || text_of(url, self.src).is_some_and(|text| text.plain);
+        let (key, literal, method) = match said {
+            Some((key, literal)) => (key, literal, http_method.as_str()),
+            None => (String::new(), is_plain(), sure),
+        };
+        let site = fact_site(
+            self.path,
+            scope.owner_id,
+            fact::API_CALL,
+            &key,
+            method,
+            lines(call),
+            literal,
+        );
+        let target = asked.map_or(String::new(), |request| request.to_string());
+        self.out.facts.push(fact_about(&target, site));
     }
 
     /// pika `basic_publish(exchange, routing_key, body)`. On the default exchange
@@ -805,7 +918,7 @@ impl Ctx<'_> {
                 self.fact(owner, fact::REFERENCE, &key, "", lines(node), true);
             }
         } else if !is_builtin(root) {
-            self.mention(node, name, fact::REFERENCE, owner, lines(node));
+            self.mention(node, name, (fact::REFERENCE, ""), owner, lines(node));
         }
     }
 
@@ -816,10 +929,10 @@ impl Ctx<'_> {
             // `cur.execute(GET_ORDER)`: SQL kept in a module constant is run by
             // the function that passes it on. Reached through a variable, so not literal.
             let module_constant = scope.locals.is_some_and(|l| !l.holds(&name));
-            match module_constant && self.module.string(&name).is_some() {
-                true => sql::constant_facts(arg, &name, self, scope),
-                false => self.reference(arg, &name, scope.owner_id, scope),
+            if module_constant && self.module.string(&name).is_some() {
+                sql::constant_facts(arg, &name, self, scope);
             }
+            self.reference(arg, &name, scope.user_id, scope);
         }
     }
 }
@@ -845,6 +958,7 @@ fn call_facts(call: Node, ctx: &mut Ctx, scope: &Scope) {
             "basic_publish" => ctx.pika_publish(call, &args, scope),
             "basic_consume" => ctx.pika_consume(call, &args, scope),
             "send_task" => ctx.celery_send(call, &args, scope),
+            "usefixtures" | "getfixturevalue" => fixtures::call_facts(call, &args, ctx, scope),
             _ => {}
         }
         if let Some(object) = f.child_by_field_name("object") {
@@ -855,9 +969,37 @@ fn call_facts(call: Node, ctx: &mut Ctx, scope: &Scope) {
     ctx.references(&args, scope);
 }
 
+/// Decorators that make a function a task, which a worker runs: `@shared_task` and
+/// `@app.task` of Celery, `@actor` of Dramatiq, `@job("low")` of RQ.
+const OF_TASKS: [&str; 5] = ["actor", "job", "periodic_task", "shared_task", "task"];
+
+/// Notes that `def_id` is a task when its decorator says so, and the name it is given.
+fn task_fact(expr: Node, ctx: &mut Ctx, scope: &Scope, def_id: &str) {
+    let made_by = match expr.kind() {
+        "call" => expr.child_by_field_name("function"),
+        _ => Some(expr),
+    };
+    let Some(made_by) = made_by.and_then(|n| dotted(n, ctx.src)) else {
+        return;
+    };
+    if !OF_TASKS.contains(&made_by.rsplit('.').next().unwrap_or(&made_by)) {
+        return;
+    }
+    let args = (expr.kind() == "call").then(|| Args::of(expr, ctx.src));
+    match args.and_then(|args| args.keyword("name")) {
+        Some(name) => {
+            let (name, literal) = ctx.key_of(name, scope.locals).unwrap_or((made_by, false));
+            ctx.fact(def_id, fact::TASK, &name, fact::HAS_NAME, lines(expr), literal);
+        }
+        None => ctx.fact(def_id, fact::TASK, &made_by, "", lines(expr), true),
+    }
+}
+
 /// Facts a decorator declares about the symbol `def_id` it decorates.
 fn decorator_facts(decorator: Node, ctx: &mut Ctx, scope: &Scope, def_id: &str) {
     let Some(expr) = decorator_expr(decorator) else { return };
+    task_fact(expr, ctx, scope, def_id);
+    django::decorator_facts(decorator, expr, ctx, def_id);
     if expr.kind() != "call" {
         // `@login_required`: the decorated symbol references the decorator.
         let Some(name) = dotted(expr, ctx.src) else { return };
@@ -881,31 +1023,30 @@ fn decorator_facts(decorator: Node, ctx: &mut Ctx, scope: &Scope, def_id: &str) 
         "identifier" => (None, text(f, ctx.src)),
         _ => return,
     };
-    match (object, name) {
+    let is_route = match (object, name) {
         // FastAPI `@app.get("/x")`, Flask `@bp.post("/x")`.
         (Some(object), "get" | "post" | "put" | "patch" | "delete" | "head" | "options") => {
-            ctx.expose(
-                expr,
-                object,
-                &[name.to_ascii_uppercase()],
-                args.get(0, "path"),
-                scope,
-                def_id,
-            );
+            let method = name.to_ascii_uppercase();
+            ctx.expose(expr, object, &[method], args.get(0, "path"), scope, def_id)
         }
         // Flask `@app.route("/x", methods=[...])`, FastAPI `@router.api_route(...)`.
         (Some(object), "route" | "api_route") => {
             let methods = route_methods(&args, ctx.src);
             let route = args.get(0, if name == "route" { "rule" } else { "path" });
-            ctx.expose(expr, object, &methods, route, scope, def_id);
+            ctx.expose(expr, object, &methods, route, scope, def_id)
         }
         // celery `@app.task(name="orders.process")`, `@shared_task(name=...)`: the function consumes that task.
         (_, "task" | "shared_task") => {
             if let Some((task, literal)) = args.keyword("name").and_then(|n| ctx.key_of(n, scope.locals)) {
                 ctx.fact(def_id, fact::QUEUE_CONSUME, &task, "topic", lines(expr), literal);
             }
+            false
         }
-        _ => {}
+        _ => false,
+    };
+    if is_route {
+        let call = call_id(expr, ctx.path, scope.caller_id, name);
+        ctx.route_calls.insert(call);
     }
 }
 
@@ -982,16 +1123,28 @@ fn inherits(def: Node, ctx: &mut Ctx, class_id: &str) {
             continue;
         };
         if name != "object" {
-            ctx.mention(named, &name, fact::INHERITS, class_id, lines(base));
+            ctx.mention(named, &name, (fact::INHERITS, ""), class_id, lines(base));
         }
     }
 }
 
 #[cfg(test)]
+mod constant_tests;
+#[cfg(test)]
+mod django_tests;
+#[cfg(test)]
 mod graph_tests;
+#[cfg(test)]
+mod request_tests;
 #[cfg(test)]
 mod router_tests;
 #[cfg(test)]
 mod sql_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod top_tests;
+#[cfg(test)]
+mod type_use_tests;
+#[cfg(test)]
+mod value_tests;

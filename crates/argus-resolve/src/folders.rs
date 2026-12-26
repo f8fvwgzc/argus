@@ -7,7 +7,7 @@
 use crate::edges::Prov;
 use crate::imports::Slot;
 use crate::lookup::Resolver;
-use crate::symbols::{Want, SCRIPT_EXTENSIONS};
+use crate::symbols::{is_script, Want};
 use crate::written::folder_of;
 use argus_core::{fact, folders, normalize_route, project, FactSite, ImportSite, ResolveInput, SymbolRec};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -194,7 +194,7 @@ impl<'a> Projects<'a> {
     /// with a project or a `package.json`. A Python file below a project of Next.js is a
     /// part of another program.
     pub fn program<'f>(&self, file: &'f str) -> Option<&'f str> {
-        if !SCRIPT_EXTENSIONS.iter().any(|ending| file.ends_with(ending)) {
+        if !is_script(file) {
             return None;
         }
         let has_settings = |folder: &str| self.settings.keys().any(|(_, f)| *f == folder);
@@ -238,65 +238,6 @@ impl<'a> Projects<'a> {
         let is_svelte = || packages.into_iter().any(|framework| *framework == project::SVELTEKIT);
         name.ends_with("basepath") || (name == "base" && is_svelte())
     }
-
-    /// The function that the file of a fact names and another file defines, also one
-    /// that a module, an object or a class holds (`books.list`).
-    pub fn imported(
-        &self,
-        resolver: &Resolver<'_, 'a>,
-        f: &'a FactSite,
-        project: &str,
-    ) -> Option<(&'a SymbolRec, Prov)> {
-        let file = f.file_path.as_str();
-        let (name, member) = f.target.split_once('.').unwrap_or((&f.target, ""));
-        let (ix, imports) = (resolver.ix, resolver.imports);
-        let function_in = |from: &str, original: &str| match (original, member) {
-            (_, "") => imports.exported(ix, from, original, name, Want::Function),
-            ("*", _) => imports.exported(ix, from, member, member, Want::Function),
-            _ => {
-                let whole = format!("{}.{original}.{member}", ix.module_of(from)?.qualified_name);
-                ix.member(from, &whole, Want::Member)
-            }
-        };
-        let bound = imports.name(file, name);
-        let module = imports.module(file, name);
-        let module = module.map(|slot| match slot {
-            Slot::One(from) => Slot::One((from, "*")),
-            Slot::Ambiguous => Slot::Ambiguous,
-        });
-        match bound.or(module) {
-            Some(Slot::One((from, original))) => {
-                return Some((function_in(from, original)?, imports.prov(file, name)));
-            }
-            Some(Slot::Ambiguous) => return None,
-            None => {}
-        }
-        // `@/` and `~/` are the folder of the project or its `src`, in nearly every
-        // one. `tsconfig.json` says it, and is not read.
-        let site = self.imports[file]
-            .iter()
-            .filter(|i| i.alias == name)
-            .min_by_key(|i| &i.module)?;
-        let path = site
-            .module
-            .strip_prefix("@/")
-            .or_else(|| site.module.strip_prefix("~/"))?;
-        let mut roots = [joined(project, "src"), project.to_string()];
-        if !file.starts_with(&format!("{}/", roots[0])) {
-            roots.reverse();
-        }
-        for folder in roots {
-            let base = joined(&folder, path);
-            let files = SCRIPT_EXTENSIONS.iter().map(|e| format!("{base}{e}"));
-            let files = files.chain(SCRIPT_EXTENSIONS.iter().map(|e| format!("{base}/index{e}")));
-            for from in files.filter(|f| ix.file(f).is_some()) {
-                if let Some(function) = function_in(&from, &site.name) {
-                    return Some((function, Prov::INFERRED_HIGH));
-                }
-            }
-        }
-        None
-    }
 }
 
 fn joined(folder: &str, name: &str) -> String {
@@ -304,6 +245,34 @@ fn joined(folder: &str, name: &str) -> String {
         "" => name.to_string(),
         _ => format!("{folder}/{name}"),
     }
+}
+
+/// The function that the file of a fact names and another file defines, also one
+/// that a module, an object or a class holds (`books.list`).
+pub(crate) fn imported<'a>(resolver: &Resolver<'_, 'a>, f: &'a FactSite) -> Option<(&'a SymbolRec, Prov)> {
+    let file = f.file_path.as_str();
+    let (name, member) = f.target.split_once('.').unwrap_or((&f.target, ""));
+    let (ix, imports) = (resolver.ix, resolver.imports);
+    if let Some(module) = imports.module(file, name) {
+        let Slot::One((from, of_module)) = module else {
+            return None;
+        };
+        let (function, prov) = imports.exported(ix, from, member, member, Want::Function)?;
+        return Some((function, prov.weaker(of_module)));
+    }
+    let Slot::One((from, original)) = imports.name(file, name)? else {
+        return None;
+    };
+    let (function, prov) = match member {
+        "" => imports.exported(ix, from, original, name, Want::Function)?,
+        _ => {
+            let has_it = |file: &str, name: &str| !ix.at_top(file, name, Want::Nameable).is_empty();
+            let (from, original, prov) = imports.origin_of(from, original, &has_it)?;
+            let whole = format!("{}.{original}.{member}", ix.module_of(from)?.qualified_name);
+            (ix.member(from, &whole, Want::Member)?, prov)
+        }
+    };
+    Some((function, prov.weaker(imports.prov(file, name))))
 }
 
 /// Where the folder `below` is in the path of a file, from the outside in: the

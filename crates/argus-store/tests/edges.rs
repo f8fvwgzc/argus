@@ -4,7 +4,7 @@
 mod common;
 
 use argus_core::{
-    file_id, kind, lang, method, repository_id, service_id, table_id, unresolved_id, Direction, EdgeRec, EdgeType,
+    file_id, kind, lang, method, repository_id, service_id, table_id, unresolved_id, Direction, EdgeRec, EdgeType, Hit,
     NodeLabel, NodeRec, ParsedFile, Resolved,
 };
 use argus_store::{GraphStore, Store};
@@ -324,6 +324,42 @@ fn chain(n: usize) -> (Vec<ParsedFile>, Resolved, Vec<String>) {
         },
         symbol_ids,
     )
+}
+
+/// Short and long lists are looked up in different ways, and so are few types and many.
+#[test]
+fn a_list_of_any_length_finds_the_links_of_its_ids_and_no_others() {
+    let (_dir, store) = open();
+    let (files, mut resolved, symbol_ids) = chain(2500);
+    let orders = table("orders");
+    for (line, id) in (0..).zip(&symbol_ids).step_by(3) {
+        let reads = EdgeType::ReadsFrom;
+        let read = edge(id, &orders.id, reads, 0.9, method::STATIC, "big/part.py", line, line);
+        resolved.edges.push(read);
+    }
+    resolved.nodes.push(orders.clone());
+    store.insert_parsed_bulk(&files, COMMIT, NOW).unwrap();
+    store.replace_edges(&resolved, COMMIT, NOW).unwrap();
+
+    for length in [1, 10, 40, 300, 1100, 2500] {
+        let mut asked = symbol_ids[..length].to_vec();
+        asked.extend(["no-such-id".to_string(), orders.id.clone()]);
+        let these: HashSet<&String> = asked.iter().collect();
+        for types in [&[][..], &[EdgeType::Calls], &[EdgeType::Calls, EdgeType::ReadsFrom]] {
+            for dir in [Direction::Out, Direction::In] {
+                let is_asked = |e: &&EdgeRec| {
+                    let end = match dir {
+                        Direction::Out => &e.from,
+                        Direction::In => &e.to,
+                    };
+                    these.contains(end) && (types.is_empty() || types.contains(&e.edge_type))
+                };
+                let expected = sorted(resolved.edges.iter().filter(is_asked).cloned().collect());
+                let found = store.edges(&asked, types, dir).unwrap();
+                assert!(found == expected, "{length} ids, {types:?}, {dir:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1317,4 +1353,219 @@ fn the_bulk_load_keeps_awkward_values_and_skips_strays() {
             .len(),
         1
     );
+}
+
+/// Every edge of the resolver with the commit and the time it is stored with.
+fn stamps(store: &Store) -> Vec<String> {
+    let types: Vec<&str> = EdgeType::ALL
+        .iter()
+        .map(|t| t.as_str())
+        .filter(|t| *t != "CONTAINS")
+        .collect();
+    raw_rows(
+        store,
+        &format!(
+            "MATCH (a)-[r:{}]->(b) RETURN label(r), a.id, b.id, r.start_line, r.commit, r.created_at \
+             ORDER BY label(r), a.id, b.id, r.start_line;",
+            types.join("|")
+        ),
+    )
+}
+
+/// An index run follows every edited file, and all but a few edges are the same after it.
+#[test]
+fn an_edge_that_is_stored_as_it_should_be_is_not_written_again() {
+    let (_dir, store, _fx, mut resolved) = indexed();
+    let first = stamps(&store);
+    assert_eq!(first.len(), resolved.edges.len());
+    store.replace_edges(&resolved, "later", NOW + 60).unwrap();
+    assert_eq!(store.last_edge_changes(), 0);
+    assert_eq!(stamps(&store), first);
+
+    // The last bit of a confidence, a line, an edge less and one more.
+    let calls: Vec<usize> = (0..resolved.edges.len())
+        .filter(|i| resolved.edges[*i].edge_type == EdgeType::Calls)
+        .collect();
+    let bits = resolved.edges[calls[0]].confidence.to_bits();
+    resolved.edges[calls[0]].confidence = f64::from_bits(bits - 1);
+    resolved.edges[calls[1]].start_line += 1;
+    let new = EdgeRec {
+        edge_type: EdgeType::References,
+        ..resolved.edges[calls[2]].clone()
+    };
+    assert!(!resolved
+        .edges
+        .iter()
+        .any(|e| (e.edge_type, &e.from, &e.to) == (new.edge_type, &new.from, &new.to)));
+    resolved.edges[calls[2]] = new;
+    store.replace_edges(&resolved, "later", NOW + 60).unwrap();
+    assert_eq!(store.last_edge_changes(), 2 + 2 + 1 + 1);
+    let from: Vec<String> = resolved.edges.iter().map(|e| e.from.clone()).collect();
+    let stored = sorted(store.edges(&from, &[], Direction::Out).unwrap());
+    assert_eq!(stored, sorted(resolved.edges.clone()));
+    let written = stamps(&store)
+        .into_iter()
+        .filter(|e| e.ends_with(&format!("later|{}", NOW + 60)));
+    assert_eq!(written.count(), 3);
+
+    // Two edges where there should be one, as nobody should have written them.
+    let one = &resolved.edges[calls[3]];
+    let twice = format!(
+        "MATCH (a:Symbol {{id: '{}'}})-[r:CALLS]->(b:Symbol {{id: '{}'}}) CREATE (a)-[:CALLS {{confidence: \
+         r.confidence, method: r.method, evidence_file: r.evidence_file, start_line: r.start_line, end_line: \
+         r.end_line, commit: r.commit, created_at: r.created_at}}]->(b);",
+        one.from, one.to
+    );
+    store.raw(&twice).unwrap();
+    assert_eq!(stamps(&store).len(), resolved.edges.len() + 1);
+    store.replace_edges(&resolved, COMMIT, NOW).unwrap();
+    assert_eq!(sorted(store.edges(&from, &[], Direction::Out).unwrap()), stored);
+}
+
+/// The same input gives the same graph whether the edges are written one by one or,
+/// when many of a type differ, all anew.
+#[test]
+fn few_edges_and_many_are_brought_in_line_alike() {
+    let (_dir, store, _fx, _small, mut big) = big_fixture();
+    store.replace_edges(&big, COMMIT, NOW).unwrap();
+    let from: Vec<String> = big.edges.iter().map(|e| e.from.clone()).collect();
+    let calls = big.edges.iter().filter(|e| e.edge_type == EdgeType::Calls).count();
+    // Every 100th call, every call, none, every third one gone, and all of them back.
+    let all = big.clone();
+    for (n, step) in [100, 1].into_iter().enumerate() {
+        let of_calls = big.edges.iter_mut().filter(|e| e.edge_type == EdgeType::Calls);
+        of_calls.step_by(step).for_each(|e| e.end_line += 1);
+        store.replace_edges(&big, COMMIT, NOW + 1 + n as i64).unwrap();
+        assert_eq!(store.last_edge_changes(), 2 * calls.div_ceil(step));
+        assert_eq!(store.last_bulk_load_error(), None);
+        let stored = store.edges(&from, &[], Direction::Out).unwrap();
+        assert_eq!(sorted(stored), sorted(big.edges.clone()), "every {step}th");
+    }
+    let mut nth = 0;
+    big.edges.retain(|e| {
+        nth += usize::from(e.edge_type == EdgeType::Calls);
+        e.edge_type != EdgeType::Calls || nth % 3 != 0
+    });
+    for resolved in [&big, &all, &Resolved::default(), &all] {
+        store.replace_edges(resolved, COMMIT, NOW + 9).unwrap();
+        let stored = store.edges(&from, &[], Direction::Out).unwrap();
+        assert_eq!(sorted(stored), sorted(resolved.edges.clone()));
+    }
+}
+
+/// The edges of a node stay with its row, and those of a row that is written anew are
+/// written with it.
+#[test]
+fn endpoints_queues_and_tables_that_stay_keep_their_rows() {
+    let (_dir, store, _fx, mut resolved) = indexed();
+    let place = |label: NodeLabel| {
+        raw_rows(
+            &store,
+            &format!("MATCH (n:{}) RETURN n.id, offset(id(n)) ORDER BY n.id;", label.as_str()),
+        )
+    };
+    let labels = [NodeLabel::ApiEndpoint, NodeLabel::Queue, NodeLabel::DbTable];
+    let before = labels.map(place);
+    assert!(before.iter().all(|rows| !rows.is_empty()), "{before:?}");
+    store.replace_edges(&resolved, COMMIT, NOW + 1).unwrap();
+    assert_eq!(labels.map(place), before);
+
+    let touching = |resolved: &Resolved, id: &str| resolved.edges.iter().filter(|e| e.to == id || e.from == id).count();
+    for label in labels {
+        let node = resolved.nodes.iter_mut().find(|n| n.label == label).unwrap();
+        node.start_line += 1;
+        let id = node.id.clone();
+        store.replace_edges(&resolved, COMMIT, NOW + 2).unwrap();
+        let stored = store.nodes(std::slice::from_ref(&id)).unwrap();
+        assert_eq!(
+            stored,
+            resolved
+                .nodes
+                .iter()
+                .filter(|n| n.id == id)
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert!(touching(&resolved, &id) > 0, "{label:?}");
+        assert_eq!(store.last_edge_changes(), touching(&resolved, &id), "{label:?}");
+    }
+    let from: Vec<String> = resolved.edges.iter().map(|e| e.from.clone()).collect();
+    let stored = store.edges(&from, &[], Direction::Out).unwrap();
+    assert_eq!(sorted(stored), sorted(resolved.edges.clone()));
+}
+
+/// Of the users of a symbol the first ones are given, of names that are equally good
+/// the first ones are shown. Which these are must not depend on which edit came first.
+#[test]
+fn what_comes_first_does_not_depend_on_what_was_written_first() {
+    let hub = sym(
+        &file("shop/hub.py", "shop", lang::PYTHON),
+        "shop.hub",
+        kind::FUNCTION,
+        1,
+        2,
+    );
+    let users: Vec<ParsedFile> = (0..12)
+        .map(|i| {
+            let f = file(&format!("shop/user_{i:02}.py"), "shop", lang::PYTHON);
+            // Twelve functions with the same name, as in twelve scripts.
+            let main = sym(&f, "main.run_everything", kind::FUNCTION, 1, 5);
+            parsed(f, vec![main])
+        })
+        .collect();
+    let of_user = |i: usize| users[i].symbols[0].id.clone();
+    let call = |from: usize, to: &str| {
+        let written_in = format!("shop/user_{from:02}.py");
+        edge(
+            &of_user(from),
+            to,
+            EdgeType::Calls,
+            0.9,
+            method::STATIC,
+            &written_in,
+            2,
+            2,
+        )
+    };
+    // Every one calls the hub, and the first one calls every other.
+    let both = |i: usize| [call(i, &hub.id), call(0, &of_user(i))];
+    let edges = |of: &[usize]| Resolved {
+        edges: of.iter().flat_map(|i| both(*i)).collect(),
+        ..Resolved::default()
+    };
+    let hub_file = parsed(file("shop/hub.py", "shop", lang::PYTHON), vec![hub.clone()]);
+    let made = |parts: &[&[usize]]| {
+        let (dir, store) = open();
+        store.insert_parsed(&hub_file, COMMIT, NOW).unwrap();
+        let mut all: Vec<usize> = Vec::new();
+        for part in parts {
+            for i in *part {
+                store.insert_parsed(&users[*i], COMMIT, NOW).unwrap();
+            }
+            all.extend(*part);
+            store.replace_edges(&edges(&all), COMMIT, NOW).unwrap();
+        }
+        assert_eq!(all.len(), users.len());
+        (dir, store)
+    };
+    let (_dir, at_once) = made(&[&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]]);
+    let (_other, in_parts) = made(&[&[11, 7, 3], &[10, 9], &[0, 8, 5, 1], &[6, 4, 2]]);
+    let mut first: Vec<String> = (0..12).map(of_user).collect();
+    first.sort();
+    let files = |ids: &[String]| -> Vec<(String, bool)> {
+        let of = |id: &String| users.iter().find(|f| f.symbols[0].id == *id).unwrap();
+        ids.iter()
+            .map(|id| (of(id).file.as_ref().unwrap().path.clone(), false))
+            .collect()
+    };
+    for store in [&at_once, &in_parts] {
+        assert_eq!(store.users_of(&hub.id, 5).unwrap(), files(&first[..5]));
+        assert_eq!(store.used_by(&of_user(0), 100).unwrap().len(), 13);
+        let ids = |hits: Vec<Hit>| hits.into_iter().map(|h| h.id).collect::<Vec<_>>();
+        assert_eq!(ids(store.callers(&hub.id, 1).unwrap()), first);
+        // A part of a word is found by the letters, without the index of the words.
+        assert_eq!(ids(store.search("verythi", 5).unwrap()), first[..5]);
+    }
+    let named = |store: &Store| store.used_by(&of_user(0), 4).unwrap();
+    assert_eq!(named(&at_once), named(&in_parts));
 }

@@ -66,7 +66,7 @@ pub(super) fn services(a: &mut Asking, form: Form, x: &Subject, given: Given) ->
         .map(|(_, r)| r)
         .collect();
     let all: Vec<(Certainty, Row)> = direct.iter().chain(&further).cloned().collect();
-    let Told { certain, maybe } = told(&all, &nodes, &x.node);
+    let Told { certain, maybe, .. } = told(&all, &nodes, &x.node);
     let unsure = !open.is_empty() || a.stopped;
     let list = |n: &[String]| first_of(n, 6);
     let name = x.name();

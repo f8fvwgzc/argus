@@ -2,38 +2,53 @@
 //! guess, the same bytes for the same graph and question.
 //!
 //! A question is taken only when it fits one of the fixed [`forms`]. Every
-//! answer says what is certain (read from the source), what may be (matched by
-//! a name alone) and what is not known, in groups of their own. What follows
+//! answer says what is certain (read from the source), what may be (and what
+//! that rests on: [`Guess`]) and what is not known, in groups of their own. What follows
 //! from several edges carries its chain, and the chain is looked up again
 //! before it is shown ([`crate::ontology::check`]). About three calls in ten
 //! have a target the graph does not know, so an answer never says that nothing
 //! calls a thing: it says that the graph knows no caller, how many calls carry
 //! the name, and which lines of the source name it without a link.
 
-mod answers;
+pub(crate) mod answers;
 mod calls;
 mod covers;
 mod data;
 pub mod forms;
+mod guess;
 mod impact;
 mod links;
+mod named;
 mod present;
 mod services;
 mod source;
 mod text;
 mod things;
+mod unknown;
 mod uses;
 mod way;
 
 pub use forms::{Form, EXAMPLES};
+pub use guess::Guess;
+pub(crate) use named::{folders_in_common, is_of_a_test, Named, Names, Place};
+pub(crate) use source::word_at;
 pub use text::render_answer;
 
+use crate::close::most_slips;
+use crate::may_run::{tell_bases, verb, BY_BASE};
+use crate::members;
 use crate::names::{display_name, meanings};
-use crate::ontology::{check_all, explore, relation, Bounds, Certainty, Derived, Explored, Given, Rule, Stopped};
+use crate::ontology::{check_all, explore, Bounds, Certainty, Derived, Explored, Given, Rule, Stopped};
+use crate::pipeline::is_of_another_version;
+use crate::roles::Roles;
+use crate::schema::distance;
+use crate::second_names::second_name;
+use crate::traverse::{holds_members, with_members};
+use crate::whole_type::also_written_in;
 use answers::in_words;
 use anyhow::Result;
 use argus_core::schema::compared;
-use argus_core::{kind, Direction, EdgeRec, NodeLabel, NodeRec};
+use argus_core::{fact, kind, store, symbol_id, Direction, EdgeRec, EdgeType, NodeLabel, NodeRec};
 use argus_store::GraphStore;
 use forms::{Hint, Name};
 use present::Present;
@@ -122,6 +137,9 @@ pub struct Step {
     pub path: String,
     pub line: i64,
     pub certainty: Certainty,
+    /// What it rests on when it is a guess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guess: Option<Guess>,
 }
 
 /// One meaning of a name.
@@ -147,6 +165,9 @@ pub struct IndexState {
     pub at: i64,
     /// False when files have changed since, as far as the caller knows.
     pub fresh: bool,
+    /// It is not fresh because another version of Argus made the graph.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub another_version: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +199,23 @@ impl Default for AskOptions {
     }
 }
 
+/// The kinds of symbols that a question can be about by their name.
+const NAMED_KINDS: [&str; 7] = [
+    kind::FUNCTION,
+    kind::METHOD,
+    kind::CLASS,
+    kind::INTERFACE,
+    kind::TYPE,
+    kind::ENUM,
+    kind::CONSTANT,
+];
+/// Which constants the graph holds: `the constants that ...`.
+const CONSTANTS_KNOWN: &str =
+    "that TypeScript or JavaScript gives out with `export` or that Python names in capitals, \
+                               without those of its test files and those that begin with `_`";
+/// Names offered in place of a mistyped one, at most.
+const CLOSE_NAMES: usize = 3;
+
 /// A refusal in words, with the questions that can be asked.
 pub fn refused(reason: impl Into<String>) -> Answer {
     refused_with(reason, Vec::new())
@@ -192,17 +230,113 @@ fn refused_with(reason: impl Into<String>, candidates: Vec<Candidate>) -> Answer
     })
 }
 
+/// The [`EXAMPLES`] with names of this repository, of what is used most in it. A
+/// question is left out when the repository has nothing that it asks about.
+fn own_examples(store: &dyn GraphStore) -> Result<Vec<String>> {
+    let central: Vec<String> = store
+        .top_ranked(None, None, 50)?
+        .into_iter()
+        .filter(|h| h.kind == kind::FUNCTION || h.kind == kind::METHOD)
+        .map(|h| h.id)
+        .collect();
+    let calls = store.edges(&central, &[EdgeType::Calls], Direction::Out)?;
+    let known = calls.iter().filter(|e| e.confidence > 0.0 && e.from != e.to);
+    let mut called: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for e in known {
+        called.entry(&e.from).or_default().insert(&e.to);
+    }
+    let first_call = |id: &str| called.get(id).and_then(|ids| ids.first().copied());
+    // There is more to say about a function that calls another one.
+    let with_calls = central.iter().find(|id| called.contains_key(id.as_str()));
+    let Some(start) = with_calls.or(central.first()).map(String::as_str) else {
+        return Ok(Vec::new());
+    };
+    // The end of a way of two calls, or of one.
+    let next = first_call(start);
+    let end = next.and_then(first_call).filter(|id| *id != start).or(next);
+    let node = |id: &str| -> Result<Option<NodeRec>> { Ok(store.nodes(&[id.to_string()])?.pop()) };
+    let Some(function) = node(start)? else {
+        return Ok(Vec::new());
+    };
+    let end = match end {
+        Some(id) => node(id)?,
+        None => None,
+    };
+    // The one with the most links of these types, the first by name of several.
+    let most = |label: NodeLabel, types: &[EdgeType], direction: Direction| -> Result<Option<String>> {
+        let mut known = store.nodes_by_label(label, 200)?;
+        known.retain(|n| n.kind != kind::UNRESOLVED);
+        let ids: Vec<String> = known.iter().map(|n| n.id.clone()).collect();
+        let mut links: HashMap<String, usize> = HashMap::new();
+        for e in store.edges(&ids, types, direction)? {
+            *links
+                .entry(if direction == Direction::In { e.to } else { e.from })
+                .or_default() += 1;
+        }
+        let count = |n: &NodeRec| links.get(&n.id).copied().unwrap_or(0);
+        known.sort_by(|a, b| count(b).cmp(&count(a)).then_with(|| a.name.cmp(&b.name)));
+        Ok(known.into_iter().next().map(|n| n.name))
+    };
+    let both_ends = [EdgeType::ExposesApi, EdgeType::CallsApi];
+    let endpoint = most(NodeLabel::ApiEndpoint, &both_ends, Direction::In)?;
+    let use_of_table = [EdgeType::ReadsFrom, EdgeType::WritesTo];
+    let table = most(NodeLabel::DbTable, &use_of_table, Direction::In)?.map(|name| format!("table {name}"));
+    // What stands in the examples, the longer name before one that is a part of it.
+    let own = [
+        ("orders_api/routes.py", Some(function.file_path.clone())),
+        ("endpoints", endpoint.is_some().then(|| "endpoints".to_string())),
+        ("POST /orders", endpoint),
+        ("table orders", table),
+        ("create_order", Some(display_name(&function))),
+        ("send_email", end.as_ref().map(display_name)),
+        (
+            "orders_api",
+            most(NodeLabel::Service, &[EdgeType::DependsOn], Direction::In)?,
+        ),
+    ];
+    // Marks first: a name of the repository can have one of the examples in it.
+    let mark = |i: usize| format!("\u{1}{i}");
+    let questions = EXAMPLES.iter().filter_map(|example| {
+        // Asked who uses it, the function that is called has more to tell.
+        let example = match end.is_some() && (example.starts_with("who calls") || example.starts_with("what breaks")) {
+            true => example.replace("create_order", "send_email"),
+            false => example.to_string(),
+        };
+        let marked = own.iter().enumerate();
+        let marked = marked.fold(example, |q, (i, (name, _))| q.replace(name, &mark(i)));
+        own.iter().enumerate().try_fold(marked, |q, (i, (_, here))| match here {
+            Some(here) => Some(q.replace(&mark(i), here)),
+            None => (!q.contains(&mark(i))).then_some(q),
+        })
+    });
+    Ok(questions.collect())
+}
+
 /// Said of a graph that [`GraphStore::is_emptied`].
 pub const EMPTIED: &str =
     "An older version of Argus made the code graph of this repository, and the update emptied it. \
      Run `argus index` in the folder to fill it again.";
 
-/// Answer a question about the code in `store`.
+/// Answer a question about the code in `store`. The questions that stand under a refusal have
+/// names of this repository.
 pub fn ask(store: &dyn GraphStore, question: &str, opts: &AskOptions) -> Result<Answer> {
+    let mut answer = answer_to(store, question, opts)?;
+    if let Answer::Refused(no) = &mut answer {
+        if no.forms.iter().eq(EXAMPLES.iter()) {
+            let own = own_examples(store)?;
+            if !own.is_empty() {
+                no.forms = own;
+            }
+        }
+    }
+    Ok(answer)
+}
+
+fn answer_to(store: &dyn GraphStore, question: &str, opts: &AskOptions) -> Result<Answer> {
     let Some(asked) = forms::understand(question) else {
         return Ok(refused(
-            "This question fits none of the fixed forms, so it is not answered: a guess would look like an answer. \
-             Ask it in one of these forms, with one name for each thing.",
+            "This question fits none of the fixed forms, so it is not answered: a guess would look like an answer. Ask \
+             it in one of these forms, with one name for each thing.",
         ));
     };
     let wanted: Vec<String> = opts
@@ -226,11 +360,7 @@ pub fn ask(store: &dyn GraphStore, question: &str, opts: &AskOptions) -> Result<
             ),
         }));
     }
-    let hashes: HashMap<String, String> = store
-        .file_hashes()?
-        .into_iter()
-        .map(|(path, (_, hash))| (path, hash))
-        .collect();
+    let hashes = file_hashes(store)?;
     if hashes.is_empty() {
         return Ok(refused(match store.is_emptied()? {
             true => EMPTIED,
@@ -248,30 +378,23 @@ pub fn ask(store: &dyn GraphStore, question: &str, opts: &AskOptions) -> Result<
         graph: store,
         gone: &gone,
     };
-    let mut paths: Vec<String> = hashes.keys().filter(|f| !gone.contains(*f)).cloned().collect();
-    paths.sort();
-    if paths.is_empty() {
+    let mut asking = Asking::new(store, opts, &hashes, &gone);
+    if asking.files.is_empty() {
         return Ok(refused(
             "Every file of this repository is gone since it was indexed. Index it again to ask about it.",
         ));
     }
-    let mut asking = Asking {
-        store: if gone.is_empty() { store } else { &present },
-        graph: store,
-        opts,
-        until: Instant::now() + opts.time,
-        wanted,
-        hashes: &hashes,
-        gone: &gone,
-        files: paths,
-        notes: Vec::new(),
-        stopped: false,
-        others: Vec::new(),
-        refuted: 0,
-        steps: None,
-        changed: BTreeSet::new(),
-    };
+    if !gone.is_empty() {
+        asking.store = &present;
+    }
+    asking.wanted = wanted;
     answers::answer(&mut asking, &asked)
+}
+
+/// The hash of every file when it was indexed, by path.
+fn file_hashes(store: &dyn GraphStore) -> Result<HashMap<String, String>> {
+    let files = store.file_hashes()?.into_iter();
+    Ok(files.map(|(path, (_, hash))| (path, hash)).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +431,9 @@ struct Asking<'a> {
     steps: Option<usize>,
     /// Files of listed rows that were changed since they were indexed.
     changed: BTreeSet<String>,
+    /// The lines with calls by a name of the question that can mean nothing of the
+    /// repository, and how many such calls each has.
+    not_of_here: HashMap<(String, i64), usize>,
 }
 
 /// Databases with a table of one name that are listed with their ids.
@@ -317,8 +443,8 @@ const TABLES_TOLD_APART: usize = 6;
 struct Subject {
     node: NodeRec,
     /// The node and what belongs to it: the members of a class, the symbols of
-    /// a file, the table of this name in every other database. Every one of them
-    /// is asked about.
+    /// a file, the table of this name in every other database, the reducer of an
+    /// action. Every one of them is asked about.
     parts: Vec<NodeRec>,
 }
 
@@ -327,9 +453,11 @@ impl Subject {
         self.parts.iter().map(|n| n.id.clone()).collect()
     }
 
-    /// A class or a file: something with parts, whose own inside is not a use.
+    /// A class or a file, or an action with its reducer: something with parts, whose own
+    /// inside is not a use.
     fn is_whole(&self) -> bool {
-        self.node.label == NodeLabel::File || holds_members(&self.node)
+        let has_parts = self.node.label == NodeLabel::Symbol && self.parts.len() > 1;
+        self.node.label == NodeLabel::File || holds_members(&self.node) || has_parts
     }
 
     /// `` `create_order` `` for a sentence.
@@ -343,10 +471,6 @@ enum Meant {
     One(Subject),
     /// The answer that has to be given instead: a choice, or nothing of that name.
     Instead(Answer),
-}
-
-fn holds_members(n: &NodeRec) -> bool {
-    n.label == NodeLabel::Symbol && matches!(n.kind.as_str(), kind::CLASS | kind::INTERFACE | kind::TYPE | kind::ENUM)
 }
 
 /// What a node is, in one word.
@@ -435,6 +559,36 @@ fn first_of(parts: &[String], most: usize) -> String {
     in_words(&shown)
 }
 
+impl<'a> Asking<'a> {
+    /// A question about the graph in `store`, without the files that are `gone`.
+    fn new(
+        store: &'a dyn GraphStore,
+        opts: &'a AskOptions,
+        hashes: &'a HashMap<String, String>,
+        gone: &'a HashSet<String>,
+    ) -> Self {
+        let mut files: Vec<String> = hashes.keys().filter(|f| !gone.contains(*f)).cloned().collect();
+        files.sort();
+        Asking {
+            store,
+            graph: store,
+            opts,
+            until: Instant::now() + opts.time,
+            wanted: Vec::new(),
+            hashes,
+            gone,
+            files,
+            notes: Vec::new(),
+            stopped: false,
+            others: Vec::new(),
+            refuted: 0,
+            steps: None,
+            changed: BTreeSet::new(),
+            not_of_here: HashMap::new(),
+        }
+    }
+}
+
 impl Asking<'_> {
     fn note(&mut self, text: impl Into<String>) {
         let text = text.into();
@@ -458,6 +612,16 @@ impl Asking<'_> {
                 Hint::Kinds(kinds) => n.label == NodeLabel::Symbol && kinds.contains(&n.kind.as_str()),
                 Hint::Symbol => n.label == NodeLabel::Symbol,
             });
+        }
+        Ok(found)
+    }
+
+    /// [`Asking::meanings_of`], and the answer says it when `name` is only what some file calls
+    /// them.
+    fn found_for(&mut self, name: &Name) -> Result<Vec<NodeRec>> {
+        let found = self.meanings_of(name)?;
+        if let Some(said) = second_name(self.store, &name.text, &found)? {
+            self.note(said);
         }
         Ok(found)
     }
@@ -497,8 +661,8 @@ impl Asking<'_> {
     /// The thing `name` stands for; `place` says which name of the question it
     /// is. `labels` are the labels the form can be asked about, the likeliest
     /// first: the first one that fits is meant, and things under a later one
-    /// are only mentioned. Production code comes before tests and code before
-    /// documents.
+    /// are only mentioned. What people write comes before what is generated or
+    /// copied, that before tests, and code before documents.
     fn meant(&mut self, name: &Name, place: usize, labels: &[NodeLabel]) -> Result<Meant> {
         if let Some(id) = self.wanted.get(place).cloned() {
             return match self.chosen(&id, name, labels)? {
@@ -506,7 +670,7 @@ impl Asking<'_> {
                 Err(no) => Ok(Meant::Instead(no)),
             };
         }
-        let found = self.meanings_of(name)?;
+        let found = self.found_for(name)?;
         if found.is_empty() {
             return Ok(Meant::Instead(self.nothing_called(name, labels)?));
         }
@@ -520,10 +684,11 @@ impl Asking<'_> {
                 labels_in_words(labels)
             ))));
         }
+        let roles = Roles::read(self.store)?;
         let rank = |n: &NodeRec| {
             let document = n.label == NodeLabel::Symbol && n.kind == kind::SECTION;
             let label = labels.iter().position(|l| *l == n.label).unwrap_or(labels.len());
-            (document, n.is_test, label)
+            (document, roles.place(n), label)
         };
         let best = found.iter().map(&rank).min().unwrap_or_default();
         let (chosen, others): (Vec<NodeRec>, Vec<NodeRec>) = found.iter().cloned().partition(|n| rank(n) == best);
@@ -546,7 +711,11 @@ impl Asking<'_> {
             self.others.extend(others);
             return self.subject(one);
         }
-        if let Some(subject) = self.table_of_each_database(&chosen) {
+        let of_all = match self.action_and_reducer(&chosen)? {
+            None => self.table_of_each_schema(&chosen),
+            both => both,
+        };
+        if let Some(subject) = of_all {
             self.others.extend(others);
             return Ok(Meant::One(subject));
         }
@@ -575,10 +744,38 @@ impl Asking<'_> {
         }))))
     }
 
-    /// Tables of one name, each in another database: one for every product
+    /// An action of Redux and the reducer that it is made of, `addItem` and
+    /// `cartSlice.addItem`: code uses the first, and what it does stands in the second. So
+    /// they are asked about together.
+    fn action_and_reducer(&self, chosen: &[NodeRec]) -> Result<Option<Subject>> {
+        let (action, reducer) = match chosen {
+            [a, b] if display_name(a) == a.name => (a, b),
+            [a, b] if display_name(b) == b.name => (b, a),
+            _ => return Ok(None),
+        };
+        if action.file_path != reducer.file_path || action.name != reducer.name {
+            return Ok(None);
+        }
+        let (slice, _) = reducer.qualified_name.rsplit_once('.').unwrap_or_default();
+        let slice = symbol_id(&reducer.file_path, slice, kind::CONSTANT);
+        let of_library = self.store.facts_of(&[slice], fact::STORE)?;
+        let uses = self.store.edges(
+            std::slice::from_ref(&action.id),
+            &[EdgeType::References],
+            Direction::Out,
+        )?;
+        let is_of_redux = of_library.iter().any(|f| f.key == store::REDUX);
+        let is_made_of = is_of_redux && uses.iter().any(|e| e.to == reducer.id);
+        Ok(is_made_of.then(|| Subject {
+            node: action.clone(),
+            parts: vec![action.clone(), reducer.clone()],
+        }))
+    }
+
+    /// Tables of one name, each in another schema: one for every product
     /// (`db/mysql`, `db/postgres`) or for every service. Which of them a line of
     /// code works with is often not written, so they are asked about together.
-    fn table_of_each_database(&mut self, chosen: &[NodeRec]) -> Option<Subject> {
+    fn table_of_each_schema(&mut self, chosen: &[NodeRec]) -> Option<Subject> {
         let first = chosen.first()?;
         let name = compared(&first.name);
         if !chosen
@@ -590,12 +787,12 @@ impl Asking<'_> {
         let mut parts = chosen.to_vec();
         parts.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
         let of_each = parts.iter().map(|n| {
-            let database = n.kind.split_once(':').map_or("no file", |(_, name)| name);
-            format!("{} ({database})", n.id)
+            let schema = n.kind.split_once(':').map_or("no file", |(_, name)| name);
+            format!("{} ({schema})", n.id)
         });
         self.note(format!(
             "{} have a table `{}`, and this is about all of them. For one, ask again with its id as the target: {}.",
-            count_of(parts.len(), "database", "databases"),
+            count_of(parts.len(), "schema", "schemas"),
             first.name,
             named(of_each, TABLES_TOLD_APART)
         ));
@@ -623,17 +820,9 @@ impl Asking<'_> {
 
     fn subject(&mut self, node: NodeRec) -> Result<Meant> {
         let node = self.as_file(node)?;
-        let mut parts = vec![node.clone()];
-        if node.label == NodeLabel::File {
-            parts.extend(self.store.symbols_of_file(&node.file_path)?);
-        } else if holds_members(&node) {
-            let inside = format!("{}.", node.qualified_name);
-            parts.extend(
-                self.store
-                    .symbols_of_file(&node.file_path)?
-                    .into_iter()
-                    .filter(|n| n.qualified_name.starts_with(&inside)),
-            );
+        let parts = with_members(self.store, std::slice::from_ref(&node))?;
+        if let Some(places) = also_written_in(self.store, &node)? {
+            self.note(format!("{places} This is about all of it."));
         }
         Ok(Meant::One(Subject { node, parts }))
     }
@@ -657,45 +846,87 @@ impl Asking<'_> {
                 )));
             }
         }
-        let text = crate::names::clean_target(&name.text).text;
-        let last = text.rsplit(['.', ':', '/']).next().unwrap_or(&text);
-        let mut near: Vec<String> = Vec::new();
-        for hit in self
-            .store
-            .find_prefix(last, 5)?
-            .into_iter()
-            .chain(self.store.search(last, 5)?)
-        {
-            if !near.contains(&hit.id) {
-                near.push(hit.id);
-            }
+        if let Some(other) = self.called_otherwise(name, labels)? {
+            return Ok(other);
         }
-        near.truncate(5);
-        let nodes = self.nodes(near.clone())?;
-        let similar: Vec<Candidate> = near
-            .iter()
-            .filter_map(|id| nodes.get(id))
-            .filter(|n| labels.contains(&n.label))
-            .map(candidate)
-            .collect();
-        Ok(refused_with(
-            format!(
-                "Nothing in the graph is called `{}`. It holds functions, classes, methods, types, files, services, \
-                 endpoints, tables and queues of this repository, but no variables, constants or library code.{}{}",
+        let of_its_kind = self.close_of_its_kind(name, labels)?;
+        // A field of a class is no answer to who reads the `table total`.
+        let mut members = match (&of_its_kind, name.hint) {
+            (Some(_), Some(_)) => Vec::new(),
+            _ => members::called(self.store, &name.text)?,
+        };
+        if of_its_kind.is_some() {
+            members.retain(|m| labels.contains(&m.owner.label));
+        }
+        if !members.is_empty() {
+            let owners = members.iter().map(|m| &m.owner).filter(|n| labels.contains(&n.label));
+            return Ok(refused_with(
+                members::told(&members),
+                owners.take(5).map(candidate).collect(),
+            ));
+        }
+        if let Some(other) = of_its_kind {
+            return Ok(other);
+        }
+        let similar = self.close_things(name, labels)?;
+        // The question is a good one, only its name is not: no other forms.
+        Ok(Answer::Refused(Refused {
+            answered: false,
+            reason: format!(
+                "Nothing in the graph is called `{}`. It holds functions, classes, methods, types with their fields, \
+                 files, services, endpoints, tables with their columns and queues of this repository, and the \
+                 constants {CONSTANTS_KNOWN}. Other variables and library code are not in it.{}{}",
                 name.text,
-                if self.opts.fresh {
-                    ""
-                } else {
-                    " Files have changed since it was indexed, so a new name can be missing."
-                },
+                self.can_be_missing(),
                 if similar.is_empty() {
                     ""
                 } else {
                     " Names that are close are listed."
                 }
             ),
-            similar,
-        ))
+            forms: Vec::new(),
+            candidates: similar,
+        }))
+    }
+
+    /// Names of the code that a slip of the finger turns into this one, the
+    /// closest first: `buildInvoise` is close to `buildInvoice`.
+    fn close_names(&self, typed: &str) -> Vec<String> {
+        let typed = typed.to_lowercase();
+        let length = typed.chars().count();
+        let most = most_slips(length);
+        if most == 0 {
+            return Vec::new();
+        }
+        let mut close: Vec<(usize, String)> = self
+            .store
+            .symbol_names(&NAMED_KINDS)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|name| name.chars().count().abs_diff(length) <= most)
+            .map(|name| (distance(&typed, &name.to_lowercase()), name))
+            .filter(|(apart, _)| *apart <= most)
+            .collect();
+        close.sort();
+        close.truncate(CLOSE_NAMES);
+        close.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// Another version of Argus made the graph, so it is not as this one reads the files.
+    fn is_of_another_version(&self) -> bool {
+        !self.opts.fresh && is_of_another_version(self.graph)
+    }
+
+    /// Why the graph can lack a name that is in the files, behind a sentence that says that it
+    /// does. Empty when it holds the files as they are.
+    fn can_be_missing(&self) -> &'static str {
+        match self.opts.fresh {
+            true => "",
+            false if self.is_of_another_version() => {
+                " Another version of Argus made this graph, so a name that this one reads can be missing."
+            }
+            false => " Files have changed since it was indexed, so a new name can be missing.",
+        }
     }
 
     fn index(&self) -> Result<IndexState> {
@@ -705,6 +936,7 @@ impl Asking<'_> {
             files: self.files.len(),
             at: run.map_or(0, |r| if r.finished_at > 0 { r.finished_at } else { r.started_at }),
             fresh: self.opts.fresh,
+            another_version: self.is_of_another_version(),
         })
     }
 
@@ -717,6 +949,7 @@ impl Asking<'_> {
         let mut holds = verdicts.iter().map(|v| v.is_ok());
         found.facts.retain(|_| holds.next().unwrap_or(false));
         self.refuted += before - found.facts.len();
+        tell_bases(self.store, found.facts.iter_mut().flat_map(|f| &mut f.premises))?;
         match found.stopped {
             Some(Stopped::Time) => self.stopped = true,
             Some(Stopped::Nodes) => {
@@ -770,10 +1003,16 @@ impl Asking<'_> {
             self.note(text);
         }
         if !self.opts.fresh {
-            self.note(
-                "Files have changed since the repository was indexed, so a line can be off, a new use missing and a \
-                 listed one gone.",
-            );
+            self.note(match self.is_of_another_version() {
+                true => {
+                    "Another version of Argus made this graph, so a link that this one finds can be missing until the \
+                     repository is indexed again."
+                }
+                false => {
+                    "Files have changed since the repository was indexed, so a line can be off, a new use missing and \
+                     a listed one gone."
+                }
+            });
             if !self.gone.is_empty() {
                 let mut gone: Vec<String> = self.gone.iter().cloned().collect();
                 gone.sort();
@@ -788,6 +1027,15 @@ impl Asking<'_> {
             self.note_changed(&groups);
         }
         let mut notes = self.notes.clone();
+        // The rows of a way are its steps, the certain ones too.
+        let is_open_route = |r: &Row| match r.chain.as_slice() {
+            [] => form != Form::Path && Guess::of_row(r) == Guess::Route,
+            steps => steps.iter().any(|s| s.guess == Some(Guess::Route)),
+        };
+        let mut maybe = groups.iter().filter(|g| g.certainty == Certainty::Maybe);
+        if maybe.any(|g| g.rows.iter().any(is_open_route)) {
+            notes.push(guess::ABOUT_ROUTES.to_string());
+        }
         if let Some(steps) = self.steps {
             notes.push(format!("Links further than {steps} steps away were not all followed."));
         }
@@ -843,13 +1091,14 @@ impl Asking<'_> {
     }
 
     /// `rows` split into what is certain and what may be, the first under
-    /// `title`, the second under the same with a word about why.
+    /// `title`, the second under the same with why it may be.
     fn groups(&self, title: &str, rows: Vec<(Certainty, Row)>) -> Vec<Group> {
         let (certain, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(c, _)| *c == Certainty::Certain);
+        let why = Guess::of_rows(&rest).words();
         let rows = |list: Vec<(Certainty, Row)>| list.into_iter().map(|(_, r)| r).collect();
         vec![
             self.group(title, Certainty::Certain, rows(certain)),
-            self.group(&format!("{title}, matched by name only"), Certainty::Maybe, rows(rest)),
+            self.group(&format!("{title}, {why}"), Certainty::Maybe, rows(rest)),
         ]
     }
 }
@@ -858,15 +1107,16 @@ impl Asking<'_> {
 fn labels_in_words(labels: &[NodeLabel]) -> String {
     let mut words: Vec<&str> = labels
         .iter()
-        .map(|l| match l {
-            NodeLabel::Symbol => "functions and classes",
-            NodeLabel::File => "files",
-            NodeLabel::Service => "services",
-            NodeLabel::Repository => "repositories",
-            NodeLabel::ApiEndpoint => "endpoints",
-            NodeLabel::DbTable => "tables",
-            NodeLabel::Queue => "queues",
+        .flat_map(|l| match l {
+            NodeLabel::Symbol => &["functions", "classes", "constants"][..],
+            NodeLabel::File => &["files"],
+            NodeLabel::Service => &["services"],
+            NodeLabel::Repository => &["repositories"],
+            NodeLabel::ApiEndpoint => &["endpoints"],
+            NodeLabel::DbTable => &["tables"],
+            NodeLabel::Queue => &["queues"],
         })
+        .copied()
         .collect();
     match words.pop() {
         None => String::new(),
@@ -883,7 +1133,7 @@ fn said(e: &EdgeRec, nodes: &HashMap<String, NodeRec>) -> String {
             .map(display_name)
             .unwrap_or_else(|| id.strip_prefix("unresolved:").unwrap_or(id).to_string())
     };
-    format!("{} {} {}", name(&e.from), relation(e.edge_type).verb, name(&e.to))
+    format!("{} {} {}", name(&e.from), verb(e), name(&e.to))
 }
 
 fn step(e: &EdgeRec, nodes: &HashMap<String, NodeRec>) -> Step {
@@ -892,6 +1142,7 @@ fn step(e: &EdgeRec, nodes: &HashMap<String, NodeRec>) -> Step {
         path: e.evidence_file.clone(),
         line: e.start_line,
         certainty: Certainty::of(e),
+        guess: (Certainty::of(e) == Certainty::Maybe).then(|| Guess::of(e)),
     }
 }
 
@@ -903,7 +1154,7 @@ fn edge_row(e: &EdgeRec, about: &NodeRec, nodes: &HashMap<String, NodeRec>) -> R
         path: e.evidence_file.clone(),
         line: e.start_line,
         end_line: e.end_line,
-        via: relation(e.edge_type).verb.to_string(),
+        via: if e.method == BY_BASE { BY_BASE } else { verb(e) }.to_string(),
         chain: Vec::new(),
         id: about.id.clone(),
     }
@@ -928,9 +1179,15 @@ fn chain_row(text: String, about: &NodeRec, fact: &Derived, nodes: &HashMap<Stri
 fn steps(fact: &Derived, nodes: &HashMap<String, NodeRec>) -> Vec<Step> {
     let premises = fact.premises.iter().enumerate();
     premises
-        .map(|(i, e)| Step {
-            certainty: fact.certainty_at(i),
-            ..step(e, nodes)
+        .map(|(i, e)| {
+            let (step, certainty) = (step(e, nodes), fact.certainty_at(i));
+            // Two uses of a table meet there by its name.
+            let guess = (certainty == Certainty::Maybe).then(|| step.guess.unwrap_or(Guess::Name));
+            Step {
+                certainty,
+                guess,
+                ..step
+            }
         })
         .collect()
 }
@@ -976,6 +1233,7 @@ mod tests {
                         path: "b.py".into(),
                         line: 3,
                         certainty: Certainty::Certain,
+                        guess: None,
                     }],
                     id: "0123".into(),
                 }],
@@ -988,6 +1246,7 @@ mod tests {
                 files: 2,
                 at: 1_800_000_000,
                 fresh: true,
+                another_version: false,
             },
         }));
         let json = serde_json::to_value(&found).unwrap();

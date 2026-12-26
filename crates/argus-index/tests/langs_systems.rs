@@ -182,8 +182,9 @@ fn unresolved_call(input: &ResolveInput, res: &Resolved, from: &str, name: &str)
     assert_eq!((e.method.as_str(), e.confidence), (method::UNRESOLVED, 0.0));
 }
 
-/// These languages have no import sites, so only the same file can make a call
-/// static: a static call edge that crosses files was matched by name alone.
+/// Only the same file can make a call static where a language has no import sites, and
+/// where one file is all there is: a static call edge that crosses files was matched by
+/// name alone.
 fn static_stays_in_file(input: &ResolveInput, res: &Resolved) {
     let file = |id: &str| input.symbols.iter().find(|s| s.id == id).map(|s| s.file_path.clone());
     for e in res
@@ -333,8 +334,9 @@ fn rust_impl_blocks_traits_and_closures() {
         "pub fn checkout(cart: &Cart) -> String"
     );
 
-    // Calls: `Self::` is self, `Type::f` and module paths keep the path, chains
-    // keep the call they are made on, closures belong to their function.
+    // Calls: `Self::` is self, `Type::f` and module paths keep the path (one name
+    // of a module with its `::`), chains keep the call they are made on, closures
+    // belong to their function.
     has_call(&p, "shop.cart.Cart.new", "with_items", "self");
     has_call(&p, "shop.cart.Cart.new", "new", "Vec");
     has_call(&p, "shop.cart.Cart.subtotal", "iter", "self.items");
@@ -352,7 +354,8 @@ fn rust_impl_blocks_traits_and_closures() {
     has_call(&p, "shop.cart.checkout", "gross", "cart");
     has_call(&p, "shop.cart.checkout", "format_money", "crate::money");
     has_call(&p, "shop.cart.checkout", "apply_tax", "");
-    assert!(p.imports.is_empty());
+    let imports: Vec<_> = p.imports.iter().map(|i| (&*i.module, &*i.name, &*i.alias)).collect();
+    assert_eq!(imports, [("std", "fmt", "fmt")]);
 
     assert_eq!(
         rationale(&p),
@@ -388,8 +391,8 @@ fn rust_resolution_keeps_provenance() {
     // `self.price()` in a trait default method: which impl runs is not written.
     let e = call_edge(&input, &res, "shop.cart.Priced.gross", "shop.cart.Cart.price");
     assert_ne!(e.method, method::STATIC);
-    // Into another file: by name only.
-    inferred_call(&input, &res, "shop.cart.checkout", "shop.money.format_money");
+    // Into another file: by its path, and else by name only.
+    static_call(&input, &res, "shop.cart.checkout", "shop.money.format_money", 0.90);
     inferred_call(&input, &res, "shop.report.report", "shop.money.format_money");
     unresolved_call(&input, &res, "shop.report.report", "summarize");
     // A parameter whose type is written with its path.
@@ -506,7 +509,7 @@ fn rust_nested_modules_generic_impls_macros_and_unicode() {
     has_call(&p, "geo.lib.geometry.shapes.Stack.push", "grow", "self");
     has_call(&p, "geo.lib.geometry.shapes.Stack.push", "push", "self.items");
     has_call(&p, "geo.lib.geometry.shapes.größe", "len", "s.items");
-    has_call(&p, "geo.lib.geometry.area_of", "größe", "shapes");
+    has_call(&p, "geo.lib.geometry.area_of", "größe", "shapes::");
     has_call(&p, "geo.lib.parse_all", "filter_map", "xs.iter()");
     assert!(calls_of(&p, "geo.lib.parse_all").iter().any(|(n, _)| n == "collect"));
     assert!(calls_of(&p, "geo.lib.parse_all")
@@ -707,6 +710,23 @@ impl Shape {
     }
 }
 "##;
+
+/// What stands for a type is its own text, also where a block for it comes first.
+#[test]
+fn rust_an_impl_above_the_type_is_not_the_type() {
+    let src = "impl Priced for Cart {\n    fn price(&self) {}\n}\n\n/// What a customer picked.\npub struct Cart {\n    items: u8,\n}\n\nimpl From<Cart> for Total {\n    fn from(cart: Cart) {}\n}\n";
+    let p = parse("shop/cart.rs", src);
+    has(&p, src, "shop.cart.Cart", C, "pub struct Cart", "}");
+    let cart = sym(&p.symbols, "shop.cart.Cart");
+    assert_eq!(cart.signature, "pub struct Cart");
+    assert_eq!(cart.doc, "What a customer picked.");
+    has(&p, src, "shop.cart.Cart.price", M, "fn price", "");
+    // The file has no `Total` but the block.
+    assert_eq!(
+        sym(&p.symbols, "shop.cart.Total").signature,
+        "impl From<Cart> for Total"
+    );
+}
 
 /// `self.area()` inside `impl Shape` names `Shape::area` as surely for an enum
 /// as for a struct.

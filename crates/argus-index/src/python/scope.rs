@@ -4,6 +4,7 @@
 use super::strings::text_of;
 use super::text;
 use crate::facts::Piece;
+use crate::names::python::captured;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -57,9 +58,13 @@ impl Collector {
         while let Some(n) = stack.pop() {
             match n.kind() {
                 "identifier" => self.bind(text(n, src), None),
+                // Behind an `as` a tuple and a list are written like values.
                 "pattern_list"
                 | "tuple_pattern"
                 | "list_pattern"
+                | "tuple"
+                | "list"
+                | "parenthesized_expression"
                 | "list_splat_pattern"
                 | "dictionary_splat_pattern"
                 | "as_pattern_target" => {
@@ -125,6 +130,9 @@ impl Collector {
                     }
                 }
                 _ => {}
+            }
+            if let Some(name) = captured(n) {
+                self.bind(text(name, src), None);
             }
             let mut c = n.walk();
             stack.extend(n.named_children(&mut c));

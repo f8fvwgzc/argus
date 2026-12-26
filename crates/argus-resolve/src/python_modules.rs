@@ -6,7 +6,9 @@
 //! only when the folder it would have to be started from can be one of them.
 
 use crate::edges::Prov;
-use crate::symbols::{one, Index, Lang};
+use crate::imports::Module;
+use crate::python_names::submodule;
+use crate::symbols::{one, Index, Lang, Want};
 use crate::written::folder_of;
 use argus_core::FileRec;
 use std::collections::{HashMap, HashSet};
@@ -30,24 +32,6 @@ struct Answer<'a> {
     file: &'a FileRec,
     /// The folder that Python has to look in to find the file by this name.
     from: &'a str,
-}
-
-/// The file of a module.
-#[derive(Clone, Copy)]
-pub(crate) struct Module<'a> {
-    pub file: &'a FileRec,
-    /// Nothing but this file fits: Python looks in the folder it is in, or it
-    /// is installed under its name.
-    pub is_sure: bool,
-}
-
-impl Module<'_> {
-    pub fn prov(&self) -> Prov {
-        match self.is_sure {
-            true => Prov::IMPORTED,
-            false => Prov::INFERRED_BARE,
-        }
-    }
 }
 
 impl<'a> PythonModules<'a> {
@@ -85,16 +69,15 @@ impl<'a> PythonModules<'a> {
     /// The file a module name stands for, seen from `importer`. A relative
     /// import is a path from the importer's package; one with more dots than
     /// the importer has directories leaves the indexed root and names no file.
-    /// An absolute import is looked up by suffix; when several files answer,
-    /// only one in the importer's own top-level directory is taken whose folder
-    /// the importer can see, and otherwise none.
+    /// An absolute import is looked up by suffix. When several files answer, only one is
+    /// taken whose folder the importer can see, or which is installed; of several such, the
+    /// one in the importer's own top-level directory; and otherwise none.
     pub fn find(&self, ix: &Index<'a>, importer: &str, module: &str) -> Option<Module<'a>> {
         if module.is_empty() {
             return None;
         }
         if module.starts_with('.') {
-            let file = relative(ix, importer, module)?;
-            return Some(Module { file, is_sure: true });
+            return relative(ix, importer, module).map(Module::sure);
         }
         let of_python = is_of_python(module);
         let named = self.by_suffix.get(module)?;
@@ -108,18 +91,24 @@ impl<'a> PythonModules<'a> {
                 false => self.can_look_in(answer.from, importer),
             })
             .collect();
+        let is_installed = |answer: &Answer| self.is_installed(answer.from) && is_in_package(answer.file, answer.from);
         if named.len() > 1 {
-            let top = |path: &'a str| path.split('/').next();
-            fitting.retain(|answer| {
-                let installed = self.is_installed(answer.from) && is_in_package(answer.file, answer.from);
-                top(&answer.file.path) == importer.split('/').next() && (installed || is_seen(answer.from, importer))
-            });
+            fitting.retain(|answer| is_installed(answer) || is_seen(answer.from, importer));
         }
-        let Answer { file, from } = one(fitting)?;
-        let is_sure = !of_python
-            && !self.packages.contains(from)
-            && (is_in(importer, from) || (self.is_installed(from) && is_in_package(file, from)));
-        Some(Module { file, is_sure })
+        if fitting.len() > 1 {
+            let top = importer.split('/').next();
+            fitting.retain(|answer| answer.file.path.split('/').next() == top);
+        }
+        let answer = one(fitting)?;
+        let Answer { file, from } = answer;
+        // Nothing but this file fits: Python looks in the folder it is in, or it is
+        // installed under its name. A script in a package can also mean something that is
+        // installed: `import redis` beside `redis.py`.
+        let is_on_the_path = !self.packages.contains(from) || is_source(from);
+        let is_beside = is_in(importer, from) && (is_on_the_path || module == CONFTEST);
+        let is_sure = !of_python && (is_beside || (is_on_the_path && is_installed(&answer)));
+        let found = Module::sure(file);
+        Some(if is_sure { found } else { found.on(Prov::INFERRED_BARE) })
     }
 
     /// Nobody can import a file of a package by its bare name, but a script that
@@ -147,19 +136,50 @@ impl<'a> PythonModules<'a> {
         self.projects.contains(folder) || (is_source(folder) && self.projects.contains(folder_of(folder)))
     }
 
-    /// True when a module cannot be one of the repository: it comes with Python
-    /// and no file beside `importer` hides it, or nothing here has the name of its
-    /// first part and no file answers to the rest (a package that is installed
-    /// under another name than its directory).
-    pub fn lacks(&self, ix: &Index<'a>, importer: &str, module: &str) -> bool {
-        // The indexed root is itself a package, whose name it does not say.
-        let nameless = self.packages.contains("");
-        let (root, rest) = module.split_once('.').unwrap_or((module, ""));
-        if root.is_empty() || self.find(ix, importer, module).is_some() {
+    /// True when what is imported (a module, and the name that is taken from it or "") cannot
+    /// be of the repository: it comes with Python and no file beside `importer` hides it, or
+    /// the package it would be in is here without it (what is made at a build: `from
+    /// shop._core import scan`), or nothing here has the name of its first part. A package
+    /// that is installed under another name than its directory is here: a file answers to the
+    /// rest, and has `name`.
+    pub fn lacks(&self, ix: &Index<'a>, importer: &str, (module, name): (&str, &str)) -> bool {
+        // The name can be a module too, also in a folder without an `__init__.py`.
+        let below = submodule(module, name);
+        let is_here = |module: &str| self.find(ix, importer, module).is_some();
+        if is_here(module) || is_here(&below) {
             return false;
         }
-        is_of_python(module) || (!nameless && !self.outermost.contains(root) && !self.by_suffix.contains_key(rest))
+        let (root, rest) = module.split_once('.').unwrap_or((module, ""));
+        if root.is_empty() {
+            return true;
+        }
+        // The indexed root is itself a package, whose name it does not say.
+        let nameless = self.packages.contains("");
+        // What a file imports is not known yet, and a package often only hands on.
+        let has_it = |answer: &Answer<'a>| {
+            let path = answer.file.path.as_str();
+            name.is_empty() || path.ends_with("/__init__.py") || !ix.at_top(path, name, Want::Nameable).is_empty()
+        };
+        let is_renamed = || self.by_suffix.get(rest).is_some_and(|files| files.iter().any(has_it));
+        let is_unknown = || !nameless && !self.outermost.contains(root);
+        let is_made = || {
+            let is_some_file = |module: &str| self.by_suffix.contains_key(module);
+            let package = module.rsplit_once('.').map(|(package, _)| package);
+            !is_some_file(module) && !is_some_file(&below) && package.is_some_and(is_here)
+        };
+        is_of_python(module) || ((is_unknown() || is_made()) && !is_renamed())
     }
+}
+
+/// No library has a module of this name.
+const CONFTEST: &str = "conftest";
+
+/// Whether the file at `path` is `module` for a script that is started in a folder that the
+/// importer is in.
+pub(crate) fn is_near(importer: &str, path: &str, module: &str) -> bool {
+    let trimmed = path.trim_end_matches(".py").trim_end_matches("/__init__");
+    let from = trimmed.len().checked_sub(module.len()).and_then(|end| path.get(..end));
+    from.is_some_and(|from| is_in(importer, from.trim_end_matches('/')))
 }
 
 fn relative<'a>(ix: &Index<'a>, importer: &str, module: &str) -> Option<&'a FileRec> {

@@ -4,9 +4,10 @@
 //!
 //! What a fact mentions is kept twice. `Memory.links` holds the ids as JSON
 //! and is the record; the MENTIONS edges are built from it and are what the
-//! graph queries follow. Re-indexing a file deletes its Symbol nodes and
-//! creates them again with the same ids, which takes the edges with it, so
-//! [`restore_mentions`] puts back whatever edge is missing after every resolve.
+//! graph queries follow. A node that goes away takes them with it, and can come
+//! back with the same id (a file that is restored, a table that is described in
+//! another way), so [`restore_mentions`] puts back whatever edge is missing after
+//! every resolve.
 
 use crate::nodes::{distinct, ID_CHUNK};
 use crate::schema::{MEMORY_FTS, MENTIONS, MENTION_TARGETS};
@@ -177,7 +178,7 @@ pub(crate) fn put(conn: &Connection, m: &MemoryRec) -> Result<()> {
 
 /// Put back the MENTIONS edges that `Memory.links` asks for and the graph
 /// lacks. Must run inside a transaction, at the end of every resolve: by then
-/// the files that were re-indexed have their symbols again.
+/// every node is there that the files make.
 ///
 /// A link whose node is gone for good stays on the row and is tried again
 /// next time; it costs a lookup and creates nothing.
@@ -294,7 +295,7 @@ fn search_fts(
 ) -> Result<Vec<(MemoryRec, f64)>> {
     // No `TOP` for the index: it would cut the list before expired facts are removed.
     let q = format!(
-        "CALL QUERY_FTS_INDEX('{}', '{}', $q) WITH node AS m, score{} \
+        "CALL QUERY_FTS_INDEX('{}', '{}', $q) WITH node AS m, round(score, 9) AS score{} \
          RETURN {MEMORY_COLS}, score ORDER BY score DESC, {NEWEST_FIRST} LIMIT {limit};",
         MEMORY_FTS.table,
         MEMORY_FTS.name,

@@ -13,7 +13,7 @@ use std::path::Path;
 pub trait GraphStore: Send + Sync {
     // ---- indexing -------------------------------------------------------
 
-    /// path -> (file id, content hash) for every indexed file.
+    /// path -> (service, content hash) for every indexed file.
     fn file_hashes(&self) -> Result<HashMap<String, (String, String)>>;
 
     fn file_info(&self, path: &str) -> Result<Option<FileInfo>>;
@@ -34,6 +34,13 @@ pub trait GraphStore: Send + Sync {
     /// False when something used the store for too long, and nothing was done.
     fn copy_code(&self, to: &Path, kept_records: &str, now: i64) -> Result<bool>;
 
+    /// Fails, in words for the user, when fewer than `bytes` are free on the disk of the
+    /// graph. To be asked before much is written: a write that finds no room can end the
+    /// whole program.
+    fn check_room(&self, _bytes: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Remove a file and everything extracted from it (symbols, call sites,
     /// import sites, fact sites, schema sites and the edges that touch its symbols).
     fn delete_file(&self, path: &str) -> Result<()>;
@@ -48,6 +55,10 @@ pub trait GraphStore: Send + Sync {
     /// `file.service` if missing, and the CONTAINS edges
     /// (Repository -> Service -> File -> Symbol). `commit` is the repository
     /// HEAD ("" outside git); `now` is unix seconds.
+    ///
+    /// A file that is indexed is brought in line with what was parsed: a symbol
+    /// that it still has stays, with its edges, its rank and its embedding (while
+    /// that is one of the same text).
     fn insert_parsed(&self, parsed: &ParsedFile, commit: &str, now: i64) -> Result<()>;
 
     /// Insert many parsed files. The default calls [`insert_parsed`](Self::insert_parsed)
@@ -59,13 +70,23 @@ pub trait GraphStore: Send + Sync {
         Ok(())
     }
 
-    /// Everything the resolver needs. Symbol bodies are left empty.
+    /// What the resolver needs besides the calls, which [`each_call`](Self::each_call)
+    /// hands over. What it does not read is left empty: docs, the hashes of the
+    /// files, and nearly all bodies.
     fn load_resolve_input(&self) -> Result<ResolveInput>;
 
-    /// Replace all derived data with `resolved`: delete every non-CONTAINS edge
-    /// and every ApiEndpoint, DbTable, Queue and placeholder (`kind = 'unresolved'`)
-    /// Symbol node, write the new nodes and edges with their provenance, and
-    /// refresh the full-text index. Calling it twice with the same input leaves
+    /// Every call site, one after another, in no order and without its id. A large
+    /// repository has a million of them, more than all else that is known of it, so
+    /// they are never there all at once.
+    fn each_call(&self, _take: &mut dyn FnMut(CallSite)) -> Result<()> {
+        bail!("each_call is not implemented by this store")
+    }
+
+    /// Replace all derived data with `resolved`: every non-CONTAINS edge with its
+    /// provenance, and every ApiEndpoint, DbTable, Queue and placeholder
+    /// (`kind = 'unresolved'`) Symbol node. What is stored as `resolved` has it is
+    /// not written again, so an edge keeps the commit and the time of the run that
+    /// made it as it is. Calling it twice with the same input leaves
     /// the same graph. `resolved.schema` is stored with it: a table it describes
     /// is a DbTable node, also one that is missing in `resolved.nodes`.
     fn replace_edges(&self, resolved: &Resolved, commit: &str, now: i64) -> Result<()>;
@@ -126,8 +147,8 @@ pub trait GraphStore: Send + Sync {
     /// What depends on symbol `id` by an edge written in the source (a static
     /// call, reference, base or interface): for each edge the file it is
     /// written in, and whether the symbol it starts at is a test. At most
-    /// `most`, in no order; as many as that means there may be more. A symbol
-    /// that everything uses costs no more than any other.
+    /// `most`, by the id of that symbol; as many as that means there may be more.
+    /// What it costs follows the edges of `id`, not the size of the graph.
     fn users_of(&self, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
         let _ = (id, most);
         bail!("users_of is not implemented by this store")
@@ -141,8 +162,8 @@ pub trait GraphStore: Send + Sync {
     }
 
     /// What symbol `id` calls or names by an edge written in the source, as (name,
-    /// file it is defined in), at most `most`, in no order. Like [`users_of`](Self::users_of) it
-    /// costs what one symbol costs, not what the graph does.
+    /// file it is defined in), at most `most`, by the id of what is named. It costs as
+    /// little as [`users_of`](Self::users_of).
     fn used_by(&self, id: &str, most: usize) -> Result<Vec<(String, String)>> {
         let _ = (id, most);
         bail!("used_by is not implemented by this store")
@@ -198,6 +219,13 @@ pub trait GraphStore: Send + Sync {
         bail!("search_in is not implemented by this store")
     }
 
+    /// What the full-text index reads of each of these symbols besides its raw
+    /// columns: words in small letters, by symbol. Ids that are no symbol are left out.
+    fn search_texts(&self, ids: &[String]) -> Result<HashMap<String, String>> {
+        let _ = ids;
+        bail!("search_texts is not implemented by this store")
+    }
+
     /// Nodes reachable from `ids` over `types` in one direction within `depth`
     /// hops (1..=6), with the lowest hop count, nearest first, at most `limit`.
     /// The start nodes are not returned. Placeholders are not returned.
@@ -234,6 +262,11 @@ pub trait GraphStore: Send + Sync {
         bail!("set_metrics is not implemented by this store")
     }
 
+    /// How many symbols have the numbers that [`set_metrics`](Self::set_metrics) stores.
+    fn ranked_symbols(&self) -> Result<usize> {
+        bail!("ranked_symbols is not implemented by this store")
+    }
+
     /// Stored metrics of the given symbols. Unknown ids are skipped.
     fn metrics(&self, ids: &[String]) -> Result<Vec<SymbolMetrics>> {
         let _ = ids;
@@ -251,6 +284,14 @@ pub trait GraphStore: Send + Sync {
     fn facts_of(&self, symbol_ids: &[String], kind: &str) -> Result<Vec<argus_core::FactSite>> {
         let _ = (symbol_ids, kind);
         bail!("facts_of is not implemented by this store")
+    }
+
+    /// Every fact site of a kind, in the order of the files. For the kinds that say
+    /// something of a file or a type as a whole ([`fact::ROLE`](argus_core::fact::ROLE),
+    /// [`fact::MEMBERS`](argus_core::fact::MEMBERS)). Empty for a store that keeps none.
+    fn facts_of_kind(&self, kind: &str) -> Result<Vec<argus_core::FactSite>> {
+        let _ = kind;
+        Ok(Vec::new())
     }
 
     // ---- what the source says, before resolution -------------------------
@@ -274,11 +315,39 @@ pub trait GraphStore: Send + Sync {
         bail!("imports_of is not implemented by this store")
     }
 
+    /// The imports that give a thing another name than it has where it is written, by file and
+    /// module: `open` as `open_store`. Empty for a store that keeps none.
+    fn renamed_imports(&self) -> Result<Vec<ImportSite>> {
+        Ok(Vec::new())
+    }
+
     /// Symbols called one of `names`, by file and line, at most `most`.
     /// [`find`](Self::find) for many names with one read.
     fn symbols_named(&self, names: &[String], most: usize) -> Result<Vec<NodeRec>> {
         let _ = (names, most);
         bail!("symbols_named is not implemented by this store")
+    }
+
+    /// The names of the symbols of these kinds outside tests, each once, in the
+    /// order of the alphabet.
+    fn symbol_names(&self, kinds: &[&str]) -> Result<Vec<String>> {
+        let _ = kinds;
+        bail!("symbol_names is not implemented by this store")
+    }
+
+    /// Which files use the symbols of files with one of these endings
+    /// (`.tsx`), by an edge written in the source, as (symbol, file), each pair
+    /// once and in order. The own file of a symbol and tests are left out.
+    fn uses_of_files(&self, endings: &[&str]) -> Result<Vec<(String, String)>> {
+        let _ = endings;
+        bail!("uses_of_files is not implemented by this store")
+    }
+
+    /// As [`uses_of_files`](Self::uses_of_files), for the edges that were found by the
+    /// name alone (`inferred`): uses that are likely and not certain.
+    fn guessed_uses_of_files(&self, endings: &[&str]) -> Result<Vec<(String, String)>> {
+        let _ = endings;
+        Ok(Vec::new())
     }
 
     /// The databases the files describe, as the last

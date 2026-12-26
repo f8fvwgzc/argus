@@ -11,6 +11,7 @@
 
 use crate::names::display_name;
 use crate::ontology::Certainty;
+use crate::pipeline::is_of_another_version;
 use anyhow::Result;
 use argus_core::schema::{
     compared, is_graph_name, is_graph_relation, last_part, relation_end_of, ColumnDef, Database, EnumDef, Extension,
@@ -51,6 +52,9 @@ pub struct Known {
     pub no_tables: Vec<NoTable>,
     /// False when files have changed since they were read, as far as the caller knows.
     pub fresh: bool,
+    /// It is not fresh because another version of Argus read the files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub another_version: bool,
     /// The databases that are asked about, by id; `None`: all. The others stay
     /// known, because a foreign key can lead to one of them.
     #[serde(skip)]
@@ -160,6 +164,7 @@ pub fn known(store: &dyn GraphStore, fresh: bool) -> Result<Known> {
         guessed_links: by_name.map(ends).collect(),
         no_tables: Vec::new(),
         fresh,
+        another_version: !fresh && is_of_another_version(store),
         asked: None,
     };
     let named: BTreeSet<String> = known.only_named().into_iter().map(compared).collect();
@@ -223,15 +228,25 @@ impl Known {
     }
 
     /// The tables a name stands for. A name without a schema is also that of a
-    /// table in one (`users` for `auth.users`). Empty: there is none.
+    /// table in one (`users` for `auth.users`), and where no table is called so,
+    /// that of a node label or a relationship type (`User` for `:User`). Empty:
+    /// there is none.
     pub fn find(&self, name: &str) -> Vec<About<'_>> {
+        let tables = self.called(|table| can_mean(name, table));
+        match tables.is_empty() {
+            true => self.called(|table| bare_graph_name(table) == Some(name.trim())),
+            false => tables,
+        }
+    }
+
+    fn called(&self, is_meant: impl Fn(&str) -> bool) -> Vec<About<'_>> {
         let mut found = Vec::new();
         for database in self.databases() {
-            let tables = database.tables.iter().filter(|t| can_mean(name, &t.name));
+            let tables = database.tables.iter().filter(|t| is_meant(&t.name));
             found.extend(tables.map(|t| self.about(database, t)));
         }
         if found.is_empty() {
-            let named: BTreeSet<&str> = self.only_named().into_iter().filter(|t| can_mean(name, t)).collect();
+            let named: BTreeSet<&str> = self.only_named().into_iter().filter(|t| is_meant(t)).collect();
             found.extend(named.into_iter().map(|name| About {
                 name,
                 database: String::new(),
@@ -398,7 +413,7 @@ impl Known {
 
 /// A label or relationship type without its `:` and brackets: `User` for
 /// `:User`, `FOLLOWS` for `[:FOLLOWS]`.
-fn bare_graph_name(name: &str) -> Option<&str> {
+pub(crate) fn bare_graph_name(name: &str) -> Option<&str> {
     let relation = name.strip_prefix("[:").and_then(|rest| rest.strip_suffix(']'));
     relation.or_else(|| name.strip_prefix(':'))
 }
@@ -500,7 +515,7 @@ pub fn render_tables(known: &Known) -> String {
             "No table was found in the files that were read. A database that is set up elsewhere is not seen.\n",
         );
     }
-    changed_since(&mut out, known.fresh);
+    changed_since(&mut out, known);
     out
 }
 
@@ -531,11 +546,11 @@ fn why_text(why: &WhyNoTable) -> String {
     }
 }
 
-/// Everything about the tables a name stands for, one after the other.
-pub fn render_found(found: &[About], fresh: bool) -> String {
+/// Everything about the tables a name stands for in `known`, one after the other.
+pub fn render_found(found: &[About], known: &Known) -> String {
     let texts: Vec<String> = found.iter().map(render_table).collect();
     let mut out = texts.join("\n");
-    changed_since(&mut out, fresh);
+    changed_since(&mut out, known);
     out
 }
 
@@ -992,6 +1007,27 @@ fn uses(out: &mut String, about: &About) {
             let _ = writeln!(out, "  and {} more", rows.len() - ROWS_SHOWN);
         }
     }
+    let only_tests = |writes: bool| {
+        let mut of_side = all.iter().filter(|u| u.writes == writes).peekable();
+        of_side.peek().is_some() && of_side.all(|u| u.test)
+    };
+    let verb = match (only_tests(false), only_tests(true)) {
+        (true, true) => "use",
+        (true, false) => "read",
+        (false, true) => "write",
+        (false, false) => return,
+    };
+    // A table that only a test creates is used by tests alone.
+    if about.no_table.is_some() {
+        return;
+    }
+    // The code can name it as `fq_table("orders")`, and only that command reads the source.
+    let _ = writeln!(
+        out,
+        "\nOnly tests are known to {verb} it. `argus ask \"who {verb}s table {}\"` also gives the lines that name it \
+         without a link.",
+        one_line(about.name)
+    );
 }
 
 fn unread(out: &mut String, places: &[Place]) {
@@ -1008,10 +1044,12 @@ fn unread(out: &mut String, places: &[Place]) {
     }
 }
 
-fn changed_since(out: &mut String, fresh: bool) {
-    if !fresh {
-        out.push_str("\nFiles have changed since they were read.\n");
-    }
+fn changed_since(out: &mut String, known: &Known) {
+    out.push_str(match (known.fresh, known.another_version) {
+        (true, _) => "",
+        (false, true) => "\nAnother version of Argus read these files, so what this one finds can be missing.\n",
+        (false, false) => "\nFiles have changed since they were read.\n",
+    });
 }
 
 /// One line of the text: a fact and where it stands.
@@ -1053,7 +1091,7 @@ fn type_name(data_type: &str) -> String {
 
 /// How many letters have to be put in, left out or changed to make one name
 /// the other.
-fn distance(a: &str, b: &str) -> usize {
+pub(crate) fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, from) in a.chars().enumerate() {

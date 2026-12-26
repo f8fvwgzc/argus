@@ -3,7 +3,7 @@
 //! need not be made again.
 
 use crate::values::{rows, run, st};
-use crate::{meta, schema, GraphStore, LadybugStore};
+use crate::{log, meta, GraphStore, LadybugStore};
 use anyhow::{bail, Context, Result};
 use lbug::Connection;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ pub(crate) fn copy_file(from: &Path, to: &Path) -> Result<Draft> {
     if to.exists() {
         bail!("there is a database at {} already", to.display());
     }
-    if schema::log_left(from) {
+    if log::is_left(from) {
         bail!("{} has rows that are not written back yet", from.display());
     }
     let mut folder = to.as_os_str().to_owned();
@@ -65,7 +65,7 @@ impl Draft {
             bail!("the copy is still in use");
         }
         drop(store);
-        if schema::log_left(&self.file()) {
+        if log::is_left(&self.file()) {
             bail!("the copy has rows that are not written back");
         }
         std::fs::rename(self.file(), to).with_context(|| format!("cannot write {}", to.display()))

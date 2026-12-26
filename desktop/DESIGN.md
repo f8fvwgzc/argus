@@ -86,7 +86,8 @@ and the window's frame. ⌘N starts a chat from every section.
   - Answer: the question as understood (dim), the headline, then the groups. A group is its title, its plain count
     and, at the right, Certain, Maybe or Unknown as a small dim word, never a badge. A row is its sentence, the place
     in mono and an arrow when it has a chain; the chain opens under it, numbered, and only a step that is not certain
-    has its word. The notes and what the answer was read from close it, in dim. Everything is one list with one scroll.
+    has its word. The tooltip of Maybe says what the guess rests on: a name, a path, or a route that was not all read.
+    The notes and what the answer was read from close it, in dim. Everything is one list with one scroll.
   - A place shows the file in the Finder: nothing is opened, because opening a script could run it.
   - Candidates are choices ("Did you mean", or the list of things a name fits). A question that is refused shows the
     reason and the forms. With a daemon that has no `ask` the tab says "Argus needs an update"; without a folder it

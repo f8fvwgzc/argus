@@ -1849,7 +1849,7 @@ fn a_folder_is_indexed_and_its_graph_reaches_the_request_and_the_tools() {
         "{context}"
     );
     assert!(
-        context.contains("orders_api/routes.py:10-15  function orders_api.routes.create_order"),
+        context.contains("orders_api/routes.py:10-15  function create_order"),
         "{context}"
     );
     assert_eq!(items[2]["role"], "user");
@@ -3057,6 +3057,8 @@ fn a_page_of_another_site_cannot_call_the_graph_tools() {
 const ABOUT_ROUTES: &str = "create_order must validate the payload";
 const ABOUT_AUDIT: &str = "record the delivery of the email in the audit log";
 const ABOUT_MAILER: &str = "sendEmail should retry on a timeout";
+/// In a file that the packs for the others do not name.
+const ABOUT_HANDLER: &str = "getOrderHandler should answer 404 when there is no order";
 
 /// The desktop app's prompt for a task's title, with the task after it.
 fn title_prompt(task: &str) -> String {
@@ -3270,7 +3272,7 @@ fn a_compaction_retires_old_packs_and_the_monitor_calls_it_the_clients_break() {
     items.push(user("ok, do it"));
     let fifth = forwarded(&r.send_with(&body(&items), &[]));
     assert_eq!(fifth[..fourth.len()], fourth[..], "the cached prefix must not change");
-    items.push(user(ABOUT_MAILER));
+    items.push(user(ABOUT_HANDLER));
     let sixth = forwarded(&r.send_with(&body(&items), &[]));
     assert_eq!(sixth[..fifth.len()], fifth[..], "the cached prefix must not change");
     assert!(
@@ -3897,7 +3899,9 @@ fn the_router_lowers_the_effort_only_when_asked_and_never_raises_it() {
     r.add_repo();
     let cwd = r.repo.join("orders_api");
     let one_file = "shout_text should trim whitespace";
-    let one_service = "audit log format";
+    // Names its function: what a search would find is not the same with and
+    // without the full-text extension of the person who runs the tests.
+    let one_service = "find_order should return None for a missing row";
 
     // Off by default: the recommendation is logged, the effort kept.
     assert_eq!(r.json("/argus/api/status")["settings"]["router_apply"], "off");

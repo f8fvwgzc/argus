@@ -4,7 +4,7 @@
 //! Pure functions over the stored schema. The result is an order and not a
 //! verdict: nothing here says that two tables hold the same.
 
-use argus_core::schema::{compared, is_graph_name, last_part, Database, Schema, SchemaSource, Table};
+use argus_core::schema::{compared, is_graph_name, last_part, Database, Place, Schema, SchemaSource, Table};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Columns that nearly every table has. They say nothing about what is in it.
@@ -309,6 +309,23 @@ fn folder_of_all<'a>(mut files: impl Iterator<Item = &'a str>) -> Option<&'a str
     Some(common)
 }
 
+/// Where to read about a table: where it is created, or of one that is only changed, where
+/// it gets its first column.
+pub fn place_of(table: &Table) -> Place {
+    let is_changed_only = !table.certain && table.changes.first() == Some(&table.place);
+    match table.columns.first() {
+        Some(column) if is_changed_only && column.line > 0 => Place {
+            file: match column.file.is_empty() {
+                true => table.place.file.clone(),
+                false => column.file.clone(),
+            },
+            line: column.line,
+            what: String::new(),
+        },
+        _ => table.place.clone(),
+    }
+}
+
 /// A table in one line: its columns and its place. All columns in their order
 /// when there are at most `most`; otherwise the first ones that say what is in
 /// it, and how many there are besides.
@@ -326,10 +343,10 @@ pub fn table_line(table: &Table, most: usize) -> String {
         columns.push_str(&format!("{space}+{left_out} more"));
     }
     let doubt = if table.certain { "" } else { " (not certain)" };
-    let Table { name, place, .. } = table;
+    let place = place_of(table);
     format!(
         "- {}({columns}){doubt} {}:{}",
-        one_line(name),
+        one_line(&table.name),
         one_line(&place.file),
         place.line
     )
@@ -346,7 +363,7 @@ pub fn one_line(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use argus_core::schema::{ColumnDef, Place};
+    use argus_core::schema::ColumnDef;
 
     fn table(name: &str, columns: &str) -> Table {
         Table {
@@ -401,6 +418,19 @@ mod tests {
         let round = |n: f64| (n * 1000.0).round() / 1000.0;
         let found = closest(new, &old).into_iter();
         found.map(|n| (n.table.name.clone(), round(n.score()))).collect()
+    }
+
+    #[test]
+    fn a_table_that_is_only_changed_is_read_about_at_its_first_column() {
+        let mut orders = table("orders", "note");
+        orders.columns[0].line = 14;
+        assert_eq!(place_of(&orders), at("db/orders.sql"), "it is created here");
+        // Nothing creates it: the first change is its place, and has other tables too.
+        orders.certain = false;
+        orders.changes = vec![orders.place.clone()];
+        assert_eq!(table_line(&orders, 8), "- orders(note) (not certain) db/orders.sql:14");
+        orders.columns[0].file = "db/notes.sql".to_string();
+        assert_eq!(table_line(&orders, 8), "- orders(note) (not certain) db/notes.sql:14");
     }
 
     #[test]
