@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.3 (2026-12-27)
+
+- **A stored decision comes back, also beside many commits.** Argus adds up to 300 tokens of memories to a request.
+  A commit names its files, so it matches many words, and three commits could take all of that room and leave out the
+  one decision that the request was about. Now up to half of the room goes first to the facts, decisions and
+  conventions that match, and the rest goes by rank as before. The same holds for `recall_memory`, for
+  `argus memory recall` and for the text of an issue.
+
 ## v0.5.2 (2026-12-27)
 
 Argus knows more of your code, and says first what a project has already. SpannerCG, Google's open-source code

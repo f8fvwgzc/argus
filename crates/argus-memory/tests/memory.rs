@@ -514,6 +514,79 @@ fn ids(found: &Recall) -> Vec<String> {
     found.items.iter().map(|i| i.memory.id.clone()).collect()
 }
 
+/// A commit names its files, so three of them match a request better than the
+/// one sentence that somebody decided, and would fill the room for memories.
+#[test]
+fn commits_leave_room_for_the_decision_a_request_is_about() {
+    let (_dir, store) = indexed();
+    let commits: Vec<String> = (1..5)
+        .map(|i| {
+            let files: Vec<String> = (0..9)
+                .map(|f| format!("loans/returned_book_{i}_{f}/next_reader.py"))
+                .collect();
+            let text = format!(
+                "Commit 0{i}: a returned book, the next reader (changed {})",
+                files.join(", ")
+            );
+            retain(&store, &fact(&text, memory_kind::EXPERIENCE, "", &[]), T0 + i)
+                .unwrap()
+                .id
+        })
+        .collect();
+    let known = |kind: &str, text: &str| retain(&store, &fact(text, kind, "", &[]), T0 - DAY).unwrap().id;
+    let decided = known(
+        memory_kind::DECISION,
+        "A book goes back to its own library, unless a reader waits",
+    );
+    let within = |budget: usize| {
+        let opts = RecallOptions {
+            budget,
+            limit: 40,
+            ..pack_options()
+        };
+        recall(&store, "Hold a returned book for the next reader", &opts, None).unwrap()
+    };
+    let of_commits = |found: &Recall| ids(found).iter().filter(|id| commits.contains(id)).count();
+
+    let all = within(4000);
+    assert_eq!((all.items.len(), all.omitted), (5, 0), "{}", all.text);
+    assert!(commits.contains(&ids(&all)[0]), "a commit matches best:\n{}", all.text);
+    // Exactly the room of three commits: the decision takes the place of one.
+    let a_commit = all.text.lines().map(|line| count(line) + 1).max().unwrap();
+    let tight = within(3 * a_commit);
+    assert!(ids(&tight).contains(&decided), "{}", tight.text);
+    assert_eq!((of_commits(&tight), tight.omitted), (2, 2), "{}", tight.text);
+    assert!(
+        commits.contains(&ids(&tight)[0]),
+        "told in the order of their rank:\n{}",
+        tight.text
+    );
+
+    // Where the newest facts are admitted too, being new keeps no room for them.
+    for i in 0..12 {
+        let text = format!("Invoices are rounded to whole cents, rule {i}");
+        retain(&store, &fact(&text, memory_kind::DECISION, "", &[]), T0 + 100 + i).unwrap();
+    }
+    let opts = RecallOptions {
+        budget: 3 * a_commit,
+        limit: 40,
+        admit_recent_only: true,
+        ..pack_options()
+    };
+    let asked = recall(&store, "Hold a returned book for the next reader", &opts, None).unwrap();
+    assert!(ids(&asked).contains(&decided), "{}", asked.text);
+    assert_eq!((of_commits(&asked), asked.recency_only), (2, 12), "{}", asked.text);
+
+    // However much is known, half of the room is left for what was done.
+    for i in 0..30 {
+        let text = format!("Shelf {i}: a returned book waits there for the next reader until noon of day {i}");
+        known(memory_kind::WORLD, &text);
+    }
+    let many = within(4 * a_commit);
+    assert_eq!(of_commits(&many), 2, "{}", many.text);
+    assert!(many.items.len() > 4 && many.omitted > 10, "{}", many.text);
+}
+
 #[test]
 fn a_query_that_matches_nothing_recalls_nothing_unless_recency_is_admitted() {
     let (_dir, store) = indexed();

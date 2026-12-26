@@ -70,6 +70,7 @@ Its limits, which Argus must not repeat:
 | A commit that changes more than 200 files is stored without links and tagged `mass-commit`; a fact with more than 200 links is never returned by the keyword, entity or vector arm (2026-11-22) | Argus's own | `argus-memory::history`, `argus-memory::recall` (`MASS_FILES`, `MASS_LINKS`) |
 | Boosts: recency `clamp(1 - days/365, 0.1, 1)` and proof count, each a few percent | hindsight | `argus-memory::recall` |
 | Token packing in rank order: an oversized fact is skipped and packing continues; the top fact is always returned | hindsight | shared budget code |
+| Up to half of the room goes first to facts, decisions and conventions, before commits and other work that was done (2026-12-27) | Argus's own | `argus-memory::recall` (`packed`) |
 | Pages: markdown views over tagged facts with a watermark; rebuilt only when a newer in-scope fact exists | hindsight | `Page` nodes, exported to `.argus/pages/*.md` |
 | Routing by tag: component, concept, convention, decision, feature-work | hindsight | seeded pages |
 | Search-first injection: return ranked 280-character snippets, never a list of titles | hindsight | `recall` and `search_pages` tools |

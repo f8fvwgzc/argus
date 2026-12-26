@@ -144,8 +144,11 @@ Modelled on hindsight and graphiti (see `docs/PRIOR_ART.md`), without an LLM in 
   `sum weight/(60 + rank)`; rank score `1 - 0.9 x rank/(n-1)`
   multiplied by `(1 + 0.2 (recency - 0.5))` with `recency = clamp(1 - days/365, 0.1, 1)`
   and `(1 + 0.1 (proof - 0.5))` with `proof = clamp(0.5 + ln(proof_count)/10, 0, 1)`.
-  Packed in rank order to the token budget: an oversized fact is skipped, packing
-  continues, the top fact is always returned.
+  Packed to the token budget: the top fact is always returned, up to half of the budget
+  then goes to facts of a kind other than `experience` that the query itself found, not
+  the recent arm alone (a commit names its files, so it matches more words than a
+  decision), and the rest goes by rank. An oversized fact is skipped and packing
+  continues. The answer is told in rank order.
 - **Pages**: markdown views. Memory pages are seeded by tag (`component`, `concept`,
   `convention`, `decision`, `feature-work`) and rebuilt, deterministically, only when a
   newer in-scope fact exists (`last_memory_seen_at` watermark). Graph pages

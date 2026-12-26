@@ -3,10 +3,10 @@
 //! The design follows hindsight's recall: several cheap retrieval arms run
 //! side by side, each returning a ranked list of ids; the lists are fused by
 //! rank; small boosts favour recent and repeatedly confirmed facts; the result
-//! is packed in rank order until the budget is full.
+//! is packed until the budget is full, and told in rank order.
 
 use anyhow::Result;
-use argus_core::{MemoryRec, VectorTable};
+use argus_core::{memory_kind, MemoryRec, VectorTable};
 use argus_retrieve::algo::{rrf, RRF_K};
 use argus_retrieve::budget::{count, Budget};
 use argus_retrieve::{find_seeds, SeedOptions};
@@ -173,6 +173,29 @@ fn damped(found: Vec<(MemoryRec, i64)>, wide: usize, mass: &mut HashSet<String>)
     scored.into_iter().map(|(_, m)| m).collect()
 }
 
+/// Which of the ranked facts, given by what each costs, the budget holds, and
+/// what they take of it. The best one is always in. Up to half of the budget then
+/// goes to the `known` ones, such as a decision: work that was done names its
+/// files, so it matches many words, and three commits would leave no room for the
+/// decision that the query is about. The rest goes by rank. A fact that is too
+/// large is skipped and packing continues.
+fn packed(costs: &[usize], known: &[bool], tokens: usize) -> (Vec<bool>, usize) {
+    let mut budget = Budget::new(tokens);
+    let mut taken = vec![false; costs.len()];
+    if let Some(best) = costs.first() {
+        budget.force(*best);
+        taken[0] = true;
+    }
+    let mut kept = Budget::new(tokens / 2);
+    for (i, cost) in costs.iter().enumerate().skip(1) {
+        taken[i] = known[i] && *cost <= budget.remaining() && kept.take(*cost) && budget.take(*cost);
+    }
+    for (i, cost) in costs.iter().enumerate().skip(1) {
+        taken[i] = taken[i] || budget.take(*cost);
+    }
+    (taken, budget.used)
+}
+
 /// Facts relevant to `query`, best first, packed to the budget.
 pub fn recall(
     store: &dyn GraphStore,
@@ -295,20 +318,22 @@ pub fn recall(
         .collect();
     scored.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.memory.id.cmp(&b.memory.id)));
 
-    // Pack in rank order: an oversized fact is skipped and packing continues;
-    // the best admitted fact is always returned.
     let mut out = Recall {
         recency_only,
         mass_skipped,
         ..Recall::default()
     };
-    let mut budget = Budget::new(opts.budget);
-    for (i, item) in scored.into_iter().enumerate() {
-        let line = fact_line(&item.memory);
-        let cost = count(&line) + 1;
-        if i == 0 {
-            budget.force(cost);
-        } else if !budget.take(cost) {
+    let lines: Vec<String> = scored.iter().map(|item| fact_line(&item.memory)).collect();
+    let costs: Vec<usize> = lines.iter().map(|line| count(line) + 1).collect();
+    // A fact that is only new keeps no room, also where such facts are admitted.
+    let known: Vec<bool> = scored
+        .iter()
+        .map(|item| item.memory.kind != memory_kind::EXPERIENCE && eligible.contains(&item.memory.id))
+        .collect();
+    let (taken, used) = packed(&costs, &known, opts.budget);
+    out.needed = used;
+    for (((item, line), cost), taken) in scored.into_iter().zip(lines).zip(costs).zip(taken) {
+        if !taken {
             out.omitted += 1;
             out.needed += cost;
             continue;
@@ -317,7 +342,6 @@ pub fn recall(
         out.text.push('\n');
         out.items.push(item);
     }
-    out.needed += budget.used;
     out.tokens = count(&out.text);
     Ok(out)
 }

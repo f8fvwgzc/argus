@@ -89,7 +89,8 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
-0.5.2 knows more of your code, and says first what a project has already: a request for a
+0.5.3 keeps room for a stored decision beside the commits that match the same words. 0.5.2
+knows more of your code, and says first what a project has already: a request for a
 new table, component or type gets the closest ones that are there, with who uses them.
 Imports are followed as your project's own settings say, routes of Express, Fastify, Hono,
 NestJS and Django have their whole path, and constants, types and components, also those of
@@ -1008,7 +1009,9 @@ next to the new one. A fact belongs to the project: one stored while working in 
 is known in every other checkout of the same repository that Argus has indexed, marked with
 the branch it was learned on. `recall_memory` searches by keyword, by the code the facts mention
 (a fact about few things ranks above one about many), and by recency, merges the lists by
-rank, and packs the result into a token budget. Recency only ranks: the memory that Argus
+rank, and packs the result into a token budget. Up to half of the budget goes first to
+matching facts, decisions and conventions: a commit names its files, so it matches more words, and
+three commits would fill it. Recency only ranks: the memory that Argus
 adds to a request on its own holds only facts that the keyword or the code search found,
 so a message that matches nothing gets no memory section. `recall_memory` and
 `argus memory recall` are explicit questions and still list the newest facts when nothing
