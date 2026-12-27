@@ -277,6 +277,7 @@ pub(crate) fn read<'s>(src: &'s [u8], root: Node, calls: &HashSet<usize>) -> Rea
         brought: Vec::new(),
         named: Vec::new(),
         depth: 0,
+        open: Vec::new(),
     };
     walk.enter(root, true);
     for n in children(root) {
@@ -373,6 +374,8 @@ struct Walk<'s, 't, 'c> {
     brought: Vec<Brought<'s>>,
     named: Vec<NamedType>,
     depth: usize,
+    /// The aliases whose types are being read.
+    open: Vec<usize>,
 }
 
 impl<'s, 't> Walk<'s, 't, '_> {
@@ -810,8 +813,14 @@ impl<'s, 't> Walk<'s, 't, '_> {
             Some(Item::Type(defined)) if defined.kind() == "type_item" => {
                 let written = defined.child_by_field_name("type");
                 match written.filter(|_| defined.child_by_field_name("type_parameters").is_none()) {
-                    Some(written) => self.written(written),
-                    None => Type::Unknown,
+                    // One that is made of itself is no type: `type Tree = Vec<Tree>`.
+                    Some(written) if !self.open.contains(&defined.id()) => {
+                        self.open.push(defined.id());
+                        let found = self.written(written);
+                        self.open.pop();
+                        found
+                    }
+                    _ => Type::Unknown,
                 }
             }
             Some(Item::Type(defined)) => match self.name_of(defined) {

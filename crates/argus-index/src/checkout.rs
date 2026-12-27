@@ -17,15 +17,20 @@ pub fn is_checkout(dir: &Path) -> bool {
 pub fn is_submodule(dir: &Path) -> bool {
     let git = dir.join(".git");
     if !git.is_dir() {
-        return std::fs::read_to_string(git).is_ok_and(|link| link.rfind("/modules/") > link.rfind("/worktrees/"));
+        return text_of(&git).is_some_and(|link| link.rfind("/modules/") > link.rfind("/worktrees/"));
     }
     let around = dir.ancestors().skip(1).find(|above| is_checkout(above));
     around.is_some_and(|around| named_submodules(around).iter().any(|named| named == dir))
 }
 
+/// The text of a plain file. To open a named pipe would wait for ever for somebody to write in it.
+fn text_of(path: &Path) -> Option<String> {
+    path.is_file().then(|| std::fs::read_to_string(path).ok())?
+}
+
 /// The folders that the `.gitmodules` of the checkout at `dir` names.
 fn named_submodules(dir: &Path) -> Vec<PathBuf> {
-    let list = std::fs::read_to_string(dir.join(".gitmodules")).unwrap_or_default();
+    let list = text_of(&dir.join(".gitmodules")).unwrap_or_default();
     let path = |line: &str| {
         let path = line.trim().strip_prefix("path")?.trim_start().strip_prefix('=')?;
         Some(dir.join(path.trim()))
@@ -50,9 +55,9 @@ pub fn main_checkout(dir: &Path) -> PathBuf {
     // In a worktree `.git` is a file that names its own folder in the repository,
     // where `commondir` leads to the one all worktrees share.
     let shared = || {
-        let link = std::fs::read_to_string(dir.join(".git")).ok()?;
+        let link = text_of(&dir.join(".git"))?;
         let own = dir.join(link.trim().strip_prefix("gitdir:")?.trim());
-        let common = std::fs::read_to_string(own.join("commondir")).ok()?;
+        let common = text_of(&own.join("commondir"))?;
         let common = own.join(common.trim()).canonicalize().ok()?;
         let main = common.parent()?.to_path_buf();
         (common.file_name()? == ".git").then_some(main)
@@ -104,6 +109,19 @@ mod tests {
             let at = with_link(name, link);
             assert_eq!(is_submodule(&at), submodule, "{link}");
             assert_eq!(is_in_other_checkout(root, &at.join("src/x.rs")), !submodule, "{link}");
+        }
+        // Nobody writes in a named pipe, so to read it would wait for ever.
+        #[cfg(unix)]
+        {
+            let at = root.join("pipe");
+            fs::create_dir(&at).unwrap();
+            for pipe in [".git", ".gitmodules"] {
+                let made = std::process::Command::new("mkfifo").arg(at.join(pipe)).status();
+                assert!(made.unwrap().success());
+            }
+            assert!(is_checkout(&at) && !is_submodule(&at));
+            assert_eq!(main_checkout(&at), at);
+            assert_eq!(submodules(&at), [""; 0].map(PathBuf::from));
         }
         for (name, submodule) in [("libs/old", true), ("libs/older", false), ("old", false)] {
             let at = root.join(name);

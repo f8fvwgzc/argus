@@ -5229,6 +5229,87 @@ fn a_worktree_inside_its_checkout_gets_a_graph_of_its_own() {
     );
 }
 
+/// What `argus memory` asks the daemon. A fact that it stores is one of those that Codex gets,
+/// in every checkout of the project.
+#[test]
+fn a_fact_that_is_stored_from_a_terminal_comes_back_in_the_requests_of_every_checkout() {
+    // Codex need not have run here for that.
+    let r = start_tuned(
+        provider(),
+        |_| {},
+        |cfg| cfg.codex_home = Some(cfg.data_dir.with_file_name("codex")),
+    );
+    git(&r.repo, &["init", "-q"]);
+    git(&r.repo, &["add", "."]);
+    git(&r.repo, &["commit", "-q", "-m", "first"]);
+    let tree = r.repo.parent().unwrap().join("shop-fix");
+    git(&r.repo, &["worktree", "add", "-q", "-b", "fix", tree.to_str().unwrap()]);
+    let ask = |repo: &Path, tool: &str, arguments: Value| {
+        let body = json!({ "repo": repo, "tool": tool, "arguments": arguments });
+        r.api("/argus/api/memory", &body)
+    };
+    let fact = |text: &str, kind: &str| json!({ "text": text, "kind": kind, "key": "", "tags": [] });
+    let empty = "create_order answers 422 for an order without lines";
+    assert_eq!(ask(&r.repo, "retain", fact(empty, "decision"))["why"], "unknown_folder");
+    for root in [&r.repo, &tree] {
+        r.api("/argus/api/repos", &json!({ "path": root }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let wait = |what: &str| {
+        assert!(Instant::now() < deadline, "waited too long: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let is_ready = |status: &Value| {
+        status["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["state"] == "ready")
+    };
+    while !is_ready(&r.json("/argus/api/status")) {
+        wait("the graphs");
+    }
+
+    let kept = ask(&r.repo, "retain", fact(empty, "decision"));
+    let text = kept["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Stored: ") && text.ends_with(" (linked to 1 code entities)\n"),
+        "{kept}"
+    );
+    let late = "create_order writes the audit line last";
+    ask(&tree, "retain", fact(late, "convention"));
+
+    let known = |folder: &Path, line: &str| {
+        let query = json!({ "query": "create_order", "budget": 800 });
+        while !ask(folder, "recall", query.clone())["text"]
+            .as_str()
+            .unwrap()
+            .contains(line)
+        {
+            wait(line);
+        }
+    };
+    for (n, folder) in [&r.repo, &tree].into_iter().enumerate() {
+        // The other checkouts are told beside the answer.
+        known(folder, &format!("- [decision] {empty} (2"));
+        known(folder, &format!("- [convention] {late} (branch fix; 2"));
+        let body = request_body(folder, &format!("in-{n}"), "create_order should check the payload");
+        let sent = r.send_with(&body, &[]).to_string();
+        let (_, memory) = sent.split_once("## From project memory").expect("a memory part");
+        assert!(memory.contains(empty) && memory.contains(late), "{sent}");
+    }
+
+    // What the memory does not take is said, and is no reason to look for another one.
+    let refused = ask(&r.repo, "retain", fact("Orders have lines.", "rumour"));
+    assert_eq!(
+        refused,
+        json!({ "ok": true, "why": "refused", "reason": "unknown kind `rumour`; use one of world, experience, \
+                 decision, convention, observation" })
+    );
+    let page = ask(&r.repo, "page", json!({ "slug": "decisions" }));
+    assert!(page["text"].as_str().unwrap().contains(empty), "{page}");
+}
+
 #[test]
 fn folders_inside_codex_home_are_codexs_own_except_its_worktrees() {
     let (port, _received) = provider();

@@ -3011,9 +3011,14 @@ impl Session {
         if self.shortened_files.contains(&rel) {
             return None;
         }
-        // Line numbers in the graph are only right for the indexed content.
-        let on_disk = std::fs::read(graph.root.join(&rel)).ok()?;
+        // Line numbers in the graph are only right for the indexed content. What the graph
+        // does not have is not opened: a log of some GB, or a pipe that never ends.
         let info = graph.store.file_info(&rel).ok()??;
+        let full = graph.root.join(&rel);
+        if !full.is_file() {
+            return None;
+        }
+        let on_disk = std::fs::read(full).ok()?;
         if info.content_hash != content_hash(&on_disk) {
             return None;
         }

@@ -871,11 +871,7 @@ impl<'a> Reader<'a> {
             || &self.text[at..end] == "-"
         {
             let column = at - start;
-            let keep = open
-                .iter()
-                .skip(1)
-                .take_while(|o| o.column < column || o.column == column && !o.is_list);
-            let keep = 1 + keep.count();
+            let keep = 1 + open[1..].partition_point(|o| o.column < column || o.column == column && !o.is_list);
             self.close_from(open, keep);
             let list = &open[keep - 1];
             let entry = Open {

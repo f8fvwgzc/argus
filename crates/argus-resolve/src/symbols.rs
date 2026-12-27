@@ -56,7 +56,7 @@ impl Lang {
 /// no lookup by name can make a module a call, inheritance or reference target.
 /// The one way to a module symbol is a default export the indexer marked on it
 /// (`export default { ... }`): a reference to that import mentions the module.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Want {
     /// A function that is no member, and nothing else.
     Function,

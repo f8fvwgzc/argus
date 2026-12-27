@@ -11,7 +11,7 @@
 
 use crate::nodes::{distinct, ID_CHUNK};
 use crate::schema::{MEMORY_FTS, MENTIONS, MENTION_TARGETS};
-use crate::search::prose_words;
+use crate::search::{fallback_words_of_prose, prose_words};
 use crate::values::{
     col_f, col_i, col_s, count, int, json_list, json_text, pairs, parse_json_list, rows, st, strings, Prepared, Row,
 };
@@ -281,7 +281,7 @@ pub(crate) fn search(
         found = search_fts(conn, &words, limit, include_expired).unwrap_or_default();
     }
     if found.is_empty() {
-        found = search_substring(conn, &words, limit, include_expired)?;
+        found = search_substring(conn, fallback_words_of_prose(&words), limit, include_expired)?;
     }
     live_links(conn, found.iter_mut().map(|(m, _)| m))?;
     Ok(found)

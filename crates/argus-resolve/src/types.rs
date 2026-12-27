@@ -506,19 +506,20 @@ impl<'r, 'a> Types<'r, 'a> {
         let mut sorted = found;
         sorted.sort_by(|a, b| (order(a), &a.id).cmp(&(order(b), &b.id)));
         let mut each: Vec<&'a SymbolRec> = Vec::new();
+        // A thousand files can have a type of one name, and each use asks for all of them.
+        let mut places = HashSet::new();
+        let mut parts = HashSet::new();
         for s in sorted {
-            if !each.iter().any(|e| self.are_one(e, s)) {
-                each.push(s);
+            let place = (s.file_path.as_str(), s.qualified_name.as_str());
+            let part = is_partial(s).then(|| self.full_name(s)).flatten();
+            if places.contains(&place) || part.as_ref().is_some_and(|full| parts.contains(full)) {
+                continue;
             }
+            places.insert(place);
+            parts.extend(part);
+            each.push(s);
         }
         each
-    }
-
-    fn are_one(&self, a: &'a SymbolRec, b: &'a SymbolRec) -> bool {
-        if a.file_path == b.file_path && a.qualified_name == b.qualified_name {
-            return true;
-        }
-        is_partial(a) && is_partial(b) && self.full_name(a).is_some() && self.full_name(a) == self.full_name(b)
     }
 
     /// Of types with one whole name, which two modules of a repository can have,

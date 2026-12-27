@@ -40,6 +40,9 @@ const REST_TEMPLATE: &[(&str, Option<&str>)] = &[
     ("execute", None),
 ];
 
+/// A builder can be given what another one makes, so many inside of each other.
+const MOST_BUILDERS: usize = 8;
+
 /// Names that every collection has too: the receiver must be a `RestTemplate`.
 const COMMON: &[&str] = &["put", "delete", "execute", "exchange"];
 
@@ -47,6 +50,10 @@ impl<'a> Reader<'a> {
     /// The address an expression makes: a text, `URI.create(...)`,
     /// `UriComponentsBuilder.fromUriString(...).path(...)`.
     pub(super) fn address(&self, node: Node<'a>, frame: usize) -> Value {
+        self.address_within(node, frame, MOST_BUILDERS)
+    }
+
+    fn address_within(&self, node: Node<'a>, frame: usize, left: usize) -> Value {
         let mut node = node;
         for _ in 0..4 {
             match self.address_inside(node) {
@@ -58,7 +65,7 @@ impl<'a> Reader<'a> {
             return self.scope.eval(node, frame);
         }
         let chain = syntax::chain(node, self.text);
-        self.built_address(&chain, frame)
+        self.built_address(&chain, frame, left)
             .unwrap_or_else(|| self.scope.eval(node, frame))
     }
 
@@ -85,7 +92,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The steps of a builder that add to a path.
-    fn built_address(&self, chain: &Chain<'a>, frame: usize) -> Option<Value> {
+    fn built_address(&self, chain: &Chain<'a>, frame: usize, left: usize) -> Option<Value> {
+        let left = left.checked_sub(1)?;
         let first = chain.links.first()?;
         let starts_builder = matches!(first.name, "UriComponentsBuilder" | "ServletUriComponentsBuilder");
         let of_variable = !first.is_call
@@ -105,7 +113,7 @@ impl<'a> Reader<'a> {
         }
         for link in &chain.links[1..] {
             if matches!(link.name, "fromUriString" | "fromHttpUrl" | "fromPath" | "fromUri") {
-                out.append(&self.address(link.arg(0, &[])?, frame));
+                out.append(&self.address_within(link.arg(0, &[])?, frame, left));
             }
         }
         self.append_paths(&mut out, &chain.links, frame);

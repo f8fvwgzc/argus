@@ -150,10 +150,17 @@ impl Members {
     /// write: the types themselves, and for a table what describes it.
     pub(crate) fn starts(&self, store: &dyn GraphStore, name: &str) -> Result<Vec<Hit>> {
         let mut out: Vec<NodeRec> = Vec::new();
+        // Most tables of a schema have a `created_at`, and one file can hold them all.
+        let mut read: HashMap<String, Vec<NodeRec>> = HashMap::new();
         for member in self.meant(store, name)? {
             let start = match member.table_at {
                 None => Some(member.owner),
-                Some(at) => around(store, &at)?,
+                Some(at) => {
+                    if !read.contains_key(&at.file) {
+                        read.insert(at.file.clone(), store.symbols_of_file(&at.file)?);
+                    }
+                    innermost(&read[&at.file], &at).cloned()
+                }
             };
             out.extend(start.filter(|n| !out.iter().any(|o| o.id == n.id)));
         }
@@ -179,12 +186,16 @@ pub(crate) fn described(table: &Table) -> &Place {
 
 /// The innermost symbol around a line: the class of a model, the statement of a SQL file.
 pub(crate) fn around(store: &dyn GraphStore, at: &Place) -> Result<Option<NodeRec>> {
-    let symbols = store.symbols_of_file(&at.file)?;
-    Ok(symbols
-        .into_iter()
+    Ok(innermost(&store.symbols_of_file(&at.file)?, at).cloned())
+}
+
+/// [`around`] among the symbols of its file.
+fn innermost<'n>(symbols: &'n [NodeRec], at: &Place) -> Option<&'n NodeRec> {
+    symbols
+        .iter()
         .filter(|n| !matches!(n.kind.as_str(), kind::MODULE | kind::DOCUMENT))
         .filter(|n| n.start_line <= at.line && at.line <= n.end_line)
-        .max_by_key(|n| n.start_line))
+        .max_by_key(|n| n.start_line)
 }
 
 /// A symbol as a search would give it, without a score.

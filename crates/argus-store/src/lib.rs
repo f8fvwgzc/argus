@@ -613,6 +613,10 @@ impl GraphStore for LadybugStore {
         nodes::symbols_of_file(&*self.conn()?, path)
     }
 
+    fn symbols_of_files(&self, paths: &[&str]) -> Result<HashMap<String, Vec<NodeRec>>> {
+        nodes::symbols_of_files(&*self.conn()?, paths)
+    }
+
     fn users_of(&self, id: &str, most: usize) -> Result<Vec<(String, bool)>> {
         traverse::users_of(&*self.conn()?, id, most)
     }

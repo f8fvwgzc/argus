@@ -324,6 +324,7 @@ impl Shared {
         let until = Instant::now() + WAIT;
         let mut desk = lock(&self.codex.desk);
         let mut anew = why == Why::SignIn || (why == Why::Act && desk.lacks);
+        let mut started = false;
         loop {
             ensure!(!desk.closed, "Argus is about to end");
             let left = until.saturating_duration_since(Instant::now());
@@ -336,6 +337,9 @@ impl Shared {
                 let waited = self.codex.turned.wait_timeout(desk, left);
                 desk = waited.unwrap_or_else(|e| e.into_inner()).0;
                 continue;
+            }
+            if started && desk.server.is_none() {
+                bail!(desk.facts.codex.error.clone());
             }
             let same = from.is_none() || (desk.from == from && !other);
             let updated = desk.from.as_ref().zip(from.as_ref());
@@ -361,12 +365,11 @@ impl Shared {
             }
             anew = false;
             (desk.starting, desk.sign_in) = (Some(Instant::now()), sign_in);
-            drop(desk);
-            self.start(from);
-            desk = lock(&self.codex.desk);
-            if desk.server.is_none() {
-                bail!(desk.facts.codex.error.clone());
-            }
+            // On a thread of its own: a new version of Codex can take minutes for its first
+            // start, and who asked for it waits no longer than all others.
+            started = true;
+            let shared = self.clone();
+            std::thread::spawn(move || shared.start(from));
         }
     }
 

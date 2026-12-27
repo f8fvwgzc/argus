@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
+use url::{Position, Url};
 
 /// What the runner needs from `argus serve`. [`HttpDaemon`] talks to a real one;
 /// tests use a stand-in. Paths are under the API prefix the daemon names in
@@ -51,13 +52,22 @@ pub fn api_prefix_of(health: Option<&Value>) -> String {
     }
 }
 
+/// The address of a daemon as somebody wrote it, without a `/` at the end. With `/v1` behind the port, as
+/// Codex has it, the daemon would send each question on to the provider; on a port or a host that is
+/// none, the HTTP client panics.
+pub fn daemon_address(text: &str) -> Result<String> {
+    let base = text.trim().trim_end_matches('/');
+    let fits = |url: Url| url.username().is_empty() && &url[Position::AfterPort..] == "/";
+    if !base.starts_with("http://") || !Url::parse(base).is_ok_and(fits) {
+        bail!("the address of the daemon must be http://host:port, with nothing behind it (got `{base}`)");
+    }
+    Ok(base.to_string())
+}
+
 impl HttpDaemon {
     /// `base` is the page's address, such as `http://127.0.0.1:8787`.
     pub fn new(base: &str) -> Result<HttpDaemon> {
-        let base = base.trim().trim_end_matches('/').to_string();
-        if !base.starts_with("http://") {
-            bail!("the daemon address must start with http:// (got `{base}`)");
-        }
+        let base = daemon_address(base)?;
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .http_status_as_error(false)

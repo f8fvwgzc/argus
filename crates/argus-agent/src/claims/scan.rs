@@ -181,14 +181,15 @@ impl<'t> Source<'t> {
             } else {
                 names.push(name);
             }
-            if path == ["cfg_attr"] {
+            // Without brackets it is no attribute that is right, and its end is the end of the file.
+            if path == ["cfg_attr"] && self.is(end, "(") {
                 // What comes after the condition are attributes again.
                 let close = self.pair(end);
-                let mut at = end + 1;
-                while at < close && !self.is(at, ",") {
-                    at = if self.is(at, "(") { self.after(at) } else { at + 1 };
+                i = end + 1;
+                while i < close && !self.is(i, ",") {
+                    i = if self.is(i, "(") { self.after(i) } else { i + 1 };
                 }
-                self.attribute(at, close, names, derived);
+                continue;
             }
             i = if self.is(end, "(") { self.after(end) } else { end };
         }

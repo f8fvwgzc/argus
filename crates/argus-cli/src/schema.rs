@@ -5,6 +5,7 @@
 //! folder, else the repository's own graph.
 
 use crate::ask::{from_daemon, Told};
+use crate::control::daemon::address;
 use anyhow::{anyhow, bail, Result};
 use argus_retrieve::schema::{known, render_found, render_tables, Known};
 use argus_store::{GraphStore, Store};
@@ -24,9 +25,9 @@ pub struct SchemaArgs {
     /// Print the answer as JSON.
     #[arg(long)]
     json: bool,
-    /// The address of the running daemon (`argus serve`).
-    #[arg(long, env = "ARGUS_DAEMON", default_value = crate::report::DEFAULT_URL, hide = true)]
-    daemon: String,
+    /// The address of the running daemon (`argus serve`). Default: where `argus daemon` looks for it.
+    #[arg(long, env = "ARGUS_DAEMON", hide = true)]
+    daemon: Option<String>,
 }
 
 /// `argus schema`. `db` is the repository's own graph; `own` is true when it
@@ -89,7 +90,8 @@ fn unknown(name: &str, database: Option<&str>, closest: &[&str]) -> String {
 fn read(args: &SchemaArgs, repo: &Path, db: &Path, own: bool) -> Result<Known> {
     let mut told = Told::Nothing;
     if !own {
-        told = from_daemon(&args.daemon, "schema", &json!({ "repo": repo.to_string_lossy() }))?;
+        let daemon = address(args.daemon.as_deref());
+        told = from_daemon(&daemon, "schema", &json!({ "repo": repo.to_string_lossy() }))?;
         if let Told::Answer(value) = told {
             if let Some(reason) = value["reason"].as_str() {
                 bail!("{reason}");

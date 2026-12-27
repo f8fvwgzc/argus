@@ -180,6 +180,11 @@ impl GraphStore for Present<'_> {
             Ok(Vec::new())
         }
     }
+    fn symbols_of_files(&self, paths: &[&str]) -> Result<HashMap<String, Vec<NodeRec>>> {
+        let mut found = self.graph.symbols_of_files(paths)?;
+        found.retain(|path, _| self.is_here(path));
+        Ok(found)
+    }
     fn symbol_body(&self, id: &str) -> Result<Option<String>> {
         self.graph.symbol_body(id)
     }

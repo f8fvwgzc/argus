@@ -20,6 +20,8 @@ tokio = { version = "1.54.2", default-features = false, features = ["rt", "time"
 # Anthropic client. socks-proxy (no more crates): a SOCKS proxy in ALL_PROXY works, as it does
 # for the Anthropic client; without it, ureq panics on a SOCKS proxy that is set in code.
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "socks-proxy"] }
+# Whether an address is one: ureq reads it so too, and panics when it is none.
+url = "2"
 
 [dev-dependencies]
 tempfile = "3.27.0"

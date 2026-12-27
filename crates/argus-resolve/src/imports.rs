@@ -13,6 +13,7 @@ use argus_core::{bound, fact, EdgeType, FactSite, FileRec, ImportSite, ResolveIn
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
+use std::sync::RwLock;
 
 /// What a local name is bound to.
 ///
@@ -64,6 +65,9 @@ impl<'a> Module<'a> {
     }
 }
 
+/// The file and the name that is asked for, the local name, and what it can be.
+type Asked = (String, String, String, Want);
+
 pub(crate) struct Imports<'a> {
     /// (file, local name) -> (target file, name in the target file).
     names: HashMap<(&'a str, &'a str), Slot<(&'a str, &'a str)>>,
@@ -72,6 +76,9 @@ pub(crate) struct Imports<'a> {
     /// file -> the files it re-exports wholesale (`export * from "./x"`), and how sure
     /// it is that they are the ones.
     stars: HashMap<&'a str, BTreeMap<&'a str, Prov>>,
+    /// The symbol that was found for a name of such a file: an index file can hand on
+    /// thousands of others, and thousands of files take the same names from it.
+    behind_stars: RwLock<HashMap<Asked, Option<(String, Prov)>>>,
     /// file -> the symbol ids the indexer marked as its default export. An id
     /// that is no symbol of the input (an anonymous function, an object) stays
     /// in the set: the file has a default export, and it is not some other symbol.
@@ -129,6 +136,7 @@ impl<'a> Imports<'a> {
             names: HashMap::new(),
             modules: HashMap::new(),
             stars: HashMap::new(),
+            behind_stars: RwLock::default(),
             defaults: HashMap::new(),
             wholes: HashSet::new(),
             bound: HashMap::new(),
@@ -680,6 +688,17 @@ impl<'a> Imports<'a> {
         want: Want,
     ) -> Option<(&'a SymbolRec, Prov)> {
         match ix.lang(file) {
+            Lang::Script if self.stars.contains_key(file) => {
+                let asked = (file.to_string(), name.to_string(), alias.to_string(), want);
+                if let Some(known) = self.behind_stars.read().ok().and_then(|all| all.get(&asked).cloned()) {
+                    return known.and_then(|(id, prov)| Some((ix.sym(&id)?, prov)));
+                }
+                let found = self.script_export(ix, (file, name), alias, want, &mut HashSet::new());
+                if let Ok(mut all) = self.behind_stars.write() {
+                    all.insert(asked, found.map(|(s, prov)| (s.id.clone(), prov)));
+                }
+                found
+            }
             Lang::Script => self.script_export(ix, (file, name), alias, want, &mut HashSet::new()),
             Lang::Python => self.python_export(ix, (file, name), want, &mut HashSet::new()),
             Lang::Other => one(ix.at_top(file, name, want)).map(|s| (s, Prov::IMPORTED)),

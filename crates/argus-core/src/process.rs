@@ -2,7 +2,7 @@
 //! started too, and helper commands with a time limit.
 
 use std::io::{Error, ErrorKind, Read, Result};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -85,6 +85,8 @@ pub fn allow_many_files() {}
 pub struct Output {
     /// It ended with exit code 0.
     pub ok: bool,
+    /// The exit code; `None` when a signal ended it.
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -101,7 +103,7 @@ pub fn output(mut command: Command, limit: Duration) -> Result<Output> {
         .map_err(|e| Error::new(e.kind(), format!("cannot run {name}: {e}")))?;
     let stdout = Collected::of(child.stdout.take(), OUTPUT_MAX);
     let stderr = Collected::of(child.stderr.take(), OUTPUT_MAX);
-    let Some(ok) = wait(&mut child, limit)? else {
+    let Some(status) = wait(&mut child, limit)? else {
         let group = i32::try_from(child.id()).unwrap_or(0);
         // Asked first: git removes a half-made worktree when it is told to end.
         signal_group(group, Signal::Term);
@@ -114,19 +116,20 @@ pub fn output(mut command: Command, limit: Duration) -> Result<Output> {
         return Err(Error::new(ErrorKind::TimedOut, late));
     };
     Ok(Output {
-        ok,
+        ok: status.success(),
+        code: status.code(),
         stdout: stdout.text(),
         stderr: stderr.text(),
     })
 }
 
-/// Whether the child ended well, or `None` when it still runs after `limit`.
-fn wait(child: &mut Child, limit: Duration) -> Result<Option<bool>> {
+/// How the child ended, or `None` when it still runs after `limit`.
+fn wait(child: &mut Child, limit: Duration) -> Result<Option<ExitStatus>> {
     let deadline = Instant::now() + limit;
     let mut pause = Duration::from_millis(1);
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(Some(status.success()));
+            return Ok(Some(status));
         }
         if Instant::now() >= deadline {
             return Ok(None);
@@ -207,9 +210,13 @@ mod tests {
         sh.args(["-c", "echo out; echo err >&2; exit 3"]);
         let out = output(sh, Duration::from_secs(10)).unwrap();
         assert_eq!(
-            (out.ok, out.stdout.as_str(), out.stderr.as_str()),
-            (false, "out\n", "err\n")
+            (out.ok, out.code, out.stdout.as_str(), out.stderr.as_str()),
+            (false, Some(3), "out\n", "err\n")
         );
+        let mut killed = Command::new("sh");
+        killed.args(["-c", "kill -9 $$"]);
+        let out = output(killed, Duration::from_secs(10)).unwrap();
+        assert_eq!((out.ok, out.code), (false, None));
         let missing = output(Command::new("/no/such/program"), Duration::from_secs(1)).unwrap_err();
         assert!(missing.to_string().contains("cannot run /no/such/program"), "{missing}");
     }

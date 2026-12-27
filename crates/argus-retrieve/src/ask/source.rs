@@ -8,11 +8,14 @@
 use super::forms::Access;
 use argus_core::lang;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
 /// Files over this size are data or generated.
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// So are lines over this size. To look for a name in one of a million letters can take minutes.
+const MAX_LINE: usize = 5_000;
 /// Reading is mostly waiting for the disk and comparing bytes.
 const THREADS: usize = 4;
 
@@ -36,6 +39,15 @@ pub(crate) struct Read {
     pub hits: Vec<Hit>,
     /// False when the time was up before every file was read.
     pub complete: bool,
+    /// The word is in a line that was left out for its length.
+    pub in_long_line: bool,
+}
+
+/// The lines of a text. One that is left out for its length is empty, so the others keep their
+/// numbers.
+pub(crate) fn lines_of(text: &str) -> Vec<&str> {
+    let kept = |line| if str::len(line) > MAX_LINE { "" } else { line };
+    text.lines().map(kept).collect()
 }
 
 /// Part of a name in any of the languages that are read.
@@ -85,6 +97,7 @@ fn read_lines(root: &Path, files: &[String], words: &[&str], tables: bool, until
     let nothing = || Read {
         hits: Vec::new(),
         complete: true,
+        in_long_line: false,
     };
     let mut all: Vec<Read> = words.iter().map(|_| nothing()).collect();
     if (words.iter().all(|word| word.is_empty()) && !tables) || files.is_empty() {
@@ -105,6 +118,7 @@ fn read_lines(root: &Path, files: &[String], words: &[&str], tables: bool, until
     });
     for (of_word, part) in parts.into_iter().flat_map(|part| part.into_iter().enumerate()) {
         all[of_word].complete &= part.complete;
+        all[of_word].in_long_line |= part.in_long_line;
         all[of_word].hits.extend(part.hits);
     }
     for read in &mut all {
@@ -115,6 +129,7 @@ fn read_lines(root: &Path, files: &[String], words: &[&str], tables: bool, until
 
 fn read_part(root: &Path, files: &[String], words: &[&str], tables: bool, until: Option<Instant>) -> Vec<Read> {
     let mut hits: Vec<Vec<Hit>> = words.iter().map(|_| Vec::new()).collect();
+    let mut in_long_line = vec![false; words.len()];
     let mut complete = true;
     for path in files {
         if until.is_some_and(|until| Instant::now() >= until) {
@@ -135,17 +150,27 @@ fn read_part(root: &Path, files: &[String], words: &[&str], tables: bool, until:
         }
         let token = argus_index::comment_token(path);
         let text = without_comments_of_markup(path, argus_index::withhold(path, &text));
-        let lines: Vec<&str> = text.lines().collect();
+        for line in text.lines().filter(|line| line.len() > MAX_LINE) {
+            for (at, word) in words.iter().enumerate().filter(|(at, _)| named[*at]) {
+                in_long_line[at] |= line.contains(word);
+            }
+        }
+        let lines = lines_of(&text);
         let docs = if path.ends_with(".py") {
             doc_strings(&lines)
         } else {
             Vec::new()
         };
+        let constants = if late { constants_of(&lines) } else { HashSet::new() };
         for (i, line) in lines.iter().enumerate() {
+            if i % 64 == 0 && until.is_some_and(|until| Instant::now() >= until) {
+                complete = false;
+                break;
+            }
             if docs.get(i) == Some(&true) {
                 continue;
             }
-            let late = late.then(|| late_table(code_of(line, token), &lines)).flatten();
+            let late = late.then(|| late_table(code_of(line, token), &constants)).flatten();
             for (at, word) in words.iter().enumerate() {
                 let named = named[at] && line.contains(word) && has_word(code_of(line, token), word);
                 if named || late.is_some() {
@@ -162,7 +187,13 @@ fn read_part(root: &Path, files: &[String], words: &[&str], tables: bool, until:
             }
         }
     }
-    hits.into_iter().map(|hits| Read { hits, complete }).collect()
+    let read = hits.into_iter().zip(in_long_line);
+    let read = read.map(|(hits, in_long_line)| Read {
+        hits,
+        complete,
+        in_long_line,
+    });
+    read.collect()
 }
 
 /// The text of a component without `<!-- ... -->`, with as many lines as before.
@@ -257,7 +288,7 @@ fn may_ask_a_table(text: &str) -> bool {
 /// the program runs: `SELECT * FROM {table}`, `INSERT INTO ${name}`,
 /// `"DELETE FROM " + table`. `None` when it has none: the name is written out,
 /// is a constant of the file (`lines`), or stands in quotes inside the hole.
-pub(crate) fn late_table(line: &str, lines: &[&str]) -> Option<Access> {
+pub(crate) fn late_table(line: &str, constants: &HashSet<&str>) -> Option<Access> {
     if !line.contains(['{', '%', '+']) {
         return None;
     }
@@ -278,7 +309,7 @@ pub(crate) fn late_table(line: &str, lines: &[&str]) -> Option<Access> {
             if said("distinct") || said("for") || (part && !before.contains(')')) || !is_sql(line, &small, at, word) {
                 continue;
             }
-            if late_name(after, lines) {
+            if late_name(after, constants) {
                 let deletes = word == "from" && said("delete");
                 if write || deletes {
                     writes = true;
@@ -314,7 +345,7 @@ fn is_sql(line: &str, small: &str, at: usize, word: &str) -> bool {
 
 /// True when the name that starts `rest` is made of a hole, or has one in its
 /// last part: in `{schema}.orders` the name is `orders`.
-fn late_name(rest: &str, lines: &[&str]) -> bool {
+fn late_name(rest: &str, constants: &HashSet<&str>) -> bool {
     if !rest.starts_with([' ', '\t']) {
         return false;
     }
@@ -323,7 +354,7 @@ fn late_name(rest: &str, lines: &[&str]) -> bool {
     if let Some(end) = rest.strip_prefix(['"', '\'', '`']) {
         if let Some(joined) = end.trim_start().strip_prefix('+') {
             let name = joined.trim_start();
-            return name.starts_with(|c: char| c.is_alphabetic() || c == '_') && !is_constant(word_of(name), lines);
+            return name.starts_with(|c: char| c.is_alphabetic() || c == '_') && !constants.contains(word_of(name));
         }
         rest = end;
     }
@@ -333,7 +364,7 @@ fn late_name(rest: &str, lines: &[&str]) -> bool {
             let Some(end) = hole.find('}') else { return late };
             let inside = hole[..end].split([':', '!']).next().unwrap_or("").trim();
             // `{table_of("orders")}` names it all the same.
-            late |= !inside.contains(['"', '\'', '`']) && !is_constant(inside, lines);
+            late |= !inside.contains(['"', '\'', '`']) && !constants.contains(inside);
             rest = &hole[end + 1..];
         } else if let Some(after) = rest.strip_prefix("%s") {
             late = true;
@@ -355,27 +386,25 @@ fn word_of(text: &str) -> &str {
     text.split(|c: char| !in_a_name(c) && c != '.').next().unwrap_or("")
 }
 
-/// True when the file gives `name` a string once: `TABLE = "orders"`,
-/// `const TABLE: string = 'orders'`. The indexer reads the name through it.
-fn is_constant(name: &str, lines: &[&str]) -> bool {
-    !name.is_empty()
-        && name.chars().all(in_a_name)
-        && lines.iter().any(|l| {
+/// The names that the file gives a string: `TABLE = "orders"`,
+/// `const TABLE: string = 'orders'`. The indexer reads a name through them.
+pub(crate) fn constants_of<'l>(lines: &[&'l str]) -> HashSet<&'l str> {
+    lines
+        .iter()
+        .filter_map(|l| {
             let start = l.trim_start();
             let start = start.strip_prefix("export ").unwrap_or(start);
             let start = ["const ", "let ", "var "]
                 .iter()
                 .find_map(|w| start.strip_prefix(w))
                 .unwrap_or(start);
-            start
-                .strip_prefix(name)
-                .filter(|rest| !rest.starts_with(in_a_name))
-                .and_then(|rest| rest.split_once('='))
-                .is_some_and(|(kind, value)| {
-                    (kind.trim().is_empty() || kind.starts_with(':'))
-                        && value.trim_start().starts_with(['"', '\'', '`'])
-                })
+            let (name, rest) = start.split_at(start.find(|c: char| !in_a_name(c)).unwrap_or(start.len()));
+            let (kind, value) = rest.split_once('=')?;
+            let is_text =
+                (kind.trim().is_empty() || kind.starts_with(':')) && value.trim_start().starts_with(['"', '\'', '`']);
+            (is_text && !name.is_empty()).then_some(name)
         })
+        .collect()
 }
 
 /// Whether a line only says that `name` is what the file is about: `export default Card;`.
@@ -503,6 +532,34 @@ mod tests {
     }
 
     #[test]
+    fn a_very_long_line_is_left_out_and_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "\"Open your basket // now\", ".repeat(60_000);
+        std::fs::write(dir.path().join("messages.js"), format!("a\n[{long}]\nbasket()\n")).unwrap();
+        let files = ["messages.js".to_string()];
+        let (told, made) = std::sync::mpsc::channel();
+        let root = dir.path().to_path_buf();
+        std::thread::spawn(move || told.send(lines_with_each(&root, &files, &["basket", "nowhere"])));
+        let read = made.recv_timeout(Duration::from_secs(30)).expect("it ends");
+        let lines = |read: &Read| read.hits.iter().map(|h| h.line).collect::<Vec<_>>();
+        assert_eq!((lines(&read[0]), read[0].in_long_line), (vec![3], true));
+        assert_eq!((lines(&read[1]), read[1].in_long_line), (vec![], false));
+        assert!(read[0].complete && read[1].complete);
+    }
+
+    #[test]
+    fn many_queries_whose_table_is_not_known_are_read_in_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let known = "TABLE = \"orders\"\nfirst = f\"SELECT a FROM {TABLE}\"\n";
+        let text = known.to_string() + &"q = f\"SELECT a FROM {table}\"\n".repeat(20_000);
+        std::fs::write(dir.path().join("queries.py"), text).unwrap();
+        let files = ["queries.py".to_string()];
+        let read = lines_of_tables(dir.path(), &files, "", Instant::now() + Duration::from_secs(60));
+        assert_eq!((read.hits.len(), read.complete), (20_000, true));
+        assert_eq!(read.hits[0].line, 3, "the first one names a table that the file gives");
+    }
+
+    #[test]
     fn a_comment_and_a_doc_string_do_not_use_a_name() {
         for (line, token, code) in [
             ("  # render", "#", ""),
@@ -572,7 +629,7 @@ mod tests {
             ("SELECT id FROM orders FOR UPDATE {lock}", None),
             ("FROM ({query}) t", None),
         ] {
-            assert_eq!(late_table(line, &file), how, "{line}");
+            assert_eq!(late_table(line, &constants_of(&file)), how, "{line}");
         }
     }
 

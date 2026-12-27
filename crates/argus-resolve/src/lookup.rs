@@ -257,7 +257,7 @@ impl<'a> Resolver<'_, 'a> {
         };
         let class = self.ix.member(&owner.file_path, &scope, Want::Class)?;
         let mut found: Vec<&'a SymbolRec> = Vec::new();
-        self.members_of_bases(class, name, want, 8, &mut found);
+        self.members_of_bases(class, name, want, 8, &mut found, &mut HashMap::new());
         match found.as_slice() {
             [only] => Some(only),
             _ => None,
@@ -271,11 +271,19 @@ impl<'a> Resolver<'_, 'a> {
         want: Want,
         depth: u8,
         found: &mut Vec<&'a SymbolRec>,
+        passed: &mut HashMap<&'a str, u8>,
     ) {
         // The depth bound also ends a cycle of bases.
         if depth == 0 {
             return;
         }
+        // Several bases can lead to one class by many ways: once is enough, unless there is more
+        // depth left than before.
+        let before = passed.entry(class.id.as_str()).or_default();
+        if *before >= depth {
+            return;
+        }
+        *before = depth;
         let Some(bases) = self.bases.get(class.id.as_str()) else {
             return;
         };
@@ -288,7 +296,7 @@ impl<'a> Resolver<'_, 'a> {
             match self.ix.member(&base.file_path, &member, want) {
                 Some(m) if !found.iter().any(|f| f.id == m.id) => found.push(m),
                 Some(_) => {}
-                None => self.members_of_bases(base, name, want, depth - 1, found),
+                None => self.members_of_bases(base, name, want, depth - 1, found, passed),
             }
         }
     }

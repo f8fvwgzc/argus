@@ -2,6 +2,8 @@
 //! Generated files (a client, a parser table, a bundle) have thousands of
 //! functions, comments or chained calls, where four times can become sixteen.
 
+use argus_core::SymbolRec;
+use argus_index::wording::wording;
 use std::time::{Duration, Instant};
 
 type Make = fn(usize) -> String;
@@ -11,7 +13,9 @@ fn each(n: usize, line: impl Fn(usize) -> String) -> String {
 }
 
 /// What grows, the extension, how many of it the short file has, and the file.
-const SHAPES: &[(&str, &str, usize, Make)] = &[
+type Shape = (&'static str, &'static str, usize, Make);
+
+const SHAPES: &[Shape] = &[
     ("a chain of calls", "rs", 2000, |n| {
         format!("fn f() {{ a{}; }}\n", ".b(1)".repeat(n))
     }),
@@ -86,6 +90,33 @@ const SHAPES: &[(&str, &str, usize, Make)] = &[
         let functions = each(n, |i| format!("function h{i}() {{}}\n"));
         let uses = each(n, |i| format!("app.get('/{i}', h{i});\n"));
         format!("{functions}function f() {{\n{uses}}}\n")
+    }),
+    ("lines of comments above a function", "ts", 1000, |n| {
+        each(n, |i| format!("// const a{i} = 1;\n")) + "function f() {}\n"
+    }),
+    ("lists that are put behind each other", "py", 400, |n| {
+        let apps = each(n, |i| format!("INSTALLED_APPS += ['shop.app{i}']\n"));
+        format!("from django.conf import settings\nINSTALLED_APPS = []\n{apps}")
+    }),
+    ("routes with the paths of one object", "ts", 500, |n| {
+        let paths = each(n, |i| format!("a{i}: '/a{i}',\n"));
+        let routes = each(n, |i| format!("app.get(P.a{i}, h);\n"));
+        format!("const P = {{\n{paths}}};\nconst app = express();\n{routes}")
+    }),
+    ("statements without a semicolon", "cypher", 2500, |n| {
+        each(n, |i| format!("CREATE (:Person {{id: {i}, name: 'n{i}'}})\n"))
+    }),
+    ("comments in one line", "sql", 10000, |n| {
+        format!("{} CREATE TABLE a (b int);\n", "/**/".repeat(n))
+    }),
+    ("lists in lists in one line", "yaml", 10000, |n| {
+        format!("a:\n  {}b\n", "- ".repeat(n))
+    }),
+    ("brackets that nobody closes", "py", 5000, |n| {
+        format!("q = 'select a from b {}'\n", "[a ".repeat(n))
+    }),
+    ("elements with a name in one line", "html", 2500, |n| {
+        each(n, |i| format!("<p id=r{i}>")) + "\n"
     }),
     ("routes in one chain", "ts", 250, |n| {
         let routes = each(n, |i| format!("  .get('/{i}', (c) => c.text('x'))\n"));
@@ -280,17 +311,57 @@ const SHAPES: &[(&str, &str, usize, Make)] = &[
     }),
 ];
 
-fn time(ext: &str, src: &str) -> Duration {
+/// What grows for the comparison of all functions of a file with others.
+const COMPARED: &[Shape] = &[
+    ("functions in one line", "ts", 200, |n| {
+        each(n, |i| format!("function f{i}(a){{return a+{i}}}")) + "\n"
+    }),
+    ("functions of a bundle", "js", 200, |n| {
+        each(n, |i| {
+            format!(
+                "var a{i}=function(b){{return b+{i}}};{}",
+                if i % 8 == 7 { "\n" } else { "" }
+            )
+        })
+    }),
+    ("exported names", "ts", 500, |n| {
+        each(n, |i| {
+            format!("function f{i}() {{ return {i}; }}\nexport {{ f{i} }};\n")
+        })
+    }),
+];
+
+fn read(ext: &str, src: &str) -> Duration {
     let start = Instant::now();
     let parsed = argus_index::parse_file(&format!("a.{ext}"), "app", src.as_bytes(), "h");
     assert!(parsed.unwrap().is_some());
     start.elapsed()
 }
 
+fn compare(ext: &str, src: &str) -> Duration {
+    let path = format!("a.{ext}");
+    let file = argus_index::parse_file(&path, "app", src.as_bytes(), "h")
+        .unwrap()
+        .unwrap();
+    let functions: Vec<&SymbolRec> = file.symbols.iter().collect();
+    let start = Instant::now();
+    assert!(wording(&path, src.as_bytes(), &functions).iter().flatten().count() > 100);
+    start.elapsed()
+}
+
 #[test]
 fn reading_time_grows_like_the_file() {
+    grows_like_the_file(SHAPES, read);
+}
+
+#[test]
+fn the_time_to_compare_functions_grows_like_the_file() {
+    grows_like_the_file(COMPARED, compare);
+}
+
+fn grows_like_the_file(shapes: &[Shape], time: fn(&str, &str) -> Duration) {
     let mut slow = Vec::new();
-    for (what, ext, n, make) in SHAPES {
+    for (what, ext, n, make) in shapes {
         let (short, long) = (make(*n), make(4 * n));
         // Other work on the machine can get in between, so a slow one is tried again.
         let times = || time(ext, &long).as_secs_f64() / time(ext, &short).as_secs_f64();

@@ -618,7 +618,7 @@ pub(crate) fn dependencies(path: &str, module: &str, json: &str) -> Vec<FactSite
     let whole = format!("({})", json.trim_start_matches('\u{feff}'));
     let mut parser = Parser::new();
     let tree = match parser.set_language(&super::grammar("package.js")) {
-        Ok(()) => parser.parse(&whole, None),
+        Ok(()) => crate::within::parse(&mut parser, whole.as_bytes()),
         Err(_) => None,
     };
     let Some(tree) = tree else { return Vec::new() };

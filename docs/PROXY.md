@@ -261,10 +261,11 @@ commands on (`environments.toml`).
 
 A pack is one context item, a user message in `<argus_context>` tags placed right after the
 typed message it is for: what the code graph says about the message (its conclusions
-first, then the places to start from) and, when they fit, up to 300 tokens of remembered
-facts (decisions, conventions, recent commits). Codex re-sends it on every later request,
-so a pack costs its tokens once per request after it, and a long conversation pays for
-its packs hundreds of times. The rules below bound that cost.
+first, then the places to start from) and, when they fit, up to about 300 tokens of
+remembered facts (decisions, conventions, and at most two commits that the message is
+about, beside those that it names). Codex re-sends it on every later request, so a pack
+costs its tokens once per request after it, and a long conversation pays for its packs
+hundreds of times. The rules below bound that cost.
 
 The graph is that of the folder in Argus that holds the request's working folder: the
 `<cwd>` of Codex's environment context, read only from a message part that opens with
@@ -315,17 +316,20 @@ only when all of these hold (in brackets, what the page counts when that check f
 
 A message about something new has no starting point: "create a table for the fines of a
 member". When one of the checks above finds none, or only known ones, the pack says what the
-project has already and nothing else (`## Already there`, also a section of every other pack):
-the tables whose names are closest to the message, with their columns and their place, the names
-of the others, and, for a message that makes something, the shared functions and components it
-names and those that the pages of the package use most. What a pack before it in the request has
-told is not told again; when nothing is left there is no pack. The limits of size and number are
-the same.
+project has already and nothing else (`## Already there`; other packs have it as a section, when
+there is something to say). For a message about data these are the tables whose names are closest to
+it, at most three, or only the ones it names, with their columns and their place. When it is about a
+table or a query and names no table, the names of the others can follow (at most 60). For a message
+that makes something, these are the shared functions and components it names and, when it is about a
+page, the components that the pages of the package use most. What a pack before it in the request has
+told is not told again; when nothing is left there is no pack. The limits of size and number are the
+same.
 
 Its size: the code-graph part is built to at most `context_budget` (1,500 by default), or
 600 when its starting points are all in one file that nothing outside it uses. The frame
-(the `<argus_context>` tags and their opening lines) and up to 300 tokens of remembered
-facts come on top. The whole item is at most the room the packs before it leave in
+(the `<argus_context>` tags and their opening lines) and room for 300 tokens of remembered
+facts come on top. The fact that fits the message best is taken whole, also when it alone is
+longer. The whole item is at most the room the packs before it leave in
 `pack_conversation_budget` and, for a follow-up, at most 600. Remembered facts are left
 out first when they do not fit. A pack opens with "# Context for the message above": the
 message is the item right before it and is not repeated (a conversation of an older
@@ -1569,6 +1573,14 @@ the name of the computer, and the title inside the file, which is often the comm
 taken as the program gives it, so a program that puts a secret into the name of a function puts it
 into the profile.
 
+In `graphs` in the data directory, one database for each folder that Argus indexes. It has the code
+graph (names, signatures, comments, places, links, and the text of each function, each class and each
+section of a document, cut at 4,000 bytes) and the memory (the facts that were stored, and of a commit
+its date, the first line of its message and the files it changed). The pages of the memory are
+Markdown files beside it. The graph that `argus index` makes in a terminal is in the folder `.argus`
+of the repository. `argus run` keeps the task and the last message of its session there too, each cut
+short.
+
 In `daemon.json`: the folders and the settings below, including demotions and their
 dates; `daemon.json.unreadable` only when the file could not be read. In `serve.log`: one
 line per model request without any content (sizes, status, usage, and the label of a
@@ -1578,8 +1590,9 @@ and code) and demotions.
 Kept in memory only, never written: the request traces (below), the item hashes of the
 cache monitor, the tool list of the fixed-prefix report, and the results of replaying
 past sessions. "Replay past sessions" on the page and `argus usage discover` read
-`~/.codex` and store nothing; `argus usage discover --retain`, only when asked, stores each
-command correction seen at least twice as a convention fact in the repository's graph
+`~/.codex` and store nothing; `argus usage discover --retain`, only when asked, stores command
+corrections seen at least twice as convention facts, of each program and subcommand (`cargo test`) only
+the most frequent one, in the same memory as `argus memory retain`
 (``Use `right` instead of `wrong` (class; seen N times).``, commands cut to 200
 characters, from sessions that worked inside the repository).
 
@@ -1594,7 +1607,7 @@ Codex reads a picture from its file. One that you paste into a chat in Argus.app
 `~/Library/Caches/io.github.f8fvwgzc.argus/pictures`; when you paste another one, those older than 30
 days are deleted.
 
-Nothing else of a conversation is written to disk. Credentials are passed through and
+Nothing else of a conversation is written to disk. Codex's credentials are passed through and
 never stored or logged. `argus ab` writes its own files in its work dir; see `docs/AB.md`.
 
 ## The page's API
@@ -1606,6 +1619,7 @@ never stored or logged. `argus ab` writes its own files in its work dir; see `do
 | `POST /argus/api/discover` | Replays the Codex sessions of the last 30 days through every rule, in memory |
 | `GET /argus/api/sessions/<thread-id>/requests` | The traces of one conversation, oldest first: per request its status, whether it was retried, the usage, the tokens Argus added and removed, and its three largest new tool outputs (command cut to 120 characters, tokens, whether Argus shortened it; no output text). Keyed by Codex's `thread-id` header, else the `prompt_cache_key`; the last 500 requests of the last 200 conversations, in memory |
 | `POST /argus/api/import-history` | Reads the token counts of past Codex sessions, leaving out Codex's background threads |
+| `POST /argus/api/memory` | What `argus memory` asks: `{"repo", "tool", "arguments"}` with the tool `retain` (`text`, `kind`, `key`, `tags`), `recall` (`query`, `budget`), `page` (`slug`) or, without arguments, `pages`. It answers with `text` and `note`, what the command prints on stdout and stderr, or with `why` and `reason`. A stored fact goes to every worktree of the repository that Argus has a graph of |
 | `GET /argus/api/browse` | Folders under a path, for the folder picker |
 | `GET /argus/api/profiles?repo=<folder>` | The profiles of a folder, the newest recording first; without `repo` those of every folder. Each with its `id`, `repo`, title, format, times, samples, the share of the time in the folder's own code (`own_share`), how much of that is tied to functions (`tied_share`), and notes |
 | `GET /argus/api/profiles/<id>?width=1200` | The flame graph: `boxes` (at most 4,000, the widest; each with the index of its function, `depth`, `x`, `width` in the units of `width`, own and total weight and the box it stands on), `functions` (name, where the code is from, path and line), and `symbols`, the measured functions compared with the code of now (`change`: `same`, `maybe`, `changed`, `gone` or `unknown`). `repo` names another checkout of the same project to compare with |
@@ -1666,7 +1680,7 @@ How this works with Codex 0.160 to 0.180 (from its source, and tried):
   `codex doctor` calls the connection "degraded". Both are harmless here.
 - With a ChatGPT login Codex sends `chatgpt-account-id`; the proxy forwards those requests
   to `https://chatgpt.com/backend-api/codex`, and API-key requests to
-  `https://api.openai.com/v1`. Credentials pass through and are never stored.
+  `https://api.openai.com/v1`. These credentials pass through and are never stored.
 - Some company workspaces of ChatGPT have an address of their own, for data that has to stay in one
   region. Codex sends its requests there only when no other address is set, so not through Argus. If
   your workspace is one of those, `ARGUS_UPSTREAM_CHATGPT=<address>` in the daemon's environment names it,
@@ -1740,7 +1754,7 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
 | `shorten_outputs` | Apply the rules to tool output | `true` | The master switch of every rule; off, new items get no rule, not even in shadow |
 | `rules` | The rules table | `check`, `search_cap`, `repeat_pointer`, `inert`, `path_fold`, `json_minify`, `long_output`, `repeat_lines`: `"on"`; `skeleton`, `line_clip`, `noise`, `lockfile`: `"shadow"`; `rerun_delta`, `read_delta`: `"shadow"` (measure only) | The mode of each rule: `"off"`, `"shadow"` or `"on"` |
 | `shorten_reads` | - | `false` | The older name of the skeleton switch: always `rules.skeleton == "on"`. In a file without `rules.skeleton`, `true` means `on` and `false` means `shadow` |
-| `context_budget` | - | `1500` | Tokens of one pack; a message about one file that nothing else uses gets at most 600 |
+| `context_budget` | - | `1500` | Tokens of code in one pack; a message about one file that nothing else uses gets at most 600. The frame and room for 300 tokens of remembered facts come on top |
 | `pack_conversation_budget` | Tokens of graph context in one request | `3000` | Tokens of the packs present in one request together, each whole (frame and remembered facts included). A new pack is built to fit in the room the packs before it leave and is not added with less than 300 tokens of room, so a value under 300 adds no pack; a follow-up pack is at most 600. Packs already sent keep their bytes |
 | `auto_index` | Index a git repository the first time | `true` | A git repository inside the workspace is indexed the first time the agent works in it in a conversation someone works in: never for one of Codex's background requests, and never a folder Codex keeps for itself (a `.git` with Codex's `codex-baseline-version` marker, or any folder inside `<CODEX_HOME>` such as `memories`, `memories_v2`, `.tmp/plugins` and `vendor_imports/skills`, except `<CODEX_HOME>/worktrees`, where the desktop app checks out your own repositories), which is not indexed even when added on the page and is dropped from the saved list when the daemon starts |
 | `holdout_share` | Does Argus save?, Share held out | `0` | The share of new conversations that go out without Argus's shortened outputs, packs and notes, from 0 to 1; any other value is 0. See "Holdout" |

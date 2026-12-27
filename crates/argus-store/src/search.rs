@@ -120,6 +120,12 @@ fn fallback_words(words: &[String]) -> &[String] {
     &words[..words.len().min(MAX_FALLBACK_WORDS)]
 }
 
+/// The words that the substring fallback of the facts and of the pages looks for. There are far
+/// fewer of them than symbols, so all words of a usual message are looked for in each.
+pub(crate) fn fallback_words_of_prose(words: &[String]) -> &[String] {
+    &words[..words.len().min(64)]
+}
+
 /// The condition both backends share: real symbols, of one service when one is asked for.
 fn searchable(service: Option<&str>) -> &'static str {
     match service {

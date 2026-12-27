@@ -52,14 +52,21 @@ fn makes_a_module(statement: Node, src: &[u8]) -> bool {
 
 /// The name that a `namespace` has, or `import Card = ui.Card`: the scopes do not know it.
 fn other_name<'s>(statement: Node, src: &'s [u8]) -> Option<&'s str> {
-    let name = match statement.kind() {
-        "export_statement" | "ambient_declaration" | "expression_statement" => {
-            return children(statement).into_iter().find_map(|n| other_name(n, src));
+    let mut open = vec![statement];
+    while let Some(node) = open.pop() {
+        let name = match node.kind() {
+            "export_statement" | "ambient_declaration" | "expression_statement" => {
+                open.extend(children(node).into_iter().rev());
+                None
+            }
+            "internal_module" | "module" => node.child_by_field_name("name"),
+            "import_alias" => children(node).into_iter().next(),
+            _ => None,
+        };
+        let written = name.and_then(|name| name.utf8_text(src).ok());
+        if let Some(first) = written.and_then(|written| written.split('.').next()) {
+            return Some(first);
         }
-        "internal_module" | "module" => statement.child_by_field_name("name")?,
-        "import_alias" => children(statement).into_iter().next()?,
-        _ => return None,
-    };
-    let written = name.utf8_text(src).ok()?;
-    written.split('.').next()
+    }
+    None
 }

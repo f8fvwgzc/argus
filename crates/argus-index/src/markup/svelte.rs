@@ -63,7 +63,7 @@ fn name_stores(script: &mut Script, words: &HashSet<&[u8]>) {
     }
     let mut parser = Parser::new();
     let tree = match parser.set_language(&script.language) {
-        Ok(()) => parser.parse(&script.text, None),
+        Ok(()) => crate::within::parse(&mut parser, &script.text),
         Err(_) => None,
     };
     let Some(tree) = tree else { return };

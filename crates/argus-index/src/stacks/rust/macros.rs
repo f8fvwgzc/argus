@@ -63,7 +63,7 @@ pub(super) fn open(src: &Source, tree: &Tree) -> Option<(String, tree_sitter::Tr
     let text = String::from_utf8(text?).ok()?;
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_rust::LANGUAGE.into()).ok()?;
-    let parsed = parser.parse(&text, None)?;
+    let parsed = crate::within::parse(&mut parser, text.as_bytes())?;
     if parsed.root_node().has_error() && !src.root.has_error() {
         return None;
     }

@@ -903,6 +903,26 @@ fn full_text_indexes_are_built_with_the_first_rows() {
     assert_eq!(store.search_pages("wombats", 5).unwrap().len(), 1);
 }
 
+/// Without the extension every fact is read once for each word of a text.
+#[test]
+fn of_a_very_long_text_the_first_words_are_looked_for() {
+    let (_dir, store) = open_without_fts();
+    store
+        .put_memory(&memory("m1", "Prices are kept in whole cents.", NOW))
+        .unwrap();
+    store
+        .put_page(&page("money", "Money", "Prices are kept in whole cents."))
+        .unwrap();
+    let letter = |i: usize| char::from(b'a' + (i % 26) as u8);
+    let word = |i: usize| format!("qu{}{}{} ", letter(i / 676), letter(i / 26), letter(i));
+    let text = |before: usize| (0..before).map(word).collect::<String>() + "cents";
+    for (before, found) in [(0, 1), (12, 1), (60, 1), (1_300, 0)] {
+        let text = text(before);
+        assert_eq!(store.search_memories(&text, 5, false).unwrap().len(), found, "{before}");
+        assert_eq!(store.search_pages(&text, 5).unwrap().len(), found, "{before}");
+    }
+}
+
 #[test]
 fn rows_of_an_indexed_table_are_not_written_without_the_extension() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,12 +1,108 @@
 # Changelog
 
+## v0.5.4 (2026-12-27)
+
+- **Argus no longer ends when a file takes a name from itself.** 0.5.2 and 0.5.3 ended while they read some ordinary
+  projects. One is a React project with `src/axios.ts` (`import axios from "axios"`, then `axios.create(…)`) whose
+  `tsconfig.json` or `jsconfig.json` sets `baseUrl` to `./src`: the name `axios` then leads to the file itself. The
+  same holds for `src/firebase/app.js`, for two Python modules that take a value from each other, and for two files
+  whose exported values are made of each other. `argus index` ended with a stack overflow. The engine reads the
+  projects of its list inside itself, also each time it starts, so it ended again at every start, and Codex reached no
+  model through it. 0.5.1 and older do not have this fault.
+- **A request about some tests no longer hangs.** In 0.5.2 and 0.5.3 Argus could go round in a circle for ever. That
+  happened when a request started at a test that writes to a table or a queue and also uses a helper in the test code
+  that reads it, and another test uses that helper too. The request never reached the model, and the next ones about
+  the same project waited behind it until Argus was started again. `argus pack` did not end either. In one large
+  Python project it was so for 2 of 1,258 names in its tests that were tried. Now it is so for none of them.
+- **A text that is put together in many steps no longer stops the reading.** For a function that builds a text in
+  eleven or more conditional steps (`if (filter.status) sql += …`) and hands it to a function of the project, 0.5.2
+  and 0.5.3 took minutes, and with fourteen steps they did not finish. The graph stayed old meanwhile, and one
+  processor core was busy. Now such a file is read at once.
+- **A request about a name that index files hand on is answered quickly.** In a library of 40 components whose index
+  files say `export * from …`, `argus pack` about a component that the pages import under another name took 23 seconds
+  in 0.5.2 and 0.5.3, and in the engine the other requests of the project waited behind such a request. Now it takes
+  one second and adds the same text.
+- **Three kinds of files that stopped every version so far are read.** A Kotlin file that ends in an annotation
+  without a line break was never finished, nor was a Perl file whose last line has no line break behind something that
+  the parser takes for the start of a here-document (`1<<FLAG` is enough). A Ruby file with more than 255 characters
+  right behind `<<` ended the program.
+- **One slow answer no longer holds up everything else.** While the graph of one project was busy with a question, or
+  while the status was asked, the requests of all projects could wait. Now a request waits five seconds at most for a
+  busy graph and then goes out without code from the graph, and the status and the other projects go on meanwhile.
+  While a graph is made again only a typed request waits for it, half a minute at most; one that brings the output of
+  a tool goes out at once. A file that takes longer than half a minute to parse is kept as a file, without its
+  functions. More waits have an end now: for a named pipe in the project, for a link in Codex's folder of past
+  sessions that leads back up, for a program that a helper leaves running, and for a Codex that takes long to start
+  for a chat (25 seconds). The time that Argus takes to add code to one request still has no limit of its own.
+- **A fact that you store with `argus memory retain` can reach Codex.** The command kept it in the repository, in
+  `.argus/graph.lbug`. Only commands in a terminal and `argus mcp` read that database, the running Argus does not, so
+  it added the fact to no request, and nothing said so. Now `argus memory retain`, `recall`, `pages` and `page` go to
+  the running Argus first, as `argus ask` does, and a fact comes back like one that Codex stored, in every worktree of
+  the repository that Argus has a graph of. When no Argus runs, or it does not have the folder, the fact is kept in
+  the repository as before, and the command says so and why. What you stored before is still there:
+  `argus --db .argus/graph.lbug memory recall "<words>"`, in the root of the repository, shows it
+  (`--db .lge/graph.lbug` where the folder still has its old name). Store it again to give it to Codex. The corrected
+  commands that `argus usage discover --retain` stores go the same way. When no database can be opened for a fact,
+  the command says that it is not stored, and why, and `recall`, `pages` and `page` no longer make an empty graph
+  where there is none. When one key is stored twice in one checkout within a second, the newer fact is the one that
+  counts, in every checkout.
+- **A request gets only commits that fit it.** Every commit has the word "changed", so a request with a word like
+  "change" got as many commits as there was room for. "Change the text of the pickup mail" got one about that mail and
+  three about other things. Now a commit is added only when it changed a file that the request names, or one with code
+  that the request names, or when two telling words of the request are in its title and its files. Where the request
+  names nothing, a file that the search found for it counts too, and when it has only one telling word, that one is
+  enough. There are two at most, and none that changed more than 20 files. This was tried with 471 requests made from
+  the titles of real commits of three open-source projects: the commits added to them took 41% less room. A stored
+  commit of at most 20 files had changed a file that was needed for 373 of the requests; 216 of these got such a
+  one, against 227 before. `recall_memory` and `argus memory recall` still search all commits.
+- **A commit that a request names comes first.** The search does not know numbers, so "Does `connect` still work after
+  #45?" mostly got other commits. Now the stored commit with that hash, or with that number in its title, comes first,
+  beside the two others and whatever its size. A number of one digit needs a word before it, as in "PR #3". Argus adds
+  commits only together with code, so a request that names a commit and no code still gets none. A later message of a
+  conversation gets at most 600 tokens in all, and the code goes first there, so a commit often finds no room, also
+  one that is named. `recall_memory` and `argus memory recall "What did #45 change?"` find it too.
+- **Many commits no longer keep another fact out of the search.** A decision that shares a word with the request is
+  found also when a hundred commits share more.
+- **A file with a line number leads to that file.** `days.ts:3`, `src/cart.py:12:5` or `cart.ts#L3`, as an editor or
+  an error message writes it, was not read as the name of a file, so the work could start in another one.
+- **The commits of a branch that is merged later are remembered.** Argus reads the latest 200 commits, the newest
+  first, and stopped at the first one that it knew. A branch often has commits that are older than that one, and those
+  were left out. Now each of the 200 is looked at when there is a new commit. A newest commit that is empty, or that
+  changed nothing in the folder, is no longer a reason to read all of them again at each request of Codex.
+- **Codex may come after Argus.** Without a `~/.codex` when Argus started, the projects stayed empty and past sessions
+  could not be read until Argus was started again. Now the folder is found as soon as it is there.
+- **A test that only sends a message is not said to cover what takes it.** `argus ask "which tests cover sendEmail"`,
+  and "Covered by" in the text that Argus adds to a request, counted a test of another service that ends when it has
+  put a message into a queue. The code behind the message often runs in another program, and not in that test. Such
+  tests are now told on their own, with a sentence that says how they are linked. Where `argus impact` met no test on
+  its way, it names them in a line of their own and does not count them among the tests to run, and the JSON of `argus
+  pack` has them as `tests_by_message`. A test that also gets there without a message is told by that way. A Python
+  task that a worker runs (Celery's `.delay()` and `send_task`, Dramatiq's `.send()` and the like) still counts as
+  called, so a test that starts one is said to cover it. Some rarer shapes are not told right yet, for example a test
+  function that takes the message itself and is handed to the test runner by name: it is told as a helper.
+- **A command says when it answers from an old graph.** `argus pack`, `search`, `impact`, `trace`, `deps`, `arch`,
+  `map` and `overview` read the graph in the repository as the last `argus index` left it. When files have changed
+  since then, or when a version of Argus that reads code in another way made the graph (0.5.1 or older), a line on
+  stderr says so below the answer.
+- **More commands find an Argus that is not on port 8787.** `argus ask`, `schema`, `same`, `profile`, `report` and
+  `ab` asked port 8787 unless `ARGUS_DAEMON` named another address. Now they, `memory` and `usage discover --retain`
+  look where `argus daemon` looks: in the login item, else at the port of its last start in the background. When no
+  Argus answers there, they ask port 8787 as before. `report` and `ab` say within a few seconds when none answers.
+- **A command says what keeps it from Argus, and what to do then.** A wrong port or host in `ARGUS_DAEMON` or `--url`
+  ended a command with a crash, and an address with `/v1` behind the port, as Codex has it, made it say that no Argus
+  runs. Now it says how the address must be. When Argus refuses a question, its reason is told; before, the command
+  said that Argus has no graph of the folder. In a sandbox, such as the one in which Codex runs its commands, nothing
+  is said any more of starting an Argus that may well run. `argus profile list` gives up after one minute, not ten.
+- **What is written about Argus was compared with the code.** Some sentences of the README, the documents, this file
+  and the release notes promised more than Argus does. They are corrected, also in the parts about 0.5.2 and 0.5.3.
+
 ## v0.5.3 (2026-12-27)
 
-- **A stored decision comes back, also beside many commits.** Argus adds up to 300 tokens of memories to a request.
-  A commit names its files, so it matches many words, and three commits could take all of that room and leave out the
-  one decision that the request was about. Now up to half of the room goes first to the facts, decisions and
-  conventions that match, and the rest goes by rank as before. The same holds for `recall_memory`, for
-  `argus memory recall` and for the text of an issue.
+- **A stored decision that matches a request finds room more often, also beside many commits.** A request has room
+  for 300 tokens of memories. A commit names its files, so it matches many words, and three commits could take all of
+  that room and leave out the one decision that the request was about. Now the best match goes in first, then the
+  facts, decisions and conventions that match, up to half of the room, and then the rest by rank as before. The same
+  holds for `recall_memory`, for `argus memory recall` and for the text of an issue.
 
 ## v0.5.2 (2026-12-27)
 
@@ -14,15 +110,15 @@ Argus knows more of your code, and says first what a project has already. Spanne
 graph, was read in full and set beside Argus. What was better there is here now, written anew for Argus
 ([docs/PRIOR_ART.md](docs/PRIOR_ART.md)). After the update the graph of each project is made again once, by itself.
 
-- **What a project has already is said first.** A request for something new (a table, a component, a hook, a type)
-  gets a short section "Already there": the tables whose names are closest to it, with their columns, and the
-  shared components, each with the number of files that use it. A request that names one of them gets that one, a
+- **What a project has already is said first.** A request for a new table gets a short section "Already there" with
+  the tables whose names are closest to it and their columns, and one for a new component gets the most used shared
+  components, each with the number of files that use it. A request that names one of them gets that one, a
   table with the code that writes and reads it. Nothing is told twice in a conversation.
 - **"Who uses Button" has an answer in a project of today**
-  - Imports are followed as the project's own settings say: `@/components/ui/button`, `paths` and `baseUrl` of a
-    `tsconfig.json`, the packages of a workspace, `exports` of a `package.json`, and any number of files that hand a
-    name on, also under another one (`export { BaseButton as Button }`). `const open = require("./open")` leads to
-    the function or class that the file hands out.
+  - Imports are followed as the settings of the project say: `@/components/ui/button`, `paths` and `baseUrl` of a
+    `tsconfig.json` or `jsconfig.json`, the packages of a workspace, `exports` of a `package.json`, and any number of
+    files that hand a name on, also under another one (`export { BaseButton as Button }`).
+    `const open = require("./open")` leads to the function or class that the file hands out.
   - Components and hooks that a call makes are in the graph (`forwardRef`, `memo`, `styled`, lazy pages), and so are
     the constants that other files import. A component in JSX counts as a call of it, and a type that is written
     counts as a use of it. `type Store = { save(): void }` counts like an interface.
@@ -40,11 +136,12 @@ graph, was read in full and set beside Argus. What was better there is here now,
   that Nuxt knows by their folders, are found without an import, as a maybe. A page of SvelteKit leads to `load` and
   to the actions beside it. A component is found by its tag too (`base-button`).
 - **Servers and databases**
-  - Express, Fastify, Hono, Koa, Elysia and NestJS: a route has its whole path, also when another file mounts the
-    router, so requests in the code find it. So it is in ASP.NET, Ktor, Spring and JAX-RS where a function gets a
-    group of routes. A function that is written in its route has a name of its own (`GET_orders_id`). A route whose
-    router is nowhere seen in an application is marked as a maybe.
-  - Who calls an endpoint is known in the way web apps are written: through a client of another file
+  - Express, Fastify, Hono, Koa, Elysia and NestJS: most routes have their whole path, also when another file mounts
+    the router, so requests in the code find them. In ASP.NET, Ktor, Spring and JAX-RS the usual ways to give a
+    function a group of routes are followed too; a prefix for the whole application (`@ApplicationPath`, Spring's
+    `context-path`) is not read. A function that is written in its route has a name of its own (`GET_orders_id`). A
+    route whose router is nowhere seen in an application is marked as a maybe.
+  - Requests to an endpoint are found in the ways web apps write them: through a client of another file
     (`export const api = axios.create({ baseURL: "/api" })`), an address that a constant or a small function has
     (`ORDERS`, `orderUrl(id)`), or a function that sends every request (`send("/orders", { method: "POST" })`).
     Generated clients, `useFetch`, `EventSource` and `sendBeacon` are read, and in Python `httpx.Client(base_url=...)`
@@ -89,12 +186,13 @@ graph, was read in full and set beside Argus. What was better there is here now,
   - It begins with what a change affects and which tests cover it, and shows whole functions before parts of many.
     Of a function that is too long it says which lines are missing. What found no room is counted, and the first of
     it is named with its place.
-  - A request that names two things as code gets the way between them, step by step, when the graph knows one. One
-    that asks for the way is told when there is none.
+  - A request that names two functions or classes as code gets the way between them, step by step, when the graph
+    knows a short one. One that asks for the way is told when there is none.
   - A file or a table that is named leads. Of a name that many things have the code starts at those that another
     word of the request fits, or else at the most used, and says how many there are. A type of Rust or C# that is
     written in many files counts as one, and the code starts at the place that fits the request.
-  - Up to three definitions of an overloaded function are shown, also by the tools, and the others are named.
+  - Up to three definitions of an overloaded function are shown, up to five by `get_relevant_source`, and the others
+    are named.
   - Code is added when a message is about the code. Words count in all their forms (renewed, renewal), a plain word
     is not taken for the name of a function (write `filter` or `filter()` for that), and "yes, go on with the next
     step" gets nothing.
@@ -141,16 +239,18 @@ graph, was read in full and set beside Argus. What was better there is here now,
 - **What people write comes before what a program wrote.** Generated, copied and minified files are known as such
   and come behind it. Helpers in `tests/`, `__tests__/`, `__mocks__/` and `__fixtures__/`, and each `conftest.py`,
   count as test code, and so do those in an `e2e/` that is not below `src/`, `lib/`, `app/`, `pages/` or `routes/`.
-- **Secrets in settings are not shown any more**: passwords, keys and tokens in `.env`, YAML, TOML, JSON and other
-  configuration files, and private keys. In the settings of one installation (`.env`, `application.yml`,
-  `appsettings.json`) every text goes, also the name of a host. In lists, outlines and packs it goes for constants
-  at the top of a Python, TypeScript or JavaScript file whose name says so; what a class or a function holds is code
-  and is shown as it stands. The names of the keys stay, and a line stays a line. An answer that leaves something
-  out says so. This goes by names and shapes, so it can miss one.
+- **What looks like a secret in settings is not shown any more**: passwords, keys and tokens in `.env`, YAML, TOML,
+  JSON and other configuration files, and private keys. In the settings of one installation (`.env`,
+  `application.yml`, `appsettings.json`) every text goes, also the name of a host. In lists, outlines and packs it
+  goes for constants at the top of a Python, TypeScript or JavaScript file whose name says so; what a class or a
+  function holds is code and is shown as it stands. The names of the keys stay, and a line stays a line. An answer
+  that leaves something out says so. This goes by names and shapes, so it can miss one.
 - **Source and outlines are cut at the lines a file has at that moment**, also when it changed a second ago. What is
   gone is said to be gone.
 - **A file that git tracks is in the graph also when a `.gitignore` names it**, such as `lib/` in a web app with the
-  Python template. An `.ignore` still hides every file.
+  Python template. What was left out for another reason stays out: folders called `node_modules`, `dist`, `build`,
+  `venv`, `.venv` or `__pycache__`, hidden ones, and for code of Go or Rust `vendor` and `target`. An `.ignore` still
+  hides every file.
 - **The graph follows an edit sooner, and is made more safely**
   - After an edit only what differs is written. On two real projects a run after one edit took less than half of the
     time (0.6 and not 1.4 seconds, 1.8 and not 4.3) and about 60% of the memory, and the graph file no longer grows
@@ -853,7 +953,7 @@ answers; it is no promise of fewer tokens. Guide: `docs/ONTOLOGY.md`.
 - A call to Argus's own API with a body that is too long (over 1 MB) or no valid JSON is refused with
   that reason. Before, it was read as an empty one.
 - **Fewer wrong links in the graph.** Of the calls matched by name alone, 7.2% are wrong in a sample
-  of 180 read by hand (before: 41%). Python and JavaScript no longer call each other by name,
+  of 180 read one by one (before: 41%). Python and JavaScript no longer call each other by name,
   production code no longer "calls" a test, names of a language's standard library are not matched on
   an object of unknown type, and a help text is no longer read as SQL. A parameter, a local
   variable or an import is no longer taken for a function of the same name elsewhere in the file.
@@ -1030,8 +1130,8 @@ Also new in 0.1.0:
 
 - **Argus.app, the desktop app** (`desktop/`, a separate Cargo workspace on GPUI pinned to
   its own Rust version; guide in docs/DESKTOP.md). A menu-bar eye icon opens a panel with the
-  proxy's state and Start / Stop, the tokens kept out of requests today, the most active
-  projects and an update badge; right-click opens a menu with the same commands. The main
+  proxy's state and Start / Stop, the tokens kept out of requests today, the most recently
+  active projects and an update badge; right-click opens a menu with the same commands. The main
   window looks and works like [Wake](https://github.com/iAmCorey/Wake) (MIT, see
   THIRD_PARTY_NOTICES.md), with colours of its own: a sidebar whose icons change what it
   lists, a list beside it, the page, buttons to hide the sidebar and to go back and forward,

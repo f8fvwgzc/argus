@@ -118,7 +118,9 @@ pub(crate) fn add(parsed: &mut ParsedFile, path: &str, lang: &str, language: Lan
     if parser.set_language(&language).is_err() {
         return;
     }
-    let Some(tree) = parser.parse(text, None) else { return };
+    let Some(tree) = crate::within::parse(&mut parser, src) else {
+        return;
+    };
     let found = read(&Source {
         path,
         lang,

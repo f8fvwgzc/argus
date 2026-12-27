@@ -929,6 +929,18 @@ fn tells_from_others(item: &Value) -> bool {
         }
 }
 
+/// True when a request brings something that someone typed, or the summary that a compaction left:
+/// what Argus adds to either is decided in this request alone.
+pub fn opens_a_turn(body: &Value) -> bool {
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return false;
+    };
+    let answered = items.iter().rposition(of_an_earlier_turn);
+    let new = &items[answered.map_or(0, |last| last + 1)..];
+    let is_summary = |at: usize| item_kind(&items[at]).what == What::Summary;
+    new.iter().any(|item| typed_text(item).is_some()) || answered.is_some_and(is_summary)
+}
+
 /// How many items stand before the last typed message of a request.
 pub fn before_last_typed(body: &Value) -> usize {
     body.get("input")
@@ -2799,9 +2811,12 @@ impl UsageScanner {
 
     /// Feed the next bytes of the stream.
     pub fn feed(&mut self, chunk: &[u8]) {
+        // What is kept from before has no line end in it.
+        let mut read = self.pending.len();
         self.pending.extend_from_slice(chunk);
-        while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=end).collect();
+        while let Some(end) = self.pending[read..].iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=read + end).collect();
+            read = 0;
             let line = String::from_utf8_lossy(&line);
             if let Some(data) = line.trim_end().strip_prefix("data:") {
                 // Only the closing event is large enough to matter and it names itself early.
@@ -4435,6 +4450,46 @@ mod tests {
         none.feed(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"response.completed\",\"usage\":{\"input_tokens\":1}}}\n\n");
         none.feed(b"data: \"response.completed\" not json\n\n");
         assert_eq!((none.usage, none.withheld), (None, Vec::new()));
+    }
+
+    #[test]
+    fn a_long_line_of_a_stream_is_looked_through_once() {
+        // A picture comes in one line, in many small pieces.
+        let picture = format!("data: {{\"type\":\"picture\",\"b64\":\"{}\"}}\n\n", "A".repeat(4 << 20));
+        let end = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":7}}}\n\n";
+        let began = std::time::Instant::now();
+        let mut scanner = UsageScanner::default();
+        for chunk in (picture + end).as_bytes().chunks(1024) {
+            scanner.feed(chunk);
+        }
+        assert_eq!(scanner.usage.map(|u| u.input_tokens), Some(7));
+        assert!(began.elapsed().as_secs() < 10, "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn what_someone_typed_or_a_compaction_left_opens_a_turn() {
+        let opens = |items: &[&Value]| opens_a_turn(&json!({ "input": items }));
+        let context = user("<environment_context><cwd>/w</cwd></environment_context>");
+        let (typed, more) = (user("please fix the login bug"), user("and add a test"));
+        let said =
+            json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Done." }] });
+        let call = json!({ "type": "function_call", "name": "shell", "call_id": "c1", "arguments": "{}" });
+        let output = json!({ "type": "function_call_output", "call_id": "c1", "output": "ok" });
+        assert!(opens(&[&context, &typed]));
+        assert!(opens(&[&context, &typed, &call, &output, &said, &more]));
+        assert!(opens(&[&context, &typed, &said, &more, &context]));
+        assert!(!opens(&[&context, &typed, &call, &output]));
+        assert!(!opens(&[&context, &typed, &said, &more, &call, &output]));
+        assert!(!opens(&[&context]) && !opens(&[]) && !opens_a_turn(&json!({})));
+        for summary in [
+            json!({ "type": "compaction", "encrypted_content": "x" }),
+            user(
+                "Another language model started to solve this problem and produced a summary of its thinking process.",
+            ),
+        ] {
+            assert!(opens(&[&typed, &summary]), "{summary}");
+            assert!(!opens(&[&typed, &summary, &call, &output]), "{summary}");
+        }
     }
 
     #[test]

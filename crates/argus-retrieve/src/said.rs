@@ -45,7 +45,12 @@ impl Said {
         self
     }
 
-    fn count(&self, text: &str) -> usize {
+    pub fn how_many(&self) -> usize {
+        self.0.len()
+    }
+
+    /// How many of them stand in a text.
+    pub fn count(&self, text: &str) -> usize {
         let there: BTreeSet<String> = split_words(text).iter().map(|w| stem(w)).collect();
         self.0.intersection(&there).count()
     }

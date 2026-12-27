@@ -268,7 +268,12 @@ fn of_function<'s, 't>(node: Node<'t>, scopes: &Scopes<'s, 't>) -> Bindings<'s, 
 
 /// What the statements directly in a block declare, `var` left out.
 fn declarations<'s, 't>(block: Node<'t>, scopes: &Scopes<'s, 't>, found: &mut Bindings<'s, 't>) {
-    for statement in children(block) {
+    let mut open = vec![children(block).into_iter()];
+    while let Some(statements) = open.last_mut() {
+        let Some(statement) = statements.next() else {
+            open.pop();
+            continue;
+        };
         match statement.kind() {
             "lexical_declaration" => variables(statement, scopes, found),
             "function_declaration" | "generator_function_declaration" => {
@@ -289,7 +294,7 @@ fn declarations<'s, 't>(block: Node<'t>, scopes: &Scopes<'s, 't>, found: &mut Bi
             }
             // The declaration is inside of these.
             "export_statement" | "ambient_declaration" | "switch_case" | "switch_default" => {
-                declarations(statement, scopes, found)
+                open.push(children(statement).into_iter());
             }
             _ => {}
         }

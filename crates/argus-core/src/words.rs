@@ -209,6 +209,11 @@ const LAST_ENDINGS: [&str; 19] = [
     "al", "er", "ic", "ou",
 ];
 
+/// Words that end in an s and are no plural. `statuses` is the one of `status`.
+const NO_PLURALS: [&str; 12] = [
+    "alias", "atlas", "bias", "bonus", "campus", "canvas", "census", "focus", "lens", "radius", "status", "virus",
+];
+
 struct Word(Vec<u8>);
 
 impl Word {
@@ -251,6 +256,9 @@ impl Word {
     }
 
     fn plurals(&mut self) {
+        if NO_PLURALS.iter().any(|word| self.0 == word.as_bytes()) {
+            return;
+        }
         if self.0.ends_with(b"sses") || self.0.ends_with(b"ies") {
             self.swap(2, "");
         } else if self.0.ends_with(b"s") && !self.0.ends_with(b"ss") {
@@ -377,9 +385,14 @@ mod tests {
             &["index", "indexes", "indexed", "indexing", "indexer"],
             &["compress", "compressed", "compression", "compressing"],
             &["store", "stores", "stored", "storing"],
+            &["focus", "focuses", "focused", "focusing"],
+            &["menu", "menus"],
         ] {
             let stems: Vec<String> = forms.iter().map(|w| stem(w)).collect();
             assert!(stems.iter().all(|s| *s == stems[0]), "{forms:?}: {stems:?}");
+        }
+        for word in NO_PLURALS {
+            assert_eq!(stem(&format!("{word}es")), stem(word), "{word}");
         }
     }
 

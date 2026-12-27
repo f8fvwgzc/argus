@@ -936,12 +936,37 @@ fn the_http_client_speaks_the_daemons_page_api() {
         "/canonical/tmp/copy"
     );
 
-    assert!(
-        HttpDaemon::new("127.0.0.1:8787").is_err(),
-        "an address without http:// is refused"
-    );
     let gone = HttpDaemon::new("http://127.0.0.1:9").unwrap();
     assert!(format!("{:#}", gone.status().unwrap_err()).contains("is `argus serve` running?"));
+}
+
+#[test]
+fn an_address_that_is_none_is_refused_before_anything_is_sent() {
+    for (given, base) in [
+        ("http://127.0.0.1:8787", "http://127.0.0.1:8787"),
+        (" http://localhost:8787/ ", "http://localhost:8787"),
+        ("http://[::1]:8787", "http://[::1]:8787"),
+        ("http://argus.example", "http://argus.example"),
+    ] {
+        assert_eq!(HttpDaemon::new(given).unwrap().base(), base);
+    }
+    for given in [
+        "127.0.0.1:8787",
+        "https://127.0.0.1:8787",
+        "http:/127.0.0.1:8787",
+        "http://127.0.0.1:87870",
+        "http://256.0.0.1:8787",
+        "http://:8787",
+        "http://127.0.0.1:8787/v1",
+        "http://127.0.0.1:8787?a=b",
+        "http://me:word@127.0.0.1:8787",
+        "",
+    ] {
+        let why = HttpDaemon::new(given).err().map(|e| e.to_string());
+        let told =
+            format!("the address of the daemon must be http://host:port, with nothing behind it (got `{given}`)");
+        assert_eq!(why, Some(told));
+    }
 }
 
 #[test]

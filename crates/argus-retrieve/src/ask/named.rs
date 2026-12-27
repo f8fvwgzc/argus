@@ -111,6 +111,7 @@ impl<'a> Names<'a> {
                 out[at] = match (places.is_empty(), found.elsewhere) {
                     (false, _) => Named::At(places),
                     (true, true) => Named::Elsewhere,
+                    (true, false) if read.in_long_line => Named::Unknown,
                     (true, false) => Named::Nowhere,
                 };
             }

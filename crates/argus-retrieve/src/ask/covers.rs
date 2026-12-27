@@ -5,9 +5,10 @@ use super::forms::Form;
 use super::impact::{helpers_on_the_way, through_data};
 use super::links::{is_common, is_open, reach_of_fixture, Loose};
 use super::{candidate, count_of, first_of, step, steps, Answer, Asking, Row, Step, Subject};
+use crate::far_tests::no_tests_among;
 use crate::may_run::calls_of_bases;
 use crate::names::display_name;
-use crate::ontology::{Bounds, Certainty, Given, Rule};
+use crate::ontology::{has_message, ways_within, Bounds, Certainty, Derived, Given, Rule};
 use crate::users::is_property;
 use anyhow::Result;
 use argus_core::{fact, kind, Direction, EdgeRec, EdgeType, FactSite, NodeLabel, NodeRec};
@@ -61,84 +62,71 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
         steps: 8,
         ..a.bounds(Rule::FlowsTo)
     };
-    let flows = a.derive(Rule::FlowsTo, &flow_from, Given::To, &bounds)?;
+    let to = Given::To;
+    let flows = ways_within(to, bounds, |bounds| a.derive(Rule::FlowsTo, &flow_from, to, bounds))?;
     let mut nodes = facts_nodes(a, &covers.facts)?;
     nodes.extend(facts_nodes(a, &flows.facts)?);
     let is_test = |id: &str| nodes.get(id).is_some_and(|n| n.is_test);
     let fixtures = a.fixtures_among(&nodes)?;
     // Test code that only serves other test code is a helper, not a test.
-    let mut helpers: HashSet<&str> = covers
-        .facts
-        .iter()
-        .chain(&flows.facts)
-        .filter(|f| is_test(&f.from))
-        .flat_map(|f| f.nodes().unwrap_or_default().into_iter().skip(1))
-        .filter(|id| is_test(id))
-        .collect();
-    helpers.extend(fixtures.iter().map(|f| f.symbol_id.as_str()));
-    let for_all: Vec<&NodeRec> = fixtures
-        .iter()
-        .filter(|f| f.detail == fact::AUTOUSE)
-        .filter_map(|f| nodes.get(&f.symbol_id))
-        .collect();
+    let ways = covers.facts.iter().chain(&flows.facts).chain(&flows.replaced);
+    let mut no_tests = no_tests_among(a.store, ways, &nodes)?;
+    no_tests.helpers.extend(fixtures.iter().map(|f| f.symbol_id.clone()));
     let left_out: HashSet<&str> = covers
         .facts
         .iter()
         .chain(&flows.facts)
         .map(|f| f.from.as_str())
-        .filter(|id| helpers.contains(id))
+        .filter(|id| no_tests.helpers.contains(*id))
         .collect();
-    let mut rows = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-    for f in covers
-        .facts
-        .iter()
-        .filter(|f| is_test(&f.from) && !helpers.contains(f.from.as_str()))
-    {
-        let Some(test) = nodes.get(&f.from) else { continue };
-        seen.insert(&f.from);
-        rows.push((
-            f.certainty,
-            derived_row(f, test, &nodes, |steps| {
+    let is_told = |f: &&Derived| is_test(&f.from) && !no_tests.has(&f.from);
+    let rows_of = |facts: &[&Derived]| {
+        let row = |f: &&Derived| {
+            let test = nodes.get(&f.from)?;
+            let text = |steps| {
                 format!(
                     "{} reaches it in {steps} steps, through {}",
                     display_name(test),
                     passing(f, &nodes, false)
                 )
-            }),
-        ));
-    }
-    for id in &direct {
-        seen.insert(id);
-    }
-    let mut far = Vec::new();
-    for f in flows
+            };
+            Some((f.certainty, derived_row(f, test, &nodes, text)))
+        };
+        let mut rows: Vec<(Certainty, Row)> = facts.iter().filter_map(row).collect();
+        nearest_first(&mut rows);
+        rows
+    };
+    let mut by_calls: Vec<&Derived> = covers.facts.iter().filter(is_told).collect();
+    let mut seen: HashSet<&str> = by_calls.iter().map(|f| f.from.as_str()).collect();
+    seen.extend(direct.iter().map(String::as_str));
+    let further = flows
         .facts
         .iter()
-        .filter(|f| is_test(&f.from) && !helpers.contains(f.from.as_str()) && !seen.contains(f.from.as_str()))
-        .filter(|f| f.premises.iter().any(|p| p.edge_type != EdgeType::Calls))
-    {
-        let Some(test) = nodes.get(&f.from) else { continue };
-        far.push((
-            f.certainty,
-            derived_row(f, test, &nodes, |steps| {
-                format!(
-                    "{} reaches it in {steps} steps, through {}",
-                    display_name(test),
-                    passing(f, &nodes, false)
-                )
-            }),
-        ));
+        .filter(is_told)
+        .filter(|f| !seen.contains(f.from.as_str()));
+    let (by_message, others): (Vec<&Derived>, Vec<&Derived>) = further.partition(|f| has_message(&f.premises));
+    let (longer, by_request): (Vec<&Derived>, Vec<&Derived>) = others
+        .into_iter()
+        .partition(|f| f.premises.iter().all(|p| p.edge_type == EdgeType::Calls));
+    // More calls than `covers` follows. Next to a test that leads there through a message they are
+    // told as well: else the answer would say that no test gets there by calls.
+    if !by_message.is_empty() || flows.replaced.iter().any(|f| is_told(&f)) {
+        by_calls.extend(longer);
     }
-    nearest_first(&mut rows);
-    nearest_first(&mut far);
+    let (rows, far, sent) = (rows_of(&by_calls), rows_of(&by_request), rows_of(&by_message));
+    // A test that only leads there through a message is not among these: that it names the thing as
+    // well says more.
     let mut known: HashSet<String> = covers
         .facts
         .iter()
-        .chain(&flows.facts)
+        .chain(flows.facts.iter().filter(|f| !has_message(&f.premises)))
         .map(|f| f.from.clone())
         .collect();
     known.extend(ids.iter().cloned());
+    let for_all = fixtures.iter().filter(|f| f.detail == fact::AUTOUSE);
+    let (for_all, sending_for_all): (Vec<&NodeRec>, Vec<&NodeRec>) = for_all
+        .filter_map(|f| nodes.get(&f.symbol_id))
+        .partition(|n| known.contains(&n.id));
     let unknown = if x.node.label == Symbol {
         a.unknown_uses(x, &known, |_, test| test)?
     } else {
@@ -190,15 +178,30 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
     let all: Vec<(Certainty, Row)> = rows.iter().chain(&far).cloned().collect();
     let Told { certain, maybe, why } = told(&all, &nodes, &x.node);
     let open = unknown.any()
+        || !sent.is_empty()
         || !through_base.is_empty()
         || !onward.is_empty()
         || !named.rows.is_empty()
         || !for_all.is_empty()
+        || !sending_for_all.is_empty()
         || !handed.is_empty()
         || !elsewhere.is_empty()
         || a.stopped;
     let places = told(&named.rows, &named.nodes, &x.node).certain;
+    let senders = told(&sent, &nodes, &x.node);
+    let over = match senders.certain.is_empty() {
+        true => format!(", {}", senders.why.over()),
+        false => String::new(),
+    };
+    let senders: Vec<String> = senders.certain.into_iter().chain(senders.maybe).collect();
     let mut headline = match (certain.len(), maybe.len()) {
+        (0, 0) if !senders.is_empty() => format!(
+            "The graph knows no test that reaches {} through calls, but {} to it through a message{over}: {}. Whether \
+             the code behind the message runs then is not known.",
+            x.name(),
+            count_of(senders.len(), "test leads", "tests lead"),
+            first_of(&senders, HEADLINE_NAMES)
+        ),
         (0, 0) if !places.is_empty() => format!(
             "The graph knows no test that reaches {} through calls, but test code {} it{}: {}.",
             x.name(),
@@ -237,13 +240,20 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
             }
         ),
     };
-    if !all.is_empty() && !places.is_empty() {
+    if !all.is_empty() && !senders.is_empty() {
+        headline.push_str(&format!(
+            " {} to it through a message{over}; whether the code behind the message runs then is not known.",
+            count_of(senders.len(), "more leads", "more lead")
+        ));
+    }
+    if !(all.is_empty() && senders.is_empty()) && !places.is_empty() {
         headline.push_str(&format!(
             " Test code names it in {} without calling it.",
             count_of(places.len(), "more place", "more places")
         ));
     }
     headline.push_str(&run_for_all(&for_all));
+    headline.push_str(&send_for_all(&sending_for_all, senders.is_empty()));
     if !through_base.is_empty() {
         headline.push_str(&format!(
             " {} a call of the same method of a base type or an interface, which may run this one.",
@@ -273,7 +283,12 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
         headline.push_str(&a.note_outside_callers(&x.node, open || !all.is_empty())?);
     }
     let mut groups = a.groups("Tests that reach it through calls", rows);
-    groups.extend(a.groups("Tests that reach it through a request or a message", far));
+    groups.extend(a.groups("Tests that reach it through a request", far));
+    groups.push(a.group(
+        "Tests that lead to it through a message; whether the code behind the message runs then is not known",
+        Certainty::Maybe,
+        sent.into_iter().map(|(_, row)| row).collect(),
+    ));
     groups.push(a.group(
         "Tests that reach a call of the same method of a base type or an interface, which may run this one",
         Certainty::Unknown,
@@ -316,7 +331,8 @@ pub(super) fn tests(a: &mut Asking, x: &Subject) -> Result<Answer> {
 /// The tests of a constant. It does not run, so no test calls it: what tells of its value are
 /// the tests that a change of it can break, which are those of the code that uses it.
 fn tests_of_users(a: &mut Asking, x: &Subject) -> Result<Answer> {
-    let found = a.derive(Rule::Affects, &x.ids(), Given::From, &a.bounds(Rule::Affects))?;
+    let (ids, from, bounds) = (x.ids(), Given::From, a.bounds(Rule::Affects));
+    let found = ways_within(from, bounds, |bounds| a.derive(Rule::Affects, &ids, from, bounds))?;
     let nodes = facts_nodes(a, &found.facts)?;
     let helpers = helpers_on_the_way(&found.facts, &nodes);
     let mut using: Vec<NodeRec> = Vec::new();
@@ -397,6 +413,31 @@ fn run_for_all(fixtures: &[&NodeRec]) -> String {
                 first_of(&names, HEADLINE_NAMES)
             )
         }
+    }
+}
+
+/// The same for those that only lead to it through a message. What that does not say is told
+/// where it `is_new`.
+fn send_for_all(fixtures: &[&NodeRec], is_new: bool) -> String {
+    let said = match fixtures {
+        [] => return String::new(),
+        [one] => format!(
+            " The fixture `{}`, which pytest runs for every test in `{}` by itself, leads to it through a message.",
+            display_name(one),
+            reach_of_fixture(one)
+        ),
+        more => {
+            let names: Vec<String> = more.iter().map(|n| format!("`{}`", display_name(n))).collect();
+            format!(
+                " {} fixtures that pytest runs by itself for the tests beside them lead to it through a message: {}.",
+                more.len(),
+                first_of(&names, HEADLINE_NAMES)
+            )
+        }
+    };
+    match is_new {
+        true => said + " Whether the code behind the message runs then is not known.",
+        false => said,
     }
 }
 

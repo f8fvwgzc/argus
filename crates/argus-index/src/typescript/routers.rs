@@ -408,6 +408,7 @@ pub(super) fn read(root: Node, ctx: &mut Ctx) -> Routers {
         routes: Vec::new(),
         loaded: Vec::new(),
         element: None,
+        members: std::cell::RefCell::default(),
         ctx,
     };
     let calls = std::mem::take(&mut reader.places.calls);
@@ -498,6 +499,8 @@ struct Reader<'c, 's, 't> {
     /// The list that a call is made for each element of, by the id of its node, and the
     /// element that is looked at.
     element: Option<(usize, Node<'t>)>,
+    /// The members of the objects that paths were looked up in, by the id of the object.
+    members: std::cell::RefCell<HashMap<usize, HashMap<String, Node<'t>>>>,
 }
 
 impl<'s, 't> Reader<'_, 's, 't> {
@@ -546,7 +549,11 @@ impl<'s, 't> Reader<'_, 's, 't> {
         };
         members.into_iter().rev().try_fold(value, |value, member| {
             let object = Some(value).filter(|value| value.kind() == "object")?;
-            object_prop(object, member, self.src).map(unwrap)
+            let mut known = self.members.borrow_mut();
+            let members = known
+                .entry(object.id())
+                .or_insert_with(|| super::object_props(object, self.src));
+            members.get(member).copied().map(unwrap)
         })
     }
 

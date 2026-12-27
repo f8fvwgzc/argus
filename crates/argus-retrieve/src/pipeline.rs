@@ -313,7 +313,7 @@ fn made_with_these_rules(store: &dyn GraphStore) -> bool {
 
 /// Whether another version of Argus made the graph, one that reads files or finds links in
 /// another way: the graph is not current then, also when no file has changed.
-pub(crate) fn is_of_another_version(store: &dyn GraphStore) -> bool {
+pub fn is_of_another_version(store: &dyn GraphStore) -> bool {
     let (kind, id) = RULES_RECORD;
     let record = store.get_record(kind, id).ok().flatten();
     record.is_some_and(|r| r.data != rules())

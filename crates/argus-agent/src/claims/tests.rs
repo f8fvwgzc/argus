@@ -58,6 +58,31 @@ fn numbers(claims: &Claims) -> (usize, usize, usize, usize) {
     (claims.checked, claims.confirmed, claims.not_found.len(), claims.unknown)
 }
 
+/// Nobody writes these by accident, but the version of a stranger can have them.
+#[test]
+fn odd_attributes_of_a_strangers_version_are_read_in_time() {
+    let odd = "#[cfg_attr = \"a\", b]\n";
+    let others: String = (0..60).map(|i| format!("{odd}pub fn f{i}() {{}}\n")).collect();
+    let deep = format!("#[{}b{}]\n", "cfg_attr(a, ".repeat(20_000), ")".repeat(20_000));
+    for (above, below) in [(deep, String::new()), (odd.to_string(), others)] {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let text = format!("{above}pub struct Basket {{\n    pub other: u64,\n}}\n{below}");
+            let changes = [("src/pay.rs", text.as_str())];
+            tell.send(look(
+                &[("src/pay.rs", PAY)],
+                &changes,
+                &[("body", "`Basket::total_sum` is missing")],
+            ))
+        });
+        let found = told
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("an answer in time");
+        // What such an attribute adds to the type is not known.
+        assert_eq!(numbers(&found), (0, 0, 0, 1), "{found:?}");
+    }
+}
+
 #[test]
 fn what_is_there_is_confirmed() {
     for text in [

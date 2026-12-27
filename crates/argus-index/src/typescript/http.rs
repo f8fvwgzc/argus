@@ -22,7 +22,7 @@ pub(super) enum Role {
 const HTTP_MODULES: &[&str] = &["axios", "http", "https", "got", "ky", "superagent", "needle"];
 
 /// A package whose `http.get("/orders", ...)` answers a request in place of the server.
-const MOCKS: &str = "msw";
+pub(super) const MOCKS: &str = "msw";
 
 /// Packages that are called directly: `axios(config)`, `got(url)`, `ky(url)`.
 const HTTP_CALLABLES: &[&str] = &["axios", "got", "ky"];
@@ -87,6 +87,10 @@ impl Ctx<'_> {
 
     /// Whether a call on it says what a request is answered with, and sends none.
     pub(super) fn is_mock(&self, object: Node) -> bool {
+        // Asked for each link of a chain, and each time the whole chain is walked.
+        if !self.has_mocks {
+            return false;
+        }
         let source = first_name(object).and_then(|name| self.import_sources.get(text(name, self.src)));
         source.is_some_and(|(module, _)| module == MOCKS)
     }

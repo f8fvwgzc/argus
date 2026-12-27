@@ -5,7 +5,9 @@
 //! asked first. When none runs, or it does not serve the folder, the
 //! repository's own graph is opened, as `argus impact` does.
 
+use crate::control::daemon::{address, port_of_url, DEFAULT_PORT};
 use anyhow::{bail, Context, Result};
+use argus_bench::ab::daemon_address;
 use argus_retrieve::ask::{ask, render_answer, Answer, AskOptions, EXAMPLES};
 use argus_store::Store;
 use serde_json::{json, Value};
@@ -25,9 +27,9 @@ pub struct AskArgs {
     /// The id of the thing that is meant, when a name fits several (listed with the answer).
     #[arg(long, value_name = "ID")]
     target: Option<String>,
-    /// The address of the running daemon (`argus serve`).
-    #[arg(long, env = "ARGUS_DAEMON", default_value = crate::report::DEFAULT_URL, hide = true)]
-    daemon: String,
+    /// The address of the running daemon (`argus serve`). Default: where `argus daemon` looks for it.
+    #[arg(long, env = "ARGUS_DAEMON", hide = true)]
+    daemon: Option<String>,
 }
 
 /// `argus ask`. `db` is the repository's own graph; `own` is true when it was
@@ -51,7 +53,7 @@ pub fn run(args: &AskArgs, repo: &Path, db: &Path, own: bool) -> Result<()> {
         None
     } else {
         let body = json!({ "repo": repo.to_string_lossy(), "question": question, "target": args.target });
-        match from_daemon(&args.daemon, "ask", &body)? {
+        match from_daemon(&address(args.daemon.as_deref()), "ask", &body)? {
             Told::Answer(value) => serde_json::from_value(value).ok(),
             other => {
                 told = other;
@@ -80,12 +82,11 @@ pub enum Told {
     Answer(Value),
     /// It is a daemon from before this question.
     NoSuchQuestion,
-    /// The daemon has no graph of the folder, or it does not answer as one of
-    /// this version: the repository's own graph may know.
+    /// The daemon has no graph of the folder: the repository's own graph may know.
     Nothing,
-    /// No daemon was reached, for the reason said: the repository's own graph
-    /// may know, and when it does not, the reason is the one to give.
-    NoDaemon(String),
+    /// None was reached, or it refused: why, and what to do then, as sentences. The
+    /// repository's own graph may know, and when it does not, this is the reason to give.
+    NoAnswer(String),
 }
 
 /// A client for the daemon. It is local: an HTTP_PROXY in the environment must
@@ -112,27 +113,50 @@ pub(crate) fn read(response: ureq::http::Response<ureq::Body>) -> Option<(u16, V
     Some((status, serde_json::from_slice(&bytes).ok()?))
 }
 
-/// Where the daemon at `url` has its API, or why none was reached there, as a
-/// sentence. Anything else may listen at the address: only a daemon that names
-/// itself is sent something, and only at the address it gives for its API.
+/// Where the daemon at `url` has its API, or why none was reached there and what
+/// to do then, as sentences. Anything else may listen at the address: only a
+/// daemon that names itself is sent something, and only at the address it gives
+/// for its API.
 pub(crate) fn api_of(url: &str) -> Result<std::result::Result<String, String>> {
-    let base = url.trim().trim_end_matches('/');
-    if !base.starts_with("http://") {
-        bail!("the daemon address must start with http:// (got `{base}`)");
-    }
+    let base = daemon_address(url)?;
     let health = agent(Duration::from_secs(3)).get(format!("{base}/health")).call();
     let health = match health {
         Ok(response) => read(response),
-        Err(error) => return Ok(Err(unreached(base, &error))),
+        Err(error) => return Ok(Err(unreached(&base, &error))),
     };
     Ok(match &health {
         Some((200, h)) if h["name"] == "argus" => h["api"]
             .as_str()
             .filter(|api| api.starts_with('/'))
             .map(|api| format!("{base}{}", api.trim_end_matches('/')))
-            .ok_or_else(|| format!("the Argus at {base} has no API this command knows")),
-        _ => Err(format!("what answers at {base} is not an Argus daemon")),
+            .ok_or_else(|| format!("the Argus at {base} has no API this command knows. Update Argus.")),
+        _ => Err(another_program(&base)),
     })
+}
+
+/// Stops when no daemon answers at `base` within three seconds, before a command that would wait a minute
+/// for each answer. One from before the rename says only `{"ok":true}`.
+pub(crate) fn must_answer(base: &str) -> Result<()> {
+    let why = match agent(Duration::from_secs(3)).get(format!("{base}/health")).call() {
+        Ok(response) => match read(response) {
+            Some((200, health)) if health.is_object() => return Ok(()),
+            _ => another_program(base),
+        },
+        Err(error) => unreached(base, &error),
+    };
+    bail!("{why}")
+}
+
+/// What to do when no daemon answers at `base`. `argus daemon start` looks for the port where these
+/// commands do, but it does not know the one in an address that was given to a command.
+fn start_it(base: &str) -> String {
+    let port = port_of_url(base).filter(|port| *port != DEFAULT_PORT);
+    let port = port.map_or(String::new(), |port| format!(" --port {port}"));
+    format!("Open the Argus app or run `argus daemon start{port}`.")
+}
+
+fn another_program(base: &str) -> String {
+    format!("what answers at {base} is not an Argus daemon. {}", start_it(base))
 }
 
 /// Why no daemon was reached at `base`. A daemon that runs is not reached from a
@@ -142,9 +166,9 @@ fn unreached(base: &str, error: &ureq::Error) -> String {
     match error {
         ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => format!(
             "this command may not connect to the Argus daemon at {base} ({e}): it runs in a sandbox that keeps \
-             it off the network, such as the one Codex runs commands in. Run it outside the sandbox"
+             it off the network, such as the one Codex runs commands in. Run it outside the sandbox."
         ),
-        _ => format!("no Argus daemon answers at {base}"),
+        _ => format!("no Argus daemon answers at {base}. {}", start_it(base)),
     }
 }
 
@@ -152,7 +176,7 @@ fn unreached(base: &str, error: &ureq::Error) -> String {
 pub fn from_daemon(url: &str, endpoint: &str, body: &Value) -> Result<Told> {
     let api = match api_of(url)? {
         Ok(api) => api,
-        Err(why) => return Ok(Told::NoDaemon(why)),
+        Err(why) => return Ok(Told::NoAnswer(why)),
     };
     // As long as a graph tool may take: it waits for a folder that is being indexed.
     let sent = agent(Duration::from_secs(60))
@@ -160,12 +184,17 @@ pub fn from_daemon(url: &str, endpoint: &str, body: &Value) -> Result<Told> {
         .header("content-type", "application/json")
         .send(body.to_string().as_bytes())
         .with_context(|| format!("the Argus daemon at {url} did not answer"))?;
+    let refused = |why: &str| Told::NoAnswer(format!("the Argus at {url} refused it: {}.", why.trim_end_matches('.')));
     Ok(match read(sent) {
         // One without a graph of the folder says so.
-        Some((200, value)) if value["why"] != argus_proxy::server::ASK_UNKNOWN_FOLDER => Told::Answer(value),
-        Some((400 | 404, value)) if value["error"] == "no such endpoint" => Told::NoSuchQuestion,
+        Some((200, value)) if value["why"] == argus_proxy::server::ASK_UNKNOWN_FOLDER => Told::Nothing,
+        Some((200, value)) => Told::Answer(value),
         Some((404, _)) => Told::NoSuchQuestion,
-        _ => Told::Nothing,
+        Some((_, value)) => match value["error"].as_str() {
+            Some("no such endpoint") => Told::NoSuchQuestion,
+            why => refused(why.unwrap_or("it did not say why")),
+        },
+        None => refused("its answer cannot be read"),
     })
 }
 
@@ -179,10 +208,9 @@ pub(crate) fn no_graph(repo: &Path, told: &Told) -> anyhow::Error {
              Update Argus, or run `argus index` in the folder."
         ),
         // The daemon may well have a graph of it.
-        Told::NoDaemon(why) => anyhow::anyhow!(
-            "{repo} has no code graph of its own, and {why}. Open the Argus app or run `argus serve`, \
-             or run `argus index` in the folder."
-        ),
+        Told::NoAnswer(why) => {
+            anyhow::anyhow!("{repo} has no code graph of its own, and {why} Or run `argus index` in the folder.")
+        }
         Told::Answer(_) | Told::Nothing => {
             anyhow::anyhow!("{repo} has no code graph yet. Run `argus index` in it, or add the folder in Argus.")
         }

@@ -7,6 +7,7 @@
 //!
 //! Beside the facts: `episodes`, what was done for which issue or review.
 
+mod asked;
 pub mod dedup;
 mod episodes;
 mod history;
@@ -14,7 +15,9 @@ mod pages;
 mod recall;
 mod retain;
 mod share;
+mod unasked;
 
+pub use asked::{answer, Asked, Said};
 pub use episodes::{episode_lines, forget_episodes, related_episodes, remember_episode, Episode};
 pub use history::{commit_key, ingest_commits, ingest_repo_history, Commit, HISTORY_DEPTH, MASS_FILES};
 pub use pages::{

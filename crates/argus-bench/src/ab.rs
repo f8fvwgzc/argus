@@ -27,7 +27,7 @@ mod results;
 mod trace;
 mod worktree;
 
-pub use daemon::{DaemonApi, HttpDaemon};
+pub use daemon::{daemon_address, DaemonApi, HttpDaemon};
 pub use preflight::{Preflight, PreflightRow};
 pub use report::{
     clustered_interval, median, render, summarize, summarize_with, verdict, AbReport, ArmSummary, ArmTotals, Interval,
@@ -40,6 +40,7 @@ pub use worktree::{resolve_commit, Worktree};
 
 use crate::agents;
 use anyhow::{anyhow, bail, Context, Result};
+use argus_core::process::Collected;
 use argus_session::{use_approve_for_me, SessionRequest, SessionRunner, WORKSPACE_WRITE};
 use argus_usage::{parse_codex_jsonl, TokenUsage};
 use serde::{Deserialize, Serialize};
@@ -1123,6 +1124,8 @@ struct Shell {
 
 /// Lines of output kept from a failed command.
 const TAIL_LINES: usize = 20;
+/// Most that is read of what a command prints, in bytes.
+const MOST_OUTPUT: usize = 64 << 20;
 
 /// What the shells `sh -c` may be print before their own error messages.
 const SHELL_PREFIXES: [&str; 7] = [
@@ -1169,27 +1172,35 @@ fn script_line(l: &str) -> bool {
     })
 }
 
+/// Runs `command` until its shell ends. What the command leaves running, as a server that a
+/// check started, holds the pipes open: it is not waited for.
 fn shell(command: &str, dir: &Path) -> Result<Shell> {
-    let out = Command::new("sh")
+    let cannot = || format!("cannot run `{command}`");
+    let mut child = Command::new("sh")
         .arg("-c")
         .arg(command)
         .current_dir(dir)
         .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("cannot run `{command}`"))?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(cannot)?;
+    let stdout = Collected::of(child.stdout.take(), MOST_OUTPUT);
+    let stderr = Collected::of(child.stderr.take(), MOST_OUTPUT);
+    let status = child.wait().with_context(cannot)?;
+    let mut text = String::from_utf8_lossy(&stdout.bytes()).to_string();
+    text.push_str(&String::from_utf8_lossy(&stderr.bytes()));
     let lines: Vec<&str> = text.lines().collect();
     let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
     Ok(Shell {
-        ok: out.status.success(),
-        exit: out.status.code(),
-        code: match out.status.code() {
+        ok: status.success(),
+        exit: status.code(),
+        code: match status.code() {
             Some(c) => format!("exit {c}"),
             None => "ended by a signal".to_string(),
         },
         // A shell that could not run a command exits 2 (syntax), 126 or 127.
-        complaint: match out.status.code() {
+        complaint: match status.code() {
             Some(2 | 126 | 127) => shell_complaint(&text),
             _ => None,
         },
@@ -1340,6 +1351,21 @@ mod tests {
         ] {
             assert_eq!(shell_complaint(fine), None, "{fine}");
         }
+    }
+
+    #[test]
+    fn what_a_command_leaves_running_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let began = std::time::Instant::now();
+        let ran = shell("echo before; sleep 25 & echo started >&2; exit 3", dir.path()).unwrap();
+        assert!(began.elapsed().as_secs() < 15, "{:?}", began.elapsed());
+        assert_eq!(
+            (ran.ok, ran.exit, ran.tail.as_str()),
+            (false, Some(3), "before\nstarted")
+        );
+        // One that prints more than a pipe holds is read to its end.
+        let ran = shell("seq 1 200000; echo done", dir.path()).unwrap();
+        assert!(ran.ok && ran.tail.ends_with("\n199999\n200000\ndone"), "{}", ran.tail);
     }
 
     #[test]

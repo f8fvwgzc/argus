@@ -501,6 +501,8 @@ fn answer_in(out: impl BufRead) -> Option<Said> {
 const FILE_LIMIT: u64 = 1 << 20;
 /// How far is looked in front of a name, and after it, in bytes.
 const NEAR: usize = 2_000;
+/// In more folders than these a line is in one that is not known.
+const MOST_FOLDERS: usize = 64;
 
 impl Shells {
     /// Read the files that the commands of a line load. `folders` are those the
@@ -517,7 +519,17 @@ impl Shells {
                 "alias" | "autoload" | "enable" | "eval" | "functions" | "hash" | "zmodload" => return None,
                 // It may not come to that folder: those before stay.
                 "cd" | "pushd" => match path {
-                    Some(path) => folders.extend(folders.iter().map(|f| f.join(&path)).collect::<Vec<_>>()),
+                    Some(path) => {
+                        // Each once: twenty times the same three folders are three, not a million.
+                        for folder in folders.iter().map(|f| f.join(&path)).collect::<Vec<_>>() {
+                            if !folders.contains(&folder) {
+                                folders.push(folder);
+                            }
+                        }
+                        if folders.len() > MOST_FOLDERS {
+                            folders.clear();
+                        }
+                    }
                     None => folders.clear(),
                 },
                 "." | "source" => {
@@ -1286,6 +1298,12 @@ mod tests {
         assert!(left(". ./other.sh && make test", &[]));
         assert!(!left(". ~/.cargo/env && make test", &[]));
         assert!(left(". ~/work/env.sh && make test", &[]));
+        // Nobody knows which `cd` came to its folder.
+        for n in [1, 5, 40, 1_000] {
+            let parts: String = (0..n).map(|i| format!("cd part{i} && ")).collect();
+            assert!(left(&format!("{parts}. ./env.sh && make test"), &[&work]), "{n}");
+            assert!(!left(&format!("{parts}make test"), &[&work]), "{n}");
+        }
         // What the line puts on the path is a program as well.
         let runs_pytest = |line: &str| load(line, &[&work]).unwrap().is_program("pytest");
         assert!(!runs_pytest("pytest -q") && !runs_pytest(". ./none && pytest -q"));

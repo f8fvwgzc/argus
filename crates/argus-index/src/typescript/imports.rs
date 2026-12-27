@@ -120,6 +120,7 @@ impl Ctx<'_> {
             return;
         }
         if binds && !alias.is_empty() {
+            self.has_mocks |= module == super::http::MOCKS;
             self.import_sources
                 .insert(alias.to_string(), (module.to_string(), name.to_string()));
         }

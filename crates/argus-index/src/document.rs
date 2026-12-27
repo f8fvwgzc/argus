@@ -545,8 +545,10 @@ fn html(lines: &[&str]) -> (Vec<Section>, String, Vec<String>) {
         // Every element with an id on this line.
         let mut rest = *line;
         while let Some(at) = rest.find(" id=") {
-            let tag_part = &rest[at..];
-            if let Some(id) = attr(tag_part, " id") {
+            let value = &rest[at + 4..];
+            // One without quotes can be of a script: `let id=5;`.
+            let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+            if let Some((id, _)) = quote.and_then(|quote| value[1..].split_once(quote)) {
                 if !id.is_empty() && !id.contains("{{") {
                     sections.push(Section {
                         name: format!("#{id}"),

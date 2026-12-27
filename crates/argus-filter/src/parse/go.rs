@@ -532,7 +532,7 @@ fn parse_json(text: &str) -> Parsed {
     // empty test.
     let mut output: Vec<((String, String), Vec<String>)> = Vec::new();
     let mut places: HashMap<(String, String), usize> = HashMap::new();
-    let mut failed_tests: Vec<(String, String)> = Vec::new();
+    let mut failed_tests: Vec<((String, String), Vec<String>)> = Vec::new();
     let mut ended: BTreeSet<(String, String)> = BTreeSet::new();
     // Failed packages, and whether the event says their build failed.
     let mut failed_packages: Vec<(String, bool)> = Vec::new();
@@ -565,8 +565,11 @@ fn parse_json(text: &str) -> Parsed {
                 output[place].1.extend(new.map(str::to_string));
             }
             "fail" if !test.is_empty() => {
-                ended.insert((package.clone(), test.clone()));
-                failed_tests.push((package, test));
+                // With `-count` a test ends more than once: what it said belongs to this run.
+                let key = (package, test);
+                let said = places.get(&key).map(|&at| std::mem::take(&mut output[at].1));
+                ended.insert(key.clone());
+                failed_tests.push((key, said.unwrap_or_default()));
             }
             "pass" | "skip" if !test.is_empty() => {
                 ended.insert((package, test));
@@ -606,7 +609,7 @@ fn parse_json(text: &str) -> Parsed {
     for (key, said) in &output {
         let died = !key.1.is_empty() && !ended.contains(key) && failed_packages.iter().any(|(p, _)| *p == key.0);
         if died && said.iter().any(|l| !l.trim().is_empty() && !PROGRESS.is_match(l)) {
-            failed_tests.push(key.clone());
+            failed_tests.push((key.clone(), said.clone()));
         }
     }
     packages.none_ran = output
@@ -666,8 +669,8 @@ fn parse_json(text: &str) -> Parsed {
             .get(&(package.to_string(), test.to_string()))
             .map_or(&[], |&at| output[at].1.as_slice())
     };
-    for (package, test) in &failed_tests {
-        let mut f = json_test_failure(test, said(package, test));
+    for ((package, test), said) in &failed_tests {
+        let mut f = json_test_failure(test, said);
         if several {
             name_package(&mut f, package);
         }
@@ -675,7 +678,7 @@ fn parse_json(text: &str) -> Parsed {
     }
     let mut explained: BTreeSet<&str> = BTreeSet::new();
     for (package, failed_build) in &failed_packages {
-        let has_test = failed_tests.iter().any(|(p, _)| p == package);
+        let has_test = failed_tests.iter().any(|((p, _), _)| p == package);
         // A build failure whose errors were read, even without a `# pkg` to say whose.
         if has_test || broken.contains(package) || (*failed_build && build_errors) {
             continue;
@@ -691,7 +694,10 @@ fn parse_json(text: &str) -> Parsed {
         explained.insert(package);
     }
     // What other tests and packages printed, and the tests that were skipped.
-    let failed: HashSet<(&str, &str)> = failed_tests.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    let failed: HashSet<(&str, &str)> = failed_tests
+        .iter()
+        .map(|((p, t), _)| (p.as_str(), t.as_str()))
+        .collect();
     for ((package, test), said) in &output {
         if failed.contains(&(package.as_str(), test.as_str()))
             || (test.is_empty() && explained.contains(package.as_str()))
@@ -969,6 +975,36 @@ mod tests {
             .map(|f| f.line)
             .collect();
         assert_eq!(builds, [Some(4), Some(8), Some(9)]);
+    }
+
+    #[test]
+    fn each_run_of_a_test_that_runs_often_has_its_own_lines() {
+        let event = |action: &str, more: &str| {
+            format!("{{\"Action\":\"{action}\",\"Package\":\"example.com/a\",\"Test\":\"TestFlaky\"{more}}}\n")
+        };
+        let say = |text: String| event("output", &format!(",\"Output\":\"{text}\\n\""));
+        let run = |i: usize| {
+            [
+                event("run", ""),
+                say("=== RUN   TestFlaky".into()),
+                say(format!("    flaky_test.go:9: got {i}, want 0")),
+                say("--- FAIL: TestFlaky (0.00s)".into()),
+                event("fail", ",\"Elapsed\":0"),
+            ]
+            .concat()
+        };
+        let runs: String = (0..500).map(run).collect();
+        let parsed = parse(&format!(
+            "{runs}{{\"Action\":\"fail\",\"Package\":\"example.com/a\",\"Elapsed\":0.1}}\n"
+        ));
+        let messages: Vec<&str> = parsed.failures.iter().map(|f| f.message.as_str()).collect();
+        let wanted: Vec<String> = (0..500).map(|i| format!("got {i}, want 0")).collect();
+        assert_eq!(messages, wanted);
+        assert!(
+            parsed.failures.iter().all(|f| f.excerpt.is_empty()),
+            "{:?}",
+            parsed.failures[1]
+        );
     }
 
     #[test]

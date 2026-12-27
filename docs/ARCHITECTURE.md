@@ -27,10 +27,10 @@ argus-resolve   pure resolver: ResolveInput -> Resolved        -> core
 argus-store     GraphStore trait + LadybugDB adapter           -> core
 argus-usage     Codex usage parsing and reports                -> core
 argus-profile   recorded profiles: read, tie to symbols, text  -> core
-argus-filter    local checks and output reduction              (standalone)
+argus-filter    local checks and output reduction              -> core
 argus-retrieve  index pipeline, traversal, evidence packs      -> core, index, resolve, store
 argus-router    reasoning router v0 and v1                     -> core, store, retrieve
-argus-session   prompt builder and session runner              -> core, store, retrieve, router, usage, filter
+argus-session   prompt builder and session runner              -> core, store, retrieve, memory, router, usage, filter
 argus-mcp       MCP server, ten tools                          -> core, store, retrieve, memory
 argus-bench     benchmark runner, argus ab, AGENTS.md texts       -> core, store, retrieve, router, session, usage
 argus-memory    long-term memory: retain, recall, pages, episodes -> core, store, retrieve, index
@@ -123,7 +123,11 @@ pub mod role { pub fn of(path: &str, src: &[u8]) -> Role; pub fn of_path(path: &
   the path, that is a fact on the module (`fact::ROLE`). A role orders what is shown and makes no edge.
 
 - `scan` honours `.gitignore` and also skips `node_modules`, `dist`, `build`, `.venv`,
-  `venv`, `__pycache__`, `*.d.ts` and `*.min.js`. Languages: `.py` is python; `.ts`,
+  `venv`, `__pycache__`, `*.d.ts`, `*.min.js`, and what begins with a dot unless a `.gitignore` or an
+  `.ignore` lets it in (`!.tools`). Of the files that neither the reader of Python nor that of
+  TypeScript reads it also skips those in the folders where other languages keep packages and build
+  output (`vendor`, `target`, `deps` and more: `DEPENDENCY_DIRS`), generated ones such as `*.pb.go`,
+  and those over 16 MiB. Languages: `.py` is python; `.ts`,
   `.tsx` are typescript; `.js`, `.jsx`, `.mjs`, `.cjs` are javascript; `.vue`, `.svelte` and `.astro`
   are languages of their own that the reader of TypeScript reads.
 - A file that git tracks is scanned whatever a `.gitignore` says (`walk.rs`): the walk is followed by
@@ -608,7 +612,7 @@ pub fn resolve_with<E>(                             // the same, with the calls 
 `File` and `Symbol` keep `service` and `file_path` columns for cheap lookups; staging
 tables `CallSite`, `ImportSite`, `FactSite` and `SchemaSite` hold what the indexer extracted;
 `UsageRecord` and `HandoffNote` hold the usage log; timestamps are INT64 unix seconds.
-Every relationship table except CONTAINS has the columns
+Every relationship table except CONTAINS and MENTIONS has the columns
 `confidence DOUBLE, method STRING, evidence_file STRING, start_line INT64, end_line INT64, commit STRING, created_at INT64`.
 A database that never holds a graph, such as the usage log, keeps version 3
 (`Store::open_records`), because none of its tables changed since and 0.1.0 refuses a higher one.
@@ -711,8 +715,8 @@ filtered sizes so the saving can be measured. Never drops a failing test.
 
 ## argus-retrieve
 
-- `index_repo(store, root, opts) -> IndexReport` and `reindex_stale(store, root) -> usize`
-  (the pipeline above; the only place that calls both the indexer and the resolver).
+- `index_repo(store, root, opts) -> IndexReport` (the pipeline above; the only place that calls both
+  the indexer and the resolver).
   `refresh_if_stale` runs it when the tree is another one than at the last look: other commits, or
   other changed files by size, time of the write and time they were put in place. The files that a
   run goes by and git does not report are looked at so too (`Scan::unreported`): what a link leads
@@ -731,11 +735,14 @@ filtered sizes so the saving can be measured. Never drops a failing test.
   code that other test code uses is no test to run (`traverse/to_run.rs`): a fixture, a helper, a fake.
   From the test code at the ends of the walk it goes on for up to three steps to who uses it, and from a
   method of a class in the tests also to who makes an object of that class. An impact lists such code on
-  its own, for a new signature has to be written there too. When
-  no test is that near, the ones that lead there over more steps are given (`far_tests.rs`, the rule
-  `FlowsTo`). A class stands for itself and its methods, a file for everything in it (`with_members`),
-  so a class that is only used through its methods is not called unused; files that import one of them
-  without a use that the graph found are listed on their own.
+  its own, for a new signature has to be written there too. When no test is that near, the ones that
+  lead there over more steps are given (`far_tests.rs`, the rule `FlowsTo`). A pack does not say of a
+  test behind a queue that it covers the thing, and an impact does not list a test that only sends a
+  message there among the tests to run: such tests are told apart and named, a fixture as a fixture. A
+  test that the walk met because it takes what the thing sends stays among the tests to run. A class
+  stands for itself and its methods, a file for everything in it (`with_members`), so a class that is
+  only used through its methods is not called unused; files that import one of them without a use that
+  the graph found are listed on their own.
 - `trace(store, id, direction, depth) -> Trace`: call paths with line references.
 - `whole_type.rs`: the places of a type that is written in several: the `impl` blocks of Rust in other
   files of its crate, and the parts of a `partial class` of C#. Each is a symbol of its own in the graph.
@@ -750,7 +757,8 @@ filtered sizes so the saving can be measured. Never drops a failing test.
   several none is picked, and they are named. A call by `super`, `Base.method(self)` or on a new
   object runs exactly the method that it names, one on `self` that of its own type or of one
   below, one on a variable that is written with a type (`fact::TYPED`: `card: CardProvider`) that of
-  this type or of one below, and a constructor is never meant. Go and Rust keep no symbol for a method of an interface
+  this type or of one below, and a constructor is never meant. This is told in Python, TypeScript,
+  Java, Kotlin and C#. Go and Rust keep no symbol for a method of an interface
   or a trait that has no body, so nothing is told there. A class of TypeScript or Python can fit an
   interface or a `Protocol` that it does not name (`may_run/fits.rs`). It does when it has all the
   methods that an object must have, when both are in one package (the next folder above with a
@@ -787,23 +795,26 @@ filtered sizes so the saving can be measured. Never drops a failing test.
   a part, whose markers give the numbers of the lines that are missing. The sections around the
   seeds (`pack/around.rs`) take their lines in turn; what finds no room is named at the end.
   Who uses a method uses the class: a seed that is a class or a file is followed from its members.
-  A function that is written more than once under one name (`pack/definitions.rs`) shows up to
+  A function that is written more than once under one name (`definitions.rs`) shows up to
   three of its definitions and names the lines of the others.
   A seed with more than 20 direct users shows 5 of them and the number of the others. When
   the task writes two names as code, the way from one to the other comes first (`pack/way.rs`:
   the rule `FlowsTo` of the ontology, at most 7 steps, each with its place); a task that asks for one is
   told when there is none. The first sentences (`pack/short.rs`) say how much is affected and which
-  tests there are, "at least" where more is known or may be, and how many of them rest on a guess. Of
+  tests there are, "at least" where more is known or may be, and how many of them rest on a guess. Tests
+  that are linked through a message only are counted and listed on their own; where one is near, a
+  longer way that leads through none is looked for. Of
   code that nobody or only a test is known to use they say who may run it through a base type, or which
   files have its name (`ask/named.rs`: read once for all names, with limits by number and none by time,
   so the same graph gives the same bytes); no sentence concludes anything from a missing link.
 - `already_there(store, request, starts, told, most)` (`already.rs`, `already/`): what a project
   has already for a request: the tables closest to it by their names (one that it names with who writes
-  and reads it, `table_users.rs`), the shared functions, hooks and components it names, and the
-  components that the pages of a package use most. A word within a name of the code asks for none of
-  them (`get_db_path`). A section of each pack, and the whole pack (`already_pack`) for a request about
-  something new. `told` are the marks of what the conversation has. A component of Vue that needs no import has only likely users,
-  and the line says that.
+  and reads it, `table_users.rs`), the shared functions, hooks and components it names, and, when it
+  is about a page, the components that the pages of a package use most. A word within a name of the
+  code asks for none of them (`get_db_path`). It is a section of a pack when there is something to say,
+  and the whole pack (`already_pack`) for a request about something new. `told` are the marks of what
+  the conversation has. A component of Vue that needs no import has only likely users, and the line
+  says that.
 - `roles.rs`: what comes first. What people write stands before what is generated or copied, and that
   before tests and fixtures: in search, in lists, in the map, and where a name has several meanings (when
   one of them is written by people, that is the one a question is about, and the others are named below
@@ -865,17 +876,37 @@ filtered sizes so the saving can be measured. Never drops a failing test.
 optional vector arms by rank. The recent arm only re-ranks: a fact that no
 query-dependent arm returned is withheld unless `RecallOptions::admit_recent_only` is set
 (explicit recall by a person or the agent sets it; injected packs do not), and
-`Recall::recency_only` counts those facts in both modes. A fact linked to more than
-`MASS_LINKS` (200) nodes is never returned by the keyword, entity or vector arm
-(`Recall::mass_skipped` counts them), and the entity arm orders facts by
-`shared / sqrt(links)`. `ingest_commits` stores a commit that changes more than
-`MASS_FILES` (200) files with no links and the tag `mass-commit`.
+`Recall::recency_only` counts those facts in both modes. Without it, a commit is told only
+when the query is about it (`unasked.rs`). Those that the query names, by their hash or by
+the `#number` in their title, come first; an arm of its own finds them, as the words of the
+search have no digits. (`#3` is mostly a point of a list and `#333` a colour: such a number
+counts in brackets, or behind a word such as `PR`.) Two others are told at most, none with
+more than 20 files, and each changed a file that the query names, or one with code that the
+query names, or has two telling words of the query in its title and its files. Where the
+query names nothing, a file that the search for code found counts too, and when it has only
+one telling word, that one is enough. One whose title says most of what the query says goes
+before one that only changed a file that the search found. The text of a commit names its
+first eight files. One behind them is known by its link alone, so only when the graph has it.
+In the keyword and the entity arm commits have places of their own, so that many of them do
+not keep a decision out. A fact linked to more than `MASS_LINKS` (200) nodes is never
+returned by the keyword, entity or vector arm (`Recall::mass_skipped` counts them), and the
+entity arm orders facts by `shared / sqrt(links)`. `ingest_commits` stores a commit that
+changes more than `MASS_FILES` (200) files with no links and the tag `mass-commit`. It looks
+up each commit it is given: those of a branch that is merged later can be older than some
+that are stored. `ingest_repo_history` reads git only when the newest commit is another one
+than at the last call. One that is no fact (empty, or without a change in the folder) is
+noted in a record of the kind `history`.
 
 `retain(store, input, now) -> Retained` folds a repeat into the stored fact only when
 `dedup::same_fact` holds: after a guard that compares numbers, identifiers (with their
 case) and negations, the texts normalize equally or reach a character-3-gram Jaccard of
-0.9. The id of a new fact is built from its exact text. Nothing in `argus-memory` calls a
-model.
+0.9. The id of a new fact is built from its exact text and its date. The date is later than that of
+the facts it closes, also when they are of the same second: by it `learn` knows in every other
+checkout which one is newer. Nothing in `argus-memory` calls a model.
+
+`answer(store, pages_dir, asked, now) -> Said` is what `argus memory` prints. The daemon gives it
+for a folder it serves (`POST /argus/api/memory`), else the command itself for the graph in the
+repository.
 
 An `Episode` says what a run or a review was about and how it ended; later briefs show the
 ones that share files, contexts or rare words. A project keeps its newest ones, and
@@ -908,18 +939,20 @@ the level by one. No seeds -> top. `Level::escalate` gives the retry level.
 ## argus-session
 
 Builds the prompt as `STABLE_PREFIX` (a versioned constant, byte-identical across
-sessions) + evidence pack + latest handoff note + task, starts one session per task at
-the routed level (Codex by default, behind a `SessionRunner` trait; `--dry-run` prints
-the prompt and command), runs the local checks, retries one level higher on failure,
-writes a `UsageRecord` per attempt and a `HandoffNote` at the end.
+sessions) + evidence pack + what is remembered (facts and the latest handoff note) + task, starts one
+session per task at your own level, or with `--routed` at the router's (Codex by default, behind a
+`SessionRunner` trait; `--dry-run` prints the prompt and command), runs the local checks, tries once
+more when they fail (with `--routed` one level higher), writes a `UsageRecord` per attempt and a
+`HandoffNote` at the end.
 
 ## argus-mcp
 
 MCP server with ten tools: `search_code_context`, `trace_execution_flow`,
 `analyze_change_impact`, `find_dependencies`, `get_relevant_source`, `get_file_outline`,
 `search_symbols`, `get_architecture_context`, `recall_memory` and `retain_memory`. Answers about
-the code carry the indexed commit. Before answering, files that changed since they were indexed are
-re-indexed. The server process owns all writes. `get_relevant_source` and `get_file_outline` compare each
+the code, but for those of `search_symbols`, carry the indexed commit. Before answering, files that
+changed since they were indexed are re-indexed; an answer that could not wait for that says so.
+The server process owns all writes. `get_relevant_source` and `get_file_outline` compare each
 file with the graph all the same, and read a changed one again (`FileNow` in
 `argus-retrieve`): no lines are cut at the places of an older text.
 

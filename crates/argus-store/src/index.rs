@@ -72,6 +72,8 @@ fn sort_facts(facts: &mut [FactSite]) {
 /// milliseconds, so batching is what makes a first index of a large
 /// repository fast; the batch is small enough to keep a transaction short.
 pub(crate) const BULK_BATCH: usize = 200;
+/// So many paths are compared with each row. More are joined.
+const FEW_PATHS: usize = 8;
 
 pub(crate) fn file_hashes(conn: &Connection) -> Result<HashMap<String, (String, String)>> {
     let mut out = HashMap::new();
@@ -377,8 +379,12 @@ impl<'c, 'db> FileWriter<'c, 'db> {
         for (at, ((table, columns), wanted)) in SITES.iter().zip(wanted).enumerate() {
             let mut gone = Vec::new();
             let columns = columns.iter().map(|c| format!("x.{c}")).collect::<Vec<_>>().join(", ");
-            // For the few files of an edit this takes less time than a join.
-            let q = format!("MATCH (x:{table}) WHERE list_contains($paths, x.file_path) RETURN {columns};");
+            // For the few files of an edit a comparison takes less time than a join.
+            let of_these = match paths.len() <= FEW_PATHS {
+                true => format!("MATCH (x:{table}) WHERE list_contains($paths, x.file_path)"),
+                false => format!("UNWIND $paths AS p MATCH (x:{table}) WHERE x.file_path = p"),
+            };
+            let q = format!("{of_these} RETURN {columns};");
             each(self.conn, &q, vec![("paths", strings(&paths))], |row| {
                 let id = col_s(&row, 0);
                 let same = wanted.get(&id) == Some(&row);

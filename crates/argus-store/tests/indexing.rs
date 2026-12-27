@@ -779,6 +779,59 @@ fn synthetic(n: usize) -> Vec<ParsedFile> {
         .collect()
 }
 
+/// The sites of a few files are found in another way than those of many.
+#[test]
+fn many_files_that_are_written_again_are_brought_in_line_like_a_few() {
+    let mut files = synthetic(60);
+    let (_d1, at_once) = open();
+    let (_d2, in_steps) = open();
+    let (_d3, anew) = open();
+    for store in [&at_once, &in_steps, &anew] {
+        store.set_repository("/repo/polyglot", COMMIT).unwrap();
+    }
+    at_once.insert_parsed_bulk(&files, COMMIT, NOW).unwrap();
+    in_steps.insert_parsed_bulk(&files, COMMIT, NOW).unwrap();
+    for p in files.iter_mut().step_by(3) {
+        p.calls.remove(0);
+        p.calls.push(call(&p.symbols[2], "audit", "", 20));
+        p.facts[0].end_line += 1;
+        p.imports.clear();
+    }
+    at_once.insert_parsed_bulk(&files, COMMIT, NOW + 60).unwrap();
+    for some in files.chunks(5) {
+        in_steps.insert_parsed_bulk(some, COMMIT, NOW + 60).unwrap();
+    }
+    anew.insert_parsed_bulk(&files, COMMIT, NOW + 60).unwrap();
+    assert_eq!(of_the_files(&at_once), of_the_files(&anew));
+    assert_eq!(of_the_files(&in_steps), of_the_files(&anew));
+}
+
+#[test]
+fn the_symbols_of_many_files_are_those_of_each_file_alone() {
+    let mut files = synthetic(60);
+    for p in &mut files {
+        // It begins where another one begins and is longer, so it comes first.
+        let f = p.file.clone().unwrap();
+        let name = format!("{}.Around", p.symbols[0].qualified_name);
+        p.symbols.push(sym(&f, &name, kind::CLASS, 3, 28));
+    }
+    let (_dir, store) = open();
+    store.insert_parsed_bulk(&files, COMMIT, NOW).unwrap();
+    let mut paths: Vec<&str> = files.iter().map(|p| p.file.as_ref().unwrap().path.as_str()).collect();
+    paths.insert(1, "svc0/pkg/no_such.py");
+    paths.insert(2, paths[0]);
+    for many in [0, 1, 5, 33, 34, 35, 62] {
+        let asked = &paths[..many];
+        let found = store.symbols_of_files(asked).unwrap();
+        assert_eq!(found.len(), asked.iter().collect::<BTreeSet<_>>().len(), "{many}");
+        for path in asked {
+            let alone = store.symbols_of_file(path).unwrap();
+            assert_eq!(alone.len(), if path.contains("no_such") { 0 } else { 4 });
+            assert_eq!(found[*path], alone, "{path} of {many}");
+        }
+    }
+}
+
 #[test]
 fn bulk_insert_stores_the_same_rows_as_one_file_at_a_time() {
     let mut files = fixture().files;

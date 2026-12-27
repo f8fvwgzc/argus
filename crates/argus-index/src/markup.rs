@@ -24,6 +24,7 @@ pub(crate) use code::is_word;
 pub(crate) use name::pascal_case;
 
 use crate::typescript::first_name;
+use crate::within;
 use argus_core::lang;
 use code::{find, marks_of, trimmed, Mark};
 use name::component_name;
@@ -112,8 +113,8 @@ fn finish(mut page: Page, language: Language, is_typed: bool) -> Script {
     let mut parser = Parser::new();
     if parser.set_language(&language).is_ok() {
         let is_whole = |tree: Option<Tree>| tree.is_some_and(|t| !t.root_node().has_error());
-        if !is_whole(parser.parse(&page.out, None)) {
-            page.check(|piece| is_whole(parser.parse(piece, None)));
+        if !is_whole(within::parse(&mut parser, &page.out)) {
+            page.check(|piece| is_whole(within::parse(&mut parser, piece)));
         }
     }
     Script {

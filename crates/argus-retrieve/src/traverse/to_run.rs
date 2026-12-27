@@ -26,8 +26,10 @@ struct Way {
 
 impl Walk {
     /// Goes on from the test code that the walk reached to the tests that use it, until there
-    /// are `most` of them. What other test code uses is a helper from then on.
-    pub(crate) fn follow_tests(&mut self, store: &dyn GraphStore, most: usize) -> Result<()> {
+    /// are `most` of them. What other test code uses is a helper from then on. A test among the
+    /// `starts` can use what was reached from it, a helper that reads the row which it wrote, and
+    /// is not one of those that lead to itself.
+    pub(crate) fn follow_tests(&mut self, store: &dyn GraphStore, starts: &[String], most: usize) -> Result<()> {
         let of_tests = self.reached.iter().filter(|r| is_test_code(&r.node));
         let mut known: HashMap<String, (f64, String, u8)> = of_tests
             .map(|r| (r.node.id.clone(), (r.confidence, r.method.clone(), r.hops)))
@@ -70,12 +72,13 @@ impl Walk {
                 }
             }
             let ids: Vec<String> = found.keys().cloned().collect();
-            let new: Vec<NodeRec> = store.nodes(&ids)?.into_iter().filter(is_test_code).collect();
+            let mut new: Vec<NodeRec> = store.nodes(&ids)?.into_iter().filter(is_test_code).collect();
             let ids: HashSet<&str> = new.iter().map(|n| n.id.as_str()).collect();
             let served = uses
                 .iter()
                 .filter(|(user, ..)| known.contains_key(user) || ids.contains(user.as_str()));
             self.helpers.extend(served.map(|(_, used, _)| used.clone()));
+            new.retain(|n| !starts.contains(&n.id));
 
             let room = most.saturating_sub(known.len() - self.helpers.len());
             let weight = |n: &NodeRec| Reverse(found.get(&n.id).map_or(0, |way| strength(&way.how)));
@@ -103,20 +106,11 @@ impl Walk {
         Ok(())
     }
 
-    /// pytest runs each function that is called `test…` and is no fixture, whoever calls it
-    /// besides: a `main` at the end of the file.
+    /// None of the [`tests_by_name`] is a helper: a `main` at the end of the file calls them too.
     fn keep_tests_by_name(&mut self, store: &dyn GraphStore) -> Result<()> {
         let nodes = self.reached.iter().map(|r| &r.node);
-        let named = nodes.filter(|n| n.name.starts_with("test") && n.file_path.ends_with(".py"));
-        let named: Vec<String> = named
-            .map(|n| n.id.clone())
-            .filter(|id| self.helpers.contains(id))
-            .collect();
-        if !named.is_empty() {
-            let fixtures = store.facts_of(&named, fact::FIXTURE)?;
-            let is_fixture = |id: &String| fixtures.iter().any(|f| f.symbol_id == *id);
-            self.helpers.retain(|id| !named.contains(id) || is_fixture(id));
-        }
+        let named = tests_by_name(store, nodes.filter(|n| self.helpers.contains(&n.id)))?;
+        self.helpers.retain(|id| !named.contains(id));
         Ok(())
     }
 
@@ -124,6 +118,48 @@ impl Walk {
     pub(crate) fn is_helper(&self, id: &str) -> bool {
         self.helpers.contains(id)
     }
+}
+
+/// The ids of those of `nodes` that pytest runs by themselves, whoever calls them besides: each
+/// function that is called `test…` and is no fixture.
+pub(crate) fn tests_by_name<'a>(
+    store: &dyn GraphStore,
+    nodes: impl Iterator<Item = &'a NodeRec>,
+) -> Result<HashSet<String>> {
+    let named: Vec<&NodeRec> = nodes
+        .filter(|n| is_of_pytest(n) && n.name.starts_with("test"))
+        .collect();
+    let fixtures = fixtures_among(store, named.iter().copied())?;
+    let ids = named.into_iter().map(|n| n.id.clone());
+    Ok(ids.filter(|id| !fixtures.contains(id)).collect())
+}
+
+/// The ids of those of `nodes` that are fixtures of pytest.
+pub(crate) fn fixtures_among<'a>(
+    store: &dyn GraphStore,
+    nodes: impl Iterator<Item = &'a NodeRec>,
+) -> Result<HashSet<String>> {
+    let ids: Vec<String> = nodes.filter(|n| is_of_pytest(n)).map(|n| n.id.clone()).collect();
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let facts = store.facts_of(&ids, fact::FIXTURE)?.into_iter();
+    Ok(facts.map(|f| f.symbol_id).collect())
+}
+
+/// Whether the name of this piece of test code tells if it is a test. Top-level code has that of
+/// its file.
+fn is_of_pytest(n: &NodeRec) -> bool {
+    n.file_path.ends_with(".py") && n.kind != kind::MODULE
+}
+
+/// The ids of those of `ends`, pieces of test code, that other test code uses.
+pub(crate) fn used_by_tests(store: &dyn GraphStore, ends: &[NodeRec]) -> Result<HashSet<String>> {
+    let mut uses = users_of(store, ends)?;
+    uses.retain(|(user, used, e)| user != used && e.method != method::UNRESOLVED);
+    let users = by_id(store, uses.iter().map(|(user, ..)| user.clone()))?;
+    uses.retain(|(user, ..)| users.get(user).is_some_and(is_test_code));
+    Ok(uses.into_iter().map(|(_, used, _)| used).collect())
 }
 
 fn is_test_code(n: &NodeRec) -> bool {

@@ -70,7 +70,8 @@ Its limits, which Argus must not repeat:
 | A commit that changes more than 200 files is stored without links and tagged `mass-commit`; a fact with more than 200 links is never returned by the keyword, entity or vector arm (2026-11-22) | Argus's own | `argus-memory::history`, `argus-memory::recall` (`MASS_FILES`, `MASS_LINKS`) |
 | Boosts: recency `clamp(1 - days/365, 0.1, 1)` and proof count, each a few percent | hindsight | `argus-memory::recall` |
 | Token packing in rank order: an oversized fact is skipped and packing continues; the top fact is always returned | hindsight | shared budget code |
-| Up to half of the room goes first to facts, decisions and conventions, before commits and other work that was done (2026-12-27) | Argus's own | `argus-memory::recall` (`packed`) |
+| After the best match, up to half of the room goes to facts, decisions and conventions, before commits and other work that was done (2026-12-27) | Argus's own | `argus-memory::recall` (`packed`) |
+| Added to a request without being asked for: the commits that it names, and at most two others, which changed a file that it names (or, when it names nothing, one that the search found) or share two telling words with it (2026-12-27) | Argus's own | `argus-memory::unasked` |
 | Pages: markdown views over tagged facts with a watermark; rebuilt only when a newer in-scope fact exists | hindsight | `Page` nodes, exported to `.argus/pages/*.md` |
 | Routing by tag: component, concept, convention, decision, feature-work | hindsight | seeded pages |
 | Search-first injection: return ranked 280-character snippets, never a list of titles | hindsight | `recall` and `search_pages` tools |
@@ -358,15 +359,15 @@ graph, so "who uses Button" had no answer in a project with `@/components/ui/but
 | Django's `urls.py` and the REST framework's routers | `src/resolution/frameworks/python.ts` | `argus-index::python::django`, `argus-resolve::python_views`; with the prefix of every `include` |
 | A handler that is written in its route | `src/resolution/frameworks/express.ts` | a symbol of its own (`argus-index::typescript::routers`), and the prefixes of routers in other files |
 | A field name leads to the type that has it | `src/extraction/tree-sitter.ts`, `src/context/index.ts` | one fact for each type (`argus-index::members`), no node for each field |
-| Every definition of an overloaded function is shown | `src/mcp/tools.ts` | `argus-retrieve::definitions` |
+| Every definition of an overloaded function is shown | `src/mcp/tools.ts` | `argus-retrieve::definitions`; up to three, the others are named |
 | Generated files are searched last | `src/extraction/generated-detection.ts` | `argus-index::role`: also copied, minified and example files |
-| Secrets in configuration files are not shown | `src/mcp/tools.ts`, `src/resolution/frameworks/java.ts` | `argus-index::withheld`: the line stays, the value goes; also for constants at the top of a file of Python, TypeScript or JavaScript |
+| Secrets in configuration files are not shown | `src/mcp/tools.ts`, `src/resolution/frameworks/java.ts` | `argus-index::withheld`: of what looks like a secret the line stays and the value goes; also for constants at the top of a file of Python, TypeScript or JavaScript |
 | The whole comment of a function is searched | `src/db/schema.sql` | `argus-index::prose`; the text is kept as stems |
 | A prompt gets context only when it is about the code | `src/index.ts`, `src/context/index.ts` | `argus-retrieve::said`: two words of the request in a name and its path, or three in all |
 | Whole functions by rank, each thing once, one line for what a change affects | `src/mcp/tools.ts` | `argus-retrieve::pack` |
 | The way between two names of a question | `src/mcp/tools.ts` | `argus-retrieve::pack::way`; each step with its place, a guess marked as one |
 | The impact of a class starts at its members too, and that of a file at its importers | `src/graph/traversal.ts`, `src/mcp/tools.ts` | `argus-retrieve::traverse` |
-| A call through a base class or an interface reaches the methods that may run | `src/resolution/callback-synthesizer.ts` | `argus-retrieve::may_run`: worked out when it is asked and told as "may run"; no link is stored for it |
+| A call through a base class or an interface reaches the methods that may run | `src/resolution/callback-synthesizer.ts` | `argus-retrieve::may_run`: worked out when it is asked and told as "may run", in Python, TypeScript, Java, Kotlin and C#; no link is stored for it |
 | A type fits an interface without naming it | `src/resolution/callback-synthesizer.ts` (Go) | `argus-retrieve::may_run::fits`: for a class of TypeScript and for a `Protocol` of Python, told as "may run" |
 | A name that several things have gets an answer for each, and a hit says how much it is used | `src/mcp/tools.ts` | `argus-mcp::namesakes`, `argus-retrieve::users` |
 | The first line of a server's instructions carries what matters | `src/mcp/server-instructions.ts` | `argus-mcp`: the call to begin with, in the 250 characters that Codex shows |

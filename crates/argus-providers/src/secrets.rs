@@ -116,6 +116,10 @@ pub(crate) fn parse_base_url(text: &str) -> Result<(String, Origin)> {
     let (Some(scheme), Some(authority)) = (url.scheme_str(), url.authority()) else {
         bail!("the address of the API must start with https://");
     };
+    // The client of these calls panics on a port or a host that is none.
+    if url::Url::parse(text).is_err() {
+        bail!("the address of the API is not a URL");
+    }
     if authority.as_str().contains('@') || text.contains(['?', '#']) {
         bail!("the address of the API must not hold a user name, a query or a fragment");
     }
@@ -304,6 +308,8 @@ mod tests {
             "ftp://api.openai.com",
             "file:///etc/passwd",
             "api.openai.com",
+            "https://api.openai.com:87870/v1",
+            "https://256.0.0.1/v1",
             "",
         ] {
             assert!(parse_base_url(bad).is_err(), "{bad}");

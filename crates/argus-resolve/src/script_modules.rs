@@ -18,9 +18,15 @@ use crate::symbols::{one, Index, Lang, SCRIPT_EXTENSIONS};
 use crate::written::folder_of;
 use argus_core::{fact, modules, FactSite, FileRec};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Patterns, and the places each of them stands for, in the order they are tried.
 type Patterns<'a, T> = Vec<(&'a str, Vec<T>)>;
+
+/// The `paths` of a settings file as places of the repository: by the file, the folder they are
+/// seen from, and the folder of the project where they name it. In a workspace thousands of
+/// settings files take the same list.
+type Placed<'a> = HashMap<(&'a str, String, Option<String>), Arc<Patterns<'a, String>>>;
 
 #[derive(Default)]
 pub(crate) struct ScriptModules<'a> {
@@ -52,7 +58,7 @@ struct Compiler<'a> {
 /// What a settings file says together with the ones that it extends.
 #[derive(Default)]
 struct Rules<'a> {
-    paths: Patterns<'a, String>,
+    paths: Arc<Patterns<'a, String>>,
     base: Option<String>,
     built: Option<Built>,
 }
@@ -79,6 +85,8 @@ struct Package<'a> {
 
 /// How many files that extend each other are followed.
 const EXTENDED: usize = 8;
+/// And so many settings files for one.
+const MOST_EXTENDED: usize = 200;
 
 impl<'a> ScriptModules<'a> {
     pub fn new(ix: &Index<'a>, facts: &'a [FactSite]) -> Self {
@@ -163,6 +171,7 @@ impl<'a> ScriptModules<'a> {
     fn settle(&mut self, ix: &Index<'a>) {
         let mut rules: HashMap<&'a str, Vec<(Rules<'a>, bool)>> = HashMap::new();
         let mut built: HashMap<&'a str, Vec<Built>> = HashMap::new();
+        let mut placed = Placed::new();
         // The compiler and the editors take `tsconfig.json` before `jsconfig.json`.
         for name in ["tsconfig.json", "jsconfig.json"] {
             for file in ix.files().filter(|f| file_name(&f.path) == name) {
@@ -170,12 +179,15 @@ impl<'a> ScriptModules<'a> {
                 if rules.contains_key(folder) {
                     continue;
                 }
-                let mut all = vec![(self.rules_of(&file.path, folder), true)];
+                let mut all = vec![(self.rules_of(&file.path, folder, &mut placed), true)];
                 let parts = self.compilers.get(file.path.as_str()).map(|c| c.parts.as_slice());
                 for part in parts.unwrap_or_default() {
                     if let Some(path) = self.settings_at(folder, part) {
                         // One in another folder is a project of its own.
-                        all.push((self.rules_of(path, folder_of(path)), folder_of(path) == folder));
+                        all.push((
+                            self.rules_of(path, folder_of(path), &mut placed),
+                            folder_of(path) == folder,
+                        ));
                     }
                 }
                 rules.insert(folder, all);
@@ -186,14 +198,14 @@ impl<'a> ScriptModules<'a> {
             built
                 .entry(folder)
                 .or_default()
-                .extend(self.rules_of(path, folder).built);
+                .extend(self.rules_of(path, folder, &mut placed).built);
         }
         self.rules = rules;
         self.built = built;
     }
 
     /// What holds for the settings file at a path, which is in the folder `root`.
-    fn rules_of(&self, path: &str, root: &str) -> Rules<'a> {
+    fn rules_of(&self, path: &str, root: &str, placed: &mut Placed<'a>) -> Rules<'a> {
         let mut rules = Rules::default();
         let place = |from: &str, written: &str| match written.strip_prefix("${configDir}") {
             Some(rest) => way(root, rest.trim_start_matches('/')),
@@ -201,9 +213,9 @@ impl<'a> ScriptModules<'a> {
         };
         // A place is seen from the `baseUrl` that holds in the end, or from the file
         // that has the `paths`.
-        let mut paths: Option<(String, &Patterns<'a, &'a str>)> = None;
+        let mut paths: Option<(&'a str, &Patterns<'a, &'a str>)> = None;
         let mut order = Vec::new();
-        self.extended(path, 0, &mut order);
+        self.extended(path, &mut Vec::new(), &mut order);
         for path in order {
             let Some(compiler) = self.compilers.get(path) else {
                 continue;
@@ -213,7 +225,7 @@ impl<'a> ScriptModules<'a> {
                 rules.base = place(folder, base);
             }
             if !compiler.paths.is_empty() {
-                paths = Some((folder.to_string(), &compiler.paths));
+                paths = Some((path, &compiler.paths));
             }
             if let Some((from, to)) = compiler.built {
                 let from = Some(from).filter(|from| !from.is_empty());
@@ -223,27 +235,40 @@ impl<'a> ScriptModules<'a> {
                 });
             }
         }
-        if let Some((folder, patterns)) = paths {
-            let from = rules.base.clone().unwrap_or(folder);
+        if let Some((file, patterns)) = paths {
+            let from = rules.base.clone().unwrap_or_else(|| folder_of(file).to_string());
             let put = |places: &Vec<&str>| places.iter().filter_map(|p| place(&from, p)).collect();
-            rules.paths = patterns
+            let in_project = patterns
                 .iter()
-                .map(|(pattern, places)| (*pattern, put(places)))
-                .collect();
+                .flat_map(|(_, places)| places)
+                .any(|p| p.starts_with("${configDir}"));
+            let key = (file, from.clone(), in_project.then(|| root.to_string()));
+            let all = placed.entry(key).or_insert_with(|| {
+                let put = |(pattern, places): &(&'a str, Vec<&str>)| (*pattern, put(places));
+                Arc::new(patterns.iter().map(put).collect())
+            });
+            rules.paths = Arc::clone(all);
         }
         rules
     }
 
     /// The settings files that hold for one, the last word last.
-    fn extended(&self, path: &str, depth: usize, order: &mut Vec<&'a str>) {
+    fn extended(&self, path: &str, way: &mut Vec<&'a str>, order: &mut Vec<&'a str>) {
         let Some((path, compiler)) = self.compilers.get_key_value(path) else {
             return;
         };
-        for written in compiler.extends.iter().filter(|_| depth < EXTENDED) {
+        // One that leads to itself, or very many.
+        if way.contains(path) || order.len() >= MOST_EXTENDED {
+            return;
+        }
+        way.push(path);
+        let goes_on = way.len() <= EXTENDED;
+        for written in compiler.extends.iter().filter(|_| goes_on) {
             if let Some(from) = self.settings_at(folder_of(path), written) {
-                self.extended(from, depth + 1, order);
+                self.extended(from, way, order);
             }
         }
+        way.pop();
         order.push(path);
     }
 

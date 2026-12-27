@@ -5,7 +5,8 @@
 
 use super::forms::Access;
 use super::source::{
-    code_of, doc_strings, has_word, in_a_name, is_handed_out, late_table, lines_of_tables, lines_with, word_at, Hit,
+    code_of, constants_of, doc_strings, has_word, in_a_name, is_handed_out, late_table, lines_of, lines_of_tables,
+    lines_with, word_at, Hit, Read,
 };
 use super::{candidate, count_of, holds_members, Asking, Row};
 use crate::file_now::FileNow;
@@ -492,10 +493,15 @@ impl Asking<'_> {
             return Ok(None);
         };
         let read = lines_with(&root, &self.code_like(x), &x.name, self.until);
-        if !read.complete {
-            self.stopped = true;
-        }
+        self.tell_what_was_left_out(&read);
         self.not_linked(x, read.hits, shown).map(Some)
+    }
+
+    fn tell_what_was_left_out(&mut self, read: &Read) {
+        self.stopped |= !read.complete;
+        if read.in_long_line {
+            self.note("The name is also in a very long line of a file, which was not looked at.");
+        }
     }
 
     /// The files with code in the language of `x`, or in one that shares its code.
@@ -712,9 +718,7 @@ impl Asking<'_> {
         };
         let files: Vec<String> = self.files.iter().filter(|f| is_code(f)).cloned().collect();
         let read = lines_of_tables(&root, &files, &table.name, self.until);
-        if !read.complete {
-            self.stopped = true;
-        }
+        self.tell_what_was_left_out(&read);
         let (hits, others): (Vec<Hit>, Vec<Hit>) =
             read.hits.into_iter().partition(|h| names_a_table(&h.text, &table.name));
         let late = self.late_rows(others)?;
@@ -840,12 +844,13 @@ impl Asking<'_> {
             }
             inside.sort_by(|a, b| (a.start_line, &a.id).cmp(&(b.start_line, &b.id)));
             let comment = argus_index::comment_token(path);
-            let lines: Vec<&str> = text.lines().collect();
+            let lines = lines_of(text);
             let docs = if path.ends_with(".py") {
                 doc_strings(&lines)
             } else {
                 Vec::new()
             };
+            let constants = constants_of(&lines);
             for (i, line) in lines.iter().enumerate() {
                 let at = i as i64 + 1;
                 if docs.get(i) == Some(&true) {
@@ -855,7 +860,7 @@ impl Asking<'_> {
                     continue;
                 };
                 let line = code_of(line, comment);
-                if let Some(how) = late_table(line, &lines) {
+                if let Some(how) = late_table(line, &constants) {
                     let row = Row {
                         text: format!("{}: {}", display_name(n), cut(line.trim(), "")),
                         name: candidate(n).name,

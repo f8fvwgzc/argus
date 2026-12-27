@@ -138,7 +138,9 @@ pub(super) fn read(root: Node, module: &str, ctx: &mut Ctx) {
         return;
     }
     // A list stands above the one that it is a part of.
+    let mut seen = HashSet::new();
     let others = std::mem::take(&mut reader.names).into_iter().rev();
+    let others: Vec<String> = others.filter(|name| seen.insert(name.clone())).collect();
     for name in std::iter::once(URL_PATTERNS.to_string()).chain(others) {
         if !reader.used.contains(&name) && (name == URL_PATTERNS || reader.holds_routes(&name)) {
             reader.on.clone_from(&name);

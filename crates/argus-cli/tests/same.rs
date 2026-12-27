@@ -101,7 +101,7 @@ fn the_repeated_code_of_the_changed_files_is_listed() {
     let f = folder();
     let none = refused(&f.argus(NOBODY, &["same"]));
     assert!(
-        none.contains("has no code graph of its own, and no Argus daemon answers at http://127.0.0.1:9. Open the Argus app or run `argus serve`, or run `argus index` in the folder."),
+        none.contains("has no code graph of its own, and no Argus daemon answers at http://127.0.0.1:9. Open the Argus app or run `argus daemon start --port 9`. Or run `argus index` in the folder."),
         "{none}"
     );
     text(&f.argus(NOBODY, &["index"]));

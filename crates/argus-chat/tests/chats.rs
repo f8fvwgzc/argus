@@ -1032,6 +1032,17 @@ fn a_codex_that_does_not_start_is_not_started_in_a_loop() {
 }
 
 #[test]
+fn nobody_waits_for_ever_for_a_codex_that_takes_long_to_start() {
+    let test = Test::new();
+    test.write("slow", "60");
+    let began = std::time::Instant::now();
+    let why = test.refused("chat", json!({ "folder": test.dir, "text": "hello" }));
+    assert_eq!(why, "Codex is still starting. Try again in a moment.");
+    assert!(began.elapsed() < Duration::from_secs(40), "{:?}", began.elapsed());
+    assert_eq!(test.starts(), 1);
+}
+
+#[test]
 fn a_variable_that_was_missing_can_be_set() {
     let test = Test::new();
     let id = test.start("needs a key");

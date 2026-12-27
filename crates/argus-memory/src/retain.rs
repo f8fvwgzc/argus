@@ -8,7 +8,7 @@ use anyhow::{bail, Result};
 use argus_core::{file_id, kind, memory_kind, service_id, stable_id, MemoryRec, NodeLabel};
 use argus_retrieve::name_candidates;
 use argus_store::GraphStore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Longest fact stored. A fact is one statement, not a document.
@@ -16,7 +16,8 @@ pub const MAX_FACT_CHARS: usize = 2000;
 /// A name in a fact that matches more symbols than this links to none of them.
 const MAX_LINKS_PER_NAME: usize = 3;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RetainInput {
     pub text: String,
     /// One of `argus_core::memory_kind`; "" means `world`.
@@ -116,6 +117,13 @@ pub(crate) fn close(store: &dyn GraphStore, old: Vec<MemoryRec>, valid_at: i64, 
     Ok(closed)
 }
 
+/// Since when a fact holds that is told now: later than those it replaces, also when one of them is
+/// of this second. By that date the other checkouts know which one is newer ([`crate::learn`]).
+fn since(replaced: &[MemoryRec], now: i64) -> i64 {
+    let after_them = replaced.iter().map(|old| old.valid_at.saturating_add(1)).max();
+    after_them.map_or(now, |after| after.max(now))
+}
+
 /// Store a fact. `now` is unix seconds.
 pub fn retain(store: &dyn GraphStore, input: &RetainInput, now: i64) -> Result<Retained> {
     let text = input.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -136,7 +144,6 @@ pub fn retain(store: &dyn GraphStore, input: &RetainInput, now: i64) -> Result<R
     let key = input.key.trim().to_lowercase();
     let tags = clean_tags(&input.tags);
     let links = entity_links(store, &text)?;
-    let valid_at = input.valid_at.unwrap_or(now);
 
     // The same fact again: raise its proof count and keep the older record.
     let same_key = with_key(store, &key)?;
@@ -167,12 +174,14 @@ pub fn retain(store: &dyn GraphStore, input: &RetainInput, now: i64) -> Result<R
     }
 
     // A different fact about the same thing: close the old ones, never delete.
+    let valid_at = input.valid_at.unwrap_or_else(|| since(&same_key, now));
     let replaced = close(store, same_key, valid_at, now)?;
 
     // The id is built from the exact text, not the normalized one: the dedup
     // guard keeps facts apart that only differ in case (`TLS` and `tls`), and the
-    // same id would make the second one overwrite the first.
-    let id = stable_id(&["memory", fact_kind, &text, &now.to_string()]);
+    // same id would make the second one overwrite the first. So would it for a
+    // fact that was replaced and is told again, but for the date.
+    let id = stable_id(&["memory", fact_kind, &text, &valid_at.to_string()]);
     let rec = MemoryRec {
         id: id.clone(),
         kind: fact_kind.to_string(),

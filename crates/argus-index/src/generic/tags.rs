@@ -115,7 +115,7 @@ impl TagsQuery {
     pub fn parse(&self, src: &[u8]) -> Result<Tree> {
         let mut parser = Parser::new();
         parser.set_language(&self.language)?;
-        parser.parse(src, None).context("the file was not parsed")
+        crate::within::parse(&mut parser, src).context("the file was not parsed")
     }
 
     fn tags_in_pieces(&self, tree: &Tree, src: &[u8], levels: u32) -> Vec<Tag<'_>> {

@@ -237,6 +237,865 @@ fn a_test_behind_the_last_step_is_told() {
     );
 }
 
+const LOANS: &str = "def send(channel, book):
+    channel.basic_publish(exchange=\"\", routing_key=\"book.returned\", body=book)
+
+
+def take_back(channel, book):
+    send(channel, book)
+";
+
+const MAILER: &str = "export async function sendMail(to) {
+  await relay.sendMail({ to });
+}
+
+export async function handleReturned(message) {
+  await sendMail(message.content);
+}
+
+export async function start(channel) {
+  await channel.consume(\"book.returned\", handleReturned);
+}
+";
+
+/// A test that sends a message does not run what takes it, nor the other way round.
+#[test]
+fn a_test_behind_a_message_is_not_said_to_cover_what_is_there() {
+    let sends = "from loans.desk import take_back\n\n\ndef test_take_back():\n    take_back(None, 1)\n";
+    let takes =
+        "def test_a_message_comes(channel):\n    channel.basic_consume(queue=\"book.returned\", auto_ack=True)\n";
+    let files = [
+        ("loans/desk.py", LOANS),
+        ("loans/tests/test_desk.py", sends),
+        ("mailer/src/mail.ts", MAILER),
+    ];
+    let (_dir, store) = indexed(&files);
+    let text = pack(&store, "fix `sendMail`");
+    let last = |text: &str| in_short(text).last().unwrap().to_string();
+    assert_eq!(
+        last(&text),
+        "- No test is known to run `sendMail`. 1 test in 1 file is linked to it through a message, in 5 steps.",
+        "{text}"
+    );
+    assert!(
+        text.contains("\n## Tests to run\nloans/tests/test_desk.py: test_take_back 4-5\n"),
+        "{text}"
+    );
+
+    let (_dir, store) = indexed(&[&files[..1], &[("tests/test_all.py", takes)]].concat());
+    let text = pack(&store, "fix `send`");
+    assert_eq!(
+        last(&text),
+        "- No test is known to run `send`. 1 test in 1 file is linked to it through a message, in 2 steps.",
+        "{text}"
+    );
+
+    // A longer way by calls is a way without a message.
+    let night = "import { sendMail } from \"./mail\";
+
+export function closeDesk(channel) {
+  channel.sendToQueue(\"book.returned\", \"1\");
+  countBooks();
+}
+function countBooks() {
+  writeReport();
+}
+function writeReport() {
+  mailReport();
+}
+function mailReport() {
+  sendMail(\"desk@example.com\");
+}
+";
+    let closes =
+        "import { closeDesk } from \"./night\";\n\ntest(\"closes the desk\", () => {\n  closeDesk(channel);\n});\n";
+    let more = [("mailer/src/night.ts", night), ("mailer/src/night.test.ts", closes)];
+    let (_dir, store) = indexed(&[&files[..], &more[..]].concat());
+    let text = pack(&store, "fix `sendMail`");
+    assert_eq!(
+        last(&text),
+        "- Covered by 1 test(s) in 1 file, in 5 steps. 1 more is linked to it through a message.",
+        "{text}"
+    );
+    assert!(
+        text.contains("\n## Tests to run\nmailer/src/night.test.ts: closes_the_desk 3-5\n"),
+        "{text}"
+    );
+}
+
+/// What a pack says of the tests: its last sentence under `In short`.
+fn of_tests(store: &Store, task: &str) -> String {
+    in_short(&pack(store, task)).last().unwrap().to_string()
+}
+
+/// The lines of a pack under `Tests to run`.
+fn to_run(text: &str) -> Vec<&str> {
+    let after = text.split("\n## Tests to run\n").nth(1).unwrap_or("");
+    after.lines().take_while(|line| !line.is_empty()).collect()
+}
+
+/// Functions that call one another in this order. The last one is not made here.
+fn in_a_row(names: &[&str]) -> String {
+    let one = |two: &[&str]| format!("export function {}(channel) {{\n  {}(channel);\n}}\n", two[0], two[1]);
+    names.windows(2).map(one).collect()
+}
+
+const TAKES: &str =
+    "def test_a_message_comes(channel):\n    channel.basic_consume(queue=\"book.returned\", auto_ack=True)\n";
+
+/// Whoever sends the message does not call the test that takes it.
+#[test]
+fn a_test_that_takes_a_message_and_then_runs_the_code_covers_it() {
+    let code = "export function escapeText(text) {\n  return text.trim();\n}\n".to_string()
+        + &in_a_row(&["writeMail", "writeBody", "writeLine", "escapeText"]);
+    let tests = "import { writeMail } from \"./mail\";
+
+test(\"puts a book into the queue\", async () => {
+  await channel.sendToQueue(\"book.returned\", \"1\");
+});
+
+test(\"writes of the book in the queue\", async () => {
+  await channel.consume(\"book.returned\", async (message) => {
+    writeMail(message.content);
+  });
+});
+";
+    let (_dir, store) = indexed(&[("mailer/src/mail.ts", &code), ("mailer/src/mail.test.ts", tests)]);
+    assert_eq!(
+        of_tests(&store, "fix `escapeText`"),
+        "- Covered by 1 test(s) in 1 file, in 4 steps. 1 more is linked to it through a message."
+    );
+    let told = impact_of(&store, "escapeText");
+    assert!(told[0].ends_with("; 1 test(s), the nearest in 4 steps."), "{told:#?}");
+    assert_eq!(
+        told[1],
+        "1 test(s) linked through a message: puts_a_book_into_the_queue mailer/src/mail.test.ts:3"
+    );
+}
+
+/// Behind the last step of an impact it is said as in front of it.
+#[test]
+fn an_impact_counts_a_test_behind_a_message_apart_however_far_it_is() {
+    let calls = in_a_row(&["sendMail", "writeMail", "writeBody", "writeLine", "escapeText"]);
+    let handles = "export async function handleReturned(channel) {
+  await sendMail(channel);
+}
+
+export async function start(channel) {
+  await channel.consume(\"book.returned\", handleReturned);
+}
+";
+    let sends = "def test_a_book_is_sent(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"book.returned\", body=\"1\")
+";
+    let code = calls + handles;
+    let (_dir, store) = indexed(&[("mailer/src/mail.ts", &code), ("tests/test_desk.py", sends)]);
+    let linked = "1 test(s) linked through a message: test_a_book_is_sent tests/test_desk.py:1";
+    let near = impact_of(&store, "writeMail");
+    assert_eq!(
+        near[..2],
+        ["3 symbol(s) affected in 1 file(s), 1 service(s); 0 test(s).", linked]
+    );
+    let far = impact_of(&store, "writeLine");
+    assert_eq!(
+        far[..3],
+        [
+            "at least 3 symbol(s) affected in 1 file(s), 1 service(s); 0 test(s).",
+            linked,
+            "More lies behind the last step.",
+        ]
+    );
+    assert_eq!(
+        of_tests(&store, "fix `writeLine`"),
+        "- No test is known to run `writeLine`. 1 test in 1 file is linked to it through a message, in 6 steps."
+    );
+}
+
+/// What stands behind [`LOANS`]: `end_of_day` calls `close_desk`, and that `take_back`.
+const DAY: &str = "
+
+def close_desk(channel, book):
+    take_back(channel, book)
+
+
+def end_of_day(channel, book):
+    close_desk(channel, book)
+";
+
+/// The way over the message is the shorter one, and the walk to the users keeps that.
+#[test]
+fn a_test_that_runs_the_code_and_then_reads_its_message_covers_it() {
+    let tests = "from loans.desk import close_desk, end_of_day, send
+
+
+def test_send(channel):
+    send(channel, 1)
+
+
+def test_every_book_is_sent(channel):
+    close_desk(channel, 1)
+    channel.basic_consume(queue=\"book.returned\", auto_ack=True)
+";
+    let far = "
+
+def test_the_day_ends(channel):
+    end_of_day(channel, 1)
+";
+    let files = |tests: &str| indexed(&[("loans/desk.py", &[LOANS, DAY].concat()), ("tests/test_desk.py", tests)]);
+    // Next to near ones no test further away is told, whether a message is on the way or not.
+    for tests in [tests, &[tests, far].concat()] {
+        let (_dir, store) = files(tests);
+        let text = pack(&store, "fix `send`");
+        assert_eq!(
+            in_short(&text).last().unwrap(),
+            &"- Covered by at least 2 test(s) in 1 file."
+        );
+        assert_eq!(
+            to_run(&text),
+            ["tests/test_desk.py: test_send 4-5, test_every_book_is_sent 8-10"]
+        );
+    }
+}
+
+#[test]
+fn a_test_further_away_takes_nothing_from_what_is_known_of_another() {
+    let sends = "export function closeDesk(channel) {
+  channel.sendToQueue(\"book.returned\", \"1\");
+  countBooks(channel);
+}
+";
+    let calls = in_a_row(&["countBooks", "writeReport", "printReport", "mailReport", "sendMail"]);
+    let month = in_a_row(&["endOfMonth", "endOfWeek", "endOfDay", "closeDesk"]);
+    let code = [MAILER, sends, &calls, &month].concat();
+    let test_of = |name: &str| {
+        format!("import {{ {name} }} from \"./mail\";\n\ntest(\"runs {name}\", () => {{\n  {name}(channel);\n}});\n")
+    };
+    let (night, month) = (test_of("closeDesk"), test_of("endOfMonth"));
+    let files = [
+        ("mailer/src/mail.ts", code.as_str()),
+        ("mailer/src/night.test.ts", &night),
+        ("mailer/src/month.test.ts", &month),
+    ];
+    let (_dir, store) = indexed(&files[..2]);
+    assert_eq!(
+        of_tests(&store, "fix `sendMail`"),
+        "- Covered by 1 test(s) in 1 file, in 6 steps."
+    );
+    // By calls the other one needs 9 steps, which is more than is looked at.
+    let (_dir, store) = indexed(&files);
+    assert_eq!(
+        of_tests(&store, "fix `sendMail`"),
+        "- Covered by at least 1 test(s) in 1 file, in 6 steps. 1 more is linked to it through a message."
+    );
+    let told = impact_of(&store, "sendMail");
+    assert!(
+        told[0].ends_with("; at least 1 test(s), the nearest in 6 steps."),
+        "{told:#?}"
+    );
+    // The way of each is its own, also where both lead over `closeDesk`.
+    let ids = [resolve_targets(&store, "sendMail").unwrap()[0].id.clone()];
+    let found = impact(&store, &ids, &WalkOptions::default()).unwrap();
+    let way_to = |test: &Reached| {
+        let way = render_impact_chain(&found, &test.node.name, 3000).unwrap();
+        let links = way.lines().skip(1).map(|l| l.split(" at ").next().unwrap().to_string());
+        links.collect::<Vec<String>>()
+    };
+    assert_eq!(
+        way_to(&found.tests[0]),
+        [
+            "mailReport calls sendMail",
+            "printReport calls mailReport",
+            "writeReport calls printReport",
+            "countBooks calls writeReport",
+            "closeDesk calls countBooks",
+            "runs_closeDesk calls closeDesk",
+        ]
+    );
+    assert_eq!(
+        way_to(&found.tests_by_message[0])[..3],
+        [
+            "handleReturned calls sendMail",
+            "handleReturned consumes queue book.returned",
+            "closeDesk publishes to queue book.returned",
+        ]
+    );
+}
+
+#[test]
+fn a_test_behind_a_message_is_listed_next_to_one_that_runs_the_code() {
+    let code = [LOANS, DAY].concat();
+    let runs = "from loans.desk import end_of_day\n\n\ndef test_end_of_day(channel):\n    end_of_day(channel, 1)\n";
+    let files = [
+        ("loans/desk.py", code.as_str()),
+        ("tests/test_message.py", TAKES),
+        ("tests/test_desk.py", runs),
+    ];
+    let (_dir, store) = indexed(&files);
+    let text = pack(&store, "fix `send`");
+    assert_eq!(
+        in_short(&text).last().unwrap(),
+        &"- Covered by 1 test(s) in 1 file, in 4 steps. At least 1 more is linked to it through a message."
+    );
+    assert_eq!(
+        to_run(&text),
+        [
+            "tests/test_desk.py: test_end_of_day 4-5",
+            "tests/test_message.py: test_a_message_comes 1-2"
+        ]
+    );
+
+    // As data they are two lists, and the second one is only there when it says something.
+    let as_data = |store: &Store| {
+        let pack = evidence_pack(store, "fix `send`", &PackOptions::default()).unwrap();
+        let pack = serde_json::to_value(pack).unwrap();
+        (pack["tests"].clone(), pack.get("tests_by_message").cloned())
+    };
+    let by_message = serde_json::json!(["tests.test_message.test_a_message_comes"]);
+    let (_dir, store) = indexed(&files[..2]);
+    assert_eq!(as_data(&store), (serde_json::json!([]), Some(by_message)));
+    let (_dir, store) = indexed(&files[..1]);
+    assert_eq!(as_data(&store), (serde_json::json!([]), None));
+}
+
+const PAY: &str = "export async function pay(message) {
+  await channel.sendToQueue(\"order.paid\", message.content);
+}
+
+export async function start(channel) {
+  await channel.consume(\"order.created\", pay);
+}
+";
+
+/// Who takes a message is only looked for as far as users are followed.
+#[test]
+fn a_number_of_tests_behind_a_message_is_not_said_to_be_all() {
+    let mails = "import { handleReturned } from \"./mail\";
+
+test(\"mails that a book is back\", async () => {
+  await handleReturned({ content: \"1\" });
+});
+";
+    let sends = "from loans.desk import send\n\n\ndef test_send(channel):\n    send(channel, 1)\n";
+    let files = [
+        ("loans/desk.py", LOANS),
+        ("mailer/src/mail.ts", MAILER),
+        ("mailer/src/mail.test.ts", mails),
+        ("tests/test_message.py", TAKES),
+        ("tests/test_desk.py", sends),
+    ];
+    let (_dir, store) = indexed(&files[..4]);
+    assert_eq!(
+        of_tests(&store, "fix `send`"),
+        "- No test is known to run `send`. At least 1 test in 1 file is linked to it through a message, in 2 steps."
+    );
+    let (_dir, store) = indexed(&files);
+    assert_eq!(
+        of_tests(&store, "fix `send`"),
+        "- Covered by at least 1 test(s) in 1 file. At least 1 more is linked to it through a message."
+    );
+
+    // The test that is known sends to it. The other one is behind the message that it sends itself.
+    let books = "export async function bookPaid(message) {
+  await ledger.write(message);
+}
+
+export async function start(channel) {
+  await channel.consume(\"order.paid\", bookPaid);
+}
+";
+    let tests = "import { bookPaid } from \"./book\";
+
+test(\"an order is sent off\", async () => {
+  await channel.sendToQueue(\"order.created\", \"1\");
+});
+
+test(\"a paid order is booked\", async () => {
+  await bookPaid(\"1\");
+});
+";
+    let (_dir, store) = indexed(&[
+        ("bill/src/pay.ts", PAY),
+        ("bill/src/book.ts", books),
+        ("bill/src/book.test.ts", tests),
+    ]);
+    assert_eq!(
+        of_tests(&store, "fix `pay`"),
+        "- No test is known to run `pay`. At least 1 test in 1 file is linked to it through a message, in 2 steps."
+    );
+}
+
+#[test]
+fn that_no_test_runs_it_is_not_said_of_a_test() {
+    let sends = "def test_a_book_is_sent(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"book.returned\", body=\"1\")
+";
+    let (_dir, store) = indexed(&[("tests/test_desk.py", sends), ("tests/test_message.py", TAKES)]);
+    assert_eq!(
+        of_tests(&store, "fix the flaky test `test_a_book_is_sent`"),
+        "- 1 test in 1 file is linked to `test_a_book_is_sent` through a message, in 2 steps."
+    );
+}
+
+/// An impact counts the tests that a change reaches. This one is no such test, but it is not kept back.
+#[test]
+fn an_impact_names_a_test_that_only_sends_what_the_code_takes() {
+    let sends = "def test_a_book_is_sent(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"book.returned\", body=\"1\")
+";
+    let files = [("mailer/src/mail.ts", MAILER), ("tests/test_desk.py", sends)];
+    let told = |files: &[(&str, &str)]| {
+        let (_dir, store) = indexed(files);
+        impact_of(&store, "handleReturned")
+    };
+    let mut all = told(&files[..1]);
+    assert_eq!(all[0], "1 symbol(s) affected in 1 file(s), 1 service(s); 0 test(s).");
+    let linked = "1 test(s) linked through a message: test_a_book_is_sent tests/test_desk.py:1";
+    all.insert(1, linked.to_string());
+    assert_eq!(told(&files), all);
+}
+
+const WAITS: &str = "async function nextPaid(channel) {
+  await channel.consume(\"order.paid\", print);
+}
+
+async function waitForPaid(channel) {
+  await nextPaid(channel);
+}
+";
+
+/// Who sends to it and who reads what it sends are found in two ways, and the first one found is
+/// not always the nearest.
+#[test]
+fn the_nearest_test_behind_a_message_is_told_first() {
+    let two = "
+test(\"a paid order is told\", async () => {
+  await waitForPaid(channel);
+});
+
+test(\"an order is sent off\", async () => {
+  await channel.sendToQueue(\"order.created\", \"1\");
+});
+";
+    let (_dir, store) = indexed(&[
+        ("bill/src/pay.ts", PAY),
+        ("bill/src/pay.test.ts", &[WAITS, two].concat()),
+    ]);
+    let text = pack(&store, "fix `pay`");
+    assert_eq!(
+        in_short(&text).last().unwrap(),
+        &"- No test is known to run `pay`. 2 tests in 1 file are linked to it through a message, the nearest in 2 \
+          steps."
+    );
+    assert_eq!(
+        to_run(&text),
+        ["bill/src/pay.test.ts: an_order_is_sent_off 13-15, a_paid_order_is_told 9-11"]
+    );
+
+    // One test that does both is told once, by its shorter way.
+    let one = "
+test(\"an order that is sent off is paid\", async () => {
+  await channel.sendToQueue(\"order.created\", \"1\");
+  await waitForPaid(channel);
+});
+";
+    let (_dir, store) = indexed(&[
+        ("bill/src/pay.ts", PAY),
+        ("bill/src/pay.test.ts", &[WAITS, one].concat()),
+    ]);
+    assert_eq!(
+        of_tests(&store, "fix `pay`"),
+        "- No test is known to run `pay`. 1 test in 1 file is linked to it through a message, in 2 steps."
+    );
+}
+
+#[test]
+fn a_guess_on_the_way_over_a_message_is_told() {
+    let api = "from fastapi import FastAPI
+
+app = FastAPI()
+
+
+@app.post(\"/mails\")
+def add_mail(db):
+    keep_mail(db)
+
+
+def keep_mail(db):
+    db.execute(\"INSERT INTO sent VALUES (1)\")
+";
+    let worker = "export async function take(message) {
+  await fetch(\"http://shop/mails\", { method: \"POST\" });
+}
+
+export async function start(channel) {
+  await channel.consume(\"order.created\", take);
+}
+";
+    let sends = "def test_an_order(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"order.created\", body=\"{}\")
+";
+    let asks = "from fastapi.testclient import TestClient
+from shop.api import app
+
+
+def test_add_mail():
+    TestClient(app).post(\"/mails\")
+";
+    let files = [
+        ("shop/api.py", api),
+        ("worker/src/take.ts", worker),
+        ("tests/test_order.py", sends),
+        ("tests/test_mail.py", asks),
+    ];
+    let (_dir, store) = indexed(&files[..3]);
+    assert_eq!(
+        of_tests(&store, "fix `keep_mail`"),
+        "- No test is known to run `keep_mail`. 1 test in 1 file is linked to it through a message, in 5 steps, \
+         matched by path only."
+    );
+    assert_eq!(
+        impact_of(&store, "keep_mail")[1],
+        "1 test(s) linked through a message, matched by path only: test_an_order tests/test_order.py:1"
+    );
+    let (_dir, store) = indexed(&files);
+    assert_eq!(
+        of_tests(&store, "fix `keep_mail`"),
+        "- Covered by 1 test(s) in 1 file, in 3 steps, matched by path only. 1 more is linked to it through a message, \
+         matched by path only."
+    );
+}
+
+/// A call whose target is not known is no message.
+#[test]
+fn that_a_call_may_run_it_is_told_next_to_a_test_behind_a_message() {
+    let worker = "export class MailWorker {
+  async handleOrder(message, db) {
+    await db.query(\"INSERT INTO mails VALUES (1)\");
+  }
+}
+
+export class PrintWorker {
+  async handleOrder(message, db) {
+    await db.query(\"INSERT INTO prints VALUES (1)\");
+  }
+}
+
+export async function start(channel, db) {
+  const mails = new MailWorker();
+  await channel.consume(\"order.created\", async (message) => { await mails.handleOrder(message, db); });
+}
+";
+    let calls = "import { makeWorker } from \"./setup\";
+
+test(\"an order gives a mail\", async () => {
+  const worker = makeWorker(\"mail\");
+  await worker.handleOrder({ content: \"1\" }, db);
+});
+";
+    let sends = "def test_an_order(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"order.created\", body=\"{}\")
+";
+    let (_dir, store) = indexed(&[
+        ("worker/src/take.ts", worker),
+        ("worker/src/take.test.ts", calls),
+        ("tests/test_order.py", sends),
+    ]);
+    assert_eq!(
+        of_tests(&store, "fix `MailWorker.handleOrder`"),
+        "- No test is known to run `MailWorker.handleOrder`, but not all that may lead there is known. 1 test in 1 \
+         file is linked to it through a message, in 3 steps."
+    );
+
+    // The test that sends the message can be the one that calls it.
+    let line = "  await worker.handleOrder(";
+    let sends = format!("  await channel.sendToQueue(\"order.created\", \"1\");\n{line}");
+    let (_dir, store) = indexed(&[
+        ("worker/src/take.ts", worker),
+        ("worker/src/take.test.ts", &calls.replace(line, &sends)),
+    ]);
+    assert_eq!(
+        impact_of(&store, "MailWorker.handleOrder")[1..3],
+        [
+            "1 test(s) linked through a message: an_order_gives_a_mail worker/src/take.test.ts:3",
+            "1 more call(s) name `handleOrder` and their target is not known: worker/src/take.test.ts:6",
+        ]
+    );
+}
+
+#[test]
+fn what_sends_a_message_for_a_test_is_no_test() {
+    let tests = "async function putOrder(channel) {
+  await channel.sendToQueue(\"order.created\", \"1\");
+}
+
+async function putPayment(channel) {
+  await channel.sendToQueue(\"order.paid\", \"1\");
+}
+
+test(\"both are taken\", async () => {
+  await putOrder(channel);
+  await putPayment(channel);
+});
+";
+    let worker = "export async function take(message) {
+  await ledger.write(message);
+}
+
+export async function start(channel) {
+  await channel.consume(\"order.created\", take);
+  await channel.consume(\"order.paid\", take);
+}
+";
+    let (_dir, store) = indexed(&[("worker/src/take.ts", worker), ("worker/src/take.test.ts", tests)]);
+    assert_eq!(
+        of_tests(&store, "fix `take`"),
+        "- No test is known to run `take`. 1 test in 1 file is linked to it through a message, in 3 steps."
+    );
+}
+
+#[test]
+fn what_takes_a_message_for_a_test_is_no_test() {
+    let code = in_a_row(&["reserve", "keepOrder", "writeOrder", "writeLine", "escapeText"]);
+    let tests = "import { reserve } from \"./stock\";
+
+async function onOrder(message) {
+  await reserve(message.content);
+}
+
+test(\"reserves an order\", async () => {
+  await channel.consume(\"order.created\", onOrder);
+  await channel.sendToQueue(\"order.created\", \"1\");
+});
+";
+    let (_dir, store) = indexed(&[("stock/src/stock.ts", &code), ("stock/src/stock.test.ts", tests)]);
+    assert_eq!(
+        of_tests(&store, "fix `writeLine`"),
+        "- No test is known to run `writeLine`. 1 test in 1 file is linked to it through a message, in 6 steps."
+    );
+    assert_eq!(
+        impact_of(&store, "writeLine")[..2],
+        [
+            "3 symbol(s) affected in 1 file(s), 1 service(s); 0 test(s).",
+            "1 test(s) linked through a message: reserves_an_order stock/src/stock.test.ts:7",
+        ]
+    );
+}
+
+/// pytest runs each of them by itself, and a `main` at the end of the file is no test beside them.
+#[test]
+fn a_test_that_another_one_calls_is_told_behind_a_message() {
+    let tests = "def test_a_book_is_sent(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"book.returned\", body=\"1\")
+
+
+def test_no_book_is_sent(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"book.returned\", body=\"\")
+
+
+def test_all(channel):
+    test_a_book_is_sent(channel)
+    test_no_book_is_sent(channel)
+
+
+if __name__ == \"__main__\":
+    test_a_book_is_sent(None)
+    test_all(None)
+";
+    let (_dir, store) = indexed(&[("mailer/src/mail.ts", MAILER), ("tests/test_desk.py", tests)]);
+    let text = pack(&store, "fix `handleReturned`");
+    assert_eq!(
+        in_short(&text).last().unwrap(),
+        &"- No test is known to run `handleReturned`. 3 tests in 1 file are linked to it through a message, the \
+          nearest in 2 steps."
+    );
+    assert_eq!(
+        to_run(&text),
+        ["tests/test_desk.py: test_a_book_is_sent 1-2, test_no_book_is_sent 5-6"]
+    );
+    assert_eq!(
+        impact_of(&store, "handleReturned")[1],
+        "3 test(s) linked through a message: test_a_book_is_sent tests/test_desk.py:1, test_no_book_is_sent \
+         tests/test_desk.py:5, test_all tests/test_desk.py:9"
+    );
+}
+
+/// A fixture serves the tests beside it.
+#[test]
+fn a_fixture_behind_a_message_is_not_counted_as_a_test() {
+    let fixture = "import pytest
+
+
+@pytest.fixture(autouse=True)
+def first_book(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"book.returned\", body=\"1\")
+";
+    let test = "
+
+
+def test_a_book_is_sent(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"book.returned\", body=\"2\")
+";
+    let told = |tests: &str| {
+        let (_dir, store) = indexed(&[("mailer/src/mail.ts", MAILER), ("tests/test_desk.py", tests)]);
+        let linked = impact_of(&store, "handleReturned").swap_remove(1);
+        (of_tests(&store, "fix `handleReturned`"), linked)
+    };
+    assert_eq!(
+        told(fixture),
+        (
+            "- No test is known to run `handleReturned`. 1 fixture in 1 file is linked to it through a message, in 2 \
+             steps."
+                .to_string(),
+            "1 fixture linked through a message: first_book tests/test_desk.py:4".to_string(),
+        )
+    );
+    assert_eq!(
+        told(&[fixture, test].concat()),
+        (
+            "- No test is known to run `handleReturned`. 1 test and 1 fixture in 1 file are linked to it through a \
+             message, the nearest in 2 steps."
+                .to_string(),
+            "1 test(s) and 1 fixture linked through a message: first_book tests/test_desk.py:4, test_a_book_is_sent \
+             tests/test_desk.py:10"
+                .to_string(),
+        )
+    );
+}
+
+/// The code that runs `take` sends a message of its own, some steps away. Who reads that one is not
+/// looked for.
+#[test]
+fn that_more_tests_can_be_behind_a_message_is_said() {
+    let takes = "def take(channel):
+    channel.basic_consume(queue=\"book.returned\", auto_ack=True)
+
+
+def take_twice(channel):
+    take(channel)
+
+
+def end_of_day(channel):
+    take_twice(channel)
+";
+    let sends = "    channel.basic_publish(exchange=\"\", routing_key=\"desk.closed\", body=\"1\")\n";
+    let later = "\n\ndef end_of_week(channel):\n    end_of_day(channel)\n";
+    let tests = "def test_a_book_is_sent(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"book.returned\", body=\"1\")
+
+
+def test_the_desk_closes(channel):
+    channel.basic_consume(queue=\"desk.closed\", auto_ack=True)
+";
+    let told = |code: &[&str]| {
+        let (_dir, store) = indexed(&[("loans/desk.py", &code.concat()), ("tests/test_desk.py", tests)]);
+        let linked = impact_of(&store, "take").swap_remove(1);
+        (of_tests(&store, "fix `take`"), linked)
+    };
+    let is_linked = |more: &str| {
+        (
+            format!(
+                "- No test is known to run `take`. {more}1 test in 1 file is linked to it through a message, in 2 \
+                 steps."
+            ),
+            format!(
+                "{}1 test(s) linked through a message: test_a_book_is_sent tests/test_desk.py:1",
+                more.to_lowercase()
+            ),
+        )
+    };
+    assert_eq!(told(&[takes]), is_linked(""));
+    assert_eq!(told(&[takes, sends]), is_linked("At least "));
+    assert_eq!(
+        told(&[takes, later, sends]),
+        is_linked("At least "),
+        "a step further away"
+    );
+}
+
+/// What `make` gives, when it comes to an end. A way that leads round in a circle has none.
+fn in_time(make: impl FnOnce() -> String + Send + 'static) -> String {
+    let (told, made) = std::sync::mpsc::channel();
+    std::thread::spawn(move || told.send(make()));
+    let limit = std::time::Duration::from_secs(60);
+    made.recv_timeout(limit).expect("it comes to an end")
+}
+
+const TESTS_OF_ONE_TABLE: &str = "def row_of(db):
+    return db.execute(\"SELECT number FROM stock\").fetchone()
+
+
+def number_of(db):
+    return row_of(db)[0]
+
+
+def test_one_book(db):
+    db.execute(\"INSERT INTO stock VALUES (1)\")
+    assert number_of(db) == 1
+
+
+def test_two_books(db):
+    db.execute(\"INSERT INTO stock VALUES (2)\")
+    assert number_of(db) == 2
+";
+
+/// It writes a row, or sends a message, and uses the helper that reads it. Another test that does so can
+/// break with it.
+#[test]
+fn a_test_is_not_one_of_the_tests_that_lead_to_it() {
+    let told = in_time(|| {
+        let (_dir, store) = indexed(&[("tests/test_stock.py", TESTS_OF_ONE_TABLE)]);
+        let ids = [resolve_targets(&store, "test_one_book").unwrap()[0].id.clone()];
+        let found = impact(&store, &ids, &WalkOptions::default()).unwrap();
+        let tests: Vec<&str> = found.tests.iter().map(|r| r.node.name.as_str()).collect();
+        let way = render_impact_chain(&found, "test_two_books", 3000).unwrap();
+        [
+            &of_tests(&store, "fix `test_one_book`"),
+            &tests.join(", "),
+            way.as_str(),
+        ]
+        .join("\n")
+    });
+    assert_eq!(
+        told,
+        "- Covered by 1 test(s) in 1 file, matched by name only.\n\
+         test_two_books\n\
+         ## How test_two_books is reached (4 steps)\n\
+         test_one_book writes table stock at tests/test_stock.py:10 [inferred 0.50]\n\
+         row_of reads table stock at tests/test_stock.py:2 [inferred 0.50]\n\
+         number_of calls row_of at tests/test_stock.py:6\n\
+         test_two_books calls number_of at tests/test_stock.py:16\n"
+    );
+    // The helper is one also where nobody else uses it.
+    let alone = TESTS_OF_ONE_TABLE.split("\n\n\ndef test_two_books").next().unwrap();
+    let (_dir, store) = indexed(&[("tests/test_stock.py", alone)]);
+    assert_eq!(
+        impact_of(&store, "test_one_book")[0],
+        "0 symbol(s) affected in 0 file(s), 0 service(s); 0 test(s)."
+    );
+
+    let takes = "from threading import Thread
+
+
+def fake_worker(channel):
+    channel.basic_consume(queue=\"order.fake\", auto_ack=True)
+";
+    let test = |name: &str| {
+        format!(
+            "\n\ndef {name}(channel):\n    Thread(target=fake_worker, args=(channel,)).start()\n    \
+             channel.basic_publish(exchange=\"\", routing_key=\"order.fake\", body=\"1\")\n"
+        )
+    };
+    let tests = [takes, &test("test_an_order"), &test("test_two_orders")].concat();
+    let told = in_time(move || {
+        let (_dir, store) = indexed(&[("tests/test_stock.py", &tests)]);
+        of_tests(&store, "fix `test_an_order`")
+    });
+    assert_eq!(
+        told,
+        "- 1 test in 1 file is linked to `test_an_order` through a message, in 3 steps."
+    );
+}
+
 #[test]
 fn a_test_behind_a_function_with_very_many_users_is_told() {
     let jobs: String = (0..60)

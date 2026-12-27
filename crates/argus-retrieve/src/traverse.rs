@@ -5,15 +5,18 @@ mod to_run;
 
 use crate::components;
 use crate::far_tests::far_tests;
-use crate::may_run::{calls_of_bases, calls_of_constructors, forks, may_run, same_methods, step, Fork, ThroughBases};
+use crate::may_run::{
+    calls_of_bases, calls_of_constructors, forks, may_run, same_methods, step, tell_bases, Fork, ThroughBases,
+};
 use crate::members::is_type;
 use crate::names::{display_name, family};
 use crate::ontology::Tables;
+use crate::pack::guessed;
 use crate::resources::{each_once, others_of_the_name};
 use crate::roles::Roles;
 use crate::schema::bare_graph_name;
 use crate::second_names;
-use crate::whole_type::{one_of_each, other_places};
+use crate::whole_type::{one_of_each, other_places, other_places_of_each};
 use anyhow::Result;
 use argus_core::{file_id, kind, method, unresolved_id, Direction, EdgeRec, EdgeType, NodeLabel, NodeRec};
 use argus_store::GraphStore;
@@ -21,6 +24,8 @@ use serde::Serialize;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+pub(crate) use to_run::{fixtures_among, tests_by_name, used_by_tests};
 
 /// Edge types where the `from` node depends on the `to` node, among the edges
 /// that connect symbols and the things they touch. File- and service-level
@@ -127,14 +132,21 @@ impl Walk {
 /// [`Walk::chain`] over any part of a walk that holds the nodes in between.
 pub(crate) fn chain_of<'a>(reached: impl IntoIterator<Item = &'a Reached>, id: &str) -> Vec<EdgeRec> {
     let by_id: HashMap<&str, &Reached> = reached.into_iter().map(|r| (r.node.id.as_str(), r)).collect();
-    let mut chain = Vec::new();
-    let mut at = id;
-    while let Some(r) = by_id.get(at) {
-        chain.push(r.via.clone());
-        at = &r.parent;
+    let way = by_id.get(id).map_or(Vec::new(), |r| way_from(r, &by_id));
+    way.into_iter().rev().cloned().collect()
+}
+
+/// The links from what was reached back to a start. Each node is passed once: where a start was
+/// reached itself, the way would go round for ever.
+pub(crate) fn way_from<'a>(r: &'a Reached, by_id: &HashMap<&str, &'a Reached>) -> Vec<&'a EdgeRec> {
+    let mut way = Vec::new();
+    let mut passed: HashSet<&str> = HashSet::new();
+    let mut at = Some(r);
+    while let Some(r) = at.filter(|r| passed.insert(&r.node.id)) {
+        way.push(&r.via);
+        at = by_id.get(r.parent.as_str()).copied();
     }
-    chain.reverse();
-    chain
+    way
 }
 
 fn strength(m: &str) -> u8 {
@@ -516,6 +528,9 @@ pub struct Beyond {
     pub last_step: bool,
     /// What very many use and was not followed for that, where more lies behind it.
     pub hubs: Vec<NodeRec>,
+    /// More tests than are listed can be linked to the start through a message.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tests_by_message: bool,
 }
 
 /// Looks one step behind the ends of a walk to who uses `start`: whether what it found is all.
@@ -607,28 +622,57 @@ pub(crate) fn holds_members(n: &NodeRec) -> bool {
 /// file. Who calls a method of a class uses the class, though no edge leads to the class
 /// itself.
 pub(crate) fn with_members(store: &dyn GraphStore, nodes: &[NodeRec]) -> Result<Vec<NodeRec>> {
-    let mut parts = nodes.to_vec();
     let elsewhere = other_places(store, nodes)?;
+    let written = written_beside(store, nodes.iter().chain(&elsewhere))?;
+    members_among(store, nodes, elsewhere, &written)
+}
+
+/// [`with_members`] for each of `nodes` by itself. The graph is read once for all of them:
+/// thousands of files can have a type of one name.
+pub(crate) fn members_of_each(store: &dyn GraphStore, nodes: &[NodeRec]) -> Result<Vec<Vec<NodeRec>>> {
+    let elsewhere = other_places_of_each(store, nodes)?;
+    let written = written_beside(store, nodes.iter().chain(elsewhere.iter().flatten()))?;
+    let each = nodes.iter().zip(elsewhere);
+    each.map(|(node, elsewhere)| members_among(store, std::slice::from_ref(node), elsewhere, &written))
+        .collect()
+}
+
+fn is_module(n: &NodeRec) -> bool {
+    n.label == NodeLabel::Symbol && n.kind == kind::MODULE
+}
+
+/// What is written in the files of those that have something belonging to them.
+fn written_beside<'n>(
+    store: &dyn GraphStore,
+    nodes: impl Iterator<Item = &'n NodeRec>,
+) -> Result<HashMap<String, Vec<NodeRec>>> {
+    let has_members = |n: &&NodeRec| is_module(n) || n.label == NodeLabel::File || holds_members(n);
+    let paths: BTreeSet<&str> = nodes.filter(has_members).map(|n| n.file_path.as_str()).collect();
+    store.symbols_of_files(&paths.into_iter().collect::<Vec<_>>())
+}
+
+fn members_among(
+    store: &dyn GraphStore,
+    nodes: &[NodeRec],
+    elsewhere: Vec<NodeRec>,
+    written: &HashMap<String, Vec<NodeRec>>,
+) -> Result<Vec<NodeRec>> {
+    let mut parts = nodes.to_vec();
     parts.extend(elsewhere.iter().cloned());
     let mut known: BTreeSet<String> = parts.iter().map(|n| n.id.clone()).collect();
-    let mut written: HashMap<&str, Vec<NodeRec>> = HashMap::new();
     for node in nodes.iter().chain(&elsewhere) {
-        let is_module = node.label == NodeLabel::Symbol && node.kind == kind::MODULE;
-        let is_file = is_module || node.label == NodeLabel::File;
+        let is_file = is_module(node) || node.label == NodeLabel::File;
         if !is_file && !holds_members(node) {
             continue;
         }
         let path = node.file_path.as_str();
-        if is_module {
+        if is_module(node) {
             // Its imports hang at the file.
             let file = store.nodes(&[file_id(path)])?;
             parts.extend(file.into_iter().filter(|n| known.insert(n.id.clone())));
         }
-        if !written.contains_key(path) {
-            written.insert(path, store.symbols_of_file(path)?);
-        }
         let inside = format!("{}.", node.qualified_name);
-        let own = written[path].iter();
+        let own = written.get(path).into_iter().flatten();
         let own = own.filter(|n| is_file || n.qualified_name.starts_with(&inside));
         parts.extend(own.filter(|n| known.insert(n.id.clone())).cloned());
     }
@@ -642,10 +686,11 @@ fn importers(store: &dyn GraphStore, parts: &[NodeRec], reached: &[Reached]) -> 
     let has_file = |n: &&NodeRec| matches!(n.label, NodeLabel::Symbol | NodeLabel::File) && !n.file_path.is_empty();
     let paths: BTreeSet<&str> = parts.iter().filter(has_file).map(|n| n.file_path.as_str()).collect();
     let mut whole: Vec<String> = Vec::new();
+    let written = store.symbols_of_files(&paths.iter().copied().collect::<Vec<_>>())?;
     for path in &paths {
-        let written = store.symbols_of_file(path)?;
+        let mut written = written.get(*path).into_iter().flatten();
         let is_part = |n: &NodeRec| n.kind == kind::MODULE || ids.contains(n.id.as_str());
-        if written.iter().all(is_part) {
+        if written.all(is_part) {
             whole.push(file_id(path));
         }
     }
@@ -696,12 +741,25 @@ pub struct Impact {
     /// Tests that reach the targets. Run these after the change. Where the walk met none
     /// they are the nearest that lead to a target at all.
     pub tests: Vec<Reached>,
+    /// Where the walk met none: those that lead to a target through a message. Whether they run it
+    /// is not known.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tests_by_message: Vec<Reached>,
+    /// The ids of the fixtures among these: they serve the tests beside them.
+    #[serde(skip)]
+    pub(crate) fixtures: HashSet<String>,
+    /// How many of these rest on a guess, and on which.
+    #[serde(skip)]
+    pub(crate) guessed: Option<String>,
     /// Test code that depends on the targets and only serves tests: fixtures, helpers, fakes.
     /// The tests that use it are in `tests`.
     pub test_helpers: Vec<Reached>,
     /// What lies between the targets and tests that are further away than the walk went.
     #[serde(skip)]
     pub(crate) between: Vec<Reached>,
+    /// The links from each of these tests to a target, by the id of the test.
+    #[serde(skip)]
+    pub(crate) ways: HashMap<String, Vec<EdgeRec>>,
     pub endpoints: Vec<Reached>,
     pub tables: Vec<Reached>,
     pub queues: Vec<Reached>,
@@ -735,6 +793,33 @@ pub struct Impact {
     pub truncated: bool,
     /// What depends on the targets and is not listed.
     pub beyond: Beyond,
+}
+
+impl Impact {
+    /// Where the walk met no test: those that lead to the targets over more steps, and apart from
+    /// them those that get there through a message.
+    fn add_far_tests(&mut self, store: &dyn GraphStore, start: &[String]) -> Result<()> {
+        let far = far_tests(store, start)?;
+        let is_by_message = |r: &Reached| far.by_message.contains(&r.node.id);
+        let (by_message, by_calls): (Vec<Reached>, Vec<Reached>) = far.tests.into_iter().partition(is_by_message);
+        if !by_message.is_empty() {
+            // Who takes a message that is sent behind the last step is found by the walk alone.
+            let is_sent = far.is_sent_on || !self.queues.is_empty();
+            self.beyond.tests_by_message = far.is_cut || is_sent && self.beyond.tests;
+            self.fixtures = fixtures_among(store, by_message.iter().map(|r| &r.node))?;
+            let mut marked: Vec<Reached> = by_message.iter().chain(&far.between).cloned().collect();
+            tell_bases(store, marked.iter_mut().map(|r| &mut r.via))?;
+            let marked: Vec<&Reached> = marked.iter().collect();
+            self.guessed = guessed(&marked[..by_message.len()], &marked);
+        }
+        // Where nothing lies behind its last step, the walk met all that leads there by calls.
+        if self.beyond.tests {
+            self.tests = by_calls;
+        }
+        self.beyond.tests = far.is_cut || far.more_by_calls;
+        (self.tests_by_message, self.between, self.ways) = (by_message, far.between, far.ways);
+        Ok(())
+    }
 }
 
 /// How many calls with a target's name are shown with their place.
@@ -815,7 +900,7 @@ pub fn impact(store: &dyn GraphStore, ids: &[String], opts: &WalkOptions) -> Res
         Ok(next)
     };
     let mut found = walk(store, &start, &first, &step_affected, Goal::Users, opts)?;
-    found.follow_tests(store, opts.max_nodes)?;
+    found.follow_tests(store, &start, opts.max_nodes)?;
     let beyond = beyond(store, &start, &found, &step_affected)?;
     let mut same_name = calls_with_the_name(store, &parts)?;
     let same_name_counts = counted_by_name(&same_name);
@@ -858,12 +943,11 @@ pub fn impact(store: &dyn GraphStore, ids: &[String], opts: &WalkOptions) -> Res
     };
     out.importers.iter().for_each(|r| note(&r.node));
     out.unresolved_edges = found.unresolved.len() as i64;
-    for p in &parts {
-        note(p);
-        if p.label == NodeLabel::Symbol {
-            out.unresolved_edges += store.unresolved_out(&p.id)?;
-        }
-    }
+    parts.iter().for_each(&mut note);
+    let symbols = parts.iter().filter(|p| p.label == NodeLabel::Symbol);
+    let symbols: Vec<String> = symbols.map(|p| p.id.clone()).collect();
+    let leaving = store.edges(&symbols, &[], Direction::Out)?.into_iter();
+    out.unresolved_edges += leaving.filter(|e| e.method == method::UNRESOLVED).count() as i64;
     for r in std::mem::take(&mut found.reached) {
         note(&r.node);
         match r.node.label {
@@ -882,10 +966,8 @@ pub fn impact(store: &dyn GraphStore, ids: &[String], opts: &WalkOptions) -> Res
             _ => {}
         }
     }
-    if out.tests.is_empty() && out.beyond.tests {
-        let far = far_tests(store, &start)?;
-        out.beyond.tests = far.is_cut;
-        (out.tests, out.between) = (far.tests, far.between);
+    if out.tests.is_empty() {
+        out.add_far_tests(store, &start)?;
     }
     out.members = parts.split_off(targets.len());
     out.targets = targets;
@@ -1193,5 +1275,39 @@ pub fn resolve_targets(store: &dyn GraphStore, text: &str) -> Result<Vec<NodeRec
     match found.is_empty() {
         true => second_names::called(store, text),
         false => Ok(found),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_way_that_leads_round_has_an_end() {
+        let link = |from: &str, to: &str| Reached {
+            node: NodeRec::bare(from, NodeLabel::Symbol, from, from, kind::FUNCTION),
+            hops: 1,
+            confidence: 1.0,
+            method: method::STATIC.to_string(),
+            via: EdgeRec {
+                from: from.to_string(),
+                to: to.to_string(),
+                edge_type: EdgeType::Calls,
+                confidence: 1.0,
+                method: method::STATIC.to_string(),
+                evidence_file: "a.py".to_string(),
+                start_line: 1,
+                end_line: 1,
+            },
+            parent: to.to_string(),
+        };
+        let (told, made) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let round = [link("a", "b"), link("b", "c"), link("c", "a")];
+            let way = chain_of(&round, "a").into_iter();
+            told.send(way.map(|e| e.from).collect::<Vec<String>>())
+        });
+        let way = made.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(way.expect("the way ends"), ["c", "b", "a"]);
     }
 }

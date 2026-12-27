@@ -2,7 +2,7 @@
 //! known by its slug, which is also the name of the file it is exported to.
 
 use crate::schema::PAGE_FTS;
-use crate::search::prose_words;
+use crate::search::{fallback_words_of_prose, prose_words};
 use crate::values::{col_f, col_i, col_s, int, json_list, parse_json_list, rows, st, Prepared, Row};
 use anyhow::Result;
 use argus_core::PageRec;
@@ -78,7 +78,7 @@ pub(crate) fn search(conn: &Connection, fts: bool, text: &str, limit: usize) -> 
             }
         }
     }
-    search_substring(conn, &words, limit)
+    search_substring(conn, fallback_words_of_prose(&words), limit)
 }
 
 fn search_fts(conn: &Connection, words: &[String], limit: usize) -> Result<Vec<(PageRec, f64)>> {

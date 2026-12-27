@@ -7,6 +7,8 @@ use crate::text::{one_line, PAGE_BYTES};
 use crate::tools::Bench;
 use crate::HostRef;
 use anyhow::Result;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
@@ -59,13 +61,25 @@ new place can use the old one and they are meant to change together.\n";
 /// The candidates of a change as text, or nothing. What fails here never keeps
 /// a review from starting.
 pub(crate) fn candidates(bench: &Bench) -> String {
+    // Without a graph there is nothing to compare the change with.
+    if bench.graph_root.is_none() {
+        return String::new();
+    }
     let Some(files) = changed_files(bench).ok().filter(|f| !f.is_empty()) else {
         return String::new();
     };
     let found = ask(bench, files).unwrap_or_default();
-    listed(there(found, |file| {
-        bench.repo.file_text(&bench.scope.head, file).ok().flatten()
-    }))
+    // Many of them stand in one file.
+    let read: RefCell<HashMap<String, Option<String>>> = RefCell::default();
+    let text_of = |file: &str| {
+        let mut read = read.borrow_mut();
+        let text = read
+            .entry(file.to_string())
+            .or_insert_with(|| bench.repo.file_text(&bench.scope.head, file).ok().flatten());
+        text.clone()
+    };
+    let (found, more) = there(found, text_of);
+    listed(found, more)
 }
 
 fn changed_files(bench: &Bench) -> Result<Vec<ChangedFile>> {
@@ -130,7 +144,13 @@ struct Standing {
 
 /// Only what stands in the version under review too, word for word: the folder of
 /// the graph can be at another one.
-fn there(found: Vec<Nearby>, text_of: impl Fn(&str) -> Option<String>) -> Vec<(Nearby, Vec<Standing>)> {
+/// The closest come first, and no more are looked for than are listed: each file is read
+/// through git. With them comes how many were not looked at.
+fn there(mut found: Vec<Nearby>, text_of: impl Fn(&str) -> Option<String>) -> (Vec<(Nearby, Vec<Standing>)>, usize) {
+    let closest = |new: &Nearby| new.near.iter().map(|old| old.likeness).fold(0.0, f64::max);
+    found.sort_by(|a, b| closest(b).total_cmp(&closest(a)));
+    let all = found.len();
+    let mut looked_at = 0;
     let standing = |old: Existing| {
         let text = text_of(&old.file)?;
         let lines: Vec<&str> = text.lines().collect();
@@ -141,13 +161,18 @@ fn there(found: Vec<Nearby>, text_of: impl Fn(&str) -> Option<String>) -> Vec<(N
         Some(Standing { line: at + 1, old })
     };
     let with_standing = found.into_iter().map(|mut new| {
+        looked_at += 1;
         let near = std::mem::take(&mut new.near);
         (new, near.into_iter().filter_map(&standing).collect::<Vec<_>>())
     });
-    with_standing.filter(|(_, near)| !near.is_empty()).collect()
+    let there = with_standing
+        .filter(|(_, near)| !near.is_empty())
+        .take(MOST_LISTED)
+        .collect();
+    (there, all - looked_at)
 }
 
-fn listed(mut found: Vec<(Nearby, Vec<Standing>)>) -> String {
+fn listed(mut found: Vec<(Nearby, Vec<Standing>)>, more: usize) -> String {
     let closest = |near: &[Standing]| near.iter().map(|s| s.old.likeness).fold(0.0, f64::max);
     found.sort_by(|(a, x), (b, y)| {
         let by_place = || (&a.file, a.line).cmp(&(&b.file, b.line));
@@ -173,8 +198,8 @@ fn listed(mut found: Vec<(Nearby, Vec<Standing>)>) -> String {
         text.push_str(&entry);
         shown += 1;
     }
-    if shown < found.len() {
-        text.push_str(&format!("({} more are left out)\n", found.len() - shown));
+    if shown < found.len() + more {
+        text.push_str(&format!("({} more are left out)\n", found.len() + more - shown));
     }
     text
 }
@@ -206,17 +231,19 @@ mod tests {
             (file == "shop/old.py").then(|| version.to_string())
         });
         assert_eq!(
-            listed(found),
+            listed(found.0, found.1),
             "new function b at shop/new.py:7\n  candidate: old_b at shop/old.py:6 (wording 0.50)\n\
              new function a at shop/new.py:7\n  candidate: old_a at shop/old.py:3 (wording 0.50)\n"
         );
-        assert_eq!(listed(there(vec![new("a", 0.4)], |_| None)), "");
+        let (none, more) = there(vec![new("a", 0.4)], |_| None);
+        assert_eq!(listed(none, more), "");
     }
 
     #[test]
     fn a_long_list_says_how_many_are_missing() {
         let many: Vec<Nearby> = (0..40).map(|_| new("a", 0.4)).collect();
-        let text = listed(there(many, |_| Some("def old_a():\n    pass\n".to_string())));
+        let (found, more) = there(many, |_| Some("def old_a():\n    pass\n".to_string()));
+        let text = listed(found, more);
         assert_eq!(text.matches("candidate:").count(), MOST_LISTED);
         assert!(text.ends_with("(10 more are left out)\n"), "{text}");
     }

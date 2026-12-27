@@ -38,6 +38,7 @@ mod type_uses;
 mod typescript;
 mod walk;
 mod withheld;
+mod within;
 pub mod wording;
 
 pub use bulky::{bulky_dirs, bulky_dirs_with, BulkyDir, BulkyLimits, BULKY_NAMES};
@@ -49,13 +50,15 @@ pub use python::parse_python;
 pub use typescript::parse_typescript;
 pub use withheld::{withhold, withhold_source, ABOUT_NOT_SHOWN, NOT_SHOWN};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use argus_core::{content_hash, lang, ParsedFile};
 use rayon::prelude::*;
 use role::Role;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Counts the changes of what this crate takes out of a file. Raise it with every
 /// one: an unchanged file is not read again, so a graph stored by an older Argus
@@ -299,13 +302,33 @@ pub fn hash_file(path: &Path) -> Result<(Vec<u8>, String)> {
 /// Parse one file with the extractor for its language. `Ok(None)` means the
 /// language is not supported.
 pub fn parse_file(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Result<Option<ParsedFile>> {
+    parse_file_within(within::LIMIT, rel_path, service, src, hash)
+}
+
+fn parse_file_within(
+    limit: Duration,
+    rel_path: &str,
+    service: &str,
+    src: &[u8],
+    hash: &str,
+) -> Result<Option<ParsedFile>> {
+    let role = role::of(rel_path, src);
+    let read = |src: &[u8]| parse_text(rel_path, service, src, hash, role);
+    let found = match role {
+        Role::Minified => None,
+        _ => within::of_a_file(limit, || read(src)),
+    };
+    // Of code without line breaks only the file itself is kept: its names are single
+    // letters. So it is with a file that cannot be parsed in this time. Both count as
+    // read, and are not looked at again on every run.
+    found.unwrap_or_else(|| read(b""))
+}
+
+/// [`parse_file`] for this much of the file's text.
+fn parse_text(rel_path: &str, service: &str, src: &[u8], hash: &str, role: Role) -> Result<Option<ParsedFile>> {
     let (Some(lang), Some(comment)) = (lang_of(rel_path), comment_token(rel_path)) else {
         return Ok(None);
     };
-    let role = role::of(rel_path, src);
-    // Of code without line breaks only the file itself is kept: its names are single
-    // letters. It counts as read, so it is not looked at again on every run.
-    let src = if role == Role::Minified { b"" } else { src };
     // No key that is written in code goes into the graph. Of a document more is left out, there.
     let code = match document::is_document(lang) {
         true => Cow::Borrowed(src),
@@ -544,7 +567,11 @@ pub fn parse_many(files: &[ScannedFile]) -> Vec<(String, Result<ParsedFile>)> {
     let parse = |f: &ScannedFile| {
         let parsed = hash_file(&f.abs_path)
             .with_context(|| format!("read {}", f.rel_path))
-            .and_then(|(bytes, hash)| parse_file(&f.rel_path, &f.service, &bytes, &hash));
+            .and_then(|(bytes, hash)| {
+                let read = || parse_file(&f.rel_path, &f.service, &bytes, &hash);
+                // One file that breaks the reader does not cost all the others.
+                catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|_| Err(anyhow!("Argus broke off reading it")))
+            });
         Some((f.rel_path.clone(), parsed.transpose()?))
     };
     on_each(files, free_cores(), parse).into_iter().flatten().collect()
@@ -699,6 +726,20 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn of_a_file_that_cannot_be_parsed_in_its_time_only_the_file_is_kept() {
+        let text = within::tests::slow();
+        let read = |limit| parse_file_within(limit, "app/a.lua", "app", text.as_bytes(), "h");
+        let start = std::time::Instant::now();
+        let file = read(Duration::from_millis(200)).unwrap().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+        // It counts as read: the next run does not begin with it again.
+        assert_eq!(file.file.unwrap().content_hash, "h");
+        let kept: Vec<_> = file.symbols.iter().map(|s| (&*s.name, &*s.kind)).collect();
+        assert_eq!(kept, [("a", argus_core::kind::MODULE)]);
+        assert!(file.calls.is_empty() && file.facts.is_empty());
     }
 
     #[test]

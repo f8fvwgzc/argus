@@ -23,7 +23,8 @@ use crate::near_tables::words;
 use crate::render::{describe, entry, site};
 use crate::seeds::{starting_points, Seed, SeedOptions, StartingPoints};
 use crate::traverse::{
-    beyond_dependents, dependencies_of, dependents_of_parts, with_members, Beyond, Reached, Walk, WalkOptions,
+    beyond_dependents, dependencies_of, dependents_of_parts, fixtures_among, with_members, Beyond, Reached, Walk,
+    WalkOptions,
 };
 use crate::whole_type::where_the_rest_is;
 use anyhow::Result;
@@ -31,7 +32,8 @@ use argus_core::{fact, kind, method, EdgeRec, Hit, NodeLabel, NodeRec};
 use argus_store::GraphStore;
 use around::{left_out_line, Entry, Place, Section};
 use serde::Serialize;
-use short::{about_names, about_users, in_short, Around, Links, FEW_PLACES};
+use short::{about_names, about_users, by_message_apart, in_short, Around, Links, FEW_PLACES};
+pub(crate) use short::{guessed, with_fixtures};
 use source::Source;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -104,6 +106,10 @@ pub struct EvidencePack {
     pub services: Vec<String>,
     /// Tests that reach the seeds.
     pub tests: Vec<String>,
+    /// Tests that are linked to the seeds through a message only: whether they run them is not
+    /// known.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tests_by_message: Vec<String>,
     /// Symbols listed in the text, and symbols left out for the budget.
     pub shown: usize,
     pub omitted: usize,
@@ -512,9 +518,9 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
     let members = Members::read(store, &starts)?;
     let uses = dependencies_of(store, &seed_ids, &walk(opts.depth_uses))?;
     let (mut used_by, shared) = users_of(store, &starts, &members, &walk(opts.depth_used_by))?;
-    used_by.follow_tests(store, opts.max_nodes)?;
-    tell_bases(store, used_by.reached.iter_mut().map(|r| &mut r.via))?;
     let parts = members.with(&seed_ids);
+    used_by.follow_tests(store, &parts, opts.max_nodes)?;
+    tell_bases(store, used_by.reached.iter_mut().map(|r| &mut r.via))?;
     // Behind the users of a shared part nobody looks.
     let beyond = match shared.is_empty() {
         true => beyond_dependents(store, &parts, &used_by)?,
@@ -534,14 +540,20 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
     let used_by_symbols = pick(&used_by.reached, false, &seed_nodes, &near);
     let mut tests = pick(&used_by.reached, true, &seed_nodes, &near);
     tests.retain(|r| !used_by.is_helper(&r.node.id));
-    let mut far = match tests.is_empty() && starts.iter().any(|n| is_code(n)) {
+    let met: HashSet<&str> = tests.iter().map(|r| r.node.id.as_str()).collect();
+    let near_tests = by_message_apart(tests, &used_by.reached.iter().collect::<Vec<_>>());
+    let is_far = near_tests.0.is_empty();
+    // The walk knows one way of each test, the shortest: a longer one can lead through no queue.
+    let is_linked_near = !near_tests.1.is_empty();
+    let mut far = match is_linked_near || is_far && starts.iter().any(|n| is_code(n)) {
         true => far_tests(store, &parts)?,
         false => FarTests::default(),
     };
     let steps = far.tests.iter_mut().chain(&mut far.between);
     tell_bases(store, steps.map(|r| &mut r.via))?;
-    let is_far = tests.is_empty();
-    tests.extend(far.tests.iter().filter(|r| !seed_nodes.contains_key(&r.node.id)));
+    let on_the_way: Vec<&Reached> = used_by.reached.iter().chain(&far.between).collect();
+    let (tests, by_message) = with_far(near_tests, &far, &met, &seed_nodes);
+    let fixtures = fixtures_among(store, by_message.iter().map(|r| &r.node))?;
     let mut resources: Vec<(&'static str, &Reached)> = Vec::new();
     for (role, list) in [("uses", &uses.reached), ("affects", &used_by.reached)] {
         for r in list.iter().filter(|r| r.node.label != NodeLabel::Symbol) {
@@ -607,16 +619,24 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
         defined: &defined,
     };
     let (about, may_run) = about_users(store, &sources, &links, opts.budget < SMALL_PACK)?;
-    let more_tests = if is_far { far.is_cut } else { beyond.tests };
+    let more_tests = match is_far {
+        true => far.is_cut || far.more_by_calls,
+        false => beyond.tests,
+    };
+    // Who takes a message that is sent here is found by the walk alone.
+    let is_sent = far.is_sent_on || used_by.reached.iter().any(|r| r.node.label == NodeLabel::Queue);
+    let more_by_message = far.is_cut || is_sent && beyond.tests;
     // Whether a call may be one more user is only looked for where a number can still be all.
     let is_open = may_run || beyond.code && more_tests || links.has_open_calls(&sources)?;
-    let on_the_way: Vec<&Reached> = used_by.reached.iter().chain(&far.between).collect();
     let found = Around {
         starts: &starts,
         users: &used_by_symbols,
         tests: &tests,
+        by_message: &by_message,
+        fixtures: &fixtures,
         more_users: beyond.code || is_open,
         more_tests: is_open || more_tests,
+        more_by_message,
         on_the_way: &on_the_way,
         is_far,
     };
@@ -672,7 +692,11 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
     let names: HashMap<&str, String> = all_nodes.iter().map(|n| (n.id.as_str(), display_name(n))).collect();
     let sections = [
         used_by_section(&used_by_symbols, &shared, &members, &used_by.edges, &of_starts),
-        section("Tests to run", "tests", test_entries(&to_run(&tests, is_far))),
+        section(
+            "Tests to run",
+            "tests",
+            test_entries(&to_run(&tests, &by_message, &met)),
+        ),
         section(
             "Uses (what the starting points call or depend on)",
             "uses",
@@ -809,7 +833,9 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
     pack.seeds = start.seeds.into_iter().map(|s| s.hit).collect();
     pack.files = files.into_iter().collect();
     pack.services = services.into_iter().collect();
-    pack.tests = tests.iter().map(|r| r.node.qualified_name.clone()).collect();
+    let names = |tests: &[&Reached]| tests.iter().map(|r| r.node.qualified_name.clone()).collect();
+    pack.tests = names(&tests);
+    pack.tests_by_message = names(&by_message);
     pack.shown = starts.len() + printed.shown;
     pack.omitted = printed.left_out.iter().map(|(_, place)| place.symbols).sum();
     pack.unresolved_edges = unresolved.len() as i64;
@@ -1044,25 +1070,50 @@ fn used_by_section(
     }
 }
 
-/// The tests that a pack lists. Of those that are further away than users are followed it
-/// lists the nearest, in a few files: there can be hundreds.
-fn to_run<'a>(tests: &[&'a Reached], is_far: bool) -> Vec<&'a Reached> {
-    if !is_far {
-        return tests.to_vec();
-    }
-    let nearest = tests.first().map_or(0, |r| r.hops);
-    let nearest: Vec<&Reached> = tests.iter().copied().filter(|r| r.hops == nearest).collect();
-    let mut files: Vec<&str> = Vec::new();
-    for r in &nearest {
-        if !files.contains(&r.node.file_path.as_str()) {
-            files.push(&r.node.file_path);
+/// The tests that the walk `met`, those apart that are linked to a starting point through a message,
+/// with what `far` knows of them and of others. Where the walk met none that runs a starting point,
+/// all that do are added, else only those of which it knew the way through a message.
+fn with_far<'a>(
+    (mut tests, mut by_message): (Vec<&'a Reached>, Vec<&'a Reached>),
+    far: &'a FarTests,
+    met: &HashSet<&str>,
+    seeds: &HashMap<String, NodeRec>,
+) -> (Vec<&'a Reached>, Vec<&'a Reached>) {
+    let is_far = tests.is_empty();
+    let mut told: HashSet<&str> = tests.iter().map(|r| r.node.id.as_str()).collect();
+    for r in far.tests.iter().filter(|r| !seeds.contains_key(&r.node.id)) {
+        let id = r.node.id.as_str();
+        if far.by_message.contains(id) {
+            by_message.push(r);
+        } else if (is_far || met.contains(id)) && told.insert(id) {
+            tests.push(r);
         }
     }
-    files.truncate(FEW_FILES);
-    nearest
-        .into_iter()
-        .filter(|r| files.contains(&r.node.file_path.as_str()))
-        .collect()
+    // Each is told once, by its shortest way.
+    by_message.sort_by_key(|r| r.hops);
+    by_message.retain(|r| told.insert(&r.node.id));
+    (tests, by_message)
+}
+
+/// The tests that a pack lists, those `by_message` last: of each kind the nearest and all that the
+/// walk `met`. Those that it did not meet are listed in a few files: there can be hundreds.
+fn to_run<'a>(tests: &[&'a Reached], by_message: &[&'a Reached], met: &HashSet<&str>) -> Vec<&'a Reached> {
+    let mut listed = Vec::new();
+    for tests in [tests, by_message] {
+        let nearest = tests.first().map_or(0, |r| r.hops);
+        let mut files: BTreeSet<&str> = BTreeSet::new();
+        for r in tests {
+            let path = r.node.file_path.as_str();
+            let has_room = || files.contains(path) || files.len() < FEW_FILES;
+            if met.contains(r.node.id.as_str()) {
+                listed.push(*r);
+            } else if r.hops == nearest && has_room() {
+                files.insert(path);
+                listed.push(*r);
+            }
+        }
+    }
+    listed
 }
 
 /// A line for each file with tests, the one with the nearest first: `tests/test_cart.py:

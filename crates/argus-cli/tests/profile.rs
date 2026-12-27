@@ -182,9 +182,10 @@ fn without_a_daemon_it_says_what_to_start() {
         &["profile", "show"],
     ] {
         let error = refused(&f.argus(NOBODY, args));
-        assert!(
-            error.contains("no Argus daemon answers at http://127.0.0.1:9") && error.contains("argus serve"),
-            "{error}"
+        assert_eq!(
+            error,
+            "Error: no Argus daemon answers at http://127.0.0.1:9. Open the Argus app or run `argus daemon start \
+             --port 9`.\n"
         );
     }
 }

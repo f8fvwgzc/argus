@@ -244,7 +244,8 @@ pub(super) fn impact(a: &mut Asking, form: Form, x: &Subject) -> Result<Answer> 
 }
 
 /// Test code that only serves other test code: a test comes after it on a way from what
-/// changes. It is not a test to run.
+/// changes. It is not a test to run. What stands before a queue does not serve the test that
+/// takes the message.
 pub(super) fn helpers_on_the_way<'f>(facts: &'f [Derived], nodes: &HashMap<String, NodeRec>) -> HashSet<&'f str> {
     let is_test = |id: &str| nodes.get(id).is_some_and(|n| n.is_test);
     facts
@@ -253,7 +254,9 @@ pub(super) fn helpers_on_the_way<'f>(facts: &'f [Derived], nodes: &HashMap<Strin
         .flat_map(|f| {
             let ids = f.nodes().unwrap_or_default();
             let last = ids.len().saturating_sub(1);
-            ids.into_iter().take(last).collect::<Vec<_>>()
+            let queue = f.premises.iter().rposition(|e| e.edge_type == EdgeType::Consumes);
+            let behind = queue.map_or(0, |at| at + 1);
+            ids.into_iter().take(last).skip(behind).collect::<Vec<_>>()
         })
         .filter(|id| is_test(id))
         .collect()

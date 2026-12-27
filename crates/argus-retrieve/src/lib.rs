@@ -40,8 +40,8 @@ pub use later::Later;
 pub use may_run::{is_constructor, Fork, ThroughBases};
 pub use pack::{already_pack, commit_line, evidence_pack, headline, EvidencePack, PackOptions, SHOWN_EARLIER};
 pub use pipeline::{
-    finished_run, index_repo, index_repo_fresh, index_repo_with, is_current, refresh_if_stale, refresh_if_stale_with,
-    resolve_edges, start_from_copy, unix_now, Freshness, IndexOptions, IndexReport,
+    finished_run, index_repo, index_repo_fresh, index_repo_with, is_current, is_of_another_version, refresh_if_stale,
+    refresh_if_stale_with, resolve_edges, start_from_copy, unix_now, Freshness, IndexOptions, IndexReport,
 };
 pub use render::{
     render_deps, render_impact, render_impact_chain, render_trace, render_trace_chain, see_all, see_more_by,

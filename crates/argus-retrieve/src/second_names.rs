@@ -12,14 +12,17 @@ use crate::names::{clean_target, display_name, local_name};
 use anyhow::Result;
 use argus_core::{at_top, fact, file_id, kind, Direction, EdgeType, Hit, ImportSite, NodeRec};
 use argus_store::GraphStore;
-use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashSet};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// From how many places a name is followed to what it stands for.
 const MOST_PLACES: usize = 40;
 
 /// How many files, one behind the other, can hand a thing on.
 const MOST_STEPS: usize = 4;
+
+/// How many files are read for one question. Behind that nothing is said.
+const MOST_READ: usize = 1_000;
 
 /// The name of what a file of TypeScript or JavaScript hands out without one.
 const DEFAULT: &str = "default";
@@ -54,6 +57,11 @@ struct Known {
     imported: Vec<ImportSite>,
     /// The file and the id of what each file hands out as its default.
     defaults: Vec<(String, String)>,
+    /// What a file hands out under a name, with so many steps left. Many places import one thing
+    /// from the same index file, and index files hand out each other.
+    handed: RefCell<HashMap<(String, String, usize), Vec<NodeRec>>>,
+    /// The files that each file imports.
+    links: RefCell<HashMap<String, Vec<String>>>,
 }
 
 struct Given {
@@ -79,6 +87,8 @@ impl Known {
             given: given.collect(),
             imported: store.renamed_imports()?,
             defaults: defaults.map(|f| (f.file_path, f.symbol_id)).collect(),
+            handed: RefCell::default(),
+            links: RefCell::default(),
         })
     }
 
@@ -98,7 +108,7 @@ impl Known {
             // `export * from "./button"`, `from .base import *`
             let mut found = Vec::new();
             for all in imports.iter().filter(|i| i.name == "*") {
-                for there in files_meant(store, all)? {
+                for there in self.files_meant(store, all)? {
                     found.extend(self.handed_out(store, &there, written, steps - 1)?);
                 }
             }
@@ -113,6 +123,20 @@ impl Known {
 
     /// What another file gets that takes `name` from `file`.
     fn handed_out(&self, store: &dyn GraphStore, file: &str, name: &str, steps: usize) -> Result<Vec<NodeRec>> {
+        let key = (file.to_string(), name.to_string(), steps);
+        let known = self.handed.borrow().get(&key).cloned();
+        if let Some(found) = known {
+            return Ok(found);
+        }
+        if self.handed.borrow().len() >= MOST_READ {
+            return Ok(Vec::new());
+        }
+        let found = self.found_in(store, file, name, steps)?;
+        self.handed.borrow_mut().insert(key, found.clone());
+        Ok(found)
+    }
+
+    fn found_in(&self, store: &dyn GraphStore, file: &str, name: &str, steps: usize) -> Result<Vec<NodeRec>> {
         if let Some(other) = self.given.iter().find(|g| g.file == file && g.name == name) {
             return self.meant(store, file, &other.written, steps);
         }
@@ -126,6 +150,17 @@ impl Known {
         self.meant(store, file, name, steps)
     }
 
+    /// The files that the module of an import can be, among those that its file imports.
+    fn files_meant(&self, store: &dyn GraphStore, import: &ImportSite) -> Result<Vec<String>> {
+        if let Some(files) = self.links.borrow().get(&import.file_path) {
+            return Ok(meant_by(import, files));
+        }
+        let files = imported_by(store, &import.file_path)?;
+        let meant = meant_by(import, &files);
+        self.links.borrow_mut().insert(import.file_path.clone(), files);
+        Ok(meant)
+    }
+
     /// What an import brings in, or `part` of that.
     fn behind(
         &self,
@@ -135,7 +170,7 @@ impl Known {
         steps: usize,
     ) -> Result<Vec<NodeRec>> {
         let mut found = Vec::new();
-        for file in files_meant(store, import)? {
+        for file in self.files_meant(store, import)? {
             // `from shop import base`: the module, and not something in it.
             if stem(&file).rsplit('/').next() == Some(&import.name) {
                 found.extend(match part {
@@ -252,20 +287,28 @@ fn in_file(store: &dyn GraphStore, file: &str, name: &str) -> Result<Vec<NodeRec
     Ok(own)
 }
 
-/// The files that the module of an import can be, among those that its file imports.
-fn files_meant(store: &dyn GraphStore, import: &ImportSite) -> Result<Vec<String>> {
-    let from = [file_id(&import.file_path)];
-    let links = store.edges(&from, &[EdgeType::Imports], Direction::Out)?;
+/// The files that a file imports.
+fn imported_by(store: &dyn GraphStore, file: &str) -> Result<Vec<String>> {
+    let links = store.edges(&[file_id(file)], &[EdgeType::Imports], Direction::Out)?;
     let to: BTreeSet<String> = links.into_iter().map(|e| e.to).collect();
     let nodes = store.nodes(&to.into_iter().collect::<Vec<_>>())?;
     let files: BTreeSet<String> = nodes.into_iter().map(|n| n.file_path).collect();
-    let mut files: Vec<String> = files.into_iter().filter(|file| can_be(&import.module, file)).collect();
+    Ok(files.into_iter().collect())
+}
+
+/// Those of the files that a file imports which the module of an import can be.
+fn meant_by(import: &ImportSite, files: &[String]) -> Vec<String> {
+    let mut files: Vec<String> = files
+        .iter()
+        .filter(|file| can_be(&import.module, file))
+        .cloned()
+        .collect();
     let is_it =
         |file: &String| last_word(&import.module).is_none_or(|last| stem(file).rsplit('/').next() == Some(last));
     if files.iter().any(is_it) {
         files.retain(is_it);
     }
-    Ok(files)
+    files
 }
 
 /// The thing that an import brings in, where no link leads from file to file (Rust, C#): what

@@ -5,6 +5,7 @@
 //! are tied to. The command sends the place of the file, never its content.
 
 use crate::ask::{agent, api_of, read};
+use crate::control::daemon::address;
 use crate::report::local_time;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -15,9 +16,9 @@ use std::time::Duration;
 pub struct ProfileArgs {
     #[command(subcommand)]
     cmd: ProfileCmd,
-    /// The address of the running daemon (`argus serve`).
-    #[arg(long, env = "ARGUS_DAEMON", default_value = crate::report::DEFAULT_URL, hide = true, global = true)]
-    daemon: String,
+    /// The address of the running daemon (`argus serve`). Default: where `argus daemon` looks for it.
+    #[arg(long, env = "ARGUS_DAEMON", hide = true, global = true)]
+    daemon: Option<String>,
 }
 
 #[derive(clap::Subcommand)]
@@ -75,9 +76,9 @@ enum ProfileCmd {
 /// `argus profile`. `repo` is the repository of the current directory, or the
 /// one named with `--repo`.
 pub fn run(args: &ProfileArgs, repo: &Path) -> Result<()> {
-    let api = match api_of(&args.daemon)? {
+    let api = match api_of(&address(args.daemon.as_deref()))? {
         Ok(api) => api,
-        Err(why) => bail!("{why}. Open the Argus app or run `argus serve`, then try again."),
+        Err(why) => bail!("{why}"),
     };
     let daemon = Profiles { api };
     let folder = |path: &Option<PathBuf>| -> Result<String> {
@@ -139,7 +140,8 @@ impl Profiles {
             .header("content-type", "application/json")
             .body(body.map(Value::to_string).unwrap_or_default().into_bytes())?;
         // An import reads every source file of the folder.
-        let answer = agent(Duration::from_secs(600))
+        let limit = if method == "POST" { 600 } else { 60 };
+        let answer = agent(Duration::from_secs(limit))
             .run(request)
             .context("the Argus daemon did not answer")?;
         match read(answer) {

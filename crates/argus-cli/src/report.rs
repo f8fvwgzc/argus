@@ -9,15 +9,14 @@
 //! `--redact` rewrites the JSON before anything is rendered: task texts become
 //! stable session labels, and paths become their last component.
 
+use crate::ask::must_answer;
+use crate::control::daemon::address;
 use anyhow::{bail, Context, Result};
 use argus_bench::ab::{DaemonApi, HttpDaemon};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-
-/// The address `argus serve` listens on by default.
-pub const DEFAULT_URL: &str = "http://127.0.0.1:8787";
 
 /// The key `--json` puts the compaction what-if under, next to the status fields.
 pub const WHATIF_KEY: &str = "compact_whatif";
@@ -30,9 +29,10 @@ const TASK_CHARS: usize = 60;
 
 #[derive(clap::Args)]
 pub struct ReportArgs {
-    /// The address of the running daemon (`argus serve`).
-    #[arg(long, env = "ARGUS_DAEMON", default_value = DEFAULT_URL)]
-    pub url: String,
+    /// The address of the running daemon (`argus serve`). Default: where `argus daemon` looks for it,
+    /// mostly http://127.0.0.1:8787.
+    #[arg(long, env = "ARGUS_DAEMON")]
+    pub url: Option<String>,
     /// Rows of the sessions table: the sessions with the most input tokens.
     #[arg(long, default_value_t = 25)]
     pub sessions: usize,
@@ -66,8 +66,9 @@ pub struct Header {
 /// `argus report`: read the daemon's status (and its compaction what-if when it
 /// has one), render it, and print it or write it to `--out`.
 pub fn run(args: &ReportArgs) -> Result<()> {
-    let daemon = HttpDaemon::new(&args.url)?;
+    let daemon = HttpDaemon::new(&address(args.url.as_deref()))?;
     let base = daemon.base().to_string();
+    must_answer(&base)?;
     let status_url = format!("{base}{}", daemon.api_path("status"));
     let mut status = daemon.status().with_context(|| {
         format!("cannot read the Argus status at {status_url}: `argus serve` must be running at {base}")
@@ -2305,7 +2306,7 @@ mod tests {
     fn header() -> Header {
         Header {
             cli_version: "9.9.9".into(),
-            url: DEFAULT_URL.into(),
+            url: "http://127.0.0.1:8787".into(),
             local_time: "2026-01-02 03:04 +00:00".into(),
         }
     }

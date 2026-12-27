@@ -329,7 +329,8 @@ fn lex<'a>(text: &'a str) -> Vec<Tok<'a>> {
             }
             b'`' => {
                 let end = backticked(bytes, at);
-                let inner = (at + 1, end.saturating_sub(1).max(at + 1));
+                let is_closed = end > at + 1 && bytes[end - 1] == b'`';
+                let inner = (at + 1, if is_closed { end - 1 } else { end });
                 at = end;
                 push(&mut toks, Kind::Name, inner, at, line);
                 line += lines_in(start, at);
@@ -472,6 +473,33 @@ fn pairs(st: &[Tok]) -> Vec<usize> {
     out
 }
 
+/// Where the bracket that the tokens begin with closes, as [`pairs`] has it, read no further than
+/// that. `None` when they begin with none.
+fn closing(st: &[Tok]) -> Option<usize> {
+    let is_open = |t: &Tok| t.kind == Kind::Sign && matches!(t.text, "(" | "[" | "{");
+    st.first().filter(|t| is_open(t))?;
+    let mut open: Vec<&str> = Vec::new();
+    for (i, t) in st.iter().enumerate().filter(|(_, t)| t.kind == Kind::Sign) {
+        let opened_by = match t.text {
+            "(" | "[" | "{" => {
+                open.push(t.text);
+                continue;
+            }
+            ")" => "(",
+            "]" => "[",
+            "}" => "{",
+            _ => continue,
+        };
+        if let Some(at) = open.iter().rposition(|o| *o == opened_by) {
+            open.truncate(at);
+            if at == 0 {
+                return Some(i);
+            }
+        }
+    }
+    Some(st.len())
+}
+
 /// The tokens between commas that stand in no bracket.
 fn split_top<'t, 'a>(toks: &'t [Tok<'a>]) -> Vec<&'t [Tok<'a>]> {
     let mut out = Vec::new();
@@ -497,8 +525,8 @@ fn split_top<'t, 'a>(toks: &'t [Tok<'a>]) -> Vec<&'t [Tok<'a>]> {
 
 /// The tokens inside the bracket that opens at `at`, and the place behind it.
 fn inside<'t, 'a>(st: &'t [Tok<'a>], at: usize) -> Option<(&'t [Tok<'a>], usize)> {
-    let close = *pairs(&st[at..]).first()?;
-    (close != usize::MAX).then(|| (&st[at + 1..(at + close).min(st.len())], (at + close + 1).min(st.len())))
+    let close = at + closing(&st[at..])?;
+    Some((&st[at + 1..close.min(st.len())], (close + 1).min(st.len())))
 }
 
 // ---------------------------------------------------------------------------

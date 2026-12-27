@@ -18,7 +18,9 @@ use crate::mentions::Looked;
 use crate::namesakes::{without_source, Namesake, Namesakes, ANSWERED};
 use anyhow::{bail, Result};
 use argus_core::{content_hash, Hit, NodeLabel, NodeRec};
-use argus_memory::{recall, refresh_pages, retain, search_pages, Outcome, RecallOptions, RetainInput, BRANCH_TAG};
+use argus_memory::{
+    recall, refresh_pages, retain, search_pages, Asked, Outcome, RecallOptions, RetainInput, Said, BRANCH_TAG,
+};
 use argus_retrieve::budget::{count, truncate_lines, DEFAULT_TOOL_BUDGET};
 use argus_retrieve::definitions;
 use argus_retrieve::members;
@@ -2512,6 +2514,26 @@ impl Server {
         Ok(())
     }
 
+    /// The branch a fact is learned on, as a tag, when this is a worktree.
+    fn branch_tag(&self) -> Option<String> {
+        worktree_branch(&self.root).map(|branch| format!("{BRANCH_TAG}{branch}"))
+    }
+
+    /// Answer `argus memory` from the memory that the tools here have, and as they do: what is
+    /// read is brought up to date first, and a fact has the branch it was learned on.
+    pub fn memory(&mut self, mut asked: Asked) -> Result<Said> {
+        let behind = match &mut asked {
+            Asked::Retain(fact) => {
+                fact.tags.extend(self.branch_tag());
+                None
+            }
+            _ => self.freshen(),
+        };
+        let mut said = argus_memory::answer(self.store.as_ref(), self.pages_dir.as_deref(), &asked, unix_now())?;
+        said.note.insert_str(0, &behind.unwrap_or_default());
+        Ok(said)
+    }
+
     fn retain_memory(&mut self, args: &Value) -> Result<String> {
         // Only an argument that says it is the fact is stored: a question
         // meant for recall_memory, or a bare string, must not become one.
@@ -2530,7 +2552,7 @@ impl Server {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default();
-        tags.extend(worktree_branch(&self.root).map(|branch| format!("{BRANCH_TAG}{branch}")));
+        tags.extend(self.branch_tag());
         let input = RetainInput {
             text: fact,
             kind: opt_text(args, "kind").unwrap_or_default().to_string(),

@@ -1,8 +1,10 @@
 //! `argus schema` as it is called, with the repository's own graph.
 
+mod older;
+
 use argus_proxy::server::{bind, run, Config, Daemon};
+use older::older_daemon;
 use serde_json::Value;
-use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -77,7 +79,7 @@ fn the_own_graph_tells_the_tables() {
     let f = folder();
     let none = refused(&f.argus(&["schema"]));
     assert!(
-        none.contains("has no code graph of its own, and no Argus daemon answers at http://127.0.0.1:9. Open the Argus app or run `argus serve`, or run `argus index` in the folder."),
+        none.contains("has no code graph of its own, and no Argus daemon answers at http://127.0.0.1:9. Open the Argus app or run `argus daemon start --port 9`. Or run `argus index` in the folder."),
         "{none}"
     );
     assert!(!f.repo.join(".argus").exists(), "asking makes no graph");
@@ -250,7 +252,11 @@ fn a_daemon_that_a_sandbox_keeps_out_of_reach_is_said_to_be_that() {
             )),
             "{command:?}: {said}"
         );
-        assert!(said.contains("Run it outside the sandbox"), "{said}");
+        // It may well run: nothing is said of starting one.
+        assert!(
+            said.contains("Run it outside the sandbox. Or run `argus index` in the folder."),
+            "{said}"
+        );
     }
     // Where nothing listens, nothing is said of a sandbox.
     let out = refused(&f.argus(&["schema"]));
@@ -260,45 +266,6 @@ fn a_daemon_that_a_sandbox_keeps_out_of_reach_is_said_to_be_that() {
         )),
         "{out}"
     );
-}
-
-/// The head of a request, after its body is read too: a connection that is
-/// closed with something unread is reset, and the answer is lost with it.
-fn whole_request(stream: &std::net::TcpStream) -> String {
-    let mut from = std::io::BufReader::new(stream);
-    let mut head = String::new();
-    while !head.ends_with("\r\n\r\n") && from.read_line(&mut head).unwrap() > 0 {}
-    let length = head.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("content-length")
-            .then(|| value.trim().parse().unwrap())
-    });
-    from.read_exact(&mut vec![0; length.unwrap_or(0)]).unwrap();
-    head
-}
-
-/// A daemon that names itself and answers every other question with `refusal`.
-fn older_daemon(refusal: (&'static str, &'static str)) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    // Ends with the test's process.
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            let request = whole_request(&stream);
-            let (status, body) = if request.starts_with("GET /health ") {
-                ("200 OK", r#"{"name":"argus","api":"/api"}"#)
-            } else {
-                refusal
-            };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    url
 }
 
 #[test]
@@ -316,6 +283,22 @@ fn with_an_older_daemon_the_own_graph_is_read_and_its_absence_explained() {
             none.contains("has no code graph of its own, and the Argus that is running is older than this command"),
             "{none}"
         );
+    }
+    // One that says no has a reason, and one that breaks off none.
+    for (answer, why) in [
+        (
+            (
+                "403 Forbidden",
+                r#"{"error":"requests for another host name are refused"}"#,
+            ),
+            "requests for another host name are refused",
+        ),
+        (("500 Internal Server Error", ""), "its answer cannot be read"),
+    ] {
+        let url = older_daemon(answer);
+        let none = refused(&f.argus_at("repo", &url, &["schema"]));
+        let told = format!("and the Argus at {url} refused it: {why}. Or run `argus index` in the folder.");
+        assert!(none.contains(&told), "{none}");
     }
     let url = &daemons[0];
     text(&f.argus(&["index"]));

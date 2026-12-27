@@ -579,7 +579,8 @@ impl<'a> Iterator for Lexer<'a> {
                 self.at += c.len_utf8();
                 continue;
             }
-            if self.fresh {
+            // A comment is no command, and one line can hold thousands of them.
+            if self.fresh && !(b == b'/' && next == b'*') {
                 match self.command() {
                     Some(Some(token)) => return Some(token),
                     Some(None) => continue,

@@ -18,7 +18,7 @@ use crate::{generic, markup, typescript};
 use argus_core::{kind, lang, SymbolRec};
 use components::Component;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use tree_sitter::{Language, Node, Parser, Point};
 
 /// Deepest syntax nesting that is followed, as in the extractors.
@@ -104,16 +104,20 @@ pub fn wording(path: &str, src: &[u8], functions: &[&SymbolRec]) -> Vec<Option<W
         )),
         None => grammar_of(path, src),
     };
-    let Some((lang, language, src)) = found else {
+    let Some((lang, language, read)) = found else {
         return nothing();
     };
-    let src: &[u8] = &src;
     let mut parser = Parser::new();
     if parser.set_language(&language).is_err() {
         return nothing();
     }
-    let Some(tree) = parser.parse(src, None) else {
+    let Some(tree) = crate::within::parse(&mut parser, &read) else {
         return nothing();
+    };
+    // In the text of a component all that is no code is blank.
+    let src = match script {
+        Some(_) => &*read,
+        None => generic::text_of_nodes(src, &read),
     };
     let text = String::from_utf8_lossy(src);
     let file = File {
@@ -121,6 +125,7 @@ pub fn wording(path: &str, src: &[u8], functions: &[&SymbolRec]) -> Vec<Option<W
         lang,
         src,
         root: tree.root_node(),
+        functions: Functions::of(tree.root_node(), src),
         lines: text.lines().collect(),
         exported: match lang {
             lang::TYPESCRIPT | lang::JAVASCRIPT => exported_names(tree.root_node(), src),
@@ -142,11 +147,78 @@ fn grammar_of<'s>(path: &str, src: &'s [u8]) -> Option<(&'static str, Language, 
     }
 }
 
+/// The functions of a file, in the order they are written. They are looked for once: in a file
+/// with many functions on each line, the smallest node over the lines of one is the whole file.
+struct Functions<'t> {
+    all: Vec<Node<'t>>,
+    /// The places in `all` by the name each has where it is written; none for one without.
+    by_name: HashMap<Option<String>, Vec<usize>>,
+}
+
+impl<'t> Functions<'t> {
+    fn of(root: Node<'t>, src: &[u8]) -> Functions<'t> {
+        let mut all = Vec::new();
+        let mut by_name: HashMap<Option<String>, Vec<usize>> = HashMap::new();
+        let mut cursor = root.walk();
+        let mut above: Vec<Node<'t>> = Vec::new();
+        'walk: loop {
+            let node = cursor.node();
+            let is_followed = node.is_named() && !is_decoration(node.kind());
+            if is_followed && is_function(node) {
+                by_name
+                    .entry(name_of(node, above.last().copied(), src))
+                    .or_default()
+                    .push(all.len());
+                all.push(node);
+            }
+            if is_followed && cursor.goto_first_child() {
+                above.push(node);
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    break 'walk;
+                }
+                above.pop();
+            }
+        }
+        Functions { all, by_name }
+    }
+
+    /// The first in `outer` that is called `name`, or has no name.
+    fn first(&self, outer: Node<'t>, name: &str, is_inside: &dyn Fn(Node) -> bool) -> Option<Node<'t>> {
+        let first_of = |name: &Option<String>| {
+            let places = self.by_name.get(name)?;
+            let from = places.partition_point(|i| self.all[*i].start_byte() < outer.start_byte());
+            let mut near = places[from..]
+                .iter()
+                .take_while(|i| self.all[**i].start_byte() <= outer.end_byte());
+            near.find(|i| self.all[**i].end_byte() <= outer.end_byte() && is_inside(self.all[**i]))
+                .copied()
+        };
+        let found = [first_of(&Some(name.to_string())), first_of(&None)];
+        found.into_iter().flatten().min().map(|i| self.all[i])
+    }
+}
+
+/// What a function is called where it is written, as far as that is known.
+fn name_of(function: Node, holder: Option<Node>, src: &[u8]) -> Option<String> {
+    let own = function.child_by_field_name("name").or_else(|| declared(function));
+    let name = own.or_else(|| {
+        let holder = holder?;
+        holder
+            .child_by_field_name("name")
+            .or_else(|| holder.child_by_field_name("key"))
+    })?;
+    Some(name.utf8_text(src).unwrap_or("").trim_matches(['"', '\'']).to_string())
+}
+
 struct File<'a, 't> {
     path: &'a str,
     lang: &'static str,
     src: &'a [u8],
     root: Node<'t>,
+    functions: Functions<'t>,
     lines: Vec<&'a str>,
     /// Names the file hands out (TypeScript and JavaScript).
     exported: HashSet<String>,
@@ -243,44 +315,11 @@ impl<'t> File<'_, 't> {
         let end = Point::new(last, to.len().max(usize::from(first == last) * (start.column + 1)));
         let outer = self.root.descendant_for_point_range(start, end)?;
         let is_inside = |n: Node| n.start_position().row >= first && n.end_position().row <= last;
-        if let Some(function) = self.function_in(outer, &f.name, &is_inside, 0) {
+        if let Some(function) = self.functions.first(outer, &f.name, &is_inside) {
             return Some((if is_inside(outer) { outer } else { function }, function));
         }
         // A language whose functions are not known by the kind of their node.
         is_inside(outer).then_some((outer, outer))
-    }
-
-    fn function_in(
-        &self,
-        node: Node<'t>,
-        name: &str,
-        is_inside: &dyn Fn(Node) -> bool,
-        depth: usize,
-    ) -> Option<Node<'t>> {
-        if depth > MAX_DEPTH || is_decoration(node.kind()) {
-            return None;
-        }
-        if is_function(node) && is_inside(node) && self.name_of(node).is_none_or(|n| n == name) {
-            return Some(node);
-        }
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.named_children(&mut cursor).collect();
-        children
-            .into_iter()
-            .find_map(|c| self.function_in(c, name, is_inside, depth + 1))
-    }
-
-    /// What a function is called where it is written, as far as that is known.
-    fn name_of(&self, function: Node) -> Option<&str> {
-        let named = |n: Node<'t>| n.child_by_field_name("name").or_else(|| n.child_by_field_name("key"));
-        let own = function.child_by_field_name("name").or_else(|| declared(function));
-        let name = own.or_else(|| {
-            let holder = self
-                .root
-                .descendant_for_byte_range(function.start_byte(), function.end_byte())?;
-            named(holder.parent()?)
-        })?;
-        Some(self.text(name).trim_matches(['"', '\'']))
     }
 
     /// What Go calls the object a method belongs to.
@@ -886,13 +925,17 @@ fn is_conditional(outer: Node, src: &[u8]) -> bool {
 /// The names a TypeScript or JavaScript file hands out.
 fn exported_names(root: Node, src: &[u8]) -> HashSet<String> {
     fn names(node: Node, src: &[u8], out: &mut HashSet<String>) {
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            match child.kind() {
-                "identifier" | "shorthand_property_identifier" | "property_identifier" | "type_identifier" => {
-                    out.insert(child.utf8_text(src).unwrap_or("").to_string());
+        // A generated file can hold an expression that is thousands of levels deep.
+        let mut open = vec![node];
+        while let Some(node) = open.pop() {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                match child.kind() {
+                    "identifier" | "shorthand_property_identifier" | "property_identifier" | "type_identifier" => {
+                        out.insert(child.utf8_text(src).unwrap_or("").to_string());
+                    }
+                    _ => open.push(child),
                 }
-                _ => names(child, src, out),
             }
         }
     }

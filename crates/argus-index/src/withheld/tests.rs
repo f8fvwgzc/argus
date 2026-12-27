@@ -713,6 +713,20 @@ fn a_key_that_is_written_in_code_is_left_out() {
 }
 
 #[test]
+fn a_long_token_is_a_key_and_a_longer_run_is_not_read_to_its_end() {
+    // Some services give tokens of several thousand letters.
+    let token = "aB3dE5gH7k".repeat(800);
+    let code = |key: &str| format!("const token = \"{key}\";\n");
+    assert_eq!(shown("web/a.ts", &code(&format!("sk-ant-{token}"))), code("…"));
+    // In a longer run a key could begin at a thousand places. From each of them only so much is
+    // read as the longest key has, so the first that can be one is near its end.
+    let part = "sk-ant-aB3dE5gH7k-";
+    let found = shapes::known_keys(&part.repeat(1_000));
+    let starts: Vec<usize> = found.iter().map(|key| key.start / part.len()).collect();
+    assert_eq!(starts, [111]);
+}
+
+#[test]
 fn a_public_key_may_be_known() {
     let line = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE";
     stays(

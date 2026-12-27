@@ -270,6 +270,430 @@ fn endpoints_tables_tests_and_services_have_their_forms() {
 }
 
 #[test]
+fn a_test_that_only_sends_a_message_is_not_told_to_cover_what_takes_it() {
+    let sent = |a: &Found| {
+        let title =
+            "Tests that lead to it through a message; whether the code behind the message runs then is not known";
+        let group = a.groups.iter().find(|g| g.title == title).unwrap();
+        assert_eq!(group.certainty, MAYBE);
+        group.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>()
+    };
+    // The test of the orders service ends at the queue. The one of the consumer calls it.
+    let a = polyglot().ask("which tests cover sendEmail");
+    assert_eq!(
+        a.headline,
+        "`sendEmail` is covered by at least 1 test: `handleOrderCreated.records_the_delivery_of_the_email`. 1 more \
+         leads to it through a message; whether the code behind the message runs then is not known."
+    );
+    assert_eq!(sent(&a), ["orders_api.tests.test_routes.test_create_order"]);
+
+    let r = repo(&[
+        (
+            "shop/api.py",
+            "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.post(\"/orders\")\ndef create(channel):\n    \
+             channel.basic_publish(exchange=\"\", routing_key=\"order.created\", body=\"{}\")\n",
+        ),
+        (
+            "worker/src/take.ts",
+            "export async function take(message, db) {\n  await db.query(\"INSERT INTO mails VALUES (1)\");\n}\n\n\
+             export async function start(channel) {\n  await channel.consume(\"order.created\", take);\n}\n",
+        ),
+        (
+            "tests/test_api.py",
+            "from fastapi.testclient import TestClient\nfrom shop.api import app, create\n\n\ndef test_direct():\n    \
+             create(None)\n\n\ndef test_request():\n    TestClient(app).post(\"/orders\")\n",
+        ),
+    ]);
+    // Through a request it is run, and that is no message.
+    let a = r.ask("which tests cover create");
+    assert_eq!(
+        a.headline,
+        "`create` is covered by at least 1 test: `test_direct`. 1 more may reach it, over a link that was matched by \
+         path only."
+    );
+    for (question, name) in [
+        ("which tests cover take", "take"),
+        ("which tests cover table mails", "mails"),
+    ] {
+        let a = r.ask(question);
+        assert_eq!(
+            a.headline,
+            format!(
+                "The graph knows no test that reaches `{name}` through calls, but 2 tests lead to it through a \
+                 message: `test_direct` and `test_request`. Whether the code behind the message runs then is not known."
+            )
+        );
+        assert_eq!(rows(&a, CERTAIN), [""; 0]);
+        assert_eq!(sent(&a).len(), 2);
+    }
+}
+
+/// Code that takes the message `order.created`.
+const TAKES: (&str, &str) = (
+    "worker/src/take.ts",
+    "export async function take(message) {
+  await relay.deliver(message);
+}
+
+export async function start(channel) {
+  await channel.consume(\"order.created\", take);
+}
+",
+);
+
+/// The line of a Python test that sends it.
+const SENDS: &str = "    channel.basic_publish(exchange=\"\", routing_key=\"order.created\", body=\"{}\")\n";
+
+/// Whoever sends the message does not call the test that takes it.
+#[test]
+fn a_test_that_takes_a_message_and_then_calls_the_code_covers_it() {
+    let code = "export async function sendMail(to) {\n  await relay.deliver({ to });\n}\n";
+    let tests = "import { sendMail } from \"./mail\";
+
+test(\"puts an order into the queue\", async () => {
+  await channel.sendToQueue(\"order.created\", \"1\");
+});
+
+test(\"mails what is in the queue\", async () => {
+  await channel.consume(\"order.created\", async (message) => {
+    await sendMail(message.content);
+  });
+});
+";
+    let r = repo(&[("mailer/src/mail.ts", code), ("mailer/src/mail.test.ts", tests)]);
+    let a = r.ask("which tests cover sendMail");
+    assert_eq!(
+        a.headline,
+        "`sendMail` is covered by at least 1 test: `mails_what_is_in_the_queue`. 1 more leads to it through a message; \
+         whether the code behind the message runs then is not known."
+    );
+    assert!(!a.notes.iter().any(|n| n.contains("helper")), "{:?}", a.notes);
+}
+
+#[test]
+fn a_test_that_sends_a_request_and_a_message_is_told_by_the_request() {
+    let api = "from fastapi import FastAPI
+from shop.stock import reserve
+
+app = FastAPI()
+
+
+@app.post(\"/orders\")
+def create(book):
+    return reserve(book)
+";
+    let worker = "from shop.stock import reserve
+
+
+def work(channel):
+    for method, properties, body in channel.basic_consume(queue=\"order.created\"):
+        reserve(body)
+";
+    let test = "from fastapi.testclient import TestClient
+from shop.api import app
+
+
+def test_an_order(channel):
+    TestClient(app).post(\"/orders\")
+"
+    .to_string()
+        + SENDS;
+    let r = repo(&[
+        ("shop/api.py", api),
+        ("shop/stock.py", "def reserve(book):\n    return book\n"),
+        ("shop/worker.py", worker),
+        ("tests/test_api.py", &test),
+    ]);
+    let a = r.ask("which tests cover reserve");
+    assert_eq!(
+        a.headline,
+        "The graph knows no test that certainly reaches `reserve`. 1 test may, over a link that was matched by path \
+         only: `test_an_order`."
+    );
+}
+
+/// The calls of tests are followed for 6 steps. Next to a message that alone would say too little.
+#[test]
+fn a_long_way_by_calls_says_more_than_one_through_a_message() {
+    let row = |names: &[&str]| -> String {
+        let one = |two: &[&str]| format!("export function {}() {{\n  {}();\n}}\n", two[0], two[1]);
+        names.windows(2).map(one).collect()
+    };
+    let calls = row(&["one", "two", "three", "four", "five", "six", "take"]);
+    let test = "import { one } from \"./take\";
+
+test(\"goes a long way\", () => {
+  channel.sendToQueue(\"order.created\", \"1\");
+  one();
+});
+";
+    let r = repo(&[
+        (TAKES.0, &(TAKES.1.to_string() + &calls)),
+        ("worker/src/take.test.ts", test),
+    ]);
+    let a = r.ask("which tests cover take");
+    assert_eq!(a.headline, "`take` is covered by 1 test: `goes_a_long_way`.");
+    assert_eq!(
+        rows(&a, CERTAIN),
+        ["goes_a_long_way reaches it in 7 steps, through one worker/src/take.test.ts:3"]
+    );
+}
+
+#[test]
+fn a_fixture_for_every_test_that_sends_a_message_is_not_said_to_reach_what_takes_it() {
+    let fixture = |name: &str| format!("\n\n@pytest.fixture(autouse=True)\ndef {name}(channel):\n{SENDS}");
+    let head = "import pytest\n".to_string();
+    let one = head.clone() + &fixture("first_order");
+    let two = one.clone() + &fixture("next_order");
+    let test = one.clone() + "\n\ndef test_one_more(channel):\n" + SENDS;
+    let ask = |tests: &str| {
+        repo(&[TAKES, ("tests/test_api.py", tests)])
+            .ask("which tests cover take")
+            .headline
+    };
+    assert_eq!(
+        ask(&one),
+        "The graph knows no test that reaches `take`. The fixture `first_order`, which pytest runs for every test in \
+         `tests/test_api.py` by itself, leads to it through a message. Whether the code behind the message runs then \
+         is not known."
+    );
+    assert_eq!(
+        ask(&two),
+        "The graph knows no test that reaches `take`. 2 fixtures that pytest runs by itself for the tests beside them \
+         lead to it through a message: `first_order` and `next_order`. Whether the code behind the message runs then \
+         is not known."
+    );
+    // What a message says of the code behind it is told once.
+    assert_eq!(
+        ask(&test),
+        "The graph knows no test that reaches `take` through calls, but 1 test leads to it through a message: \
+         `test_one_more`. Whether the code behind the message runs then is not known. The fixture `first_order`, \
+         which pytest runs for every test in `tests/test_api.py` by itself, leads to it through a message."
+    );
+}
+
+/// That it names the thing is a stronger sign than the message, and is told as well.
+#[test]
+fn a_test_that_sends_a_message_and_names_what_takes_it_is_told_for_both() {
+    let test = "import { runWith } from \"./setup\";
+import { take } from \"./take\";
+
+test(\"an order is taken over\", async () => {
+  await runWith(take);
+  await channel.sendToQueue(\"order.created\", \"1\");
+});
+";
+    let a = repo(&[TAKES, ("worker/src/take.test.ts", test)]).ask("which tests cover take");
+    assert_eq!(
+        a.headline,
+        "The graph knows no test that reaches `take` through calls, but 1 test leads to it through a message: \
+         `an_order_is_taken_over`. Whether the code behind the message runs then is not known. Test code names it in \
+         1 more place without calling it."
+    );
+}
+
+#[test]
+fn a_guess_on_the_way_through_a_message_is_in_the_headline() {
+    let api = "from fastapi import FastAPI
+
+app = FastAPI()
+
+
+@app.post(\"/mails\")
+def add_mail(db):
+    db.execute(\"INSERT INTO sent VALUES (1)\")
+";
+    let worker = "export async function take(message) {
+  await fetch(\"http://shop/mails\", { method: \"POST\" });
+}
+
+export async function start(channel) {
+  await channel.consume(\"order.created\", take);
+}
+";
+    let sends = "def test_an_order(channel):\n".to_string() + SENDS;
+    let calls = "from shop.api import add_mail\n\n\ndef test_add_mail(db):\n    add_mail(db)\n";
+    let files = [
+        ("shop/api.py", api),
+        ("worker/src/take.ts", worker),
+        ("tests/test_order.py", &sends),
+        ("tests/test_mail.py", calls),
+    ];
+    let a = repo(&files[..3]).ask("which tests cover add_mail");
+    assert_eq!(
+        a.headline,
+        "The graph knows no test that reaches `add_mail` through calls, but 1 test leads to it through a message, over \
+         a link that was matched by path only: `test_an_order`. Whether the code behind the message runs then is not \
+         known."
+    );
+    let a = repo(&files).ask("which tests cover add_mail");
+    assert_eq!(
+        a.headline,
+        "`add_mail` is covered by at least 1 test: `test_add_mail`. 1 more leads to it through a message, over a link \
+         that was matched by path only; whether the code behind the message runs then is not known."
+    );
+}
+
+#[test]
+fn what_sends_a_message_for_a_test_is_a_helper() {
+    let worker = TAKES.1.to_string() + "\nexport async function runOnce() {\n  await take(\"1\");\n}\n";
+    let test = "import { runOnce } from \"./take\";
+
+async function putOrder(channel) {
+  await channel.sendToQueue(\"order.created\", \"1\");
+}
+
+test(\"an order is taken\", async () => {
+  await putOrder(channel);
+  await runOnce();
+});
+";
+    let a = repo(&[(TAKES.0, &worker), ("worker/src/take.test.ts", test)]).ask("which tests cover take");
+    assert_eq!(a.headline, "`take` is covered by 1 test: `an_order_is_taken`.");
+    let helper = "1 helper is not listed: test code that other test code calls, which is listed instead.";
+    assert!(a.notes.iter().any(|n| n == helper), "{:?}", a.notes);
+}
+
+/// It calls the code, and nobody calls it: the test names it, or the class around it.
+#[test]
+fn what_takes_a_message_for_a_test_is_a_helper() {
+    // `take` gets this message too: the way of the test need not lead over the helper.
+    let by_name = "import { take } from \"./take\";
+
+async function takeOrder(message) {
+  await take(message);
+}
+
+test(\"an order is taken\", async () => {
+  await channel.consume(\"order.created\", takeOrder);
+  await channel.sendToQueue(\"order.created\", \"1\");
+});
+";
+    let by_class = "import { ClientProxy, EventPattern } from \"@nestjs/microservices\";
+import { take } from \"./take\";
+
+class FakeWorker {
+  @EventPattern(\"order.fake\")
+  async takeOrder(order) {
+    await take(order);
+  }
+}
+
+test(\"an order is taken\", async () => {
+  const client: ClientProxy = clientOf(FakeWorker);
+  client.emit(\"order.fake\", \"1\");
+});
+";
+    for tests in [by_name, by_class] {
+        let a = repo(&[TAKES, ("worker/src/take.test.ts", tests)]).ask("which tests cover take");
+        assert_eq!(
+            a.headline,
+            "The graph knows no test that reaches `take` through calls, but 1 test leads to it through a message: \
+             `an_order_is_taken`. Whether the code behind the message runs then is not known."
+        );
+        let helper = "1 helper is not listed: test code that other test code calls, which is listed instead.";
+        assert!(a.notes.iter().any(|n| n == helper), "{:?}", a.notes);
+    }
+}
+
+/// pytest runs each of them by itself, and a `main` at the end of the file is no test beside them.
+#[test]
+fn a_test_that_another_one_calls_is_told_behind_a_message() {
+    let tests = "def test_an_order(channel):\n".to_string()
+        + SENDS
+        + "\n\ndef test_two_orders(channel):\n"
+        + SENDS
+        + SENDS
+        + "\n\ndef test_all(channel):\n    test_an_order(channel)\n    test_two_orders(channel)\n"
+        + "\n\nif __name__ == \"__main__\":\n    test_an_order(None)\n    test_all(None)\n";
+    let a = repo(&[TAKES, ("tests/test_order.py", &tests)]).ask("which tests cover take");
+    assert_eq!(
+        a.headline,
+        "The graph knows no test that reaches `take` through calls, but 3 tests lead to it through a message: \
+         `test_an_order`, `test_two_orders` and `test_all`. Whether the code behind the message runs then is not known."
+    );
+    assert!(!a.notes.iter().any(|n| n.contains("helper")), "{:?}", a.notes);
+}
+
+/// The shortest way of the test goes over the helper and a message. By calls each of the two has a
+/// way of its own, which does not tell that one serves the other.
+#[test]
+fn a_helper_that_sends_a_message_and_calls_the_code_as_well_is_none_of_the_tests() {
+    let row = |names: &[&str]| -> String {
+        let one = |two: &[&str]| format!("export async function {}() {{\n  await {}();\n}}\n", two[0], two[1]);
+        names.windows(2).map(one).collect()
+    };
+    let runs = row(&["runDay", "runShift", "runOnce", "take"]);
+    let checks = row(&["checkDay", "checkShift", "checkOnce", "take"]);
+    let test = "import { checkDay, runDay } from \"./take\";
+
+async function putOrder(channel) {
+  await channel.sendToQueue(\"order.created\", \"1\");
+  await checkDay();
+}
+
+test(\"an order is taken\", async () => {
+  await putOrder(channel);
+  await runDay();
+});
+";
+    let worker = [TAKES.1, &runs, &checks].concat();
+    let a = repo(&[(TAKES.0, &worker), ("worker/src/take.test.ts", test)]).ask("which tests cover take");
+    assert_eq!(a.headline, "`take` is covered by 1 test: `an_order_is_taken`.");
+}
+
+/// A constant does not run: its tests are those of the code that uses it.
+#[test]
+fn a_test_of_the_code_that_uses_a_constant_is_told_whatever_message_is_sent() {
+    let told = |code: &str, tests: &str| {
+        let r = repo(&[("loans/desk.py", code), ("tests/test_desk.py", tests)]);
+        r.ask("which tests cover MOST_BOOKS").headline
+    };
+    // One test sends what another one takes.
+    let code = "MOST_BOOKS = 5\n\n\ndef is_full(books):\n    return len(books) > MOST_BOOKS\n";
+    let tests = "from loans.desk import is_full
+
+
+def test_it_is_said_who_is_full(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"desk.closed\", body=str(is_full([1])))
+
+
+def test_a_message_comes(channel):
+    channel.basic_consume(queue=\"desk.closed\", auto_ack=True)
+";
+    assert_eq!(
+        told(code, tests),
+        "`MOST_BOOKS` has 1 test of code that uses it: `test_it_is_said_who_is_full`."
+    );
+    // One test runs the code and takes what it sends.
+    let code = "MOST_BOOKS = 5
+
+
+def send(channel, books):
+    channel.basic_publish(exchange=\"\", routing_key=\"desk.closed\", body=str(books[:MOST_BOOKS]))
+
+
+def close_desk(channel, books):
+    send(channel, books)
+
+
+def end_of_day(channel, books):
+    close_desk(channel, books)
+";
+    let test = "from loans.desk import end_of_day
+
+
+def test_the_day_ends(channel):
+    end_of_day(channel, [1])
+    channel.basic_consume(queue=\"desk.closed\", auto_ack=True)
+";
+    assert_eq!(
+        told(code, test),
+        "`MOST_BOOKS` has 1 test of code that uses it: `test_the_day_ends`."
+    );
+}
+
+#[test]
 fn a_path_is_shown_step_by_step_and_a_missing_one_is_not_called_impossible() {
     let r = polyglot();
     let a = r.ask("how does createOrder reach sendEmail");

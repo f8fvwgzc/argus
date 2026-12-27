@@ -23,7 +23,7 @@ use crate::table_users::TableUsers;
 use crate::whole_type::places_among;
 use anyhow::Result;
 use argus_core::schema::{compared, last_part as last_part_of_table};
-use argus_core::{kind, method, split_words, Direction, EdgeType, Hit, NodeRec};
+use argus_core::{kind, method, split_words, Direction, EdgeType, Hit};
 use argus_store::GraphStore;
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -294,7 +294,11 @@ fn written_names(task: &str) -> Vec<Written> {
         if w.called {
             push(w.text, Form::Marked, 2);
         } else if is_shaped(w.text) {
-            push(w.text, Form::Shaped, 3);
+            // `src/cart.py:12`, as an editor or a trace writes it, names the file.
+            let target = clean_target(w.text);
+            // A host with a port is no file: `redis.cache:6379`.
+            let has_line = target.lines.is_some() && argus_index::lang_of(&target.text).is_some();
+            push(if has_line { &target.text } else { w.text }, Form::Shaped, 3);
         } else if has_capital(i) && !beside {
             push(w.text, Form::Capital, 3);
         }
@@ -714,15 +718,14 @@ fn rated(store: &dyn GraphStore, said: &Said, hits: Vec<Hit>) -> Result<Vec<(usi
 fn degrees(store: &dyn GraphStore, hits: &[Hit]) -> Result<BTreeMap<String, i64>> {
     // The ids of what counts for each.
     let mut parts: BTreeMap<&String, Vec<String>> = BTreeMap::new();
-    let mut written: BTreeMap<&str, Vec<NodeRec>> = BTreeMap::new();
+    let types = hits.iter().filter(|h| is_type(&h.kind));
+    let files: BTreeSet<&str> = types.map(|h| h.file_path.as_str()).collect();
+    let written = store.symbols_of_files(&files.into_iter().collect::<Vec<_>>())?;
     for h in hits {
         let own = parts.entry(&h.id).or_insert_with(|| vec![h.id.clone()]);
         if is_type(&h.kind) {
-            if !written.contains_key(h.file_path.as_str()) {
-                written.insert(&h.file_path, store.symbols_of_file(&h.file_path)?);
-            }
             let inside = format!("{}.", h.qualified_name);
-            let members = written[h.file_path.as_str()].iter();
+            let members = written.get(&h.file_path).into_iter().flatten();
             let members = members.filter(|n| n.qualified_name.starts_with(&inside));
             own.extend(members.map(|n| n.id.clone()));
         }
@@ -774,7 +777,7 @@ pub fn find_seeds(store: &dyn GraphStore, task: &str, opts: &SeedOptions) -> Res
 }
 
 /// Where the work on a task starts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StartingPoints {
     /// The best first.
     pub seeds: Vec<Seed>,
@@ -783,6 +786,8 @@ pub struct StartingPoints {
     pub left_out: Vec<Alike>,
     /// ... and when the task names a file of code, none is in it.
     pub names_a_file: bool,
+    /// The files that the task names, those too that are no code.
+    pub files: BTreeSet<String>,
     /// Of each name that is only another name of starting points, a sentence that says so.
     pub second_names: Vec<String>,
 }
@@ -864,6 +869,7 @@ pub fn starting_points(store: &dyn GraphStore, task: &str, opts: &SeedOptions) -
         second_names: second_names.collect(),
         seeds,
         names_a_file,
+        files: asked.files,
     })
 }
 
@@ -1061,5 +1067,10 @@ mod tests {
         assert_eq!(names("GET /health is slow, add `--json` to it"), ["json!", "health!"]);
         assert_eq!(names("GET /health calls health()"), ["health"]);
         assert_eq!(names("`/src/orders.py` and `.save()`"), ["src/orders.py", "save"]);
+        // The line behind a file is no part of its name.
+        assert_eq!(
+            names("total (src/orders.py:12:5) and cart.ts#L3 fail, see tests/test_cart.py::test_total"),
+            ["src/orders.py", "cart.ts", "tests/test_cart.py::test_total"]
+        );
     }
 }

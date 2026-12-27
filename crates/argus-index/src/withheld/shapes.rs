@@ -108,7 +108,12 @@ pub(super) fn known_keys(text: &str) -> Vec<Range<usize>> {
 fn key_end(text: &[u8], (start, least, signs): &(&str, usize, &[u8])) -> Option<usize> {
     let rest = text.strip_prefix(start.as_bytes())?;
     let is_part = |b: &u8| b.is_ascii_alphanumeric() || signs.contains(b);
-    let length = rest.iter().position(|b| !is_part(b)).unwrap_or(rest.len());
+    // A run that is longer than any key is none, and is not read to its end from each place in it.
+    let near = &rest[..rest.len().min(LONGEST_KEY + 1)];
+    let length = near.iter().position(|b| !is_part(b)).unwrap_or(near.len());
+    if length > LONGEST_KEY {
+        return None;
+    }
     // The point at the end of a sentence is no part of the key.
     let length = rest[..length].iter().rposition(u8::is_ascii_alphanumeric)? + 1;
     let body = &rest[..length];

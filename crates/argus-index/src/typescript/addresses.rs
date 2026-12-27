@@ -31,6 +31,10 @@ const MOST_VALUES: usize = 4;
 /// hundreds of times, and is no address.
 const MOST_ADDED: usize = 30;
 
+/// Most texts that a name can have. Each one that is put behind it only sometimes doubles them, and
+/// behind six such parts of a path nobody asks for all of them.
+const MOST_TEXTS: usize = 64;
+
 /// Most members of an object that are read.
 const MOST_MEMBERS: usize = 300;
 
@@ -514,6 +518,9 @@ impl<'c, 's, 't> Addresses<'c, 's, 't> {
                 longer.extend(found);
             }
             found = settled(longer);
+            if found.len() > MOST_TEXTS {
+                return vec![self.unnamed(at)];
+            }
         }
         found
     }

@@ -4,7 +4,7 @@
 use crate::may_run::{by_id, calls_of_bases, calls_of_constructors};
 use crate::names::{display_name, family};
 use crate::roles::Role;
-use crate::traverse::{open_uses, with_members};
+use crate::traverse::{members_of_each, open_uses};
 use anyhow::Result;
 use argus_core::{kind, method, property, unresolved_id, Direction, EdgeRec, EdgeType, NodeLabel, NodeRec};
 use argus_index::role;
@@ -137,8 +137,8 @@ struct Parts(BTreeMap<String, (NodeRec, Vec<usize>)>);
 impl Parts {
     fn read(store: &dyn GraphStore, things: &[NodeRec]) -> Result<Parts> {
         let mut parts: BTreeMap<String, (NodeRec, Vec<usize>)> = BTreeMap::new();
-        for (i, thing) in things.iter().enumerate() {
-            for part in with_members(store, std::slice::from_ref(thing))? {
+        for (i, members) in members_of_each(store, things)?.into_iter().enumerate() {
+            for part in members {
                 parts.entry(part.id.clone()).or_insert((part, Vec::new())).1.push(i);
             }
         }

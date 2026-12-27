@@ -477,6 +477,9 @@ impl<'a, 't> Strings<'a, 't> {
     }
 
     fn add_macro_tokens(&self, name: &str, tokens: At, want: For, depth: usize, out: &mut Text) -> bool {
+        if depth > DEPTH {
+            return false;
+        }
         match name {
             "concat" | "concatcp" | "indoc" => {
                 let mut text = Text::default();

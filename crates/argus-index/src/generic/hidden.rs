@@ -37,7 +37,7 @@ pub(super) fn receivers(
     if !names.may_be_local(src, 0) {
         return Vec::new();
     }
-    let found = blocks::local_calls(lang, file.tree.root_node(), file.src, &names);
+    let found = blocks::local_calls(lang, file.tree.root_node(), file.of_nodes, &names);
     let mut local: Vec<usize> = found
         .into_iter()
         .filter(|(_, meaning)| *meaning == bound::VALUE)

@@ -4,9 +4,10 @@
 //! does not have to run `git log` and read diffs to find out.
 
 use anyhow::Result;
-use argus_core::{file_id, memory_kind, MemoryRec};
+use argus_core::{file_id, memory_kind, AppRecord, MemoryRec};
 use argus_store::GraphStore;
 use std::collections::HashSet;
+use std::path::Path;
 
 /// One commit, as the indexer reads it from git.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -39,6 +40,11 @@ pub fn commit_key(sha: &str) -> String {
     format!("commit:{}", &sha[..sha.len().min(12)])
 }
 
+/// The id of a commit's fact.
+fn fact_id(commit: &Commit) -> String {
+    argus_core::stable_id(&["memory", &commit_key(&commit.sha)])
+}
+
 fn text_of(c: &Commit) -> String {
     let short = &c.sha[..c.sha.len().min(7)];
     let what = if c.merge { "Merged" } else { "Commit" };
@@ -56,19 +62,18 @@ fn text_of(c: &Commit) -> String {
     text.chars().take(crate::MAX_FACT_CHARS).collect()
 }
 
-/// Store the commits that are not in memory yet. `commits` is newest first;
-/// the walk stops at the first commit already stored, so a repeated call costs
-/// one lookup. Returns how many were stored.
+/// Store the commits that are not in memory yet. `commits` is newest first. Each of them is
+/// looked up: the commits of a branch that was merged now can be older than some that are
+/// known. The newest is stored last, so what a stopped call left out is stored by the next one.
+/// Returns how many were stored.
 pub fn ingest_commits(store: &dyn GraphStore, commits: &[Commit], now: i64) -> Result<usize> {
+    let ids: Vec<String> = commits.iter().map(fact_id).collect();
+    let known: HashSet<String> = store.get_memories(&ids)?.into_iter().map(|fact| fact.id).collect();
     let indexed: HashSet<String> = store.file_hashes()?.into_keys().collect();
     let mut stored = 0;
-    for c in commits {
-        if c.sha.is_empty() || c.subject.trim().is_empty() {
+    for (c, id) in commits.iter().zip(ids).rev() {
+        if c.sha.is_empty() || c.subject.trim().is_empty() || known.contains(&id) {
             continue;
-        }
-        let key = commit_key(&c.sha);
-        if !store.memories_by_key(&key)?.is_empty() {
-            break;
         }
         let mut tags = vec!["commit".to_string()];
         if c.merge {
@@ -86,10 +91,10 @@ pub fn ingest_commits(store: &dyn GraphStore, commits: &[Commit], now: i64) -> R
                 .collect()
         };
         store.put_memory(&MemoryRec {
-            id: argus_core::stable_id(&["memory", &key]),
+            id,
             kind: memory_kind::EXPERIENCE.to_string(),
             text: text_of(c),
-            key,
+            key: commit_key(&c.sha),
             tags,
             source: SOURCE.to_string(),
             created_at: now,
@@ -104,17 +109,27 @@ pub fn ingest_commits(store: &dyn GraphStore, commits: &[Commit], now: i64) -> R
     Ok(stored)
 }
 
-/// Commits read per call at most. The walk stops earlier at the first commit
-/// already in memory, so this bounds only the first run on a long history.
+/// Commits read at most each time there is a new one.
 pub const HISTORY_DEPTH: usize = 200;
 
+/// The kind of the records that say up to which commit the history of a folder was read. Only for a
+/// newest commit that is no fact itself: an empty one, or one that changed nothing in the folder.
+const READ_RECORDS: &str = "history";
+
 /// Read the repository's recent history from git and store what is new.
-pub fn ingest_repo_history(store: &dyn GraphStore, root: &std::path::Path, now: i64) -> Result<usize> {
-    // Nothing new since the last call: one lookup, no walk.
-    match argus_index::git::head_commit(root) {
-        Some(head) if !store.memories_by_key(&commit_key(&head))?.is_empty() => return Ok(0),
-        None => return Ok(0),
-        _ => {}
+pub fn ingest_repo_history(store: &dyn GraphStore, root: &Path, now: i64) -> Result<usize> {
+    let Some(head) = argus_index::git::head_commit(root) else {
+        return Ok(0);
+    };
+    let folder = root.canonicalize()?.to_string_lossy().to_string();
+    let is_fact = || store.memories_by_key(&commit_key(&head)).map(|facts| !facts.is_empty());
+    let was_read = || {
+        let last = store.get_record(READ_RECORDS, &folder).ok().flatten();
+        last.is_some_and(|last| last.data == head)
+    };
+    // Nothing new since the last call: no walk.
+    if is_fact()? || was_read() {
+        return Ok(0);
     }
     let commits: Vec<Commit> = argus_index::git::recent_commits(root, HISTORY_DEPTH)?
         .into_iter()
@@ -127,6 +142,17 @@ pub fn ingest_repo_history(store: &dyn GraphStore, root: &std::path::Path, now: 
         })
         .collect();
     let stored = ingest_commits(store, &commits, now)?;
+    if !is_fact()? {
+        let last = AppRecord {
+            kind: READ_RECORDS.to_string(),
+            id: folder,
+            updated_at: now,
+            data: head.clone(),
+            ..AppRecord::default()
+        };
+        // Without it the next call only reads the same commits again.
+        let _ = store.put_records(&[last]);
+    }
     if stored > 0 {
         // Nothing left to recover when the process is stopped after this.
         let _ = store.checkpoint();

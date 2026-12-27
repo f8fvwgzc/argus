@@ -453,7 +453,19 @@ fn the_work_starts_in_the_file_that_is_named() {
         ("tests/shop/test_parcel.py", "def test_weight():\n    assert 1\n"),
     ]);
     // No word of the request is in it: it starts at what is used most there.
-    assert_eq!(places(&store, "shop/pages.py is slow")[0], "pages.show_pages");
+    for name in [
+        "shop/pages.py",
+        "pages.py:6",
+        "shop/pages.py:6:12",
+        "`pages.py:6`",
+        "pages.py#L6",
+    ] {
+        assert_eq!(
+            places(&store, &format!("`save` in {name} is slow"))[0],
+            "pages.show_pages",
+            "{name}"
+        );
+    }
     // It has no `save`, and that all lie in the folder `shop` does not tell which is meant.
     let found = places(&store, "`save` in shop/pages.py is slow");
     assert_eq!(found[0], "pages.show_pages");

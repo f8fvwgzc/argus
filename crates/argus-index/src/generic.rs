@@ -61,9 +61,54 @@ pub(crate) fn grammar_and_text<'s>(
     let grammar = &GRAMMARS[position(grammar_lang(path, src, lang))?];
     let text = match grammar.semicolons {
         true => Cow::Owned(text::with_semicolons(src).0),
-        false => Cow::Borrowed(src),
+        false => readable(src, grammar.lang),
     };
     Some((grammar.lang, grammar.language.into(), text))
+}
+
+/// The text that a grammar is given. Three scanners in C cannot take every text, and nothing can
+/// stop them. Kotlin's never ends when the file ends in an annotation without a line break, and
+/// Perl's when it ends inside a here-document. Ruby's ends the whole program when more than 255
+/// characters stand right behind `<<`, in quotes or as one name, which it takes for the name of
+/// a here-document. Nothing in the text moves, but there can be more behind it. It is for the
+/// parser alone: what is shown of a file is [`text_of_nodes`].
+fn readable<'s>(src: &'s [u8], lang: &str) -> Cow<'s, [u8]> {
+    match lang {
+        lang::KOTLIN if !src.ends_with(b"\n") => Cow::Owned([src, b"\n"].concat()),
+        lang::PERL if src.windows(2).any(|w| w == b"<<") => Cow::Owned([src, b"\n1;\n"].concat()),
+        lang::RUBY => {
+            let mut text = Cow::Borrowed(src);
+            for at in (0..src.len().saturating_sub(2)).filter(|at| src[*at..].starts_with(b"<<")) {
+                let behind = &src[at + 2..];
+                let behind = behind
+                    .strip_prefix(b"~")
+                    .or(behind.strip_prefix(b"-"))
+                    .unwrap_or(behind);
+                let is_name = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || !b.is_ascii();
+                let is_long = match behind.split_first() {
+                    Some((quote @ (b'"' | b'\'' | b'`'), name)) => {
+                        name.iter().take_while(|b| *b != quote).take(256).count()
+                    }
+                    _ => behind.iter().take_while(|b| is_name(b)).take(256).count(),
+                } > 255;
+                if is_long {
+                    text.to_mut()[at..at + 2].copy_from_slice(b"+ ");
+                }
+            }
+            text
+        }
+        _ => Cow::Borrowed(src),
+    }
+}
+
+/// The text in which the nodes of a tree are looked up that was made of `read`, for the file `src`:
+/// the file itself, unless `read` is longer and a node can reach behind its end.
+pub(crate) fn text_of_nodes<'s>(src: &'s [u8], read: &'s [u8]) -> &'s [u8] {
+    if read.len() == src.len() {
+        src
+    } else {
+        read
+    }
 }
 
 /// Compiled tags queries, built the first time a language is parsed.
@@ -189,6 +234,8 @@ struct File<'a> {
     grammar: &'a Grammar,
     is_test: bool,
     tree: Tree,
+    /// See [`text_of_nodes`].
+    of_nodes: &'a [u8],
 }
 
 /// Parse one file of a language read through a grammar and a tags query.
@@ -196,7 +243,9 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
     let lang = grammar_lang(rel_path, src, lang);
     let large = src.len() > CALLS_UP_TO_BYTES;
     let i = position(lang).with_context(|| format!("no grammar for language {lang:?}"))?;
-    let (tags, tree) = tags_for(tags_query(i)?, &GRAMMARS[i], src).with_context(|| format!("tags of {rel_path}"))?;
+    let read = readable(src, lang);
+    let (tags, tree) =
+        tags_for(tags_query(i)?, &GRAMMARS[i], src, &read).with_context(|| format!("tags of {rel_path}"))?;
     let text = String::from_utf8_lossy(src);
     let file = File {
         path: rel_path,
@@ -208,6 +257,7 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
         grammar: &GRAMMARS[i],
         is_test: text::is_test_path(rel_path),
         tree,
+        of_nodes: text_of_nodes(src, &read),
     };
     let module = module_name(rel_path);
     let module_id = symbol_id(rel_path, &module, kind::MODULE);
@@ -248,7 +298,7 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
         }
         out.imports = imports;
     } else if file.grammar.lang == lang::RUST {
-        out.imports = rust_uses::sites(rel_path, file.tree.root_node(), src);
+        out.imports = rust_uses::sites(rel_path, file.tree.root_node(), file.of_nodes);
     } else {
         out.imports = crate::packages::imports(rel_path, file.grammar.lang, &text);
     }
@@ -266,28 +316,69 @@ pub fn parse_generic(rel_path: &str, service: &str, src: &[u8], hash: &str, lang
         out.facts.extend(rust_types(&file, &calls, &defs, &ids, &module_id));
     }
     if !large {
-        crate::receivers::add(&mut out, rel_path, file.grammar.lang, file.grammar.language.into(), src);
-        crate::jvm_types::add(&mut out, rel_path, file.grammar.lang, file.grammar.language.into(), src);
+        crate::receivers::add(
+            &mut out,
+            rel_path,
+            file.grammar.lang,
+            file.grammar.language.into(),
+            &read,
+        );
+        crate::jvm_types::add(
+            &mut out,
+            rel_path,
+            file.grammar.lang,
+            file.grammar.language.into(),
+            &read,
+        );
         let hidden = hidden::receivers(&file, &calls, &defs, &ids, &module_id, &out);
         out.facts.extend(hidden);
-        crate::type_uses::add(&mut out, rel_path, file.grammar.lang, file.tree.root_node(), src);
-        crate::stacks::add(&mut out, rel_path, file.grammar.lang, file.grammar.language.into(), src);
+        crate::type_uses::add(
+            &mut out,
+            rel_path,
+            file.grammar.lang,
+            file.tree.root_node(),
+            file.of_nodes,
+        );
+        crate::stacks::add(
+            &mut out,
+            rel_path,
+            file.grammar.lang,
+            file.grammar.language.into(),
+            &read,
+        );
     }
-    crate::members::add(&mut out, rel_path, file.grammar.lang, file.tree.root_node(), src);
+    crate::members::add(
+        &mut out,
+        rel_path,
+        file.grammar.lang,
+        file.tree.root_node(),
+        file.of_nodes,
+    );
     if file.grammar.lang == lang::RUST {
-        crate::kept::add(&mut out, rel_path, lang::RUST, file.tree.root_node(), src, false);
+        crate::kept::add(
+            &mut out,
+            rel_path,
+            lang::RUST,
+            file.tree.root_node(),
+            file.of_nodes,
+            false,
+        );
     }
     unique_ids(&mut out);
     Ok(out)
 }
 
-/// Every tag of a file, and its syntax tree. A grammar that needs `;` where a
-/// newline ends a statement reads the file with them written out; the tags are
-/// then moved back to the offsets of `src`.
-fn tags_for<'q>(query: &'q TagsQuery, grammar: &Grammar, src: &[u8]) -> Result<(Vec<Tag<'q>>, Tree)> {
-    let tree = query.parse(src)?;
+/// Every tag of a file, and the syntax tree of `read` ([`readable`]). A grammar that
+/// needs `;` where a newline ends a statement reads the file with them written out; the
+/// tags are then moved back to the offsets of `src`.
+fn tags_for<'q>(query: &'q TagsQuery, grammar: &Grammar, src: &[u8], read: &[u8]) -> Result<(Vec<Tag<'q>>, Tree)> {
+    let tree = query.parse(read)?;
     if !grammar.semicolons {
-        return Ok((query.tags(&tree, src), tree));
+        let mut tags = query.tags(&tree, text_of_nodes(src, read));
+        // What was put behind the file is no part of it.
+        tags.retain(|t| t.name_range.end <= src.len());
+        tags.iter_mut().for_each(|t| t.range.end = t.range.end.min(src.len()));
+        return Ok((tags, tree));
     }
     let (parsed, inserted) = text::with_semicolons(src);
     let mut tags = query.tags(&query.parse(&parsed)?, &parsed);
@@ -544,7 +635,7 @@ fn local_calls<'t, 'q: 't>(
     if !calls.may_be_local(src, packages.code) {
         return Vec::new();
     }
-    let mut local: Vec<(usize, &str)> = blocks::local_calls(lang, file.tree.root_node(), file.src, &calls)
+    let mut local: Vec<(usize, &str)> = blocks::local_calls(lang, file.tree.root_node(), file.of_nodes, &calls)
         .into_iter()
         .collect();
     local.sort_by_key(|(at, _)| *at);
@@ -586,7 +677,7 @@ fn is_member(lang: &str, before: &[u8]) -> bool {
 /// its declarations name, and of what a `use` in a function brings in for the calls there.
 fn rust_types(file: &File, calls: &[&Tag], defs: &[Definition], ids: &[String], module_id: &str) -> Vec<FactSite> {
     let called: HashSet<usize> = calls.iter().map(|t| t.name_range.start).collect();
-    let read = rust::read(file.src, file.tree.root_node(), &called);
+    let read = rust::read(file.of_nodes, file.tree.root_node(), &called);
     let asked = read.receivers.iter().map(|r| r.call);
     let at: Vec<usize> = asked.chain(read.brought.iter().map(|b| b.call)).collect();
     let owners = innermost(defs, at.iter().copied());

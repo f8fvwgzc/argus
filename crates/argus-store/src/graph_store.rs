@@ -144,6 +144,12 @@ pub trait GraphStore: Send + Sync {
         self.symbols_in_file(path)
     }
 
+    /// What [`symbols_of_file`](Self::symbols_of_file) gives for each of these files, by its path.
+    fn symbols_of_files(&self, paths: &[&str]) -> Result<HashMap<String, Vec<NodeRec>>> {
+        let of_file = |path: &&str| Ok((path.to_string(), self.symbols_of_file(path)?));
+        paths.iter().map(of_file).collect()
+    }
+
     /// What depends on symbol `id` by an edge written in the source (a static
     /// call, reference, base or interface): for each edge the file it is
     /// written in, and whether the symbol it starts at is a test. At most

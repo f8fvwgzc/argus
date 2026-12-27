@@ -8,8 +8,9 @@ use crate::ask::{folders_in_common, is_of_a_test, Guess, Named, Names, Place};
 use crate::definitions::Lines;
 use crate::may_run::{calls_of_bases, ThroughBases};
 use crate::names::display_name;
+use crate::ontology::has_message;
 use crate::seeds::{Alike, StartingPoints};
-use crate::traverse::{Reached, Walk};
+use crate::traverse::{way_from, Reached, Walk};
 use crate::users::is_property;
 use anyhow::Result;
 use argus_core::{method, EdgeRec, EdgeType, NodeLabel, NodeRec};
@@ -27,11 +28,16 @@ pub(super) struct Around<'a> {
     pub starts: &'a [&'a NodeRec],
     /// Who uses them, without tests ...
     pub users: &'a [&'a Reached],
-    /// ... and the tests.
+    /// ... and the tests, ...
     pub tests: &'a [&'a Reached],
+    /// ... those apart that are linked to them through a message, ...
+    pub by_message: &'a [&'a Reached],
+    /// ... and the ids of the fixtures among these.
+    pub fixtures: &'a HashSet<String>,
     /// There are more users, or there can be some that nothing links.
     pub more_users: bool,
     pub more_tests: bool,
+    pub more_by_message: bool,
     /// What lies between the starting points and the others, users or not.
     pub on_the_way: &'a [&'a Reached],
     /// The tests are further away than users are followed.
@@ -117,21 +123,54 @@ pub(super) fn in_short(found: &Around, first: &[String], about: &[String]) -> Ve
         ));
     }
     out.extend(about.iter().map(|line| format!("- {line}")));
-    if let Some(nearest) = found.tests.first() {
-        let far = match found.tests.len() {
-            _ if !found.is_far => String::new(),
-            1 => format!(", in {} steps", nearest.hops),
-            _ => format!(", the nearest in {} steps", nearest.hops),
+    let far = |tests: &[&Reached]| match tests {
+        [one] if found.is_far => format!(", in {} steps", one.hops),
+        [nearest, ..] if found.is_far => format!(", the nearest in {} steps", nearest.hops),
+        _ => String::new(),
+    };
+    let how = |tests: &[&Reached]| guessed(tests, found.on_the_way).map_or(String::new(), |why| format!(", {why}"));
+    let it = if found.starts.len() == 1 { "it" } else { "them" };
+    let are = if found.by_message.len() == 1 { "is" } else { "are" };
+    let more = if found.more_by_message { "At least " } else { "" };
+    let is_of_code = found.starts.iter().any(|n| is_code(n));
+    let linked = found.by_message.len() - found.fixtures.len();
+    if !found.tests.is_empty() {
+        let others = match found.by_message.is_empty() {
+            true => String::new(),
+            false => format!(
+                " {more}{} {are} linked to {it} through a message{}.",
+                with_fixtures(linked, format!("{linked} more"), found.fixtures.len()),
+                how(found.by_message)
+            ),
         };
-        let guessed = guessed(found.tests, found.on_the_way);
         out.push(format!(
-            "- Covered by {}{} test(s) in {}{far}{}.",
+            "- Covered by {}{} test(s) in {}{}{}.{others}",
             at_least(found.more_tests),
             found.tests.len(),
             files(found.tests),
-            guessed.map_or(String::new(), |why| format!(", {why}"))
+            far(found.tests),
+            how(found.tests)
         ));
-    } else if found.starts.iter().any(|n| is_code(n)) {
+    } else if !found.by_message.is_empty() {
+        // That no test runs it says something of code, and not of a test or a file.
+        let (nobody, it) = match is_of_code {
+            true => {
+                let but = match found.more_tests {
+                    true => ", but not all that may lead there is known",
+                    false => "",
+                };
+                (format!("No test is known to run {what}{but}. "), it)
+            }
+            false => (String::new(), what.as_str()),
+        };
+        out.push(format!(
+            "- {nobody}{more}{} in {} {are} linked to {it} through a message{}{}.",
+            with_fixtures(linked, count_of(linked, "test"), found.fixtures.len()),
+            files(found.by_message),
+            far(found.by_message),
+            how(found.by_message)
+        ));
+    } else if is_of_code {
         out.push(match found.more_tests {
             true => format!("- No test was found that reaches {what}, but not all that may lead there is known."),
             false => format!("- The graph knows no test that reaches {what}."),
@@ -141,6 +180,14 @@ pub(super) fn in_short(found: &Around, first: &[String], about: &[String]) -> Ve
         out.insert(0, "\n## In short".to_string());
     }
     out
+}
+
+/// `2 tests and 1 fixture`, with what is `said` of the tests, which can be none. A fixture serves
+/// the tests beside it and is no test.
+pub(crate) fn with_fixtures(tests: usize, said: String, fixtures: usize) -> String {
+    let fixtures = (fixtures > 0).then(|| count_of(fixtures, "fixture"));
+    let all: Vec<String> = (tests > 0).then_some(said).into_iter().chain(fixtures).collect();
+    all.join(" and ")
 }
 
 /// How far away the code is that uses the starting points: `, directly` or `: 3
@@ -165,19 +212,15 @@ fn by_steps(users: &[&Reached]) -> String {
 
 /// `3 of them matched by name only`: how many of `found` rest on a guess, and on which.
 /// `None` when all of them are sure.
-fn guessed(found: &[&Reached], on_the_way: &[&Reached]) -> Option<String> {
+pub(crate) fn guessed(found: &[&Reached], on_the_way: &[&Reached]) -> Option<String> {
     let guesses: Vec<&Reached> = found.iter().copied().filter(|r| r.method != method::STATIC).collect();
     if guesses.is_empty() {
         return None;
     }
     let by_id: HashMap<&str, &Reached> = on_the_way.iter().map(|r| (r.node.id.as_str(), *r)).collect();
     let why = guesses.iter().map(|r| {
-        let mut links = Vec::new();
-        let mut at = Some(*r);
-        while let Some(r) = at {
-            links.extend((r.via.method != method::STATIC).then(|| Guess::of(&r.via)));
-            at = by_id.get(r.parent.as_str()).copied();
-        }
+        let way = way_from(r, &by_id).into_iter();
+        let links: Vec<Guess> = way.filter(|e| e.method != method::STATIC).map(Guess::of).collect();
         match links.is_empty() {
             // Two pieces of code that meet at the name of a table.
             true => Guess::Other,
@@ -193,6 +236,15 @@ fn guessed(found: &[&Reached], on_the_way: &[&Reached]) -> Option<String> {
         n if n == found.len() => format!("all {}", why.words()),
         n => format!("{n} of them {}", why.words()),
     })
+}
+
+/// `tests`, and apart from them those that are linked to a starting point through a message.
+pub(super) fn by_message_apart<'a>(
+    tests: Vec<&'a Reached>,
+    on_the_way: &[&'a Reached],
+) -> (Vec<&'a Reached>, Vec<&'a Reached>) {
+    let by_id: HashMap<&str, &Reached> = on_the_way.iter().map(|r| (r.node.id.as_str(), *r)).collect();
+    tests.into_iter().partition(|r| !has_message(way_from(r, &by_id)))
 }
 
 /// Who is known to use a starting point.

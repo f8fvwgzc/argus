@@ -754,7 +754,7 @@ impl<'r, 'a> Typed<'r, 'a> {
         // known here (`List` and `IEnumerable`).
         let is_here = || self.resolver.ix.named_iter(to, Want::Type).next().is_some();
         let fits = match symbol {
-            Some(symbol) => self.names_base(symbol, to, BASES),
+            Some(symbol) => self.names_base(symbol, to, BASES, &mut HashMap::new()),
             None => !is_here(),
         };
         fits.then_some(to)
@@ -767,14 +767,20 @@ impl<'r, 'a> Typed<'r, 'a> {
     }
 
     /// Whether a type, or a base of it, names the base `name`.
-    fn names_base(&self, of: &'a SymbolRec, name: &str, depth: u8) -> bool {
+    fn names_base(&self, of: &'a SymbolRec, name: &str, depth: u8, passed: &mut HashMap<&'a str, u8>) -> bool {
+        // By many ways to one base: with as much depth it was looked at already, in vain.
+        if passed.get(of.id.as_str()).is_some_and(|before| *before >= depth) {
+            return false;
+        }
+        passed.insert(&of.id, depth);
         let parts = self.types.parts(of);
         let mut written = parts
             .iter()
             .flat_map(|(part, _)| self.stated.bases.get(part.id.as_str()).into_iter().flatten());
         let is_named = written.any(|base| plain(base.ty).rsplit('.').next() == Some(name));
-        let above = |base: &Meant<'a>| matches!(base, Meant::One(base, _) if self.names_base(base, name, depth - 1));
-        is_named || (depth > 0 && self.bases_of(of).iter().any(above))
+        let mut above =
+            |base: &Meant<'a>| matches!(base, Meant::One(base, _) if self.names_base(base, name, depth - 1, passed));
+        is_named || (depth > 0 && self.bases_of(of).iter().any(&mut above))
     }
 
     /// The type a member is written in.
@@ -1114,6 +1120,17 @@ impl<'r, 'a> Typed<'r, 'a> {
 
     /// The type of the field `name` of a type or of a base of it.
     fn field(&self, of: &'a SymbolRec, name: &str, depth: u8) -> Option<(&'a SymbolRec, Said<'a>)> {
+        self.field_of(of, name, depth, &mut HashMap::new())
+    }
+
+    /// `known`: what was found for a type with that much depth left. Many ways can lead to one.
+    fn field_of(
+        &self,
+        of: &'a SymbolRec,
+        name: &str,
+        depth: u8,
+        known: &mut HashMap<(&'a str, u8), Option<(&'a SymbolRec, Said<'a>)>>,
+    ) -> Option<(&'a SymbolRec, Said<'a>)> {
         for (part, _) in self.types.parts(of) {
             if let Some(written) = self.stated.fields.get(&(part.id.as_str(), name)) {
                 return written.map(|w| (part, w));
@@ -1122,16 +1139,22 @@ impl<'r, 'a> Typed<'r, 'a> {
         if depth == 0 {
             return None;
         }
+        let key = (of.id.as_str(), depth);
+        if let Some(found) = known.get(&key) {
+            return *found;
+        }
         let mut found = None;
         for base in self.bases_of(of) {
             let Meant::One(base, _) = base else { continue };
-            if let Some(hit) = self.field(base, name, depth - 1) {
+            if let Some(hit) = self.field_of(base, name, depth - 1, known) {
                 if found.is_some_and(|f| f != hit) {
-                    return None;
+                    found = None;
+                    break;
                 }
                 found = Some(hit);
             }
         }
+        known.insert(key, found);
         found
     }
 
@@ -1201,6 +1224,10 @@ impl<'r, 'a> Typed<'r, 'a> {
         let Some(written) = Written::of(said.ty) else {
             return Value::Unwritten;
         };
+        // This step counts as well: two files can give a constant to each other.
+        let Some(left) = left.checked_sub(1) else {
+            return Value::Unwritten;
+        };
         // A fact names types, functions and packages. A variable that is called
         // like one of them (`store := store.Open()`) is not meant.
         let at = At { line: 0, ..at };
@@ -1208,19 +1235,19 @@ impl<'r, 'a> Typed<'r, 'a> {
             // `((Shop) _).store`: a field of a type.
             _ if written.cast.is_some() && !said.from.is_empty() => {
                 let of = self.of_type(user, at.file, said.from);
-                self.behind(at, of, &written.steps, left - 1)
+                self.behind(at, of, &written.steps, left)
             }
-            Some((first, behind)) if !said.from.is_empty() && left > 1 => {
+            Some((first, behind)) if !said.from.is_empty() && left > 0 => {
                 let value = match first.is_call {
                     true => match self.types.rust_function(user, at.file, said.from) {
-                        Some((found, sure)) => self.returned(found, None, sure, left - 1),
+                        Some((found, sure)) => self.returned(found, None, sure, left),
                         None => Value::Unwritten,
                     },
                     false => self.of_type(user, at.file, said.from),
                 };
-                self.behind(at, value, behind, left - 1)
+                self.behind(at, value, behind, left)
             }
-            _ => self.value(user, at, &written, left - 1),
+            _ => self.value(user, at, &written, left),
         };
         match self.not_made_by_another(value) {
             Value::Of(ty) if ty.wrapped != Wrapped::No => Value::Of(Type {
@@ -1462,7 +1489,7 @@ impl<'r, 'a> Typed<'r, 'a> {
                     file: &function.file_path,
                     line: function.start_line,
                 };
-                self.of_fact(function, at, written, left.max(1))
+                self.of_fact(function, at, written, left)
             }
         };
         let value = match value {

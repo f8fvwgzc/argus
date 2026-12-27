@@ -188,6 +188,28 @@ impl Target {
     }
 }
 
+/// The address of the daemon for a command that asks it something: the one it was `given`
+/// (`--daemon` or ARGUS_DAEMON), else where one answers.
+pub fn address(given: Option<&str>) -> String {
+    let target = match Places::detect() {
+        Ok(places) if given.is_none_or(|url| url.trim().is_empty()) => where_one_answers(&System, places),
+        _ => Target::resolve(None, given, || None),
+    };
+    target.url
+}
+
+/// Where `argus daemon` looks for the daemon, but the usual port when an Argus answers only there: in
+/// Docker, or in a terminal beside a login item that is stopped.
+fn where_one_answers(host: &dyn Host, places: Places) -> Target {
+    let found = Daemon::new(host, places, None, None).target;
+    let usual = Target::local(DEFAULT_PORT);
+    let answers = |at: &Target| host.health(&at.url).is_some_and(|health| health["name"] == names::BIN);
+    if found != usual && !answers(&found) && answers(&usual) {
+        return usual;
+    }
+    found
+}
+
 /// The port of `http://host:port/...`.
 pub fn port_of_url(url: &str) -> Option<u16> {
     let rest = url.trim().split_once("://").map_or(url.trim(), |(_, rest)| rest);
@@ -1055,6 +1077,34 @@ mod tests {
             let daemon = Daemon::new(&host, places(home.path()), None, None);
             assert_eq!(daemon.target.port, port, "{runs_on:?} {command}");
         }
+    }
+
+    #[test]
+    fn a_command_asks_the_usual_port_when_an_argus_answers_only_there() {
+        let home = tempfile::tempdir().unwrap();
+        let p = places(home.path());
+        std::fs::create_dir_all(p.plist().parent().unwrap()).unwrap();
+        let args = strings(&["/x/argus", "serve", "--port", "8791"]);
+        std::fs::write(p.plist(), plist_xml(LAUNCHD_LABEL, &args, home.path(), &p.log())).unwrap();
+        let other = || Some(json!({"ok": true}));
+        // What answers on the port of the login item, and then on the usual one.
+        for (answers, port) in [
+            (vec![health("0.5.4")], 8791),
+            (vec![None, health("0.5.4")], 8787),
+            (vec![other(), health("0.5.4")], 8787),
+            (vec![None, other()], 8791),
+            (vec![None, None], 8791),
+        ] {
+            let host = FakeHost::new();
+            host.healths(answers.clone());
+            assert_eq!(where_one_answers(&host, p.clone()), Target::local(port), "{answers:?}");
+        }
+        // Nothing is asked where only the usual port is known.
+        let empty = tempfile::tempdir().unwrap();
+        let host = FakeHost::new();
+        host.healths(vec![other(), other()]);
+        assert_eq!(where_one_answers(&host, places(empty.path())), Target::local(8787));
+        assert_eq!(host.health.borrow().len(), 2);
     }
 
     #[test]

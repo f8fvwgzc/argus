@@ -138,7 +138,7 @@ pub fn parse_python(rel_path: &str, service: &str, src: &[u8], hash: &str) -> Re
     let path = rel_path;
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
-    let tree = parser.parse(src, None).context("tree-sitter parse failed")?;
+    let tree = crate::within::parse(&mut parser, src).context("tree-sitter parse failed")?;
     let root = tree.root_node();
     let file_is_test = is_test_file(path);
     let given = names::python::given_once(root, src);

@@ -17,17 +17,17 @@ Codex (Argus's chats, CLI, app)  ──►  argus on 127.0.0.1:8787  ──►  
 
 - The model stays what you chose, and so does the reasoning level unless you switch on
   `router_apply` (off by default), which can only lower it for small tasks.
-- Your login stays as it is. Credentials pass through and are never stored.
-- If anything goes wrong inside Argus, the original request is sent unchanged.
+- Your login stays as it is. Codex's login passes through Argus and is never stored.
+- If something goes wrong while Argus changes a request, the original is sent unchanged.
 - Argus, its graph and its memory run on your machine: one Rust binary, one embedded
   database. What a model needs for its work goes to the provider you chose: your request or
   issue, the conversation, code, and facts from the memory.
 
 **Install on a Mac** (Apple silicon, macOS 13.3 or later): download the `.dmg` of the
 [latest release](https://github.com/f8fvwgzc/argus/releases/latest), drag Argus to
-Applications, open it and follow "Set up Argus". Nothing else is needed, neither Homebrew nor
-Rust: [section 2](#2-install-on-macos). The product page, <https://f8fvwgzc.github.io/>, lists every feature
-and says whether it is on.
+Applications, open it and follow "Set up Argus". Neither Homebrew nor Rust is needed. The chats need
+the Codex command-line tool, installed and signed in: [section 2](#2-install-on-macos). The product
+page, <https://f8fvwgzc.github.io/>, lists every feature and says whether it is on.
 
 ## Our own harness, in four parts
 
@@ -79,7 +79,8 @@ with 216 tests, 106 tokens are left of 4,252, with the failed test, its place an
 - [Long conversations](#long-sessions) are summarized sooner, at 150,000 tokens. A limit that you set in Codex
   still wins.
 - What was sent once goes out with the same bytes each time, so that the provider can read it from its cache.
-- The page and the app count the tokens of every session, [thinking](#thinking-tokens) included.
+- The page and the app count the tokens of every session that goes through Argus,
+  [thinking](#thinking-tokens) included.
 
 No saving is claimed here: the page shows the real token counts of your own sessions,
 and two ways of measuring a difference are built in: `argus ab` runs your own tasks with Argus
@@ -89,13 +90,19 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
-0.5.3 keeps room for a stored decision beside the commits that match the same words. 0.5.2
-knows more of your code, and says first what a project has already: a request for a
-new table, component or type gets the closest ones that are there, with who uses them.
-Imports are followed as your project's own settings say, routes of Express, Fastify, Hono,
-NestJS and Django have their whole path, and constants, types and components, also those of
-Vue, Svelte and Astro, are in the graph with everyone who uses them. Passwords, keys and
-tokens in configuration files are not shown any more, and a run after an edit is quicker.
+0.5.4 repairs small gaps that turned up when what is written about Argus was compared with its code.
+A fact that you store in a terminal can reach Codex now, the commits of a branch that is merged
+later are remembered, and a request gets only commits that fit it: two at most, beside those that
+it names.
+With 0.5.3 a stored decision finds room more often beside the commits that match the same words.
+0.5.2 knows more of your code, and says first what a project has already: a request for a new table
+gets the tables with the closest names, and one for a new component gets the most used shared ones,
+with the number of files that use each. Imports are followed as the `tsconfig.json` (or
+`jsconfig.json`) and `package.json` of your project say, most routes of Express, Fastify, Hono,
+NestJS and Django have their whole path, and types and components, also those of Vue, Svelte and
+Astro, and shared constants of TypeScript, JavaScript and Python are in the graph with the uses that
+Argus finds. What looks like a password, a key or a token in a
+configuration file is not shown any more, and a run after an edit is quicker.
 0.5.1 was tried out with Codex 0.180.0 and repairs what that showed. 0.5.0 brought the chats
 with Codex, the earlier summary of long conversations and a rule for long outputs that no
 other rule knows. All of it, and every other version, is in [CHANGELOG.md](CHANGELOG.md).
@@ -159,7 +166,8 @@ Run these steps in order. Stop and report if a step fails; do not work around it
    ```bash
    scripts/install-macos.sh --connect-codex
    ```
-   It installs Rust and OpenSSL 3 (through Homebrew) if missing, builds Argus (a few minutes the first time), copies it to
+   It installs Rust (with rustup) and OpenSSL 3 (with Homebrew, which must be there) if they are
+   missing, builds Argus (a few minutes the first time), copies it to
    `~/.local/bin/argus`, starts the daemon on `127.0.0.1:8787` (over an older install, on the port
    that one had), adds one line to `~/.codex/config.toml` (backup in
    `~/.codex/config.toml.before-argus`), and registers the graph tools with Codex.
@@ -182,11 +190,19 @@ Run these steps in order. Stop and report if a step fails; do not work around it
    with `~/argus/scripts/install-macos.sh --uninstall`, and, when the status says that Argus does
    not start at login, that it stops at logout.
 
-The installer is safe to run again. It changes nothing outside `~/.local/bin/argus` (and
-the `lge` link beside it), `~/.argus` (and `~/.lge`, which it moves there),
-`~/.codex/config.toml` (one line plus the `local_graph` tool entry) and, with
-`--autostart`, `~/Library/LaunchAgents/io.github.f8fvwgzc.argus.daemon.plist` (it takes the place
-of the LaunchAgent of an install before the rename, `dev.lge.daemon`).
+The installer is safe to run again. Besides the build in the checkout and what that needs (Rust, its
+packages and OpenSSL 3), it changes only:
+
+- `~/.local/bin/argus`, with the `lge` link and the program from before (`argus.prev` or `lge.prev`)
+  beside it;
+- `~/.argus`, and `~/.lge`, which it moves there;
+- `~/.lbdb`, where the database keeps its search extension;
+- with `--connect-codex`, `~/.codex/config.toml`: one line and the `local_graph` tool entry, with a
+  backup beside it;
+- with `--desktop`, `~/Applications/Argus.app`;
+- with `--autostart`, or when Argus started at login before,
+  `~/Library/LaunchAgents/io.github.f8fvwgzc.argus.daemon.plist`. It takes the place of the
+  LaunchAgent of an install before the rename (`dev.lge.daemon`).
 
 ---
 
@@ -303,9 +319,10 @@ Add one line at the top of `~/.codex/config.toml`, before any `[section]`:
 openai_base_url = "http://127.0.0.1:8787/v1"
 ```
 
-The chats in Argus.app, the CLI and Codex's own app all read this file, and both your ChatGPT
-login and an API key keep working. Remove the line to stop. A session of Codex that is open keeps the
-address it began with, both ways: type `/new` in it, or quit it and go on with `codex resume`.
+The CLI and Codex's own app read this file, and both your ChatGPT login and an API key keep working.
+Remove the line to stop. The chats in Argus.app go through Argus also without it, unless Codex's
+settings name another address or provider. A session of Codex that is open keeps the address it began
+with, both ways: type `/new` in it, or quit it and go on with `codex resume`.
 
 Newer versions of Codex (seen in 0.180.0) let an automatic reviewer answer approval questions by
 default, but only when Codex talks to OpenAI directly. Through Argus, Codex asks you. To have the
@@ -408,8 +425,9 @@ More: "Commands shortened before Codex reads them" in [docs/PROXY.md](docs/PROXY
 
 `argus init` prints what connects a repository to Codex; with `--write` it puts the Argus block
 into the repository's `AGENTS.md` (replacing an earlier Argus block, keeping everything
-outside Argus's markers byte for byte). The block tells the agent to ask the graph first,
-and that a line starting with `argus:` says what was left out and how to get it back.
+outside Argus's markers byte for byte, except blank space at the end of the file). The block tells
+the agent to ask the graph first, and that a line starting with `argus:` says what was left out and
+how to get it back.
 
 ```bash
 argus init --write                 # the argus block in AGENTS.md
@@ -546,8 +564,8 @@ repository, `.ignore` in a folder that is not one (such as a folder holding seve
 repositories) and for a folder inside a repository nested below the folder you added,
 because `rg` reads `.gitignore` only inside a git repository and only up to the nearest
 repository root, while it reads `.ignore` everywhere. It is `.ignore` as well when git tracks
-files in the folder: Argus reads those whatever a `.gitignore` says. Nothing is wrong when the warning
-shows: it only points at search output that could be smaller, and a folder you need
+files in the folder: a `.gitignore` does not keep those out of the graph. Nothing is wrong when the
+warning shows: it only points at search output that could be smaller, and a folder you need
 searched should stay as it is. `argus index` prints the same warning.
 
 Every model request also leaves one line in `~/.argus/serve.log`, without any content:
@@ -564,7 +582,7 @@ argus report --redact                          # the same, safe to share beyond 
 argus report --json --out argus-report.json    # the status JSON, for a script or a bug report
 ```
 
-`argus report` reads the running daemon (`--url`, default `http://127.0.0.1:8787`), works with
+`argus report` reads the running daemon (`--url` names another address), works with
 older daemons too (sections they do not have are left out), and shows the 25 sessions with
 the most input (`--sessions N`). `--redact` replaces each session's task with a label
 (`session 1`, `session 2`, ... in the table's order, the same in every section) and every
@@ -593,6 +611,18 @@ argus init --write                # the AGENTS.md rule; --terse, --batch: see se
 ```
 
 `argus --help` lists everything.
+
+`argus index` makes a graph of its own in the repository, `.argus/graph.lbug`. The running Argus
+keeps others, in `~/.argus/graphs`. `pack`, `search`, `impact`, `trace`, `deps`, `arch`, `map` and
+`overview` read the one in the repository as the last index left it, and say on stderr when files
+have changed since then, or when a version of Argus that reads code in another way made it (0.5.1 or
+older).
+
+`argus memory` goes to the running Argus first, as `argus ask`, `schema` and `same` do: so
+Codex can find a fact that you store in a terminal, in every worktree of the repository that Argus
+has a graph of. When no Argus runs, or it does not have the folder, the fact is kept in
+`.argus/graph.lbug`, which only commands in a terminal and `argus mcp` read; the command says so and
+why. `--db <file>` names a database and leaves the running Argus out.
 
 To measure the saving on your own work, `argus ab tasks.toml` runs each task as one Codex
 session with Argus's features off and one with them on, checks the result with the task's
@@ -687,8 +717,9 @@ only while the measured code is unchanged. As installed this is only counted; se
 
 On macOS, Argus.app shows the same numbers without a browser: an eye icon in the menu bar
 opens a panel with the proxy's state (Start / Stop), the tokens Argus kept out of today's sessions
-less those it added, and your most active Codex projects; the main window has every tab of the page, Settings
-(proxy, start at login, Codex connection, updates, appearance) and a **Projects** view:
+less those it added, and your most recently active Codex projects; the main window has every tab of
+the page, Settings (proxy, start at login, Codex connection, updates, appearance) and a **Projects**
+view:
 
 - every Codex project on the Mac, with a live state dot (working, waiting for you, finished);
 - per project: its Codex sessions with a timeline of each one (requests, commands with exit
@@ -730,10 +761,12 @@ Guide: [docs/DESKTOP.md](docs/DESKTOP.md). The Projects data is also served to a
 
 ### Control from the command line
 
-The desktop app runs these commands too; each takes `--json` and then prints one JSON
-object (exit code 1 and `{"ok": false, "error": ...}` when it fails). `--port N` picks the
-daemon (default: the port in `ARGUS_DAEMON`, else the installed LaunchAgent's, else that of the
-daemon's last start, else 8787).
+The desktop app runs these commands too, all but `argus wrap`. Each of those takes `--json` and then
+prints one JSON object (exit code 1 and `{"ok": false, "error": ...}` when it fails). `--port N` picks
+the daemon (default: the port in `ARGUS_DAEMON`, else the installed LaunchAgent's, else that of the
+daemon's last start in the background, else 8787). `argus ask`, `schema`, `same`, `memory`,
+`profile`, `report`, `ab` and `usage discover --retain` look for it in the same places. When
+`ARGUS_DAEMON` is not set and none answers there, they ask 8787.
 
 ```bash
 argus daemon status             # running? version, process, start at login, log path
@@ -812,18 +845,19 @@ test output. Each of these turns is sent again on every later turn of the conver
 1. **You ask Codex** for a fix, a feature or a change, in your own words.
 2. **Argus refreshes the graph.** Files that changed since the last request (including the
    ones Codex just edited) are parsed again and their edges resolved again, so the graph
-   always matches the code on disk. Unchanged files cost nothing.
+   follows the code on disk. Unchanged files cost nothing.
 3. **Argus finds what your message is about** in the graph: names you wrote as code, then
    full-text search over names, split identifier words, signatures, docs and comments.
    A message that is not about the code gets nothing.
 4. **Argus gathers the answer Codex would otherwise go looking for:** the files and line
    ranges, the source of the starting points, what they call, what calls them, the tests
    that cover them, the endpoints, queues and tables they reach, which tables and shared
-   components are there already, decisions remembered from earlier sessions, and the
-   recent commits and merged pull requests that touched that code.
+   components are there already, the stored decisions that share words or code with your message
+   and find room, and at most two commits or merged pull requests that it is about, beside those
+   that it names.
 5. **Argus adds that to your message** as one short context block, under a token budget,
    with the conclusions first ("the change starts at X, it affects Y, tests Z cover it").
-6. **Codex starts from the answer** instead of listing folders, grepping and reading
+6. **Codex can start from the answer** instead of listing folders, grepping and reading
    whole files. Its later tool output (test runs, searches, repeated reads) is shortened
    on the way out, and the conversation's cached prefix is kept intact.
 
@@ -851,7 +885,7 @@ it can do, and what is only hoped for:
   what the tools have shown, not to go over a settled question again, and to check again only what has changed
   since. The page compares the halves. Nothing tells the model to be less careful, or to search less.
 
-Until your own numbers say otherwise, expect Argus to lower what goes in, not what the model thinks. The level is
+Until your own numbers say otherwise, do not expect Argus to change how much the model thinks. The level is
 yours: a lower one saves thinking for certain, and may cost quality.
 
 ### What Argus does with each request
@@ -872,7 +906,7 @@ Argus reads the request Codex sends, changes only what it understands, and forwa
 | Progress lines of installs, downloads and builds that exited 0 | The rest of the output, with lines about errors and warnings always kept | `noise`, measured in shadow |
 | A lock file read whole | Its package list | `lockfile`, measured in shadow |
 | A request you typed | The request, word for word, in the template for its kind (`~/.argus/prompts`). A request of one line loses its politeness (a "please" or "thanks" around it) and swearing first. A question gets no template that orders a change (a request in the form of one, such as "can you fix it?", does), and none orders a commit or a push that you did not ask for. Short replies, slash commands, what you type in Codex's Plan mode, requests over 6,000 characters and the board's own instructions go out as they are | "Rewrite each request you type", on. Never for Codex's background requests |
-| A message you typed about the code | That, followed by the graph's context for it (600 tokens for a one-file question, up to 1,500 when the change spans files; the packs in one request share 3,000, and a later pack is at most 600 and only for a file nothing before it named) | "Add graph context", on. When it names a symbol or clearly matches one; never for Codex's background requests |
+| A message you typed about the code | That, followed by the graph's context for it (600 tokens of code for a one-file question, up to 1,500 when the change spans files, and room for 300 tokens of memories; the packs in one request share 3,000, and a later pack is at most 600 in all and comes only when it has something new to say) | "Add graph context", on. When it names a symbol, clearly matches one, or asks for a new table or component; never for Codex's background requests |
 | The summary of a compaction | That, followed by a map of the work before it: first the files Codex changed, with the components, functions, types and tables it made or changed there and their lines, then the files it read, who uses them, their tests and the last two check commands; at most 500 tokens, no file contents | `working_map`, on Test: sent after half of the compactions, by a coin |
 | Your first message in a conversation | That, followed by a line of at most 80 tokens that asks Codex to read several things in one step | `batch_reads`, off. Test sends it in half of the new conversations |
 | Your first message in a conversation | That, followed by a line of at most 60 tokens against thinking that leads nowhere | `focus_line`, on Test: in half of the new conversations, by a coin |
@@ -895,7 +929,7 @@ shadow for new items by itself. With "Share held out" above 0, that share of new
 goes out without Argus's shortened outputs, packs and notes, and the page compares the two
 groups. The templates for your requests are used in both, or in neither when "Rewrite each request
 you type" is off, and what `argus wrap` shortens is short in both. A held-out conversation gets
-neither the map nor the line.
+neither the map nor the two lines.
 
 **Prompt caching.** The agent resends the whole conversation every turn, and the provider
 charges much less for the unchanged start of it. Argus decides how to rewrite each item
@@ -934,11 +968,11 @@ Settings go to `daemon.json`, and `serve.log` gets one line per model request
 without any content.
 Request traces, the replay of past sessions and the fixed-prefix report stay in memory.
 The credentials of your agent pass through and are never stored or logged. `argus usage discover` stores
-nothing unless you add `--retain`, which keeps corrected commands as facts in the
-repository's graph. `argus ab` writes `results.jsonl` (token counts, success, the end of a
+nothing unless you add `--retain`, which keeps corrected commands as facts, in the same memory as
+`argus memory retain`. `argus ab` writes `results.jsonl` (token counts, success, the end of a
 failing check's output) and `traces/` (token counts per request, commands cut to 120
-characters, no output text) in its work dir. The full list is in `docs/PROXY.md`, "What
-is stored".
+characters, no output text) in its work dir. The code graph, with the text of your functions, and the
+memory are in `~/.argus/graphs`. More is in `docs/PROXY.md`, "What is stored".
 
 ### The code graph
 
@@ -949,8 +983,10 @@ files ─► scan ─► parse (tree-sitter) ─► resolve ─► LadybugDB ─
 1. **Scan.** Source in 36 languages and the components of Vue, Svelte and Astro, honouring
    `.ignore` and, for files that git does not track, `.gitignore`, plus HTML, CSS, Markdown,
    SQL, YAML, TOML and JSON as outlines (see the table below). Only new and changed files
-   are parsed again (content hash), and a changed working tree is picked up before each
-   answer.
+   are parsed again (content hash). The daemon and `argus mcp` pick up a changed working tree
+   before each answer. The daemon waits up to 3 seconds for it; an answer that could not wait longer
+   says so. Commands in a terminal such as `argus impact`, `trace` and `pack` answer from the last
+   `argus index`.
 2. **Parse.** With tree-sitter, every function, method, class, interface and type with its
    signature, doc line, body and line range, and every call with its receiver. Python,
    TypeScript, JavaScript, Rust, Go, Java, Kotlin and C# go deeper: imports, the written types,
@@ -975,7 +1011,7 @@ files ─► scan ─► parse (tree-sitter) ─► resolve ─► LadybugDB ─
    | method | confidence | meaning |
    |---|---|---|
    | static | 0.90 to 0.95 | the source says so: same file, `self`/`this`, an import, a literal name |
-   | inferred | 0.40 to 0.60 | one match by name only; an HTTP call matched to a route by its path; a route whose whole path was not read |
+   | inferred | 0.40 to 0.60 | one match by name only; a call through a base type, when only one class below it has the method; an HTTP call matched to a route by its path; a route whose whole path was not read |
    | unresolved | 0 | several candidates; stored, never guessed |
 
    An HTTP client call is joined to the route that serves it, a publisher to the consumer
@@ -1006,21 +1042,39 @@ closes the older one, which is kept, not deleted. Two texts that read alike but 
 a number, an identifier (case included) or a negation are not repeats, so a changed value
 is a new fact; give facts that can change a key, since without one the old fact stays live
 next to the new one. A fact belongs to the project: one stored while working in a worktree
-is known in every other checkout of the same repository that Argus has indexed, marked with
+is known in every other worktree of the same repository that Argus has indexed, marked with
 the branch it was learned on. `recall_memory` searches by keyword, by the code the facts mention
 (a fact about few things ranks above one about many), and by recency, merges the lists by
-rank, and packs the result into a token budget. Up to half of the budget goes first to
-matching facts, decisions and conventions: a commit names its files, so it matches more words, and
-three commits would fill it. Recency only ranks: the memory that Argus
-adds to a request on its own holds only facts that the keyword or the code search found,
-so a message that matches nothing gets no memory section. `recall_memory` and
-`argus memory recall` are explicit questions and still list the newest facts when nothing
-matches. A commit that changes more than 200 files is stored without links to files and
-tagged `mass-commit`, and a fact linked to more than 200 nodes is never returned by a
-search. Facts tagged as decisions, conventions or feature work are
-also written as markdown pages under `~/.argus/graphs/<repo>/pages/`. Git commits, merges (merged pull requests) included, are
-also stored as facts linked to the files they changed (the latest 200 on the first read, then
-every new one), so asking about code brings its recent history along without `git log`. No model is called to store or recall memory.
+rank, and packs the result into a token budget. After the best match, up to half of the budget goes
+to matching facts, decisions and conventions: a commit names its files, so it matches more words,
+and commits alone could fill it. Recency only ranks: the memory that Argus adds to a request on its
+own holds only facts that the keyword or the code search found, and commits that the message names,
+so a message that matches nothing gets no memory section. A later message of a conversation gets at
+most 600 tokens in all, and the code goes first there, so a memory often finds no room.
+
+Of the commits, that memory holds only such as the message is about. Those that the message names, by
+their hash or by the `#number` in their title, come first (a number of one digit needs a word before
+it, as in `PR #3`), as many as fit into the 300 tokens for memories. Beside those there are two at
+most, and each of them changed a file that the message names, or one with code that the message
+names, or has two telling words of the message in its title and its files (words that say nothing,
+such as `the`, are known in English only). Where the message names nothing, a file that the search
+found for it counts too, and when it has only one telling word, that one is enough. A commit that
+changed more than 20 files is left out, unless it is named. Argus keeps the names of the first eight
+files of a commit and counts the others, so the name of one of those others leads to the commit only
+when the graph has that file. `recall_memory` and `argus memory recall` are explicit questions: they
+search all commits, and still list the newest facts when nothing matches.
+
+`argus memory retain` stores a fact from a terminal: in the same memory when the running Argus has
+the folder, else in the graph of the repository
+(`argus --db .argus/graph.lbug memory recall "<words>"`, in the root of the repository, reads that
+one; `--db .lge/graph.lbug` where the folder still has its old name). A commit that changes more
+than 200 files is stored without links to files and tagged `mass-commit`, and a fact linked to more
+than 200 nodes is never returned by a search. Facts tagged as decisions, conventions or feature work
+are also written as markdown pages under `~/.argus/graphs/<repo>/pages/`. Git commits, merges
+(merged pull requests) included, are also stored as facts linked to the files they changed, so
+asking about code brings its recent history along without `git log`. Whenever there is a new commit,
+the latest 200 are looked at and those that are not stored yet are added, also the older ones of a
+branch that was merged. No model is called to store or recall memory.
 
 Finished runs of the board and finished code reviews are remembered as well: what was asked, how the
 answer ended, which files changed. At most four that share files, contexts or words with new work
@@ -1046,7 +1100,7 @@ each, and what was left out on purpose, is in `docs/PRIOR_ART.md`.
 | `--host` | `ARGUS_HOST` | 127.0.0.1 | Address to listen on; keep it local |
 | `--data-dir` | `ARGUS_HOME` | `~/.argus` | Graphs, usage log, settings |
 | `--workspace` | `ARGUS_WORKSPACE` | any folder | Only folders under these may be indexed (`:`-separated) |
-| `--codex-home` | `ARGUS_CODEX_HOME` | `$CODEX_HOME`, or `~/.codex` | Where past Codex sessions are read from |
+| `--codex-home` | `ARGUS_CODEX_HOME` | `$CODEX_HOME`, or `~/.codex` | Where past Codex sessions are read from. It need not be there yet when Argus starts |
 | `--upstream-api` | `ARGUS_UPSTREAM_API` | `https://api.openai.com/v1` | Where API-key requests go |
 | `--upstream-chatgpt` | `ARGUS_UPSTREAM_CHATGPT` | `https://chatgpt.com/backend-api/codex` | Where ChatGPT-login requests go |
 
@@ -1068,8 +1122,8 @@ each, and what was left out on purpose, is in `docs/PRIOR_ART.md`.
 | Code that exists already | `duplicate_notes` | shadow | After Codex added a function whose code is in the project already: both places. The modes are those of `table_notes` |
 | Lower the reasoning effort when the router recommends it | `router_apply` | off | `off` logs the recommendation; `low-only` sends a one-file task at `low` effort; `low-and-medium` also sends a one-service task at `medium`. Only ever lowers, decided on a conversation's first request (when Argus sees it from its start) and kept for all of it |
 | Index on first use | `auto_index` | on | A git repository is indexed the first time Codex works in it in a conversation someone works in (never for one of Codex's background requests, and never a folder Codex keeps for itself, such as its memory folder) |
-| - | `context_budget` | 1,500 | Tokens of one pack (at most 600 for a question about one file) |
-| Tokens of graph context in one request | `pack_conversation_budget` | 3,000 | The packs present in one request together; a new pack is built to fit in the room left and not added with less than 300 tokens of room. After a conversation's first pack, a pack is at most 600 and only for a file nothing before it named. Packs already sent keep their bytes |
+| - | `context_budget` | 1,500 | Tokens of code in one pack (at most 600 for a question about one file). Room for 300 tokens of memories comes on top |
+| Tokens of graph context in one request | `pack_conversation_budget` | 3,000 | The packs present in one request together; a new pack is built to fit in the room left and not added with less than 300 tokens of room. After a conversation's first pack, a pack is at most 600 and only for what the conversation does not have yet. Packs already sent keep their bytes |
 
 A change applies to outputs seen from then on; outputs already sent keep their bytes.
 `shorten_reads` from v0.0.1 still loads (true means `skeleton` on, false means shadow).
@@ -1108,12 +1162,13 @@ example a company gateway) is put back where it was. `--purge` deletes what Argu
 with the graphs, the usage log, the issues, the reviews and the worktrees that Argus made for chats
 and issues, the kept command outputs (`/tmp/argus-<your user number>`) and the pictures you pasted
 into chats. When one of those worktrees has changes that are not committed, or commits on no branch,
-the worktrees stay and the script names it. The programs from before
-(`argus.prev` and `lge.prev` in `~/.local/bin`) stay, to go back to. lge cannot read the graphs that
-Argus made: `scripts/install-macos.sh --help` has the steps back to lge. Your config from before Argus stays at
-`~/.codex/config.toml.before-argus` (or `config.toml.before-lge`, from an install before
-the rename). Settings that your company manages (`/etc/codex`, managed preferences) were never
-changed, so nothing there needs undoing.
+the worktrees stay and the script names it. These stay too: the search extension of the database
+(`~/.lbdb`), the folder `.argus` that `argus index` and other commands made in a repository, and the
+programs from before, to go back to (`argus.prev` and `lge.prev` in `~/.local/bin`). lge cannot read
+the graphs that Argus made: `scripts/install-macos.sh --help` has the steps back to lge. Your config
+from before Argus stays at `~/.codex/config.toml.before-argus` (or `config.toml.before-lge`, from an
+install before the rename). Settings that your company manages (`/etc/codex`, managed preferences)
+were never changed, so nothing there needs undoing.
 
 Installed from the `.dmg`, without a checkout, the same is:
 
@@ -1199,8 +1254,8 @@ Not covered yet:
 
 - **Languages:** 36 languages and the components of Vue, Svelte and Astro are indexed, at the
   depths in the table in section 6. Files in other languages are not in the graph. Source files
-  over 2 MiB (almost always generated) keep their definitions but not their calls; files over
-  16 MiB are skipped.
+  over 2 MiB (almost always generated) keep their definitions but not their calls, and files over
+  16 MiB are skipped. Neither limit counts for Python, TypeScript, JavaScript, Vue, Svelte and Astro.
 - `.h` headers are read as C, C++ or Objective-C by their content, and `.m` files that are
   MATLAB rather than Objective-C are left out, as graphify does.
 - **Proxy:** only the OpenAI Responses API is rewritten (Codex). Other APIs pass through
@@ -1229,8 +1284,9 @@ Not covered yet:
   one region): Codex does not use that address through Argus. See "Connect Codex" in
   [docs/PROXY.md](docs/PROXY.md#connect-codex).
 - **Edges marked inferred or unresolved are not verified.** Argus says so in every answer.
-- **One process owns each database.** While the daemon runs, use its page, API and MCP
-  tools rather than `argus index` on the same repository.
+- **One process owns each database.** While `argus mcp` or `argus watch` runs in a repository,
+  `argus index` and the commands that read the graph in that repository end with an error. The
+  running Argus has graphs of its own, in `~/.argus/graphs`, and is not in the way.
 - The LadybugDB `algo` extension does not load on macOS arm64, so ranking and communities
   are computed in Rust.
 
@@ -1246,7 +1302,7 @@ Not covered yet:
 | argus-store | `GraphStore` trait and the LadybugDB adapter; the only crate that touches the database |
 | argus-retrieve | Index pipeline, seeds, traversal, ranking, evidence packs, graph views |
 | argus-memory | Long-term memory: retain, recall, pages, and episodes (finished runs and reviews) |
-| argus-router | Reasoning-level recommendation from change impact (logged; applied only with `router_apply`) |
+| argus-router | Reasoning-level recommendation from change impact (logged; applied only when you ask for it, as with `router_apply` or `argus run --routed`) |
 | argus-session | `argus run`: one Codex session per task from its evidence pack |
 | argus-filter | Lint, type, test and build output reduced to failures and warnings |
 | argus-wrap | `argus wrap` and the Codex hook that puts it in front of commands: which commands, what their output becomes, and the rules it must not touch |

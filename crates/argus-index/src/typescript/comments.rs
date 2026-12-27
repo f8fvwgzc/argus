@@ -44,6 +44,9 @@ fn is_block_comment(comment: Node, src: &[u8]) -> bool {
     text(comment, src).starts_with("/*")
 }
 
+/// More `//` lines than this are code that was taken out, or a list: no doc.
+const MOST_LINES: usize = 200;
+
 /// Doc of a definition that starts at `first`: the JSDoc block or the run of
 /// `//` lines directly above it.
 pub(super) fn leading_doc(first: Node, src: &[u8]) -> Doc {
@@ -64,6 +67,10 @@ pub(super) fn leading_doc(first: Node, src: &[u8]) -> Doc {
         }
         block.push(comment);
         if is_block_comment(comment, src) {
+            break;
+        }
+        if block.len() > MOST_LINES {
+            block.clear();
             break;
         }
         below = comment;

@@ -27,8 +27,8 @@ use crate::notes::{self, Asked, Trial, Window};
 use crate::profiles::{self, Import, Profiles, Shelf, Why};
 use crate::responses::{
     agent_name, background_label, before_last_typed, client_hashes, compaction_request, effort, inspect,
-    memory_request, opening, spawned_agent, transform, updated_effort, OutputFact, Seen, Usage, UsageScanner, Withheld,
-    WithheldItems, SUBAGENT_HEADER, TURN_METADATA_HEADER,
+    memory_request, opening, opens_a_turn, spawned_agent, transform, updated_effort, OutputFact, Seen, Usage,
+    UsageScanner, Withheld, WithheldItems, SUBAGENT_HEADER, TURN_METADATA_HEADER,
 };
 use crate::rules::{
     CohortStats, Mode, RuleId, RuleKind, RuleModes, RuleStats, DEMOTE_ABOVE, HEALTHY_BELOW, MIN_JUDGED,
@@ -75,6 +75,12 @@ const API_BODY: usize = 1024 * 1024;
 /// whole again after a change (see `argus_mcp::Server::rebuilding`), before
 /// it is sent without new graph context.
 const REBUILD_WAIT: Duration = Duration::from_secs(30);
+/// How long a request waits for a folder's graph while something else uses it, before it is sent
+/// without new graph context.
+const GRAPH_WAIT: Duration = Duration::from_secs(5);
+/// How long the status waits for all the conversations whose requests are being rewritten. For
+/// those left then it shows what is stored of them.
+const STATUS_WAIT: Duration = Duration::from_millis(500);
 /// How much longer than that the first request of a copy waits for its parent
 /// to be done with a request of its own: the time that one is rewritten in.
 const PARENT_WAIT: Duration = Duration::from_secs(5);
@@ -93,6 +99,10 @@ const PROMPTS_SHOWN: usize = 100;
 const STATUS_SLOW_MS: u128 = 200;
 /// So long an answer about how Codex is set up holds.
 const SETUP_KEPT: Duration = Duration::from_secs(5);
+/// How long the provider may take until its answer begins. One that takes a request and never says
+/// anything would keep a connection and its threads for ever. Codex gives up long before this; an
+/// answer that is not streamed begins only when all of it is there.
+const PROVIDER_WAIT: Duration = Duration::from_secs(20 * 60);
 /// Largest request body the proxy reads into memory.
 const MAX_BODY: usize = 128 * 1024 * 1024;
 /// Most of a refused request's error body that is read before the retry.
@@ -133,7 +143,8 @@ pub struct Config {
     pub upstream_api: String,
     /// Provider base for requests made with a ChatGPT login.
     pub upstream_chatgpt: String,
-    /// The agent's home (`~/.codex`), for importing the usage of past sessions.
+    /// The agent's home (`~/.codex`), where its past sessions are read. It need not be there:
+    /// Codex can come after Argus.
     pub codex_home: Option<PathBuf>,
     /// Let the prompt enhancer run at all. On in the daemon, where the setting
     /// [`Settings::enhance_prompts`] switches it; tests that compare the
@@ -1590,6 +1601,9 @@ fn holds_repositories(dir: &Path, codex_home: Option<&Path>) -> bool {
     repos > 0 && (worktree_task || (repos <= 10 && entries.len() <= 100))
 }
 
+/// How many facts are stored in a graph before it is let go.
+const TOLD_AT_ONCE: usize = 20;
+
 /// Store the facts of one checkout's graph in another's, when both are ready.
 /// Only one of them is held at a time.
 fn tell(from: &Repo, to: &Repo) -> Result<()> {
@@ -1597,10 +1611,16 @@ fn tell(from: &Repo, to: &Repo) -> Result<()> {
         RepoState::Ready(server) => argus_memory::facts_to_share(server.store())?,
         _ => return Ok(()),
     };
-    match &*lock(&to.state) {
-        RepoState::Ready(server) => server.learn(&facts),
-        _ => Ok(()),
+    // Each fact is looked for first, so a few hundred take seconds: a request that comes
+    // meanwhile gets the graph in between.
+    for some in facts.chunks(TOLD_AT_ONCE) {
+        match &*lock(&to.state) {
+            RepoState::Ready(server) => server.learn(some)?,
+            _ => return Ok(()),
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    Ok(())
 }
 
 /// A new MCP session id: unique in this process, not guessable from the last.
@@ -2402,6 +2422,7 @@ impl Daemon {
             c.http_status_as_error(false)
                 .max_redirects(0)
                 .timeout_connect(Some(Duration::from_secs(20)))
+                .timeout_recv_response(Some(PROVIDER_WAIT))
         });
         let settings = saved.settings.unwrap_or_default();
         let limit = settings.compact_limit;
@@ -2464,6 +2485,23 @@ impl Daemon {
     /// The agent's home: the configured one, or `$CODEX_HOME` or `~/.codex`.
     fn codex_home(&self) -> PathBuf {
         self.cfg.codex_home.clone().unwrap_or_else(argus_usage::codex_home)
+    }
+
+    /// The configured home of the agent when the folder is there. Looked at each time: Codex
+    /// makes it when it first runs, and Argus may run by then.
+    fn codex_home_there(&self) -> Option<&Path> {
+        self.cfg.codex_home.as_deref().filter(|home| home.is_dir())
+    }
+
+    /// [`Daemon::codex_home_there`], for what cannot be done without it.
+    fn need_codex_home(&self) -> Result<&Path> {
+        self.codex_home_there().ok_or_else(|| {
+            anyhow!(
+                "there is no Codex folder at {}: Codex makes it when it first runs. If yours is in another place, \
+                 set ARGUS_CODEX_HOME to it (in a container, mount it first) and restart Argus",
+                self.codex_home().display()
+            )
+        })
     }
 
     /// How Codex is set up, read again after [`SETUP_KEPT`]: the app asks for the
@@ -2848,10 +2886,12 @@ impl Daemon {
         let repo = lock(&self.repos).get(root).cloned()?;
         let deadline = Instant::now() + limit;
         loop {
-            if matches!(*lock(&repo.state), RepoState::Ready(_)) {
+            // One that is in use is ready, or about to be.
+            let is = |wanted: fn(&RepoState) -> bool| lock_now(&repo.state).is_some_and(|state| wanted(&state));
+            if is(|state| matches!(state, RepoState::Ready(_))) {
                 return Some(repo);
             }
-            if matches!(*lock(&repo.state), RepoState::Failed(_)) || Instant::now() >= deadline {
+            if is(|state| matches!(state, RepoState::Failed(_))) || Instant::now() >= deadline {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -3281,7 +3321,7 @@ impl Daemon {
                 let mut c = lock(&conv);
                 let due = !c.waited_for_graph
                     && c.session.needs_graph_to_replay()
-                    && matches!(*lock(&repo.state), RepoState::Indexing);
+                    && lock_now(&repo.state).is_some_and(|state| matches!(*state, RepoState::Indexing));
                 c.waited_for_graph |= due;
                 due
             };
@@ -3411,40 +3451,48 @@ impl Daemon {
                         *lock(&self.last_repo) = Some(repo.root.clone());
                     }
                     c.repo = Some(repo.root.clone());
-                    let mut state = lock(&repo.state);
+                    let mut held = lock_within(&repo.state, GRAPH_WAIT);
                     if !again && !is_background {
                         // The index is brought up to date beside the calls.
                         // While that run writes, the graph is not whole (a
                         // changed file's symbols have no edges yet), and
                         // context read from it would stay in the
-                        // conversation: the request waits for the graph,
-                        // without holding it from the graph tools.
+                        // conversation: a request that someone typed waits
+                        // for the graph, without holding it from the graph
+                        // tools. One after a tool call goes on without: there
+                        // is one at each step, and its notes come later.
                         // What a copy waited for its parent counts.
                         let deadline = arrived + REBUILD_WAIT;
-                        loop {
-                            let rebuilding = match &mut *state {
+                        let waits = opens_a_turn(&value);
+                        while let Some(state) = held.as_deref_mut() {
+                            let rebuilding = match state {
                                 RepoState::Ready(server) => {
                                     let _ = server.freshen_unhurried();
                                     server.rebuilding()
                                 }
                                 _ => false,
                             };
-                            if !rebuilding || Instant::now() >= deadline {
+                            if !rebuilding || !waits || Instant::now() >= deadline {
                                 break;
                             }
-                            drop(state);
+                            drop(held.take());
                             std::thread::sleep(Duration::from_millis(100));
-                            state = lock(&repo.state);
+                            held = lock_within(&repo.state, GRAPH_WAIT);
                         }
                     }
-                    match &mut *state {
+                    match held.as_deref_mut() {
+                        // Something else keeps it: an answer without it is
+                        // better than none.
+                        None => {
+                            seen = transform(&mut value, &mut c.session, None, &options);
+                        }
                         // A graph that is still being rebuilt (the wait above
                         // ran out, or this request did not wait) is not read:
                         // the request goes as for a folder without a graph.
-                        RepoState::Ready(server) if server.rebuilding() => {
+                        Some(RepoState::Ready(server)) if server.rebuilding() => {
                             seen = transform(&mut value, &mut c.session, None, &options);
                         }
-                        RepoState::Ready(server) => {
+                        Some(RepoState::Ready(server)) => {
                             // New commits since the last request (Codex may
                             // have committed, a PR may have been merged); a
                             // refresh that is running reads them itself.
@@ -4547,6 +4595,14 @@ impl Daemon {
         }
     }
 
+    /// [`Daemon::share_facts`] in a thread of its own, as it waits for the graph that the caller
+    /// holds.
+    fn share_facts_soon(&self, repo: &Arc<Repo>) {
+        if let (Some(daemon), repo) = (self.me.upgrade(), repo.clone()) {
+            std::thread::spawn(move || daemon.share_facts(&repo));
+        }
+    }
+
     /// Answer one graph tool call from the graph of `repo`. Every way this
     /// can go without the graph (no folder, a folder still being indexed or
     /// that could not be, a graph other calls keep busy) is an answer that
@@ -4652,9 +4708,7 @@ impl Daemon {
                 server.set_cwd(asked.cwd.map(Path::to_path_buf));
                 let answer = server.call_in(asked.by, name, args);
                 if name == "retain_memory" {
-                    if let (Some(daemon), repo) = (self.me.upgrade(), repo.clone()) {
-                        std::thread::spawn(move || daemon.share_facts(&repo));
-                    }
+                    self.share_facts_soon(repo);
                 }
                 answer
             }
@@ -4981,13 +5035,10 @@ impl Daemon {
         cache: &Mutex<Option<(String, Instant, Value)>>,
         make: impl FnOnce(&Path, i64) -> serde_json::Result<Value>,
     ) -> Result<Value> {
-        let home =
-            self.cfg.codex_home.clone().ok_or_else(|| {
-                anyhow!("no agent home folder is configured (mount ~/.codex and set ARGUS_CODEX_HOME)")
-            })?;
+        let home = self.need_codex_home()?;
         let days = 30;
         let mut signature = String::new();
-        for f in argus_usage::rollout_files(&home, unix_now() - days * 86_400) {
+        for f in argus_usage::rollout_files(home, unix_now() - days * 86_400) {
             let m = std::fs::metadata(&f).ok();
             let mtime = m
                 .as_ref()
@@ -5001,7 +5052,7 @@ impl Daemon {
                 return Ok(value.clone());
             }
         }
-        let value = make(&home, days)?;
+        let value = make(home, days)?;
         *lock(cache) = Some((signature, Instant::now(), value.clone()));
         Ok(value)
     }
@@ -5016,7 +5067,7 @@ impl Daemon {
     /// what-if itself said last is believed until a longer session is recorded.
     fn whatif_available(&self, records: &[UsageRecord], now: i64) -> bool {
         use argus_usage::compact::{LONG_SESSION_MEAN_INPUT, LONG_SESSION_REQUESTS};
-        if self.cfg.codex_home.is_none() {
+        if self.codex_home_there().is_none() {
             return false;
         }
         let mut since = now - WINDOW_SECONDS;
@@ -5144,20 +5195,21 @@ impl Daemon {
             .cloned()
             .collect();
         // Live conversations: requests, what they saved, folder, and whether
-        // they belong to an `argus ab` run.
-        let live: HashMap<String, (u64, Saved, Option<String>, bool)> = lock(&self.convs)
-            .values()
-            .map(|c| {
-                let c = lock(c);
-                (
-                    c.record.id.clone(),
-                    (
-                        c.requests,
-                        c.session.saved.clone(),
-                        c.repo.as_ref().map(|p| p.to_string_lossy().to_string()),
-                        c.carried.monitor.ab_arm.is_some(),
-                    ),
-                )
+        // they belong to an `argus ab` run. This list is copied first too: one
+        // whose request waits for a graph would else keep it from all others.
+        let convs: Vec<Arc<Mutex<Conv>>> = lock(&self.convs).values().cloned().collect();
+        let until = Instant::now() + STATUS_WAIT;
+        let live: HashMap<String, (u64, Saved, Option<String>, bool)> = convs
+            .iter()
+            .filter_map(|c| {
+                let c = lock_within(c, until.saturating_duration_since(Instant::now()))?;
+                let of = (
+                    c.requests,
+                    c.session.saved.clone(),
+                    c.repo.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    c.carried.monitor.ab_arm.is_some(),
+                );
+                Some((c.record.id.clone(), of))
             })
             .collect();
         // Totals per mode: what past sessions cost, and what sessions through the proxy cost.
@@ -5365,7 +5417,7 @@ impl Daemon {
         for (name, t) in tools.iter() {
             group_tools.entry(t.group.clone()).or_default().push(name.clone());
         }
-        let home = self.cfg.codex_home.as_deref();
+        let home = self.codex_home_there();
         let mut group_rows: Vec<Value> = groups
             .iter()
             .map(|(group, (mcp, n, tokens, requests))| {
@@ -5511,7 +5563,7 @@ impl Daemon {
             "upstream_api": self.cfg.upstream_api,
             "upstream_chatgpt": self.cfg.upstream_chatgpt,
             "workspaces": self.cfg.workspaces.iter().map(|w| w.to_string_lossy().to_string()).collect::<Vec<_>>(),
-            "codex_home": self.cfg.codex_home.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "codex_home": self.codex_home_there().map(Path::to_string_lossy),
             "settings": settings,
             "settings_error": *lock(&self.settings_error),
             "repos": repos,
@@ -5586,57 +5638,42 @@ impl Daemon {
     /// they are on the proxy's side. Only counts, ids and the model are read;
     /// no conversation text is stored.
     fn import_history(&self) -> Result<Value> {
-        let home =
-            self.cfg.codex_home.clone().ok_or_else(|| {
-                anyhow!("no agent home folder is configured (mount ~/.codex and set ARGUS_CODEX_HOME)")
-            })?;
+        let home = self.need_codex_home()?;
         let known = self.usage.list_usage(0)?.into_iter().map(|r| (r.id.clone(), r));
         let known: HashMap<String, UsageRecord> = known.collect();
         let (mut imported, mut skipped, mut failed, mut background) = (0, 0, 0, 0);
         // By the thread and the second id in the name: a session in which an earlier message
         // was edited has several files.
         let mut files: BTreeMap<(String, String), (argus_usage::ParsedSession, i64)> = BTreeMap::new();
-        let mut stack = vec![home.join("sessions"), home.join("archived_sessions")];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                if !argus_usage::is_rollout_file_name(&name) {
-                    continue;
-                }
-                let Ok(session) = argus_usage::parse_rollout_file(&path) else {
-                    failed += 1;
-                    continue;
-                };
-                if session.background.is_some() {
-                    background += 1;
-                    continue;
-                }
-                if session.session_id.is_empty() {
-                    skipped += 1;
-                    continue;
-                }
-                let when = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                let part = argus_usage::rollout_part(&name).unwrap_or("");
-                let key = (session.session_id.clone(), part.to_string());
-                let file = match files.remove(&key) {
-                    // Somebody made a copy of it.
-                    Some((other, at)) => (other.merged_with(&session), when.max(at)),
-                    None => (session, when),
-                };
-                files.insert(key, file);
+        // Its walk ends also where a link leads back up.
+        for path in argus_usage::rollout_files(home, 0) {
+            let Ok(session) = argus_usage::parse_rollout_file(&path) else {
+                failed += 1;
+                continue;
+            };
+            if session.background.is_some() {
+                background += 1;
+                continue;
             }
+            if session.session_id.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let when = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let part = argus_usage::rollout_part(&name).unwrap_or("");
+            let key = (session.session_id.clone(), part.to_string());
+            let file = match files.remove(&key) {
+                // Somebody made a copy of it.
+                Some((other, at)) => (other.merged_with(&session), when.max(at)),
+                None => (session, when),
+            };
+            files.insert(key, file);
         }
         let mut sessions: BTreeMap<String, (argus_usage::ParsedSession, i64)> = BTreeMap::new();
         for ((id, _), (file, when)) in files {
@@ -5781,11 +5818,8 @@ impl Daemon {
                 }),
             (Method::Post, "import-history") => self.import_history(),
             (Method::Post, "discover") => self
-                .cfg
-                .codex_home
-                .clone()
-                .ok_or_else(|| anyhow!("no agent home folder is configured (mount ~/.codex and set ARGUS_CODEX_HOME)"))
-                .and_then(|home| crate::discover::replay(&home, 30))
+                .need_codex_home()
+                .and_then(|home| crate::discover::replay(home, 30))
                 .and_then(|report| serde_json::to_value(report).map_err(|e| anyhow!("{e}"))),
             (Method::Get, p) if trace_id(p).is_some() => {
                 Ok(self.requests_of(&percent_decode(trace_id(p).unwrap_or(""))))
@@ -5793,6 +5827,7 @@ impl Daemon {
             (Method::Post, "ask") => self.ask(&body),
             (Method::Post, "schema") => self.schema(&body),
             (Method::Post, "same") => self.same(&body),
+            (Method::Post, "memory") => self.memory(&body),
             (Method::Get, "ask/forms") => Ok(json!({ "ok": true, "forms": argus_retrieve::ask::EXAMPLES })),
             (Method::Get, "usage/series") => self.usage_series(query),
             (Method::Get, p) if argus_projects::Projects::handles(p) => self.projects_api(p, query),
@@ -6277,10 +6312,42 @@ impl Daemon {
         Ok(answer)
     }
 
-    /// The graph of the folder a question is about (`repo` of the body). The
-    /// folder is waited for and its graph brought up to date as for a graph tool
-    /// call. Without one: why, as a word and as a sentence.
+    /// `POST memory`: the answer ([`argus_memory::Said`]) to what `argus memory` asks
+    /// ([`argus_memory::Asked`]) about a listed folder, or why there is none, as `why` and
+    /// `reason`. A fact goes to every checkout of the project, as one that Codex stores.
+    fn memory(&self, body: &Value) -> Result<Value> {
+        let asked: argus_memory::Asked =
+            serde_json::from_value(body.clone()).map_err(|e| anyhow!("no question to the memory: {e}"))?;
+        let is_fact = matches!(asked, argus_memory::Asked::Retain(_));
+        let said = self.graph_of(body, |repo, server, _| {
+            let said = server.memory(asked);
+            if is_fact && said.is_ok() {
+                self.share_facts_soon(repo);
+            }
+            said
+        })?;
+        let mut answer = match said {
+            Ok(Ok(said)) => json!(said),
+            Ok(Err(e)) => json!({ "why": "refused", "reason": format!("{e:#}") }),
+            Err((why, reason)) => json!({ "why": why, "reason": reason }),
+        };
+        answer["ok"] = json!(true);
+        Ok(answer)
+    }
+
+    /// The graph of the folder a question is about, brought up to date as for a graph tool call.
     fn reader_of(&self, body: &Value) -> Result<std::result::Result<argus_mcp::Reader, (&'static str, String)>> {
+        self.graph_of(body, |_, server, until| server.reader(until))
+    }
+
+    /// What `read` makes of the graph of the folder a question is about (`repo` of the body). The
+    /// folder is waited for, and `read` is told until when it may wait too. Without a graph: why,
+    /// as a word and as a sentence.
+    fn graph_of<T>(
+        &self,
+        body: &Value,
+        read: impl FnOnce(&Arc<Repo>, &mut argus_mcp::Server, Instant) -> T,
+    ) -> Result<std::result::Result<T, (&'static str, String)>> {
         let folder = body.get("repo").and_then(Value::as_str).map(str::trim);
         let folder = folder
             .filter(|s| !s.is_empty())
@@ -6312,7 +6379,7 @@ impl Daemon {
             )));
         };
         Ok(match &mut *state {
-            RepoState::Ready(server) => Ok(server.reader(until)),
+            RepoState::Ready(server) => Ok(read(&repo, server, until)),
             RepoState::Indexing => Err((
                 "indexing",
                 "This folder is being indexed. The first time takes up to a few minutes for a large one; ask again then."
@@ -7483,6 +7550,200 @@ mod tests {
             server.set_rebuilding(true);
         }
         only_the_past("a graph that is being rebuilt");
+    }
+
+    /// What someone typed in `folder`, as the first request of a conversation.
+    fn typed_in(folder: &Path, text: &str) -> Value {
+        let message = |text: &str| json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] });
+        let context = format!(
+            "<environment_context>\n  <cwd>{}</cwd>\n</environment_context>",
+            folder.display()
+        );
+        json!({ "model": "gpt-test", "input": [message(&context), message(text)] })
+    }
+
+    /// The same request after the agent ran `command`, which printed `output`.
+    fn after(mut request: Value, command: &str, output: &str) -> Value {
+        let arguments = json!({ "command": ["bash", "-lc", command] }).to_string();
+        let items = request["input"].as_array_mut().unwrap();
+        items.push(json!({ "type": "function_call", "name": "shell", "call_id": "c1", "arguments": arguments }));
+        let output = format!("Exit code: 0\nWall time: 0.1 seconds\nOutput:\n{output}");
+        items.push(json!({ "type": "function_call_output", "call_id": "c1", "output": output }));
+        request
+    }
+
+    /// What goes out for a request of `conversation`, and how long that took.
+    fn sent(daemon: &Arc<Daemon>, conversation: &str, request: &Value) -> (String, Duration) {
+        let began = Instant::now();
+        let body = serde_json::to_vec(request).unwrap();
+        let sent = daemon.rewrite(&body, Some(conversation), &Origin::default(), false);
+        (String::from_utf8(sent.unwrap().body).unwrap(), began.elapsed())
+    }
+
+    /// What `work` answers. It runs on a thread of its own, since one that hangs cannot be stopped.
+    fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send(work()));
+        told.recv_timeout(Duration::from_secs(60)).expect("an answer in time")
+    }
+
+    #[test]
+    fn a_graph_that_something_keeps_holds_up_no_other_project_and_its_own_not_for_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [project, _, other] = checkouts(&root);
+        let daemon = daemon_in(&root);
+        for repo in [&project, &other] {
+            daemon.add_repo(repo).unwrap();
+            assert!(daemon.wait_ready(repo, Duration::from_secs(60)).is_some());
+        }
+        let ask = |conversation: &str, folder: &Path| {
+            sent(
+                &daemon,
+                conversation,
+                &typed_in(folder, "`warm_cache` forgets what it holds"),
+            )
+        };
+        let has_code = |sent: &str| sent.contains("a.py:1-2");
+        assert!(has_code(&ask("t1", &project).0));
+        let held = daemon.holding(&project).unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        let keeps = std::thread::spawn(move || {
+            let _in_use = lock(&held.state);
+            tell.send(()).unwrap();
+            std::thread::sleep(GRAPH_WAIT * 2);
+        });
+        told.recv().unwrap();
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| ask("t2", &project));
+            std::thread::sleep(Duration::from_millis(500));
+            let began = Instant::now();
+            assert!(daemon.status()["repos"]
+                .as_array()
+                .is_some_and(|repos| repos.len() == 2));
+            assert!(began.elapsed() < Duration::from_secs(3), "status {:?}", began.elapsed());
+            let (text, took) = ask("t3", &other);
+            assert!(has_code(&text) && took < Duration::from_secs(3), "{took:?}: {text}");
+            let (text, took) = waits.join().unwrap();
+            assert!(!has_code(&text), "it goes out without the graph: {text}");
+            assert!(took < GRAPH_WAIT + Duration::from_secs(3), "{took:?}");
+        });
+        keeps.join().unwrap();
+        assert!(has_code(&ask("t4", &project).0));
+    }
+
+    #[test]
+    fn only_what_is_typed_waits_for_a_graph_that_is_being_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [project, _, _] = checkouts(&root);
+        let daemon = daemon_in(&root);
+        daemon.add_repo(&project).unwrap();
+        assert!(daemon.wait_ready(&project, Duration::from_secs(60)).is_some());
+        let rebuilding = |on: bool| match &mut *lock(&daemon.holding(&project).unwrap().state) {
+            RepoState::Ready(server) => {
+                // No refresh of its own, which would end the one that is played here.
+                server.keep_fresh = false;
+                server.set_rebuilding(on);
+            }
+            _ => panic!("it was ready"),
+        };
+        rebuilding(true);
+        let typed = typed_in(&project, "`warm_cache` forgets what it holds");
+        let (_, took) = sent(&daemon, "t1", &after(typed.clone(), "make test", "ok"));
+        assert!(took < REBUILD_WAIT / 3, "{took:?}");
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| sent(&daemon, "t2", &typed));
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!waits.is_finished());
+            rebuilding(false);
+            let (text, _) = waits.join().unwrap();
+            assert!(text.contains("a.py:1-2"), "{text}");
+        });
+    }
+
+    #[test]
+    fn a_pipe_of_the_project_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [project, _, _] = checkouts(&root);
+        let daemon = daemon_in(&root);
+        daemon.add_repo(&project).unwrap();
+        assert!(daemon.wait_ready(&project, Duration::from_secs(60)).is_some());
+        let made = std::process::Command::new("mkfifo")
+            .arg(project.join("build.pipe"))
+            .status();
+        assert!(made.unwrap().success());
+        let lines: String = (0..400).map(|i| format!("built part {i} of the shop\n")).collect();
+        let request = after(typed_in(&project, "what did the build say?"), "cat build.pipe", &lines);
+        let (text, _) = in_time(move || sent(&daemon, "t1", &request));
+        assert!(text.contains("built part 0 of the shop"), "{text}");
+    }
+
+    #[test]
+    fn a_graph_can_be_used_while_it_is_told_many_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [project, worktree, _] = checkouts(&root);
+        let daemon = daemon_in(&root);
+        let [from, to] = [&project, &worktree].map(|repo| {
+            daemon.add_repo(repo).unwrap();
+            assert!(daemon.wait_ready(repo, Duration::from_secs(60)).is_some());
+            daemon.holding(repo).unwrap()
+        });
+        let facts = |repo: &Repo| match &*lock(&repo.state) {
+            RepoState::Ready(server) => argus_memory::facts_to_share(server.store()).unwrap().len(),
+            _ => panic!("it was ready"),
+        };
+        if let RepoState::Ready(server) = &*lock(&from.state) {
+            for i in 0..240 {
+                let fact = argus_memory::RetainInput {
+                    text: format!("Shelf number {i} is for the books of the year {}.", 1700 + i),
+                    ..Default::default()
+                };
+                argus_memory::retain(server.store(), &fact, 1_800_000_000 + i).unwrap();
+            }
+        }
+        std::thread::scope(|s| {
+            let telling = s.spawn(|| {
+                let began = Instant::now();
+                tell(&from, &to).unwrap();
+                began.elapsed()
+            });
+            let mut longest = Duration::ZERO;
+            while !telling.is_finished() {
+                let began = Instant::now();
+                drop(lock(&to.state));
+                longest = longest.max(began.elapsed());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let all = telling.join().unwrap();
+            assert!(longest < all / 3, "{longest:?} of {all:?}");
+        });
+        assert_eq!((facts(&from), facts(&to)), (240, 240));
+    }
+
+    #[test]
+    fn past_sessions_are_found_where_a_link_leads_back_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sessions = root.join("codex/sessions");
+        let day = sessions.join("2026/12/25");
+        std::fs::create_dir_all(&day).unwrap();
+        for id in ["one", "two"] {
+            let used = json!({ "total_token_usage": { "input_tokens": 9000, "output_tokens": 10 } });
+            let lines = [
+                json!({ "type": "session_meta", "payload": { "id": id, "source": "cli" } }),
+                json!({ "type": "event_msg", "payload": { "type": "token_count", "info": used } }),
+            ];
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(day.join(format!("rollout-2026-12-25T00-00-00-{id}.jsonl")), text).unwrap();
+        }
+        std::os::unix::fs::symlink("../sessions", sessions.join("again")).unwrap();
+        std::os::unix::fs::symlink("..", sessions.join("2026/up")).unwrap();
+        let daemon = daemon_in(&root);
+        let told = in_time(move || daemon.import_history().unwrap());
+        assert_eq!(told["imported"], 2, "{told}");
     }
 
     #[test]

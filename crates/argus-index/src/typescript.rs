@@ -72,6 +72,8 @@ struct Ctx<'a> {
     module: Bindings<'static>,
     /// Local name bound by an import -> (module specifier, imported name).
     import_sources: HashMap<String, (String, String)>,
+    /// Whether one of them is of the package that answers requests in place of the server.
+    has_mocks: bool,
     /// The servers of the file: their routes, and what is put into them.
     routers: Routers,
     /// What the file says about the clients of Prisma in it.
@@ -277,7 +279,7 @@ fn parse(written: &Written, service: &str, hash: &str) -> Result<ParsedFile> {
     let (path, src) = (written.path, written.code);
     let mut parser = Parser::new();
     parser.set_language(&written.language)?;
-    let tree = parser.parse(src, None).context("tree-sitter parse failed")?;
+    let tree = crate::within::parse(&mut parser, src).context("tree-sitter parse failed")?;
     let root = tree.root_node();
     let component = written.markup.and_then(|notes| component::read(root, notes, src));
     let module_path = module_path(path);
@@ -302,6 +304,7 @@ fn parse(written: &Written, service: &str, hash: &str) -> Result<ParsedFile> {
         module: module_names,
         constants: constants.iter().map(|c| (c.name.id(), c.held)).collect(),
         import_sources: HashMap::new(),
+        has_mocks: false,
         routers: Routers::default(),
         clients: Clients::default(),
         requests: Requests::default(),
@@ -539,6 +542,23 @@ fn object_prop<'t>(object: Node<'t>, name: &str, src: &[u8]) -> Option<Node<'t>>
         "shorthand_property_identifier" => (text(member, src) == name).then_some(member),
         _ => None,
     });
+    found
+}
+
+/// All of what [`object_prop`] finds in an object, for one that is asked again and again.
+fn object_props<'t>(object: Node<'t>, src: &[u8]) -> HashMap<String, Node<'t>> {
+    let mut found = HashMap::new();
+    let mut c = object.walk();
+    for member in object.named_children(&mut c) {
+        let one = match member.kind() {
+            "pair" => member_name(member.child_by_field_name("key"), src).zip(member.child_by_field_name("value")),
+            "shorthand_property_identifier" => Some((text(member, src).to_string(), member)),
+            _ => None,
+        };
+        if let Some((name, value)) = one {
+            found.entry(name).or_insert(value);
+        }
+    }
     found
 }
 

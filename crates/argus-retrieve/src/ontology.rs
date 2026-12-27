@@ -312,6 +312,65 @@ impl Derived {
         }
         (at == self.to).then_some(nodes)
     }
+
+    /// The nodes behind the first one, up to the first queue. What takes a message from there was
+    /// started by something else.
+    pub(crate) fn before_a_message(&self) -> Vec<&str> {
+        let steps = self.premises.iter().take_while(|e| e.edge_type != EdgeType::Consumes);
+        let nodes = self.nodes().unwrap_or_default().into_iter();
+        nodes.take(steps.count() + 1).skip(1).collect()
+    }
+}
+
+/// Whether the way leads through a queue. What sends a message and what takes it are often two
+/// programs, and a test runs one of them: that each link is certain does not say that the test runs
+/// what is at the other end.
+pub(crate) fn has_message<'a>(way: impl IntoIterator<Item = &'a EdgeRec>) -> bool {
+    let types: Vec<EdgeType> = way.into_iter().map(|e| e.edge_type).collect();
+    types.contains(&EdgeType::Publishes) && types.contains(&EdgeType::Consumes)
+}
+
+/// What a rule derives, each by a way that leads through no queue where there is one: that says more,
+/// also when it is longer or a guess.
+#[derive(Debug, Default)]
+pub(crate) struct Ways {
+    pub facts: Vec<Derived>,
+    /// The ways through a queue in whose place another one is among the `facts`.
+    pub replaced: Vec<Derived>,
+    pub stopped: Option<Stopped>,
+    /// Why there can be more ways that lead through no queue.
+    pub stopped_without: Option<Stopped>,
+}
+
+/// The [`Ways`] that `derive` finds within `bounds`.
+pub(crate) fn ways_within(
+    given: Given,
+    bounds: Bounds,
+    mut derive: impl FnMut(&Bounds) -> Result<Explored>,
+) -> Result<Ways> {
+    let found = derive(&bounds)?;
+    let mut ways = Ways {
+        facts: found.facts,
+        stopped: found.stopped,
+        ..Ways::default()
+    };
+    if ways.facts.iter().any(|f| has_message(&f.premises)) {
+        let without = Some(EdgeType::Consumes);
+        let found = derive(&Bounds { without, ..bounds })?;
+        ways.stopped_without = found.stopped;
+        let far_end = |f: &Derived| match given {
+            Given::From => f.to.clone(),
+            Given::To => f.from.clone(),
+        };
+        let others = found.facts.into_iter().map(|f| (far_end(&f), f));
+        let mut others: HashMap<String, Derived> = others.collect();
+        for fact in ways.facts.iter_mut().filter(|f| has_message(&f.premises)) {
+            if let Some(other) = others.remove(&far_end(fact)) {
+                ways.replaced.push(std::mem::replace(fact, other));
+            }
+        }
+    }
+    Ok(ways)
 }
 
 /// Look up every premise of a derived fact again. `Err` (in plain words) when
@@ -528,7 +587,7 @@ pub struct Bounds {
     pub steps: usize,
     pub nodes: usize,
     pub until: Option<Instant>,
-    /// An edge type that is left out: only the code that writes a table.
+    /// An edge type that is left out: only the code that writes a table, or no message.
     pub without: Option<EdgeType>,
 }
 

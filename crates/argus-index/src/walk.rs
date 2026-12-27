@@ -146,8 +146,10 @@ fn walker(root: &Path, only: Option<HashSet<PathBuf>>) -> ignore::WalkBuilder {
 }
 
 fn file(entry: ignore::DirEntry) -> Option<Found> {
-    entry.path().is_file().then(|| Found {
-        bytes: entry.metadata().map_or(0, |m| m.len()),
+    // Of what a link leads to, not of the link.
+    let on_disk = std::fs::metadata(entry.path()).ok().filter(|m| m.is_file())?;
+    Some(Found {
+        bytes: on_disk.len(),
         is_link: entry.path_is_symlink(),
         path: entry.into_path(),
     })
@@ -415,6 +417,21 @@ mod tests {
             scanned(&root),
             ["app.py", "data/pgdata/base/1.py", "data/seed.py", "lib/api.py"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_that_is_too_large_is_left_out_like_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().canonicalize().unwrap();
+        let root = outside.join("shop");
+        write(&root, &["app.py"]);
+        for (name, bytes) in [("large.c", 17 << 20), ("small.c", 1 << 10)] {
+            fs::File::create(outside.join(name)).unwrap().set_len(bytes).unwrap();
+            std::os::unix::fs::symlink(outside.join(name), root.join(name)).unwrap();
+            fs::copy(outside.join(name), root.join(format!("own_{name}"))).unwrap();
+        }
+        assert_eq!(scanned(&root), ["app.py", "own_small.c", "small.c"]);
     }
 
     /// `CLAUDE.md` is often a link to `AGENTS.md`.

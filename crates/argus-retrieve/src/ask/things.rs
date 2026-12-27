@@ -374,7 +374,7 @@ pub(super) fn things(a: &mut Asking, asked: &Asked) -> Result<Answer> {
                 a.note(ROUTES_KNOWN);
             }
         } else {
-            a.note("A service is a top folder of the repository with code in it, as the index was set up.");
+            a.note("A service is a top folder of the repository with files that Argus reads, as the index was set up.");
         }
         let (open, sure): (Vec<&NodeRec>, Vec<&NodeRec>) = all.iter().partition(|n| guessed.contains(&n.id));
         let rows = |nodes: Vec<&NodeRec>| nodes.into_iter().map(row).collect();

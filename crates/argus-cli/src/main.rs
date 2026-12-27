@@ -17,9 +17,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod ask;
+mod behind;
 mod control;
 mod discover;
 mod init;
+mod memory;
 mod migrate;
 mod output;
 mod profile;
@@ -152,7 +154,8 @@ enum Cmd {
         /// A folder the daemon may index (repeatable, or separated by `:` in ARGUS_WORKSPACE). Default: any folder.
         #[arg(long = "workspace", env = "ARGUS_WORKSPACE", value_delimiter = ':')]
         workspaces: Vec<PathBuf>,
-        /// The agent's home, where its sessions are read. Default: $CODEX_HOME, or ~/.codex, if it exists.
+        /// The agent's home, where its sessions are read. Default: $CODEX_HOME, or ~/.codex. It need not
+        /// be there yet.
         #[arg(long, env = "ARGUS_CODEX_HOME")]
         codex_home: Option<PathBuf>,
         /// Provider base URL for API-key requests.
@@ -212,10 +215,10 @@ enum Cmd {
         cmd: UsageCmd,
     },
     /// Long-term memory: facts and pages.
-    Memory {
-        #[command(subcommand)]
-        cmd: MemoryCmd,
-    },
+    ///
+    /// Those of the running Argus, where Codex gets them, when it has a graph of the folder; else
+    /// those beside the repository's own graph (`--db`).
+    Memory(memory::MemoryArgs),
     /// Connect this repository to Codex: the MCP registration and the AGENTS.md rule.
     Init {
         /// Write the rule into AGENTS.md (replacing an earlier Argus block).
@@ -291,9 +294,10 @@ struct AbArgs {
     /// Sessions per task and arm.
     #[arg(long, default_value_t = 1)]
     runs: usize,
-    /// The address of the running daemon (`argus serve`).
-    #[arg(long, env = "ARGUS_DAEMON", default_value = "http://127.0.0.1:8787")]
-    daemon: String,
+    /// The address of the running daemon (`argus serve`). Default: where `argus daemon` looks for it,
+    /// mostly http://127.0.0.1:8787.
+    #[arg(long, env = "ARGUS_DAEMON")]
+    daemon: Option<String>,
     /// Where the copies are made. Default: a new folder in the system's temporary folder.
     #[arg(long)]
     work_dir: Option<PathBuf>,
@@ -364,9 +368,13 @@ enum UsageCmd {
         /// Print the answer as JSON.
         #[arg(long)]
         json: bool,
-        /// Store each correction seen at least twice as a convention fact in this repository's graph.
+        /// Store the corrections seen at least twice as convention facts, in the same memory as
+        /// `argus memory retain`: of each program and subcommand the most frequent one.
         #[arg(long)]
         retain: bool,
+        /// The address of the running daemon (`argus serve`). Default: where `argus daemon` looks for it.
+        #[arg(long, env = "ARGUS_DAEMON", hide = true)]
+        daemon: Option<String>,
     },
     /// What if Codex compacted at another limit? Replays the long sessions of ~/.codex (or
     /// CODEX_HOME) at other values of model_auto_compact_token_limit. An estimate, never a
@@ -406,32 +414,6 @@ enum UsageCmd {
         #[arg(long)]
         json: bool,
     },
-}
-
-#[derive(Subcommand)]
-enum MemoryCmd {
-    /// Store one fact.
-    Retain {
-        text: String,
-        /// world, experience, decision, convention or observation.
-        #[arg(long, default_value = "world")]
-        kind: String,
-        /// What it is about; a newer fact with the same key replaces it.
-        #[arg(long, default_value = "")]
-        key: String,
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-    },
-    /// Facts that match a query, packed to a token budget.
-    Recall {
-        query: String,
-        #[arg(long, default_value_t = 800)]
-        budget: usize,
-    },
-    /// Rebuild the memory pages and mirror all pages to .argus/pages.
-    Pages,
-    /// Print one page.
-    Page { slug: String },
 }
 
 /// Whether the command opens the repository's own graph (and so its `.argus`
@@ -554,7 +536,7 @@ fn graphs(data: &Path, delete: Option<&str>, yes: bool) -> Result<()> {
 
 fn open(db: &Path) -> Result<Store> {
     if let Some(dir) = db.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         // The database is a local build product; the pages beside it are not.
         let ignore = dir.join(".gitignore");
         if dir
@@ -841,12 +823,27 @@ fn command(cli: Cli) -> Result<()> {
     {
         return migrate_command(&cwd, *dry_run, *json, host, *port);
     }
-    // Discover reads Codex's session files; only --retain opens the graph.
+    let own_memory = memory::Own {
+        repo: &repo,
+        db: &db,
+        pages_dir: &pages_dir,
+        is_named: cli.db.is_some(),
+    };
+    // Discover reads Codex's session files; only --retain asks for a memory.
     if let Cmd::Usage {
-        cmd: UsageCmd::Discover { days, json, retain },
+        cmd: UsageCmd::Discover {
+            days,
+            json,
+            retain,
+            daemon,
+        },
     } = &cli.cmd
     {
-        return usage_discover(&repo, &db, *days, *json, *retain);
+        let keeper = memory::Keeper {
+            daemon: daemon.as_deref(),
+            own: &own_memory,
+        };
+        return usage_discover(*days, *json, retain.then_some(&keeper));
     }
     if let Cmd::Usage {
         cmd:
@@ -906,6 +903,9 @@ fn command(cli: Cli) -> Result<()> {
     if let Cmd::Same(args) = &cli.cmd {
         return same::run(args, &repo, &db, cli.db.is_some());
     }
+    if let Cmd::Memory(args) = &cli.cmd {
+        return memory::run(args, &own_memory);
+    }
     // The A/B runner works in copies through the daemon; it never opens the repository's graph.
     if let Cmd::Ab(args) = &cli.cmd {
         return ab(&repo, args);
@@ -948,9 +948,8 @@ fn command(cli: Cli) -> Result<()> {
             .filter(|w| !w.as_os_str().is_empty())
             .map(|w| w.canonicalize().unwrap_or_else(|_| w.clone()))
             .collect();
-        cfg.codex_home = codex_home
-            .clone()
-            .or_else(|| Some(argus_usage::codex_home()).filter(|p| p.is_dir()));
+        // Also when it is not there: Codex may be installed while Argus runs.
+        cfg.codex_home = Some(codex_home.clone().unwrap_or_else(argus_usage::codex_home));
         if let Some(u) = upstream_api {
             cfg.upstream_api = u.clone();
         }
@@ -989,6 +988,7 @@ fn command(cli: Cli) -> Result<()> {
         | Cmd::Ask(_)
         | Cmd::Same(_)
         | Cmd::Schema(_)
+        | Cmd::Memory(_)
         | Cmd::Serve { .. }
         | Cmd::Migrate { .. }
         | Cmd::Ab(_)
@@ -1038,117 +1038,18 @@ fn command(cli: Cli) -> Result<()> {
                 println!("warning: pages not written to {}: {e}", pages_dir.display());
             }
         }
-        Cmd::Search { text, limit } => {
-            let roles = Roles::read(&store)?;
-            for row in members::rows(&store, &roles, &text)? {
-                println!("{row}");
-            }
-            for h in roles.search(&store, &text, limit)? {
-                println!(
-                    "{:6.2}  {:8}  {}  ({}:{}-{})",
-                    h.score, h.kind, h.qualified_name, h.file_path, h.start_line, h.end_line
-                );
-            }
-        }
-        Cmd::Pack {
-            task,
-            budget,
-            service,
-            json,
-        } => {
-            let pack = evidence_pack(
-                &store,
-                &task,
-                &PackOptions {
-                    budget,
-                    service,
-                    ..PackOptions::default()
-                },
-            )?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&pack)?);
-            } else {
-                print!("{}", pack.text);
-                eprintln!(
-                    "{} tokens of {} ({} symbols shown, {} left out)",
-                    pack.tokens, pack.budget, pack.shown, pack.omitted
-                );
-            }
-        }
-        Cmd::Impact {
-            target,
-            depth,
-            why,
-            budget,
-        } => {
-            let found = impact(
-                &store,
-                &ids_of(&store, &target)?,
-                &WalkOptions {
-                    depth,
-                    ..WalkOptions::default()
-                },
-            )?;
-            match why {
-                Some(name) => match render_impact_chain(&found, &name, budget) {
-                    Some(text) => print!("{text}"),
-                    None => bail!("`{name}` is not among what a change of `{target}` affects within {depth} steps"),
-                },
-                None => print!("{}", render_impact(&found, &commit_of(&store), budget)),
-            }
-        }
-        Cmd::Trace {
-            symbol,
-            upstream,
-            depth,
-            why,
-            budget,
-        } => {
-            let mut shown = false;
-            let starts = resources::one_table_of_a_name(nodes_of(&store, &symbol)?);
-            for start in starts.iter().take(3) {
-                if let Some(t) = trace(
-                    &store,
-                    &start.id,
-                    !upstream,
-                    &WalkOptions {
-                        depth,
-                        ..WalkOptions::default()
-                    },
-                )? {
-                    match &why {
-                        Some(name) => {
-                            if let Some(text) = render_trace_chain(&t, name, budget) {
-                                print!("{text}");
-                                shown = true;
-                            }
-                        }
-                        None => print!("{}", render_trace(&t, &commit_of(&store), budget)),
-                    }
-                }
-            }
-            if let (Some(name), false) = (&why, shown) {
-                bail!("`{name}` is not on the way within {depth} steps of `{symbol}`");
-            }
-        }
-        Cmd::Deps { target, budget } => {
-            let things = resources::one_table_of_a_name(nodes_of(&store, &target)?);
-            for thing in things.iter().take(3) {
-                if let Some(d) = dependencies(&store, &thing.id)? {
-                    print!("{}", render_deps(&d, &commit_of(&store), budget));
-                }
-            }
-        }
+        cmd @ (Cmd::Search { .. }
+        | Cmd::Pack { .. }
+        | Cmd::Impact { .. }
+        | Cmd::Trace { .. }
+        | Cmd::Deps { .. }
+        | Cmd::Arch { .. }
+        | Cmd::Map { .. }
+        | Cmd::Overview) => behind::say_so_after(|| answer(cmd, &store), &store, &db, &repo)?,
         Cmd::Route { task } => {
             let r = route(&store, &task, &RouterConfig::default())?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Cmd::Arch { service } => print!("{}", architecture(&store, service.as_deref())?),
-        Cmd::Map { service, budget } => print!("{}", repo_map(&store, service.as_deref(), budget)?),
-        Cmd::Overview => match store.get_page(OVERVIEW_SLUG)? {
-            Some(page) => print!("{}", page.body),
-            None => print!("{}", overview(&store, &compute_metrics(&store)?.1)?),
-        },
         Cmd::Stats => {
             for (k, v) in store.stats()? {
                 println!("{k:18} {v}");
@@ -1300,61 +1201,6 @@ fn command(cli: Cli) -> Result<()> {
                 print!("{}", argus_usage::render_report(&report));
             }
         }
-        Cmd::Memory { cmd } => match cmd {
-            MemoryCmd::Retain { text, kind, key, tags } => {
-                let now = unix_now();
-                let input = argus_memory::RetainInput {
-                    text,
-                    kind,
-                    key,
-                    tags,
-                    source: "cli".to_string(),
-                    valid_at: None,
-                };
-                let kept = argus_memory::retain(&store, &input, now)?;
-                argus_memory::refresh_pages(&store, now)?;
-                argus_memory::export_pages(&store, &pages_dir)?;
-                println!(
-                    "{:?}: {} (linked to {} code entities)",
-                    kept.outcome,
-                    kept.id,
-                    kept.links.len()
-                );
-            }
-            MemoryCmd::Recall { query, budget } => {
-                let opts = argus_memory::RecallOptions {
-                    budget,
-                    now: unix_now(),
-                    admit_recent_only: true,
-                    ..argus_memory::RecallOptions::default()
-                };
-                let found = argus_memory::recall(&store, &query, &opts, None)?;
-                print!("{}", found.text);
-                for hit in argus_memory::search_pages(&store, &query, 3)? {
-                    println!("page {}: {}", hit.slug, hit.snippet.replace('\n', " "));
-                }
-                eprintln!(
-                    "{} facts, {} tokens, {} left out",
-                    found.items.len(),
-                    found.tokens,
-                    found.omitted
-                );
-            }
-            MemoryCmd::Pages => {
-                let rebuilt = argus_memory::refresh_pages(&store, unix_now())?;
-                let written = argus_memory::export_pages(&store, &pages_dir)?;
-                println!(
-                    "{} page(s) rebuilt, {} file(s) written to {}",
-                    rebuilt.len(),
-                    written,
-                    pages_dir.display()
-                );
-            }
-            MemoryCmd::Page { slug } => match store.get_page(&slug)? {
-                Some(page) => print!("{}", page.body),
-                None => bail!("no page `{slug}`; `argus memory recall <words>` searches pages and facts"),
-            },
-        },
         Cmd::Bench { tasks, budget } => {
             let list = argus_bench::load_tasks(&tasks)?;
             index_repo(&store, &repo, &IndexOptions::default())?;
@@ -1363,6 +1209,121 @@ fn command(cli: Cli) -> Result<()> {
                 argus_bench::render(&argus_bench::run(&store, &repo, &list, budget)?)
             );
         }
+    }
+    Ok(())
+}
+
+/// Print what the graph says to one of the commands that only read it.
+fn answer(cmd: Cmd, store: &Store) -> Result<()> {
+    match cmd {
+        Cmd::Search { text, limit } => {
+            let roles = Roles::read(store)?;
+            for row in members::rows(store, &roles, &text)? {
+                println!("{row}");
+            }
+            for h in roles.search(store, &text, limit)? {
+                println!(
+                    "{:6.2}  {:8}  {}  ({}:{}-{})",
+                    h.score, h.kind, h.qualified_name, h.file_path, h.start_line, h.end_line
+                );
+            }
+        }
+        Cmd::Pack {
+            task,
+            budget,
+            service,
+            json,
+        } => {
+            let pack = evidence_pack(
+                store,
+                &task,
+                &PackOptions {
+                    budget,
+                    service,
+                    ..PackOptions::default()
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&pack)?);
+            } else {
+                print!("{}", pack.text);
+                eprintln!(
+                    "{} tokens of {} ({} symbols shown, {} left out)",
+                    pack.tokens, pack.budget, pack.shown, pack.omitted
+                );
+            }
+        }
+        Cmd::Impact {
+            target,
+            depth,
+            why,
+            budget,
+        } => {
+            let found = impact(
+                store,
+                &ids_of(store, &target)?,
+                &WalkOptions {
+                    depth,
+                    ..WalkOptions::default()
+                },
+            )?;
+            match why {
+                Some(name) => match render_impact_chain(&found, &name, budget) {
+                    Some(text) => print!("{text}"),
+                    None => bail!("`{name}` is not among what a change of `{target}` affects within {depth} steps"),
+                },
+                None => print!("{}", render_impact(&found, &commit_of(store), budget)),
+            }
+        }
+        Cmd::Trace {
+            symbol,
+            upstream,
+            depth,
+            why,
+            budget,
+        } => {
+            let mut shown = false;
+            let starts = resources::one_table_of_a_name(nodes_of(store, &symbol)?);
+            for start in starts.iter().take(3) {
+                if let Some(t) = trace(
+                    store,
+                    &start.id,
+                    !upstream,
+                    &WalkOptions {
+                        depth,
+                        ..WalkOptions::default()
+                    },
+                )? {
+                    match &why {
+                        Some(name) => {
+                            if let Some(text) = render_trace_chain(&t, name, budget) {
+                                print!("{text}");
+                                shown = true;
+                            }
+                        }
+                        None => print!("{}", render_trace(&t, &commit_of(store), budget)),
+                    }
+                }
+            }
+            if let (Some(name), false) = (&why, shown) {
+                bail!("`{name}` is not on the way within {depth} steps of `{symbol}`");
+            }
+        }
+        Cmd::Deps { target, budget } => {
+            let things = resources::one_table_of_a_name(nodes_of(store, &target)?);
+            for thing in things.iter().take(3) {
+                if let Some(d) = dependencies(store, &thing.id)? {
+                    print!("{}", render_deps(&d, &commit_of(store), budget));
+                }
+            }
+        }
+        Cmd::Arch { service } => print!("{}", architecture(store, service.as_deref())?),
+        Cmd::Map { service, budget } => print!("{}", repo_map(store, service.as_deref(), budget)?),
+        Cmd::Overview => match store.get_page(OVERVIEW_SLUG)? {
+            Some(page) => print!("{}", page.body),
+            None => print!("{}", overview(store, &compute_metrics(store)?.1)?),
+        },
+        _ => unreachable!("not answered from the graph alone"),
     }
     Ok(())
 }
@@ -1428,8 +1389,11 @@ fn ab(repo: &Path, args: &AbArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let daemon = ab::HttpDaemon::new(&args.daemon)?;
-    daemon.status()?;
+    let daemon = ab::HttpDaemon::new(&control::daemon::address(args.daemon.as_deref()))?;
+    ask::must_answer(daemon.base())?;
+    if !daemon.status()?["settings"].is_object() {
+        bail!("what answers at {} is not an Argus daemon", daemon.base());
+    }
     if !args.no_codex_check {
         let config = argus_usage::codex_home().join("config.toml");
         let text = std::fs::read_to_string(&config).unwrap_or_default();
@@ -1536,8 +1500,8 @@ fn resume_command(repo: &Path, args: &AbArgs, base: &str, work_dir: &Path) -> St
     if args.sandbox != "workspace-write" {
         option("--sandbox", &args.sandbox);
     }
-    if args.daemon != "http://127.0.0.1:8787" {
-        option("--daemon", &args.daemon);
+    if let Some(daemon) = &args.daemon {
+        option("--daemon", daemon);
     }
     if args.weights != "1,0.1,8" {
         option("--weights", &args.weights);
@@ -1558,16 +1522,16 @@ fn resume_command(repo: &Path, args: &AbArgs, base: &str, work_dir: &Path) -> St
     words.join(" ")
 }
 
-/// `argus usage discover`: the replay of past Codex sessions, and with
-/// `--retain` the corrected commands seen at least twice in sessions that
-/// worked inside `repo`, as facts in its graph.
-fn usage_discover(repo: &Path, db: &Path, days: i64, json: bool, retain: bool) -> Result<()> {
+/// `argus usage discover`: the replay of past Codex sessions. With `--retain` (`keeper`) the corrected
+/// commands seen at least twice in sessions that worked inside the repository are stored as facts of
+/// it.
+fn usage_discover(days: i64, json: bool, keeper: Option<&memory::Keeper>) -> Result<()> {
     if days <= 0 {
         bail!("--days must be at least 1");
     }
     let home = argus_usage::codex_home();
-    // Facts go into this repository's graph: only its own sessions' corrections.
-    let report = argus_proxy::discover::replay_for(&home, days, retain.then_some(repo))?;
+    // The facts are about this repository: only its own sessions' corrections.
+    let report = argus_proxy::discover::replay_for(&home, days, keeper.map(|keeper| keeper.own.repo))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -1579,20 +1543,18 @@ fn usage_discover(repo: &Path, db: &Path, days: i64, json: bool, retain: bool) -
             home.display()
         );
     }
-    if retain {
-        let store = open(db)?;
-        let stored = discover::retain_corrections(&store, &report, unix_now())?;
-        if stored.is_empty() {
-            eprintln!(
-                "nothing retained: no correction was seen {} times or more",
-                discover::MIN_SEEN
-            );
-        }
-        for (key, outcome) in stored {
-            eprintln!("retained {key}: {outcome:?}");
-        }
-    } else if !discover::corrections(&report).is_empty() {
-        eprintln!("--retain stores the corrections seen at least twice as convention facts in this repository's graph");
+    let corrections = discover::corrections(&report);
+    match keeper {
+        Some(_) if corrections.is_empty() => eprintln!(
+            "nothing retained: no correction was seen {} times or more",
+            discover::MIN_SEEN
+        ),
+        Some(keeper) => keeper.keep(corrections)?,
+        None if corrections.is_empty() => {}
+        None => eprintln!(
+            "--retain stores the corrections seen at least twice as convention facts, in the same memory as \
+             `argus memory retain`"
+        ),
     }
     Ok(())
 }
@@ -1680,7 +1642,7 @@ mod tests {
         }
         match Cli::try_parse_from(["argus", "usage", "discover"]).unwrap().cmd {
             Cmd::Usage {
-                cmd: UsageCmd::Discover { days, json, retain },
+                cmd: UsageCmd::Discover { days, json, retain, .. },
             } => assert_eq!((days, json, retain), (30, false, false)),
             _ => unreachable!(),
         }

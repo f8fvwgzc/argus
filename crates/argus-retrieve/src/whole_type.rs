@@ -48,6 +48,29 @@ pub(crate) fn other_places(store: &dyn GraphStore, nodes: &[NodeRec]) -> Result<
     Ok(all.into_iter().filter(belongs).collect())
 }
 
+/// [`other_places`] of each of `nodes` by itself, with one read for all of a name.
+pub(crate) fn other_places_of_each(store: &dyn GraphStore, nodes: &[NodeRec]) -> Result<Vec<Vec<NodeRec>>> {
+    let mut found = vec![Vec::new(); nodes.len()];
+    let mut of_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, n) in nodes.iter().enumerate().filter(|(_, n)| can_have_more(n)) {
+        of_name.entry(&n.name).or_default().push(i);
+    }
+    for (name, nodes_of_name) in of_name {
+        let all = store.symbols_named(&[name.to_string()], MOST_PLACES)?;
+        let of = places(store, &all)?;
+        let main = |id: &str| of.get(id).cloned().unwrap_or_else(|| id.to_string());
+        let mut of_type: HashMap<String, Vec<&NodeRec>> = HashMap::new();
+        for n in &all {
+            of_type.entry(main(&n.id)).or_default().push(n);
+        }
+        for i in nodes_of_name {
+            let places = of_type.get(&main(&nodes[i].id)).into_iter().flatten();
+            found[i] = places.filter(|n| n.id != nodes[i].id).map(|n| (*n).clone()).collect();
+        }
+    }
+    Ok(found)
+}
+
 /// "It is also written in 2 other files: a.rs:3 and b.rs:7." Nothing for a type that
 /// stands in one place.
 pub fn also_written_in(store: &dyn GraphStore, node: &NodeRec) -> Result<Option<String>> {

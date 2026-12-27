@@ -7,8 +7,10 @@ use crate::format::clip_chars;
 use crate::parse::pattern;
 use crate::run::rebase;
 use anyhow::{bail, Result};
+use argus_core::process::{output, Output};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 /// A hunk longer than this is cut down to a window around the failing line. New files
 /// and rewrites would otherwise use the whole budget on one hunk.
@@ -65,13 +67,13 @@ pub fn relevant_diff_hunks(root: &Path, files: &[String], max_bytes: usize) -> R
         return Ok(String::new());
     }
     let inside = git(root, &["rev-parse", "--is-inside-work-tree"], &[]);
-    if !inside.is_some_and(|o| o.status.success() && o.stdout.starts_with(b"true")) {
+    if !inside.is_some_and(|o| o.ok && o.stdout.starts_with("true")) {
         return Ok(String::new());
     }
     let paths: Vec<&str> = targets.iter().map(|t| t.path.as_str()).collect();
 
     // A repository without a commit has no HEAD to compare with: only the index.
-    let has_head = git(root, &["rev-parse", "--verify", "--quiet", "HEAD"], &[]).is_some_and(|o| o.status.success());
+    let has_head = git(root, &["rev-parse", "--verify", "--quiet", "HEAD"], &[]).is_some_and(|o| o.ok);
     let against = if has_head { "HEAD" } else { "--cached" };
     let mut text = git_text(root, &[DIFF_ARGS, &[against]].concat(), &paths, &[0])?;
 
@@ -113,7 +115,10 @@ const DIFF_ARGS: &[&str] = &[
     "-U3",
 ];
 
-/// Runs git in `root`. `None` when git cannot be started. Paths are passed literally
+/// How long git may take. A filter or a file monitor that the repository names can stand still.
+const GIT_LIMIT: Duration = Duration::from_secs(30);
+
+/// Runs git in `root`. `None` when git cannot be started or takes too long. Paths are passed literally
 /// (no globbing), and the index is not refreshed, so this never waits on a lock.
 fn git(root: &Path, args: &[&str], paths: &[&str]) -> Option<Output> {
     let mut command = Command::new("git");
@@ -126,27 +131,24 @@ fn git(root: &Path, args: &[&str], paths: &[&str]) -> Option<Output> {
     if !paths.is_empty() {
         command.arg("--").args(paths);
     }
-    command
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .output()
-        .ok()
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    output(command, GIT_LIMIT).ok()
 }
 
 /// Standard output of a git command that must succeed with one of the `ok` exit codes.
 fn git_text(root: &Path, args: &[&str], paths: &[&str], ok: &[i32]) -> Result<String> {
-    let Some(output) = git(root, args, paths) else {
+    let Some(done) = git(root, args, paths) else {
         return Ok(String::new());
     };
-    if !output.status.code().is_some_and(|code| ok.contains(&code)) {
+    if !done.code.is_some_and(|code| ok.contains(&code)) {
         bail!(
             "git {} failed in {}: {}",
             args.first().copied().unwrap_or(""),
             root.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            done.stderr.trim()
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(done.stdout)
 }
 
 /// Reads the `path` and `path:line` entries, merging the lines of repeated paths.

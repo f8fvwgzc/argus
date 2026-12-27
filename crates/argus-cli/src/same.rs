@@ -5,6 +5,7 @@
 //! the folder, else the repository's own graph.
 
 use crate::ask::{from_daemon, Told};
+use crate::control::daemon::address;
 use anyhow::{anyhow, bail, Context, Result};
 use argus_retrieve::same::{render, report, Asked, Report};
 use argus_store::{GraphStore, Store};
@@ -26,9 +27,9 @@ pub struct SameArgs {
     /// Print the answer as JSON.
     #[arg(long)]
     json: bool,
-    /// The address of the running daemon (`argus serve`).
-    #[arg(long, env = "ARGUS_DAEMON", default_value = crate::report::DEFAULT_URL, hide = true)]
-    daemon: String,
+    /// The address of the running daemon (`argus serve`). Default: where `argus daemon` looks for it.
+    #[arg(long, env = "ARGUS_DAEMON", hide = true)]
+    daemon: Option<String>,
 }
 
 /// `argus same`. `db` is the repository's own graph; `own` is true when it was
@@ -85,9 +86,10 @@ fn read(args: &SameArgs, repo: &Path, db: &Path, own: bool, asked: &Asked) -> Re
     let until = Instant::now() + WAIT;
     let mut told = Told::Nothing;
     if !own {
+        let daemon = address(args.daemon.as_deref());
         loop {
             let body = json!({ "repo": repo.to_string_lossy(), "asked": asked });
-            match from_daemon(&args.daemon, "same", &body)? {
+            match from_daemon(&daemon, "same", &body)? {
                 // All functions are read for the first time: it will be done soon.
                 Told::Answer(value) if value["why"] == "reading" && Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(200));

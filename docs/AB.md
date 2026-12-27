@@ -174,10 +174,10 @@ session already running is not stopped and ends first.
 
 For `terse` and `batch` the runner writes `AGENTS.md` in the folder the session starts in
 (the copy's root, or the `--repo` subfolder), before setup, with the same bytes
-`argus init` writes; everything outside Argus's markers stays as the commit has it. A check
-that needs a clean `git status` sees that file as changed, in both arms alike. The
-variant is printed at the start and in the report (`variant` in `--json`). These texts are
-unmeasured until such a run measures them.
+`argus init` writes; everything outside Argus's markers stays as the commit has it, except
+blank space at the end of the file. A check that needs a clean `git status` sees that file as
+changed, in both arms alike. The variant is printed at the start and in the report (`variant` in
+`--json`). These texts are unmeasured until such a run measures them.
 
 The same idea can also be tested in your daily work, without tasks of your own making: "Read
 several things in one step" on the page (`batch_reads`) gives a line like it to half of your new

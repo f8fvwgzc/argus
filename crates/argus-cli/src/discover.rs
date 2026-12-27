@@ -1,12 +1,10 @@
 //! `argus usage discover`: past Codex sessions replayed through Argus's rules
 //! (`argus_proxy::discover::replay`), printed as tables. Reads only; with
-//! `--retain`, the commands that were corrected at least twice become
-//! convention facts in the repository's graph, and nothing else is written.
+//! `--retain`, the commands that were corrected at least twice are stored as
+//! convention facts of the repository, as `argus memory retain` stores one.
 
-use anyhow::Result;
-use argus_memory::{Outcome, RetainInput};
+use argus_memory::RetainInput;
 use argus_proxy::discover::{family_of, DiscoverReport};
-use argus_store::GraphStore;
 use std::collections::HashSet;
 
 /// A corrected command is kept as a fact only when the same correction was
@@ -153,15 +151,6 @@ pub fn corrections(r: &DiscoverReport) -> Vec<RetainInput> {
         .collect()
 }
 
-/// Store [`corrections`] in `store`. Returns each fact's key and what the
-/// store did with it.
-pub fn retain_corrections(store: &dyn GraphStore, r: &DiscoverReport, now: i64) -> Result<Vec<(String, Outcome)>> {
-    corrections(r)
-        .into_iter()
-        .map(|input| Ok((input.key.clone(), argus_memory::retain(store, &input, now)?.outcome)))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn retain_stores_only_corrections_seen_twice() {
+    fn only_corrections_seen_twice_are_facts() {
         let home = codex_home();
         let report = replay(home.path(), 30).unwrap();
         let facts = corrections(&report);
@@ -312,21 +301,6 @@ mod tests {
             fact.text,
             "Use `cargo test -- --nocapture` instead of `cargo test --nocapturee` (unexpected argument; seen 2 times)."
         );
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = argus_store::Store::open(&dir.path().join("graph.lbug")).unwrap();
-        let stored = retain_corrections(&store, &report, 1_700_000_000).unwrap();
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].0, "cli-correction:cargo test");
-        let kept = store.memories_by_key("cli-correction:cargo test").unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].tags, ["cli-correction"]);
-        assert_eq!(kept[0].kind, "convention");
-        assert!(store.memories_by_key("cli-correction:git lgo").unwrap().is_empty());
-        assert!(store.memories_by_key("cli-correction:git").unwrap().is_empty());
-        // Again: the same fact, asserted once more.
-        let again = retain_corrections(&store, &report, 1_700_000_100).unwrap();
-        assert!(matches!(again[0].1, Outcome::Repeated), "{again:?}");
     }
 
     /// A failing test that mentions a missing file, and a second read of
@@ -387,8 +361,8 @@ mod tests {
         assert_eq!(report.corrected[0].class, "no such file or directory");
     }
 
-    /// `--retain` writes into one repository's graph: only the corrections of
-    /// sessions that worked inside it count.
+    /// `--retain` stores facts of one repository: only the corrections of sessions that worked
+    /// inside it count.
     #[test]
     fn retain_reads_only_the_repositorys_own_sessions() {
         let home = tempfile::tempdir().unwrap();

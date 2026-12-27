@@ -11,7 +11,7 @@
 use crate::budget::{count, Budget};
 use crate::may_run::{verb, Fork, ThroughBases, MAY_RUN};
 use crate::names::{display_name, local_name};
-use crate::pack::{commit_line, provenance, symbol_line};
+use crate::pack::{commit_line, provenance, symbol_line, with_fixtures};
 use crate::resources::{about_all, asked_for, together};
 use crate::sections::shares;
 use crate::traverse::{chain_of, CallPlace, Deps, Impact, Reached, Trace};
@@ -337,9 +337,9 @@ fn through_bases(t: &ThroughBases, does: &str) -> String {
     format!("{line}: {}", first_of(&places, NAMED))
 }
 
-/// These methods, each with the place where it is written.
-fn defined(methods: &[NodeRec]) -> Vec<String> {
-    methods.iter().map(|m| placed(m, &m.file_path, m.start_line)).collect()
+/// Each of these functions with the place where it is written.
+fn defined(code: &[NodeRec]) -> Vec<String> {
+    code.iter().map(|n| placed(n, &n.file_path, n.start_line)).collect()
 }
 
 /// `a call of `Provider.refund` may run that of Paypal or Stripe; none is followed`
@@ -517,6 +517,18 @@ pub fn render_impact(i: &Impact, commit: &str, budget_tokens: usize) -> String {
             _ => String::new(),
         }
     ));
+    if !i.tests_by_message.is_empty() {
+        // There can be hundreds, and what they run is not known: the nearest are enough.
+        let all: Vec<NodeRec> = i.tests_by_message.iter().map(|r| r.node.clone()).collect();
+        let tests = all.len() - i.fixtures.len();
+        out.force(&format!(
+            "{}{} linked through a message{}: {}",
+            if i.beyond.tests_by_message { "at least " } else { "" },
+            with_fixtures(tests, format!("{tests} test(s)"), i.fixtures.len()),
+            i.guessed.as_ref().map_or(String::new(), |why| format!(", {why}")),
+            first_of(&defined(&all), NAMED)
+        ));
+    }
     if let Some(why) = not_followed(i) {
         out.force(&why);
     }
@@ -790,7 +802,13 @@ pub fn render_deps(d: &Deps, commit: &str, budget_tokens: usize) -> String {
 /// edge per line with the place it is written. `wanted` is a name as the answer
 /// prints it, a qualified name or an id. `None` when nothing reached is called
 /// that. Lines are left out from the end when they do not fit the budget.
-fn render_chain(found: &[&Reached], roots: &[NodeRec], wanted: &str, budget_tokens: usize) -> Option<String> {
+fn render_chain(
+    found: &[&Reached],
+    way_to: impl Fn(&str) -> Vec<EdgeRec>,
+    roots: &[NodeRec],
+    wanted: &str,
+    budget_tokens: usize,
+) -> Option<String> {
     let wanted = wanted.trim().trim_matches('`');
     let tail = format!(".{wanted}");
     let r = found.iter().find(|r| {
@@ -811,7 +829,7 @@ fn render_chain(found: &[&Reached], roots: &[NodeRec], wanted: &str, budget_toke
         budget_tokens,
         &format!("## How {} is reached ({} steps)", name(&r.node.id), r.hops),
     );
-    for e in chain_of(found.iter().copied(), &r.node.id) {
+    for e in way_to(&r.node.id) {
         let mark = match e.method.as_str() {
             MAY_RUN => String::new(),
             how => provenance(how, e.confidence),
@@ -833,6 +851,7 @@ pub fn render_impact_chain(i: &Impact, wanted: &str, budget_tokens: usize) -> Op
         .affected
         .iter()
         .chain(&i.tests)
+        .chain(&i.tests_by_message)
         .chain(&i.test_helpers)
         .chain(&i.endpoints)
         .chain(&i.tables)
@@ -840,12 +859,17 @@ pub fn render_impact_chain(i: &Impact, wanted: &str, budget_tokens: usize) -> Op
         .chain(&i.dependent_services)
         .chain(&i.between)
         .collect();
+    let way_to = |id: &str| match i.ways.get(id) {
+        Some(way) => way.iter().rev().cloned().collect(),
+        None => chain_of(found.iter().copied(), id),
+    };
     let roots: Vec<NodeRec> = i.targets.iter().chain(&i.members).cloned().collect();
-    render_chain(&found, &roots, wanted, budget_tokens)
+    render_chain(&found, way_to, &roots, wanted, budget_tokens)
 }
 
 /// [`render_chain`] for one step of a trace.
 pub fn render_trace_chain(t: &Trace, wanted: &str, budget_tokens: usize) -> Option<String> {
     let found: Vec<&Reached> = t.steps.iter().collect();
-    render_chain(&found, std::slice::from_ref(&t.root), wanted, budget_tokens)
+    let way_to = |id: &str| chain_of(found.iter().copied(), id);
+    render_chain(&found, way_to, std::slice::from_ref(&t.root), wanted, budget_tokens)
 }

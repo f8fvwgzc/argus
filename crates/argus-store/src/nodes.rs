@@ -7,7 +7,8 @@ use crate::values::{col_b, col_i, col_s, rows, st, strings, Prepared, Row};
 use anyhow::Result;
 use argus_core::{file_id, NodeLabel, NodeRec};
 use lbug::{Connection, Value};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Ids looked up per query. A list parameter of a few thousand strings is
 /// cheap; chunking keeps one statement bounded however many ids are asked for.
@@ -218,6 +219,36 @@ pub(crate) fn symbols_of_file(conn: &Connection, path: &str) -> Result<Vec<NodeR
         .iter()
         .map(|r| node(NodeLabel::Symbol, r))
         .collect())
+}
+
+/// So many files are read one after the other by [`symbols_of_files`].
+const FEW_FILES: usize = 32;
+
+/// [`symbols_of_file`] for each of these files, by its path. Those of more than a few are found
+/// with one look at all symbols: hundreds of files can have a type of one name.
+pub(crate) fn symbols_of_files(conn: &Connection, paths: &[&str]) -> Result<HashMap<String, Vec<NodeRec>>> {
+    let paths: Vec<&str> = paths.iter().copied().collect::<BTreeSet<&str>>().into_iter().collect();
+    if paths.len() <= FEW_FILES {
+        let of_file = |path: &str| Ok((path.to_string(), symbols_of_file(conn, path)?));
+        return paths.into_iter().map(of_file).collect();
+    }
+    let mut found: HashMap<String, Vec<NodeRec>> = paths.iter().map(|p| (p.to_string(), Vec::new())).collect();
+    let q = format!(
+        "UNWIND $paths AS p MATCH (n:Symbol) WHERE n.file_path = p AND n.kind <> 'unresolved' RETURN {};",
+        columns(NodeLabel::Symbol)
+    );
+    let mut stmt = Prepared::new(conn, &q)?;
+    for chunk in paths.chunks(ID_CHUNK) {
+        for r in stmt.rows(vec![("paths", strings(chunk))])? {
+            let n = node(NodeLabel::Symbol, &r);
+            if let Some(of_file) = found.get_mut(&n.file_path) {
+                of_file.push(n);
+            }
+        }
+    }
+    let place = |n: &NodeRec| (n.start_line, Reverse(n.end_line), n.id.clone());
+    found.values_mut().for_each(|of_file| of_file.sort_by_cached_key(place));
+    Ok(found)
 }
 
 /// The longest list of names that [`symbols_named`] compares with the name of each symbol.

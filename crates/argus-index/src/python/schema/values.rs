@@ -15,6 +15,9 @@ const MAX_STEPS: usize = 8;
 /// Longest list that is read item by item.
 const MAX_ITEMS: usize = 1000;
 
+/// Longest text that is put together out of others, in bytes.
+const LONGEST: usize = 1 << 20;
+
 #[derive(Clone)]
 pub(super) enum Value<'t> {
     /// A string, and the lines it is written on.
@@ -222,6 +225,12 @@ impl<'t> Reader<'t, '_> {
             Some(_) => split_holes(pieces, '%', &[]),
             None => pieces,
         };
+        let size = |pieces: &[Piece]| {
+            let of = |piece: &Piece| match piece {
+                Piece::Text(text) | Piece::Hole(text) => text.len() + 1,
+            };
+            pieces.iter().map(of).sum::<usize>()
+        };
         let mut out: Vec<Piece> = Vec::new();
         for piece in pieces {
             let Piece::Hole(expr) = &piece else {
@@ -229,7 +238,10 @@ impl<'t> Reader<'t, '_> {
                 continue;
             };
             match self.named(expr.trim(), names, steps + 1) {
-                Some(Value::Text(known, _)) => known.iter().for_each(|p| push(&mut out, p.clone())),
+                // A text that is put into itself doubles each time.
+                Some(Value::Text(known, _)) if size(&out) + size(&known) <= LONGEST => {
+                    known.iter().for_each(|p| push(&mut out, p.clone()));
+                }
                 Some(Value::Node(n)) if n.kind() == "integer" => push(&mut out, Piece::Text(text(n, self.src).into())),
                 _ => push(&mut out, piece),
             }

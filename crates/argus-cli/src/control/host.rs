@@ -220,6 +220,7 @@ impl Host for System {
     }
 
     fn health(&self, url: &str) -> Option<Value> {
+        let base = argus_bench::ab::daemon_address(url).ok()?;
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .http_status_as_error(false)
@@ -228,7 +229,7 @@ impl Host for System {
                 .timeout_global(Some(Duration::from_secs(2)))
                 .build(),
         );
-        let mut response = agent.get(format!("{}/health", url.trim_end_matches('/'))).call().ok()?;
+        let mut response = agent.get(format!("{base}/health")).call().ok()?;
         if response.status().as_u16() != 200 {
             return None;
         }

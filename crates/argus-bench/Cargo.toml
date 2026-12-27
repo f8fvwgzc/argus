@@ -12,8 +12,10 @@ serde.workspace = true
 serde_json.workspace = true
 # Reads the benchmark task file. Parsing only.
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
-# The A/B runner talks to the local daemon's settings API over plain HTTP.
+# The A/B runner talks to the local daemon's settings API over plain HTTP. url: whether an address is
+# one (ureq reads it so too, and panics when it is none).
 ureq = { version = "3", default-features = false }
+url = "2"
 argus-core = { path = "../argus-core" }
 argus-store = { path = "../argus-store" }
 argus-retrieve = { path = "../argus-retrieve" }

@@ -73,8 +73,13 @@ submodule is a part of the checkout around it. An indexed folder that is no chec
 only holds repositories has one graph of all of them.
 
 What a `.gitignore` names is not in the graph, unless git tracks it: a file that was added all the
-same is a part of the project. To keep such a file out of the graph, name it in an `.ignore`, which
-`rg` reads too. A folder that Argus may not open is left out as well, and `argus index` names it.
+same is a part of the project. Some folders stay out in any case: `node_modules`, `dist`, `build`,
+`venv`, `.venv` and `__pycache__`. Of the folders in which other languages keep packages or build
+output, such as `vendor` (Go, PHP) and `target` (Rust), only files of Python, TypeScript, JavaScript,
+Vue, Svelte and Astro are read. A file or a folder whose name begins with a dot stays out too, unless
+a `.gitignore` or an `.ignore` names it with a `!` in front (`!.tools`). To keep another file out of
+the graph, name it in an `.ignore`, which `rg` reads too. A folder that Argus may not open is left out
+as well, and `argus index` names it.
 
 The graph of a new worktree starts from a copy of the main checkout's when that one is ready and
 fewer than a quarter of the files differ. Then only the files that differ are read, and the graph is
@@ -132,8 +137,9 @@ it, and the code that reads and writes it.
   (`sqlite_master`, `information_schema`), are left out.
 - Tables that only the code names are listed apart. "No file describes it" is said of the files that
   were read; a database that is set up elsewhere is not seen.
-- A name that is no table, but that a file says something about, says what it is: a view with the
-  tables it reads, a table that was renamed or dropped, or one that only a file nobody runs creates.
+- A name in the code that is no table, but that a file says something about, says what it is: a view
+  with the tables it reads, a table that was renamed or dropped, or one that only a file nobody runs
+  creates.
 - Files that are kept and not run (below a folder `docs`, `examples`, `backup`, `archive` and the
   like) are left out when the repository has others. They count when they are all there is.
 - A client of Prisma may have any name (`db`, `tx`, `this.store`, `PrismaService`). The code that
@@ -309,7 +315,7 @@ There are two levels:
   alike does not say that one of them is too many: they can be meant to change apart.
 - **How much it misses.** Most of it. Of 43 repeats in pairs that were not chosen by this rule it found 8. No
   pair listed does not mean that there is none.
-- **How often it is right.** Pairs from fifteen repositories were read by hand:
+- **How often it is right.** Pairs from fifteen repositories were read one by one by AI agents:
 
   | | Pairs | The same thing again | Should share a part | Only look alike |
   |---|---|---|---|---|
@@ -370,7 +376,7 @@ Every group of rows has one of three words:
 - A file that is gone since the last index is left out, and the answer names it. When a listed
   file has changed, the answer says which one to look at again. A graph that another version of
   Argus made is told as that, and not as if files had changed.
-- Argus never says "nothing calls this". It says "The graph knows no caller", and how many
+- `argus ask` never says "nothing calls this". It says "The graph knows no caller", and how many
   calls with that name have no known target. The context pack of a request does the same: "The
   graph knows no user of `total`, but the name `total` is also in 2 files", with the lines. It says as
   well when only tests are known to use a thing, when code that calls the same method of a base type
@@ -404,7 +410,9 @@ these 15 relations, and each can be said in both directions.
 | table | refers to | table | is referred to by |
 
 A *symbol* is a function, a method, a class, a type, a constant or a module. A *service* is a top
-folder of the repository with code in it.
+folder of the repository with files that Argus reads; the files at the top are one too. The daemon
+takes the whole repository as one service when fewer than two top folders have a package file such as
+`package.json`.
 
 ## The rules
 
@@ -418,11 +426,16 @@ Five rules say what follows from several links:
 | affects | A change affects what depends on the changed thing, step by step. A change of a table affects the code that reads it and the code that writes it | 6 |
 | flows to | One place of the code leads to another along calls, requests to an endpoint and messages on a queue | 12 |
 
-Some questions use a rule with fewer steps. "Which tests cover X" follows *covers* for 6 steps and,
-for tests that get there by a request or a message, *flows to* for 8. "Which endpoints use X"
-follows *flows to* for 8 when X is code. *Reaches* does not follow messages on a queue; the answer
-names the queues it stopped at, and counts the requests whose endpoint is not known. The tests of a
-constant are those that a change of it *affects*.
+Some questions use a rule with fewer steps. "Which tests cover X" follows *covers* for 6 steps and, for
+tests that get there by a request or a message, *flows to* for 8. A test that only leads to X through a
+message is listed on its own and not counted as one that covers it: what takes the message is often
+another program, which does not run in the test. A test that also gets there without a message is told
+by that way, also when it is longer (up to 8 steps) or a guess. A Python task that a worker runs
+(Celery's `.delay()` and `send_task`, Dramatiq's `.send()` and the like) is stored as a call: it counts
+as covered, and *reaches* follows it. "Which endpoints use X" follows *flows to* for 8 when X is code.
+*Reaches* does not follow messages on a queue; the answer names the queues it stopped at, and counts the
+requests whose endpoint is not known. The tests of a constant are those that a change of it *affects*
+without a table or a queue in between.
 
 A fact from a rule carries its **premises**: the stored links, in order, from one end to the
 other. Before an answer shows such a fact, every premise is looked up again, and a chain that
@@ -433,8 +446,9 @@ in a terminal the chain is printed under the row. `argus impact X --why NAME` an
 Facts from rules are worked out when you ask. **None is stored**, so none can be out of date
 while the links under it are right.
 
-**A call through a base class or an interface** is told apart. `provider.refund()` names the method
-of the interface, and the method of the object runs; which object that is, the source does not say.
+**A call through a base class or an interface** is told apart in Python, TypeScript, Java, Kotlin and
+C#. `provider.refund()` names the method of the interface, and the method of the object runs; which
+object that is, the source does not say.
 So `argus ask "who calls StripeProvider.refund"` and `argus impact` name who calls the same method of
 the interface as callers that *may run* this one, and count them on their own. A call on an object that is
 written as a `CardProvider` is not among them: it never runs the method of a sister type. `argus trace` marks
@@ -490,11 +504,11 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
 **The graph**
 
 - *Certain* links: 260 were drawn at random from ten repositories on 2026-12-26 (160 calls and 100
-  other uses; Python, TypeScript, JavaScript, Go and Rust) and read in the source by readers that had
-  not written the rules. None was wrong (95% interval 0% to 1.5%). A sample does not find a fault that
-  is rare. So programs that were written for this check followed the names of 539,000 certain links on
-  their own; for TypeScript and JavaScript the compiler did. 85 were wrong, and what they had in common
-  is repaired. Calls on an object (`store.save()`) were only sampled in that check.
+  other uses; Python, TypeScript, JavaScript, Go and Rust) and looked up in the source by AI reviewers
+  that had not written the rules. None was wrong (95% interval 0% to 1.5%). A sample does not find a
+  fault that is rare. So programs that were written for this check followed the names of 539,000
+  certain links on their own; for TypeScript and JavaScript the compiler did. 85 were wrong, and what
+  they had in common is repaired. Calls on an object (`store.save()`) were only sampled in that check.
 - *Maybe* links: 32 of 120 guessed calls from the same ten repositories were wrong, 27%. What they had
   in common was repaired, and of a second sample of 120 from the repaired graph 15 were wrong, 12.5% (95%
   interval 8% to 20%). So a *maybe* is worth a look, and no proof. For 0.3.0 this page said 7.2%. The two
@@ -549,8 +563,9 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   (`save = store.save`) leads to it, and so does one that is handed on (`Thread(target=worker.loop)`). In
   TypeScript a type that is written as `type Store = { save(): void }` is one as an `interface` is; what
   stands in a `namespace` is found by its name only. The functions in a store of
-  zustand, Pinia, Redux Toolkit or tRPC are in the graph with their users. Not followed are the client
-  of tRPC, a store that a function makes, and one put together of several slices.
+  zustand, Pinia or Redux Toolkit are in the graph with their users. The procedures of a tRPC router
+  are there with what they call, but not with who calls them. Not followed either are a store that a
+  function makes, and one put together of several slices.
   On 22 projects that were not looked at while the rules were written (1,138 calls listed by reading
   their code), 881 calls are found, 696 of them as certain; 2 lead to a wrong function, and 36 of 390
   calls into a library are linked to a function of the repository all the same (0.3.0).
@@ -862,7 +877,7 @@ Measured on 2026-12-20 on Argus's own source and on open-source repositories
   said something false. All six were fixed. Two reviews then found more: numbers that counted names in
   place of things, "all of them are in tests" beside production callers, a certain link between
   two services that only share a table name. So 138 right ones were no proof, and they were not
-  judged by hand again after these repairs.
+  judged one by one again after these repairs.
 - What is checked by a script now: 437 questions of every form on four repositories (rtk, graphiti,
   token-optimizer, headroom), each number of a headline held against the rows under it. 0 answers
   differ; before the repairs it was 35. In 25 places the rows are too many to list and the answer

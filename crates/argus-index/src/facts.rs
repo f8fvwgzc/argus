@@ -115,13 +115,13 @@ fn tokenize(sql: &str) -> Vec<Tok> {
             i = end;
         } else if c == '[' {
             // `[dbo].[Orders]` is a quoted name; `arr[1]` is not.
-            let (name, end) = read_until(&chars, i + 1, ']');
-            if !name.is_empty()
-                && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == ' ')
-                && !starts_with_digit(&name)
-            {
+            let is_in_name = |ch: &&char| ch.is_alphanumeric() || matches!(**ch, '_' | ' ');
+            let name: String = chars[i + 1..].iter().take_while(is_in_name).collect();
+            let end = i + 1 + name.chars().count();
+            let is_whole = chars.get(end).is_none_or(|ch| *ch == ']');
+            if is_whole && !name.is_empty() && !starts_with_digit(&name) {
                 toks.push(Tok::Quoted(name));
-                i = end;
+                i = (end + 1).min(chars.len());
             } else {
                 toks.push(Tok::Other);
                 i += 1;

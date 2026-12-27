@@ -526,15 +526,34 @@ impl Projects {
             .filter(|s| s.summary.background.is_none())
             .filter(|s| snap.project_of(s).is_some_and(|x| x.id == id))
             .collect();
-        let reached: Vec<HashSet<String>> = par_map(&mine, projects::THREADS, |s| {
-            let (Some(start), Some(w)) = (s.summary.git_sha.as_deref(), p.worktree_of(&s.summary.cwd)) else {
-                return HashSet::new();
-            };
-            let range = format!("{start}..{}", w.entry.head);
-            git::run(Path::new(&w.entry.path), &["rev-list", "-n", "1000", &range, "--"])
+        // Many sessions start at the same commit: git is asked once for each way.
+        let mut of_folder: HashMap<&str, Option<&projects::Worktree>> = HashMap::new();
+        let ways: Vec<Option<(&str, &str)>> = mine
+            .iter()
+            .map(|s| {
+                let cwd = s.summary.cwd.as_str();
+                let w = *of_folder.entry(cwd).or_insert_with(|| p.worktree_of(cwd));
+                Some((s.summary.git_sha.as_deref()?, w?.entry.head.as_str()))
+            })
+            .collect();
+        let each: Vec<(&str, &str)> = ways
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let found: Vec<HashSet<String>> = par_map(&each, projects::THREADS, |(start, head)| {
+            git::run(dir, &["rev-list", "-n", "1000", &format!("{start}..{head}"), "--"])
                 .map(|b| String::from_utf8_lossy(&b).lines().map(String::from).collect())
                 .unwrap_or_default()
         });
+        let found: HashMap<(&str, &str), HashSet<String>> = each.into_iter().zip(found).collect();
+        let none = HashSet::new();
+        let reached: Vec<&HashSet<String>> = ways
+            .iter()
+            .map(|way| way.as_ref().and_then(|way| found.get(way)).unwrap_or(&none))
+            .collect();
         let heads: HashMap<&str, &str> = p
             .worktrees
             .iter()
@@ -973,7 +992,7 @@ fn commit_session(
     sha: &str,
     committed_at: i64,
     sessions: &[&Session],
-    reached: &[HashSet<String>],
+    reached: &[&HashSet<String>],
 ) -> (Option<String>, Option<&'static str>) {
     if let Some(s) = sessions.iter().find(|s| {
         s.summary
@@ -1109,6 +1128,7 @@ mod tests {
         let reach = |shas: &[&str]| shas.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
         let sessions = [&a, &b, &c];
         let reached = [reach(&["abc1234ff", "e1"]), reach(&["e1", "e2"]), reach(&["e3"])];
+        let reached: Vec<&HashSet<String>> = reached.iter().collect();
         // Printed by `git commit`: static.
         assert_eq!(
             commit_session("abc1234ff", 150, &sessions, &reached),
