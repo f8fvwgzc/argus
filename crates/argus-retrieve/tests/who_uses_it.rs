@@ -441,19 +441,28 @@ def test_every_book_is_sent(channel):
 def test_the_day_ends(channel):
     end_of_day(channel, 1)
 ";
+    let main = "
+
+if __name__ == \"__main__\":
+    test_every_book_is_sent(None)
+";
     let files = |tests: &str| indexed(&[("loans/desk.py", &[LOANS, DAY].concat()), ("tests/test_desk.py", tests)]);
-    // Next to near ones no test further away is told, whether a message is on the way or not.
-    for tests in [tests, &[tests, far].concat()] {
+    let near = "tests/test_desk.py: test_send 4-5, test_every_book_is_sent 8-10";
+    let near_and_main = near.to_string() + ", top-level code";
+    // Next to near ones no test further away is told, whether a message is on the way or not. Who calls the
+    // test takes nothing from what is known of it.
+    for (tests, count, listed) in [
+        (tests, 2, near),
+        (&[tests, far].concat(), 2, near),
+        (&[tests, main].concat(), 3, &near_and_main),
+    ] {
         let (_dir, store) = files(tests);
         let text = pack(&store, "fix `send`");
-        assert_eq!(
-            in_short(&text).last().unwrap(),
-            &"- Covered by at least 2 test(s) in 1 file."
-        );
-        assert_eq!(
-            to_run(&text),
-            ["tests/test_desk.py: test_send 4-5, test_every_book_is_sent 8-10"]
-        );
+        let covered = format!("- Covered by at least {count} test(s) in 1 file.");
+        assert_eq!(in_short(&text).last().unwrap(), &covered);
+        assert_eq!(to_run(&text), [listed]);
+        let impact = impact_of(&store, "send");
+        assert!(!impact.iter().any(|l| l.contains("linked")), "{impact:#?}");
     }
 }
 
@@ -543,6 +552,14 @@ fn a_test_behind_a_message_is_listed_next_to_one_that_runs_the_code() {
             "tests/test_message.py: test_a_message_comes 1-2"
         ]
     );
+    let told = impact_of(&store, "send");
+    assert!(told[0].ends_with("; 1 test(s), the nearest in 4 steps."), "{told:#?}");
+    assert_eq!(
+        told[1],
+        "at least 1 test(s) linked through a message: test_a_message_comes tests/test_message.py:1"
+    );
+    let listed = told.iter().position(|l| l == "## Tests to run (1)").unwrap();
+    assert_eq!(told[listed + 1], "hop 4 tests/test_desk.py: test_end_of_day 4-5");
 
     // As data they are two lists, and the second one is only there when it says something.
     let as_data = |store: &Store| {
@@ -652,6 +669,93 @@ fn an_impact_names_a_test_that_only_sends_what_the_code_takes() {
     let linked = "1 test(s) linked through a message: test_a_book_is_sent tests/test_desk.py:1";
     all.insert(1, linked.to_string());
     assert_eq!(told(&files), all);
+}
+
+/// It takes one message and sends the next.
+const RESERVES: &str = "def work(channel):
+    for _, _, body in channel.basic_consume(queue=\"order.created\"):
+        channel.basic_publish(exchange=\"\", routing_key=\"order.reserved\", body=body)
+";
+
+/// One test is before the code and one behind it.
+#[test]
+fn an_impact_names_the_tests_on_both_sides_of_a_message() {
+    let sends = "def test_an_order_is_put(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"order.created\", body=\"1\")
+";
+    let wait = |n: usize| {
+        format!("def test_{n}_is_reserved(channel):\n    channel.basic_consume(queue=\"order.reserved\")\n\n\n")
+    };
+    let waits = |count: usize| (1..=count).map(wait).collect::<String>();
+    let told = |waits: &str| {
+        let (_dir, store) = indexed(&[
+            ("stock/worker.py", RESERVES),
+            ("tests/test_put.py", sends),
+            ("tests/test_wait.py", waits),
+        ]);
+        (of_tests(&store, "fix `work`"), impact_of(&store, "work"))
+    };
+    let (in_a_pack, impact) = told(&waits(1));
+    assert_eq!(
+        in_a_pack,
+        "- No test is known to run `work`. 2 tests in 2 files are linked to it through a message, the nearest in 2 \
+         steps."
+    );
+    assert_eq!(
+        impact[..2],
+        [
+            "0 symbol(s) affected in 1 file(s), 1 service(s); 0 test(s).",
+            "2 test(s) linked through a message: test_1_is_reserved tests/test_wait.py:1, test_an_order_is_put \
+             tests/test_put.py:1",
+        ]
+    );
+    assert!(!impact.iter().any(|l| l.contains("## Tests to run")), "{impact:#?}");
+
+    // The line names a few. Of the others the walk met one test, and a fixture.
+    let fixture = "import pytest
+
+
+@pytest.fixture(autouse=True)
+def what_is_left(channel):
+    channel.basic_consume(queue=\"order.reserved\")
+";
+    let (_, impact) = told(&(waits(9) + fixture));
+    let counts = "10 test(s) and 1 fixture linked through a message: test_1_is_reserved ";
+    assert!(impact[1].starts_with(counts), "{impact:#?}");
+    assert!(impact[1].ends_with(" and 3 more"), "{impact:#?}");
+    assert_eq!(
+        impact[2..4],
+        [
+            "## More near tests linked through a message (1)",
+            "hop 2 tests/test_wait.py: test_9_is_reserved 33-34",
+        ]
+    );
+}
+
+/// It takes the answer, which is near, and over a longer way it sends the order.
+#[test]
+fn the_way_to_a_test_has_as_many_steps_as_its_title_says() {
+    let test = "def put_order(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"order.created\", body=\"1\")
+
+
+def test_an_order(channel):
+    put_order(channel)
+    channel.basic_consume(queue=\"order.reserved\")
+";
+    let (_dir, store) = indexed(&[("stock/worker.py", RESERVES), ("tests/test_stock.py", test)]);
+    let ids = [resolve_targets(&store, "work").unwrap()[0].id.clone()];
+    let found = impact(&store, &ids, &WalkOptions::default()).unwrap();
+    let way = render_impact_chain(&found, "test_an_order", 3000).unwrap();
+    assert_eq!(
+        way.lines().collect::<Vec<_>>(),
+        [
+            "## How test_an_order is reached (3 steps)",
+            "work consumes queue order.created at stock/worker.py:2",
+            "put_order publishes to queue order.created at tests/test_stock.py:2",
+            "test_an_order calls put_order at tests/test_stock.py:6",
+        ]
+    );
 }
 
 const WAITS: &str = "async function nextPaid(channel) {
@@ -868,9 +972,22 @@ test(\"reserves an order\", async () => {
 });
 ";
     let (_dir, store) = indexed(&[("stock/src/stock.ts", &code), ("stock/src/stock.test.ts", tests)]);
+    // `reserve` is near enough to be met over the name that is handed on.
+    for (name, steps) in [("writeLine", 6), ("reserve", 3)] {
+        assert_eq!(
+            of_tests(&store, &format!("fix `{name}`")),
+            format!(
+                "- No test is known to run `{name}`. 1 test in 1 file is linked to it through a message, in {steps} \
+                 steps."
+            )
+        );
+    }
     assert_eq!(
-        of_tests(&store, "fix `writeLine`"),
-        "- No test is known to run `writeLine`. 1 test in 1 file is linked to it through a message, in 6 steps."
+        impact_of(&store, "reserve")[..2],
+        [
+            "0 symbol(s) affected in 1 file(s), 1 service(s); 0 test(s).",
+            "1 test(s) linked through a message: reserves_an_order stock/src/stock.test.ts:7",
+        ]
     );
     assert_eq!(
         impact_of(&store, "writeLine")[..2],
@@ -879,6 +996,435 @@ test(\"reserves an order\", async () => {
             "1 test(s) linked through a message: reserves_an_order stock/src/stock.test.ts:7",
         ]
     );
+}
+
+/// The hook runs before the tests: the queue calls what it hands over when one of them sends a message.
+#[test]
+fn a_hook_that_hands_a_callback_to_a_queue_does_not_run_the_code() {
+    let takes = "async function takeBook(message) {\n  await sendMail(message.content);\n}\n\n";
+    let hook = |queue: &str, callback: &str| {
+        format!("beforeAll(async () => {{\n  await channel.consume(\"{queue}\", {callback});\n}});\n\n")
+    };
+    let sends = "test(\"a book is back\", async () => {\n  await channel.sendToQueue(\"book.returned\", \"1\");\n});\n";
+    let told = |parts: [&str; 3]| {
+        let tests = "import { handleReturned, sendMail, start } from \"./mail\";\n\n".to_string() + &parts.concat();
+        let (_dir, store) = indexed(&[("mailer/src/mail.ts", MAILER), ("mailer/src/mail.test.ts", &tests)]);
+        (of_tests(&store, "fix `sendMail`"), impact_of(&store, "sendMail"))
+    };
+    let of_its_own = hook("book.returned", "takeBook");
+    for (parts, line) in [
+        ([takes, &of_its_own, sends], 11),
+        (["", &hook("book.returned", "handleReturned"), sends], 7),
+    ] {
+        let (in_a_pack, impact) = told(parts);
+        assert_eq!(
+            in_a_pack,
+            "- No test is known to run `sendMail`. 2 tests in 1 file are linked to it through a message, the nearest \
+             in 2 steps."
+        );
+        assert!(impact[0].ends_with("; 0 test(s)."), "{impact:#?}");
+        let linked = format!(
+            "2 test(s) linked through a message: mailer/src/mail.test.ts mailer/src/mail.test.ts:1, a_book_is_back \
+             mailer/src/mail.test.ts:{line}"
+        );
+        assert_eq!(impact[1], linked);
+    }
+
+    // Nor does one that calls the code which hands it over. A pack does not walk that far.
+    let (in_a_pack, impact) = told(["", "beforeAll(() => start(channel));\n\n", sends]);
+    assert_eq!(
+        in_a_pack,
+        "- No test is known to run `sendMail`. 1 test in 1 file is linked to it through a message, in 3 steps."
+    );
+    assert_eq!(
+        impact[..2],
+        [
+            "2 symbol(s) affected in 1 file(s), 1 service(s); 0 test(s).",
+            "2 test(s) linked through a message: mailer/src/mail.test.ts mailer/src/mail.test.ts:1, a_book_is_back \
+             mailer/src/mail.test.ts:5",
+        ]
+    );
+
+    // Who waits until the callback was called runs nothing either.
+    let waits = "test(\"the shop has a book back\", async () => {
+  await shop.giveBack(\"1\");
+  await once(takeBook);
+});
+
+";
+    assert_eq!(
+        told([takes, &of_its_own, &[waits, sends].concat()]).0,
+        "- No test is known to run `sendMail`. 3 tests in 1 file are linked to it through a message, the nearest in 2 \
+         steps."
+    );
+
+    // Where nobody is known to send what the callback takes, the hook is all that is.
+    let by_hand = "test(\"takes by hand\", async () => {\n  await takeBook(\"1\");\n});\n";
+    for (parts, count) in [
+        ([takes, &of_its_own, ""], 1),
+        ([takes, &of_its_own, by_hand], 2),
+        ([takes, &hook("book.lost", "takeBook"), sends], 1),
+    ] {
+        let (in_a_pack, impact) = told(parts);
+        assert_eq!(in_a_pack, format!("- Covered by {count} test(s) in 1 file."));
+        assert!(impact[0].ends_with(&format!("; {count} test(s).")), "{impact:#?}");
+    }
+
+    // A test that takes a message can run the code all the same, in a wrapper of its own.
+    let wraps = "test(\"a book is mailed again\", async () => {
+  await withRetry(handleReturned)({ content: \"1\" });
+  await channel.consume(\"mail.sent\", print);
+});
+
+";
+    assert_eq!(told(["", wraps, sends]).0, "- Covered by 1 test(s) in 1 file.");
+}
+
+/// The runner gets one of these tests by its name, so other test code uses it. It is no helper for that.
+#[test]
+fn a_test_that_the_runner_gets_by_name_is_told_once() {
+    let by_name = "import { handleReturned } from \"./mail\";
+
+async function givesABookBack() {
+  bus.onReturn(handleReturned);
+  await channel.sendToQueue(\"book.returned\", \"1\");
+}
+
+test(\"a book is back\", givesABookBack);
+";
+    let other = |n: usize| {
+        format!(
+            "\ntest(\"book {n} is back\", async () => {{
+  await channel.sendToQueue(\"book.returned\", \"{n}\");
+  await once(handleReturned);
+}});
+"
+        )
+    };
+    let told = |others: usize| {
+        let tests = by_name.to_string() + &(1..=others).map(other).collect::<String>();
+        let (_dir, store) = indexed(&[("mailer/src/mail.ts", MAILER), ("mailer/src/mail.test.ts", &tests)]);
+        impact_of(&store, "handleReturned")
+    };
+    let head = "1 symbol(s) affected in 1 file(s), 1 service(s); 1 test(s).";
+    let near = [
+        "## Affected code (1)",
+        "hop 1 mailer/src/mail.ts: start 9-11 at 10",
+        "## Tests to run (1)",
+        "hop 2 mailer/src/mail.test.ts: top-level code",
+    ];
+    let linked = "2 test(s) linked through a message: book_1_is_back mailer/src/mail.test.ts:10, givesABookBack \
+                  mailer/src/mail.test.ts:3";
+    assert_eq!(told(1), [&[head, linked][..], &near].concat());
+
+    // The line names a few of them, and the others are listed.
+    let told = told(8);
+    assert!(told[1].ends_with(" and 1 more"), "{told:#?}");
+    let listed = [
+        "## More near tests linked through a message (1)",
+        "hop 2 mailer/src/mail.test.ts: givesABookBack 3-6",
+    ];
+    assert_eq!(told[2..], [&near[..], &listed].concat());
+}
+
+/// The code calls the fake, and the fake runs nothing of the code: only the message says more.
+#[test]
+fn a_test_that_names_a_fake_is_told_by_its_message() {
+    let code = "export interface Shelf {
+  put(order: string): Promise<void>;
+}
+
+export async function takeOrder(message) {
+  const shelf: Shelf = shelfOf(message);
+  await shelf.put(message.content);
+}
+
+export async function start(channel) {
+  await channel.consume(\"order.created\", takeOrder);
+}
+";
+    let tests = "import { Shelf, takeOrder } from \"./stock\";
+
+class FakeShelf implements Shelf {
+  async put(order: string) {
+    this.orders.push(order);
+  }
+}
+
+test(\"takes an order\", async () => {
+  await takeOrder({ content: \"1\" });
+});
+
+test(\"an order is put\", async () => {
+  register(FakeShelf);
+  await channel.sendToQueue(\"order.created\", \"1\");
+});
+";
+    let (_dir, store) = indexed(&[("stock/src/stock.ts", code), ("stock/src/stock.test.ts", tests)]);
+    assert_eq!(
+        of_tests(&store, "fix `Shelf`"),
+        "- Covered by 1 test(s) in 1 file. 1 more is linked to it through a message."
+    );
+    let told = impact_of(&store, "Shelf");
+    assert_eq!(
+        told[1],
+        "1 test(s) linked through a message: an_order_is_put stock/src/stock.test.ts:13"
+    );
+}
+
+/// Code that takes the message `order.created`.
+const STOCK: &str = "def reserve(order):
+    return order
+
+
+def work(channel):
+    for _, _, body in channel.basic_consume(queue=\"order.created\"):
+        reserve(body)
+";
+
+/// The worker of both tests waits for a message. It is known of one of them that it sends it.
+#[test]
+fn a_test_that_starts_a_worker_is_linked_whoever_sends_the_message() {
+    let its_own = "from stock.worker import reserve
+
+
+def take_orders(channel):
+    for _, _, body in channel.basic_consume(queue=\"order.created\"):
+        reserve(body)
+";
+    let tests = "def test_an_order(worker, channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"order.created\", body=\"1\")
+
+
+def test_an_order_of_the_shop(worker, shop):
+    shop.order(\"1\")
+";
+    for (worker, name) in [(its_own, "take_orders"), ("from stock.worker import work\n", "work")] {
+        let fixture = format!(
+            "import threading
+
+import pytest
+
+{worker}
+
+@pytest.fixture
+def worker(channel):
+    threading.Thread(target={name}, args=(channel,)).start()
+"
+        );
+        let (_dir, store) = indexed(&[
+            ("stock/worker.py", STOCK),
+            ("tests/conftest.py", &fixture),
+            ("tests/test_stock.py", tests),
+        ]);
+        assert_eq!(
+            of_tests(&store, "fix `reserve`"),
+            "- No test is known to run `reserve`. 2 tests in 1 file are linked to it through a message, the nearest \
+             in 3 steps."
+        );
+        assert_eq!(
+            impact_of(&store, "reserve")[..2],
+            [
+                "1 symbol(s) affected in 1 file(s), 1 service(s); 0 test(s).",
+                "2 test(s) linked through a message: test_an_order_of_the_shop tests/test_stock.py:5, test_an_order \
+                 tests/test_stock.py:1",
+            ]
+        );
+    }
+}
+
+/// Somebody calls a handler with the message, and a constructor. A test can do so itself.
+#[test]
+fn a_test_that_calls_a_handler_in_its_own_way_covers_it() {
+    let handler = "import { EventPattern } from \"@nestjs/microservices\";
+
+export async function reserve(order) {
+  return order;
+}
+
+export class Stock {
+  @EventPattern(\"order.created\")
+  async takeOrder(order) {
+    await reserve(order);
+  }
+}
+";
+    let constructor = "export async function reserve(order) {
+  return order;
+}
+
+export class Stock {
+  constructor(channel) {
+    channel.consume(\"order.created\", (order) => reserve(order));
+  }
+}
+";
+    let sends = "test(\"an order is sent\", async () => {
+  await channel.sendToQueue(\"order.created\", \"1\");
+});
+";
+    for (code, runs) in [
+        (
+            handler,
+            "const stock = new Stock();\n  await withRetry(stock.takeOrder)(\"1\");",
+        ),
+        (constructor, "expect(new Stock(channel)).toBeTruthy();"),
+    ] {
+        let test =
+            format!("import {{ Stock }} from \"./stock\";\n\ntest(\"runs\", async () => {{\n  {runs}\n}});\n\n{sends}");
+        let (_dir, store) = indexed(&[("stock/src/stock.ts", code), ("stock/src/stock.test.ts", &test)]);
+        assert_eq!(of_tests(&store, "fix `reserve`"), "- Covered by 1 test(s) in 1 file.");
+        let head = &impact_of(&store, "reserve")[0];
+        assert!(head.ends_with("; 1 test(s)."), "{head}");
+    }
+}
+
+/// A thread calls what a test hands to it, and the message says no more of that test. What takes the
+/// message itself waits for it.
+#[test]
+fn a_helper_that_a_test_hands_to_a_thread_runs_the_code() {
+    let helper = "def run_worker(channel):\n    work(channel)\n\n\n";
+    let told = |helper: &str, lines: &str| {
+        let test = format!(
+            "import threading
+
+from stock.worker import reserve, work
+
+
+{helper}def test_an_order(channel):
+{lines}    channel.basic_publish(exchange=\"\", routing_key=\"order.created\", body=\"1\")
+"
+        );
+        let (_dir, store) = indexed(&[("stock/worker.py", STOCK), ("tests/test_stock.py", &test)]);
+        let impact = impact_of(&store, "reserve");
+        let of_tests_in_it = impact.into_iter().filter(|l| l.to_lowercase().contains("test"));
+        (of_tests(&store, "fix `reserve`"), of_tests_in_it.collect::<Vec<_>>())
+    };
+    let hands = |name: &str| format!("    threading.Thread(target={name}, args=(channel,)).start()\n");
+    let (in_a_pack, impact) = told(helper, &hands("run_worker"));
+    assert_eq!(in_a_pack, "- Covered by 1 test(s) in 1 file.");
+    assert_eq!(
+        impact,
+        [
+            "1 symbol(s) affected in 1 file(s), 1 service(s); 1 test(s).",
+            "## Tests to run (1)",
+            "hop 3 tests/test_stock.py: test_an_order 10-12",
+            "## Test code that uses it and is no test (1)",
+            "hop 2 tests/test_stock.py: run_worker 6-7",
+        ]
+    );
+
+    let (in_a_pack, impact) = told("", &hands("work"));
+    assert_eq!(
+        in_a_pack,
+        "- No test is known to run `reserve`. 1 test in 1 file is linked to it through a message, in 3 steps."
+    );
+    assert_eq!(
+        impact,
+        [
+            "1 symbol(s) affected in 1 file(s), 1 service(s); 0 test(s).",
+            "1 test(s) linked through a message: test_an_order tests/test_stock.py:6",
+        ]
+    );
+
+    // A test that names the code as well is met over that name. The helper is told all the same.
+    let (in_a_pack, impact) = told(
+        helper,
+        &format!("    channel.on_order = reserve\n{}", hands("run_worker")),
+    );
+    assert_eq!(
+        in_a_pack,
+        "- Covered by 1 test(s) in 1 file, in 2 steps. 1 more is linked to it through a message."
+    );
+    assert_eq!(
+        impact,
+        [
+            "1 symbol(s) affected in 1 file(s), 1 service(s); 1 test(s), the nearest in 2 steps.",
+            "1 test(s) linked through a message: test_an_order tests/test_stock.py:10",
+            "## Tests to run (1)",
+            "hop 2 tests/test_stock.py: run_worker 6-7",
+        ]
+    );
+
+    // Nobody is known to send what this helper waits for: it is told as a test, and the message of the other.
+    let waits = "def run_worker(channel):
+    for _, _, body in channel.basic_consume(queue=\"order.lost\"):
+        reserve(body)
+
+
+";
+    let (in_a_pack, _) = told(waits, &hands("run_worker"));
+    assert_eq!(
+        in_a_pack,
+        "- Covered by 1 test(s) in 1 file, in 1 steps. 1 more is linked to it through a message."
+    );
+}
+
+/// A queue and the constant that holds it can have one name. Who adds to it uses the constant, and
+/// sends to the worker in the same file.
+#[test]
+fn a_test_that_uses_a_constant_covers_it_whatever_it_sends() {
+    let mails = "import { Queue, Worker } from \"bullmq\";
+
+export const mails = new Queue(\"mails\", { connection });
+
+export async function handleMail(job) {
+  await relay.deliver(job.data);
+}
+
+export const mailWorker = new Worker(\"mails\", handleMail, { connection });
+";
+    let test = "import { mails } from \"../src/mails\";
+
+test(\"a bill is mailed\", async () => {
+  await mails.add(\"bill\", { to: \"dev@example.org\" });
+});
+";
+    let (_dir, store) = indexed(&[("mail/src/mails.ts", mails), ("mail/test/mails.test.ts", test)]);
+    let named = resolve_targets(&store, "mails").unwrap();
+    assert!(named.len() > 1, "{named:?}");
+    let ids: Vec<String> = named.into_iter().map(|n| n.id).collect();
+    let found = impact(&store, &ids, &WalkOptions::default()).unwrap();
+    let text = render_impact(&found, "", 3000);
+    assert!(text.contains("; 1 test(s).\n## Tests to run (1)\n"), "{text}");
+}
+
+/// A row that both touch says less than the message: that is what a question says of the test too.
+#[test]
+fn a_test_that_sends_a_message_and_then_reads_the_row_is_told_by_the_message() {
+    let worker = "import psycopg2
+
+
+def reserve(order):
+    psycopg2.connect(\"\").cursor().execute(\"INSERT INTO reservations (id) VALUES (%s)\", (order,))
+
+
+def work(channel):
+    for _, _, body in channel.basic_consume(queue=\"order.created\"):
+        reserve(body)
+";
+    let reads = "    cursor = psycopg2.connect(\"\").cursor()\n    cursor.execute(\"SELECT id FROM reservations\")\n";
+    let sends = "    channel.basic_publish(exchange=\"\", routing_key=\"order.created\", body=\"1\")\n";
+    let told = |lines: &[&str]| {
+        let test = "import psycopg2\n\n\ndef test_an_order(channel):\n".to_string() + &lines.concat();
+        let (_dir, store) = indexed(&[("stock/worker.py", worker), ("tests/test_stock.py", &test)]);
+        let impact = impact_of(&store, "reserve");
+        (of_tests(&store, "fix `reserve`"), impact[..2].join("\n"))
+    };
+    assert_eq!(
+        told(&[sends, reads]),
+        (
+            "- No test is known to run `reserve`. 1 test in 1 file is linked to it through a message, in 3 steps."
+                .to_string(),
+            "1 symbol(s) affected in 1 file(s), 1 service(s); 0 test(s).\n1 test(s) linked through a message: \
+             test_an_order tests/test_stock.py:4"
+                .to_string()
+        )
+    );
+    // Without a message the row is all that is known.
+    let (in_a_pack, impact) = told(&[reads]);
+    assert!(in_a_pack.starts_with("- Covered by 1 test(s) in 1 file"), "{in_a_pack}");
+    assert!(impact.contains("; 1 test(s)."), "{impact}");
 }
 
 /// pytest runs each of them by itself, and a `main` at the end of the file is no test beside them.
@@ -959,6 +1505,59 @@ def test_a_book_is_sent(channel):
              tests/test_desk.py:10"
                 .to_string(),
         )
+    );
+}
+
+/// The fixture is the nearest, and no test.
+#[test]
+fn the_tests_behind_a_message_are_listed_and_not_the_fixture_beside_them() {
+    let fixture = "import pytest
+
+
+@pytest.fixture(autouse=True)
+def first_book(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"book.returned\", body=\"1\")
+";
+    let helper = "def give_back(channel):
+    channel.basic_publish(exchange=\"\", routing_key=\"book.returned\", body=\"2\")
+";
+    let test = "from tests.helpers import give_back\n\n\ndef test_a_book_is_back(channel):\n    give_back(channel)\n";
+    let files = [
+        ("mailer/src/mail.ts", MAILER),
+        ("tests/conftest.py", fixture),
+        ("tests/helpers.py", helper),
+        ("tests/test_desk.py", test),
+    ];
+    let listed = |files: &[(&str, &str)]| {
+        let (_dir, store) = indexed(files);
+        let text = pack(&store, "fix `handleReturned`");
+        to_run(&text).join("\n")
+    };
+    assert_eq!(listed(&files), "tests/test_desk.py: test_a_book_is_back 4-5");
+    assert_eq!(listed(&files[..2]), "tests/conftest.py: first_book 4-6");
+}
+
+/// The sentence has their number.
+#[test]
+fn tests_behind_a_message_are_listed_in_a_few_files() {
+    let waits = "def test_a_message_comes(channel):\n    channel.basic_consume(queue=\"book.returned\")\n";
+    let paths: Vec<String> = (1..=5).map(|n| format!("tests/test_{n}.py")).collect();
+    let mut files = vec![("loans/desk.py", LOANS)];
+    files.extend(paths.iter().map(|path| (path.as_str(), waits)));
+    let (_dir, store) = indexed(&files);
+    let text = pack(&store, "fix `send`");
+    assert_eq!(
+        in_short(&text).last().unwrap(),
+        &"- No test is known to run `send`. 5 tests in 5 files are linked to it through a message, the nearest in 2 \
+          steps."
+    );
+    assert_eq!(
+        to_run(&text),
+        [
+            "tests/test_1.py: test_a_message_comes 1-2",
+            "tests/test_2.py: test_a_message_comes 1-2",
+            "tests/test_3.py: test_a_message_comes 1-2",
+        ]
     );
 }
 

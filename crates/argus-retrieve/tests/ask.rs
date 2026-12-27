@@ -2,7 +2,8 @@
 //! repository whose files hold the things a graph does not see.
 use argus_retrieve::ask::{ask, render_answer, Answer, AskOptions, Form, Found, Guess, Refused};
 use argus_retrieve::ontology::Certainty;
-use argus_retrieve::{index_repo, is_current, render_trace, trace, IndexOptions, WalkOptions};
+use argus_retrieve::{evidence_pack, index_repo, is_current, render_trace, trace};
+use argus_retrieve::{IndexOptions, PackOptions, WalkOptions};
 use argus_store::{GraphStore, Store};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -584,16 +585,229 @@ test(\"an order is taken\", async () => {
   client.emit(\"order.fake\", \"1\");
 });
 ";
-    for tests in [by_name, by_class] {
-        let a = repo(&[TAKES, ("worker/src/take.test.ts", tests)]).ask("which tests cover take");
+    let told = |tests: &str| {
+        let r = repo(&[TAKES, ("worker/src/take.test.ts", tests)]);
+        let a = r.ask("which tests cover take");
+        let helper = "1 helper is not listed: test code that other test code calls, which is listed instead.";
+        assert!(a.notes.iter().any(|n| n == helper), "{:?}", a.notes);
+        let pack = evidence_pack(&r.store, "fix `take`", &PackOptions::default());
+        (a.headline, pack.unwrap().text)
+    };
+    // A pack says the same of the same test.
+    for (tests, steps) in [(by_name, 2), (by_class, 3)] {
+        let (headline, pack) = told(tests);
         assert_eq!(
-            a.headline,
+            headline,
             "The graph knows no test that reaches `take` through calls, but 1 test leads to it through a message: \
              `an_order_is_taken`. Whether the code behind the message runs then is not known."
         );
-        let helper = "1 helper is not listed: test code that other test code calls, which is listed instead.";
-        assert!(a.notes.iter().any(|n| n == helper), "{:?}", a.notes);
+        let linked = format!(
+            "\n- No test is known to run `take`. 1 test in 1 file is linked to it through a message, in {steps} \
+             steps.\n"
+        );
+        assert!(pack.contains(&linked), "{pack}");
     }
+
+    // That another test calls it by hand says nothing of the one that sends the message.
+    let by_hand = "\ntest(\"takes by hand\", async () => {\n  await takeOrder(\"1\");\n});\n";
+    let (headline, pack) = told(&format!("{by_name}{by_hand}"));
+    assert_eq!(
+        headline,
+        "`take` is covered by at least 1 test: `takes_by_hand`. 1 more leads to it through a message; whether the \
+         code behind the message runs then is not known."
+    );
+    let linked = "\n- Covered by 1 test(s) in 1 file. 1 more is linked to it through a message.\n";
+    assert!(pack.contains(linked), "{pack}");
+}
+
+/// Code that takes the message `order.created`, in Python.
+const WORKS: (&str, &str) = (
+    "stock/worker.py",
+    "def reserve(order):
+    return order
+
+
+def work(channel):
+    for _, _, body in channel.basic_consume(queue=\"order.created\"):
+        reserve(body)
+",
+);
+
+/// The runner gets it by its name, or another test has it among its cases: nobody else tells of it.
+#[test]
+fn a_test_that_takes_a_message_itself_is_none_of_the_helpers() {
+    let handed = "import { test } from \"node:test\";
+
+async function putsAnOrder() {
+  await channel.sendToQueue(\"order.created\", \"1\");
+  assert.ok(await new Promise((resolve) => channel.consume(\"order.created\", resolve)));
+}
+
+test(\"an order is put\", putsAnOrder);
+";
+    let a = repo(&[TAKES, ("worker/src/take.test.ts", handed)]).ask("which tests cover take");
+    assert_eq!(
+        a.headline,
+        "The graph knows no test that reaches `take` through calls, but 1 test leads to it through a message: \
+         `putsAnOrder`. Whether the code behind the message runs then is not known."
+    );
+
+    let cases = "import pytest
+from stock.worker import reserve
+
+
+def puts_an_order(channel):
+"
+    .to_string()
+        + SENDS
+        + "
+
+def reserves_what_is_there(channel):
+    for _, _, body in channel.basic_consume(queue=\"order.created\"):
+        assert reserve(body) == body
+
+
+@pytest.mark.parametrize(\"check\", [puts_an_order, reserves_what_is_there])
+def test_queue(channel, check):
+    check(channel)
+";
+    let r = repo(&[WORKS, ("tests/test_stock.py", &cases)]);
+    assert_eq!(
+        r.ask("which tests cover reserve").headline,
+        "`reserve` is covered by at least 1 test: `reserves_what_is_there`. 1 more leads to it through a message; \
+         whether the code behind the message runs then is not known."
+    );
+    // It is run by the one that has it among its cases: only what lies behind it waits for the message.
+    let pack = evidence_pack(&r.store, "fix `reserves_what_is_there`", &PackOptions::default());
+    let pack = pack.unwrap().text;
+    assert!(pack.contains("\n- Covered by 1 test(s) in 1 file.\n"), "{pack}");
+}
+
+/// What starts it leads to nothing: a fixture over a helper with a thread, or the set-up of a class.
+#[test]
+fn a_fake_worker_that_is_started_before_a_test_is_a_helper() {
+    let by_fixture = "import threading
+
+import pytest
+from stock.worker import reserve
+
+
+def take_orders(channel):
+    for _, _, body in channel.basic_consume(queue=\"order.created\"):
+        reserve(body)
+
+
+def start_worker(channel):
+    threading.Thread(target=take_orders, args=[channel]).start()
+
+
+@pytest.fixture
+def worker(channel):
+    start_worker(channel)
+
+
+def test_an_order(channel, worker):
+"
+    .to_string()
+        + SENDS;
+    let by_class = "import unittest
+
+from stock.worker import reserve
+
+
+class FakeWorker:
+    def run(self):
+        for _, _, body in channel.basic_consume(queue=\"order.created\"):
+            reserve(body)
+
+
+class StockTest(unittest.TestCase):
+    def setUp(self):
+        self.worker = FakeWorker()
+
+    def test_an_order(self):
+    "
+    .to_string()
+        + SENDS;
+    for (tests, name) in [(by_fixture, "test_an_order"), (by_class, "StockTest.test_an_order")] {
+        let a = repo(&[WORKS, ("tests/test_stock.py", &tests)]).ask("which tests cover reserve");
+        assert_eq!(
+            a.headline,
+            format!(
+                "The graph knows no test that reaches `reserve` through calls, but 1 test leads to it through a \
+                 message: `{name}`. Whether the code behind the message runs then is not known."
+            )
+        );
+    }
+}
+
+/// The runner calls `setup_module` and `setUp` by itself, so what they hand to a thread is started for
+/// the tests, though no test and no fixture leads to it.
+#[test]
+fn a_fake_worker_that_a_set_up_function_starts_by_name_is_a_helper() {
+    let worker = "import threading
+import unittest
+
+from stock.worker import reserve
+
+
+def take_orders(channel):
+    for _, _, body in channel.basic_consume(queue=\"order.created\"):
+        reserve(body)
+
+";
+    let by_module = worker.to_string()
+        + "
+def setup_module(module):
+    threading.Thread(target=take_orders, args=[channel]).start()
+
+
+def test_an_order(channel):
+" + SENDS;
+    let by_class = worker.to_string()
+        + "
+class StockTest(unittest.TestCase):
+    def setUp(self):
+        self.thread = threading.Thread(target=take_orders, args=[channel])
+
+    def test_an_order(self):
+    " + SENDS;
+    for (tests, name) in [(by_module, "test_an_order"), (by_class, "StockTest.test_an_order")] {
+        let a = repo(&[WORKS, ("tests/test_stock.py", &tests)]).ask("which tests cover reserve");
+        assert_eq!(
+            a.headline,
+            format!(
+                "The graph knows no test that reaches `reserve` through calls, but 1 test leads to it through a \
+                 message: `{name}`. Whether the code behind the message runs then is not known."
+            )
+        );
+    }
+}
+
+/// pytest looks for tests in files of their names, and not in `helpers.py`.
+#[test]
+fn a_helper_that_is_called_like_a_test_is_no_test() {
+    let helpers = "def test_order(channel):\n".to_string() + SENDS;
+    let tests = "from tests.helpers import test_order
+
+
+def test_one_order(channel):
+    test_order(channel)
+
+
+def test_two_orders(channel):
+    test_order(channel)
+    test_order(channel)
+";
+    let files = [WORKS, ("tests/helpers.py", &helpers), ("tests/test_stock.py", tests)];
+    let a = repo(&files).ask("which tests cover reserve");
+    assert_eq!(
+        a.headline,
+        "The graph knows no test that reaches `reserve` through calls, but 2 tests lead to it through a message: \
+         `test_one_order` and `test_two_orders`. Whether the code behind the message runs then is not known."
+    );
+    let helper = "1 helper is not listed: test code that other test code calls, which is listed instead.";
+    assert!(a.notes.iter().any(|n| n == helper), "{:?}", a.notes);
 }
 
 /// pytest runs each of them by itself, and a `main` at the end of the file is no test beside them.
@@ -613,6 +827,32 @@ fn a_test_that_another_one_calls_is_told_behind_a_message() {
          `test_an_order`, `test_two_orders` and `test_all`. Whether the code behind the message runs then is not known."
     );
     assert!(!a.notes.iter().any(|n| n.contains("helper")), "{:?}", a.notes);
+}
+
+/// It is more than a `main` that runs the tests of its file.
+#[test]
+fn top_level_code_that_calls_a_test_and_then_the_code_covers_it() {
+    let tests = "from stock.worker import run
+
+
+def test_an_order(channel):
+"
+    .to_string()
+        + SENDS
+        + "
+
+if __name__ == \"__main__\":
+    test_an_order(None)
+    run(None)
+";
+    let runs = "\n\ndef run_once(channel):\n    work(channel)\n\n\ndef run(channel):\n    run_once(channel)\n";
+    let worker = WORKS.1.to_string() + runs;
+    let a = repo(&[(WORKS.0, &worker), ("tests/test_stock.py", &tests)]).ask("which tests cover work");
+    assert_eq!(
+        a.headline,
+        "`work` is covered by at least 1 test: `tests/test_stock.py`. 1 more leads to it through a message; whether \
+         the code behind the message runs then is not known."
+    );
 }
 
 /// The shortest way of the test goes over the helper and a message. By calls each of the two has a

@@ -4,7 +4,7 @@
 mod to_run;
 
 use crate::components;
-use crate::far_tests::far_tests;
+use crate::far_tests::{all_tests, AllTests};
 use crate::may_run::{
     calls_of_bases, calls_of_constructors, forks, may_run, same_methods, step, tell_bases, Fork, ThroughBases,
 };
@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-pub(crate) use to_run::{fixtures_among, tests_by_name, used_by_tests};
+pub(crate) use to_run::{fixtures_among, has_tests_by_name, tests_by_name, uses_by_tests};
 
 /// Edge types where the `from` node depends on the `to` node, among the edges
 /// that connect symbols and the things they touch. File- and service-level
@@ -97,6 +97,14 @@ pub struct Reached {
     pub parent: String,
 }
 
+impl Reached {
+    /// Whether it only names the node before it, or makes an object of the class of that.
+    pub(crate) fn only_names(&self) -> bool {
+        let is_link = self.via.from == self.parent || self.via.to == self.parent;
+        self.via.edge_type == EdgeType::References || !is_link
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Walk {
     /// Nearest first, then by qualified name.
@@ -133,17 +141,17 @@ impl Walk {
 pub(crate) fn chain_of<'a>(reached: impl IntoIterator<Item = &'a Reached>, id: &str) -> Vec<EdgeRec> {
     let by_id: HashMap<&str, &Reached> = reached.into_iter().map(|r| (r.node.id.as_str(), r)).collect();
     let way = by_id.get(id).map_or(Vec::new(), |r| way_from(r, &by_id));
-    way.into_iter().rev().cloned().collect()
+    way.into_iter().rev().map(|r| r.via.clone()).collect()
 }
 
-/// The links from what was reached back to a start. Each node is passed once: where a start was
+/// What was reached, and what lies between it and a start. Each node is passed once: where a start was
 /// reached itself, the way would go round for ever.
-pub(crate) fn way_from<'a>(r: &'a Reached, by_id: &HashMap<&str, &'a Reached>) -> Vec<&'a EdgeRec> {
+pub(crate) fn way_from<'a>(r: &'a Reached, by_id: &HashMap<&str, &'a Reached>) -> Vec<&'a Reached> {
     let mut way = Vec::new();
     let mut passed: HashSet<&str> = HashSet::new();
     let mut at = Some(r);
     while let Some(r) = at.filter(|r| passed.insert(&r.node.id)) {
-        way.push(&r.via);
+        way.push(r);
         at = by_id.get(r.parent.as_str()).copied();
     }
     way
@@ -738,17 +746,20 @@ pub struct Impact {
     pub members: Vec<NodeRec>,
     /// Production symbols that depend on the targets, nearest first.
     pub affected: Vec<Reached>,
-    /// Tests that reach the targets. Run these after the change. Where the walk met none
-    /// they are the nearest that lead to a target at all.
+    /// Tests to run after the change: all that the walk met. Where it met none that runs a target:
+    /// before them the nearest that lead to one by calls or requests.
     pub tests: Vec<Reached>,
-    /// Where the walk met none: those that lead to a target through a message. Whether they run it
-    /// is not known.
+    /// Those that are linked to a target through a message, among `tests` and further away: whether they
+    /// run it is not known.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tests_by_message: Vec<Reached>,
-    /// The ids of the fixtures among these: they serve the tests beside them.
+    /// The `tests` that run a target are further away than the walk went.
+    #[serde(skip)]
+    pub(crate) is_far: bool,
+    /// The ids of the fixtures among `tests_by_message`: they serve the tests beside them.
     #[serde(skip)]
     pub(crate) fixtures: HashSet<String>,
-    /// How many of these rest on a guess, and on which.
+    /// How many of `tests_by_message` rest on a guess, and on which.
     #[serde(skip)]
     pub(crate) guessed: Option<String>,
     /// Test code that depends on the targets and only serves tests: fixtures, helpers, fakes.
@@ -757,7 +768,7 @@ pub struct Impact {
     /// What lies between the targets and tests that are further away than the walk went.
     #[serde(skip)]
     pub(crate) between: Vec<Reached>,
-    /// The links from each of these tests to a target, by the id of the test.
+    /// The links from each test to a target that were looked for behind the walk, by the id of the test.
     #[serde(skip)]
     pub(crate) ways: HashMap<String, Vec<EdgeRec>>,
     pub endpoints: Vec<Reached>,
@@ -796,28 +807,36 @@ pub struct Impact {
 }
 
 impl Impact {
-    /// Where the walk met no test: those that lead to the targets over more steps, and apart from
-    /// them those that get there through a message.
-    fn add_far_tests(&mut self, store: &dyn GraphStore, start: &[String]) -> Result<()> {
-        let far = far_tests(store, start)?;
-        let is_by_message = |r: &Reached| far.by_message.contains(&r.node.id);
-        let (by_message, by_calls): (Vec<Reached>, Vec<Reached>) = far.tests.into_iter().partition(is_by_message);
-        if !by_message.is_empty() {
-            // Who takes a message that is sent behind the last step is found by the walk alone.
-            let is_sent = far.is_sent_on || !self.queues.is_empty();
-            self.beyond.tests_by_message = far.is_cut || is_sent && self.beyond.tests;
-            self.fixtures = fixtures_among(store, by_message.iter().map(|r| &r.node))?;
-            let mut marked: Vec<Reached> = by_message.iter().chain(&far.between).cloned().collect();
+    /// Tells `all` the tests of the targets. `met` has the ids of those that the walk met, over what it
+    /// `reached`.
+    fn tell_tests(
+        &mut self,
+        store: &dyn GraphStore,
+        all: AllTests,
+        met: &HashSet<String>,
+        reached: &[Reached],
+    ) -> Result<()> {
+        if !all.by_message.is_empty() {
+            let on_the_way = reached.iter().chain(&all.far.between);
+            let mut marked: Vec<Reached> = all.by_message.iter().chain(on_the_way).cloned().collect();
             tell_bases(store, marked.iter_mut().map(|r| &mut r.via))?;
             let marked: Vec<&Reached> = marked.iter().collect();
-            self.guessed = guessed(&marked[..by_message.len()], &marked);
+            self.guessed = guessed(&marked[..all.by_message.len()], &marked);
         }
-        // Where nothing lies behind its last step, the walk met all that leads there by calls.
-        if self.beyond.tests {
-            self.tests = by_calls;
-        }
-        self.beyond.tests = far.is_cut || far.more_by_calls;
-        (self.tests_by_message, self.between, self.ways) = (by_message, far.between, far.ways);
+        // Where nothing lies behind its last step, the walk met all tests that lead there by calls. Beside a
+        // message a helper can be one more: the test that names it is told by the message then.
+        let has_more = self.beyond.tests || !all.by_message.is_empty();
+        let by_calls = all.tests.iter().filter(|r| has_more || met.contains(&r.node.id));
+        // What a message links is told as a test, also where other test code uses it.
+        let walked: HashSet<&String> = reached.iter().map(|r| &r.node.id).collect();
+        let linked = all.by_message.iter().filter(|r| walked.contains(&r.node.id));
+        self.tests = by_calls.chain(linked).cloned().collect();
+        self.is_far = all.is_far && !all.far.between.is_empty();
+        self.beyond.tests_by_message = all.can_be_more_by_message(self.beyond.tests);
+        self.beyond.tests = all.can_be_more(self.beyond.tests);
+        self.tests_by_message = all.by_message;
+        self.fixtures = all.fixtures;
+        (self.between, self.ways) = (all.far.between, all.far.ways);
         Ok(())
     }
 }
@@ -948,6 +967,12 @@ pub fn impact(store: &dyn GraphStore, ids: &[String], opts: &WalkOptions) -> Res
     let symbols: Vec<String> = symbols.map(|p| p.id.clone()).collect();
     let leaving = store.edges(&symbols, &[], Direction::Out)?.into_iter();
     out.unresolved_edges += leaving.filter(|e| e.method == method::UNRESOLVED).count() as i64;
+    let is_test = |r: &&Reached| r.node.label == NodeLabel::Symbol && r.node.is_test;
+    let met = found.reached.iter().filter(is_test);
+    let met: Vec<&Reached> = met.filter(|r| !found.is_helper(&r.node.id)).collect();
+    let tests = all_tests(store, &start, &met, &found.reached, true)?;
+    let met: HashSet<String> = met.iter().map(|r| r.node.id.clone()).collect();
+    out.tell_tests(store, tests, &met, &found.reached)?;
     for r in std::mem::take(&mut found.reached) {
         note(&r.node);
         match r.node.label {
@@ -956,7 +981,8 @@ pub fn impact(store: &dyn GraphStore, ids: &[String], opts: &WalkOptions) -> Res
             NodeLabel::Queue => out.queues.push(r),
             NodeLabel::Service => out.dependent_services.push(r),
             NodeLabel::Symbol if found.is_helper(&r.node.id) => out.test_helpers.push(r),
-            NodeLabel::Symbol if r.node.is_test => out.tests.push(r),
+            // They are told already.
+            NodeLabel::Symbol if r.node.is_test => {}
             NodeLabel::Symbol => {
                 if r.method != method::STATIC {
                     out.inferred_paths += 1;
@@ -966,8 +992,9 @@ pub fn impact(store: &dyn GraphStore, ids: &[String], opts: &WalkOptions) -> Res
             _ => {}
         }
     }
-    if out.tests.is_empty() {
-        out.add_far_tests(store, &start)?;
+    if !out.tests_by_message.is_empty() {
+        let tests: HashSet<&String> = out.tests.iter().map(|r| &r.node.id).collect();
+        out.test_helpers.retain(|r| !tests.contains(&r.node.id));
     }
     out.members = parts.split_off(targets.len());
     out.targets = targets;

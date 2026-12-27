@@ -18,7 +18,7 @@ use crate::traverse::{chain_of, CallPlace, Deps, Impact, Reached, Trace};
 use crate::users::is_property;
 use argus_core::{kind, method, EdgeRec, EdgeType, NodeLabel, NodeRec};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Entries on one line. A longer group goes on in a line of its own with the
 /// path again, so that a small budget drops a few entries and not all of them.
@@ -503,6 +503,9 @@ pub fn render_impact(i: &Impact, commit: &str, budget_tokens: usize) -> String {
         title.push_str(&format!("\n{line}"));
     }
     let mut out = Out::new(budget_tokens, &format!("# Impact of changing {title}"));
+    let linked: HashSet<&str> = i.tests_by_message.iter().map(|r| r.node.id.as_str()).collect();
+    let is_linked = |r: &&Reached| linked.contains(r.node.id.as_str());
+    let (met_by_message, tests): (Vec<&Reached>, Vec<&Reached>) = i.tests.iter().partition(is_linked);
     // Each call that nothing links to its target may be one more user.
     let is_open = i.same_name > 0 || !i.through_bases.callers.is_empty();
     out.force(&format!(
@@ -510,9 +513,9 @@ pub fn render_impact(i: &Impact, commit: &str, budget_tokens: usize) -> String {
         at_least(i.affected.len(), i.beyond.code || is_open),
         i.files.len(),
         i.services.len(),
-        at_least(i.tests.len(), i.beyond.tests || is_open),
-        match i.tests.first() {
-            Some(first) if !i.between.is_empty() => format!(", the nearest in {} steps", first.hops),
+        at_least(tests.len(), i.beyond.tests || is_open),
+        match tests.first() {
+            Some(first) if i.is_far => format!(", the nearest in {} steps", first.hops),
             None if i.beyond.tests => " found, but not all that leads there was looked at".to_string(),
             _ => String::new(),
         }
@@ -520,11 +523,11 @@ pub fn render_impact(i: &Impact, commit: &str, budget_tokens: usize) -> String {
     if !i.tests_by_message.is_empty() {
         // There can be hundreds, and what they run is not known: the nearest are enough.
         let all: Vec<NodeRec> = i.tests_by_message.iter().map(|r| r.node.clone()).collect();
-        let tests = all.len() - i.fixtures.len();
+        let n = all.len() - i.fixtures.len();
         out.force(&format!(
             "{}{} linked through a message{}: {}",
             if i.beyond.tests_by_message { "at least " } else { "" },
-            with_fixtures(tests, format!("{tests} test(s)"), i.fixtures.len()),
+            with_fixtures(n, format!("{n} test(s)"), i.fixtures.len()),
             i.guessed.as_ref().map_or(String::new(), |why| format!(", {why}")),
             first_of(&defined(&all), NAMED)
         ));
@@ -532,9 +535,9 @@ pub fn render_impact(i: &Impact, commit: &str, budget_tokens: usize) -> String {
     if let Some(why) = not_followed(i) {
         out.force(&why);
     }
-    let tests = i.tests.iter().filter(|r| r.method != method::STATIC).count();
-    if i.unresolved_edges > 0 || i.inferred_paths > 0 || tests > 0 {
-        let and_tests = match tests {
+    let guessed = tests.iter().filter(|r| r.method != method::STATIC).count();
+    if i.unresolved_edges > 0 || i.inferred_paths > 0 || guessed > 0 {
+        let and_tests = match guessed {
             0 => String::new(),
             n => format!(" and {n} test(s)"),
         };
@@ -569,7 +572,15 @@ pub fn render_impact(i: &Impact, commit: &str, budget_tokens: usize) -> String {
     };
     out.section(title, code);
     let nothing = |_: &Reached| String::new();
-    out.section("## Tests to run ({n})", by_hop(i.tests.iter(), false, nothing));
+    out.section("## Tests to run ({n})", by_hop(tests.into_iter(), false, nothing));
+    // The line above names the first of them and counts the fixtures apart.
+    let first = i.tests_by_message.iter().take(NAMED).map(|r| &r.node.id);
+    let told: HashSet<&String> = first.chain(&i.fixtures).collect();
+    let more = met_by_message.into_iter().filter(|r| !told.contains(&r.node.id));
+    out.section(
+        "## More near tests linked through a message ({n})",
+        by_hop(more, false, nothing),
+    );
     let resources = i.endpoints.iter().chain(&i.tables).chain(&i.queues);
     out.section("## APIs, tables and queues ({n})", by_hop(resources, false, nothing));
     out.section(
@@ -825,11 +836,12 @@ fn render_chain(
         names.insert(&n.id, name.map_or_else(|| entry(n), |(name, _)| name.to_string()));
     }
     let name = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_string());
+    let way = way_to(&r.node.id);
     let mut out = Out::new(
         budget_tokens,
-        &format!("## How {} is reached ({} steps)", name(&r.node.id), r.hops),
+        &format!("## How {} is reached ({} steps)", name(&r.node.id), way.len()),
     );
-    for e in way_to(&r.node.id) {
+    for e in way {
         let mark = match e.method.as_str() {
             MAY_RUN => String::new(),
             how => provenance(how, e.confidence),

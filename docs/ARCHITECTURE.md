@@ -735,11 +735,13 @@ filtered sizes so the saving can be measured. Never drops a failing test.
   code that other test code uses is no test to run (`traverse/to_run.rs`): a fixture, a helper, a fake.
   From the test code at the ends of the walk it goes on for up to three steps to who uses it, and from a
   method of a class in the tests also to who makes an object of that class. An impact lists such code on
-  its own, for a new signature has to be written there too. When no test is that near, the ones that
-  lead there over more steps are given (`far_tests.rs`, the rule `FlowsTo`). A pack does not say of a
-  test behind a queue that it covers the thing, and an impact does not list a test that only sends a
-  message there among the tests to run: such tests are told apart and named, a fixture as a fixture. A
-  test that the walk met because it takes what the thing sends stays among the tests to run. A class
+  its own, for a new signature has to be written there too. Where no test that runs the code is that
+  near, the ones that lead there over more steps are given (`far_tests.rs`, the rule `FlowsTo`). A test
+  with a message on its way is told apart from those that run the code, in an impact and a pack as in
+  an answer: whether it runs the code is not known. Such tests are counted and named on their own, a
+  fixture as a fixture, and an impact does not list them among the tests to run. Where the walk met a
+  test that runs the code and none through a message, an impact and a pack do not look for linked tests
+  further away; an answer names them. A class
   stands for itself and its methods, a file for everything in it (`with_members`), so a class that is
   only used through its methods is not called unused; files that import one of them without a use that
   the graph found are listed on their own.

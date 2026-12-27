@@ -1,5 +1,53 @@
 # Changelog
 
+## v0.5.5 (2026-12-28)
+
+0.5.4 began to tell a test that only sends a message into a queue apart from a test that runs the code behind it. Some
+shapes were still told wrong. This version repairs them. Nothing else changes, and no graph is made again.
+
+- **A test that the runner gets by name is a test again.** Where a test function takes the message itself and is
+  handed over by name (`test("mails an order", mailsAnOrder)` of node:test, ava or vitest, a list for
+  `pytest.mark.parametrize`, a method of a test class that another class extends), 0.5.4 took it for a helper and left
+  it out, so that sometimes no test was named at all. Test code that takes the message is a helper only where
+  something starts it: a test, a fixture, a set-up function of Python (`setUp`, `setup_module` and the like), other
+  test code that calls it, or a queue that calls it back.
+- **A helper called `test…` is no test behind a message.** Around a message, 0.5.4 counted a Python function whose
+  name begins with `test` as a test also where it is a helper that the tests call, in `tests/helpers.py` or
+  `conftest.py`, and listed it before the real tests. Such a function is now a test only in a file where a runner
+  looks for tests: `test_*.py`, `*_test.py`, `*_tests.py`, `test.py` and `tests.py`. One that nobody calls is still
+  counted, whatever its file.
+- **Top-level code that calls a test and then runs the code covers it.** 0.5.4 could leave out such a `main` or
+  script, so a certain way by calls was lost. Only a `main` that does nothing but run the tests of its file is left
+  out.
+- **`argus impact` tells tests as a pack does.** It looked for tests further away only when its walk had met no test
+  at all, so one test that merely takes what the code sends hid the tests that lead to it. Now a test that the walk
+  met only through a message is counted in a line of its own and no longer stands under "Tests to run", tests that run
+  the code further away are named beside it, and near linked tests that the line does not name have a list of their
+  own. The impact tool that Codex calls says the same. The title of `argus impact --why` counts the steps of the way
+  that it shows.
+- **A pack and an impact say what `argus ask` says in more cases.** A test whose way leads over something that waits
+  for a message (its own callback, a worker loop), a test that sends the message and only names the code, and a test
+  that sends the message and shares only a table with the code are told as linked through a message, not as covering
+  the code. A test that calls a handler itself, uses a constant or hands a helper that calls the code to a thread
+  still covers it. This has a price. The graph cannot tell a test that only names the code from one that hands the
+  code itself to a thread, a wrapper or a runner (`Thread(target=work)`, `withRetry(sendMail)({})`). When such a test
+  also sends the message, a pack and an impact now tell it as linked through a message, as `argus ask` does, though it
+  may run the code; 0.5.4 said "covered" there. The test is still named, among the linked ones.
+- **"Tests to run" in what a request gets** lists the tests behind a message and not the fixture beside them, in at
+  most three files. The sentence above them has the full number.
+- Not told right yet: a fake worker in the tests that is only handed over by name in `beforeAll(startWorker)` of
+  JavaScript or TypeScript is named as a test by `argus ask`; where a test sends the message that it takes, 0.5.4 left
+  it out as a helper. Where a test hands a helper to a thread or a runner and also sends the message, an impact, and
+  in one shape a pack, can tell the test as linked through a message and list the helper under "Tests to run". Where a
+  test hands the code to a thread, a wrapper or a runner and sends no message, a pack and an impact say "covered" and
+  `argus ask` lists it as test code that names the code. Without a message on the way, a pack and an impact still
+  count every Python function called `test…`. A pack walks two steps and an impact three: a linked test one step
+  further is counted by the impact only, and the pack's number has no "at least" for it. Where a pack or an impact met
+  a test that runs the code, it does not look for linked tests further away; `argus ask` names them. An impact can say
+  "0 test(s)" and below it "The walk stopped at N tests": these N are the linked ones. With a message on the way only
+  Python, TypeScript and JavaScript were looked at.
+- 5,471 tests of the engine and 441 of the app pass.
+
 ## v0.5.4 (2026-12-27)
 
 - **Argus no longer ends when a file takes a name from itself.** 0.5.2 and 0.5.3 ended while they read some ordinary

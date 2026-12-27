@@ -15,7 +15,7 @@ use crate::already::already_there;
 use crate::ask::{word_at, Names};
 use crate::budget::{count, Budget, DEFAULT_PACK_BUDGET};
 use crate::definitions;
-use crate::far_tests::{far_tests, FarTests};
+use crate::far_tests::all_tests;
 use crate::file_now::FileNow;
 use crate::may_run::{is_constructor, tell_bases};
 use crate::names::display_name;
@@ -23,8 +23,7 @@ use crate::near_tables::words;
 use crate::render::{describe, entry, site};
 use crate::seeds::{starting_points, Seed, SeedOptions, StartingPoints};
 use crate::traverse::{
-    beyond_dependents, dependencies_of, dependents_of_parts, fixtures_among, with_members, Beyond, Reached, Walk,
-    WalkOptions,
+    beyond_dependents, dependencies_of, dependents_of_parts, with_members, Beyond, Reached, Walk, WalkOptions,
 };
 use crate::whole_type::where_the_rest_is;
 use anyhow::Result;
@@ -32,7 +31,7 @@ use argus_core::{fact, kind, method, EdgeRec, Hit, NodeLabel, NodeRec};
 use argus_store::GraphStore;
 use around::{left_out_line, Entry, Place, Section};
 use serde::Serialize;
-use short::{about_names, about_users, by_message_apart, in_short, Around, Links, FEW_PLACES};
+use short::{about_names, about_users, in_short, Around, Links, FEW_PLACES};
 pub(crate) use short::{guessed, with_fixtures};
 use source::Source;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -538,22 +537,19 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
     let near = proximity(seeds, &members, &all_nodes, &all_edges);
     let mut uses_symbols = pick(&uses.reached, false, &seed_nodes, &near);
     let used_by_symbols = pick(&used_by.reached, false, &seed_nodes, &near);
-    let mut tests = pick(&used_by.reached, true, &seed_nodes, &near);
-    tests.retain(|r| !used_by.is_helper(&r.node.id));
-    let met: HashSet<&str> = tests.iter().map(|r| r.node.id.as_str()).collect();
-    let near_tests = by_message_apart(tests, &used_by.reached.iter().collect::<Vec<_>>());
-    let is_far = near_tests.0.is_empty();
-    // The walk knows one way of each test, the shortest: a longer one can lead through no queue.
-    let is_linked_near = !near_tests.1.is_empty();
-    let mut far = match is_linked_near || is_far && starts.iter().any(|n| is_code(n)) {
-        true => far_tests(store, &parts)?,
-        false => FarTests::default(),
-    };
-    let steps = far.tests.iter_mut().chain(&mut far.between);
+    let mut met = pick(&used_by.reached, true, &seed_nodes, &near);
+    met.retain(|r| !used_by.is_helper(&r.node.id));
+    let mut all = all_tests(store, &parts, &met, &used_by.reached, starts.iter().any(|n| is_code(n)))?;
+    let steps = all
+        .tests
+        .iter_mut()
+        .chain(&mut all.by_message)
+        .chain(&mut all.far.between);
     tell_bases(store, steps.map(|r| &mut r.via))?;
-    let on_the_way: Vec<&Reached> = used_by.reached.iter().chain(&far.between).collect();
-    let (tests, by_message) = with_far(near_tests, &far, &met, &seed_nodes);
-    let fixtures = fixtures_among(store, by_message.iter().map(|r| &r.node))?;
+    let met: HashSet<&str> = met.iter().map(|r| r.node.id.as_str()).collect();
+    let tests: Vec<&Reached> = all.tests.iter().collect();
+    let by_message: Vec<&Reached> = all.by_message.iter().collect();
+    let on_the_way: Vec<&Reached> = used_by.reached.iter().chain(&all.far.between).collect();
     let mut resources: Vec<(&'static str, &Reached)> = Vec::new();
     for (role, list) in [("uses", &uses.reached), ("affects", &used_by.reached)] {
         for r in list.iter().filter(|r| r.node.label != NodeLabel::Symbol) {
@@ -619,13 +615,7 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
         defined: &defined,
     };
     let (about, may_run) = about_users(store, &sources, &links, opts.budget < SMALL_PACK)?;
-    let more_tests = match is_far {
-        true => far.is_cut || far.more_by_calls,
-        false => beyond.tests,
-    };
-    // Who takes a message that is sent here is found by the walk alone.
-    let is_sent = far.is_sent_on || used_by.reached.iter().any(|r| r.node.label == NodeLabel::Queue);
-    let more_by_message = far.is_cut || is_sent && beyond.tests;
+    let more_tests = all.can_be_more(beyond.tests);
     // Whether a call may be one more user is only looked for where a number can still be all.
     let is_open = may_run || beyond.code && more_tests || links.has_open_calls(&sources)?;
     let found = Around {
@@ -633,12 +623,12 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
         users: &used_by_symbols,
         tests: &tests,
         by_message: &by_message,
-        fixtures: &fixtures,
+        fixtures: &all.fixtures,
         more_users: beyond.code || is_open,
         more_tests: is_open || more_tests,
-        more_by_message,
+        more_by_message: all.can_be_more_by_message(beyond.tests),
         on_the_way: &on_the_way,
-        is_far,
+        is_far: all.is_far,
     };
     let ways = way::ways(store, seeds, &seed_nodes)?;
     let mut first = start.second_names.clone();
@@ -695,7 +685,7 @@ pub fn evidence_pack(store: &dyn GraphStore, task: &str, opts: &PackOptions) -> 
         section(
             "Tests to run",
             "tests",
-            test_entries(&to_run(&tests, &by_message, &met)),
+            test_entries(&to_run(&tests, &by_message, &all.fixtures, &met)),
         ),
         section(
             "Uses (what the starting points call or depend on)",
@@ -1070,44 +1060,29 @@ fn used_by_section(
     }
 }
 
-/// The tests that the walk `met`, those apart that are linked to a starting point through a message,
-/// with what `far` knows of them and of others. Where the walk met none that runs a starting point,
-/// all that do are added, else only those of which it knew the way through a message.
-fn with_far<'a>(
-    (mut tests, mut by_message): (Vec<&'a Reached>, Vec<&'a Reached>),
-    far: &'a FarTests,
-    met: &HashSet<&str>,
-    seeds: &HashMap<String, NodeRec>,
-) -> (Vec<&'a Reached>, Vec<&'a Reached>) {
-    let is_far = tests.is_empty();
-    let mut told: HashSet<&str> = tests.iter().map(|r| r.node.id.as_str()).collect();
-    for r in far.tests.iter().filter(|r| !seeds.contains_key(&r.node.id)) {
-        let id = r.node.id.as_str();
-        if far.by_message.contains(id) {
-            by_message.push(r);
-        } else if (is_far || met.contains(id)) && told.insert(id) {
-            tests.push(r);
-        }
-    }
-    // Each is told once, by its shortest way.
-    by_message.sort_by_key(|r| r.hops);
-    by_message.retain(|r| told.insert(&r.node.id));
-    (tests, by_message)
-}
-
 /// The tests that a pack lists, those `by_message` last: of each kind the nearest and all that the
-/// walk `met`. Those that it did not meet are listed in a few files: there can be hundreds.
-fn to_run<'a>(tests: &[&'a Reached], by_message: &[&'a Reached], met: &HashSet<&str>) -> Vec<&'a Reached> {
+/// walk `met`. Those that it did not meet are listed in a few files, since there can be hundreds, and so
+/// are all that are only linked. A fixture stands among them where no test does.
+fn to_run<'a>(
+    tests: &[&'a Reached],
+    by_message: &[&'a Reached],
+    fixtures: &HashSet<String>,
+    met: &HashSet<&str>,
+) -> Vec<&'a Reached> {
+    let linked = by_message.iter().copied().filter(|r| !fixtures.contains(&r.node.id));
+    let linked: Vec<&Reached> = linked.collect();
+    let linked = if linked.is_empty() { by_message } else { &linked };
     let mut listed = Vec::new();
-    for tests in [tests, by_message] {
+    for (tests, all_met) in [(tests, true), (linked, false)] {
         let nearest = tests.first().map_or(0, |r| r.hops);
         let mut files: BTreeSet<&str> = BTreeSet::new();
         for r in tests {
             let path = r.node.file_path.as_str();
+            let is_met = met.contains(r.node.id.as_str());
             let has_room = || files.contains(path) || files.len() < FEW_FILES;
-            if met.contains(r.node.id.as_str()) {
+            if is_met && all_met {
                 listed.push(*r);
-            } else if r.hops == nearest && has_room() {
+            } else if (is_met || r.hops == nearest) && has_room() {
                 files.insert(path);
                 listed.push(*r);
             }

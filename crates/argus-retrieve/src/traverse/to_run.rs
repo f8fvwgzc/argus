@@ -153,13 +153,24 @@ fn is_of_pytest(n: &NodeRec) -> bool {
     n.file_path.ends_with(".py") && n.kind != kind::MODULE
 }
 
-/// The ids of those of `ends`, pieces of test code, that other test code uses.
-pub(crate) fn used_by_tests(store: &dyn GraphStore, ends: &[NodeRec]) -> Result<HashSet<String>> {
+/// Whether a test runner of Python looks for tests in this file. What is called `test_order` in
+/// `helpers.py` or `conftest.py` runs only where a test calls it.
+pub(crate) fn has_tests_by_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let is_named_so = name.starts_with("test_") || name.ends_with("_test.py") || name.ends_with("_tests.py");
+    is_named_so || matches!(name, "test.py" | "tests.py")
+}
+
+/// Which other test code uses `ends`, pieces of test code, as (user, the id of what it uses, where).
+pub(crate) fn uses_by_tests(store: &dyn GraphStore, ends: &[NodeRec]) -> Result<Vec<(NodeRec, String, EdgeRec)>> {
     let mut uses = users_of(store, ends)?;
     uses.retain(|(user, used, e)| user != used && e.method != method::UNRESOLVED);
     let users = by_id(store, uses.iter().map(|(user, ..)| user.clone()))?;
-    uses.retain(|(user, ..)| users.get(user).is_some_and(is_test_code));
-    Ok(uses.into_iter().map(|(_, used, _)| used).collect())
+    let of_tests = uses.into_iter().filter_map(|(user, used, e)| {
+        let user = users.get(&user).filter(|n| is_test_code(n))?;
+        Some((user.clone(), used, e))
+    });
+    Ok(of_tests.collect())
 }
 
 fn is_test_code(n: &NodeRec) -> bool {
@@ -197,4 +208,28 @@ fn users_of(store: &dyn GraphStore, ends: &[NodeRec]) -> Result<Vec<(String, Str
         }
     }
     Ok(uses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_tests_by_name;
+
+    #[test]
+    fn a_runner_looks_for_tests_in_files_of_these_names() {
+        let files = [
+            "tests/test_order.py",
+            "shop/order_test.py",
+            "order_tests.py",
+            "shop/tests.py",
+            "tests/test.py",
+        ];
+        assert!(files.into_iter().all(has_tests_by_name));
+        let others = [
+            "tests/helpers.py",
+            "tests/conftest.py",
+            "tests/testing.py",
+            "shop/latest.py",
+        ];
+        assert!(!others.into_iter().any(has_tests_by_name));
+    }
 }

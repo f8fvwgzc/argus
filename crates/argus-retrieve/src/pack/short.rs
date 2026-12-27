@@ -8,7 +8,6 @@ use crate::ask::{folders_in_common, is_of_a_test, Guess, Named, Names, Place};
 use crate::definitions::Lines;
 use crate::may_run::{calls_of_bases, ThroughBases};
 use crate::names::display_name;
-use crate::ontology::has_message;
 use crate::seeds::{Alike, StartingPoints};
 use crate::traverse::{way_from, Reached, Walk};
 use crate::users::is_property;
@@ -219,7 +218,7 @@ pub(crate) fn guessed(found: &[&Reached], on_the_way: &[&Reached]) -> Option<Str
     }
     let by_id: HashMap<&str, &Reached> = on_the_way.iter().map(|r| (r.node.id.as_str(), *r)).collect();
     let why = guesses.iter().map(|r| {
-        let way = way_from(r, &by_id).into_iter();
+        let way = way_from(r, &by_id).into_iter().map(|r| &r.via);
         let links: Vec<Guess> = way.filter(|e| e.method != method::STATIC).map(Guess::of).collect();
         match links.is_empty() {
             // Two pieces of code that meet at the name of a table.
@@ -236,15 +235,6 @@ pub(crate) fn guessed(found: &[&Reached], on_the_way: &[&Reached]) -> Option<Str
         n if n == found.len() => format!("all {}", why.words()),
         n => format!("{n} of them {}", why.words()),
     })
-}
-
-/// `tests`, and apart from them those that are linked to a starting point through a message.
-pub(super) fn by_message_apart<'a>(
-    tests: Vec<&'a Reached>,
-    on_the_way: &[&'a Reached],
-) -> (Vec<&'a Reached>, Vec<&'a Reached>) {
-    let by_id: HashMap<&str, &Reached> = on_the_way.iter().map(|r| (r.node.id.as_str(), *r)).collect();
-    tests.into_iter().partition(|r| !has_message(way_from(r, &by_id)))
 }
 
 /// Who is known to use a starting point.

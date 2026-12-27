@@ -429,7 +429,8 @@ Five rules say what follows from several links:
 Some questions use a rule with fewer steps. "Which tests cover X" follows *covers* for 6 steps and, for
 tests that get there by a request or a message, *flows to* for 8. A test that only leads to X through a
 message is listed on its own and not counted as one that covers it: what takes the message is often
-another program, which does not run in the test. A test that also gets there without a message is told
+another program, which does not run in the test. A pack and an impact tell such a test apart too,
+where their walk meets it or finds no test that runs X. A test that also gets there without a message is told
 by that way, also when it is longer (up to 8 steps) or a guess. A Python task that a worker runs
 (Celery's `.delay()` and `send_task`, Dramatiq's `.send()` and the like) is stored as a call: it counts
 as covered, and *reaches* follows it. "Which endpoints use X" follows *flows to* for 8 when X is code.

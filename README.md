@@ -90,6 +90,8 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
+0.5.5 tells a test that only leads to some code through a message queue apart from one that runs the
+code, in `argus impact` and in what a request gets as well as in `argus ask`.
 0.5.4 repairs small gaps that turned up when what is written about Argus was compared with its code.
 A fact that you store in a terminal can reach Codex now, the commits of a branch that is merged
 later are remembered, and a request gets only commits that fit it: two at most, beside those that
