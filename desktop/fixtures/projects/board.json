@@ -19,6 +19,16 @@
    "worktree": "/Users/dev/src/argus-demo-feat-lanes",
    "created_at": 1796780000,
    "updated_at": 1797420000
+  },
+  {
+   "id": "ctx3",
+   "project_id": "0718293a4b5c6d7e",
+   "title": "Payment rules",
+   "body": "Card numbers never reach our servers: the payment provider keeps them and gives a token.\n\nA charge is tried once. A second try needs the customer.",
+   "branch": "main",
+   "worktree": "/Users/dev/src/shop-mono",
+   "created_at": 1796600000,
+   "updated_at": 1797300000
   }
  ],
  "issues": [
@@ -84,7 +94,10 @@
      "why": "The default",
      "error": null
     }
-   }
+   },
+   "column": "",
+   "service": "",
+   "tasks": []
   },
   {
    "id": "iss11a1b2",
@@ -146,7 +159,10 @@
      "why": "Claude is not signed in, so the default is used",
      "error": null
     }
-   }
+   },
+   "column": "",
+   "service": "",
+   "tasks": []
   },
   {
    "id": "iss10a1b2",
@@ -208,7 +224,10 @@
      "why": "The default",
      "error": null
     }
-   }
+   },
+   "column": "",
+   "service": "",
+   "tasks": []
   },
   {
    "id": "iss09a1b2",
@@ -272,7 +291,10 @@
      "why": "",
      "error": "OpenAI API cannot change files. Choose another model."
     }
-   }
+   },
+   "column": "",
+   "service": "",
+   "tasks": []
   },
   {
    "id": "iss08a1b2",
@@ -324,7 +346,10 @@
      "why": "",
      "error": "Claude is not signed in. Run `claude auth login` in Terminal, or choose another model."
     }
-   }
+   },
+   "column": "",
+   "service": "",
+   "tasks": []
   },
   {
    "id": "iss07a1b2",
@@ -384,7 +409,10 @@
      "why": "The default",
      "error": null
     }
-   }
+   },
+   "column": "",
+   "service": "",
+   "tasks": []
   },
   {
    "id": "iss06a1b2",
@@ -444,7 +472,10 @@
      "why": "The default",
      "error": null
     }
-   }
+   },
+   "column": "",
+   "service": "",
+   "tasks": []
   },
   {
    "id": "iss05a1b2",
@@ -504,7 +535,10 @@
      "why": "The default",
      "error": null
     }
-   }
+   },
+   "column": "",
+   "service": "",
+   "tasks": []
   },
   {
    "id": "iss04a1b2",
@@ -564,7 +598,10 @@
      "why": "The default",
      "error": null
     }
-   }
+   },
+   "column": "",
+   "service": "",
+   "tasks": []
   },
   {
    "id": "iss03a1b2",
@@ -624,7 +661,10 @@
      "why": "The default",
      "error": null
     }
-   }
+   },
+   "column": "",
+   "service": "",
+   "tasks": []
   },
   {
    "id": "iss02b2c3",
@@ -684,7 +724,674 @@
      "why": "The default",
      "error": null
     }
-   }
+   },
+   "column": "",
+   "service": "",
+   "tasks": []
+  },
+  {
+   "id": "iss08shop",
+   "project_id": "0718293a4b5c6d7e",
+   "number": 8,
+   "title": "Rate limit for the public search",
+   "body": "The search can be asked without an account. One caller should not slow it for all.",
+   "status": "backlog",
+   "position": 1,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1796745600,
+   "updated_at": 1797428800,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "backlog",
+   "service": "apps/api",
+   "tasks": []
+  },
+  {
+   "id": "iss07shop",
+   "project_id": "0718293a4b5c6d7e",
+   "number": 7,
+   "title": "Charge the saved card at checkout",
+   "body": "A customer with a saved card pays with one click. Today the card is asked for again.",
+   "status": "in_progress",
+   "position": 1,
+   "contexts": [
+    "ctx3"
+   ],
+   "branch": "argus/7-charge-the-saved-card",
+   "worktree": "/Users/dev/.argus/worktrees/shop-mono-7",
+   "session_id": "5d0c9b1e-3a47-4f6b-9c2d-71e8a4b6f013",
+   "plan": "### Goal\nA saved card is charged at checkout, once per order.\n\n## Tasks\n1. Read the saved card of a customer\n   Files: apps/api/src/payments/saved_card.ts\n2. Charge it through the payment client\n   Files: apps/api/src/payments/client.ts\n3. Call the charge at checkout\n   Files: apps/api/src/checkout/charge.ts\n4. Answer a declined card with a clear error\n   Files: apps/api/src/checkout/charge.ts, apps/api/src/errors.ts\n5. Never charge twice for one order\n   Files: apps/api/src/checkout/charge.ts\n6. Tests for a charge, a decline and a second try\n   Files: apps/api/test/checkout.charge.test.ts\n7. Say in the API notes how a saved card is charged\n   Files: apps/api/README.md",
+   "created_at": 1796702400,
+   "updated_at": 1797479500,
+   "run": {
+    "state": "running",
+    "mode": "work",
+    "started_at": 1797479007,
+    "error": null,
+    "last": "Running the tests of the payment client",
+    "use": {
+     "provider": "codex",
+     "model": "gpt-6-luna",
+     "effort": "high"
+    }
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "8e2b6d4f0a1c3e57",
+   "service": "apps/api",
+   "tasks": [
+    {
+     "title": "Read the saved card of a customer",
+     "files": [
+      "apps/api/src/payments/saved_card.ts"
+     ],
+     "done": true
+    },
+    {
+     "title": "Charge it through the payment client",
+     "files": [
+      "apps/api/src/payments/client.ts"
+     ],
+     "done": true
+    },
+    {
+     "title": "Call the charge at checkout",
+     "files": [
+      "apps/api/src/checkout/charge.ts"
+     ],
+     "done": true
+    },
+    {
+     "title": "Answer a declined card with a clear error",
+     "files": [
+      "apps/api/src/checkout/charge.ts",
+      "apps/api/src/errors.ts"
+     ],
+     "done": false
+    },
+    {
+     "title": "Never charge twice for one order",
+     "files": [
+      "apps/api/src/checkout/charge.ts"
+     ],
+     "done": false
+    },
+    {
+     "title": "Tests for a charge, a decline and a second try",
+     "files": [
+      "apps/api/test/checkout.charge.test.ts"
+     ],
+     "done": false
+    },
+    {
+     "title": "Say in the API notes how a saved card is charged",
+     "files": [
+      "apps/api/README.md"
+     ],
+     "done": false
+    }
+   ]
+  },
+  {
+   "id": "iss06shop",
+   "project_id": "0718293a4b5c6d7e",
+   "number": 6,
+   "title": "Show the order state on the account page",
+   "body": "Paid, packed, sent or returned: the customer sees it without opening the order.",
+   "status": "in_progress",
+   "position": 1,
+   "contexts": [],
+   "branch": "argus/6-show-the-order-state",
+   "worktree": "/Users/dev/.argus/worktrees/shop-mono-6",
+   "session_id": "a84e2f70-6b1d-4c93-8e5a-0f3d7c2b9a61",
+   "plan": "### Goal\nEvery order on the account page says where it is.\n\n## Tasks\n1. Read the state with the orders\n   Files: apps/web/src/api/orders.ts\n2. A badge for the state of an order\n   Files: packages/ui/src/badge.tsx, packages/ui/src/index.ts\n3. Show it on the account page\n   Files: apps/web/src/account/orders.tsx, apps/web/src/account/order_state.tsx\n4. Tests for every state\n   Files: apps/web/test/account.orders.test.tsx",
+   "created_at": 1796659200,
+   "updated_at": 1797476400,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "b7d2a4183f9a1c0e",
+   "service": "apps/web",
+   "tasks": [
+    {
+     "title": "Read the state with the orders",
+     "files": [
+      "apps/web/src/api/orders.ts"
+     ],
+     "done": true
+    },
+    {
+     "title": "A badge for the state of an order",
+     "files": [
+      "packages/ui/src/badge.tsx",
+      "packages/ui/src/index.ts"
+     ],
+     "done": true
+    },
+    {
+     "title": "Show it on the account page",
+     "files": [
+      "apps/web/src/account/orders.tsx",
+      "apps/web/src/account/order_state.tsx"
+     ],
+     "done": true
+    },
+    {
+     "title": "Tests for every state",
+     "files": [
+      "apps/web/test/account.orders.test.tsx"
+     ],
+     "done": true
+    }
+   ]
+  },
+  {
+   "id": "iss05shop",
+   "project_id": "0718293a4b5c6d7e",
+   "number": 5,
+   "title": "Retry failed jobs with a delay",
+   "body": "A job that fails runs again at once and fails again. It should wait first.",
+   "status": "in_progress",
+   "position": 2,
+   "contexts": [],
+   "branch": "argus/5-retry-failed-jobs",
+   "worktree": "/Users/dev/.argus/worktrees/shop-mono-5",
+   "session_id": "e61a3c58-92d7-4b0e-a4f6-3c8b1d7e5f29",
+   "plan": "### Goal\nA failed job waits before it runs again, and gives up after five tries.\n\n## Tasks\n1. Wait before a failed job runs again\n   Files: services/worker/src/retry.ts\n2. Give up after five tries\n   Files: services/worker/src/retry.ts, services/worker/src/queue.ts\n3. Tests for the wait and for giving up\n   Files: services/worker/test/retry.test.ts",
+   "created_at": 1796616000,
+   "updated_at": 1797471000,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "8e2b6d4f0a1c3e57",
+   "service": "services/worker",
+   "tasks": [
+    {
+     "title": "Wait before a failed job runs again",
+     "files": [
+      "services/worker/src/retry.ts"
+     ],
+     "done": true
+    },
+    {
+     "title": "Give up after five tries",
+     "files": [
+      "services/worker/src/retry.ts",
+      "services/worker/src/queue.ts"
+     ],
+     "done": true
+    },
+    {
+     "title": "Tests for the wait and for giving up",
+     "files": [
+      "services/worker/test/retry.test.ts"
+     ],
+     "done": true
+    }
+   ]
+  },
+  {
+   "id": "iss04shop",
+   "project_id": "0718293a4b5c6d7e",
+   "number": 4,
+   "title": "Search products by size",
+   "body": "Shoes and clothes have sizes. The search ignores them.",
+   "status": "todo",
+   "position": 1,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "### Goal\nThe search takes a size and gives only products that have it.\n\n### Steps\nAdd the size to the index, then to the query. The old index stays valid until the new one is built.",
+   "created_at": 1796572800,
+   "updated_at": 1797414400,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "3f9a1c0e5b7d2a41",
+   "service": "apps/api",
+   "tasks": []
+  },
+  {
+   "id": "iss03shop",
+   "project_id": "0718293a4b5c6d7e",
+   "number": 3,
+   "title": "Empty state for the cart",
+   "body": "An empty cart shows a blank page.",
+   "status": "backlog",
+   "position": 2,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1796529600,
+   "updated_at": 1797410800,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "backlog",
+   "service": "apps/web",
+   "tasks": []
+  },
+  {
+   "id": "iss02shop",
+   "project_id": "0718293a4b5c6d7e",
+   "number": 2,
+   "title": "Shared button styles",
+   "body": "The web app and the admin pages each have their own.",
+   "status": "done",
+   "position": 1,
+   "contexts": [],
+   "branch": "argus/2-shared-button-styles",
+   "worktree": null,
+   "session_id": null,
+   "plan": "### Goal\nOne style for every button.\n\n## Tasks\n1. One file for the styles of a button\n   Files: packages/ui/src/button.css\n2. Use it in the web app\n   Files: apps/web/src/components/button.tsx",
+   "created_at": 1796486400,
+   "updated_at": 1797407200,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "done",
+   "service": "packages/ui",
+   "tasks": [
+    {
+     "title": "One file for the styles of a button",
+     "files": [
+      "packages/ui/src/button.css"
+     ],
+     "done": true
+    },
+    {
+     "title": "Use it in the web app",
+     "files": [
+      "apps/web/src/components/button.tsx"
+     ],
+     "done": true
+    }
+   ]
+  },
+  {
+   "id": "iss01shop",
+   "project_id": "0718293a4b5c6d7e",
+   "number": 1,
+   "title": "Write down how a release is cut",
+   "body": "Only two people know the steps.",
+   "status": "todo",
+   "position": 2,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "### Goal\nA page that says how a release is made and taken back.\n\n## Tasks\n1. List the steps of the last release\n2. Say who presses what and where\n   Files: docs/release.md\n3. Name the checks before a release\n   Files: docs/release.md\n4. Say how a release is taken back\n   Files: docs/release.md\n5. Link it from the README\n   Files: README.md",
+   "created_at": 1796443200,
+   "updated_at": 1797403600,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "",
+   "service": "",
+   "tasks": [
+    {
+     "title": "List the steps of the last release",
+     "files": [],
+     "done": false
+    },
+    {
+     "title": "Say who presses what and where",
+     "files": [
+      "docs/release.md"
+     ],
+     "done": false
+    },
+    {
+     "title": "Name the checks before a release",
+     "files": [
+      "docs/release.md"
+     ],
+     "done": false
+    },
+    {
+     "title": "Say how a release is taken back",
+     "files": [
+      "docs/release.md"
+     ],
+     "done": false
+    },
+    {
+     "title": "Link it from the README",
+     "files": [
+      "README.md"
+     ],
+     "done": false
+    }
+   ]
   }
  ]
 }

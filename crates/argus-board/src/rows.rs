@@ -1,12 +1,12 @@
 //! Issues, their conversations and contexts as records of the daemon's database.
 
-use crate::model::{Context, Issue};
+use crate::model::{default_columns, Column, Context, Issue};
 use crate::talk::Item;
 use anyhow::{anyhow, Context as _, Result};
 use argus_core::AppRecord;
 use argus_store::GraphStore;
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,16 @@ const COUNTER: &str = "issue_counter";
 const ITEM: &str = "issue_item";
 /// The brief an issue's questions to an API start with, under the issue's id.
 const BRIEF: &str = "issue_brief";
+
+/// The columns of a project's board, in their order, under the project's id. A project
+/// without the record has the six of [`default_columns`].
+const COLUMNS: &str = "board_columns";
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Columns {
+    columns: Vec<Column>,
+}
 
 /// The board's records in `store`. A change that reads first is made under the
 /// board's write lock; this type takes no lock.
@@ -88,6 +98,29 @@ impl Rows<'_> {
         self.0.delete_records(ITEM, id)?;
         self.0.delete_record(BRIEF, id)?;
         self.0.delete_record(ISSUE, id)
+    }
+
+    /// The columns of the board of `project`. A record another version wrote and this
+    /// one cannot read counts as none: the board must still show.
+    pub(crate) fn columns(&self, project: &str) -> Result<Vec<Column>> {
+        let stored = self.0.get_record(COLUMNS, project)?;
+        let own = stored.and_then(|r| read::<Columns>(&r).ok()).map(|c| c.columns);
+        Ok(own
+            .filter(|columns| !columns.is_empty())
+            .unwrap_or_else(default_columns))
+    }
+
+    /// Store the columns of `project` together with the issues `moved` by it.
+    pub(crate) fn put_columns(&self, project: &str, columns: &[Column], moved: &[Issue], now: i64) -> Result<()> {
+        let columns = Columns {
+            columns: columns.to_vec(),
+        };
+        let mut records = vec![record(COLUMNS, project, project, 0, now, &columns)?];
+        for issue in moved {
+            records.push(issue_record(issue)?);
+        }
+        // One transaction: no issue stands in a column that is gone.
+        self.0.put_records(&records)
     }
 
     /// The conversation of an issue, in its order. A row another version wrote

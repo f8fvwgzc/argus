@@ -475,6 +475,51 @@ fn a_review_from_the_settings_to_github_over_http() {
     let sent: Value = serde_json::from_str(&std::fs::read_to_string(root.join("bin/sent.json")).unwrap()).unwrap();
     assert_eq!((&sent["body"], &sent["commit_id"]), (&shown["body"], &json!(head)));
 
+    // The Board finds them for an issue of that branch: first the review of the branch,
+    // and once GitHub has named the pull request, the newer one of that. The finding
+    // that was dismissed is not counted. The newest recording of the repository is there too.
+    let issue = json!({ "project_id": project, "title": "Rename the id", "branch": "feat/x", "worktree": shop });
+    let issue = served.post("board/issues", issue)["id"].as_str().unwrap().to_string();
+    let after = served.get(&format!("board/issues/{issue}/after"));
+    let made_at = |review: &str| served.get(&format!("reviews/{review}"))["review"]["created_at"].clone();
+    assert_eq!(
+        after["review"],
+        json!({ "id": id, "state": "idle", "findings": 0, "made_at": made_at(&id) }),
+        "{after}"
+    );
+    assert_eq!(
+        (&after["pull_request"], &after["profile"], &after["base"]),
+        (&Value::Null, &Value::Null, &json!("main"))
+    );
+    assert_eq!(after["changes"], json!({ "files": 0, "added": 0, "removed": 0 }));
+    assert_eq!(after["conflicts"]["files"], json!([]));
+    let stacks = root.join("orders.folded");
+    std::fs::write(&stacks, format!("create_order ({}/app.py:7) 60\n", shop.display())).unwrap();
+    let import = json!({ "path": stacks, "repo": shop, "title": "Orders under load" });
+    let recorded = served.post("profiles/import", import)["profile"].clone();
+    let after = served.get(&format!("board/issues/{issue}/after?remote=1"));
+    assert_eq!(
+        after["pull_request"],
+        json!({
+            "number": 7, "url": "https://github.com/o/shop/pull/7", "state": "open", "mergeable": "unknown",
+            "checked_at": after["pull_request"]["checked_at"],
+        }),
+        "{after}"
+    );
+    assert_eq!(
+        after["review"],
+        json!({ "id": pull, "state": "idle", "findings": 1, "made_at": made_at(&pull) })
+    );
+    let seconds = recorded["recorded_at"].as_i64().unwrap() / 1000;
+    assert_eq!(
+        after["profile"],
+        json!({ "id": recorded["id"], "name": "Orders under load", "recorded_at": seconds }),
+        "{recorded}"
+    );
+    assert!(seconds > 1_700_000_000 && seconds < 100_000_000_000, "{seconds}");
+    // Its title is in no answer.
+    assert!(!after.to_string().contains("Rename"), "{after}");
+
     let list = served.get(&format!("reviews?project={}", project.as_str().unwrap()));
     let ids: Vec<&str> = list["reviews"]
         .as_array()

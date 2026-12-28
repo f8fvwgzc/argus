@@ -21,12 +21,13 @@ use serde_json::Value;
 use super::{fixtures, selftest};
 use crate::api::models::from_value;
 use crate::api::projects::{
-    CodexSession, CommitsResponse, Project, ProjectDetail, ProjectsResponse, SessionsResponse, Worktree, commits_path,
-    project_path, projects_path, sessions_path,
+    CodexSession, CommitsResponse, Project, ProjectAnswer, ProjectDetail, ProjectRemoved, ProjectsResponse, Service,
+    SessionsResponse, Worktree, commits_path, make_project_body, project_change_path, project_path, projects_path,
+    rename_body, services_body, sessions_path,
 };
 use crate::api::{ApiError, Client, encode_component, schema};
 use crate::log::{debug, info};
-use crate::state::{AppState, Section, content_hash};
+use crate::state::{AppState, RepoTab, content_hash};
 
 /// Commits asked for by the Branches view.
 pub const COMMITS_LIMIT: usize = 300;
@@ -64,10 +65,11 @@ pub fn get_slow<T: DeserializeOwned + Default>(client: &Client, path: &str) -> R
     client.get_slow(path)
 }
 
-/// `POST path` with a JSON body; fixtures are read-only.
+/// `POST path` with a JSON body. Fixtures answer the changes of the board's columns, of an
+/// issue and of the projects, and refuse the others ([`fixtures::change_in`]).
 pub fn post<T: DeserializeOwned + Default>(client: &Client, path: &str, body: &Value) -> Result<T, ApiError> {
     if fixtures::enabled() {
-        return Err(fixtures::read_only());
+        return fixtures::post(path, body).map(|answer| from_value(&answer));
     }
     client.post(path, body)
 }
@@ -80,12 +82,39 @@ pub fn post_slow<T: DeserializeOwned + Default>(client: &Client, path: &str, bod
     client.post_slow(path, body)
 }
 
-/// `DELETE path`; fixtures are read-only.
+/// `DELETE path`; fixtures only remove a project.
 pub fn delete(client: &Client, path: &str) -> Result<Value, ApiError> {
     if fixtures::enabled() {
-        return Err(fixtures::read_only());
+        return fixtures::delete(path);
     }
     client.delete(path)
+}
+
+/// Makes a project of a folder (an absolute path), with the name the user gave it, and answers
+/// it: the project of the repository the folder lies in, else one of the folder itself.
+/// Blocking, as the three below; an error has the engine's words. Afterwards
+/// [`AppState::refresh`] asks for the list again.
+pub fn make_project(client: &Client, root: &str, name: Option<&str>) -> Result<Project, ApiError> {
+    let answer: ProjectAnswer = post(client, &projects_path(), &make_project_body(root, name))?;
+    Ok(answer.project)
+}
+
+/// Gives a project a name of the user's own; an empty one brings the found name back.
+pub fn rename_project(client: &Client, id: &str, name: &str) -> Result<Project, ApiError> {
+    let answer: ProjectAnswer = post(client, &project_change_path(id), &rename_body(name))?;
+    Ok(answer.project)
+}
+
+/// Sets the services of a project; `None`: the engine finds them again.
+pub fn set_services(client: &Client, id: &str, services: Option<&[Service]>) -> Result<Project, ApiError> {
+    let answer: ProjectAnswer = post(client, &project_change_path(id), &services_body(services))?;
+    Ok(answer.project)
+}
+
+/// Removes a project the user made from Argus (never its folder), or forgets the name and the
+/// services the user gave another one. [`ProjectRemoved::listed`]: it is still in the list.
+pub fn remove_project(client: &Client, id: &str) -> Result<ProjectRemoved, ApiError> {
+    Ok(from_value(&delete(client, &project_change_path(id))?))
 }
 
 /// Result of one fetch.
@@ -100,6 +129,20 @@ pub enum Fetch<T> {
 /// on the background executor.
 pub fn fetch<T: DeserializeOwned + Default>(client: &Client, path: &str, previous: u64) -> Result<Fetch<T>, ApiError> {
     parse(fetch_bytes(client, path)?, previous)
+}
+
+/// Like [`fetch`] for an answer that waits for a program: the engine gives the user's `gh` 20
+/// seconds, which is more than an ordinary call waits.
+pub fn fetch_slow<T: DeserializeOwned + Default>(
+    client: &Client,
+    path: &str,
+    previous: u64,
+) -> Result<Fetch<T>, ApiError> {
+    let bytes = match fixtures::enabled() {
+        true => fixtures::get_bytes(path),
+        false => client.get_bytes_slow(path),
+    };
+    parse(bytes?, previous)
 }
 
 fn parse<T: DeserializeOwned + Default>(bytes: Vec<u8>, previous: u64) -> Result<Fetch<T>, ApiError> {
@@ -251,10 +294,12 @@ pub struct ProjectData {
     all_for: Option<Arc<ProjectsResponse>>,
     /// The search shows them as well.
     searching: bool,
-    /// Worktree the Review view shows (set by "Review its work").
+    /// Worktree the Changes view shows (set by "Show its changes").
     pub review_worktree: Option<String>,
     /// The fixture list (fixture mode only), kept in `AppState`.
     fixture: Option<Arc<ProjectsResponse>>,
+    /// [`AppState::refreshes`] when the fixture list was read last.
+    fixture_asked: u32,
     selftest_started: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -275,6 +320,7 @@ impl ProjectData {
             searching: false,
             review_worktree: None,
             fixture: None,
+            fixture_asked: 0,
             selftest_started: false,
             _subscriptions: subscriptions,
         };
@@ -286,6 +332,7 @@ impl ProjectData {
     }
 
     fn load_fixtures(&mut self, cx: &mut Context<Self>) {
+        self.fixture_asked = self.state.read(cx).refreshes;
         let client = self.state.read(cx).client();
         let task = cx.background_spawn(async move { fetch::<ProjectsResponse>(&client, &projects_path(), 0) });
         cx.spawn(async move |this, cx| {
@@ -311,6 +358,11 @@ impl ProjectData {
     /// fields (`projects_supported`, `projects_error`) are left alone: changing them would make it
     /// ask again on every round instead of once a minute. The views ignore them in fixture mode.
     fn keep_fixtures(&mut self, cx: &mut Context<Self>) {
+        // A project was made, named or removed: `AppState::refresh` asks for the list again, and
+        // in fixture mode that is this list.
+        if fixtures::enabled() && self.fixture.is_some() && self.fixture_asked != self.state.read(cx).refreshes {
+            self.load_fixtures(cx);
+        }
         let Some(fixture) = self.fixture.clone() else { return };
         if !same(&self.state.read(cx).projects, &Some(fixture.clone())) {
             self.state.update(cx, |s, cx| {
@@ -329,7 +381,10 @@ impl ProjectData {
         if let Some(id) = first {
             self.selftest_started = true;
             info!("selftest: opening the most recent project");
-            self.state.update(cx, |s, cx| s.select_project(id, cx));
+            self.state.update(cx, |s, cx| {
+                s.choose_project(Some(id.into()), cx);
+                s.set_repo_tab(RepoTab::Worktrees, cx);
+            });
         }
     }
 
@@ -340,7 +395,8 @@ impl ProjectData {
         self.sync_all(cx);
         let (id, summary) = {
             let state = self.state.read(cx);
-            (state.place.project.clone(), state.current_project().cloned())
+            // A project that is not listed any more counts as none, as everywhere else.
+            (state.chosen_project().cloned(), state.current_project().cloned())
         };
         if id != self.project_id {
             self.project_id = id;
@@ -365,7 +421,7 @@ impl ProjectData {
     /// Asks for every project's sessions when the project list changed while they are shown.
     fn sync_all(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let shown = state.main_window_visible && (state.place.section == Section::Projects || self.searching);
+        let shown = state.shows_sessions() || (state.main_window_visible && self.searching);
         let projects = state.projects.clone();
         if shown && projects.is_some() && !same(&projects, &self.all_for) {
             self.all_for = projects;
@@ -399,7 +455,7 @@ impl ProjectData {
         list
     }
 
-    /// Refetches what the Projects section shows.
+    /// Refetches the sessions that are listed, and the chosen project.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         match self.project_id {
             Some(_) => self.reload(cx),
@@ -446,7 +502,7 @@ impl ProjectData {
         }
     }
 
-    /// Picks the worktree the Review view shows.
+    /// Picks the worktree the Changes view shows.
     pub fn set_review_worktree(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         if self.review_worktree != path {
             self.review_worktree = path;

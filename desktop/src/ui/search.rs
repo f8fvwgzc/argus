@@ -20,7 +20,7 @@ use super::projects::sessions::{client_icon, session_title};
 use super::projects::style;
 use super::reviewer::{ReviewData, verdict};
 use super::{icons, parts, widgets};
-use crate::state::{AppState, Rail, Section};
+use crate::state::{AppState, ConvKind, Place, ProjectPart, Section};
 use crate::theme::{self, Palette};
 
 actions!(argus_search, [SearchUp, SearchDown, SearchNextTab, SearchPreviousTab]);
@@ -80,11 +80,13 @@ impl Tab {
     }
 
     /// The tab that fits the page the panel is opened on.
-    fn of(rail: Rail) -> Self {
-        match rail {
-            Rail::Board => Self::Issues,
-            Rail::Reviews => Self::Reviews,
-            _ => Self::Sessions,
+    fn of(place: &Place) -> Self {
+        if place.is_board() {
+            Self::Issues
+        } else if place.is_reviews() {
+            Self::Reviews
+        } else {
+            Self::Sessions
         }
     }
 
@@ -97,9 +99,12 @@ impl Tab {
 /// Where a result leads.
 #[derive(Debug, Clone, PartialEq)]
 enum Target {
-    Session(SharedString),
+    /// Its project, where the answer names it, and the session.
+    Session(Option<SharedString>, SharedString),
+    /// Its project and the issue.
     Issue(SharedString, SharedString),
-    Review(SharedString),
+    /// Its project and the review.
+    Review(SharedString, SharedString),
     Project(SharedString),
 }
 
@@ -202,7 +207,7 @@ impl SearchPanel {
         self.open = true;
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
         self.ask.update(cx, |ask, cx| ask.start(cx));
-        self.set_tab(Tab::of(self.state.read(cx).place.section.rail()), window, cx);
+        self.set_tab(Tab::of(&self.state.read(cx).place), window, cx);
         self.projects.update(cx, |d, cx| d.set_searching(true, cx));
         self.board.update(cx, |d, cx| d.reload(cx));
         self.reviews.update(cx, |d, cx| d.reload(cx));
@@ -256,7 +261,10 @@ impl SearchPanel {
             .filter(|s| !s.background && matches(words, &[&s.title, &s.project, s.branch.as_deref().unwrap_or("")]))
             .take(MOST)
             .map(|s| Hit {
-                target: Target::Session(s.id.clone().into()),
+                target: Target::Session(
+                    (!s.project_id.is_empty()).then(|| s.project_id.clone().into()),
+                    s.id.clone().into(),
+                ),
                 icon: client_icon(&s.client),
                 title: session_title(&s.title),
                 place: s.project.clone().into(),
@@ -297,7 +305,7 @@ impl SearchPanel {
             .filter(|r| matches(words, &[&r.title, &r.project, &r.summary]))
             .take(MOST)
             .map(|r| Hit {
-                target: Target::Review(r.id.clone().into()),
+                target: Target::Review(r.project_id.clone().into(), r.id.clone().into()),
                 icon: icons::pull_request(),
                 title: r.title.clone().into(),
                 place: r.project.clone().into(),
@@ -366,29 +374,28 @@ impl SearchPanel {
         self.closed(cx);
         self.state.update(cx, |s, cx| match target {
             Target::Project(id) => s.select_project(id, cx),
-            Target::Session(id) => s.go(
+            // The chosen project stays when the result is its own; else the result's project
+            // takes its place, so the list beside the result has it ([`Place::hold`]).
+            Target::Session(project, id) => s.go(
                 |place| {
-                    place.section = Section::Projects;
-                    place.project = None;
+                    place.show_conversations(ConvKind::Sessions);
+                    place.hold(project.as_deref());
                     place.session = Some(id);
                 },
                 cx,
             ),
             Target::Issue(project, id) => s.go(
                 |place| {
-                    place.section = Section::Board;
-                    // Keep the board that is open when the issue is on it.
-                    if place.board.as_ref() != Some(&project) {
-                        place.board = None;
-                    }
+                    place.show_part(ProjectPart::Board);
+                    place.hold(Some(&project));
                     place.issue = Some(id);
                 },
                 cx,
             ),
-            Target::Review(id) => s.go(
+            Target::Review(project, id) => s.go(
                 |place| {
-                    place.section = Section::Reviews;
-                    place.review_project = None;
+                    place.show_part(ProjectPart::Reviews);
+                    place.hold(Some(&project));
                     place.review = Some(id);
                 },
                 cx,
@@ -615,7 +622,24 @@ mod tests {
         assert_eq!(Tab::Projects.step(1), Tab::Ask);
         assert_eq!(Tab::Ask.step(1), Tab::Sessions);
         assert_eq!(Tab::Sessions.step(Tab::ALL.len() - 1), Tab::Ask);
-        assert_eq!(Tab::of(Rail::Board), Tab::Issues);
+    }
+
+    #[test]
+    fn the_panel_opens_on_the_tab_of_the_page() {
+        let at = |change: &dyn Fn(&mut Place)| {
+            let mut place = Place::default();
+            change(&mut place);
+            Tab::of(&place)
+        };
+        assert_eq!(at(&|_| {}), Tab::Issues, "the board");
+        assert_eq!(at(&|p| p.issue = Some("i".into())), Tab::Issues);
+        assert_eq!(at(&|p| p.show_part(ProjectPart::Reviews)), Tab::Reviews);
+        for kind in ConvKind::ALL {
+            assert_eq!(at(&|p| p.show_conversations(kind)), Tab::Sessions);
+        }
+        // Under another icon the part that was shown last is not the page.
+        assert_eq!(at(&|p| p.section = Section::Rules), Tab::Sessions);
+        assert_eq!(at(&|p| p.show_repo(crate::state::RepoTab::Changes)), Tab::Sessions);
     }
 
     #[test]

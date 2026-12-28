@@ -1,6 +1,6 @@
-//! Project view, Review: "review its work" for one worktree before its pull request.
+//! Repository > Changes (the tab "Review" until 0.5.5): the work in one worktree before its pull request.
 //!
-//! - Worktree picker (chips); "Review its work" in the Worktrees view preselects one, and a chat the
+//! - Worktree picker (chips); "Show its changes" in the Worktrees view preselects one, and a chat the
 //!   one that its folder is in. A folder that is in none shows no changes: they would be others.
 //! - Banner: branch, base (merge-base with the default branch), N commits, M uncommitted,
 //!   "X of Y viewed" with a progress bar, and what can be done with the work (`git.rs`).
@@ -28,7 +28,7 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::skeleton::Skeleton;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::{IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Map, Value};
 
 use super::data::{ProjectData, Remote, load};
@@ -205,7 +205,7 @@ fn worktree_of<'a>(worktrees: &'a [Worktree], folder: &str) -> Option<&'a Worktr
     found.filter(|w| !w.missing)
 }
 
-/// Review view.
+/// The Changes view (`RepoTab::Changes`): what changed in a worktree. The Reviewer's reviews are `ui/reviewer`.
 pub struct ReviewView {
     state: Entity<AppState>,
     data: Entity<ProjectData>,
@@ -475,7 +475,7 @@ impl ReviewView {
                         .text_color(p.dim)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_generated(cx)))
                         .child(
-                            Icon::new(if open {
+                            icons::dense_kit(if open {
                                 IconName::ChevronDown
                             } else {
                                 IconName::ChevronRight
@@ -641,7 +641,7 @@ impl ReviewView {
                             .on_click(cx.listener(move |this, _, _, cx| this.pick_worktree(path.clone(), cx)))
                     })
                     .child(
-                        Icon::new(if wt.kind == "main" {
+                        icons::dense_kit(if wt.kind == "main" {
                             IconName::FolderOpen
                         } else {
                             IconName::Folder

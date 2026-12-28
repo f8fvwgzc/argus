@@ -336,7 +336,19 @@ fn a_folder_without_git_is_only_read() {
     assert_eq!(b.called(1).args, expected);
     let error = b.refused("POST", &format!("board/issues/{id}/run"), json!({ "mode": "work" }));
     assert!(error.contains("notes is not a git repository"), "{error}");
+    assert!(error.contains("run `git init` there"), "{error}");
     assert_eq!((b.calls(), b.read(id)["run"]["state"].as_str()), (1, Some("idle")));
+
+    // A folder that holds repositories: they are named, and nobody is told to make
+    // the folder one.
+    for name in ["web", "api"] {
+        std::fs::create_dir_all(dir.join(name).join(".git")).unwrap();
+    }
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    let error = b.refused("POST", &format!("board/issues/{id}/run"), json!({ "mode": "work" }));
+    assert!(error.contains("notes is not a git repository"), "{error}");
+    assert!(error.contains("It holds the repositories api, web:"), "{error}");
+    assert!(!error.contains("git init"), "{error}");
 }
 
 #[test]

@@ -1,0 +1,16 @@
+{
+ "branch": "argus/5-retry-failed-jobs",
+ "default_branch": "main",
+ "changed": 2,
+ "files": [
+  "services/worker/src/retry.ts",
+  "services/worker/test/retry.test.ts"
+ ],
+ "ahead": 1,
+ "unpushed": 1,
+ "upstream": "",
+ "remote": "origin",
+ "gh": true,
+ "pr": null,
+ "error": ""
+}

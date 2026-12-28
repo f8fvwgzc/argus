@@ -12,7 +12,7 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Div, ElementId, FontWeight, Hsla, IntoElement, ParentElement as _,
     Pixels, SharedString, Styled as _, Window, div, px,
 };
-use gpui_component::{Icon, h_flex};
+use gpui_component::h_flex;
 
 use crate::api::projects::{TokenUse, session_status};
 use crate::app::app_state;
@@ -32,12 +32,12 @@ pub mod sp {
     pub const S5: Pixels = px(12.);
 }
 
-/// Width a project's page has for its content, beside the sidebar and the list.
+/// Width a project's page has for its content, beside the rail, the sidebar and the list.
 pub fn page_width(window: &Window, cx: &App) -> f32 {
-    let list = if app_state(cx).read(cx).prefs.list_hidden {
-        Pixels::ZERO
-    } else {
+    let list = if app_state(cx).read(cx).shows_list() {
         theme::LIST_WIDTH
+    } else {
+        Pixels::ZERO
     };
     (window.viewport_size().width - sidebar_width(cx) - list - theme::XXL * 2.).as_f32()
 }
@@ -57,7 +57,7 @@ pub const ICON: Pixels = px(14.);
 /// Controls in toolbars and filters.
 pub const CONTROL_SMALL: Pixels = px(28.);
 /// Radius of controls.
-pub const RADIUS_CONTROL: Pixels = px(6.);
+pub const RADIUS_CONTROL: Pixels = theme::RADIUS_BUTTON;
 /// The working pulse: 1.6 s.
 pub const PULSE: Duration = Duration::from_millis(1600);
 
@@ -200,7 +200,7 @@ pub fn agent_chip(agent: &str, p: &Palette) -> AnyElement {
         .text_size(theme::LABEL)
         .font_weight(FontWeight::MEDIUM)
         .text_color(p.accent)
-        .child(Icon::new(gpui_component::IconName::Bot).size(ICON_DENSE))
+        .child(icons::dense_kit(gpui_component::IconName::Bot).size(ICON_DENSE))
         .child(label)
         .into_any_element()
 }

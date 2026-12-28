@@ -20,7 +20,9 @@
    "graph": {
     "files": 812,
     "symbols": 9120
-   }
+   },
+   "services": [],
+   "made": false
   },
   {
    "id": "b2c3d4e5f6071829",
@@ -41,7 +43,9 @@
    "graph": {
     "files": 240,
     "symbols": 3100
-   }
+   },
+   "services": [],
+   "made": false
   },
   {
    "id": "c3d4e5f60718293a",
@@ -62,7 +66,9 @@
    "graph": {
     "files": 95,
     "symbols": 410
-   }
+   },
+   "services": [],
+   "made": false
   },
   {
    "id": "d4e5f60718293a4b",
@@ -80,7 +86,9 @@
    "dirty_worktrees": 0,
    "last_activity": 1797307200,
    "state": "idle",
-   "graph": null
+   "graph": null,
+   "services": [],
+   "made": false
   },
   {
    "id": "e5f60718293a4b5c",
@@ -98,7 +106,9 @@
    "dirty_worktrees": 0,
    "last_activity": 1795665600,
    "state": "idle",
-   "graph": null
+   "graph": null,
+   "services": [],
+   "made": false
   },
   {
    "id": "f60718293a4b5c6d",
@@ -119,7 +129,69 @@
    "graph": {
     "files": 31,
     "symbols": 0
-   }
+   },
+   "services": [],
+   "made": false
+  },
+  {
+   "id": "0718293a4b5c6d7e",
+   "name": "shop-mono",
+   "root": "/Users/dev/src/shop-mono",
+   "key_kind": "git",
+   "missing": false,
+   "remote_url": "git@github.com:example/shop-mono.git",
+   "default_branch": "main",
+   "current_branch": "main",
+   "sessions": 4,
+   "running": 1,
+   "waiting": 0,
+   "worktrees": 4,
+   "dirty_worktrees": 2,
+   "last_activity": 1797479900,
+   "state": "working",
+   "graph": {
+    "files": 1460,
+    "symbols": 15800
+   },
+   "services": [
+    {
+     "name": "api",
+     "path": "apps/api"
+    },
+    {
+     "name": "web",
+     "path": "apps/web"
+    },
+    {
+     "name": "ui",
+     "path": "packages/ui"
+    },
+    {
+     "name": "worker",
+     "path": "services/worker"
+    }
+   ],
+   "made": false
+  },
+  {
+   "id": "18293a4b5c6d7e8f",
+   "name": "Field notes",
+   "root": "/Users/dev/notes/field-notes",
+   "key_kind": "folder",
+   "missing": false,
+   "remote_url": null,
+   "default_branch": null,
+   "current_branch": null,
+   "sessions": 0,
+   "running": 0,
+   "waiting": 0,
+   "worktrees": 0,
+   "dirty_worktrees": 0,
+   "last_activity": 0,
+   "state": "idle",
+   "graph": null,
+   "services": [],
+   "made": true
   }
  ]
 }

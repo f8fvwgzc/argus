@@ -3,7 +3,7 @@
 //! - Line 1: folder, lock when locked, then "folder missing", "● N changed" or "clean".
 //! - Line 2: branch (or "detached HEAD" at a sha), ahead/behind its upstream and the default
 //!   branch, and the owning Codex session as a chip with its live dot (click opens its transcript).
-//! - Actions: Review its work (switches to Review on that worktree), Reveal in Finder, Copy path.
+//! - Actions: Show its changes (switches to Changes on that worktree), Reveal in Finder, Copy path.
 //!
 //! Spec: DESIGN.md §2 and §4, `.notes/research_adar.md` §3 (worktree row, context menu).
 
@@ -27,7 +27,7 @@ use super::lanes;
 use super::style::{self, icons, sp};
 use crate::api::projects::{ProjectDetail, Worktree};
 use crate::log::info;
-use crate::state::{AppState, ProjectTab};
+use crate::state::{AppState, RepoTab};
 use crate::theme::{self, Palette};
 use crate::ui::widgets::{self, Tone};
 
@@ -64,7 +64,7 @@ impl WorktreesView {
 
     fn review(&mut self, path: String, cx: &mut Context<Self>) {
         self.data.update(cx, |d, cx| d.set_review_worktree(Some(path), cx));
-        self.state.update(cx, |s, cx| s.set_project_tab(ProjectTab::Review, cx));
+        self.state.update(cx, |s, cx| s.set_repo_tab(RepoTab::Changes, cx));
     }
 
     fn copy_path(&mut self, path: String, cx: &mut Context<Self>) {
@@ -158,7 +158,7 @@ impl WorktreesView {
                     div()
                         .id(("wt-lock", ix))
                         .tooltip(|window, cx| Tooltip::new("Locked").build(window, cx))
-                        .child(icons::lock().size(style::ICON_DENSE).text_color(p.dim)),
+                        .child(icons::dense::lock().size(style::ICON_DENSE).text_color(p.dim)),
                 )
             })
             .when_some(kind, |s, kind| s.child(style::chip(kind, p.dim)))
@@ -192,7 +192,7 @@ impl WorktreesView {
                     .gap(sp::S2)
                     .min_w_0()
                     .text_color(p.dim)
-                    .child(icons::git_branch().size(style::ICON_DENSE))
+                    .child(icons::dense::git_branch().size(style::ICON_DENSE))
                     .child(div().min_w_0().truncate().child(branch_text)),
             )
             .when(!sync.is_empty(), |s| {
@@ -215,16 +215,16 @@ impl WorktreesView {
             .gap(sp::S2)
             .child(
                 Button::new(("wt-review", ix))
-                    .icon(icons::file_diff())
+                    .icon(icons::dense::file_diff())
                     .ghost()
                     .xsmall()
                     .disabled(missing)
-                    .tooltip("Review its work")
+                    .tooltip("Show its changes")
                     .on_click(cx.listener(move |this, _, _, cx| this.review(review_path.clone(), cx))),
             )
             .child(
                 Button::new(("wt-reveal", ix))
-                    .icon(IconName::ExternalLink)
+                    .icon(icons::dense_kit(IconName::ExternalLink))
                     .ghost()
                     .xsmall()
                     .disabled(missing)
@@ -233,7 +233,7 @@ impl WorktreesView {
             )
             .child(
                 Button::new(("wt-copy", ix))
-                    .icon(IconName::Copy)
+                    .icon(icons::dense_kit(IconName::Copy))
                     .ghost()
                     .xsmall()
                     .tooltip("Copy path")
@@ -347,7 +347,7 @@ impl WorktreesView {
 
     /// The map: the main checkout on the left, one branch-off curve per worktree in its lane
     /// colour to a node (folder, branch, ahead/behind the default branch, changes, owner).
-    /// A click selects the worktree for Review.
+    /// A click selects the worktree for Changes.
     fn render_map(&self, detail: &ProjectDetail, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let others: Vec<(usize, &Worktree)> = detail
             .worktrees
@@ -443,7 +443,7 @@ impl WorktreesView {
                     .min_w_0()
                     .text_size(theme::LABEL)
                     .text_color(p.dim)
-                    .child(icons::git_branch().size(style::ICON_DENSE))
+                    .child(icons::dense::git_branch().size(style::ICON_DENSE))
                     .child(div().min_w_0().truncate().child(root_branch))
                     .when(!root_sha.is_empty(), |s| {
                         s.child(
@@ -497,7 +497,7 @@ impl WorktreesView {
                     .when(!wt.missing, |s| {
                         s.cursor_pointer()
                             .when(!is_selected, |s| s.hover(move |s| s.bg(hover)))
-                            .tooltip(|window, cx| Tooltip::new("Select for Review").build(window, cx))
+                            .tooltip(|window, cx| Tooltip::new("Select for Changes").build(window, cx))
                             .on_click(cx.listener(move |this, _, _, cx| this.select_for_review(path.clone(), cx)))
                     })
                     .child(

@@ -112,7 +112,7 @@ impl ProvidersPage {
                 .child(
                     Button::new("rule-add")
                         .label("Add a rule")
-                        .icon(icons::plus().size(px(12.)))
+                        .icon(icons::dense::plus().size(px(12.)))
                         .small()
                         .flex_none()
                         .rounded(theme::RADIUS_BUTTON)

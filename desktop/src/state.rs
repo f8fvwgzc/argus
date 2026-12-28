@@ -12,8 +12,12 @@
 //!   `uptime_seconds()` stays live by adding the time since the snapshot arrived.
 //! - **Prefs** live in `~/.argus/desktop.json` ([`Prefs`]); the folder is created only when a
 //!   preference is saved, never at startup.
-//! - **Where the user is** is one [`Place`] (section, chat, project, session, board, issue, review);
-//!   every move goes through [`AppState::go`], so back and forward work everywhere.
+//! - **Where the user is** is one [`Place`]: the icon of the rail (Projects, Repository, Dashboard,
+//!   Settings), ONE project for the first two, and what is open of it (its board or an issue, a
+//!   chat, a session, a live session, a review, a view of its repository). Every move goes
+//!   through [`AppState::go`], so back and forward work everywhere, Settings included.
+//! - **Who asks the engine when** follows from the place: each page asks one of the
+//!   `shows_…` questions of [`AppState`] ([`AppState::shows_board`] and its neighbours).
 //! - **Seen-marks**: a finished project keeps its dot until the user has looked at it.
 //!
 //! Views read with `state.read(cx)` and act with `state.update(cx, |s, cx| s.select_section(…, cx))`.
@@ -58,57 +62,57 @@ const HISTORY: usize = 50;
 /// How long an ok/dim message stays.
 const MESSAGE_TTL: Duration = Duration::from_secs(8);
 
-/// The icons of the sidebar's toolbar. Each one shows its own rows in the sidebar.
+/// The icons of the rail at the left edge of the window. Each one shows its own rows in the
+/// sidebar next to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Rail {
-    Overview,
-    Chat,
+    /// Work in a project: its board and issues, its conversations, its reviews.
     Projects,
-    Live,
-    Board,
-    Reviews,
+    /// The repository of the same project: worktrees, branches, changes, tables, flame graphs.
+    Repository,
+    /// What Argus measured: the eight pages of numbers.
+    Dashboard,
+    Settings,
 }
 
 impl Rail {
-    /// Every icon, in order (⌘1 to ⌘6). Settings sits at the other end (⌘,) and is a window.
-    pub const ALL: [Rail; 6] = [
-        Self::Overview,
-        Self::Chat,
-        Self::Projects,
-        Self::Live,
-        Self::Board,
-        Self::Reviews,
-    ];
+    /// Every icon, in order: ⌘1 to ⌘3, then Settings (⌘,).
+    pub const ALL: [Rail; 4] = [Self::Projects, Self::Repository, Self::Dashboard, Self::Settings];
+
+    /// The icons at the top of the rail. Settings stands at its foot.
+    pub const TOP: [Rail; 3] = [Self::Projects, Self::Repository, Self::Dashboard];
 
     /// The sidebar's title and the tooltip.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
-            Self::Chat => "Chat",
             Self::Projects => "Projects",
-            Self::Live => "Live",
-            Self::Board => "Board",
-            Self::Reviews => "Code review",
+            Self::Repository => "Repository",
+            Self::Dashboard => "Dashboard",
+            Self::Settings => "Settings",
         }
     }
 
     /// Shortcut shown in the tooltip.
     pub fn shortcut(self) -> &'static str {
         match self {
-            Self::Overview => "⌘1",
-            Self::Chat => "⌘2",
-            Self::Projects => "⌘3",
-            Self::Live => "⌘4",
-            Self::Board => "⌘5",
-            Self::Reviews => "⌘6",
+            Self::Projects => "⌘1",
+            Self::Repository => "⌘2",
+            Self::Dashboard => "⌘3",
+            Self::Settings => "⌘,",
         }
     }
 }
 
-/// What the content area shows.
+/// What the content area shows: one kept view each (the shell's map of views has these as its
+/// keys). What is open inside Projects, Repository and Settings is in the [`Place`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Section {
+    /// A project's board, conversations or reviews; which one is [`Place::part`].
     #[default]
+    Projects,
+    /// A project's repository; which view is [`Place::repo_tab`].
+    Repository,
+    /// The first page of the Dashboard.
     Overview,
     Sessions,
     Savings,
@@ -117,16 +121,15 @@ pub enum Section {
     Folders,
     Replay,
     Prompts,
-    Chat,
-    Projects,
-    Live,
-    Board,
-    Reviews,
+    /// The pages of Settings; which one is in [`Place::settings`].
+    Settings,
 }
 
 impl Section {
     /// Every section.
-    pub const ALL: [Section; 13] = [
+    pub const ALL: [Section; 11] = [
+        Self::Projects,
+        Self::Repository,
         Self::Overview,
         Self::Sessions,
         Self::Savings,
@@ -135,40 +138,33 @@ impl Section {
         Self::Folders,
         Self::Replay,
         Self::Prompts,
-        Self::Chat,
-        Self::Projects,
-        Self::Live,
-        Self::Board,
-        Self::Reviews,
+        Self::Settings,
     ];
 
-    /// The pages of the Overview icon, in order.
-    pub const PAGES: [Section; 8] = [
-        Self::Overview,
-        Self::Sessions,
-        Self::Savings,
-        Self::Rules,
-        Self::Cache,
-        Self::Folders,
-        Self::Replay,
-        Self::Prompts,
+    /// The pages of the Dashboard icon as the sidebar lists them: the first one alone, the others
+    /// under a quiet name.
+    pub const GROUPS: [(&'static str, &'static [Section]); 4] = [
+        ("", &[Self::Overview]),
+        ("Activity", &[Self::Sessions, Self::Prompts]),
+        ("Savings", &[Self::Savings, Self::Rules, Self::Replay, Self::Cache]),
+        ("Graph", &[Self::Folders]),
     ];
 
     /// The icon this section belongs to.
     pub fn rail(self) -> Rail {
         match self {
-            Self::Chat => Rail::Chat,
             Self::Projects => Rail::Projects,
-            Self::Live => Rail::Live,
-            Self::Board => Rail::Board,
-            Self::Reviews => Rail::Reviews,
-            _ => Rail::Overview,
+            Self::Repository => Rail::Repository,
+            Self::Settings => Rail::Settings,
+            _ => Rail::Dashboard,
         }
     }
 
     /// Stable key for prefs.
     pub fn key(self) -> &'static str {
         match self {
+            Self::Projects => "projects",
+            Self::Repository => "repository",
             Self::Overview => "overview",
             Self::Sessions => "sessions",
             Self::Savings => "savings",
@@ -177,11 +173,7 @@ impl Section {
             Self::Folders => "folders",
             Self::Replay => "replay",
             Self::Prompts => "prompts",
-            Self::Chat => "chat",
-            Self::Projects => "projects",
-            Self::Live => "live",
-            Self::Board => "board",
-            Self::Reviews => "reviews",
+            Self::Settings => "settings",
         }
     }
 
@@ -193,6 +185,8 @@ impl Section {
     /// Name in lists and in the header.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Projects => "Projects",
+            Self::Repository => "Repository",
             Self::Overview => "Dashboard",
             Self::Sessions => "Sessions",
             Self::Savings => "Savings",
@@ -201,20 +195,98 @@ impl Section {
             Self::Folders => "Folders",
             Self::Replay => "Replay",
             Self::Prompts => "Prompts",
-            Self::Chat => "Chat",
-            Self::Projects => "Projects",
-            Self::Live => "Live",
-            Self::Board => "Board",
-            Self::Reviews => "Code review",
+            Self::Settings => "Settings",
         }
     }
 }
 
-/// The pages of the Settings window.
+/// What of a project is shown under the Projects icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ProjectPart {
+    /// The board, or the issue that is open on it.
+    #[default]
+    Board,
+    /// Chats, sessions and what is live: which of them is [`Place::conversations`].
+    Conversations,
+    /// The Reviewer's reviews.
+    Reviews,
+}
+
+impl ProjectPart {
+    /// Every part, in the order of the sidebar.
+    pub const ALL: [ProjectPart; 3] = [Self::Board, Self::Conversations, Self::Reviews];
+
+    /// Stable key for prefs.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Board => "board",
+            Self::Conversations => "conversations",
+            Self::Reviews => "reviews",
+        }
+    }
+
+    /// Parses [`ProjectPart::key`].
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == key)
+    }
+
+    /// Name of the row.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Board => "Board",
+            Self::Conversations => "Conversations",
+            Self::Reviews => "Reviews",
+        }
+    }
+}
+
+/// The kinds of conversation with Codex, as the control over their list names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ConvKind {
+    /// The chats Argus holds with Codex itself. The first question about them starts Codex.
+    #[default]
+    Chats,
+    /// Every Codex session of the project, as a transcript.
+    Sessions,
+    /// The sessions that run, wait or just finished.
+    Live,
+}
+
+impl ConvKind {
+    /// Every kind, in the order of the control.
+    pub const ALL: [ConvKind; 3] = [Self::Chats, Self::Sessions, Self::Live];
+
+    /// Stable key for prefs.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Chats => "chats",
+            Self::Sessions => "sessions",
+            Self::Live => "live",
+        }
+    }
+
+    /// Parses [`ConvKind::key`].
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.key() == key)
+    }
+
+    /// Name in the control.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chats => "Chats",
+            Self::Sessions => "Sessions",
+            Self::Live => "Live",
+        }
+    }
+}
+
+/// The pages of Settings, a place of the main window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsPage {
     #[default]
     Providers,
+    /// The columns of the chosen project's board.
+    Board,
     Proxy,
     Codex,
     Review,
@@ -225,8 +297,9 @@ pub enum SettingsPage {
 
 impl SettingsPage {
     /// Every page, in order.
-    pub const ALL: [SettingsPage; 7] = [
+    pub const ALL: [SettingsPage; 8] = [
         Self::Providers,
+        Self::Board,
         Self::Proxy,
         Self::Codex,
         Self::Review,
@@ -235,10 +308,19 @@ impl SettingsPage {
         Self::Updates,
     ];
 
+    /// The pages as the sidebar lists them: under a quiet name, Updates last.
+    pub const GROUPS: [(&'static str, &'static [SettingsPage]); 4] = [
+        ("AI", &[Self::Providers, Self::Review]),
+        ("Projects", &[Self::Board]),
+        ("Engine", &[Self::Proxy, Self::Codex, Self::Tokens]),
+        ("App", &[Self::Appearance, Self::Updates]),
+    ];
+
     /// Name of the page.
     pub fn label(self) -> &'static str {
         match self {
             Self::Providers => "AI providers",
+            Self::Board => "Board",
             Self::Proxy => "Proxy",
             Self::Codex => "Codex",
             Self::Review => "Code review",
@@ -247,47 +329,333 @@ impl SettingsPage {
             Self::Updates => "Updates",
         }
     }
-
-    /// The page to open: the one that is asked for, else the one in the open window, else the first.
-    fn to_open(asked: Option<Self>, shown: Option<Self>) -> Self {
-        asked.or(shown).unwrap_or_default()
-    }
 }
 
 /// Where the user is: the section and what is open in each of them. Back and forward move
-/// between these.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// between these. One struct of plain values, so that two places can be compared and a place can
+/// be kept in the history; nothing of the window is in it.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Place {
     pub section: Section,
-    /// The page last shown under the Overview icon.
+    /// The page last shown under the Dashboard icon.
     pub page: Section,
-    /// The project whose chats are listed; `None` = every project.
-    pub chat_project: Option<SharedString>,
+    /// The project of Projects and of Repository; `None` = all projects.
+    pub project: Option<SharedString>,
+    /// What of it Projects shows.
+    pub part: ProjectPart,
+    /// The issue that is open on the board.
+    pub issue: Option<SharedString>,
+    /// Which conversations are listed.
+    pub conversations: ConvKind,
     /// The chat that is read; `None` = the page that starts one.
     pub chat: Option<SharedString>,
-    /// The project whose sessions are listed; `None` = the sessions of every project.
-    pub project: Option<SharedString>,
-    pub project_tab: ProjectTab,
     /// The session that is read.
     pub session: Option<SharedString>,
-    /// Which sessions Live lists, and the one that is read.
-    pub live_filter: LiveFilter,
+    /// The live session that is read, and which of them are listed.
     pub live: Option<SharedString>,
-    /// The project whose board is shown; `None` = every project.
-    pub board: Option<SharedString>,
-    pub issue: Option<SharedString>,
-    /// The project whose reviews are listed; `None` = every project.
-    pub review_project: Option<SharedString>,
+    pub live_filter: LiveFilter,
     /// The review that is read; `None` = the page that starts one.
     pub review: Option<SharedString>,
+    /// The view of Repository.
+    pub repo_tab: RepoTab,
+    /// The service of the project that its board and conversations are narrowed to: its path
+    /// (`projects[].services[].path`, what an issue and a session hold). It goes when another
+    /// project is chosen. Set by [`AppState::set_service`].
+    pub service: Option<String>,
+    /// The page of Settings last shown.
+    pub settings: SettingsPage,
+}
+
+impl Default for Place {
+    /// The board of all projects. `page` is the Dashboard's first page, not the first section.
+    fn default() -> Self {
+        Self {
+            section: Section::Projects,
+            page: Section::Overview,
+            project: None,
+            part: ProjectPart::default(),
+            issue: None,
+            conversations: ConvKind::default(),
+            chat: None,
+            session: None,
+            live: None,
+            live_filter: LiveFilter::default(),
+            review: None,
+            repo_tab: RepoTab::default(),
+            service: None,
+            settings: SettingsPage::default(),
+        }
+    }
 }
 
 impl Place {
-    /// The page has a list column, shown or not. A view of a project that takes the whole width has none.
+    /// Settings on the page that is asked for, else on the page shown there last (the first one
+    /// at the start).
+    pub fn show_settings(&mut self, page: Option<SettingsPage>) {
+        self.section = Section::Settings;
+        self.settings = page.unwrap_or(self.settings);
+    }
+
+    /// The page of Settings, while Settings is the place.
+    pub fn settings_page(&self) -> Option<SettingsPage> {
+        (self.section == Section::Settings).then_some(self.settings)
+    }
+
+    /// A part of the project, under the Projects icon.
+    pub fn show_part(&mut self, part: ProjectPart) {
+        self.section = Section::Projects;
+        self.part = part;
+    }
+
+    /// A part of the project as its row in the sidebar opens it: the board is the board itself,
+    /// not the issue that was open on it.
+    pub fn show_part_from_sidebar(&mut self, part: ProjectPart) {
+        self.show_part(part);
+        if part == ProjectPart::Board {
+            self.issue = None;
+        }
+    }
+
+    /// The conversations of a kind.
+    pub fn show_conversations(&mut self, kind: ConvKind) {
+        self.show_part(ProjectPart::Conversations);
+        self.conversations = kind;
+    }
+
+    /// A view of the repository.
+    pub fn show_repo(&mut self, tab: RepoTab) {
+        self.section = Section::Repository;
+        self.repo_tab = tab;
+    }
+
+    /// Another project, or all of them. What was open belonged to the one that is left.
+    pub fn choose_project(&mut self, project: Option<SharedString>) {
+        if self.project == project {
+            return;
+        }
+        self.project = project;
+        self.issue = None;
+        self.chat = None;
+        self.session = None;
+        self.live = None;
+        self.review = None;
+        self.service = None;
+    }
+
+    /// Makes room for something of `project` (`None`: nobody says whose it is) that is opened
+    /// next. All projects hold everything; a chosen project that is another one gives way to it.
+    pub fn hold(&mut self, project: Option<&str>) {
+        if self.project.is_some() && self.project.as_deref() != project {
+            self.choose_project(project.map(|id| SharedString::from(id.to_string())));
+        }
+    }
+
+    /// The board, or an issue of it, is the place.
+    pub fn is_board(&self) -> bool {
+        self.section == Section::Projects && self.part == ProjectPart::Board
+    }
+
+    /// The issue whose page is the place.
+    pub fn open_issue(&self) -> Option<&SharedString> {
+        self.issue.as_ref().filter(|_| self.is_board())
+    }
+
+    /// The reviews are the place.
+    pub fn is_reviews(&self) -> bool {
+        self.section == Section::Projects && self.part == ProjectPart::Reviews
+    }
+
+    /// The kind of conversations that is listed, while conversations are the place.
+    pub fn conversation(&self) -> Option<ConvKind> {
+        (self.section == Section::Projects && self.part == ProjectPart::Conversations).then_some(self.conversations)
+    }
+
+    /// The chats are the place: the list of them, one of them, or the page that starts one.
+    pub fn is_chats(&self) -> bool {
+        self.conversation() == Some(ConvKind::Chats)
+    }
+
+    /// The sessions are the place.
+    pub fn is_sessions(&self) -> bool {
+        self.conversation() == Some(ConvKind::Sessions)
+    }
+
+    /// What is live is the place.
+    pub fn is_live(&self) -> bool {
+        self.conversation() == Some(ConvKind::Live)
+    }
+
+    /// The view of the repository, while Repository is the place.
+    pub fn repo(&self) -> Option<RepoTab> {
+        (self.section == Section::Repository).then_some(self.repo_tab)
+    }
+
+    /// The name of the place, for "Back to …": the part of the project, the view of the
+    /// repository, the page of the Dashboard; in Settings the page too, since one of its pages
+    /// has the name of a part.
+    pub fn label(&self) -> String {
+        match self.section {
+            Section::Settings => format!("{} > {}", self.section.label(), self.settings.label()),
+            Section::Repository => self.repo_tab.label().to_string(),
+            Section::Projects => match self.conversation() {
+                Some(kind) => kind.label().to_string(),
+                None => self.part.label().to_string(),
+            },
+            page => page.label().to_string(),
+        }
+    }
+
+    /// Names what the content shows, for its fade ([`theme::enter`]): another name for another
+    /// kind of page or another project, the same one while only what is read changes. Made of
+    /// the place alone, never of what a poll brings.
+    pub fn enter_key(&self) -> String {
+        let project = self.project.as_deref().unwrap_or("all");
+        let open = |is: bool| if is { "open" } else { "list" };
+        match self.section {
+            Section::Settings => format!("enter-settings-{:?}", self.settings),
+            Section::Repository => format!("enter-repository-{}-{project}", self.repo_tab.key()),
+            Section::Projects => {
+                let (part, open) = match self.conversation() {
+                    Some(ConvKind::Chats) => ("chats", open(self.chat.is_some())),
+                    Some(ConvKind::Sessions) => ("sessions", open(self.session.is_some())),
+                    Some(ConvKind::Live) => ("live", "open"),
+                    None if self.part == ProjectPart::Reviews => ("reviews", open(self.review.is_some())),
+                    None => ("board", open(self.issue.is_some())),
+                };
+                format!("enter-{part}-{open}-{project}")
+            }
+            page => format!("enter-{}", page.key()),
+        }
+    }
+
+    /// The page has a list column, shown or not: the conversations of a kind, or the reviews. The
+    /// board, an open issue, the repository, the Dashboard and Settings have none.
     fn has_list(&self) -> bool {
-        match self.section.rail() {
-            Rail::Projects => self.project.is_none() || self.session.is_some() || !self.project_tab.is_wide(),
-            rail => matches!(rail, Rail::Chat | Rail::Live | Rail::Reviews),
+        self.is_reviews() || self.conversation().is_some()
+    }
+
+    /// The list column has the control that picks the kind of conversation over it.
+    pub fn has_kinds(&self) -> bool {
+        self.conversation().is_some()
+    }
+
+    /// Something of the list is open beside it: a chat, a session, a live session, a review. The
+    /// pages that start a chat or a review, and "pick one", are not; nor is the live session that
+    /// is shown before one was picked, or the list would leave as soon as it came.
+    fn has_open(&self) -> bool {
+        match self.conversation() {
+            Some(ConvKind::Chats) => self.chat.is_some(),
+            Some(ConvKind::Sessions) => self.session.is_some(),
+            Some(ConvKind::Live) => self.live.is_some(),
+            None => self.is_reviews() && self.review.is_some(),
+        }
+    }
+
+    /// The place the saved preferences name: where the app opens. A file of 0.5.5 names sections
+    /// that are parts of Projects now ("board", "chat", "live", "reviews"), and kept a project
+    /// for its board apart from the one of its sessions. Settings is never saved, and a file that
+    /// names it, or a key this version does not know, opens the first place.
+    pub fn saved(prefs: &Prefs) -> Self {
+        let key = |text: &Option<String>| text.clone().filter(|id| !id.is_empty()).map(SharedString::from);
+        let part = prefs.part.as_deref().and_then(ProjectPart::from_key);
+        let mut place = Self {
+            project: key(&prefs.project),
+            part: part.unwrap_or_default(),
+            repo_tab: prefs
+                .project_tab
+                .as_deref()
+                .and_then(RepoTab::from_key)
+                .unwrap_or_default(),
+            // Until Chats was opened once, Conversations begins with the sessions: the first
+            // question about chats starts Codex.
+            conversations: match prefs.conversations.as_deref().and_then(ConvKind::from_key) {
+                Some(kind) => kind,
+                None if prefs.chats => ConvKind::Chats,
+                None => ConvKind::Sessions,
+            },
+            ..Self::default()
+        };
+        match prefs.section.as_deref() {
+            // 0.5.5: each of these had every project in its list at the start.
+            Some("board") => {
+                place.show_part(ProjectPart::Board);
+                place.project = key(&prefs.board);
+            }
+            Some("chat") => {
+                place.show_conversations(ConvKind::Chats);
+                place.project = None;
+            }
+            Some("live") => {
+                place.show_conversations(ConvKind::Live);
+                place.project = None;
+            }
+            Some("reviews") => {
+                place.show_part(ProjectPart::Reviews);
+                place.project = None;
+            }
+            // 0.5.5: a project with its views, or the sessions of every project.
+            Some("projects") if part.is_none() => match place.project {
+                Some(_) => place.section = Section::Repository,
+                None => place.show_conversations(ConvKind::Sessions),
+            },
+            Some(key) => match Section::from_key(key) {
+                Some(Section::Settings) | None => {}
+                Some(section) => {
+                    place.section = section;
+                    if section.rail() == Rail::Dashboard {
+                        place.page = section;
+                    }
+                }
+            },
+            None => {}
+        }
+        place
+    }
+
+    /// Writes the place into the preferences. An older app finds the project under both of its
+    /// names.
+    fn keep(&self, prefs: &mut Prefs) {
+        // Settings is not where the work is: the app opens where the user was before it.
+        if self.section != Section::Settings {
+            prefs.section = Some(self.section.key().to_string());
+        }
+        prefs.part = Some(self.part.key().to_string());
+        prefs.conversations = Some(self.conversations.key().to_string());
+        prefs.project = self.project.as_ref().map(|p| p.to_string());
+        prefs.board = prefs.project.clone();
+        prefs.project_tab = Some(self.repo_tab.key().to_string());
+        prefs.chats |= self.is_chats();
+    }
+}
+
+/// Whether the list column of a page is shown, and what ⌘\ does to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ListColumn {
+    /// The page has one.
+    has: bool,
+    /// The user hid it (saved).
+    hidden: bool,
+    /// The window is narrow and something is open beside the list: the list gives way.
+    gives_way: bool,
+    /// The user asked for it all the same (until the app quits).
+    kept: bool,
+}
+
+impl ListColumn {
+    fn shown(self) -> bool {
+        self.has && !self.hidden && (!self.gives_way || self.kept)
+    }
+
+    /// After ⌘\: (hidden, kept). On a page with a list one press always changes what is seen;
+    /// on a page without one it changes nothing, so that no list is hidden unseen.
+    fn toggled(self) -> (bool, bool) {
+        if !self.has {
+            return (self.hidden, self.kept);
+        }
+        match (self.gives_way, self.shown()) {
+            (false, _) => (!self.hidden, self.kept),
+            (true, true) => (false, false),
+            (true, false) => (false, true),
         }
     }
 }
@@ -330,50 +698,58 @@ impl LiveFilter {
     }
 }
 
-/// The views of a project.
+/// The views of a project's repository: the rows of the sidebar under the Repository icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ProjectTab {
+pub enum RepoTab {
     #[default]
     Worktrees,
     Branches,
-    Review,
+    /// What changed in a worktree, file by file. Called "Review" before the Reviewer had
+    /// reviews of its own; the saved key stays `review`.
+    Changes,
     /// The databases its files describe.
     Tables,
     /// Its recorded profiles.
     Flame,
 }
 
-impl ProjectTab {
-    /// Every tab, in order.
-    pub const ALL: [ProjectTab; 5] = [Self::Worktrees, Self::Branches, Self::Review, Self::Tables, Self::Flame];
+impl RepoTab {
+    /// Every view, in order.
+    pub const ALL: [RepoTab; 5] = [
+        Self::Worktrees,
+        Self::Branches,
+        Self::Changes,
+        Self::Tables,
+        Self::Flame,
+    ];
 
-    /// It takes the whole width: the list of sessions is not shown beside it.
+    /// Its scroll bar stands in the page's margin, so the view keeps the margin itself.
     pub fn is_wide(self) -> bool {
         matches!(self, Self::Tables | Self::Flame)
     }
 
-    /// Stable key for prefs.
+    /// Stable key for prefs: the keys `project_tab` had in 0.5.5.
     pub fn key(self) -> &'static str {
         match self {
             Self::Worktrees => "worktrees",
             Self::Branches => "branches",
-            Self::Review => "review",
+            Self::Changes => "review",
             Self::Tables => "tables",
             Self::Flame => "flame",
         }
     }
 
-    /// Parses [`ProjectTab::key`].
+    /// Parses [`RepoTab::key`].
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|t| t.key() == key)
     }
 
-    /// Name of the tab.
+    /// Name of the row.
     pub fn label(self) -> &'static str {
         match self {
             Self::Worktrees => "Worktrees",
             Self::Branches => "Branches",
-            Self::Review => "Review",
+            Self::Changes => "Changes",
             Self::Tables => "Tables",
             Self::Flame => "Flame graph",
         }
@@ -411,12 +787,21 @@ pub struct Prefs {
     pub daemon_url: Option<String>,
     /// Absolute path of the argus CLI, tried before `~/.local/bin/argus`.
     pub cli_path: Option<String>,
+    /// [`Section::key`] of the place. 0.5.5 also wrote `chat`, `live`, `board` and `reviews`
+    /// here, which are parts of Projects now ([`Place::saved`]).
     pub section: Option<String>,
+    /// [`ProjectPart::key`]: what of the project was shown last. 0.5.5 wrote none.
+    pub part: Option<String>,
+    /// [`ConvKind::key`]: the conversations listed last. 0.5.5 wrote none.
+    pub conversations: Option<String>,
+    /// The project of Projects and Repository; none = all projects.
     pub project: Option<String>,
+    /// [`RepoTab::key`], under the name it had when the views were tabs of the project.
     pub project_tab: Option<String>,
-    /// The project whose board was open last.
+    /// 0.5.5 kept the project of its board here. Written with the same project, for an older
+    /// app that reads the file.
     pub board: Option<String>,
-    /// Chat was opened before: the menu bar and the toolbar say when one waits. Until then nobody
+    /// Chats were opened before: the menu bar and the rail say when one waits. Until then nobody
     /// asks for chats, since the first question starts Codex.
     pub chats: bool,
     /// The list column is hidden (⌘\).
@@ -506,6 +891,19 @@ enum ProjectsFetch {
     Failed(ApiError),
 }
 
+/// What a review is to be started on: handed to the page that starts one by the row "Review" of
+/// an issue. The page takes it once and chooses the project and the pull request or worktree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewOf {
+    /// Another number for each wish, so that the page takes one once.
+    pub serial: u64,
+    pub project: SharedString,
+    /// The open pull request of the issue's branch.
+    pub pull_request: Option<i64>,
+    /// Else the issue's worktree: its path.
+    pub worktree: Option<String>,
+}
+
 /// App-wide state. One instance, created in `main` and shared with every view.
 pub struct AppState {
     client: Arc<Client>,
@@ -534,13 +932,16 @@ pub struct AppState {
     pub prefs: Prefs,
     prefs_path: Option<PathBuf>,
     pub main_window_visible: bool,
+    /// The main window is narrower than [`theme::LIST_GIVES_WAY`].
+    narrow: bool,
+    /// The list column is shown in a narrow window although something is open beside it.
+    list_kept: bool,
     /// How often the user, or a change, asked for everything anew.
     pub refreshes: u32,
-    /// The page of the Settings window, and whether that window is open.
-    pub settings_page: SettingsPage,
-    pub settings_open: bool,
     /// The worktree that Review was opened for and does not show yet: its project and its path.
     review_worktree: Option<(SharedString, String)>,
+    /// The work a review was asked for from an issue's page (see [`ReviewOf`]).
+    pub review_of: Option<ReviewOf>,
     pub message: Option<Message>,
     /// The daemon action in flight (Start/Stop/Restart buttons show a spinner).
     pub daemon_busy: Option<DaemonAction>,
@@ -582,24 +983,7 @@ impl AppState {
         };
         info!("daemon address {}", client.base());
 
-        let section = prefs.section.as_deref().and_then(Section::from_key).unwrap_or_default();
-        let project_tab = prefs
-            .project_tab
-            .as_deref()
-            .and_then(ProjectTab::from_key)
-            .unwrap_or_default();
-        let place = Place {
-            section,
-            page: if section.rail() == Rail::Overview {
-                section
-            } else {
-                Section::Overview
-            },
-            project: prefs.project.clone().map(SharedString::from),
-            project_tab,
-            board: prefs.board.clone().map(SharedString::from),
-            ..Place::default()
-        };
+        let place = Place::saved(&prefs);
 
         let (status_kick, status_rx) = mpsc::unbounded();
         let (projects_kick, projects_rx) = mpsc::unbounded();
@@ -621,10 +1005,11 @@ impl AppState {
             prefs,
             prefs_path,
             main_window_visible: false,
+            narrow: false,
+            list_kept: false,
             refreshes: 0,
-            settings_page: SettingsPage::default(),
-            settings_open: false,
             review_worktree: None,
+            review_of: None,
             message: None,
             daemon_busy: None,
             update: None,
@@ -699,11 +1084,17 @@ impl AppState {
         self.projects.as_ref()?.projects.iter().find(|p| p.id == id)
     }
 
-    /// The project whose board is open; none shows the board of all. One that was open the last
-    /// time and is gone since counts as none.
-    pub fn board_project(&self) -> Option<&SharedString> {
-        let open = self.place.board.as_ref()?;
+    /// The project whose board, conversations, reviews and repository are shown; none shows
+    /// those of all. One that was chosen the last time and is gone since counts as none.
+    pub fn chosen_project(&self) -> Option<&SharedString> {
+        let open = self.place.project.as_ref()?;
         (self.projects.is_none() || self.project(open).is_some()).then_some(open)
+    }
+
+    /// [`AppState::chosen_project`], under the name it had while the board had a project of its
+    /// own.
+    pub fn board_project(&self) -> Option<&SharedString> {
+        self.chosen_project()
     }
 
     /// The selected project, if it is still listed.
@@ -816,20 +1207,9 @@ impl AppState {
 
     /// Moves to another place and remembers the one left behind for [`AppState::go_back`].
     pub fn go(&mut self, change: impl FnOnce(&mut Place), cx: &mut Context<Self>) {
-        let mut next = self.place.clone();
-        change(&mut next);
-        if next.section.rail() == Rail::Overview {
-            next.page = next.section;
+        if step(&mut self.place, &mut self.back, &mut self.forward, change) {
+            self.arrived(cx);
         }
-        if next == self.place {
-            return;
-        }
-        self.back.push(std::mem::replace(&mut self.place, next));
-        if self.back.len() > HISTORY {
-            self.back.remove(0);
-        }
-        self.forward.clear();
-        self.arrived(cx);
     }
 
     /// Where [`AppState::go_back`] leads.
@@ -860,47 +1240,67 @@ impl AppState {
 
     /// Saves where the user is and lets the views follow.
     fn arrived(&mut self, cx: &mut Context<Self>) {
-        let place = &self.place;
-        self.prefs.section = Some(place.section.key().to_string());
-        self.prefs.project = place.project.as_ref().map(|p| p.to_string());
-        self.prefs.project_tab = Some(place.project_tab.key().to_string());
-        self.prefs.board = place.board.as_ref().map(|p| p.to_string());
-        self.prefs.chats |= place.section == Section::Chat;
+        self.place.keep(&mut self.prefs);
         self.save_prefs(cx);
         cx.notify();
     }
 
-    /// Shows a section.
+    /// Shows a section: a page of the Dashboard, or what was open last under another icon.
     pub fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.go(|place| place.section = section, cx);
     }
 
-    /// A click on an icon of the toolbar: what was open under it last.
+    /// A click on an icon of the rail: what was open under it last.
     pub fn select_rail(&mut self, rail: Rail, cx: &mut Context<Self>) {
         self.go(
             |place| {
                 place.section = match rail {
-                    Rail::Overview => place.page,
-                    Rail::Chat => Section::Chat,
                     Rail::Projects => Section::Projects,
-                    Rail::Live => Section::Live,
-                    Rail::Board => Section::Board,
-                    Rail::Reviews => Section::Reviews,
+                    Rail::Repository => Section::Repository,
+                    Rail::Dashboard => place.page,
+                    Rail::Settings => Section::Settings,
                 }
             },
             cx,
         );
     }
 
-    /// Opens a chat. The list goes on with every project unless the chat is of the one it shows.
+    /// Shows a part of the chosen project: its board, its conversations, its reviews.
+    pub fn select_part(&mut self, part: ProjectPart, cx: &mut Context<Self>) {
+        self.go(|place| place.show_part(part), cx);
+    }
+
+    /// Lists the conversations of a kind, with what was open among them last.
+    pub fn select_conversations(&mut self, kind: ConvKind, cx: &mut Context<Self>) {
+        self.go(|place| place.show_conversations(kind), cx);
+    }
+
+    /// Chooses the project of Projects and Repository (`None`: all projects) and stays on the
+    /// page.
+    pub fn choose_project(&mut self, project: Option<SharedString>, cx: &mut Context<Self>) {
+        if let Some(id) = &project {
+            self.mark_seen_quiet(id);
+        }
+        self.go(|place| place.choose_project(project), cx);
+        let _ = self.projects_kick.unbounded_send(());
+    }
+
+    /// Narrows the board and the conversations of the chosen project to one of its services, by
+    /// its path; `None` shows everything again. A step of the history like any other, and gone
+    /// with the project ([`Place::choose_project`]).
+    pub fn set_service(&mut self, service: Option<String>, cx: &mut Context<Self>) {
+        let service = service.filter(|path| !path.is_empty());
+        self.go(|place| place.service = service, cx);
+    }
+
+    /// Opens a chat among the conversations. A chosen project stays when the chat is its own;
+    /// else the chat's project takes its place, or all projects when nobody says whose it is.
     pub fn open_chat(&mut self, id: impl Into<SharedString>, project: Option<&str>, cx: &mut Context<Self>) {
         let id = id.into();
         self.go(
             |place| {
-                place.section = Section::Chat;
-                if place.chat_project.as_deref() != project {
-                    place.chat_project = None;
-                }
+                place.show_conversations(ConvKind::Chats);
+                place.hold(project);
                 place.chat = Some(id);
             },
             cx,
@@ -911,41 +1311,93 @@ impl AppState {
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
         self.go(
             |place| {
-                place.section = Section::Chat;
+                place.show_conversations(ConvKind::Chats);
                 place.chat = None;
             },
             cx,
         );
     }
 
-    /// Opens the Settings window on a page, or brings it to the front.
+    /// Shows Settings in the main window, on a page or on the one shown there last. The one way
+    /// in for everything outside the rail: it also opens the main window, or brings it to the
+    /// front, since the menu-bar panel and the app's menu ask while no window is open.
     pub fn select_settings(&mut self, page: impl Into<Option<SettingsPage>>, cx: &mut Context<Self>) {
-        let shown = self.settings_open.then_some(self.settings_page);
-        self.show_settings_page(SettingsPage::to_open(page.into(), shown), cx);
-        cx.defer(crate::app::open_settings_window);
+        let page = page.into();
+        self.go(|place| place.show_settings(page), cx);
+        // Deferred there: a key or a menu command runs while its window is being updated.
+        crate::app::open_main_window(cx);
     }
 
-    /// Changes the page of the Settings window.
-    pub fn show_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
-        if self.settings_page != page {
-            self.settings_page = page;
-            self.ask_projects();
-            cx.notify();
-        }
+    /// The page of Settings that is on the screen: Settings is the place and the main window is
+    /// seen. Everything that asks the engine or the command-line tool for a page of Settings asks
+    /// this.
+    pub fn settings_shown(&self) -> Option<SettingsPage> {
+        self.place.settings_page().filter(|_| self.main_window_visible)
     }
 
-    /// Called by `app` when the Settings window opens or closes.
-    pub fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if self.settings_open != open {
-            self.settings_open = open;
-            self.ask_projects();
-            cx.notify();
-        }
-    }
-
-    /// The main window is there, or the page of Settings whose rules name projects.
+    /// The main window is there: all that shows projects is in it, Settings too.
     fn shows_projects(&self) -> bool {
-        self.main_window_visible || (self.settings_open && self.settings_page == SettingsPage::Providers)
+        self.main_window_visible
+    }
+
+    // What is on the screen. Everything that asks the engine for a page asks one of these, and
+    // none compares sections itself: a question that is never true gives an empty page without
+    // any error.
+
+    /// The board or an issue of it is on the screen.
+    pub fn shows_board(&self) -> bool {
+        self.main_window_visible && self.place.is_board()
+    }
+
+    /// The issue whose page is on the screen.
+    pub fn shows_issue(&self) -> Option<&SharedString> {
+        self.place.open_issue().filter(|_| self.main_window_visible)
+    }
+
+    /// Settings > Board is on the screen: the columns of the chosen project's board are set there.
+    pub fn shows_board_settings(&self) -> bool {
+        self.settings_shown() == Some(SettingsPage::Board)
+    }
+
+    /// The reviews are on the screen: their list, one of them, or the page that starts one.
+    pub fn shows_reviews(&self) -> bool {
+        self.main_window_visible && self.place.is_reviews()
+    }
+
+    /// The chats are on the screen: their list, one of them, or the page that starts one.
+    pub fn shows_chat(&self) -> bool {
+        self.main_window_visible && self.place.is_chats()
+    }
+
+    /// The sessions of a project, or of all, are on the screen.
+    pub fn shows_sessions(&self) -> bool {
+        self.main_window_visible && self.place.is_sessions()
+    }
+
+    /// The live sessions are on the screen.
+    pub fn shows_live(&self) -> bool {
+        self.main_window_visible && self.place.is_live()
+    }
+
+    /// The Dashboard's first page is on the screen.
+    pub fn shows_dashboard(&self) -> bool {
+        self.main_window_visible && self.place.section == Section::Overview
+    }
+
+    /// A view of the repository is on the screen.
+    pub fn shows_repository(&self) -> bool {
+        self.main_window_visible && self.place.repo().is_some()
+    }
+
+    /// This view of the repository is on the screen.
+    pub fn shows_repo_tab(&self, tab: RepoTab) -> bool {
+        self.main_window_visible && self.place.repo() == Some(tab)
+    }
+
+    /// The sidebar of Projects is on the screen: its rows count the open issues and the reviews
+    /// of the chosen project, also while another part of it is shown.
+    pub fn shows_project_rows(&self) -> bool {
+        self.main_window_visible && self.place.section == Section::Projects && !self.prefs.sidebar_hidden
     }
 
     /// Wakes the projects poll when something shows them.
@@ -955,14 +1407,31 @@ impl AppState {
         }
     }
 
-    /// Opens a project (switches to the Projects section) and marks it seen.
+    /// Opens a project: its board, and marks it seen. For everything that names a project from
+    /// outside the sidebar (the menu-bar panel, a badge, the search, the Dashboard).
     pub fn select_project(&mut self, id: impl Into<SharedString>, cx: &mut Context<Self>) {
         let id = id.into();
         self.mark_seen_quiet(&id);
         self.go(
             |place| {
-                place.section = Section::Projects;
-                place.project = Some(id);
+                place.choose_project(Some(id));
+                place.show_part(ProjectPart::Board);
+                place.issue = None;
+            },
+            cx,
+        );
+        let _ = self.projects_kick.unbounded_send(());
+    }
+
+    /// Opens the sessions of a project and marks it seen: for the rows that say what its
+    /// sessions do (the menu-bar panel, the projects of the Dashboard).
+    pub fn select_project_sessions(&mut self, id: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let id = id.into();
+        self.mark_seen_quiet(&id);
+        self.go(
+            |place| {
+                place.choose_project(Some(id));
+                place.show_conversations(ConvKind::Sessions);
                 place.session = None;
             },
             cx,
@@ -970,28 +1439,30 @@ impl AppState {
         let _ = self.projects_kick.unbounded_send(());
     }
 
-    /// Opens a session of a project as a transcript.
-    pub fn select_session(&mut self, project: SharedString, session: SharedString, cx: &mut Context<Self>) {
-        self.go(
-            |place| {
-                place.section = Section::Projects;
-                place.project = Some(project);
-                place.session = Some(session);
-            },
-            cx,
-        );
-    }
-
-    /// Shows the changes in a worktree of a project. Without one, Review finds the first that has any.
-    pub fn show_review(&mut self, project: impl Into<SharedString>, worktree: Option<String>, cx: &mut Context<Self>) {
+    /// Opens the page that starts a review, on the project of an issue and with its work chosen:
+    /// the pull request when one is open, else the worktree. Nothing is started; the user reads
+    /// what is chosen and clicks Start there.
+    pub fn start_review_of(
+        &mut self,
+        project: impl Into<SharedString>,
+        pull_request: Option<i64>,
+        worktree: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let project = project.into();
-        self.review_worktree = worktree.map(|path| (project.clone(), path));
+        let serial = self.review_of.as_ref().map_or(1, |wish| wish.serial + 1);
+        self.review_of = Some(ReviewOf {
+            serial,
+            project: project.clone(),
+            pull_request,
+            worktree,
+        });
         self.go(
             |place| {
-                place.section = Section::Projects;
-                place.project = Some(project);
-                place.session = None;
-                place.project_tab = ProjectTab::Review;
+                // Also from the board of all projects: the start page follows the chosen project.
+                place.choose_project(Some(project));
+                place.show_part(ProjectPart::Reviews);
+                place.review = None;
             },
             cx,
         );
@@ -999,33 +1470,43 @@ impl AppState {
         cx.notify();
     }
 
-    /// The worktree that Review was opened for, once, when `project` is the one that is open.
+    /// Shows what changed in a worktree of a project: Repository > Changes. Without a worktree,
+    /// Changes finds the first that has any.
+    pub fn show_changes(&mut self, project: impl Into<SharedString>, worktree: Option<String>, cx: &mut Context<Self>) {
+        let project = project.into();
+        self.review_worktree = worktree.map(|path| (project.clone(), path));
+        self.go(
+            |place| {
+                place.choose_project(Some(project));
+                place.show_repo(RepoTab::Changes);
+            },
+            cx,
+        );
+        // The place can be the same as before.
+        cx.notify();
+    }
+
+    /// The worktree that Changes was opened for, once, when `project` is the one that is open.
     pub fn take_review_worktree(&mut self, project: Option<&SharedString>) -> Option<String> {
         self.review_worktree
             .take_if(|(wanted, _)| Some(&*wanted) == project)
             .map(|(_, path)| path)
     }
 
-    /// Lists the sessions of every project.
-    pub fn select_all_sessions(&mut self, cx: &mut Context<Self>) {
+    /// Reads a session of the list of sessions, or none of them.
+    pub fn read_session(&mut self, session: Option<SharedString>, cx: &mut Context<Self>) {
         self.go(
             |place| {
-                place.section = Section::Projects;
-                place.project = None;
-                place.session = None;
+                place.show_conversations(ConvKind::Sessions);
+                place.session = session;
             },
             cx,
         );
     }
 
-    /// Reads a session of the list that is shown.
-    pub fn read_session(&mut self, session: Option<SharedString>, cx: &mut Context<Self>) {
-        self.go(|place| place.session = session, cx);
-    }
-
-    /// Switches the tab of the project view.
-    pub fn set_project_tab(&mut self, tab: ProjectTab, cx: &mut Context<Self>) {
-        self.go(|place| place.project_tab = tab, cx);
+    /// Shows a view of the chosen project's repository.
+    pub fn set_repo_tab(&mut self, tab: RepoTab, cx: &mut Context<Self>) {
+        self.go(|place| place.show_repo(tab), cx);
     }
 
     /// Remembers the main window's frame; saved once the window has rested for a moment.
@@ -1040,14 +1521,39 @@ impl AppState {
         }));
     }
 
-    /// The page has a list column, and it is shown.
+    /// The page has a list column, and it is shown: the user did not hide it, and the window has
+    /// room for it beside what is open.
     pub fn shows_list(&self) -> bool {
-        self.place.has_list() && !self.prefs.list_hidden
+        self.list_column().shown()
+    }
+
+    fn list_column(&self) -> ListColumn {
+        ListColumn {
+            has: self.place.has_list(),
+            hidden: self.prefs.list_hidden,
+            gives_way: self.narrow && self.place.has_open(),
+            kept: self.list_kept,
+        }
+    }
+
+    /// Called by the shell with the width of the main window, when it opens and when it changes.
+    pub fn set_window_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let narrow = width < theme::LIST_GIVES_WAY;
+        if self.narrow != narrow {
+            self.narrow = narrow;
+            cx.notify();
+        }
+    }
+
+    /// The main window is narrower than [`theme::LIST_GIVES_WAY`]: a list has no room beside
+    /// what is read. Live then shows a session only once the user picked one.
+    pub fn is_narrow(&self) -> bool {
+        self.narrow
     }
 
     /// A column stands left of the page: its list, or the details of the open issue.
     pub fn has_first_column(&self) -> bool {
-        self.shows_list() || (self.place.section == Section::Board && self.place.issue.is_some())
+        self.shows_list() || (self.place.is_board() && self.place.issue.is_some())
     }
 
     /// Shows or hides the sidebar.
@@ -1057,7 +1563,9 @@ impl AppState {
 
     /// Shows or hides the list column.
     pub fn toggle_list(&mut self, cx: &mut Context<Self>) {
-        self.update_prefs(|prefs| prefs.list_hidden = !prefs.list_hidden, cx);
+        let (hidden, kept) = self.list_column().toggled();
+        self.list_kept = kept;
+        self.update_prefs(|prefs| prefs.list_hidden = hidden, cx);
     }
 
     /// Marks a project's current activity as seen; false when it already was.
@@ -1472,58 +1980,556 @@ fn sort_projects(list: &mut [&Project]) {
     });
 }
 
+/// One move: `change` applied to the place, the place left behind kept for going back. False
+/// when nothing changed, which is no step.
+fn step(place: &mut Place, back: &mut Vec<Place>, forward: &mut Vec<Place>, change: impl FnOnce(&mut Place)) -> bool {
+    let mut next = place.clone();
+    change(&mut next);
+    if next.section.rail() == Rail::Dashboard {
+        next.page = next.section;
+    }
+    if next == *place {
+        return false;
+    }
+    back.push(std::mem::replace(place, next));
+    if back.len() > HISTORY {
+        back.remove(0);
+    }
+    forward.clear();
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn at(change: impl FnOnce(&mut Place)) -> Place {
+        let mut place = Place::default();
+        change(&mut place);
+        place
+    }
+
     #[test]
-    fn a_tab_of_a_project_is_kept_by_its_key_and_two_take_the_whole_width() {
-        for tab in ProjectTab::ALL {
-            assert_eq!(ProjectTab::from_key(tab.key()), Some(tab));
+    fn a_view_of_the_repository_is_kept_by_the_key_it_had_as_a_tab() {
+        for tab in RepoTab::ALL {
+            assert_eq!(RepoTab::from_key(tab.key()), Some(tab));
         }
-        let wide: Vec<&str> = ProjectTab::ALL
+        // The keys 0.5.5 wrote as `project_tab`; "Review" is called Changes now.
+        let keys: Vec<&str> = RepoTab::ALL.into_iter().map(RepoTab::key).collect();
+        assert_eq!(keys, ["worktrees", "branches", "review", "tables", "flame"]);
+        assert_eq!(RepoTab::Changes.label(), "Changes");
+        let wide: Vec<&str> = RepoTab::ALL
             .into_iter()
             .filter(|t| t.is_wide())
-            .map(ProjectTab::label)
+            .map(RepoTab::label)
             .collect();
         assert_eq!(wide, ["Tables", "Flame graph"]);
-        let place = |project: Option<&str>, session: Option<&str>, project_tab| Place {
-            section: Section::Projects,
-            project: project.map(|p| p.to_string().into()),
-            session: session.map(|s| s.to_string().into()),
-            project_tab,
-            ..Place::default()
+    }
+
+    #[test]
+    fn only_conversations_and_reviews_have_a_list_column() {
+        assert!(!Place::default().has_list(), "the board");
+        assert!(!at(|p| p.issue = Some("i".into())).has_list(), "an open issue");
+        for kind in ConvKind::ALL {
+            let place = at(|p| p.show_conversations(kind));
+            assert!(place.has_list() && place.has_kinds(), "{kind:?}");
+            assert_eq!(place.conversation(), Some(kind));
+        }
+        let reviews = at(|p| p.show_part(ProjectPart::Reviews));
+        assert!(reviews.has_list() && !reviews.has_kinds());
+        // The repository never has one, whatever was read among the conversations before.
+        for tab in RepoTab::ALL {
+            let place = at(|p| {
+                p.show_conversations(ConvKind::Sessions);
+                p.session = Some("s".into());
+                p.show_repo(tab);
+            });
+            assert!(!place.has_list() && !place.has_open(), "{tab:?}");
+            assert_eq!(place.repo(), Some(tab));
+            assert_eq!(place.conversation(), None);
+        }
+        for page in Section::GROUPS.iter().flat_map(|(_, pages)| pages.iter().copied()) {
+            assert!(!at(|p| p.section = page).has_list(), "{page:?}");
+        }
+        assert!(!at(|p| p.show_settings(None)).has_list());
+    }
+
+    #[test]
+    fn the_rail_has_three_places_and_settings() {
+        assert_eq!(Rail::TOP, [Rail::Projects, Rail::Repository, Rail::Dashboard]);
+        assert_eq!(Rail::ALL.len(), Rail::TOP.len() + 1);
+        assert_eq!(Rail::ALL.last(), Some(&Rail::Settings));
+        let keys: Vec<&str> = Rail::ALL.into_iter().map(Rail::shortcut).collect();
+        assert_eq!(keys, ["⌘1", "⌘2", "⌘3", "⌘,"]);
+        assert_eq!(Section::Projects.rail(), Rail::Projects);
+        assert_eq!(Section::Repository.rail(), Rail::Repository);
+        assert_eq!(Section::Settings.rail(), Rail::Settings);
+        // The sidebar of the Dashboard lists each of its eight pages once.
+        let pages: Vec<Section> = Section::GROUPS
+            .iter()
+            .flat_map(|(_, pages)| pages.iter().copied())
+            .collect();
+        assert_eq!(pages.len(), 8);
+        assert!(pages.iter().all(|page| page.rail() == Rail::Dashboard));
+        let rest = Section::ALL.into_iter().filter(|s| !pages.contains(s));
+        assert!(rest.clone().all(|s| s.rail() != Rail::Dashboard));
+        assert_eq!(rest.count(), 3);
+        assert_eq!(Section::GROUPS[0], ("", [Section::Overview].as_slice()));
+    }
+
+    #[test]
+    fn a_place_says_what_it_is() {
+        let place = Place::default();
+        assert!(place.is_board() && !place.is_reviews() && !place.is_chats());
+        assert_eq!(place.label(), "Board");
+        assert_eq!(place.page, Section::Overview, "the Dashboard's first page");
+        let chats = at(|p| p.show_conversations(ConvKind::Chats));
+        assert!(chats.is_chats() && !chats.is_sessions() && !chats.is_live() && !chats.is_board());
+        assert_eq!(chats.label(), "Chats");
+        let live = at(|p| p.show_conversations(ConvKind::Live));
+        assert!(live.is_live() && !live.is_chats());
+        assert_eq!(at(|p| p.show_conversations(ConvKind::Sessions)).label(), "Sessions");
+        assert_eq!(at(|p| p.show_part(ProjectPart::Reviews)).label(), "Reviews");
+        // The kind is remembered under another icon, and is not the place there.
+        let repo = at(|p| {
+            p.show_conversations(ConvKind::Chats);
+            p.show_repo(RepoTab::Changes);
+        });
+        assert!(!repo.is_chats() && !repo.is_board());
+        assert_eq!(
+            (repo.conversations, repo.part),
+            (ConvKind::Chats, ProjectPart::Conversations)
+        );
+        assert_eq!(repo.label(), "Changes");
+        assert_eq!(at(|p| p.section = Section::Rules).label(), "Rules");
+        assert_eq!(at(|p| p.section = Section::Overview).label(), "Dashboard");
+    }
+
+    #[test]
+    fn one_project_for_everything() {
+        let mut place = at(|p| {
+            p.project = Some("a".into());
+            p.issue = Some("i".into());
+            p.chat = Some("c".into());
+            p.session = Some("s".into());
+            p.live = Some("l".into());
+            p.review = Some("r".into());
+        });
+        let before = place.clone();
+        // The same project again changes nothing.
+        place.choose_project(Some("a".into()));
+        assert_eq!(place, before);
+        // Something of the same project, or anything while all projects are shown, stays there.
+        place.hold(Some("a"));
+        assert_eq!(place, before);
+        let mut all = at(|p| p.issue = Some("i".into()));
+        all.hold(Some("b"));
+        all.hold(None);
+        assert_eq!((all.project.clone(), all.issue.clone()), (None, Some("i".into())));
+        // Another project: what was open belonged to the one that is left. The part stays.
+        place.show_part(ProjectPart::Reviews);
+        place.choose_project(Some("b".into()));
+        assert_eq!(place.project.as_deref(), Some("b"));
+        assert_eq!(
+            (&place.issue, &place.chat, &place.session, &place.live, &place.review),
+            (&None, &None, &None, &None, &None)
+        );
+        assert_eq!(place.part, ProjectPart::Reviews);
+        // Something of another project takes the chosen one's place; of nobody's, all projects.
+        place.hold(Some("c"));
+        assert_eq!(place.project.as_deref(), Some("c"));
+        place.hold(None);
+        assert_eq!(place.project, None);
+    }
+
+    #[test]
+    fn the_fade_is_named_by_the_page_and_not_by_what_is_read() {
+        let key = |change: &dyn Fn(&mut Place)| at(change).enter_key();
+        let chat = |id: &'static str| {
+            move |p: &mut Place| {
+                p.show_conversations(ConvKind::Chats);
+                p.chat = Some(id.into());
+            }
         };
-        assert!(place(Some("p"), None, ProjectTab::Review).has_list());
-        assert!(!place(Some("p"), None, ProjectTab::Tables).has_list());
-        // A session that is read, and the sessions of every project, need their list on any tab.
-        assert!(place(Some("p"), Some("s"), ProjectTab::Tables).has_list());
-        assert!(place(None, None, ProjectTab::Flame).has_list());
-        let overview = Place::default();
-        assert!(!overview.has_list());
-        let chat = Place {
-            section: Section::Chat,
-            ..Place::default()
-        };
-        assert!(chat.has_list());
+        assert_eq!(key(&chat("a")), key(&chat("b")), "another chat of the list");
+        assert_ne!(key(&chat("a")), key(&|p| p.show_conversations(ConvKind::Chats)));
+        assert_ne!(
+            key(&|_| {}),
+            key(&|p| p.issue = Some("i".into())),
+            "the board, an issue"
+        );
+        assert_ne!(key(&|_| {}), key(&|p| p.project = Some("a".into())), "another project");
+        let mut keys: Vec<String> = Vec::new();
+        for part in ProjectPart::ALL {
+            keys.push(key(&|p| p.show_part(part)));
+        }
+        for kind in ConvKind::ALL {
+            keys.push(key(&|p| p.show_conversations(kind)));
+        }
+        for tab in RepoTab::ALL {
+            keys.push(key(&|p| p.show_repo(tab)));
+        }
+        for page in SettingsPage::ALL {
+            keys.push(key(&|p| p.show_settings(Some(page))));
+        }
+        for page in Section::GROUPS.iter().flat_map(|(_, pages)| pages.iter().copied()) {
+            keys.push(key(&|p| p.section = page));
+        }
+        let all = keys.len();
+        keys.sort();
+        keys.dedup();
+        // Conversations as a part are the conversations of the first kind: one key twice.
+        assert_eq!(keys.len(), all - 1);
     }
 
     #[test]
     fn settings_open_on_the_first_page_unless_one_is_asked_for() {
         let first = SettingsPage::ALL[0];
         assert_eq!(first, SettingsPage::Providers);
-        assert_eq!(SettingsPage::to_open(None, None), first);
-        let updates = Some(SettingsPage::Updates);
-        assert_eq!(SettingsPage::to_open(updates, None), SettingsPage::Updates);
+        let mut place = Place::default();
+        assert_eq!(place.settings_page(), None, "the app does not start on Settings");
+        place.show_settings(None);
+        assert_eq!(place.settings_page(), Some(first));
+        place.show_settings(Some(SettingsPage::Updates));
+        assert_eq!(place.settings_page(), Some(SettingsPage::Updates));
+        assert_eq!(place.label(), "Settings > Updates", "back and forward name the page");
+        // The page is kept while the user is elsewhere.
+        place.show_part(ProjectPart::Board);
+        assert_eq!(place.settings_page(), None);
+        place.show_settings(None);
         assert_eq!(
-            SettingsPage::to_open(None, updates),
-            SettingsPage::Updates,
-            "an open window keeps its page"
+            place.settings_page(),
+            Some(SettingsPage::Updates),
+            "the page shown last"
         );
+        place.show_settings(Some(SettingsPage::Review));
+        assert_eq!(place.settings_page(), Some(SettingsPage::Review));
+        assert!(!place.has_list());
+        // The sidebar lists every page once, and Updates last.
+        let listed: Vec<SettingsPage> = SettingsPage::GROUPS
+            .iter()
+            .flat_map(|(_, pages)| pages.iter().copied())
+            .collect();
+        assert_eq!(listed.len(), SettingsPage::ALL.len());
+        assert!(SettingsPage::ALL.iter().all(|page| listed.contains(page)));
+        assert_eq!(listed.last(), Some(&SettingsPage::Updates));
+    }
+
+    #[test]
+    fn the_service_is_a_step_of_the_history_and_goes_with_the_project() {
+        let (mut place, mut back, mut forward) = (Place::default(), Vec::new(), Vec::new());
+        let mut go = |place: &mut Place, change: &dyn Fn(&mut Place)| step(place, &mut back, &mut forward, change);
+        assert!(go(&mut place, &|p| p.choose_project(Some("a".into()))));
+        assert!(go(&mut place, &|p| p.service = Some("apps/api".into())));
+        assert!(
+            !go(&mut place, &|p| p.service = Some("apps/api".into())),
+            "the same one is no step"
+        );
+        assert_eq!(place.service.as_deref(), Some("apps/api"));
+        // The page does not fade in again for it: the same page, narrowed.
+        let narrowed = place.enter_key();
+        assert!(go(&mut place, &|p| p.service = None));
+        assert_eq!(place.enter_key(), narrowed);
+        // A part of the same project keeps it; another project, or all of them, does not.
+        assert!(go(&mut place, &|p| p.service = Some("apps/web".into())));
+        assert!(go(&mut place, &|p| p.show_conversations(ConvKind::Sessions)));
+        assert_eq!(place.service.as_deref(), Some("apps/web"));
+        place.hold(Some("a"));
+        assert_eq!(place.service.as_deref(), Some("apps/web"));
+        assert!(go(&mut place, &|p| p.choose_project(Some("b".into()))));
+        assert_eq!(place.service, None);
+        assert!(go(&mut place, &|p| p.service = Some("svc".into())));
+        assert!(go(&mut place, &|p| p.choose_project(None)));
+        assert_eq!(place.service, None);
+        // Back brings the project with the service it was narrowed to.
+        drop(go);
+        let before = back.pop().unwrap();
         assert_eq!(
-            SettingsPage::to_open(Some(SettingsPage::Review), updates),
-            SettingsPage::Review
+            (before.project.as_deref(), before.service.as_deref()),
+            (Some("b"), Some("svc"))
         );
+    }
+
+    #[test]
+    fn the_open_issue_is_the_one_of_the_board() {
+        let mut place = at(|p| p.issue = Some("i".into()));
+        assert_eq!(place.open_issue().map(|id| id.as_ref()), Some("i"));
+        // It is kept while the user is elsewhere, and is not open there.
+        place.show_part(ProjectPart::Reviews);
+        assert_eq!(place.open_issue(), None);
+        place.show_settings(Some(SettingsPage::Board));
+        assert_eq!(place.open_issue(), None);
+        assert_eq!(place.label(), "Settings > Board");
+        place.show_part(ProjectPart::Board);
+        assert_eq!(place.open_issue().map(|id| id.as_ref()), Some("i"));
+        place.issue = None;
+        assert_eq!(place.open_issue(), None);
+    }
+
+    #[test]
+    fn settings_is_a_step_of_the_history_like_any_other_place() {
+        let (mut place, mut back, mut forward) = (Place::default(), Vec::new(), Vec::new());
+        let mut go = |place: &mut Place, back: &mut Vec<Place>, change: &dyn Fn(&mut Place)| {
+            step(place, back, &mut forward, change)
+        };
+        assert!(go(&mut place, &mut back, &|at| {
+            at.show_part(ProjectPart::Board);
+            at.issue = Some("i1".into());
+        }));
+        let board = place.clone();
+        assert!(go(&mut place, &mut back, &|at| at.show_settings(Some(SettingsPage::Codex))));
+        // The same place again is no step.
+        assert!(!go(&mut place, &mut back, &|at| at.show_settings(None)));
+        assert!(go(&mut place, &mut back, &|at| at.settings = SettingsPage::Proxy));
+        assert_eq!(back.len(), 3);
+        // Back leaves the page, then Settings, and finds the issue that was open.
+        place = back.pop().unwrap();
+        assert_eq!(place.settings_page(), Some(SettingsPage::Codex));
+        place = back.pop().unwrap();
+        assert_eq!(place, board);
+        // A page of the Dashboard is remembered for its icon; no other icon takes its place.
+        assert!(go(&mut place, &mut back, &|at| at.section = Section::Rules));
+        assert!(go(&mut place, &mut back, &|at| at.show_settings(None)));
+        assert!(go(&mut place, &mut back, &|at| at.show_repo(RepoTab::Tables)));
+        assert!(go(&mut place, &mut back, &|at| at.show_conversations(ConvKind::Live)));
+        assert_eq!(place.page, Section::Rules);
+        for n in 0..HISTORY + 5 {
+            go(&mut place, &mut back, &|at| at.issue = Some(n.to_string().into()));
+        }
+        assert_eq!(back.len(), HISTORY);
+    }
+
+    #[test]
+    fn the_list_gives_way_in_a_narrow_window_and_one_press_brings_it_back() {
+        let column = |hidden, gives_way, kept| ListColumn {
+            has: true,
+            hidden,
+            gives_way,
+            kept,
+        };
+        // A wide window: the user's choice alone.
+        assert!(column(false, false, false).shown());
+        assert!(!column(true, false, false).shown());
+        assert_eq!(column(false, false, false).toggled(), (true, false));
+        assert_eq!(column(true, false, false).toggled(), (false, false));
+        // A narrow one with something open: hidden by itself, and never saved as the user's choice.
+        let narrow = column(false, true, false);
+        assert!(!narrow.shown());
+        assert_eq!(narrow.toggled(), (false, true));
+        assert!(column(false, true, true).shown());
+        assert_eq!(column(false, true, true).toggled(), (false, false));
+        // Every press changes what is seen, also after the user had hidden it in a wide window.
+        for hidden in [false, true] {
+            for gives_way in [false, true] {
+                for kept in [false, true] {
+                    let before = column(hidden, gives_way, kept);
+                    let (hidden, kept) = before.toggled();
+                    assert_ne!(column(hidden, gives_way, kept).shown(), before.shown(), "{before:?}");
+                }
+            }
+        }
+        // A page without a list has none, whatever is pressed, and a press there changes
+        // nothing: the list of Conversations is not hidden from the board.
+        let none = ListColumn { has: false, ..narrow };
+        assert!(!none.shown());
+        for hidden in [false, true] {
+            for kept in [false, true] {
+                let none = ListColumn {
+                    has: false,
+                    ..column(hidden, false, kept)
+                };
+                assert_eq!(none.toggled(), (hidden, kept));
+            }
+        }
+        // The row "Board" of the sidebar leads to the board, also from an issue (one that is
+        // gone too); the other rows keep what is open.
+        let mut place = Place {
+            issue: Some("i1".into()),
+            review: Some("r1".into()),
+            ..Place::default()
+        };
+        place.show_part_from_sidebar(ProjectPart::Reviews);
+        assert_eq!((place.issue.is_some(), place.review.is_some()), (true, true));
+        place.show_part_from_sidebar(ProjectPart::Board);
+        assert!(place.is_board() && place.issue.is_none() && place.open_issue().is_none());
+        // What counts as open beside the list.
+        let conversations = |kind, change: &dyn Fn(&mut Place)| {
+            at(|p| {
+                p.show_conversations(kind);
+                change(p);
+            })
+        };
+        assert!(
+            !conversations(ConvKind::Chats, &|_| {}).has_open(),
+            "the page that starts a chat"
+        );
+        assert!(conversations(ConvKind::Chats, &|p| p.chat = Some("c".into())).has_open());
+        assert!(!conversations(ConvKind::Sessions, &|p| p.project = Some("p".into())).has_open());
+        assert!(conversations(ConvKind::Sessions, &|p| p.session = Some("s".into())).has_open());
+        // A chat that was read stays behind the sessions: it is not what is open there.
+        assert!(!conversations(ConvKind::Sessions, &|p| p.chat = Some("c".into())).has_open());
+        assert!(
+            !conversations(ConvKind::Live, &|_| {}).has_open(),
+            "the first one is shown unasked"
+        );
+        assert!(conversations(ConvKind::Live, &|p| p.live = Some("s".into())).has_open());
+        let reviews = |change: &dyn Fn(&mut Place)| {
+            at(|p| {
+                p.show_part(ProjectPart::Reviews);
+                change(p);
+            })
+        };
+        assert!(!reviews(&|_| {}).has_open(), "the page that starts a review");
+        assert!(reviews(&|p| p.review = Some("r".into())).has_open());
+        assert!(
+            !at(|p| p.issue = Some("i".into())).has_open(),
+            "an issue has no list beside it"
+        );
+    }
+
+    fn prefs(json: &str) -> Prefs {
+        coerce(&serde_json::from_str::<Value>(json).unwrap())
+    }
+
+    #[test]
+    fn a_file_of_0_5_5_opens_the_matching_place() {
+        let saved = |json: &str| Place::saved(&prefs(json));
+        // Its board, with the project the board had, which was not the project of its sessions.
+        let board = saved(r#"{"section":"board","project":"p1","board":"p2","project_tab":"flame"}"#);
+        assert!(board.is_board());
+        assert_eq!(board.project.as_deref(), Some("p2"));
+        assert_eq!(board.repo_tab, RepoTab::Flame, "the tab is kept for Repository");
+        let all = saved(r#"{"section":"board","project":"p1"}"#);
+        assert!(all.is_board());
+        assert_eq!(all.project, None, "the board of every project");
+        // Chat, Live and Code review listed every project at the start.
+        let chat = saved(r#"{"section":"chat","project":"p1","chats":true}"#);
+        assert!(chat.is_chats());
+        assert_eq!(chat.project, None);
+        let live = saved(r#"{"section":"live","project":"p1"}"#);
+        assert!(live.is_live());
+        assert_eq!(live.project, None);
+        let reviews = saved(r#"{"section":"reviews","board":"p2"}"#);
+        assert!(reviews.is_reviews());
+        assert_eq!(reviews.project, None);
+        // Projects with a project was that project and its tabs; without one, every session.
+        let project = saved(r#"{"section":"projects","project":"p1","project_tab":"review"}"#);
+        assert_eq!(project.repo(), Some(RepoTab::Changes));
+        assert_eq!(project.project.as_deref(), Some("p1"));
+        let sessions = saved(r#"{"section":"projects"}"#);
+        assert!(sessions.is_sessions());
+        assert_eq!(sessions.project, None);
+        // The pages of the Overview are the pages of the Dashboard.
+        let rules = saved(r#"{"section":"rules","project":"p1","board":"p2"}"#);
+        assert_eq!((rules.section, rules.page), (Section::Rules, Section::Rules));
+        assert_eq!(rules.project.as_deref(), Some("p1"));
+        assert!(saved(r#"{"section":"overview"}"#).section == Section::Overview);
+    }
+
+    #[test]
+    fn a_place_comes_back_as_it_was_saved() {
+        let mut places = vec![Place::default()];
+        for part in ProjectPart::ALL {
+            places.push(at(|p| p.show_part(part)));
+        }
+        for kind in ConvKind::ALL {
+            places.push(at(|p| p.show_conversations(kind)));
+        }
+        for tab in RepoTab::ALL {
+            places.push(at(|p| p.show_repo(tab)));
+        }
+        for page in Section::GROUPS.iter().flat_map(|(_, pages)| pages.iter().copied()) {
+            places.push(at(|p| p.section = page));
+        }
+        for mut place in places {
+            for project in [None, Some("p1")] {
+                place.project = project.map(SharedString::from);
+                if place.section.rail() == Rail::Dashboard {
+                    place.page = place.section;
+                }
+                let mut prefs = Prefs::default();
+                place.keep(&mut prefs);
+                // Through the file, as the app reads it.
+                let text = serde_json::to_string(&prefs).unwrap();
+                let read = Place::saved(&self::prefs(&text));
+                assert_eq!(read, place, "{text}");
+                assert_eq!(
+                    prefs.board, prefs.project,
+                    "an older app finds the project of its board"
+                );
+            }
+        }
+        // What is read is not saved: the app opens on the list, not on a chat of last week.
+        let mut prefs = Prefs::default();
+        at(|p| {
+            p.show_conversations(ConvKind::Chats);
+            p.chat = Some("c".into());
+            p.issue = Some("i".into());
+        })
+        .keep(&mut prefs);
+        let read = Place::saved(&prefs);
+        assert!(read.is_chats());
+        assert_eq!((read.chat, read.issue), (None, None));
+        assert!(prefs.chats, "chats were opened: from now on the app may ask for them");
+    }
+
+    #[test]
+    fn the_app_never_starts_on_settings_and_an_unknown_key_opens_the_first_place() {
+        let saved = |json: &str| Place::saved(&prefs(json));
+        assert_eq!(saved("{}").section, Section::Projects);
+        assert!(saved("{}").is_board());
+        for key in ["settings", "from a newer app", ""] {
+            let place = saved(&format!(r#"{{"section":"{key}"}}"#));
+            assert!(place.is_board(), "{key}");
+        }
+        // Settings does not take the place that was saved before it was opened.
+        let mut prefs = Prefs::default();
+        at(|p| p.show_repo(RepoTab::Branches)).keep(&mut prefs);
+        at(|p| {
+            p.show_repo(RepoTab::Branches);
+            p.show_settings(Some(SettingsPage::Codex));
+        })
+        .keep(&mut prefs);
+        assert_eq!(prefs.section.as_deref(), Some("repository"));
+        // Keys nobody knows fall back, each on its own, without a panic.
+        let odd = saved(
+            r#"{"section":"projects","part":"kanban","conversations":"mail","project_tab":"graph","project":""}"#,
+        );
+        assert_eq!(odd.repo_tab, RepoTab::Worktrees);
+        assert_eq!(odd.project, None);
+        // An unknown part is no part: the file reads as one of 0.5.5.
+        assert!(odd.is_sessions());
+        let wrong = saved(r#"{"section":7,"part":[],"conversations":{},"project":3}"#);
+        assert!(wrong.is_board());
+    }
+
+    #[test]
+    fn nobody_asks_for_chats_before_they_were_opened_once() {
+        // A new install, and one that comes from 0.5.5 without ever having opened Chat:
+        // Conversations begins with the sessions, which start nothing.
+        let fresh = Place::saved(&Prefs::default());
+        assert!(fresh.is_board());
+        assert_eq!(fresh.conversations, ConvKind::Sessions);
+        let mut prefs = Prefs::default();
+        fresh.keep(&mut prefs);
+        assert!(!prefs.chats, "the board is not the chats");
+        let mut place = fresh.clone();
+        place.show_part(ProjectPart::Conversations);
+        place.keep(&mut prefs);
+        assert!(!prefs.chats, "nor are the sessions");
+        place.show_conversations(ConvKind::Live);
+        place.keep(&mut prefs);
+        assert!(!prefs.chats);
+        // The user picks Chats: from then on, and after a restart, chats are asked for.
+        place.show_conversations(ConvKind::Chats);
+        place.keep(&mut prefs);
+        assert!(prefs.chats);
+        place.show_part(ProjectPart::Board);
+        place.keep(&mut prefs);
+        assert!(prefs.chats, "it stays");
+        // One who used Chat in 0.5.5 finds the chats first.
+        let used = Place::saved(&self::prefs(r#"{"section":"overview","chats":true}"#));
+        assert_eq!(used.conversations, ConvKind::Chats);
     }
 
     #[test]
@@ -1630,13 +2636,25 @@ mod tests {
     }
 
     #[test]
-    fn section_and_tab_keys_round_trip() {
+    fn every_saved_key_round_trips() {
         for section in Section::ALL {
             assert_eq!(Section::from_key(section.key()), Some(section));
         }
-        for tab in ProjectTab::ALL {
-            assert_eq!(ProjectTab::from_key(tab.key()), Some(tab));
+        for tab in RepoTab::ALL {
+            assert_eq!(RepoTab::from_key(tab.key()), Some(tab));
+        }
+        for part in ProjectPart::ALL {
+            assert_eq!(ProjectPart::from_key(part.key()), Some(part));
+        }
+        for kind in ConvKind::ALL {
+            assert_eq!(ConvKind::from_key(kind.key()), Some(kind));
         }
         assert_eq!(Section::from_key("nope"), None);
+        assert_eq!(ProjectPart::from_key("nope"), None);
+        assert_eq!(ConvKind::from_key("nope"), None);
+        // The sections 0.5.5 had and this version has not are no sections: `Place::saved` reads them.
+        for old in ["chat", "live", "board", "reviews"] {
+            assert_eq!(Section::from_key(old), None, "{old}");
+        }
     }
 }

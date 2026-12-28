@@ -1,0 +1,17 @@
+{
+ "changes": {
+  "files": 3,
+  "added": 5,
+  "removed": 4
+ },
+ "base": "main",
+ "conflicts": {
+  "checked_at": 1798443352,
+  "files": [
+   "config/limits.toml"
+  ]
+ },
+ "pull_request": null,
+ "review": null,
+ "profile": null
+}

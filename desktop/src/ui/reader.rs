@@ -1,5 +1,5 @@
 //! The header over a session that is read: where it belongs, its title, its model, tokens, folder
-//! and dates. The Projects and the Live section show the same one.
+//! and dates. The sessions and the live sessions of Conversations show the same one.
 
 use std::path::PathBuf;
 
@@ -184,7 +184,7 @@ pub fn model_badge(model: impl Into<SharedString>, p: &Palette) -> AnyElement {
 
 /// A branch with its icon.
 pub fn branch(name: impl Into<SharedString>) -> AnyElement {
-    fact("reader-branch", icons::git_branch(), name)
+    fact("reader-branch", icons::dense::git_branch(), name)
 }
 
 /// Argus started this chat, so the user can answer and go on under Chat. Live does not say who did:
@@ -259,7 +259,7 @@ pub fn session_header(info: &SessionInfo, state: &Entity<AppState>, p: &Palette)
         );
     }
     if !info.cwd.is_empty() {
-        meta.push(fact("reader-folder", icons::folder(), style::tilde(&info.cwd)));
+        meta.push(fact("reader-folder", icons::dense::folder(), style::tilde(&info.cwd)));
     }
     let mut dates = Vec::new();
     if info.created_at > 0 {
@@ -269,7 +269,7 @@ pub fn session_header(info: &SessionInfo, state: &Entity<AppState>, p: &Palette)
         dates.push(format!("Updated {}", widgets::when_long(info.updated_at)));
     }
     if !dates.is_empty() {
-        meta.push(fact("reader-dates", icons::calendar(), dates.join(" · ")));
+        meta.push(fact("reader-dates", icons::dense::calendar(), dates.join(" · ")));
     }
 
     parts::ReaderHeader {

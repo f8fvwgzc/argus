@@ -1,5 +1,7 @@
 //! The list column of Projects: the sessions of the selected project, or of every project,
-//! newest first and grouped by day. A click reads the session.
+//! newest first and grouped by day. A click reads the session. While the project is narrowed to
+//! one of its services (`service.rs`), only the sessions of that service are listed, and a quiet
+//! line under the head says so and shows all again.
 //!
 //! Titles are prompt text: never logged.
 
@@ -15,7 +17,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::v_flex;
 
 use super::data::ProjectData;
-use super::style;
+use super::{service, style};
 use crate::api::OLDER_ENGINE;
 use crate::api::projects::CodexSession;
 use crate::log::info;
@@ -70,6 +72,13 @@ pub fn session_title(title: &str) -> SharedString {
     }
 }
 
+/// The sessions that are listed while the project is narrowed to the service `only` (a path):
+/// those that worked in its folder. All of them while it is not narrowed.
+fn of_service<'a>(sessions: Vec<&'a CodexSession>, only: Option<&str>) -> Vec<&'a CodexSession> {
+    let takes = |session: &&CodexSession| service::takes(only, &session.service);
+    sessions.into_iter().filter(takes).collect()
+}
+
 /// The sessions under the day they were last active on.
 fn items(sessions: &[&CodexSession], in_project: bool, now: i64) -> Vec<Item> {
     let mut items = Vec::with_capacity(sessions.len() + 6);
@@ -85,12 +94,14 @@ fn items(sessions: &[&CodexSession], in_project: bool, now: i64) -> Vec<Item> {
     items
 }
 
-/// The list column of the Projects section.
+/// The list column of Projects > Conversations > Sessions.
 pub struct SessionListView {
     state: Entity<AppState>,
     data: Entity<ProjectData>,
     /// The project the items belong to.
     project: Option<SharedString>,
+    /// The name of the service the list is narrowed to.
+    only: Option<SharedString>,
     items: Vec<Item>,
     list: ListState,
     logged: bool,
@@ -107,6 +118,7 @@ impl SessionListView {
             state,
             data,
             project: None,
+            only: None,
             items: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             logged: false,
@@ -120,7 +132,10 @@ impl SessionListView {
     fn follow(&mut self, cx: &mut Context<Self>) {
         let data = self.data.read(cx);
         let project = data.project_id.clone();
-        let items = items(&data.listed(), project.is_some(), widgets::unix_now());
+        let (only, name) = service::chosen(self.state.read(cx)).unzip();
+        let listed = of_service(data.listed(), only.as_deref().filter(|_| project.is_some()));
+        let items = items(&listed, project.is_some(), widgets::unix_now());
+        self.only = name.filter(|_| project.is_some());
         let other = project != self.project;
         if other || items != self.items {
             let top = (!other).then(|| self.list.logical_scroll_top());
@@ -221,6 +236,11 @@ impl SessionListView {
             ("The sessions did not load", error)
         } else if loading && state.is_up() {
             return loading_rows(p);
+        } else if let Some(name) = &self.only {
+            (
+                "No sessions here",
+                format!("What Codex does in the folder of {name} shows up here.").into(),
+            )
         } else {
             ("No sessions", "What you do in Codex shows up here.".into())
         };
@@ -321,7 +341,8 @@ impl Render for SessionListView {
             .size_full()
             .into_any_element()
         };
-        v_flex().size_full().child(self.header(&p, cx)).child(
+        let only = service::only_line(&self.state, self.only.as_ref(), &p);
+        v_flex().size_full().child(self.header(&p, cx)).children(only).child(
             div()
                 .relative()
                 .flex_1()
@@ -362,6 +383,26 @@ mod tests {
         assert!(matches!(&lines[1], Item::Session(row) if row.id == "a" && row.badge == "shop"));
         let inside = items(&[&a], true, now);
         assert!(matches!(&inside[1], Item::Session(row) if row.badge == "main"));
+    }
+
+    #[test]
+    fn a_narrowed_project_lists_the_sessions_of_its_service() {
+        let in_service = |id: &str, service: &str| CodexSession {
+            service: service.into(),
+            ..session(id, 0)
+        };
+        let (a, b, c) = (
+            in_service("a", "apps/api"),
+            in_service("b", "apps/web"),
+            in_service("c", ""),
+        );
+        let ids = |only: Option<&str>| -> Vec<&str> {
+            let listed = of_service(vec![&a, &b, &c], only);
+            listed.iter().map(|s| s.id.as_str()).collect()
+        };
+        assert_eq!(ids(None), ["a", "b", "c"]);
+        assert_eq!(ids(Some("apps/api")), ["a"]);
+        assert_eq!(ids(Some("packages/ui")), Vec::<&str>::new());
     }
 
     #[test]

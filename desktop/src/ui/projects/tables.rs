@@ -24,7 +24,7 @@ use super::diagram_view::{DiagramView, Picked};
 use super::plain_table::{Cell, Kind, PlainTable};
 use super::tables_text::{self as text, Entry};
 use crate::api::schema::{Database, Known};
-use crate::state::{AppState, ProjectTab, Section};
+use crate::state::{AppState, RepoTab, Section};
 use crate::theme::{self, Palette};
 use crate::ui::rules::{ROW, content_width};
 use crate::ui::sheet::{Col, Fact, facts, fit, rows_that_fit, sheet, table_box};
@@ -165,10 +165,7 @@ impl TablesView {
                 cx.background_executor().timer(AGAIN).await;
                 let alive = this.update(cx, |this, cx| {
                     let waits = this.known.value.as_ref().is_some_and(|k| waits(k.why.as_deref()));
-                    let state = this.state.read(cx);
-                    let shown = state.main_window_visible
-                        && state.place.section == Section::Projects
-                        && state.place.project_tab == ProjectTab::Tables;
+                    let shown = this.state.read(cx).shows_repo_tab(RepoTab::Tables);
                     if waits && shown && !this.known.loading {
                         this.reload(cx);
                     }
@@ -916,12 +913,17 @@ mod tests {
         );
     }
 
-    /// The window at first is 1180 px wide, of which the sidebar and the sides of the page take 272.
+    /// The window as it opens the first time: the rail, the sidebar and the sides of the page are
+    /// not the table's, and 18 px are the card's.
     #[test]
     fn the_tables_fit_the_window_at_first() {
         let width = |cols: &[Col]| cols.iter().map(|c| c.width).sum::<f32>();
         for cols in [Tables::COLS, Columns::COLS] {
-            assert!(width(cols) <= 1180. - 272. - 18., "{}", width(cols));
+            assert!(
+                width(cols) <= theme::page_width(theme::WINDOW_DEFAULT.0) - 18.,
+                "{}",
+                width(cols)
+            );
         }
     }
 

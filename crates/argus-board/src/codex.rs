@@ -82,6 +82,8 @@ fn read(event: &Value, dir: &Path) -> Vec<Event> {
         "turn.failed" => vec![Event::Failed(message(&event["error"]))],
         "error" => vec![Event::Error(message(event))],
         "item.started" => item(&event["item"], false, dir).into_iter().collect(),
+        // Of an item that changes between its start and its end, only the list of steps counts.
+        "item.updated" => todo(&event["item"]).into_iter().collect(),
         "item.completed" => item(&event["item"], true, dir).into_iter().collect(),
         _ => Vec::new(),
     }
@@ -127,6 +129,7 @@ fn item(item: &Value, complete: bool, dir: &Path) -> Option<Event> {
         // What the model does with other agents.
         "collab_tool_call" => (text("tool"), text("prompt"), String::new()),
         "error" if complete => return warning(&text("message")),
+        "todo_list" => return todo(item),
         _ => return None,
     };
     Some(Event::Heard(Heard::Tool {
@@ -137,6 +140,18 @@ fn item(item: &Value, complete: bool, dir: &Path) -> Option<Event> {
         ms: None,
         ok: !matches!(item["status"].as_str(), Some("failed" | "declined")),
     }))
+}
+
+/// The list of steps the model keeps with its plan tool: an item
+/// `{"type":"todo_list","items":[{"text":…,"completed":…}]}` in an `item.started`, an
+/// `item.updated` or an `item.completed`. The program of Codex 0.180.0 has these names in
+/// its table of exec events. No recorded run with such an item was at hand, so the three
+/// events are read alike, and what does not have this shape is skipped. The model decides
+/// whether it keeps a list at all.
+fn todo(item: &Value) -> Option<Event> {
+    let steps = item["items"].as_array().filter(|_| item["type"] == "todo_list")?;
+    let done = steps.iter().map(|step| step["completed"] == true);
+    Some(Event::Todo(done.collect()))
 }
 
 /// What Codex says beside its steps: that another model answers, that only a part of an
@@ -271,7 +286,15 @@ mod tests {
         let other = "model rerouted: gpt-6.2-sol -> gpt-5.2 (HighRiskCyberActivity)";
         let warned = json!({ "type": "item.completed", "item": { "id": "i", "type": "error", "message": other } });
         assert_eq!(one(warned), Event::Warned(other.into()), "no reason for a failure");
+        let steps = json!([{ "text": "Keep the entry", "completed": true }, { "text": "Test it", "completed": false },
+                           { "text": "Say so" }]);
+        for kind in ["item.started", "item.updated", "item.completed"] {
+            let list = json!({ "type": kind, "item": { "id": "item_3", "type": "todo_list", "items": steps } });
+            assert_eq!(one(list), Event::Todo(vec![true, false, false]), "{kind}");
+        }
         for unknown in [
+            json!({ "type": "item.updated", "item": { "id": "i", "type": "command_execution", "command": "ls" } }),
+            json!({ "type": "item.updated", "item": { "id": "i", "type": "todo_list", "items": "none" } }),
             json!({ "type": "thread.started", "thread_id": "--last" }),
             json!({ "type": "sub_agent.paused", "item": 3 }),
             json!({ "type": "item.completed", "item": { "type": "hologram" } }),

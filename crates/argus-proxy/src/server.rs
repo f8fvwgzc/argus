@@ -5838,6 +5838,20 @@ impl Daemon {
                 body: &body,
                 local,
             }),
+            (method, path) if argus_projects::Projects::changes(method.as_str(), path) => {
+                self.with_projects(|projects, ctx| {
+                    projects.change(
+                        ctx,
+                        &argus_projects::Call {
+                            method: method.as_str(),
+                            path,
+                            query,
+                            body: &body,
+                            local,
+                        },
+                    )
+                })
+            }
             (method, path) if argus_board::Board::handles(path) => {
                 let host: Arc<dyn argus_board::Host> = self.clone();
                 self.board.handle(
@@ -5946,6 +5960,8 @@ fn only_the_user_asks(path: &str) -> bool {
         || argus_agent::Reviewer::handles(path)
         || argus_providers::Providers::handles(path)
         || argus_projects::Projects::acts(path)
+        // Making, naming and forgetting a project: `POST` is taken on both of its paths.
+        || argus_projects::Projects::changes("POST", path)
 }
 
 /// The value of the request header `name`, any case.
@@ -5975,10 +5991,53 @@ pub fn bind(daemon: &Arc<Daemon>) -> Result<(tiny_http::Server, std::net::Socket
     Ok((server, bound))
 }
 
+/// The record kind of a project the user made or named: one record per
+/// project under its id, its data an [`argus_projects::Stored`] as JSON. An
+/// engine that does not know the kind never reads it.
+const PROJECT_RECORD: &str = "project";
+
+/// The projects the user made or named, as records of the daemon's database.
+struct KeptProjects<'a>(&'a Store);
+
+impl argus_projects::Shelf for KeptProjects<'_> {
+    fn all(&self) -> Result<Vec<argus_projects::Stored>> {
+        let records = self.0.list_records(PROJECT_RECORD, "", i64::MIN)?;
+        let read = |r: &argus_core::AppRecord| match serde_json::from_str::<argus_projects::Stored>(&r.data) {
+            // The record's id is the project's, whatever its data says.
+            Ok(project) => Some(argus_projects::Stored {
+                id: r.id.clone(),
+                ..project
+            }),
+            Err(e) => {
+                eprintln!("argus: the stored project {} cannot be read: {e}", r.id);
+                None
+            }
+        };
+        Ok(records.iter().filter_map(read).collect())
+    }
+
+    fn put(&self, project: &argus_projects::Stored) -> Result<()> {
+        self.0.put_records(&[argus_core::AppRecord {
+            kind: PROJECT_RECORD.to_string(),
+            id: project.id.clone(),
+            owner: String::new(),
+            seq: 0,
+            updated_at: unix_now(),
+            data: serde_json::to_string(project)?,
+        }])
+    }
+
+    fn forget(&self, id: &str) -> Result<()> {
+        self.0.delete_record(PROJECT_RECORD, id)
+    }
+}
+
 impl Daemon {
     /// The desktop app's Projects API (`projects`, `projects/<id>[/commits|/git|/review|/review/diff]`,
     /// `sessions/<id>/trace`, `live`), answered by the argus-projects crate from
-    /// the Codex home (read-only) and git, with the graphs this daemon keeps.
+    /// the Codex home (read-only) and git, with the graphs this daemon keeps and
+    /// the projects the user made or named. `POST projects`, `PATCH` and
+    /// `DELETE projects/<id>` change only those stored projects.
     fn projects_api(&self, path: &str, query: &str) -> Result<Value> {
         self.with_projects(|projects, ctx| projects.get(ctx, path, query))
     }
@@ -6009,6 +6068,7 @@ impl Daemon {
         let ctx = argus_projects::Context {
             codex_home: self.cfg.codex_home.as_deref(),
             graphs: &graphs,
+            stored: &KeptProjects(&self.usage),
         };
         f(&self.projects, &ctx)
     }
@@ -6494,6 +6554,38 @@ impl argus_board::Host for Daemon {
         hear: &mut dyn FnMut(argus_providers::Heard),
     ) -> Result<argus_providers::Answer> {
         argus_agent::ask(self, ask, hear)
+    }
+
+    fn review(&self, work: &argus_board::Work) -> Option<argus_board::Reviewed> {
+        let about = argus_agent::About {
+            pull_request: work.pull_request,
+            worktree: work.worktree,
+            branch: work.branch,
+        };
+        let newest = self.reviewer.newest(self, work.project_id, &about)?;
+        Some(argus_board::Reviewed {
+            id: newest.id,
+            state: newest.state.to_string(),
+            findings: newest.findings,
+            made_at: newest.made_at,
+        })
+    }
+
+    fn recording(&self, project: &argus_projects::ProjectInfo) -> Option<argus_board::Recording> {
+        // The profiles are kept under the folder that `GET profiles?repo=` finds for it.
+        let root = self.code_folder(&project.root.to_string_lossy()).ok()?;
+        let kept = self.profiles.of(&owner_of(&root));
+        let newest = kept.first()?;
+        let name = match newest.mapped.title.trim() {
+            "" => newest.file.clone(),
+            title => title.to_string(),
+        };
+        Some(argus_board::Recording {
+            id: newest.id.clone(),
+            name,
+            // Kept in milliseconds.
+            recorded_at: newest.recorded_at() / 1000,
+        })
     }
 }
 

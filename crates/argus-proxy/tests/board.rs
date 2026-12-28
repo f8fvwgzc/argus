@@ -30,6 +30,26 @@ echo '{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"T
 echo '{"type":"turn.completed","usage":{}}'
 "#;
 
+/// Writes down how it was called, and knows one open pull request.
+const GH: &str = r#"#!/bin/sh
+here=$(cd "$(dirname "$0")" && pwd)
+printf '%s: %s\n' "$(pwd -P)" "$*" >> "$here/gh-calls"
+echo '[{"mergeable":"MERGEABLE","number":12,"state":"OPEN","url":"https://github.com/o/repo-a/pull/12"}]'
+"#;
+
+/// Write a program through another process: this one must not hold it open for
+/// writing while another thread forks (Linux refuses to run it then).
+fn write_program(path: &Path, text: &str) {
+    let mut sh = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(sh.wait().unwrap().success());
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
@@ -133,6 +153,14 @@ impl Served {
         answer
     }
 
+    fn put(&self, path: &str, headers: &[(&str, &str)], body: &Value) -> Answer {
+        let mut request = self.agent.put(format!("{}{path}", self.base));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        read(request.send(body.to_string()).unwrap())
+    }
+
     fn delete(&self, path: &str) -> Answer {
         read(self.agent.delete(format!("{}{path}", self.base)).call().unwrap())
     }
@@ -195,16 +223,10 @@ fn the_board_over_http() {
     )
     .unwrap();
 
-    // The daemon looks for `codex` on PATH; the one found must be the fake.
+    // The daemon looks for `codex` and `gh` on PATH; those found must be the fakes.
     let codex = bin.join("codex");
-    let mut sh = Command::new("sh")
-        .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
-        .arg(&codex)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    sh.stdin.take().unwrap().write_all(CODEX.as_bytes()).unwrap();
-    assert!(sh.wait().unwrap().success());
+    write_program(&codex, CODEX);
+    write_program(&bin.join("gh"), GH);
     let path = std::env::var_os("PATH").unwrap();
     let dirs = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
     std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
@@ -218,15 +240,50 @@ fn the_board_over_http() {
 
     let project = api.get("projects")["projects"][0]["id"].as_str().unwrap().to_string();
     let board = format!("board?project={project}");
+    let column =
+        |id: &str, name: &str, kind: &str, color: &str| json!({ "id": id, "name": name, "kind": kind, "color": color });
+    let six = json!([
+        column("backlog", "Backlog", "backlog", "grey"),
+        column("todo", "Todo", "todo", "blue"),
+        column("in_progress", "In progress", "in_progress", "navy"),
+        column("hold", "On hold", "hold", "amber"),
+        column("done", "Done", "done", "green"),
+        column("canceled", "Canceled", "canceled", "grey"),
+    ]);
     assert_eq!(
         api.get(&board),
-        json!({ "issues": [], "contexts": [], "codex": { "path": codex } }),
-        "the fake Codex, and nothing else yet"
+        json!({ "issues": [], "contexts": [], "codex": { "path": codex }, "columns": six }),
+        "the fake Codex, the six columns, and nothing else yet"
     );
+    // The columns of the project are replaced with a PUT; what is wrong with them is said
+    // with a 400, and a page on another site changes none.
+    let json_type = ("Content-Type", "application/json");
+    let columns = format!("board/columns?project={project}");
+    let mut own = six.clone();
+    own[3] = json!({ "name": "In review", "kind": "in_progress", "color": "violet" });
+    let (status, answer) = api.put(&columns, &[json_type], &json!({ "columns": own }));
+    assert_eq!(status, 200, "{answer}");
+    let review = answer["columns"][3]["id"].as_str().unwrap().to_string();
+    own[3] = column(&review, "In review", "in_progress", "violet");
+    assert_eq!(answer, json!({ "columns": own }));
+    assert_eq!(api.get(&board)["columns"], own);
+    let double = json!({ "columns": [column("", "Todo", "todo", "grey"), column("", "todo", "todo", "grey")] });
+    let said = "column 2: the name \"todo\" is taken by another column (capital letters make no difference)";
+    assert_eq!(
+        api.put(&columns, &[json_type], &double),
+        (400, json!({ "error": said }))
+    );
+    let (status, answer) = api.put("board/columns", &[json_type], &json!({ "columns": own }));
+    assert_eq!(status, 400, "{answer}");
+    for send in [Served::put, Served::send] {
+        let headers = [json_type, ("Origin", "https://evil.example")];
+        let (status, answer) = send(&api, &columns, &headers, &json!({ "columns": six }));
+        assert_eq!(status, 403, "{answer}");
+    }
+    assert_eq!(api.get(&board)["columns"], own);
 
     // A page on another site cannot create anything or start Codex.
     let new = json!({ "project_id": project, "title": "Fix the cache" });
-    let json_type = ("Content-Type", "application/json");
     for headers in [
         vec![],
         vec![("Content-Type", "text/plain")],
@@ -251,10 +308,23 @@ fn the_board_over_http() {
     let path = format!("board/issues/{id}");
     let linked = api.post(&path, json!({ "contexts": [context["id"]], "body": "It forgets." }));
     assert_eq!(linked["contexts"], json!([context["id"]]));
+    assert_eq!(
+        (&linked["column"], &linked["service"], &linked["tasks"]),
+        (&json!(""), &json!(""), &json!([]))
+    );
+    let placed = api.post(&path, json!({ "column": review, "service": "apps/api" }));
+    assert_eq!(
+        (&placed["status"], &placed["column"], &placed["service"]),
+        (&json!("in_progress"), &json!(review), &json!("apps/api"))
+    );
+    assert_eq!(api.post(&path, json!({ "status": "backlog" }))["column"], "");
     for (path, body) in [
         ("board/issues", json!({ "project_id": "nope", "title": "x" })),
         ("board/issues", json!({ "project_id": project, "title": "" })),
         (path.as_str(), json!({ "status": "open" })),
+        (path.as_str(), json!({ "column": "nope" })),
+        (path.as_str(), json!({ "service": "../elsewhere" })),
+        (path.as_str(), json!({ "tasks": [{}] })),
         (path.as_str(), json!({ "worktree": "/" })),
         (&format!("{path}/run"), json!({ "mode": "yolo" })),
         (&format!("{path}/run"), json!({ "mode": "discuss" })),
@@ -356,6 +426,14 @@ fn the_board_over_http() {
     // Its instructions reach the model as they are, without a template of the proxy around them.
     let told = std::fs::read_to_string(bin.join("prompt")).unwrap();
     assert!(told.contains("do not commit"), "{told}");
+    // The folder the issue is about is in it, and the proxy still sends it on as it is.
+    // (The fake Codex keeps the prompt without its last line break.)
+    assert!(
+        told.ends_with("\n\nThis issue is about the folder `apps/api` of the project."),
+        "{told}"
+    );
+    let (sent, forwarded) = through("board-thread", &told);
+    assert_eq!(forwarded["input"], sent["input"]);
     assert!(enhance("Add a cache to the cart total", &Templates::default()).is_some());
     assert!(enhance(&told, &Templates::default()).is_none());
     // The change is there for the review, not committed, and the main checkout is untouched.
@@ -365,6 +443,83 @@ fn the_board_over_http() {
     let note = json!({ "worktree": worktree });
     let context_path = format!("board/contexts/{}", context["id"].as_str().unwrap());
     assert_eq!(api.post(&context_path, note)["worktree"], json!(worktree));
+
+    // What the work has come to. Git counts it and tries the merge; GitHub is asked only
+    // on request, through the `gh` on PATH, and not a second time within the minute.
+    let after = api.get(&format!("{path}/after"));
+    let checked = after["conflicts"]["checked_at"].clone();
+    assert!(checked.as_i64().is_some_and(|at| at > 1_700_000_000), "{after}");
+    let facts = |pull: Value| {
+        json!({
+            "changes": { "files": 1, "added": 1, "removed": 0 }, "base": "main",
+            "conflicts": { "checked_at": checked, "files": [] },
+            "pull_request": pull, "review": null, "profile": null,
+        })
+    };
+    assert_eq!(after, facts(Value::Null));
+    let keys: Vec<&String> = after.as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        ["changes", "base", "conflicts", "pull_request", "review", "profile"]
+    );
+    assert!(!bin.join("gh-calls").exists(), "nobody asked for GitHub");
+    let asked = api.get(&format!("{path}/after?remote=1"));
+    let pull = asked["pull_request"].clone();
+    assert_eq!(
+        pull,
+        json!({
+            "number": 12, "url": "https://github.com/o/repo-a/pull/12", "state": "open", "mergeable": "yes",
+            "checked_at": pull["checked_at"],
+        })
+    );
+    assert!(pull["checked_at"].as_i64() >= checked.as_i64(), "{asked}");
+    for again in ["", "?remote=1", "?remote=1"] {
+        assert_eq!(api.get(&format!("{path}/after{again}"))["pull_request"], pull);
+    }
+    let asked_gh = std::fs::read_to_string(bin.join("gh-calls")).unwrap();
+    assert_eq!(
+        asked_gh,
+        format!(
+            "{}: pr list --head argus/1-fix-the-cache --state all --json number,url,state,mergeable --limit 1\n",
+            repo.display()
+        )
+    );
+    // The default branch moves on in the same file: the files of the conflict are named,
+    // and the look leaves the worktree, its index and the refs as they are.
+    std::fs::write(worktree.join("a.rs"), "fn warm_cache() { 1 }\n").unwrap();
+    git(&worktree, &["add", "a.rs"]);
+    git(&worktree, &["commit", "-q", "-m", "Mine"]);
+    std::fs::write(repo.join("a.rs"), "fn warm_cache() { 2 }\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "Theirs"]);
+    let state = || {
+        let index = git(
+            &worktree,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        );
+        (
+            git(&repo, &["for-each-ref"]),
+            git(&worktree, &["status", "--porcelain", "--branch"]),
+            git(&repo, &["status", "--porcelain", "--branch"]),
+            std::fs::read(index).unwrap(),
+        )
+    };
+    let before = state();
+    let conflict = api.get(&format!("{path}/after?remote=1"));
+    assert_eq!(conflict["conflicts"]["files"], json!(["a.rs"]), "{conflict}");
+    assert_eq!(conflict["changes"], json!({ "files": 2, "added": 2, "removed": 1 }));
+    assert_eq!(state(), before);
+    // Back to where the work was, for what follows.
+    git(&worktree, &["reset", "-q", "--hard", "HEAD~1"]);
+    git(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    // An issue nobody knows is refused like everywhere, and a page of another site reads nothing.
+    let unknown = api.agent.get(format!("{}board/issues/nope/after", api.base));
+    assert_eq!(
+        read(unknown.call().unwrap()),
+        (400, json!({ "error": "no such issue: nope" }))
+    );
+    let foreign = api.agent.get(format!("{}{path}/after?remote=1", api.base));
+    let (status, answer) = read(foreign.header("Origin", "https://evil.example").call().unwrap());
+    assert_eq!(status, 403, "{answer}");
 
     // Stop, and what is refused while it runs.
     api.post(

@@ -1,0 +1,100 @@
+{
+ "project": {
+  "id": "bbfeae793461e03f",
+  "name": "Shop",
+  "root": "/work/shop",
+  "key_kind": "git",
+  "missing": false,
+  "remote_url": null,
+  "default_branch": "main",
+  "current_branch": "main",
+  "sessions": 0,
+  "running": 0,
+  "waiting": 0,
+  "worktrees": 2,
+  "dirty_worktrees": 1,
+  "last_activity": 0,
+  "state": "idle",
+  "graph": null,
+  "services": [
+   {
+    "name": "api",
+    "path": "services/api"
+   },
+   {
+    "name": "web",
+    "path": "services/web"
+   },
+   {
+    "name": "worker",
+    "path": "services/worker"
+   }
+  ],
+  "made": true
+ },
+ "sessions": [],
+ "worktrees": [
+  {
+   "path": "/work/shop",
+   "name": "shop",
+   "kind": "main",
+   "branch": "main",
+   "head": "42e37e543e180886e60541e8f94832c1dae08ca1",
+   "detached": false,
+   "locked": false,
+   "missing": false,
+   "dirty": 0,
+   "changed_files": [],
+   "upstream": null,
+   "ahead": 0,
+   "behind": 0,
+   "ahead_default": 0,
+   "behind_default": 0,
+   "owner_session": null,
+   "created_at": 0
+  },
+  {
+   "path": "/work/shop-faster-search",
+   "name": "shop-faster-search",
+   "kind": "linked",
+   "branch": "faster-search",
+   "head": "413d0502059ac7add4b3f42f383a058f88a98f06",
+   "detached": false,
+   "locked": false,
+   "missing": false,
+   "dirty": 1,
+   "changed_files": [
+    "services/web/src/page.js"
+   ],
+   "upstream": null,
+   "ahead": 0,
+   "behind": 0,
+   "ahead_default": 1,
+   "behind_default": 1,
+   "owner_session": null,
+   "created_at": 1798443292
+  }
+ ],
+ "branches": [
+  {
+   "name": "faster-search",
+   "tip": "413d0502059ac7add4b3f42f383a058f88a98f06",
+   "upstream": null,
+   "last_commit_at": 1798443292,
+   "merged": false,
+   "checked_out_in": "/work/shop-faster-search",
+   "agent": null,
+   "remote": false
+  },
+  {
+   "name": "main",
+   "tip": "42e37e543e180886e60541e8f94832c1dae08ca1",
+   "upstream": null,
+   "last_commit_at": 1798443292,
+   "merged": true,
+   "checked_out_in": "/work/shop",
+   "agent": null,
+   "remote": false
+  }
+ ]
+}

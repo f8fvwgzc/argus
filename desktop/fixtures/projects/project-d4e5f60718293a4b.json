@@ -15,7 +15,9 @@
   "dirty_worktrees": 0,
   "last_activity": 1797307200,
   "state": "idle",
-  "graph": null
+  "graph": null,
+  "services": [],
+  "made": false
  },
  "sessions": [
   {
@@ -45,7 +47,8 @@
    "background": false,
    "archived": false,
    "files_touched": 2,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "8f1f292c-9f62-4514-aefd-de80c8f45d04",
@@ -74,7 +77,8 @@
    "background": false,
    "archived": false,
    "files_touched": 4,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   }
  ],
  "worktrees": [],

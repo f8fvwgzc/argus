@@ -1,0 +1,85 @@
+{
+ "worktree": "/Users/dev/.argus/worktrees/shop-mono-6",
+ "branch": "argus/6-show-the-order-state",
+ "base": "3d9e5c1a7b2f4e608192a3b4c5d6e7f801928374",
+ "base_ref": "origin/main",
+ "head": "6b2d4f8a0c1e3a5c7e9b1d3f5a7c9e0b2d4f6a81",
+ "snapshot": null,
+ "dirty": 0,
+ "commits": [
+  {
+   "sha": "6b2d4f8a0c1e3a5c7e9b1d3f5a7c9e0b2d4f6a81",
+   "subject": "Badge for the state of an order",
+   "at": 1797476000,
+   "agent": "codex"
+  },
+  {
+   "sha": "2e4a6c8e0b1d3f5a7c9e1b3d5f7a9c0e2b4d6f83",
+   "subject": "Order state on the account page",
+   "at": 1797473000,
+   "agent": "codex"
+  },
+  {
+   "sha": "1d3f5a7c9e0b2d4f6a8c0e2b4d6f8a1c3e5b7d94",
+   "subject": "Read the state with the orders",
+   "at": 1797469000,
+   "agent": "codex"
+  }
+ ],
+ "files": [
+  {
+   "path": "apps/web/src/account/orders.tsx",
+   "old_path": null,
+   "status": "M",
+   "additions": 52,
+   "deletions": 14,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "apps/web/src/account/order_state.tsx",
+   "old_path": null,
+   "status": "A",
+   "additions": 47,
+   "deletions": 0,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "apps/web/src/api/orders.ts",
+   "old_path": null,
+   "status": "M",
+   "additions": 11,
+   "deletions": 3,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "apps/web/test/account.orders.test.tsx",
+   "old_path": null,
+   "status": "M",
+   "additions": 24,
+   "deletions": 8,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "packages/ui/src/badge.tsx",
+   "old_path": null,
+   "status": "M",
+   "additions": 9,
+   "deletions": 6,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "packages/ui/src/index.ts",
+   "old_path": null,
+   "status": "M",
+   "additions": 5,
+   "deletions": 0,
+   "generated": false,
+   "binary": false
+  }
+ ]
+}

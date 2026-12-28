@@ -28,7 +28,7 @@ use super::question::QuestionCard;
 use super::{ChatData, words};
 use crate::api::ApiError;
 use crate::api::chat::{ChatDetail, PlanStep, Thread};
-use crate::state::{AppState, Section};
+use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::chat::{Block, ChatView, busy_dots, column};
 use crate::ui::projects::data::get;
@@ -135,7 +135,7 @@ impl ChatPage {
 
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        if !state.main_window_visible || state.place.section != Section::Chat {
+        if !state.shows_chat() {
             self.poll = None;
             return;
         }
@@ -490,7 +490,11 @@ impl ChatPage {
                 h_flex()
                     .min_w_0()
                     .gap(theme::SM)
-                    .child(reader::fact("chat-folder", icons::folder(), style::tilde(&chat.cwd)))
+                    .child(reader::fact(
+                        "chat-folder",
+                        icons::dense::folder(),
+                        style::tilde(&chat.cwd),
+                    ))
                     .children(
                         chat.project_id
                             .clone()
@@ -506,7 +510,7 @@ impl ChatPage {
                 .find(|row| row.id == chat.id)
                 .and_then(words::argus_did)
         });
-        lines.extend(row.map(|did| reader::fact("chat-argus", icons::scissors(), did)));
+        lines.extend(row.map(|did| reader::fact("chat-argus", icons::dense::scissors(), did)));
         // A question needs the room more.
         let status = status.iter().filter(|_| !chat.is_waiting());
         lines.extend(status.flat_map(|status| obstacles(status, p)));
@@ -522,10 +526,10 @@ impl ChatPage {
             .flex_none()
             .cursor_pointer()
             .hover(move |s| s.text_color(ink))
-            .child(parts::meta_item(icons::file_diff(), words))
+            .child(parts::meta_item(icons::dense::file_diff(), words))
             .tooltip(wide_tip("Show the changes of this folder"))
             .on_click(move |_, _, cx| {
-                state.update(cx, |s, cx| s.show_review(project.clone(), Some(folder.clone()), cx))
+                state.update(cx, |s, cx| s.show_changes(project.clone(), Some(folder.clone()), cx))
             })
             .into_any_element()
     }
@@ -717,7 +721,7 @@ pub fn obstacles(status: &crate::api::chat::ChatStatus, p: &Palette) -> Vec<AnyE
                     h_flex()
                         .flex_none()
                         .h(theme::LABEL * 1.5)
-                        .child(icons::alert().size(px(12.)).text_color(p.warn)),
+                        .child(icons::dense::alert().size(px(12.)).text_color(p.warn)),
                 )
                 .child(div().min_w_0().line_height(gpui::relative(1.5)).child(text))
                 .into_any_element()
@@ -739,7 +743,10 @@ fn small(id: &'static str, label: &'static str, busy: bool, act: impl Fn(&mut Ap
 
 fn plan_step(step: &PlanStep, p: &Palette) -> AnyElement {
     let (mark, color) = match step.status.as_str() {
-        "done" => (icons::check().size(px(12.)).text_color(p.dim).into_any_element(), p.dim),
+        "done" => (
+            icons::dense::check().size(px(12.)).text_color(p.dim).into_any_element(),
+            p.dim,
+        ),
         "running" => (
             div().size(style::DOT).rounded_full().bg(p.accent).into_any_element(),
             p.ink,

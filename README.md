@@ -233,8 +233,9 @@ Requirements: macOS 13.3 or later on Apple silicon.
      default** on the one that should do the work.
 4. Start the first chat: ⌘N, choose a project, type what Codex should do and send it. The Codex
    command-line tool has to be installed and signed in for that.
-5. Or write an issue: open the Board (⌘5), choose a project, press **+** in Todo, type a title,
-   Enter, and click the card. Ask about it, let the model make a plan, then press **Start work**.
+5. Or write an issue: open Projects (⌘1), choose a project in the sidebar, press **New issue** on its
+   board, type a title, press Return, and click the card. Ask about it, let the model make a plan, then
+   press **Start**.
 
 [docs/DESKTOP.md](docs/DESKTOP.md#1-install) has the same steps in more detail.
 
@@ -720,8 +721,8 @@ only while the measured code is unchanged. As installed this is only counted; se
 On macOS, Argus.app shows the same numbers without a browser: an eye icon in the menu bar
 opens a panel with the proxy's state (Start / Stop), the tokens Argus kept out of today's sessions
 less those it added, and your most recently active Codex projects; the main window has every tab of
-the page, Settings (proxy, start at login, Codex connection, updates, appearance) and a **Projects**
-view:
+the page under **Dashboard**, Settings (proxy, start at login, Codex connection, updates, appearance),
+and your projects under **Projects** and **Repository**:
 
 - every Codex project on the Mac, with a live state dot (working, waiting for you, finished);
 - per project: its Codex sessions with a timeline of each one (requests, commands with exit
@@ -731,7 +732,7 @@ view:
 
 Three more work with your projects:
 
-- **Chat** (⌘2): develop with Codex. A chat works in the project's folder or in a git worktree of its
+- **Chat** (Projects → Conversations; ⌘N starts one): develop with Codex. A chat works in the project's folder or in a git worktree of its
   own. You see its commands, each edit with its diff and the plan; Codex asks before it does what you
   did not allow, and nothing counts as a yes by accident: it takes a click, or the number of an
   answer while its card has the focus. The Codex CLI does the work, with its own

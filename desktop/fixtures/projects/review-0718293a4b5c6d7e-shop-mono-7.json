@@ -1,0 +1,61 @@
+{
+ "worktree": "/Users/dev/.argus/worktrees/shop-mono-7",
+ "branch": "argus/7-charge-the-saved-card",
+ "base": "3d9e5c1a7b2f4e608192a3b4c5d6e7f801928374",
+ "base_ref": "origin/main",
+ "head": "7a1c3e5b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a01",
+ "snapshot": null,
+ "dirty": 4,
+ "commits": [
+  {
+   "sha": "7a1c3e5b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a01",
+   "subject": "Charge through the payment client",
+   "at": 1797478000,
+   "agent": "codex"
+  },
+  {
+   "sha": "4f6a8c0e2b4d6f8a1c3e5b7d9f1a3c5e7b9d0f24",
+   "subject": "Read the saved card of a customer",
+   "at": 1797474000,
+   "agent": "codex"
+  }
+ ],
+ "files": [
+  {
+   "path": "apps/api/src/checkout/charge.ts",
+   "old_path": null,
+   "status": "M",
+   "additions": 38,
+   "deletions": 9,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "apps/api/src/payments/client.ts",
+   "old_path": null,
+   "status": "M",
+   "additions": 21,
+   "deletions": 4,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "apps/api/src/payments/saved_card.ts",
+   "old_path": null,
+   "status": "A",
+   "additions": 44,
+   "deletions": 0,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "apps/api/test/checkout.charge.test.ts",
+   "old_path": null,
+   "status": "A",
+   "additions": 61,
+   "deletions": 0,
+   "generated": false,
+   "binary": false
+  }
+ ]
+}

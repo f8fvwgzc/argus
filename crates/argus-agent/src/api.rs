@@ -11,7 +11,7 @@ use crate::runtime::{start, Run};
 use crate::session::{lock, recover_all, stored_with_claims, Session};
 use crate::text::{new_id, one_line};
 use crate::tools::{best_root, definitions};
-use crate::{memory, post, prepare, scope, settings, Call, Host, HostRef, ProjectInfo};
+use crate::{memory, post, prepare, scope, settings, About, Call, Host, HostRef, Newest, ProjectInfo};
 use anyhow::{anyhow, bail, Result};
 use argus_memory::forget_episodes;
 use argus_providers::{Ask, Route, Use, Work};
@@ -72,6 +72,29 @@ fn project(host: &dyn Host, id: &str) -> Result<ProjectInfo> {
         );
     }
     Ok(project)
+}
+
+/// Whether a review of `target` is one of `work`: of its pull request, of its
+/// worktree, or of its branch compared with another.
+pub(crate) fn is_about(target: &Target, work: &About) -> bool {
+    let same_folder = |path: &str| {
+        let path = Path::new(path);
+        work.worktree.is_some_and(|folder| {
+            path == folder || matches!((path.canonicalize(), folder.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        })
+    };
+    let branch = work.branch;
+    match target {
+        Target::Pr { number } => work.pull_request == Some(*number),
+        Target::Worktree { path } => same_folder(path),
+        Target::Branches { head, .. } => {
+            !branch.is_empty()
+                && (head == branch
+                    || head.strip_prefix("origin/") == Some(branch)
+                    || head.strip_prefix("refs/heads/") == Some(branch))
+        }
+        Target::Commits { .. } => false,
+    }
 }
 
 impl Api {
@@ -170,6 +193,29 @@ impl Api {
             *recovered = true;
         }
         Ok(())
+    }
+
+    /// The newest stored review of `project` that is about `work`.
+    pub(crate) fn newest(&self, host: &dyn Host, project: &str, work: &About) -> Option<Newest> {
+        // Else a review that the last daemon left running would still say so.
+        let _ = self.recover(host);
+        let (reviews, _) = stored_with_claims(host, project).ok()?;
+        let stored = reviews.into_iter().find(|review| is_about(&review.target, work))?;
+        // One that runs here knows more than was written of it yet.
+        let live = lock(&self.sessions).get(&stored.id).map(|session| session.review());
+        let review = live.unwrap_or(stored);
+        let open = |f: &&Finding| f.state != FindingState::Dismissed;
+        Some(Newest {
+            findings: review.findings.iter().filter(open).count(),
+            state: match review.state {
+                RunState::Running => "running",
+                RunState::Idle => "idle",
+                RunState::Failed => "failed",
+                RunState::Stopped => "stopped",
+            },
+            made_at: review.created_at,
+            id: review.id,
+        })
     }
 
     fn session(&self, host: &dyn Host, id: &str) -> Result<Arc<Session>> {

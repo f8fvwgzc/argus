@@ -301,7 +301,10 @@ impl PanelView {
     /// The chat that waits for an answer; several of them share the row.
     fn waiting(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let p = theme::palette(cx);
-        let (id, name, does) = words::waiting(self.chats.read(cx).open())?;
+        let chats = self.chats.read(cx);
+        let (id, name, does) = words::waiting(chats.open())?;
+        // Its project, so that the list beside the chat has it.
+        let project = chats.chat(&id).and_then(|chat| chat.project_id.clone());
         let state = self.state.clone();
         let row = Row {
             id: "panel-chat".into(),
@@ -311,7 +314,7 @@ impl PanelView {
             dot: DotState::NeedsYou,
         };
         let row = row.build(&p, move |cx| {
-            state.update(cx, |s, cx| s.open_chat(id.clone(), None, cx))
+            state.update(cx, |s, cx| s.open_chat(id.clone(), project.as_deref(), cx))
         });
         Some(row.into_any_element())
     }
@@ -342,7 +345,9 @@ impl PanelView {
                 dot: state.project_dot(project),
             };
             let state = self.state.clone();
-            list = list.child(row.build(&p, move |cx| state.update(cx, |s, cx| s.select_project(id.clone(), cx))));
+            list = list.child(row.build(&p, move |cx| {
+                state.update(cx, |s, cx| s.select_project_sessions(id.clone(), cx))
+            }));
         }
         v_flex()
             .gap(theme::XS)

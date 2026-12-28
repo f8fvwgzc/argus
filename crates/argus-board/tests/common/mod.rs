@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use anyhow::bail;
-use argus_board::{Board, Brief, BriefAsk, Call, Host, ProjectInfo};
+use argus_board::{Board, Brief, BriefAsk, Call, Host, ProjectInfo, Recording, Reviewed, Work};
 use argus_providers::{Answer, ApiAsk, Heard, Providers, Tokens};
 use argus_store::{GraphStore, Store};
 use serde_json::{json, Value};
@@ -40,6 +40,13 @@ cat > "$call/stdin"
 . "$here/behave.$name"
 "#;
 
+/// The GitHub CLI of a test.
+const GH: &str = r#"#!/bin/sh
+here=$(cd "$(dirname "$0")" && pwd)
+printf '%s: %s\n' "$(pwd -P)" "$*" >> "$here/gh.calls"
+. "$here/gh.does"
+"#;
+
 /// A run that answers "All good." in the thread `thread-1`.
 pub const ANSWER: &str = r#"
 echo '{"type":"thread.started","thread_id":"thread-1"}'
@@ -62,6 +69,9 @@ echo '{"type":"thread.started","thread_id":"thread-1"}'
 echo '{"type":"turn.started"}'
 exec sleep 60
 "#;
+
+/// The work a review was looked for: project, pull request, worktree, branch.
+pub type WorkAsked = (String, Option<u64>, Option<PathBuf>, String);
 
 /// What the API answers in a test.
 pub type Api = dyn Fn(&ApiAsk, &mut dyn FnMut(Heard)) -> anyhow::Result<Answer> + Send + Sync;
@@ -91,6 +101,13 @@ pub struct TestHost {
     pub counted: Mutex<Vec<Tokens>>,
     pub api: Mutex<Arc<Api>>,
     pub asked: Mutex<Vec<ApiAsk>>,
+    /// The GitHub CLI of a test; none unless it makes one.
+    pub gh: Mutex<Option<PathBuf>>,
+    /// What the Reviewer and the profiles have, and the work a review was looked for:
+    /// project, pull request, worktree, branch.
+    pub review: Mutex<Option<Reviewed>>,
+    pub reviews_asked: Mutex<Vec<WorkAsked>>,
+    pub recording: Mutex<Option<Recording>>,
     clock: AtomicI64,
     _temp: tempfile::TempDir,
 }
@@ -176,6 +193,34 @@ impl Host for TestHost {
         self.asked.lock().unwrap().push(ask.clone());
         let api = self.api.lock().unwrap().clone();
         api(&ask, hear)
+    }
+
+    // Never the one of this machine.
+    fn gh(&self) -> Option<PathBuf> {
+        self.gh.lock().unwrap().clone()
+    }
+
+    fn review(&self, work: &Work) -> Option<Reviewed> {
+        let worktree = work.worktree.map(Path::to_path_buf);
+        let asked = (
+            work.project_id.to_string(),
+            work.pull_request,
+            worktree,
+            work.branch.to_string(),
+        );
+        self.reviews_asked.lock().unwrap().push(asked);
+        self.review.lock().unwrap().clone()
+    }
+
+    fn recording(&self, project: &ProjectInfo) -> Option<Recording> {
+        self.recording.lock().unwrap().clone().filter(|_| project.git)
+    }
+}
+
+impl TestHost {
+    /// Let `seconds` pass.
+    pub fn later(&self, seconds: i64) {
+        self.clock.fetch_add(seconds, Ordering::SeqCst);
     }
 }
 
@@ -283,6 +328,10 @@ impl Bench {
             counted: Mutex::default(),
             api: Mutex::new(Arc::new(|_, _| bail!("no API in this test"))),
             asked: Mutex::default(),
+            gh: Mutex::default(),
+            review: Mutex::default(),
+            reviews_asked: Mutex::default(),
+            recording: Mutex::default(),
             dir,
             projects: Mutex::new(projects),
             on_projects: Mutex::new(Arc::new(|| {})),
@@ -368,6 +417,11 @@ impl Bench {
             .unwrap_or_else(|e| panic!("POST {path}: {e}"))
     }
 
+    pub fn put(&self, path: &str, body: Value) -> Value {
+        self.call("PUT", path, &body, true)
+            .unwrap_or_else(|e| panic!("PUT {path}: {e}"))
+    }
+
     /// The error of a call that must fail.
     pub fn refused(&self, method: &str, path: &str, body: Value) -> String {
         match self.call(method, path, &body, true) {
@@ -378,6 +432,27 @@ impl Bench {
 
     pub fn refused_from_elsewhere(&self, path: &str, body: Value) -> String {
         self.call("POST", path, &body, false).unwrap_err()
+    }
+
+    /// A `GET` of a caller on another machine.
+    pub fn get_from_elsewhere(&self, path: &str) -> Value {
+        self.call("GET", path, &Value::Null, false).unwrap()
+    }
+
+    /// Give this machine a GitHub CLI that writes down each call and then does `script`.
+    pub fn gh_does(&self, script: &str) {
+        let bin = self.host.dir.join("bin");
+        std::fs::write(bin.join("gh.does"), script).unwrap();
+        if self.host.gh.lock().unwrap().is_none() {
+            write_program(&bin.join("gh"), GH);
+            *self.host.gh.lock().unwrap() = Some(bin.join("gh"));
+        }
+    }
+
+    /// How the fake GitHub CLI was called until now: the folder, then the arguments.
+    pub fn gh_calls(&self) -> Vec<String> {
+        let calls = std::fs::read_to_string(self.host.dir.join("bin/gh.calls")).unwrap_or_default();
+        calls.lines().map(String::from).collect()
     }
 
     pub fn delete(&self, path: &str) {

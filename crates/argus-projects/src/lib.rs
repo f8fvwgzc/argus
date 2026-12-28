@@ -11,13 +11,20 @@
 //! list is rebuilt at most every 5 seconds. Paths, prompts and diffs are only
 //! returned to the caller; nothing is logged.
 //!
+//! The projects the user made or named are the one thing that is stored: the
+//! daemon keeps them and hands them in with each call ([`Shelf`]). A made
+//! project is listed without a Codex home too. Each project lists its
+//! services, the folders a monorepo is made of ([`services`]).
+//!
 //! [`Projects::get`] answers `GET <prefix><path>` for every path
-//! [`Projects::handles`] accepts. [`Projects::act`] is the only one that changes
-//! something: it commits, pushes or creates a pull request, when the user
-//! clicks. [`usage_series`] builds `usage/series` from the usage records the
-//! daemon passes in.
+//! [`Projects::handles`] accepts. [`Projects::act`] changes a repository: it
+//! commits, pushes or creates a pull request, when the user clicks.
+//! [`Projects::change`] makes, names and forgets a project, which changes
+//! only its stored record. [`usage_series`] builds `usage/series` from the
+//! usage records the daemon passes in.
 
 mod actions;
+pub mod after;
 mod agents;
 pub mod checkout;
 mod codex;
@@ -27,7 +34,9 @@ mod projects;
 mod review;
 mod rollout;
 mod series;
+pub mod services;
 mod sessions;
+mod stored;
 mod util;
 
 pub use codex::{
@@ -36,7 +45,9 @@ pub use codex::{
 };
 pub use lock::writer_locked;
 pub use series::usage_series;
+pub use services::Service;
 pub use sessions::client_of;
+pub use stored::{NoShelf, Shelf, Stored, NAME_MAX, SERVICE_NAME_MAX};
 pub use util::one_line;
 
 use actions::{Hands, Step};
@@ -87,10 +98,22 @@ pub struct Graph {
 
 /// What the daemon passes with each call.
 pub struct Context<'a> {
-    /// The Codex home; `None` answers empty lists.
+    /// The Codex home; without one there are no sessions, and the projects
+    /// are those the user made and those Argus has a graph of.
     pub codex_home: Option<&'a Path>,
     /// The graphs the daemon keeps, asked for only when a project list is built.
     pub graphs: &'a (dyn Fn() -> Vec<Graph> + Sync),
+    /// The projects the user made or named, read when a project list is built.
+    pub stored: &'a dyn Shelf,
+}
+
+/// The home that is read when there is none: a folder that cannot exist, so
+/// every read of it finds nothing.
+const NO_HOME: &str = "/nonexistent/argus/no-codex-home";
+
+/// The Codex home of `ctx`, or the one that holds nothing.
+fn home_of<'a>(ctx: &Context<'a>) -> &'a Path {
+    ctx.codex_home.unwrap_or(Path::new(NO_HOME))
 }
 
 /// What other features of the daemon need to know of a project.
@@ -160,6 +183,8 @@ pub struct Projects {
     reviews: Mutex<Reviews>,
     /// Worktrees that a commit, a push or a pull request is under way in.
     taken: Mutex<HashSet<PathBuf>>,
+    /// Held while a stored project is changed.
+    changing: Mutex<()>,
 }
 
 /// The right to change a worktree, for one at a time.
@@ -255,14 +280,7 @@ impl Projects {
     pub fn get(&self, ctx: &Context, path: &str, query_string: &str) -> Result<Value> {
         let route = route(path).ok_or_else(|| anyhow!("no such endpoint"))?;
         let q = |key: &str| query(query_string, key);
-        let Some(home) = ctx.codex_home else {
-            return match route {
-                Route::List => Ok(json!({ "scanned_at": now_ms() / 1000, "projects": [] })),
-                Route::Live | Route::Sessions => Ok(json!({ "at": now_ms() / 1000, "sessions": [] })),
-                Route::Trace(_) => bail!("no such session"),
-                _ => bail!("no such project"),
-            };
-        };
+        let home = home_of(ctx);
         match route {
             Route::List => Ok(self.list(home, ctx)),
             Route::Detail(id) => {
@@ -313,9 +331,10 @@ impl Projects {
     /// worktree, of those that cannot be seen from here.
     pub fn act(&self, ctx: &Context, call: &Call, busy: &dyn Fn(&Path) -> Option<String>) -> Result<Value> {
         call.only_local()?;
-        let (Some(Route::Git(id)), Some(home)) = (route(call.path), ctx.codex_home) else {
+        let Some(Route::Git(id)) = route(call.path) else {
             bail!("no such project");
         };
+        let home = home_of(ctx);
         let step = Step::of(call.body)?;
         let wt = call.body.get("worktree").and_then(Value::as_str);
         let wt = wt.ok_or_else(|| anyhow!("`worktree` is required"))?;
@@ -351,9 +370,7 @@ impl Projects {
 
     /// Every project whose folder exists.
     pub fn infos(&self, ctx: &Context) -> Vec<ProjectInfo> {
-        let Some(home) = ctx.codex_home else {
-            return Vec::new();
-        };
+        let home = home_of(ctx);
         let sessions = self.sessions(home);
         let snap = self.snapshot(home, ctx, &sessions, SNAPSHOT_TTL);
         snap.projects.iter().filter(|p| !p.missing).map(project_info).collect()
@@ -378,6 +395,12 @@ impl Projects {
             }
         }
         let graphs = (ctx.graphs)();
+        // When they cannot be read the list is made without them, as before
+        // there were any: the next one asks again.
+        let stored = ctx.stored.all().unwrap_or_else(|e| {
+            eprintln!("argus: the stored projects cannot be read: {e:#}");
+            Vec::new()
+        });
         let resolve = |folder: &str| -> Resolved {
             if let Some((at, r)) = lock(&self.resolved).get(folder) {
                 if at.elapsed() < RESOLVE_TTL {
@@ -388,7 +411,7 @@ impl Projects {
             lock(&self.resolved).insert(folder.to_string(), (Instant::now(), r.clone()));
             r
         };
-        let snap = Arc::new(projects::build(home, sessions, &graphs, &resolve));
+        let snap = Arc::new(projects::build(home, sessions, &graphs, &stored, &resolve));
         *slot = Some(snap.clone());
         snap
     }
@@ -435,7 +458,14 @@ impl Projects {
             .filter(|s| snap.project_of(s).is_some_and(|x| x.id == id))
             .filter(|s| background || s.summary.background.is_none())
             .collect();
-        let session_rows: Vec<Value> = mine.iter().map(|s| session_json(s, p, home, now)).collect();
+        let session_rows: Vec<Value> = mine
+            .iter()
+            .map(|s| {
+                let (mut row, service) = session_json(s, p, home, now);
+                row["service"] = json!(service);
+                row
+            })
+            .collect();
 
         // Worktree extras: owner thread, creation time, distance to the default branch.
         let default_ref = p.default.as_ref().map(|(_, r)| r.clone());
@@ -761,9 +791,10 @@ impl Projects {
             .into_iter()
             .filter_map(|s| {
                 let project = snap.project_of(s)?;
-                let mut row = session_json(s, project, home, now);
+                let (mut row, service) = session_json(s, project, home, now);
                 row["project_id"] = json!(project.id);
                 row["project"] = json!(project.name);
+                row["service"] = json!(service);
                 Some(row)
             })
             .collect();
@@ -818,6 +849,7 @@ impl Projects {
                     "started_at": s.summary.created_at, "updated_at": s.updated_at(),
                     "turns": s.summary.turns, "tokens": s.summary.tokens().json(),
                     "context_fill": s.summary.context_fill(), "last_event": last,
+                    "service": project.map_or_else(String::new, |p| p.service_of(&s.summary.cwd, None)),
                 })
             })
             .collect();
@@ -906,20 +938,27 @@ fn project_json(p: &Project, r: &Rollup) -> Value {
         "worktrees": p.worktrees.len(), "dirty_worktrees": p.worktrees.iter().filter(|w| w.dirty() > 0).count(),
         "last_activity": r.last_activity, "state": r.state,
         "graph": p.graph.as_ref().map(|g| json!({ "files": g.files, "symbols": g.symbols })),
+        "services": p.services, "made": p.made,
     })
 }
 
-fn session_json(s: &Session, p: &Project, home: &Path, now: i64) -> Value {
+/// A session as the lists give it, and its `service`: the path of the project's
+/// service its folder is in, "" when it is in none. The caller puts it at the
+/// end of the row, after the keys an older engine gave.
+fn session_json(s: &Session, p: &Project, home: &Path, now: i64) -> (Value, String) {
     let m = &s.summary;
-    json!({
+    let worktree = p.worktree_of(&m.cwd);
+    let service = p.service_of(&m.cwd, worktree);
+    let row = json!({
         "id": m.id, "title": s.title(), "client": s.client(), "cwd": m.cwd,
-        "worktree": p.worktree_of(&m.cwd).map(|w| w.entry.path.clone()),
+        "worktree": worktree.map(|w| w.entry.path.clone()),
         "branch": m.git_branch, "start_sha": m.git_sha, "model": m.model, "effort": m.effort,
         "created_at": m.created_at, "updated_at": s.updated_at(), "ended_at": m.ended_at,
         "turns": m.turns, "status": s.status(home, now), "tokens": m.tokens().json(),
         "context_fill": m.context_fill(), "parent_id": m.parent_id, "background": m.background.is_some(),
         "archived": s.archived, "files_touched": m.files.len(), "commits": m.commits,
-    })
+    });
+    (row, service)
 }
 
 /// Branches of a project: local first, then remote, newest commit first in each.
@@ -1094,6 +1133,7 @@ mod tests {
         let ctx = Context {
             codex_home: None,
             graphs: &graphs,
+            stored: &NoShelf,
         };
         assert_eq!(p.get(&ctx, "projects", "").unwrap()["projects"], json!([]));
         assert_eq!(p.get(&ctx, "live", "").unwrap()["sessions"], json!([]));

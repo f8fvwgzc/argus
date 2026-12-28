@@ -34,6 +34,8 @@ pub(crate) enum Event {
     Error(String),
     /// Something the developer should know that is no reason for a failure.
     Warned(String),
+    /// The model's own list of steps: which of them it has marked as done, in their order.
+    Todo(Vec<bool>),
 }
 
 /// An id that can go back on the command line.

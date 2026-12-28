@@ -266,7 +266,7 @@ fn pull_request(dir: &Path, gh: &Path) -> Result<Value> {
 }
 
 /// `gh` for one call, which asks nothing and speaks of the repository in `dir`.
-fn alone(mut gh: Command, dir: &Path, args: &[&str]) -> Command {
+pub(crate) fn alone(mut gh: Command, dir: &Path, args: &[&str]) -> Command {
     gh.args(args)
         .current_dir(dir)
         .env("GH_PROMPT_DISABLED", "1")

@@ -206,11 +206,119 @@
    },
    "created_at": 1797390000,
    "updated_at": 1797391000
+  },
+  {
+   "project_id": "0718293a4b5c6d7e",
+   "project": "shop-mono",
+   "skipped": [],
+   "findings": [
+    {
+     "id": "f1",
+     "kind": "bug",
+     "severity": "high",
+     "title": "A returned order is shown as sent",
+     "body": "`returned` is missing in the list of states, so it falls back to the one before it.",
+     "file": "apps/web/src/account/order_state.tsx",
+     "line": 18,
+     "end_line": 18,
+     "side": "new",
+     "quote": "const states = ['paid', 'packed', 'sent'];",
+     "confidence": "high",
+     "fix": "Add `returned` to the list.",
+     "state": "open",
+     "reason": "",
+     "claims": {
+      "checked": 2,
+      "confirmed": 2,
+      "not_found": [],
+      "unknown": 0
+     }
+    },
+    {
+     "id": "f2",
+     "kind": "risk",
+     "severity": "medium",
+     "title": "The badge changes its colour for every page that uses it",
+     "body": "The new colours are set on the shared badge, which the admin pages use too.",
+     "file": "packages/ui/src/badge.tsx",
+     "line": 31,
+     "end_line": 31,
+     "side": "new",
+     "quote": "background: var(--state);",
+     "confidence": "high",
+     "fix": "Give the state its own variant of the badge.",
+     "state": "open",
+     "reason": "",
+     "claims": {
+      "checked": 2,
+      "confirmed": 2,
+      "not_found": [],
+      "unknown": 0
+     }
+    },
+    {
+     "id": "f3",
+     "kind": "risk",
+     "severity": "low",
+     "title": "No test for an order without a state",
+     "body": "Orders from before the change have no state at all.",
+     "file": "apps/web/test/account.orders.test.tsx",
+     "line": 52,
+     "end_line": 52,
+     "side": "new",
+     "quote": "it('shows every state', () => {",
+     "confidence": "high",
+     "fix": "Add a case with `state: undefined`.",
+     "state": "open",
+     "reason": "",
+     "claims": {
+      "checked": 2,
+      "confirmed": 2,
+      "not_found": [],
+      "unknown": 0
+     }
+    }
+   ],
+   "error": null,
+   "posted_url": null,
+   "provider": "openai",
+   "model": "gpt-5.5",
+   "effort": "high",
+   "id": "rev4",
+   "target": {
+    "kind": "pr",
+    "number": 57,
+    "base": "main",
+    "head": "argus/6-show-the-order-state",
+    "path": null
+   },
+   "title": "Show the order state on the account page",
+   "state": "idle",
+   "verdict": "request_changes",
+   "summary": "A returned order is shown wrongly, and the shared badge changes for every page.",
+   "base": "3d9e5c1a7b2f4e608192a3b4c5d6e7f801928374",
+   "head": "6b2d4f8a0c1e3a5c7e9b1d3f5a7c9e0b2d4f6a81",
+   "files": 6,
+   "additions": 148,
+   "deletions": 31,
+   "stage": {
+    "checks": "pass",
+    "merged": false,
+    "deployed": null
+   },
+   "tokens": {
+    "input": 236000,
+    "cached": 187000,
+    "output": 5100,
+    "reasoning": 3300
+   },
+   "created_at": 1797477600,
+   "updated_at": 1797478200
   }
  ],
  "claim_totals": {
-  "checked": 13,
-  "confirmed": 12,
+  "checked": 19,
+  "confirmed": 18,
   "not_found": 1,
   "unknown": 1
  }

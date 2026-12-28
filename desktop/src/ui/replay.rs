@@ -43,7 +43,7 @@ pub const MAX_ROWS: usize = 25;
 
 /// What the page has over and under its first tables: the header, the numbers, the button, the
 /// head of a card.
-const ABOVE_TABLES: f32 = 350.;
+const ABOVE_TABLES: f32 = 386.;
 /// Widest the words in the middle of an empty page get.
 const MIDDLE_WIDTH: gpui::Pixels = px(400.);
 

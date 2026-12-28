@@ -5,6 +5,7 @@
 //! All types are tolerant in the same way as [`super::models`].
 
 use serde::Serialize;
+use serde_json::{Value, json};
 
 use super::client::encode_component;
 use super::models::wire;
@@ -81,6 +82,33 @@ wire! {
         /// `"needs_you" | "finished" | "working" | "idle"`; see [`Project::state`].
         pub state: String,
         pub graph: Option<ProjectGraph>,
+        /// The services of a monorepo: folders inside the root. Empty: a plain project, and
+        /// every project of an engine before 0.6.0.
+        pub services: Vec<Service>,
+        /// The user made it from a folder; only such a project can be removed from Argus.
+        pub made: bool,
+    }
+
+    /// A service of a project.
+    pub struct Service {
+        /// The last part of the path, or the whole path when two services share it.
+        pub name: String,
+        /// Relative to the project's root, with `/` between its parts. This, not the name, is
+        /// what an issue and a session hold as their service.
+        pub path: String,
+    }
+
+    /// Answer of `POST projects` and of `POST projects/<id>`.
+    pub struct ProjectAnswer {
+        pub project: Project,
+    }
+
+    /// Answer of `DELETE projects/<id>`.
+    pub struct ProjectRemoved {
+        pub removed: bool,
+        /// It is still in the list, under the name that was found: Codex worked in its folder,
+        /// or Argus has a graph of it.
+        pub listed: bool,
     }
 
     /// Graph size of a project.
@@ -125,6 +153,9 @@ wire! {
         pub archived: bool,
         pub files_touched: i64,
         pub commits: i64,
+        /// The path of the service its folder lies in ([`Service::path`]); empty: at the root,
+        /// beside the services, or the project has none.
+        pub service: String,
     }
 
     /// Token use of a session or a trace event.
@@ -260,6 +291,8 @@ wire! {
         pub turns: i64,
         pub tokens: TokenUse,
         pub context_fill: Option<f64>,
+        /// As [`CodexSession::service`].
+        pub service: String,
     }
 
     /// `GET usage/series?range=`.
@@ -417,6 +450,49 @@ impl Project {
     pub fn state(&self) -> ProjectState {
         ProjectState::parse(&self.state)
     }
+
+    /// It has services: a monorepo.
+    pub fn has_services(&self) -> bool {
+        !self.services.is_empty()
+    }
+
+    /// The service with this path.
+    pub fn service(&self, path: &str) -> Option<&Service> {
+        self.services.iter().find(|s| s.path == path)
+    }
+
+    /// The name of the service with this path; the path itself for one that is not listed (an
+    /// issue keeps its service when the folder is gone).
+    pub fn service_name<'a>(&'a self, path: &'a str) -> &'a str {
+        self.service(path).map_or(path, |s| s.name.as_str())
+    }
+}
+
+/// Body of `POST projects`: the folder of a new project, as an absolute path, and the name the
+/// user gave it (`None`: the name that is found).
+pub fn make_project_body(root: &str, name: Option<&str>) -> Value {
+    match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => json!({ "root": root, "name": name }),
+        None => json!({ "root": root }),
+    }
+}
+
+/// Body of `POST projects/<id>` that gives a project a name; an empty one brings the found name
+/// back.
+pub fn rename_body(name: &str) -> Value {
+    json!({ "name": name.trim() })
+}
+
+/// Body of `POST projects/<id>` that sets the services of a project; `None`: the engine finds
+/// them again.
+pub fn services_body(services: Option<&[Service]>) -> Value {
+    json!({ "services": services })
+}
+
+/// `projects/<id>`, for the `POST` that changes a project and the `DELETE` that removes one the
+/// user made.
+pub fn project_change_path(id: &str) -> String {
+    project_path(id, false)
 }
 
 /// `projects`.
@@ -511,6 +587,95 @@ mod tests {
         assert_eq!(project.state(), ProjectState::Working);
         assert_eq!(project.graph.as_ref().map(|g| g.symbols), Some(9120));
         assert_eq!(project.remote_url, None);
+    }
+
+    /// A project of `GET projects` as the engine of 0.6.0 serves it, key for key.
+    const PROJECT: &str = r#"{"id":"312b3a94cc3473b0","name":"Shop","root":"/abs/work/shop","key_kind":"folder","missing":false,"remote_url":null,"default_branch":null,"current_branch":null,"sessions":0,"running":0,"waiting":0,"worktrees":0,"dirty_worktrees":0,"last_activity":0,"state":"idle","graph":null,"services":[{"name":"api","path":"apps/api"},{"name":"web","path":"apps/web"}],"made":true}"#;
+
+    #[test]
+    fn a_project_the_user_made_parses_with_its_services() {
+        let answer: ProjectAnswer = from_value(&serde_json::from_str(&format!(r#"{{"project":{PROJECT}}}"#)).unwrap());
+        let project = answer.project;
+        assert!(project.made && project.has_services());
+        assert_eq!((project.key_kind.as_str(), project.name.as_str()), ("folder", "Shop"));
+        assert_eq!(
+            project.services,
+            [
+                Service {
+                    name: "api".into(),
+                    path: "apps/api".into()
+                },
+                Service {
+                    name: "web".into(),
+                    path: "apps/web".into()
+                },
+            ]
+        );
+        assert_eq!(project.service("apps/web").map(|s| s.name.as_str()), Some("web"));
+        assert_eq!(project.service_name("apps/api"), "api");
+        assert_eq!(project.service_name("apps/gone"), "apps/gone");
+        assert_eq!(project.service("web"), None, "a service is known by its path");
+
+        let removed: ProjectRemoved = from_value(&json!({"removed": true, "listed": false}));
+        assert!(removed.removed && !removed.listed);
+    }
+
+    #[test]
+    fn a_project_of_an_older_engine_is_a_plain_one_nobody_made() {
+        let parsed: ProjectsResponse = from_value(&json!({"scanned_at": 1, "projects": [{
+            "id": "a1b2c3d4e5f60718", "name": "repo-a", "root": "/abs/repo-a", "key_kind": "git"}]}));
+        let project = &parsed.projects[0];
+        assert!(!project.made && !project.has_services());
+        assert_eq!(project.services, []);
+    }
+
+    #[test]
+    fn a_session_says_which_service_it_worked_in_wherever_it_is_listed() {
+        // `projects/<id>`.sessions and `GET sessions` (which adds the project).
+        let row = r#"{"id":"thread-2","title":"t","client":"cli","cwd":"/abs/work/shop/apps/api/src","worktree":"/abs/work/shop","branch":null,"start_sha":null,"model":"m","effort":null,"created_at":1,"updated_at":2,"ended_at":0,"turns":1,"status":"idle","tokens":{},"context_fill":null,"parent_id":null,"background":false,"archived":false,"files_touched":0,"commits":0,"project_id":"312b3a94cc3473b0","project":"shop","service":"apps/api"}"#;
+        let detail: ProjectDetail =
+            from_value(&serde_json::from_str(&format!(r#"{{"project":{PROJECT},"sessions":[{row}]}}"#)).unwrap());
+        assert_eq!(detail.sessions[0].service, "apps/api");
+        assert_eq!(detail.project.service_name(&detail.sessions[0].service), "api");
+        let all: SessionsResponse =
+            from_value(&serde_json::from_str(&format!(r#"{{"at":0,"total":1,"sessions":[{row}]}}"#)).unwrap());
+        assert_eq!(
+            (all.sessions[0].service.as_str(), all.sessions[0].project.as_str()),
+            ("apps/api", "shop")
+        );
+        // `GET live`.
+        let live: LiveResponse = from_value(&json!({"at": 0, "sessions": [
+            {"id": "thread-2", "status": "running", "context_fill": null, "last_event": 5, "service": "apps/api"},
+            {"id": "thread-3", "status": "running"}]}));
+        assert_eq!(live.sessions[0].service, "apps/api");
+        assert_eq!(
+            live.sessions[1].service, "",
+            "an older engine, or a session at the root"
+        );
+    }
+
+    #[test]
+    fn the_changes_of_a_project_say_only_what_changes() {
+        assert_eq!(
+            make_project_body("/abs/folder", Some(" Shop ")),
+            json!({"root": "/abs/folder", "name": "Shop"})
+        );
+        assert_eq!(make_project_body("/abs/folder", None), json!({"root": "/abs/folder"}));
+        assert_eq!(
+            make_project_body("/abs/folder", Some(" ")),
+            json!({"root": "/abs/folder"})
+        );
+        assert_eq!(rename_body("The shop"), json!({"name": "The shop"}));
+        let services = [Service {
+            name: "API".into(),
+            path: "apps/api".into(),
+        }];
+        assert_eq!(
+            services_body(Some(&services)),
+            json!({"services": [{"name": "API", "path": "apps/api"}]})
+        );
+        assert_eq!(services_body(None), json!({"services": null}), "find them again");
+        assert_eq!(project_change_path("a b"), "projects/a%20b");
     }
 
     #[test]

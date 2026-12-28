@@ -55,7 +55,7 @@ pub(crate) const ROW: Pixels = px(36.);
 pub(crate) const HEADER_ROW: Pixels = px(32.);
 /// What the window shows besides the rows of the cohorts table, scrolled to it: the page's header,
 /// the title of the card and its button.
-const AROUND_COHORTS: f32 = 240.;
+const AROUND_COHORTS: f32 = 276.;
 
 // ------------------------------------------------------------------------------------------
 // Data: what the page computes per row (pure, tested below)
@@ -1327,9 +1327,9 @@ pub(crate) mod tests {
 
     #[test]
     fn the_columns_fit_the_page() {
-        // 668 px is the page in the smallest window, next to the sidebar.
-        assert_fits(RuleTable::COLS, 668.);
-        assert_fits(CohortTable::COLS, 668.);
+        // The page in the smallest window, next to the rail and the sidebar.
+        assert_fits(RuleTable::COLS, theme::PAGE_MIN);
+        assert_fits(CohortTable::COLS, theme::PAGE_MIN);
     }
 
     #[test]

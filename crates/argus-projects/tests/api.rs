@@ -276,6 +276,7 @@ fn get(p: &Projects, f: &Fixture, path: &str, query: &str) -> anyhow::Result<Val
     let ctx = Context {
         codex_home: Some(&f.home),
         graphs: &graphs,
+        stored: &argus_projects::NoShelf,
     };
     p.get(&ctx, path, query)
 }
@@ -640,6 +641,7 @@ fn act(p: &Projects, f: &Fixture, id: &str, step: Value, busy: Option<&str>) -> 
     let ctx = Context {
         codex_home: Some(&f.home),
         graphs: &graphs,
+        stored: &argus_projects::NoShelf,
     };
     let call = argus_projects::Call {
         method: "POST",
@@ -700,6 +702,7 @@ fn a_worktree_is_looked_at_and_committed() {
     let ctx = Context {
         codex_home: Some(&f.home),
         graphs: &graphs,
+        stored: &argus_projects::NoShelf,
     };
     let far = argus_projects::Call {
         method: "POST",

@@ -2,12 +2,11 @@
 //! becomes rows of the conversation, and at the end its result is kept.
 //! What needs the daemon's database is here; `follow` and `ask` drive it.
 
-use crate::end_of;
 use crate::model::{Issue, Mode, Status, Thread, Told, BODY_MAX};
 use crate::rows::Rows;
 use crate::steps::{in_words, Steps};
 use crate::talk::{Ran, Talk};
-use crate::{lock, Host, Shared};
+use crate::{lock, move_to, prompt, tasks, Host, Shared};
 use anyhow::Result;
 use argus_memory::{remember_episode, Episode};
 use argus_projects::checkout;
@@ -127,6 +126,45 @@ impl Job {
         used
     }
 
+    /// Codex's own list of steps says which tasks are done, by their place in it. That
+    /// holds only while it has one step for each task, which is what a work run is asked
+    /// for. A mark is set and never taken away: what the developer ticked stays.
+    pub(crate) fn mark_tasks(&self, done: &[bool]) {
+        let Some(host) = self.host.upgrade() else {
+            return;
+        };
+        if self.task.mode != Mode::Work || !done.contains(&true) {
+            return;
+        }
+        let _writes = lock(&self.shared.writes);
+        let rows = Rows(host.store());
+        let Ok(mut issue) = rows.issue(&self.task.issue) else {
+            return;
+        };
+        let before = prompt::tasks_hash(&issue.tasks);
+        let news = issue.tasks.iter().zip(done).any(|(task, done)| *done && !task.done);
+        if issue.tasks.len() != done.len() || !news {
+            return;
+        }
+        for (task, done) in issue.tasks.iter_mut().zip(done) {
+            task.done |= *done;
+        }
+        // The thread set these marks itself, so it is not told of them.
+        let thread = issue.threads.get_mut(&self.provider());
+        if let Some(told) = thread.and_then(|thread| thread.told.as_mut()) {
+            if told.work_tasks == before {
+                told.work_tasks = prompt::tasks_hash(&issue.tasks);
+            }
+        }
+        issue.updated_at = host.now();
+        if rows.put_issue(&issue).is_err() {
+            eprintln!(
+                "argus: issue {}: the marks of its tasks could not be stored",
+                self.task.issue
+            );
+        }
+    }
+
     /// Keep what the run gave, then show that it is over: whoever sees it ended
     /// finds its result.
     pub(crate) fn finish(&self, stopped: bool, mut outcome: Outcome) {
@@ -162,11 +200,12 @@ impl Job {
             issue.plan.clone_from(&plan);
             let thread = issue.threads.get_mut(&self.provider());
             if let Some(told) = thread.and_then(|thread| thread.told.as_mut()) {
-                told.plan = crate::prompt::hash(&plan);
+                told.plan = prompt::hash(&plan);
             }
+            // The developer's marks went with the old plan.
+            issue.tasks = tasks::parse(&plan);
             if issue.status == Status::Backlog {
-                issue.status = Status::Todo;
-                issue.position = end_of(&rows.issues(&issue.project_id)?, Status::Todo);
+                move_to(rows, issue, Status::Todo)?;
             }
             issue.updated_at = host.now();
             Ok(())

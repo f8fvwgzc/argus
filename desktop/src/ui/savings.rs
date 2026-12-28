@@ -101,10 +101,10 @@ pub const BREAKS_NOTE: &str = "A break caused by Argus is a bug: the bytes Argus
 
 /// What the page has over and under the tables next to the holdout: the header, the numbers, the
 /// words of a card.
-const ABOVE_TABLES: f32 = 350.;
+const ABOVE_TABLES: f32 = 386.;
 /// What the window shows besides the rows of the sessions, scrolled to them: the page's header,
 /// the title of the card and its button.
-const AROUND_SESSIONS: f32 = 240.;
+const AROUND_SESSIONS: f32 = 276.;
 /// A session of the what-if is at least this wide; as many stand in a row as fit.
 const WHATIF_WIDTH: f32 = 420.;
 /// What the holdout and the causes of cache breaks need next to each other.
@@ -2296,7 +2296,7 @@ mod tests {
         assert_fits(HoldoutTable::COLS, HALF);
         assert_fits(Causes::COLS, HALF);
         assert_fits(Starts::COLS, HALF);
-        assert_fits(BreakTable::COLS, 668.);
+        assert_fits(BreakTable::COLS, theme::PAGE_MIN);
     }
 
     fn analysis() -> WhatIfAnalysis {

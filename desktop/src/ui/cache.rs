@@ -45,7 +45,7 @@ pub const GHOSTS_NOTE: &str = "Not called since the daemon started, but sent wit
                                script counts by its name there.";
 
 /// What the page has over and under its tables: the header, the numbers, the words of a card.
-const ABOVE_TABLES: f32 = 330.;
+const ABOVE_TABLES: f32 = 366.;
 
 /// One row of the "Fixed prefix" table, formatted.
 #[derive(Debug, Clone, PartialEq, Eq)]

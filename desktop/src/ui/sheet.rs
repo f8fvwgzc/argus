@@ -1,4 +1,4 @@
-//! How a full page under the Overview icon is filled (DESIGN.md section 2, "Full pages").
+//! How a full page under the Dashboard icon is filled (DESIGN.md section 2, "Full pages").
 //!
 //! - The page starts with the numbers that matter, in one row over its whole width ([`facts`]).
 //! - A card is as tall as what is in it ([`table_box`]): no card is stretched over an empty half.
@@ -439,7 +439,8 @@ mod tests {
     }
 
     /// The widths are those AppKit gives for the system font at 22 px semibold with digits of one
-    /// width. In the smallest window five cells share 668 px, so each has 100 px for its number.
+    /// width. In the smallest window five cells share
+    /// `theme::PAGE_MIN`, so each has more than 100 px for its number.
     #[test]
     fn a_number_is_not_cut_in_the_smallest_window() {
         let sides = f32::from(theme::LG) * 2. + 1.;
@@ -456,7 +457,7 @@ mod tests {
         // Words are cut as before instead of pushing the others out.
         assert_eq!(least_width("Every session"), sides);
         let row = ["0", "31", "12", "12,204,331", "1,205"].map(least_width);
-        assert!(row.iter().sum::<f32>() <= 668. - 2., "{row:?}");
+        assert!(row.iter().sum::<f32>() <= theme::PAGE_MIN - 2., "{row:?}");
     }
 
     #[test]

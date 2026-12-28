@@ -6,10 +6,17 @@
 //! folders that are gone, joined by the remote URL their sessions recorded
 //! (inferred). A gone folder whose remote matches a git project joins that
 //! project (inferred). Gone folders stay listed.
+//!
+//! A project the user made ([`Stored`] with `made`) adds its folder to the
+//! folders looked at, so it is listed when Codex never worked there. Its
+//! stored id wins over the one its folder gives now, and it stays itself when
+//! the folder is gone. A stored name and stored services win for any project.
 
 use crate::codex::{self, CodexConfig};
 use crate::git::{self, RefEntry, RepoOf, Status, WorktreeEntry};
+use crate::services::{self, Service};
 use crate::sessions::Session;
+use crate::stored::Stored;
 use crate::util::{base_name, canonical, par_map};
 use crate::Graph;
 use argus_core::stable_id;
@@ -49,9 +56,28 @@ pub(crate) struct Project {
     pub worktrees: Vec<Worktree>,
     pub refs: Vec<RefEntry>,
     pub graph: Option<Graph>,
+    /// Its services: the stored list, else what [`services::find`] found.
+    pub services: Vec<Service>,
+    /// The user made it: it has a stored record of its own.
+    pub made: bool,
 }
 
 impl Project {
+    /// The path of the service that the folder `cwd` is in, "" when it is in
+    /// none (the root, a folder beside the services, another place).
+    /// `worktree` is the checkout `cwd` is in, when the caller knows it.
+    pub(crate) fn service_of(&self, cwd: &str, worktree: Option<&Worktree>) -> String {
+        if self.services.is_empty() || cwd.is_empty() {
+            return String::new();
+        }
+        let worktree = worktree.or_else(|| self.worktree_of(cwd));
+        let base = worktree.map_or(self.root.as_str(), |w| w.entry.path.as_str());
+        let cwd = canonical(Path::new(cwd));
+        cwd.strip_prefix(canonical(Path::new(base)))
+            .map(|rel| services::holding(&self.services, rel))
+            .unwrap_or_default()
+    }
+
     /// The worktree whose path is `path` (as given or with links resolved).
     pub(crate) fn worktree(&self, path: &str) -> Option<&Worktree> {
         let wanted = path.trim_end_matches('/');
@@ -118,8 +144,40 @@ pub(crate) fn resolve(folder: &str) -> Resolved {
     }
 }
 
+/// What a folder that exists is a project by: (key, kind, root, a folder to
+/// run git in). The root of a repository is its main checkout as far as the
+/// common dir tells; [`build`] asks git for the rest.
+pub(crate) fn identity(res: Resolved) -> Option<(String, &'static str, String, Option<PathBuf>)> {
+    match res {
+        Resolved::Git(r) => {
+            let key = r.common_dir.to_string_lossy().to_string();
+            // The main worktree holds `<root>/.git`; others are fixed in `build`.
+            let root = if r.common_dir.file_name().is_some_and(|n| n == ".git") {
+                r.common_dir
+                    .parent()
+                    .map_or_else(|| r.toplevel.clone(), Path::to_path_buf)
+            } else {
+                r.toplevel.clone()
+            };
+            Some((key, "git", root.to_string_lossy().to_string(), Some(r.toplevel)))
+        }
+        Resolved::Folder(p) => {
+            let s = p.to_string_lossy().to_string();
+            Some((s.clone(), "folder", s, None))
+        }
+        Resolved::Missing => None,
+    }
+}
+
+/// The id a project with `key` has when nothing is stored of it.
+pub(crate) fn id_of(key: &str) -> String {
+    stable_id(&["project", key])
+}
+
 /// A project being assembled.
 struct Draft {
+    /// The stored id of a project the user made; else the key gives it.
+    id: Option<String>,
     key: String,
     key_kind: &'static str,
     root: String,
@@ -131,11 +189,13 @@ struct Draft {
 }
 
 /// Build a snapshot. `resolve_cached` maps a folder to its resolution (the
-/// caller caches it); `sessions` are newest first.
+/// caller caches it); `sessions` are newest first; `stored` is what the user
+/// made or named.
 pub(crate) fn build(
     home: &Path,
     sessions: &[Session],
     graphs: &[Graph],
+    stored: &[Stored],
     resolve_cached: &(dyn Fn(&str) -> Resolved + Sync),
 ) -> Snapshot {
     let config = codex::read_config(home);
@@ -161,6 +221,12 @@ pub(crate) fn build(
     {
         hints.entry(folder).or_insert(None);
     }
+    // The folder of each project the user made, with the first that names it.
+    let mut made: HashMap<&str, &Stored> = HashMap::new();
+    for s in stored.iter().filter(|s| s.made && !s.root.is_empty()) {
+        hints.entry(s.root.clone()).or_insert(None);
+        made.entry(s.root.as_str()).or_insert(s);
+    }
     let folders: Vec<String> = hints.keys().cloned().collect();
     let resolved = par_map(&folders, THREADS, |f| resolve_cached(f));
 
@@ -168,30 +234,33 @@ pub(crate) fn build(
     let mut by_key: HashMap<String, usize> = HashMap::new();
     let mut gone: Vec<(String, Option<String>)> = Vec::new();
     for (folder, res) in folders.iter().zip(resolved) {
-        let (key, kind, root, git_dir) = match res {
-            Resolved::Git(r) => {
-                let key = r.common_dir.to_string_lossy().to_string();
-                // The main worktree holds `<root>/.git`; others are fixed below.
-                let root = if r.common_dir.file_name().is_some_and(|n| n == ".git") {
-                    r.common_dir
-                        .parent()
-                        .map_or_else(|| r.toplevel.clone(), Path::to_path_buf)
-                } else {
-                    r.toplevel.clone()
-                };
-                (key, "git", root.to_string_lossy().to_string(), Some(r.toplevel))
-            }
-            Resolved::Folder(p) => {
-                let s = p.to_string_lossy().to_string();
-                (s.clone(), "folder", s, None)
-            }
-            Resolved::Missing => {
+        let mine = made.get(folder.as_str());
+        let Some((key, kind, root, git_dir)) = identity(res) else {
+            let Some(mine) = mine else {
                 gone.push((folder.clone(), hints.get(folder).cloned().flatten()));
                 continue;
-            }
+            };
+            // A project the user made stays itself when its folder is gone: it
+            // joins no other by a remote, and keeps its id.
+            let i = *by_key.entry(format!("made:{}", mine.id)).or_insert_with(|| {
+                drafts.push(Draft {
+                    id: Some(mine.id.clone()),
+                    key: folder.clone(),
+                    key_kind: "folder",
+                    root: folder.clone(),
+                    missing: true,
+                    git_dir: None,
+                    remote_url: None,
+                    folders: Vec::new(),
+                });
+                drafts.len() - 1
+            });
+            drafts[i].folders.push(folder.clone());
+            continue;
         };
         let i = *by_key.entry(key.clone()).or_insert_with(|| {
             drafts.push(Draft {
+                id: None,
                 key,
                 key_kind: kind,
                 root,
@@ -203,6 +272,11 @@ pub(crate) fn build(
             drafts.len() - 1
         });
         drafts[i].folders.push(folder.clone());
+        // The stored id wins over the one the folder gives now (it became a
+        // repository, say): issues and chats are kept under the stored one.
+        if let Some(mine) = mine.filter(|_| drafts[i].id.is_none()) {
+            drafts[i].id = Some(mine.id.clone());
+        }
     }
 
     // Repository facts for every git project, then the status of every worktree.
@@ -262,6 +336,7 @@ pub(crate) fn build(
         };
         let i = *by_key.entry(format!("{kind}:{key}")).or_insert_with(|| {
             drafts.push(Draft {
+                id: None,
                 key,
                 key_kind: kind,
                 root: folder.clone(),
@@ -275,17 +350,21 @@ pub(crate) fn build(
         drafts[i].folders.push(folder);
     }
 
-    let mut projects = Vec::with_capacity(drafts.len());
+    let mut projects: Vec<Project> = Vec::with_capacity(drafts.len());
     let mut by_folder = HashMap::new();
+    // The stored services of each project, `None` where they are to be found.
+    let mut kept: Vec<Option<Vec<Service>>> = Vec::with_capacity(drafts.len());
     for (i, d) in drafts.into_iter().enumerate() {
         let (worktree_entries, refs) = facts_of.remove(&i).unwrap_or_default();
         let worktrees = worktrees_of.remove(&i).unwrap_or_default();
         debug_assert_eq!(worktree_entries.len(), worktrees.len());
         let current_branch = worktrees.first().and_then(|w| w.entry.branch.clone());
-        let name = workspaces
-            .labels
-            .get(&d.root)
-            .cloned()
+        let id = d.id.clone().unwrap_or_else(|| id_of(&d.key));
+        let record = stored.iter().find(|s| s.id == id);
+        let name = record
+            .map(|s| s.name.clone())
+            .filter(|name| !name.is_empty())
+            .or_else(|| workspaces.labels.get(&d.root).cloned())
             .unwrap_or_else(|| match d.key_kind {
                 "remote" => d.key.rsplit('/').next().unwrap_or(&d.key).to_string(),
                 _ => base_name(&d.root),
@@ -294,8 +373,9 @@ pub(crate) fn build(
         for f in &d.folders {
             by_folder.insert(f.clone(), projects.len());
         }
+        kept.push(record.and_then(|s| s.services.clone()));
         projects.push(Project {
-            id: stable_id(&["project", &d.key]),
+            id,
             key_kind: d.key_kind,
             name,
             root: d.root,
@@ -306,7 +386,20 @@ pub(crate) fn build(
             worktrees,
             refs,
             graph,
+            services: Vec::new(),
+            made: record.is_some_and(|s| s.made),
         });
+    }
+    // Each project's services: what is stored, else what its folder shows.
+    let places: Vec<(Option<Vec<Service>>, &Project)> = kept.into_iter().zip(&projects).collect();
+    let found = par_map(&places, THREADS, |(kept, p)| match kept {
+        Some(list) => list.iter().take(services::SERVICES_MAX).cloned().collect(),
+        None if p.missing => Vec::new(),
+        None => services::find(Path::new(&p.root)),
+    });
+    drop(places);
+    for (p, services) in projects.iter_mut().zip(found) {
+        p.services = services;
     }
     Snapshot {
         built: Instant::now(),

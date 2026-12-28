@@ -22,9 +22,9 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, ElementId, Entity, FollowMode, FontWeight,
-    ImageSource, InteractiveElement as _, IntoElement, ListAlignment, ListState, ObjectFit, ParentElement as _, Pixels,
-    Render, Resource, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled, StyledImage as _, Window,
-    div, img, list, px, relative,
+    ImageSource, InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState, ObjectFit,
+    ParentElement as _, Pixels, Render, Resource, SharedString, StatefulInteractiveElement as _, StyleRefinement,
+    Styled, StyledImage as _, Window, div, img, list, px, relative,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::text::{TextView, TextViewState, TextViewStyle};
@@ -53,6 +53,8 @@ const ADDRESS_CHARS: usize = 300;
 const COMPARED: usize = 2_000;
 /// Characters at the beginning of an answer that make it the same one after a restart.
 const KNOWN_BY: usize = 80;
+/// How far the words of a numbered task stand from the left edge of the list.
+const TASK_INDENT: Pixels = px(18.);
 
 /// What a step did; picks its icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +201,76 @@ type CustomRow = Rc<dyn Fn(u64, &mut Window, &mut App) -> AnyElement>;
 /// Markdown and its parsed form, by the number of the row or the step it is in.
 type Texts = HashMap<u64, (SharedString, Entity<TextViewState>)>;
 
+/// The same for a text that is drawn in pieces ([`pieces`]): by the row and the place of the
+/// piece in it.
+type PieceTexts = HashMap<(u64, usize), (SharedString, Entity<TextViewState>)>;
+
+/// A part of what the agent said, as it is drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Piece {
+    /// Markdown.
+    Words(String),
+    /// The files of a task of a plan: what stands after `Files:` under its numbered line.
+    Files(String),
+}
+
+/// A line that begins a numbered task: `3. Title` or `3) Title`.
+fn is_numbered(line: &str) -> bool {
+    let line = line.trim_start();
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=3).contains(&digits)
+        && matches!(line.as_bytes().get(digits), Some(b'.' | b')'))
+        && line[digits + 1..].starts_with(' ')
+}
+
+/// What stands after `Files:` in a line that is indented under a task; `None` for another line.
+fn files_of(line: &str) -> Option<&str> {
+    let inner = line.trim_start();
+    let files = inner.strip_prefix("Files:").filter(|_| inner.len() < line.len())?;
+    Some(files.trim()).filter(|files| !files.is_empty())
+}
+
+/// Whether [`pieces`] can find more than one piece: asked first, for every text.
+fn has_files(text: &str) -> bool {
+    text.contains("Files:") && pieces(text).len() > 1
+}
+
+/// The text of the agent in the pieces it is drawn in. A plan names the files of a task in a
+/// line of its own under the task (`   Files: a.rs, b.rs`); markdown takes that line as more
+/// words of the task and draws both as one line. Here it becomes a piece of its own, which is
+/// drawn under the task in small quiet text. Only how it is drawn: the text stays as it is.
+/// A text without such a line is one piece.
+fn pieces(text: &str) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let mut words = String::new();
+    // In a block of code nothing is a task; `task`: the line before began one.
+    let (mut fenced, mut task) = (false, false);
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\n', '\r']);
+        if bare.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        match files_of(bare).filter(|_| task && !fenced) {
+            Some(files) => {
+                pieces.push(Piece::Words(std::mem::take(&mut words).trim_end().to_string()));
+                pieces.push(Piece::Files(files.to_string()));
+                task = false;
+            }
+            None => {
+                words.push_str(line);
+                task = !fenced && is_numbered(bare);
+            }
+        }
+    }
+    if pieces.is_empty() {
+        return vec![Piece::Words(words)];
+    }
+    if !words.trim().is_empty() {
+        pieces.push(Piece::Words(words.trim_end().to_string()));
+    }
+    pieces
+}
+
 /// The transcript list.
 pub struct ChatView {
     blocks: Vec<Block>,
@@ -207,6 +279,8 @@ pub struct ChatView {
     folder: Option<Arc<Path>>,
     /// What the agent said.
     texts: Texts,
+    /// What the agent said in a text that names the files of tasks; parsed when it is drawn first.
+    pieces: PieceTexts,
     /// What the user said, and what the opened steps show; parsed when it is drawn first.
     bubbles: Texts,
     details: Texts,
@@ -214,6 +288,9 @@ pub struct ChatView {
     open_steps: HashSet<u64>,
     whole_bubbles: HashSet<u64>,
     custom: Option<CustomRow>,
+    /// Shown from its beginning and not followed since ([`Self::from_start`]): the way to the
+    /// newest row is not offered, the reader has not left it.
+    at_start: bool,
 }
 
 impl ChatView {
@@ -232,12 +309,14 @@ impl ChatView {
             list,
             folder: None,
             texts: HashMap::new(),
+            pieces: HashMap::new(),
             bubbles: HashMap::new(),
             details: HashMap::new(),
             open_groups: HashSet::new(),
             open_steps: HashSet::new(),
             whole_bubbles: HashSet::new(),
             custom: None,
+            at_start: false,
         }
     }
 
@@ -256,6 +335,7 @@ impl ChatView {
         self.blocks.clear();
         self.folder = None;
         self.texts.clear();
+        self.pieces.clear();
         self.bubbles.clear();
         self.details.clear();
         self.open_groups.clear();
@@ -263,6 +343,7 @@ impl ChatView {
         self.whole_bubbles.clear();
         self.list.reset(0);
         self.list.set_follow_mode(FollowMode::Tail);
+        self.at_start = false;
         cx.notify();
     }
 
@@ -274,13 +355,29 @@ impl ChatView {
     /// Follows the newest block again (after the user sent something).
     pub fn follow(&mut self, cx: &mut Context<Self>) {
         self.list.set_follow_mode(FollowMode::Tail);
+        self.at_start = false;
+        cx.notify();
+    }
+
+    /// Shows the beginning and stays there until [`Self::follow`] is called: for a page whose
+    /// own head is the first row.
+    pub fn from_start(&mut self, cx: &mut Context<Self>) {
+        self.list.set_follow_mode(FollowMode::Normal);
+        self.list.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
+        self.at_start = true;
         cx.notify();
     }
 
     fn is_parsed(&self, ix: usize, cx: &App) -> bool {
         let is_parsed = |texts: &Texts, id| texts.get(id).is_none_or(|(_, state)| !state.read(cx).is_parsing());
         match self.blocks.get(ix) {
-            Some(Block::Text { id, .. }) => is_parsed(&self.texts, id),
+            Some(Block::Text { id, .. }) => {
+                let pieces = self.pieces.iter().filter(|((row, _), _)| row == id);
+                is_parsed(&self.texts, id) && pieces.into_iter().all(|(_, (_, state))| !state.read(cx).is_parsing())
+            }
             Some(Block::User { id, .. }) => is_parsed(&self.bubbles, id),
             Some(Block::Steps { steps, .. }) => steps.iter().all(|step| is_parsed(&self.details, &step.id)),
             _ => true,
@@ -309,6 +406,7 @@ impl ChatView {
             .filter_map(|(id, text)| Some((*numbers.texts.get(&id)?, text)))
             .collect();
         // Little enough to be parsed again where it is drawn.
+        self.pieces.clear();
         self.bubbles.clear();
         self.details.clear();
         self.replace(blocks, &kept, cx);
@@ -316,7 +414,10 @@ impl ChatView {
 
     fn replace(&mut self, blocks: Vec<Block>, kept: &[(usize, usize)], cx: &mut Context<Self>) {
         for block in &blocks {
-            if let Block::Text { id, text } = block {
+            // A text that is drawn in pieces is parsed piece by piece, where it is drawn.
+            if let Block::Text { id, text } = block
+                && !has_files(text)
+            {
                 parsed(&mut self.texts, *id, text, cx);
             }
         }
@@ -344,6 +445,7 @@ impl ChatView {
         let inner = match block {
             Block::User { id, text } => self.bubble(ix, id, text, &p, cx),
             Block::Pictures { id, files } => pictures(id, &files, &p),
+            Block::Text { id, text } if has_files(&text) => self.in_pieces(id, &text, &p, cx),
             Block::Text { id, .. } => match self.texts.get(&id) {
                 Some((_, state)) => words_in(state, self.folder.clone()).into_any_element(),
                 None => div().into_any_element(),
@@ -364,6 +466,37 @@ impl ChatView {
                 .child(inner),
         )
         .into_any_element()
+    }
+
+    /// What the agent said with the files of each task in a line of its own under the task
+    /// ([`pieces`]). Every piece is a text view: all of it can be selected and copied.
+    fn in_pieces(&mut self, id: u64, text: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let font = StyleRefinement::default()
+            .font_family(theme::FONT)
+            .text_size(theme::LABEL)
+            .line_height(relative(1.5))
+            .text_color(p.dim);
+        let rows = pieces(text).into_iter().enumerate().map(|(at, piece)| match piece {
+            Piece::Words(words) => {
+                let state = parsed_in(&mut self.pieces, (id, at), &words.into(), cx);
+                words_in(&state, self.folder.clone()).into_any_element()
+            }
+            Piece::Files(files) => {
+                let shown = as_written(&format!("Files: {files}"));
+                let state = parsed_in(&mut self.pieces, (id, at), &shown, cx);
+                div()
+                    .w_full()
+                    // Under the words of the task, not under its number.
+                    .pl(TASK_INDENT)
+                    .pb(theme::XS)
+                    .text_size(theme::LABEL)
+                    .line_height(relative(1.5))
+                    .text_color(p.dim)
+                    .child(verbatim(TextView::new(&state), font.clone()))
+                    .into_any_element()
+            }
+        });
+        v_flex().w_full().children(rows).into_any_element()
     }
 
     fn bubble(&mut self, ix: usize, id: u64, text: SharedString, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -542,6 +675,15 @@ impl ChatView {
 
 /// The parsed form of `markdown`. One that only grew is not parsed from its beginning.
 fn parsed(texts: &mut Texts, id: u64, markdown: &SharedString, cx: &mut App) -> Entity<TextViewState> {
+    parsed_in(texts, id, markdown, cx)
+}
+
+fn parsed_in<K: std::hash::Hash + Eq>(
+    texts: &mut HashMap<K, (SharedString, Entity<TextViewState>)>,
+    id: K,
+    markdown: &SharedString,
+    cx: &mut App,
+) -> Entity<TextViewState> {
     let (shown, state) = texts
         .entry(id)
         .or_insert_with(|| (markdown.clone(), cx.new(|cx| TextViewState::markdown(markdown, cx))));
@@ -629,7 +771,7 @@ impl Render for ChatView {
         // Not at the end and not following: offer the way back. The list says `is_scrolled_to_end`
         // only when it has measured every row, and a long chat is never measured whole.
         let below = self.list.max_offset_for_scrollbar().y + self.list.scroll_px_offset_for_scrollbar().y;
-        let behind = !self.list.is_following_tail() && below > px(1.);
+        let behind = !self.at_start && !self.list.is_following_tail() && below > px(1.);
         div()
             .id("chat")
             .relative()
@@ -659,7 +801,7 @@ impl Render for ChatView {
                                 .text_size(theme::LABEL)
                                 .text_color(p.dim)
                                 .child("Jump to latest")
-                                .child(Icon::new(IconName::ArrowDown).size(px(12.)))
+                                .child(icons::dense_kit(IconName::ArrowDown).size(px(12.)))
                                 .on_click(cx.listener(|this, _, _, cx| this.follow(cx))),
                         ),
                 )
@@ -1149,6 +1291,53 @@ mod tests {
             id,
             text: text.to_string().into(),
         }
+    }
+
+    #[test]
+    fn the_files_of_a_task_are_a_piece_of_their_own() {
+        let words = |text: &str| Piece::Words(text.into());
+        let files = |text: &str| Piece::Files(text.into());
+        let plan = "### Goal\nCharge once.\n\n## Tasks\n1. Read the state\n   Files: apps/web/src/api/orders.ts\n\
+                    2. Show it\n   Files: a.tsx, b.tsx\n3. Tests\n\nThat is all.\n";
+        assert_eq!(
+            pieces(plan),
+            [
+                words("### Goal\nCharge once.\n\n## Tasks\n1. Read the state"),
+                files("apps/web/src/api/orders.ts"),
+                words("2. Show it"),
+                files("a.tsx, b.tsx"),
+                words("3. Tests\n\nThat is all."),
+            ]
+        );
+        assert!(has_files(plan));
+        // Nothing of the text is lost or changed but the line ends around a piece.
+        let again: Vec<String> = pieces(plan)
+            .into_iter()
+            .map(|piece| match piece {
+                Piece::Words(text) => text,
+                Piece::Files(text) => format!("   Files: {text}"),
+            })
+            .collect();
+        assert_eq!(again.join("\n"), plan.trim_end());
+        // A text that grows: the line that is being written is the last piece.
+        assert_eq!(pieces("1. One\n   Files: a.rs")[1], files("a.rs"));
+
+        // Any other text is one piece, as it is: it is drawn as before.
+        for text in [
+            "",
+            "Files: a.rs is where it is.",
+            "1. One\nFiles: a.rs\n",
+            "Some words\n   Files: a.rs\n",
+            "1. One\n\n   Files: a.rs\n",
+            "1. One\n   Files:\n",
+            "```\n1. One\n   Files: a.rs\n```\n",
+            "- One\n  Files: a.rs\n",
+        ] {
+            assert_eq!(pieces(text), [words(text)], "{text:?}");
+            assert!(!has_files(text), "{text:?}");
+        }
+        assert!(is_numbered("12) Twelve") && is_numbered("  3. Three"));
+        assert!(!is_numbered("3.Three") && !is_numbered("1234. Year") && !is_numbered(". One"));
     }
 
     #[test]

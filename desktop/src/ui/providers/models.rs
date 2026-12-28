@@ -269,7 +269,7 @@ impl ProvidersPage {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(move |this, _, _, cx| this.add(&id, model.clone(), cx)))
-                .child(icons::plus().size(px(12.)).flex_none().text_color(p.dim))
+                .child(icons::dense::plus().size(px(12.)).flex_none().text_color(p.dim))
                 .child(div().flex_1().min_w_0().truncate().child(label))
                 .children(other.map(|id| {
                     div()

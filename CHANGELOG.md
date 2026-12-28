@@ -1,5 +1,105 @@
 # Changelog
 
+## v0.6.0 (2026-12-28)
+
+The window of the app is laid out again, and the work of a project is in one place. Issues, chats, reviews and
+settings stay where they are stored. An app of 0.6.0 with an older engine shows the six statuses a board had, and
+Settings → Board says that the engine has to be updated.
+
+- **One window with a rail of icons.** At the left edge are three icons, Projects (⌘1), Repository (⌘2) and
+  Dashboard (⌘3), and at the foot a button for light and dark, Search (⌘K), Settings (⌘,) and a dot for the
+  engine. The moon switches to dark and the sun back to light, and Settings → Appearance shows it. The sidebar
+  next to them
+  lists what the chosen icon has. ⌘B hides the sidebar and the rail stays. A list column stands beside
+  Conversations and Reviews; ⌘\ hides it, and in a window narrower than 1,200 points it makes room for what is
+  open. The top of a page such as the board says where you are, for example "Projects / Board". A window without
+  a remembered size opens at 1320×820, and the smallest is 1040×640.
+- **What moved where.** Live, Board, Code review and Chat are under Projects: Projects → Board, Projects →
+  Conversations (with the kinds Chats, Sessions and Live in a control over the list) and Projects → Reviews. The
+  tabs of a project are under Repository: Worktrees, Branches, Changes (the Review tab of 0.5.5), Tables and Flame
+  graph. Overview is called Dashboard, and its pages are grouped in the sidebar. The project that you choose is the
+  same under Projects and Repository. The keys ⌘4, ⌘5 and ⌘6 are gone. The app opens on the place that took the
+  role of the one you left in 0.5.5.
+- **Settings are in the main window.** The gear, ⌘, and "Settings…" in the menus open a place of the main window
+  with eight pages in four groups: AI providers and Code review; Board; Proxy, Codex and Tokens; Appearance and
+  Updates. Back leads to where you were. There is no Settings window any more.
+- **Colours and shapes.** White pages, cool grey for the sidebar and the rail, navy for links, running dots and
+  progress, and a main button that is black (white in the dark version). Icons are drawn with a thinner line, and
+  corners are rounder. A place that comes in fades in; with Reduce motion of macOS it is shown at once.
+- **The statuses of a board are yours.** Settings → Board, or "Statuses" over a board, lists the statuses of a
+  project: 1 to 12, each with a name, one of eight colours and a kind (Backlog, Todo, In progress, On hold, Done,
+  Canceled). Argus moves an issue by the kind, and the rules of the AI providers go by it, so a status can have
+  any name. Nothing is sent before Save. A board starts with the six statuses it had, now in the order Backlog,
+  Todo, In progress, On hold, Done, Canceled.
+- **The board.** Over the columns are the name of the board, the open issues, "Statuses" and "New issue", and a
+  row of filters: words of a title or a text, one service, "Has a plan", "Running" and "With context". A column is
+  as high as its cards and has "New issue" at its foot. A card shows the status as a coloured dot, the service or
+  the number, the title, a thin bar while a model works on it, and one line such as "plan 2/5", "task 2 of 5", "run
+  failed" or "pull request open".
+- **An issue from the plan to the work.** While an issue is planned, its page is one column: title, text, the plan
+  with its tasks and their files, what the model gets (contexts, service, branch), and the conversation. "Start" in
+  the strip begins the work ("Start work" before). From then on the page is the conversation, and what the issue is
+  stands in a panel at the right that can be folded. The strip names four stages: Plan, Run, Speed, Review.
+- **Tasks of a plan.** A plan that a model writes ends with numbered tasks, each with the files it is about. They
+  are shown with tick boxes on the page and on the panel, and a card counts them. The model that does the work gets
+  them, and Codex marks those it has done when its own list of steps has as many entries.
+- **After the run.** The panel has a group "Then" with four rows: Changes (files and lines changed), Flame graph
+  (the newest recording), Pull request (number, state, whether it can be merged) and Review (its findings). Each
+  leads to its page. When the branch does not merge into its base, the files that conflict are named. "Ask Codex
+  to fix the conflicts" and "Ask Codex to fix the findings" put a text into the message box; you send it. Argus
+  commits, pushes, opens a pull request and posts a review where you click for it, as before. It does none of it
+  by itself, and it never merges.
+- **Projects you make.** "New project" in the sidebar makes a project of a folder: a git repository, or a plain
+  folder. A folder inside a repository gives the project of that repository. Argus writes nothing into the folder.
+  The menu of a project renames it in Argus and, for one you made, removes it from Argus; the folder, its issues
+  and its chats stay.
+- **Services of a monorepo.** Argus finds the folders a repository is made of, from `package.json`,
+  `pnpm-workspace.yaml`, `go.work` and `Cargo.toml` at the root, or from the folders one and two levels down that
+  hold a manifest. You can change the list. The sidebar and the board can be narrowed to one service, which also
+  narrows the lists of Sessions and Live. An issue can be about one service, and the model is then told which
+  folder that is.
+- **What the engine gained.** A board has columns of the project's own (`GET board?project=<id>` sends them,
+  `PUT` or `POST board/columns?project=<id>` sets them). An issue has `column`, `service` and `tasks`.
+  `GET board/issues/<id>/after` says what the work has come to: the changes against the base, conflicts (tried
+  with `git merge-tree`, which changes no file), the pull request (looked for with your `gh` when the call asks
+  with `remote=1`, and not otherwise), the newest review and the newest flame-graph recording. `POST projects`,
+  `PATCH projects/<id>` and `DELETE projects/<id>` make, change and forget a project; every project has
+  `services` and `made`, and every session row has `service`. The calls are described in `docs/ARCHITECTURE.md`
+  and `desktop/DESIGN.md`.
+- **Not in this version.**
+  - The tasks of a plan can be ticked in the app, and changed through the plan's text: "Edit" changes the text,
+    and after "Save" the tasks are the ones its part "## Tasks" names (a task whose title stands keeps its tick).
+    There is no editor for single tasks and no dragging. The marks of the old tasks go when a model writes the
+    plan again.
+  - The page of an issue shows the plan as tasks and text. It draws no diagram of a plan.
+  - The card "What Codex gets" shows the contexts, the service, the branch and the folder. It does not list the
+    files and facts that Argus's graph adds to a request.
+  - The typeface is the system's, as in 0.5.5: Argus downloads no font.
+  - Codex marks tasks while it works; Claude does not, so with Claude you tick them.
+  - A run still starts at the top folder of the issue's worktree, also for an issue that is about one service, and
+    the service of an issue is not checked against the list of the project.
+  - The filters of the board do not narrow the contexts.
+  - Conflicts are looked for in committed work, not in work that is not committed, and at most 1,000 files are
+    named. A card says "pull request open" once the page of its issue was opened, not before.
+  - The header of an issue has no main button once the work has started; "Continue work" is at the message box.
+    In a narrow window the opened panel lies over the ends of the conversation's lines; the message box makes
+    room for it, so its buttons stay in reach.
+  - A project made of a plain folder does not take over the repositories inside it, and a made project cannot be
+    moved to another folder. Work on an issue needs a git repository: "Start" in a project that is a plain
+    folder is refused, and the refusal names the repositories the folder holds, each of which is a project of
+    its own. The sidebar has no way to remove a project that you did not make.
+  - Going back to 0.5.5: it reads what 0.6.0 stored. An issue that 0.5.5 then writes (a move, an edit, a run)
+    loses its tasks, its service and its own status; the plan's text, the kind and the statuses of the board
+    stay.
+  - A Live window of its own, columns whose width can be dragged, and a GitHub App for the reviews are still not
+    built.
+  - The layout was checked by tests, in pictures that the app's own code draws from sample data without a
+    window, and against a test engine. The app was also started in a real window with sample data, and its log
+    shows no fault; nobody looked at that window or clicked in it before the release. The work on an issue was
+    not tried with the real Codex or a real model, and the real `gh` was not run. That Codex marks the tasks
+    rests on names read in the Codex program, not on a stream that was seen.
+- 5,543 tests of the engine and 590 of the app pass.
+
 ## v0.5.5 (2026-12-28)
 
 0.5.4 began to tell a test that only sends a message into a queue apart from a test that runs the code behind it. Some

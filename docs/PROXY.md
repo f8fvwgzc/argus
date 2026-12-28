@@ -1636,8 +1636,9 @@ for `/mcp`; only where the daemon listens for other machines too (a container) d
 take any `Host`. Codex and Claude Code send no `Origin`.
 
 On a Mac, a program that runs in a sandbox is refused what only the user may ask for: every request to
-the chats, the Board, the reviews and the AI providers that does more than read, and
-`POST projects/<id>/git`. Codex runs its commands in a sandbox, and one that has the network could
+the chats, the Board, the reviews and the AI providers that does more than read,
+`POST projects/<id>/git`, and making, naming or forgetting a project (`POST projects`, `PATCH` and
+`DELETE projects/<id>`). Codex runs its commands in a sandbox, and one that has the network could
 otherwise answer the question about itself. Codex itself is refused the same: when its network proxy
 is on, the request of a command comes from there. Argus asks macOS which program has the other end of
 the connection; when that cannot be told, the request is refused too. Another proxy on this Mac hides

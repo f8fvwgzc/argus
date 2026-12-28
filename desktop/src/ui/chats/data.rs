@@ -25,7 +25,7 @@ use crate::api::chat::{
 use crate::api::projects::{ProjectDetail, project_path};
 use crate::api::{ApiError, Client};
 use crate::panel;
-use crate::state::{AppState, Section};
+use crate::state::AppState;
 use crate::ui::projects::data::{Fetch, Remote, fetch, get, load, post, post_slow};
 use crate::ui::widgets::Tone;
 
@@ -174,7 +174,7 @@ impl ChatData {
     /// panel when it opens.
     pub fn follow(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let (project, refreshes) = (state.place.chat_project.clone(), state.refreshes);
+        let (project, refreshes) = (state.chosen_project().cloned(), state.refreshes);
         let project = project.map(|id| id.to_string());
         if self.query.project != project {
             self.query.project = project;
@@ -196,12 +196,12 @@ impl ChatData {
     fn wanted(&self, cx: &Context<Self>) -> bool {
         let state = self.state.read(cx);
         let is_seen = state.main_window_visible || panel::is_open(cx);
-        is_seen && (state.place.section == Section::Chat || state.prefs.chats)
+        // Not before the user opened the chats once: the first question starts Codex.
+        is_seen && (state.place.is_chats() || state.prefs.chats)
     }
 
     fn is_list_shown(&self, cx: &Context<Self>) -> bool {
-        let state = self.state.read(cx);
-        state.main_window_visible && state.place.section == Section::Chat
+        self.state.read(cx).shows_chat()
     }
 
     /// Asks for the open chats now, and again while somebody looks.
@@ -498,7 +498,7 @@ impl ChatData {
     /// The page of this chat is the one that is open; `None`: the page that starts one.
     fn is_shown(&self, chat: Option<&SharedString>, cx: &App) -> bool {
         let place = &self.state.read(cx).place;
-        place.section == Section::Chat && place.chat.as_ref() == chat
+        place.is_chats() && place.chat.as_ref() == chat
     }
 
     /// Opens a chat that was just made, if the page it was asked for on (`from`) is still shown.

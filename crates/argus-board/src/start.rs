@@ -8,7 +8,7 @@ use crate::route::{route, Names};
 use crate::rows::Rows;
 use crate::run::Slot;
 use crate::talk::Ran;
-use crate::{ask, end_of, follow, lock, project, Board, Brief, BriefAsk, Call, Host};
+use crate::{ask, follow, lock, move_to, project, Board, Brief, BriefAsk, Call, Host};
 use anyhow::{bail, Result};
 use argus_projects::{checkout, ProjectInfo};
 use argus_providers::{ApiAsk, ProviderId, Use};
@@ -205,8 +205,7 @@ impl Board {
         }
         let begin = |rows: &Rows, issue: &mut Issue| {
             if issue.status != Status::InProgress {
-                issue.status = Status::InProgress;
-                issue.position = end_of(&rows.issues(&issue.project_id)?, Status::InProgress);
+                move_to(rows, issue, Status::InProgress)?;
                 issue.updated_at = host.now();
             }
             Ok(())
@@ -333,9 +332,24 @@ impl Board {
     /// as none was made yet or it was removed once the work was merged.
     fn place(&self, host: &dyn Host, slot: &Slot, project: &ProjectInfo, issue: &Issue, mode: Mode) -> Result<PathBuf> {
         if mode == Mode::Work && !project.git {
+            // A folder of repositories is not made one: the work belongs to one of them.
+            let inside = repositories_in(&project.root);
+            if inside.is_empty() {
+                bail!(
+                    "{} is not a git repository, so there is no worktree to work in: run `git init` there and commit first",
+                    project.name
+                );
+            }
             bail!(
-                "{} is not a git repository, so there is no worktree to work in: run `git init` there and commit first",
-                project.name
+                "{} is not a git repository, so there is no worktree to work in. It holds the {} {}: work on an issue \
+                 of the project of one of them",
+                project.name,
+                if inside.len() == 1 {
+                    "repository"
+                } else {
+                    "repositories"
+                },
+                inside.join(", ")
             );
         }
         let there = folder(project, issue);
@@ -369,4 +383,21 @@ impl Board {
         })?;
         Ok(made.path)
     }
+}
+
+/// The names of the folders directly in `root` that are git repositories, sorted, at
+/// most six. Only names are read.
+fn repositories_in(root: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().join(".git").exists())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort();
+    names.truncate(6);
+    names
 }

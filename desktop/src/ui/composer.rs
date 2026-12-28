@@ -69,7 +69,7 @@ fn joined(older: &str, newer: &str) -> String {
 pub fn stop_button(id: &'static str, on_stop: impl Fn(&mut App) + 'static) -> Button {
     Button::new(id)
         .label("Stop")
-        .icon(icons::stop().size(px(12.)))
+        .icon(icons::dense::stop().size(px(12.)))
         .small()
         .rounded(theme::RADIUS_BUTTON)
         .on_click(move |event, _, cx| {

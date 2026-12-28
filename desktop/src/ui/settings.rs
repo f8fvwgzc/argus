@@ -1,6 +1,8 @@
 //! Settings: everything of the web page's Settings and Connect Codex dialogs, plus the groups
-//! the page never had (DESIGN.md §2 and §5). It is a window of its own with
-//! one page at a time, chosen in its sidebar:
+//! the page never had (DESIGN.md §2 and §5). It is a place of the main window (the gear of the
+//! rail, ⌘,) with one page at a time, chosen in the sidebar (`Place::settings`), so back and
+//! forward work here as everywhere. The view is kept for the life of the window; what the
+//! command-line tool says is read again each time the user arrives.
 //!
 //! - **AI providers**: the connections and which model does the work, in `providers/`.
 //! - **Proxy**: status, Start / Stop / Restart, "start when you log in" (the LaunchAgent), the
@@ -33,7 +35,7 @@ use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::Notification;
 use gpui_component::radio::RadioGroup;
 use gpui_component::switch::Switch;
-use gpui_component::{Disableable as _, Icon, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use serde::de::DeserializeOwned;
 
 use crate::api::client::normalize_base;
@@ -43,8 +45,9 @@ use crate::cli::{self, CliError, CodexStatus, DaemonAction, DaemonLogs, DaemonSt
 use crate::log::info;
 use crate::state::{AppState, Connection, Section, SettingsPage};
 use crate::theme::{self, Appearance, Palette};
+use crate::ui::board::{BoardData, StatusesPage};
 use crate::ui::icons;
-use crate::ui::parts::{self, SidebarRow};
+use crate::ui::parts;
 use crate::ui::prompts::{api_error_kind, api_error_text, copy_chip, pre_block, rich_text};
 use crate::ui::providers::ProvidersPage;
 use crate::ui::reviewer::{ReviewData, ReviewSettings};
@@ -598,6 +601,7 @@ struct Seen {
     panel: Option<String>,
     cli_path: Option<String>,
     daemon_url: Option<String>,
+    /// Settings is on the screen.
     open: bool,
     page: SettingsPage,
 }
@@ -612,8 +616,8 @@ impl Seen {
             panel: state.prefs.panel.clone(),
             cli_path: state.prefs.cli_path.clone(),
             daemon_url: state.prefs.daemon_url.clone(),
-            open: state.settings_open,
-            page: state.settings_page,
+            open: state.settings_shown().is_some(),
+            page: state.place.settings,
         }
     }
 }
@@ -631,6 +635,8 @@ pub struct SettingsView {
     state: Entity<AppState>,
     providers: Entity<ProvidersPage>,
     review: Entity<ReviewSettings>,
+    /// The page "Board": the statuses of a project's board.
+    statuses: Entity<StatusesPage>,
     seen: Option<Seen>,
     /// The status snapshot last looked at (compared by pointer).
     status: Option<Arc<Status>>,
@@ -657,9 +663,11 @@ impl SettingsView {
     pub fn new(
         state: Entity<AppState>,
         reviews: Entity<ReviewData>,
+        board: Entity<BoardData>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let statuses = cx.new(|cx| StatusesPage::new(state.clone(), board, window, cx));
         let providers = reviews.read(cx).providers.clone();
         let providers = cx.new(|cx| ProvidersPage::new(state.clone(), providers, window, cx));
         let review = cx.new(|cx| ReviewSettings::new(state.clone(), reviews, window, cx));
@@ -706,6 +714,7 @@ impl SettingsView {
             state,
             providers,
             review,
+            statuses,
             seen: None,
             status: None,
             flags: None,
@@ -1529,7 +1538,7 @@ impl SettingsView {
             )
             .child(
                 Button::new("proxy-log-reload")
-                    .icon(icons::refresh())
+                    .icon(icons::dense::refresh())
                     .ghost()
                     .xsmall()
                     .tooltip("Read the log again")
@@ -2218,6 +2227,7 @@ fn cli_banner(error: &CliError, p: &Palette) -> AnyElement {
 fn page_text(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::Providers => "The models Argus can use, and which one does the work.",
+        SettingsPage::Board => "The statuses of a project's board.",
         SettingsPage::Proxy => "The program between Codex and OpenAI.",
         SettingsPage::Codex => "Whether Codex's requests and commands go through Argus.",
         SettingsPage::Review => "The limit of a review, and GitHub.",
@@ -2227,36 +2237,28 @@ fn page_text(page: SettingsPage) -> &'static str {
     }
 }
 
-fn page_icon(page: SettingsPage) -> Icon {
+/// The icon of a page in the sidebar.
+pub(crate) fn page_icon(page: SettingsPage) -> Icon {
     match page {
         SettingsPage::Providers => icons::brain(),
+        SettingsPage::Board => icons::kanban(),
         SettingsPage::Proxy => icons::server(),
         SettingsPage::Codex => icons::plug(),
-        SettingsPage::Review => icons::pull_request(),
+        // The reviews themselves have the pull request, in the sidebar of Projects.
+        SettingsPage::Review => icons::list_checks(),
         SettingsPage::Tokens => icons::scissors(),
         SettingsPage::Appearance => icons::palette(),
         SettingsPage::Updates => icons::download(),
     }
 }
 
-impl SettingsView {
-    /// A page in the window's sidebar.
-    fn nav_row(&self, page: SettingsPage, selected: bool, p: &Palette) -> AnyElement {
-        let state = self.state.clone();
-        SidebarRow::new(page_icon(page), page.label(), selected)
-            .build(SharedString::from(format!("settings-{page:?}")), p)
-            .h(px(34.))
-            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.show_settings_page(page, cx)))
-            .into_any_element()
-    }
-}
-
 impl Render for SettingsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
-        let page = self.state.read(cx).settings_page;
+        let page = self.state.read(cx).place.settings;
         let groups = match page {
             SettingsPage::Providers => vec![self.providers.clone().into_any_element()],
+            SettingsPage::Board => vec![self.statuses.clone().into_any_element()],
             SettingsPage::Proxy => vec![self.proxy_group(cx)],
             SettingsPage::Codex => vec![self.codex_group(cx)],
             SettingsPage::Review => vec![self.review.clone().into_any_element()],
@@ -2264,85 +2266,35 @@ impl Render for SettingsView {
             SettingsPage::Appearance => vec![self.appearance_group(cx), self.app_group(cx)],
             SettingsPage::Updates => vec![self.updates_group(cx), self.setup_group(cx)],
         };
-        let row = |wanted: SettingsPage| self.nav_row(wanted, wanted == page, &p);
-        let (last, pages) = SettingsPage::ALL.split_last().expect("there are pages");
-        let nav = v_flex()
-            .flex_none()
-            .w(px(188.))
-            .h_full()
-            .bg(p.sidebar)
-            .text_color(p.sidebar_ink)
-            .border_r_1()
-            .border_color(p.sidebar_line)
-            .child(
-                TitleBar::new()
-                    .h(theme::TITLEBAR)
-                    .bg(gpui::transparent_black())
-                    .border_b_0(),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .pr(theme::LG)
-                    .pt(theme::XS)
-                    .pb(theme::LG)
-                    .child(parts::sidebar_title("Settings", window)),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .px(px(parts::SIDEBAR_EDGE))
-                    .gap(px(2.))
-                    .children(pages.iter().copied().map(row)),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(parts::SIDEBAR_EDGE))
-                    .pb(theme::SM)
-                    .child(row(*last)),
-            );
-        h_flex()
+        v_flex()
             .size_full()
-            .items_start()
             .bg(p.window)
             .text_color(p.ink)
             .text_size(theme::BODY)
-            .child(nav)
+            // The header every full page has: it moves the window, and leaves room for the
+            // window's buttons while the sidebar is hidden.
+            .child(parts::page_header(
+                page.label(),
+                page_text(page),
+                Vec::new(),
+                parts::PAGE_INSET,
+                &p,
+            ))
             .child(
-                v_flex()
+                div()
+                    .id(SharedString::from(format!("settings-scroll-{page:?}")))
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .child(
+                        // A label and its control stay near each other in a wide window.
                         v_flex()
-                            .flex_none()
-                            .px(theme::XXL)
-                            .pt(px(20.))
-                            .pb(theme::LG)
-                            .gap(px(5.))
-                            .child(
-                                div()
-                                    .text_size(theme::TITLE)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(page.label()),
-                            )
-                            .child(div().text_size(theme::CAPTION).text_color(p.dim).child(page_text(page))),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("settings-scroll-{page:?}")))
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .px(theme::XXL)
-                                    .pb(theme::XXL)
-                                    .gap(theme::LG)
-                                    .children(groups),
-                            ),
+                            .w_full()
+                            .max_w(theme::READING_WIDTH + parts::PAGE_INSET * 2.)
+                            .px(parts::PAGE_INSET)
+                            .pb(theme::XXL)
+                            .gap(theme::LG)
+                            .children(groups),
                     ),
             )
     }

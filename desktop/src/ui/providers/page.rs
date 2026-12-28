@@ -59,7 +59,9 @@ impl ProvidersPage {
         let subscriptions = vec![
             // The names of the projects.
             cx.observe_in(&state, window, |this, state, window, cx| {
-                if state.read(cx).settings_page != SettingsPage::Providers {
+                // A key that was typed and not saved does not wait in the field: it goes when the
+                // user leaves this page, for another page of Settings or for any other place.
+                if state.read(cx).place.settings_page() != Some(SettingsPage::Providers) {
                     this.clear_key(window, cx);
                 }
                 cx.notify();

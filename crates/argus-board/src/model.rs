@@ -14,8 +14,19 @@ pub(crate) const BODY_MAX: usize = 200_000;
 /// Longest branch name and path, in characters.
 const BRANCH_MAX: usize = 250;
 const PATH_MAX: usize = 4_096;
+/// Most columns a board has, and the longest name of one, in characters.
+pub(crate) const COLUMNS_MAX: usize = 12;
+pub(crate) const COLUMN_NAME_MAX: usize = 40;
+/// Longest id of a column a caller can name.
+const COLUMN_ID_MAX: usize = 64;
+/// Most tasks a plan has, and most files one task names.
+pub(crate) const TASKS_MAX: usize = 100;
+pub(crate) const FILES_MAX: usize = 50;
+/// The colours a column can have. The app knows what each name looks like.
+pub(crate) const COLORS: [&str; 8] = ["grey", "navy", "blue", "teal", "green", "amber", "red", "violet"];
 
-/// The columns of the board, in their order.
+/// What a column of the board means, in the order of the board. Every issue has one of
+/// them as its status; the columns a project shows are [`Column`]s, each of one kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Status {
@@ -40,6 +51,56 @@ impl Status {
             Status::Canceled => "canceled",
         }
     }
+}
+
+/// A column of a project's board.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Column {
+    /// Never changes and is never given to another column of the project.
+    pub id: String,
+    pub name: String,
+    pub kind: Status,
+    /// One of [`COLORS`].
+    pub color: String,
+}
+
+/// The columns of a project that has none of its own: one per kind, its id the kind's name.
+pub(crate) fn default_columns() -> Vec<Column> {
+    let column = |kind: Status, name: &str, color: &str| Column {
+        id: kind.name().to_string(),
+        name: name.to_string(),
+        kind,
+        color: color.to_string(),
+    };
+    vec![
+        column(Status::Backlog, "Backlog", "grey"),
+        column(Status::Todo, "Todo", "blue"),
+        column(Status::InProgress, "In progress", "navy"),
+        column(Status::Hold, "On hold", "amber"),
+        column(Status::Done, "Done", "green"),
+        column(Status::Canceled, "Canceled", "grey"),
+    ]
+}
+
+/// The place in `columns` of the one an issue is shown in: its own, else the first one
+/// of its status, else the first one. The app shows it by the same rule.
+pub(crate) fn shown_in(columns: &[Column], issue: &Issue) -> usize {
+    let own = columns
+        .iter()
+        .position(|c| !issue.column.is_empty() && c.id == issue.column);
+    own.or_else(|| columns.iter().position(|c| c.kind == issue.status))
+        .unwrap_or(0)
+}
+
+/// One task of a plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PlanTask {
+    pub title: String,
+    /// The files it changes, as the plan names them.
+    pub files: Vec<String>,
+    pub done: bool,
 }
 
 /// What a model is asked to do.
@@ -95,6 +156,16 @@ pub(crate) struct Issue {
     pub threads: HashMap<ProviderId, Thread>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The column it stands in, by id. Empty: the first one of its status. What is
+    /// empty of these three is not written, so such a record is as 0.5.5 wrote it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub column: String,
+    /// The folder of the project it is about, relative to the project's; empty: none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub service: String,
+    /// The tasks of its plan, in their order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<PlanTask>,
     /// Codex's thread in a record from before there were others: read by
     /// [`Issue::with_old_thread`], never written.
     #[serde(skip_serializing)]
@@ -167,6 +238,14 @@ pub(crate) struct Told {
     pub work_plan: String,
     /// It began before the code graph was ready, so it still gets a brief.
     pub no_code: bool,
+    /// The tasks the thread was last given to work on, with their marks; empty and
+    /// not written without tasks.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub work_tasks: String,
+    /// The folder of the project the thread was last told the issue is about; empty
+    /// and not written when it was told of none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub service: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -206,7 +285,7 @@ impl<'a> Fields<'a> {
         let Some(text) = self.text("title", TITLE_MAX)? else {
             return Ok(None);
         };
-        let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = one_line(text);
         if title.is_empty() {
             bail!("`title` is empty, give it a name");
         }
@@ -242,7 +321,148 @@ impl<'a> Fields<'a> {
         };
         Status::deserialize(value)
             .map(Some)
-            .map_err(|_| anyhow!("`status` must be backlog, todo, in_progress, hold, done or canceled"))
+            .map_err(|_| anyhow!("`status` must be {KINDS}"))
+    }
+
+    /// The id of a column; `Some("")` (`null` or the empty text) is no column of its own.
+    pub(crate) fn column(&self) -> Result<Option<&'a str>> {
+        if self.0.get("column").is_some_and(Value::is_null) {
+            return Ok(Some(""));
+        }
+        Ok(self.text("column", COLUMN_ID_MAX)?.map(str::trim))
+    }
+
+    /// A folder inside the project, relative to its root and with `/` between its
+    /// parts; `null`, the empty text and `.` are none.
+    pub(crate) fn service(&self) -> Result<Option<String>> {
+        if self.0.get("service").is_some_and(Value::is_null) {
+            return Ok(Some(String::new()));
+        }
+        let Some(path) = self.text("service", PATH_MAX)? else {
+            return Ok(None);
+        };
+        let path = path.trim();
+        if matches!(path, "" | "." | "./") {
+            return Ok(Some(String::new()));
+        }
+        let path = path.strip_prefix("./").unwrap_or(path);
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let inside = !path.is_empty() && path.split('/').all(|part| !matches!(part, "" | "." | ".."));
+        if !inside || path.contains(|c: char| c.is_control() || c == '\\') {
+            bail!("`service` must be a folder inside the project, relative to its root");
+        }
+        Ok(Some(path.to_string()))
+    }
+
+    /// The tasks of the plan as the developer has them now.
+    pub(crate) fn tasks(&self) -> Result<Option<Vec<PlanTask>>> {
+        let Some(value) = self.0.get("tasks") else {
+            return Ok(None);
+        };
+        let wrong = || anyhow!("`tasks` must be a list of tasks, each with a title");
+        let list = value.as_array().ok_or_else(wrong)?;
+        if list.len() > TASKS_MAX {
+            bail!("`tasks` has {} tasks, at most {TASKS_MAX} are allowed", list.len());
+        }
+        let mut tasks = Vec::new();
+        for (n, task) in list.iter().enumerate() {
+            let n = n + 1;
+            let task = task.as_object().ok_or_else(wrong)?;
+            let title = task.get("title").and_then(Value::as_str);
+            let title = one_line(title.ok_or_else(|| anyhow!("task {n}: `title` must be a text"))?);
+            match title.chars().count() {
+                0 => bail!("task {n}: `title` is empty, say what is to do"),
+                length if length > TITLE_MAX => {
+                    bail!("task {n}: `title` has {length} characters, at most {TITLE_MAX} are allowed")
+                }
+                _ => {}
+            }
+            let mut files: Vec<String> = Vec::new();
+            if let Some(sent) = task.get("files").filter(|sent| !sent.is_null()) {
+                let wrong = || anyhow!("task {n}: `files` must be a list of at most {FILES_MAX} paths");
+                for file in sent.as_array().ok_or_else(wrong)? {
+                    let file = file.as_str().ok_or_else(wrong)?.trim();
+                    if file.chars().count() > PATH_MAX {
+                        return Err(wrong());
+                    }
+                    if !file.is_empty() && !files.iter().any(|known| known == file) {
+                        files.push(file.to_string());
+                    }
+                }
+                if files.len() > FILES_MAX {
+                    return Err(wrong());
+                }
+            }
+            let done = match task.get("done") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(done)) => *done,
+                Some(_) => bail!("task {n}: `done` must be true or false"),
+            };
+            tasks.push(PlanTask { title, files, done });
+        }
+        Ok(Some(tasks))
+    }
+
+    /// The columns of a board as a caller wants them, checked. `known` are the columns
+    /// it has. A new one has no id yet.
+    pub(crate) fn columns(&self, known: &[Column]) -> Result<Vec<Column>> {
+        let wrong = || anyhow!("`columns` must be a list of columns, each with a name, a kind and a color");
+        let list = self.0.get("columns").and_then(Value::as_array).ok_or_else(wrong)?;
+        if !(1..=COLUMNS_MAX).contains(&list.len()) {
+            bail!(
+                "`columns` has {} columns, a board has between 1 and {COLUMNS_MAX}",
+                list.len()
+            );
+        }
+        let mut columns: Vec<Column> = Vec::new();
+        for (n, sent) in list.iter().enumerate() {
+            let n = n + 1;
+            let sent = sent.as_object().ok_or_else(wrong)?;
+            let text = |key: &str| match sent.get(key) {
+                None | Some(Value::Null) => Ok(""),
+                Some(value) => value
+                    .as_str()
+                    .ok_or_else(|| anyhow!("column {n}: `{key}` must be a text")),
+            };
+            let name = one_line(text("name")?);
+            match name.chars().count() {
+                0 => bail!("column {n}: `name` is empty, give the column a name"),
+                length if length > COLUMN_NAME_MAX => {
+                    bail!("column {n}: `name` has {length} characters, at most {COLUMN_NAME_MAX} are allowed")
+                }
+                _ => {}
+            }
+            if columns.iter().any(|c| c.name.to_lowercase() == name.to_lowercase()) {
+                bail!(
+                    "column {n}: the name \"{name}\" is taken by another column (capital letters make no difference)"
+                );
+            }
+            let kind = Status::deserialize(sent.get("kind").unwrap_or(&Value::Null))
+                .map_err(|_| anyhow!("column {n}: `kind` must be {KINDS}"))?;
+            let color = match text("color")? {
+                "" => COLORS[0],
+                color => color,
+            };
+            if !COLORS.contains(&color) {
+                bail!("column {n}: `color` must be grey, navy, blue, teal, green, amber, red or violet");
+            }
+            let id = text("id")?.trim();
+            if !id.is_empty() {
+                if !known.iter().any(|c| c.id == id) {
+                    bail!("column {n}: `id` is not a column of this board, leave it empty for a new column");
+                }
+                if columns.iter().any(|c| c.id == id) {
+                    bail!("column {n}: `id` is the one of another column in the list");
+                }
+            }
+            columns.push(Column {
+                id: id.to_string(),
+                name,
+                kind,
+                color: color.to_string(),
+            });
+        }
+        Ok(columns)
     }
 
     pub(crate) fn mode(&self) -> Result<Mode> {
@@ -308,11 +528,18 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// The six kinds, as an error names them.
+const KINDS: &str = "backlog, todo, in_progress, hold, done or canceled";
+
+/// `text` on one line, with one space between its words and none around them.
+pub(crate) fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// The first line with words in `text`, on one line and at most `max`
 /// characters.
 pub(crate) fn brief(text: &str, max: usize) -> String {
-    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = one_line(text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""));
     if line.chars().count() <= max {
         return line;
     }
@@ -385,6 +612,8 @@ mod tests {
             plan: "h4".into(),
             work_plan: "h5".into(),
             no_code: false,
+            work_tasks: String::new(),
+            service: String::new(),
         };
         let thread = Thread {
             id: Some("t-1".into()),
@@ -417,6 +646,77 @@ mod tests {
         // One nobody had talked about yet.
         let quiet: Issue = serde_json::from_str(r#"{"id":"a","session_id":null,"told":null}"#).unwrap();
         assert!(quiet.with_old_thread().threads.is_empty());
+    }
+
+    #[test]
+    fn an_issue_is_shown_in_one_column() {
+        let columns = default_columns();
+        let ids: Vec<&str> = columns.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["backlog", "todo", "in_progress", "hold", "done", "canceled"]);
+        assert!(columns
+            .iter()
+            .all(|c| c.id == c.kind.name() && COLORS.contains(&c.color.as_str())));
+        let issue = |status: Status, column: &str| Issue {
+            status,
+            column: column.into(),
+            ..Issue::default()
+        };
+        // Its own column, whatever its status; without one, the first of its status.
+        assert_eq!(shown_in(&columns, &issue(Status::Hold, "")), 3);
+        assert_eq!(shown_in(&columns, &issue(Status::Hold, "done")), 4);
+        assert_eq!(shown_in(&columns, &issue(Status::Hold, "gone")), 3);
+        let column = |id: &str, kind: Status| Column {
+            id: id.into(),
+            kind,
+            ..Column::default()
+        };
+        let own = [
+            column("a", Status::Todo),
+            column("b", Status::Done),
+            column("c", Status::Todo),
+        ];
+        assert_eq!(shown_in(&own, &issue(Status::Todo, "c")), 2);
+        assert_eq!(shown_in(&own, &issue(Status::Todo, "")), 0);
+        assert_eq!(shown_in(&own, &issue(Status::Done, "gone")), 1);
+        // No column of its status: the first one.
+        assert_eq!(shown_in(&own[1..], &issue(Status::Hold, "")), 0);
+        assert_eq!(shown_in(&[], &issue(Status::Hold, "")), 0);
+    }
+
+    #[test]
+    fn what_is_new_in_a_record_is_beside_what_0_5_5_wrote() {
+        let plain = Issue {
+            id: "a".into(),
+            ..Issue::default()
+        };
+        let written = serde_json::to_value(&plain).unwrap();
+        for key in ["column", "service", "tasks", "session_id", "told"] {
+            assert!(written.get(key).is_none(), "{key} is not written while it is empty");
+        }
+        let full = Issue {
+            column: "c1".into(),
+            service: "apps/api".into(),
+            tasks: vec![PlanTask {
+                title: "One".into(),
+                files: vec!["a.rs".into()],
+                done: true,
+            }],
+            ..plain.clone()
+        };
+        let written = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            written["tasks"],
+            json!([{ "title": "One", "files": ["a.rs"], "done": true }])
+        );
+        assert_eq!(
+            (&written["column"], &written["service"]),
+            (&json!("c1"), &json!("apps/api"))
+        );
+        assert_eq!(written["status"], "backlog", "the status stays one of the six");
+        assert_eq!(serde_json::from_value::<Issue>(written).unwrap(), full);
+        // A task of which a later version keeps more.
+        let later: Issue = serde_json::from_str(r#"{"id":"a","tasks":[{"title":"One","test":"cargo test"}]}"#).unwrap();
+        assert_eq!((later.tasks[0].title.as_str(), later.tasks[0].done), ("One", false));
     }
 
     #[test]

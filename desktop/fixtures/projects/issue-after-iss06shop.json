@@ -1,0 +1,33 @@
+{
+ "changes": {
+  "files": 6,
+  "added": 148,
+  "removed": 31
+ },
+ "base": "main",
+ "conflicts": {
+  "checked_at": 1797479400,
+  "files": [
+   "apps/web/src/account/orders.tsx",
+   "packages/ui/src/badge.tsx"
+  ]
+ },
+ "pull_request": {
+  "number": 57,
+  "url": "https://github.com/example/shop-mono/pull/57",
+  "state": "open",
+  "mergeable": "no",
+  "checked_at": 1797479400
+ },
+ "review": {
+  "id": "rev4",
+  "state": "idle",
+  "findings": 3,
+  "made_at": 1797478200
+ },
+ "profile": {
+  "id": "88e2545f77f5e4f7",
+  "name": "Nightly batch",
+  "recorded_at": 1797776584
+ }
+}

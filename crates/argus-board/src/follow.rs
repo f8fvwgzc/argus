@@ -162,6 +162,7 @@ fn read(job: &Job, start: &Start, stdout: impl BufRead, told: Told) -> Report {
                     report.error = Some(error);
                 }
                 Event::Warned(warning) => job.with_steps(|steps, host| steps.warn(host, &warning)),
+                Event::Todo(done) => job.mark_tasks(&done),
             }
         }
         // A CLI says a message in one piece.

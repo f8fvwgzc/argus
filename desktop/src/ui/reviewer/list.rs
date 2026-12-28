@@ -102,7 +102,7 @@ impl Render for ReviewListView {
         let p = theme::palette(cx);
         let state = self.state.read(cx);
         let open = state.place.review.clone();
-        let project = state.place.review_project.clone();
+        let project = state.chosen_project().cloned();
         let data = self.data.read(cx);
         let reviews: Vec<&AgentReview> = data
             .reviews()

@@ -3,7 +3,8 @@
 //! Lifetime: the app starts as a menu-bar app (Accessory, no Dock icon) with a status item,
 //! opens the main window (switching to Regular), and keeps running when the window closes
 //! (`QuitMode::Explicit`). Quit from the status item, the panel, the app menu or Cmd-Q. The
-//! proxy is a LaunchAgent and keeps running after the app quits.
+//! proxy is a LaunchAgent and keeps running after the app quits. There is one window: Settings
+//! is a place in it (`AppState::select_settings`); the menu-bar panel is a pop-up.
 //!
 //! Environment (for development and tests):
 //! - `ARGUS_DAEMON=http://127.0.0.1:8890`: talk to another daemon (loopback only).
@@ -30,7 +31,6 @@ use crate::tray::{Tray, TrayCommand};
 use crate::ui::chats::ChatData;
 use crate::ui::reviewer::ReviewData;
 use crate::ui::search::{self, SearchDown, SearchNextTab, SearchPreviousTab, SearchUp};
-use crate::ui::settings::SettingsView;
 use crate::ui::setup;
 use crate::ui::shell::Shell;
 use crate::{panel, theme};
@@ -44,12 +44,9 @@ actions!(
         OpenSettings,
         OpenSetup,
         Refresh,
-        ShowOverview,
-        ShowChat,
         ShowProjects,
-        ShowLive,
-        ShowBoard,
-        ShowReviews,
+        ShowRepository,
+        ShowDashboard,
         NewChat,
         ToggleSearch,
         ToggleSidebar,
@@ -63,16 +60,14 @@ actions!(
 /// App-wide handles (a gpui `Global`).
 struct Argus {
     state: Entity<AppState>,
-    /// The reviews and the reviewer's settings, shown by both windows.
+    /// The reviews and the reviewer's settings. Kept here so that they outlive the main window.
     reviews: Entity<ReviewData>,
     /// The chats, shown by the main window and the menu-bar panel.
     chats: Entity<ChatData>,
     main_window: Option<WindowHandle<Root>>,
     /// What the main window shows, for the menu's commands.
     shell: Option<WeakEntity<Shell>>,
-    settings_window: Option<WindowHandle<Root>>,
     opening: bool,
-    opening_settings: bool,
 }
 
 impl Global for Argus {}
@@ -117,9 +112,12 @@ fn open_main_window_now(cx: &mut App) {
 
     let state = app_state(cx);
     let reviews = cx.global::<Argus>().reviews.clone();
-    let bounds = saved_frame(state.read(cx).prefs.frame, cx)
-        .unwrap_or_else(|| Bounds::centered(None, size(px(1180.), px(760.)), cx));
-    let options = window_options("Argus", bounds, size(px(940.), px(620.)));
+    let bounds = saved_frame(state.read(cx).prefs.frame, cx).unwrap_or_else(|| {
+        let (width, height) = theme::WINDOW_DEFAULT;
+        Bounds::centered(None, size(px(width), px(height)), cx)
+    });
+    let (min_width, min_height) = theme::WINDOW_MIN;
+    let options = window_options("Argus", bounds, size(px(min_width), px(min_height)));
     let task = cx.open_window(options, move |window, cx| {
         let shell = cx.new(|cx| Shell::new(state, reviews, window, cx));
         cx.global_mut::<Argus>().shell = Some(shell.downgrade());
@@ -145,7 +143,8 @@ fn open_main_window_now(cx: &mut App) {
     .detach();
 }
 
-/// The chrome both windows have: traffic lights over the sidebar, no title bar of their own.
+/// The chrome of the main window: traffic lights over the rail and the sidebar, no title bar of
+/// its own.
 fn window_options(title: &'static str, bounds: Bounds<Pixels>, min: gpui::Size<Pixels>) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -160,49 +159,6 @@ fn window_options(title: &'static str, bounds: Bounds<Pixels>, min: gpui::Size<P
         show: true,
         ..TitleBar::window_options()
     }
-}
-
-/// Opens the Settings window on `AppState::settings_page`, or brings it to the front. Callers go
-/// through `AppState::select_settings`, which sets the page.
-pub fn open_settings_window(cx: &mut App) {
-    panel::close(cx);
-    if let Some(handle) = cx.global::<Argus>().settings_window {
-        if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
-            cx.activate(true);
-            return;
-        }
-        cx.global_mut::<Argus>().settings_window = None;
-    }
-    if cx.global::<Argus>().opening_settings {
-        return;
-    }
-    cx.global_mut::<Argus>().opening_settings = true;
-    cx.set_activation_policy(ActivationPolicy::Regular);
-    let state = app_state(cx);
-    let reviews = cx.global::<Argus>().reviews.clone();
-    let bounds = Bounds::centered(None, size(px(820.), px(600.)), cx);
-    let options = window_options("Settings", bounds, size(px(720.), px(520.)));
-    let task = cx.open_window(options, move |window, cx| {
-        let view = cx.new(|cx| SettingsView::new(state, reviews, window, cx));
-        cx.new(|cx| Root::new(view, window, cx))
-    });
-    cx.spawn(async move |cx| {
-        let result = task.await;
-        cx.update(|cx| {
-            cx.global_mut::<Argus>().opening_settings = false;
-            match result {
-                Ok(handle) => {
-                    cx.global_mut::<Argus>().settings_window = Some(handle);
-                    cx.activate(true);
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
-                    app_state(cx).update(cx, |s, cx| s.set_settings_open(true, cx));
-                    info!("settings window opened");
-                }
-                Err(error) => info!("could not open the settings window: {error:#}"),
-            }
-        });
-    })
-    .detach();
 }
 
 /// Opens or closes the search in the main window.
@@ -223,14 +179,16 @@ pub fn toggle_search(cx: &mut App) {
 /// The saved frame, when it still lies on a connected display.
 fn saved_frame(frame: Option<[f32; 4]>, cx: &App) -> Option<Bounds<Pixels>> {
     let [x, y, w, h] = frame?;
-    let bounds = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+    // A frame kept by a version whose smallest window was smaller.
+    let (min_width, min_height) = theme::WINDOW_MIN;
+    let bounds = Bounds::new(point(px(x), px(y)), size(px(w.max(min_width)), px(h.max(min_height))));
     cx.displays()
         .iter()
         .any(|display| display.bounds().contains(&bounds.center()))
         .then_some(bounds)
 }
 
-/// Shows what an icon of the toolbar stands for.
+/// Shows what an icon of the rail stands for.
 fn show(rail: Rail, cx: &mut App) {
     app_state(cx).update(cx, |s, cx| s.select_rail(rail, cx));
     open_main_window(cx);
@@ -323,9 +281,7 @@ pub fn install(cx: &mut App) -> (Entity<AppState>, Entity<ReviewData>) {
         chats,
         main_window: None,
         shell: None,
-        settings_window: None,
         opening: false,
-        opening_settings: false,
     });
     (state, reviews)
 }
@@ -334,7 +290,8 @@ pub fn install(cx: &mut App) -> (Entity<AppState>, Entity<ReviewData>) {
 pub fn run() {
     log::init();
     let application = gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        // The kit's icons with the thin line of our own.
+        .with_assets(crate::ui::icons::Assets)
         // Start as an accessory app: only the status item shows until a window opens.
         .with_windowing(WindowingRequest::Headless)
         // Never quit because the last window closed; only on `cx.quit()`.
@@ -356,12 +313,9 @@ pub fn run() {
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-r", Refresh, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
-            KeyBinding::new("cmd-1", ShowOverview, None),
-            KeyBinding::new("cmd-2", ShowChat, None),
-            KeyBinding::new("cmd-3", ShowProjects, None),
-            KeyBinding::new("cmd-4", ShowLive, None),
-            KeyBinding::new("cmd-5", ShowBoard, None),
-            KeyBinding::new("cmd-6", ShowReviews, None),
+            KeyBinding::new("cmd-1", ShowProjects, None),
+            KeyBinding::new("cmd-2", ShowRepository, None),
+            KeyBinding::new("cmd-3", ShowDashboard, None),
             KeyBinding::new("cmd-n", NewChat, None),
             KeyBinding::new("cmd-k", ToggleSearch, None),
             KeyBinding::new("up", SearchUp, Some(search::KEY_CONTEXT)),
@@ -377,20 +331,18 @@ pub fn run() {
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &OpenArgus, cx| open_main_window(cx));
+        // Settings is a place of the main window; `select_settings` opens that window too.
         cx.on_action(|_: &OpenSettings, cx| app_state(cx).update(cx, |s, cx| s.select_settings(None, cx)));
         cx.on_action(|_: &OpenSetup, cx| setup::open(cx));
         cx.on_action(|_: &ToggleSearch, cx| toggle_search(cx));
         cx.on_action(|_: &Refresh, cx| app_state(cx).update(cx, |s, cx| s.refresh(cx)));
-        cx.on_action(|_: &ShowOverview, cx| show(Rail::Overview, cx));
-        cx.on_action(|_: &ShowChat, cx| show(Rail::Chat, cx));
         cx.on_action(|_: &NewChat, cx| {
             app_state(cx).update(cx, |s, cx| s.new_chat(cx));
             open_main_window(cx);
         });
         cx.on_action(|_: &ShowProjects, cx| show(Rail::Projects, cx));
-        cx.on_action(|_: &ShowLive, cx| show(Rail::Live, cx));
-        cx.on_action(|_: &ShowBoard, cx| show(Rail::Board, cx));
-        cx.on_action(|_: &ShowReviews, cx| show(Rail::Reviews, cx));
+        cx.on_action(|_: &ShowRepository, cx| show(Rail::Repository, cx));
+        cx.on_action(|_: &ShowDashboard, cx| show(Rail::Dashboard, cx));
         cx.on_action(|_: &ToggleSidebar, cx| app_state(cx).update(cx, |s, cx| s.toggle_sidebar(cx)));
         cx.on_action(|_: &ToggleList, cx| app_state(cx).update(cx, |s, cx| s.toggle_list(cx)));
         cx.on_action(|_: &GoBack, cx| app_state(cx).update(cx, |s, cx| s.go_back(cx)));
@@ -429,12 +381,10 @@ pub fn run() {
             Menu {
                 name: "View".into(),
                 items: vec![
-                    MenuItem::action("Overview", ShowOverview),
-                    MenuItem::action("Chat", ShowChat),
                     MenuItem::action("Projects", ShowProjects),
-                    MenuItem::action("Live", ShowLive),
-                    MenuItem::action("Board", ShowBoard),
-                    MenuItem::action("Code review", ShowReviews),
+                    MenuItem::action("Repository", ShowRepository),
+                    MenuItem::action("Dashboard", ShowDashboard),
+                    MenuItem::action("Settings", OpenSettings),
                     MenuItem::separator(),
                     MenuItem::action("Search…", ToggleSearch),
                     MenuItem::action("Back", GoBack),
@@ -455,23 +405,16 @@ pub fn run() {
         ]);
 
         cx.on_window_closed(|cx, window_id| {
-            let is = |handle: Option<WindowHandle<Root>>| handle.is_some_and(|h| h.window_id() == window_id);
             let argus = cx.global_mut::<Argus>();
-            if is(argus.main_window) {
-                (argus.main_window, argus.shell) = (None, None);
-                app_state(cx).update(cx, |s, cx| s.set_main_window_visible(false, cx));
-                info!("main window closed: Argus keeps running in the menu bar");
-            } else if is(argus.settings_window) {
-                argus.settings_window = None;
-                app_state(cx).update(cx, |s, cx| s.set_settings_open(false, cx));
-            } else {
+            if argus.main_window.is_none_or(|handle| handle.window_id() != window_id) {
+                // The menu-bar panel.
                 return;
             }
-            let argus = cx.global::<Argus>();
-            if argus.main_window.is_none() && argus.settings_window.is_none() {
-                // Back to menu-bar only: no Dock icon.
-                cx.set_activation_policy(ActivationPolicy::Accessory);
-            }
+            (argus.main_window, argus.shell) = (None, None);
+            app_state(cx).update(cx, |s, cx| s.set_main_window_visible(false, cx));
+            info!("main window closed: Argus keeps running in the menu bar");
+            // Back to menu-bar only: no Dock icon.
+            cx.set_activation_policy(ActivationPolicy::Accessory);
         })
         .detach();
 

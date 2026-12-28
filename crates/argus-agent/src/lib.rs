@@ -133,6 +133,35 @@ impl Reviewer {
     pub fn handle(&self, host: &Arc<dyn Host>, call: &Call) -> Result<Value> {
         self.api.handle(host, call)
     }
+
+    /// The newest stored review of the project `project` that is about `work`;
+    /// `None` without one, and when the reviews cannot be read.
+    pub fn newest(&self, host: &dyn Host, project: &str, work: &About) -> Option<Newest> {
+        self.api.newest(host, project, work)
+    }
+}
+
+/// Work that a review can be about, for [`Reviewer::newest`].
+#[derive(Debug, Clone, Copy)]
+pub struct About<'a> {
+    /// The number of its pull request.
+    pub pull_request: Option<u64>,
+    /// Its worktree.
+    pub worktree: Option<&'a Path>,
+    /// Its branch; empty without one.
+    pub branch: &'a str,
+}
+
+/// What [`Reviewer::newest`] says of a review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Newest {
+    pub id: String,
+    /// `running`, `idle`, `failed` or `stopped`.
+    pub state: &'static str,
+    /// Its findings that were not dismissed.
+    pub findings: usize,
+    /// Unix seconds.
+    pub made_at: i64,
 }
 
 /// Put one question to a model over an API, with the tools that read the

@@ -1,0 +1,6 @@
+{
+ "ok": true,
+ "name": "argus",
+ "version": "0.5.5",
+ "api": "/argus/api"
+}

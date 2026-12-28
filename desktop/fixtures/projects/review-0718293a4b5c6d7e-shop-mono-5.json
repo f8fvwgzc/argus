@@ -1,0 +1,55 @@
+{
+ "worktree": "/Users/dev/.argus/worktrees/shop-mono-5",
+ "branch": "argus/5-retry-failed-jobs",
+ "base": "3d9e5c1a7b2f4e608192a3b4c5d6e7f801928374",
+ "base_ref": "origin/main",
+ "head": "5c3e7a9b1d0f2b4d6f8a0c2e4a6c8e1b3d5f7a92",
+ "snapshot": null,
+ "dirty": 2,
+ "commits": [
+  {
+   "sha": "5c3e7a9b1d0f2b4d6f8a0c2e4a6c8e1b3d5f7a92",
+   "subject": "Wait before a failed job runs again",
+   "at": 1797470500,
+   "agent": "codex"
+  }
+ ],
+ "files": [
+  {
+   "path": "services/worker/src/retry.ts",
+   "old_path": null,
+   "status": "M",
+   "additions": 31,
+   "deletions": 7,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "services/worker/src/queue.ts",
+   "old_path": null,
+   "status": "M",
+   "additions": 6,
+   "deletions": 2,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "services/worker/test/retry.test.ts",
+   "old_path": null,
+   "status": "A",
+   "additions": 22,
+   "deletions": 0,
+   "generated": false,
+   "binary": false
+  },
+  {
+   "path": "services/worker/README.md",
+   "old_path": null,
+   "status": "M",
+   "additions": 3,
+   "deletions": 0,
+   "generated": false,
+   "binary": false
+  }
+ ]
+}

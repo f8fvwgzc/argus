@@ -11,7 +11,7 @@ use crate::api::projects::{ProjectDetail, project_path};
 use crate::api::providers::Use;
 use crate::api::reviewer::{self, AgentReview, ReviewerStatus, ReviewsResponse, Targets};
 use crate::api::{ApiError, Client};
-use crate::state::{AppState, Section, SettingsPage};
+use crate::state::{AppState, SettingsPage};
 use crate::ui::composer::Unsent;
 use crate::ui::projects::data::{Fetch, Remote, delete, fetch, load, post};
 use crate::ui::providers::ProviderData;
@@ -19,6 +19,13 @@ use crate::ui::widgets::Tone;
 
 /// How often the list is asked for while it is shown or a review runs.
 const EVERY: Duration = Duration::from_secs(2);
+/// While the reviews are not on the screen and only the sidebar counts them.
+const EVERY_COUNT: Duration = Duration::from_secs(15);
+
+/// How long until the reviews are asked for again.
+fn pace(running: bool, shown: bool) -> Duration {
+    if running || shown { EVERY } else { EVERY_COUNT }
+}
 
 /// The reviews of every project and the agent's settings.
 pub struct ReviewData {
@@ -28,7 +35,8 @@ pub struct ReviewData {
     pub status: Remote<ReviewerStatus>,
     /// The same with what reviews a change of the project the start page shows.
     pub in_project: Remote<ReviewerStatus>,
-    /// The models there are. Kept here as both windows show them, like the reviews.
+    /// The models there are. Kept here, with the reviews, as Settings, the board and the reviews
+    /// show the same ones.
     pub providers: Entity<ProviderData>,
     /// What can be reviewed in the project the start page shows.
     pub targets: Remote<Targets>,
@@ -39,6 +47,8 @@ pub struct ReviewData {
     hash: u64,
     changes: u64,
     sending: usize,
+    /// The reviews were on the screen the last time the place changed.
+    shown: bool,
     poll: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -76,6 +86,7 @@ impl ReviewData {
             hash: 0,
             changes: 0,
             sending: 0,
+            shown: false,
             poll: None,
             _subscriptions: subscriptions,
         };
@@ -100,24 +111,29 @@ impl ReviewData {
 
     // ---------------------------------------------------------------- polling
 
+    /// Asks while the reviews are shown, while the sidebar of Projects counts them, or while one
+    /// runs, in a visible window.
     fn wanted(&self, cx: &Context<Self>) -> bool {
         let state = self.state.read(cx);
-        state.main_window_visible && (state.place.section == Section::Reviews || self.any_running())
+        state.shows_reviews() || state.shows_project_rows() || (state.main_window_visible && self.any_running())
     }
 
-    /// The page of Settings with the agent's settings is open.
+    /// The page of Settings with the agent's settings is on the screen.
     fn status_shown(&self, cx: &Context<Self>) -> bool {
         let state = self.state.read(cx);
-        state.is_up() && state.settings_open && state.settings_page == SettingsPage::Review
+        state.is_up() && state.settings_shown() == Some(SettingsPage::Review)
     }
 
     fn follow(&mut self, cx: &mut Context<Self>) {
         if self.status_shown(cx) && self.status.value.is_none() && !self.status.loading {
             self.load_status(cx);
         }
+        let shown = self.state.read(cx).shows_reviews();
+        // The user arrives: the count of the sidebar may be a quarter of a minute old.
+        let comes = shown && !std::mem::replace(&mut self.shown, shown);
         if !self.wanted(cx) {
             self.poll = None;
-        } else if self.poll.is_none() {
+        } else if self.poll.is_none() || comes {
             self.start_poll(cx);
         }
     }
@@ -179,18 +195,16 @@ impl ReviewData {
                         async move { fetch::<ReviewsResponse>(&client, reviewer::reviews_path(), previous) },
                     )
                     .await;
-                let go_on = weak.update(cx, |this, cx| {
+                let wait = weak.update(cx, |this, cx| {
                     this.apply(answer, changes, cx);
-                    let go_on = this.wanted(cx);
-                    if !go_on {
+                    if !this.wanted(cx) {
                         this.poll = None;
+                        return None;
                     }
-                    go_on
+                    Some(pace(this.any_running(), this.state.read(cx).shows_reviews()))
                 });
-                if !matches!(go_on, Ok(true)) {
-                    return;
-                }
-                cx.background_executor().timer(EVERY).await;
+                let Ok(Some(wait)) = wait else { return };
+                cx.background_executor().timer(wait).await;
             }
         }));
     }
@@ -386,5 +400,23 @@ impl ReviewData {
             |_, why, cx| cx.emit(LimitSaved(Err(why.into()))),
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reviews_are_asked_for_seldom_while_only_the_sidebar_counts_them() {
+        assert_eq!(pace(false, true), EVERY);
+        assert_eq!(
+            pace(true, false),
+            EVERY,
+            "a review that runs is followed wherever the user is"
+        );
+        assert_eq!(pace(true, true), EVERY);
+        assert_eq!(pace(false, false), EVERY_COUNT);
+        assert!(EVERY < EVERY_COUNT);
     }
 }

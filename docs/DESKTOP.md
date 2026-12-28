@@ -17,7 +17,7 @@ Contents:
 2. [The menu bar](#2-the-menu-bar)
 3. [The main window](#3-the-main-window)
 4. [Chat](#chat)
-5. [Projects](#5-projects)
+5. [Projects](#5-projects) and [Repository](#repository)
 6. [Board](#6-board)
 7. [Code review](#7-code-review)
 8. [Settings](#8-settings) and [AI providers](#ai-providers)
@@ -50,12 +50,12 @@ Contents:
    folder, write what Codex should do and press ⌘Return. It needs the Codex command-line tool,
    signed in. More in [Chat](#chat).
 6. **Or write an issue**, for work that you want to discuss and plan first, also with another model.
-   Open the Board (⌘5) and choose a project on the left. A folder Codex never worked in appears once
-   you add it under Overview → Folders. Press **+** in Todo, type a title, Enter, and click the card.
-   Write what should change, then ask about it, press **Make plan**, or press **Start work**. Work
+   Open Projects (⌘1) and choose a project in the sidebar. A folder Codex never worked in becomes a
+   project with **New project** there. Press **New issue**, type a title, press Return, and click the
+   card. Write what should change, then ask about it, press **Make plan**, or press **Start**. Work
    needs a git repository with at least one commit: it happens in a folder of its own, a git
-   worktree, and your checkout stays as it is. **Show the changes** has the result; you commit and
-   push it there, or in a terminal.
+   worktree, and your checkout stays as it is. **Changes** in the issue's panel has the result; you
+   commit and push it there, or in a terminal. More in [Board](#6-board).
 
 ### From the disk image (recommended)
 
@@ -147,11 +147,11 @@ bar's light or dark look. There is no Dock icon while only the menu-bar item is 
   less those it added to them. A session counts whole, with the days before today too. When Argus
   added more than it kept out, the label says "Added in today's sessions". Next to it, the sessions
   finished today;
-- a chat that waits for your answer, when there is one (chats load once you have opened Chat); a
+- a chat that waits for your answer, when there is one (chats load once you have opened the chats); a
   click opens it;
 - the five most recently active projects, or three under a chat that waits, each with its state
-  dot; a click opens the main window on that project (projects load once the main window has been
-  opened);
+  dot; a click opens the main window on the sessions of that project (projects load once the main
+  window has been opened);
 - **Open Argus**, an "Update <version>" row when a newer release exists, and a "…" menu with
   Settings and Quit.
 
@@ -182,18 +182,56 @@ when it starts at login).
 
 ## 3. The main window
 
-The window has three parts. The **sidebar** on the left lists what belongs to the section you
-are in; the icons at its bottom (rest the pointer on one to see its name) switch the section
-and with it the list: the pages of the Overview, the chats, your projects, the running sessions,
-the boards, the reviews. The gear opens Settings in a window of its own. The **list** beside it has
-the chats, sessions or reviews of what you chose; a click on the chosen project shows everything
-again. The **page** on the right is what you read. The app name is never drawn in the window.
-The layout follows [Wake](https://github.com/iAmCorey/Wake); a dark version is in
-Settings → Appearance.
+Everything is in one window. It has four parts, from the left:
+
+- The **rail**: a narrow strip of icons. Rest the pointer on one to see its name and its key. From
+  the top **Projects** (⌘1), **Repository** (⌘2) and **Dashboard** (⌘3); at the foot a button for
+  light and dark, **Search** (⌘K), **Settings** (⌘,) and a dot for the engine.
+- The **sidebar**: what the chosen icon has. ⌘B hides it; the rail stays.
+- The **list**: the chats, sessions or reviews to choose from. It is there under Projects, for
+  Conversations and for Reviews. ⌘\ hides it. In a window narrower than 1,200 points it makes room
+  for what you opened, and ⌘\ brings it back.
+- The **content**: what you read. The top of a page such as the board says where you are, for
+  example "Projects / Board". The app name is never drawn in the window.
+
+| Icon | The sidebar has | What it is for |
+|---|---|---|
+| **Projects** | Board, Conversations, Reviews; the services of the project, when it has any; your projects; **New project** | The work in one project, or in all of them: its issues, its chats and sessions, its code reviews. See [Projects](#5-projects), [Board](#6-board), [Chat](#chat), [Code review](#7-code-review). |
+| **Repository** | Worktrees, Branches, Changes, Tables, Flame graph; your projects | The git repository of the same project. See [Repository](#repository). |
+| **Dashboard** | Dashboard; Sessions, Prompts; Savings, Rules, Replay, Cache; Folders | What the proxy does: the pages of the browser page, in the table further down. |
+| **Settings** | AI providers, Code review; Board; Proxy, Codex, Tokens; Appearance, Updates | [Settings](#8-settings). It is a place in this window, so `‹` leads back to where you were. |
+
+The project you choose in the sidebar is the same one under Projects and under Repository. Under
+Projects, **All projects** shows the work of all of them together. The app opens on the icon, the
+project and the part you left, and on the board of all projects when nothing is remembered. It never
+opens on Settings.
+
+**Where things went in 0.6.0**
+
+| In 0.5.5 | Now |
+|---|---|
+| Overview (⌘1) | Dashboard (⌘3) |
+| Chat (⌘2) | Projects → Conversations → **Chats** |
+| Projects (⌘3): the sessions of a project | Projects → Conversations → **Sessions** |
+| Projects: the tabs Worktrees, Branches, Review, Tables, Flame graph | Repository (⌘2). Review is called **Changes** |
+| Live (⌘4) | Projects → Conversations → **Live** |
+| Board (⌘5) | Projects → **Board** |
+| Code review (⌘6) | Projects → **Reviews** |
+| Settings, in a window of its own | Settings, in the main window (⌘, or the gear in the rail) |
+
+**The dots in the rail.** The dot on the Projects icon says that something works there: a session, an
+issue, a review or a chat. It is amber when a chat waits for your answer, and the tooltip then says how
+many chats wait and work. The dot at the foot is the engine: green while Argus runs, amber while it
+connects or while it is being started or stopped, red when it does not answer or its settings cannot be
+read. A click on it opens the page of Settings that puts it right.
 
 Next to the traffic lights are three buttons: hide or show the sidebar, and `‹` `›`, which go
-back to what you looked at before and forward again, down to the chat, session, issue or review.
-They stay there while the sidebar is hidden.
+back to what you looked at before and forward again, down to the chat, session, issue or review
+and the page of Settings. They stay there while the sidebar is hidden.
+
+**Light and dark.** The moon in the rail switches the window to dark, and the sun switches it back
+to light. The click is saved, and Settings → Appearance shows it. To follow macOS again, choose
+System there.
 
 **Search** (⌘K) finds sessions, issues, reviews and projects by name. Its last tab, **Ask the
 code**, answers questions about the code of one folder from the graph, without a model:
@@ -214,25 +252,26 @@ More: [ONTOLOGY.md](ONTOLOGY.md).
 
 | Key | Action |
 |---|---|
-| ⌘1 … ⌘6 | Overview, Chat, Projects, Live, Board, Code review |
-| ⌘N | a new chat |
+| ⌘1, ⌘2, ⌘3 | Projects, Repository, Dashboard |
+| ⌘, | Settings |
+| ⌘N | start a chat |
 | ⌘K | search, and ask the code |
 | ⌘[ and ⌘] | back and forward (also the side buttons of a mouse) |
 | ⌘B | hide or show the sidebar |
 | ⌘\ | hide or show the list |
 | ⌃⌘F | full screen |
 | ⌘R | refresh now (the app polls the status every 3 s anyway) |
-| ⌘, | Settings |
 | ⌘W | close the window (Argus stays in the menu bar) |
 | ⌘Q | quit the app (the proxy keeps running) |
 
-When the proxy does not answer, a line above the icons says "Argus is not running" with a
-**Start** button (it runs `argus daemon start`). The numbers stay at the last answer until it
+When the proxy does not answer, a line at the foot of the sidebar says "Argus is not running" with a
+**Start** button (it runs `argus daemon start`), and the engine's dot in the rail is red. The numbers stay at the last answer until it
 is back. Every action that changes something shows a short message under the page and refreshes the
 numbers.
 
-The pages under Overview are the browser page's tabs, with the same numbers, help texts
-and actions, after a dashboard of the app's own:
+The pages under **Dashboard** are the browser page's tabs, with the same numbers, help texts
+and actions, after a dashboard of the app's own. The sidebar groups them: Dashboard; Activity
+(Sessions, Prompts); Savings (Savings, Rules, Replay, Cache); Graph (Folders).
 
 | Page | What it shows and does |
 |---|---|
@@ -245,16 +284,15 @@ and actions, after a dashboard of the app's own:
 | **Replay** | Replays your past Codex sessions through every rule and shows what each rule would have removed, per command family. |
 | **Prompts** | Prompts as Argus sent them, next to what you typed; a click shows both in full with copy buttons. With rewriting off in Settings, the page says so and still lists the rewrites made before. |
 
-**Live** shows the Codex sessions that run, wait for you or just finished, in every project.
-The selected one reads like a chat while it works: your request, Codex's messages, and the
-commands and edits between them folded into one line that opens. It is read-only. When it is a chat
-of Argus, **Open in Chat** in its "…" menu leads to where you can answer Codex and go on.
-
 ---
 
 <a id="chat"></a>
 
 ## 4. Chat
+
+The chats are under **Projects → Conversations**: choose **Chats** in the control over the list. With
+a project chosen the list has its chats, with **All projects** all of them. Conversations opens on
+Sessions until you have opened Chats once, because the list of chats starts Codex.
 
 Develop with Codex without leaving Argus. The Codex command-line tool does the work, with your
 sign-in and your settings: its MCP servers, its skills and your `AGENTS.md` count here as in a
@@ -268,7 +306,7 @@ and the limit under [Codex compacts at](#codex-compacts-at) work in it too. Only
 name another address, such as a company gateway, does it keep that one. The page then says that Argus
 cannot help.
 
-**Begin one** with ⌘N or **New chat**. You can do it without the mouse: Tab goes to the next part, and
+**Begin one** with ⌘N, from any place, or with **+** over the list of chats. You can do it without the mouse: Tab goes to the next part, and
 the arrow keys choose in it.
 
 - **Ask Codex in** is where it works: a project, or any other folder. In your home folder itself a new
@@ -321,8 +359,8 @@ Codex can also ask you something, with answers to choose from (Tab and the arrow
 field to type in. Nothing counts as a yes by accident: it takes a click, or the number of the answer
 while the card has the focus. While there is more to read, the number of a yes shows it first. Return
 sends only an answer that you typed. An answer you began stays in the card until you send it, also when
-you read another chat or close the window. A chat that waits for you is marked in the list, on the icon
-of Chat and in the menu-bar panel.
+you read another chat or close the window. A chat that waits for you is marked in the list, on the
+Projects icon of the rail and in the menu-bar panel.
 
 Codex can give parts of the work to agents. What an agent asks comes up in the same card, which says
 which agent it is. The chat is at work until the last one is done, and **Stop** ends them too.
@@ -330,8 +368,8 @@ which agent it is. The chat is at work until the last one is done, and **Stop** 
 **Under the title** are the model, the tokens with the share of thinking, and how full the chat is:
 at the second number in "82K of 150K" Codex summarizes the conversation and goes on from the summary.
 Then the folder, and what Argus did for this chat. **3 files changed** opens the changes of the
-worktree that the folder is in, in the project's [Review](#5-projects), where you commit, push and open
-a pull request. When that worktree is gone, Review says so and does not show another one.
+worktree that the folder is in, under Repository → [Changes](#repository), where you commit, push and open
+a pull request. When that worktree is gone, Changes says so and does not show another one.
 
 **Go on another day.** The list has the chats that wait for you, those at work, and then all others by
 day, also the ones you began with Codex in a terminal or an editor. The search over it finds a chat by
@@ -404,45 +442,116 @@ You can use both: they read the same Codex settings.
 
 ## 5. Projects
 
+A project is a folder with code. Argus lists the folders Codex worked in by itself, and you can make
+a project of any other folder. The **Projects** icon (⌘1) has the work in a project: its
+[board](#6-board), its conversations and its [code reviews](#7-code-review). The **Repository** icon
+(⌘2) has the git side of the same project.
+
 Projects needs a daemon of version 0.1.0 or later (with an older one the page says how to
-update it). Looking at a project changes nothing: the daemon reads Codex's session files under
-`~/.codex` and never takes Codex's locks, and it runs `git` without touching the repository or its
-index (`GIT_OPTIONAL_LOCKS=0`). Only **Commit**, **Push** and **Create pull request** in Review do
-something, each when you click it.
+update it); making a project, its name and its services need 0.6.0. Looking at a project changes
+nothing: the daemon reads Codex's session files under `~/.codex` and never takes Codex's locks, and it
+runs `git` without touching the repository or its index (`GIT_OPTIONAL_LOCKS=0`). Only **Commit**,
+**Push** and **Create pull request** under Repository → Changes do something, each when you click it.
 
 **What a project is.** Sessions are grouped by git repository (all worktrees of one
-repository are one project), else by folder. A folder that no longer exists stays listed,
-dimmed, below the folders that exist (Codex `exec` runs in temporary folders end up there);
-if it had a git remote it is joined to the project with the same remote. "All sessions" lists
-the sessions of every project.
+repository are one project), else by folder. A folder that no longer exists stays listed under
+**Deleted folders**, a group at the end of the sidebar that is folded until you open it (Codex `exec`
+runs in temporary folders end up there); if it had a git remote it is joined to the project with the
+same remote.
 
-Selecting a project lists its sessions and shows its page: name, folder, remote, default
-branch, graph size, last activity, and five tabs (Worktrees, Branches, Review, Tables, Flame
-graph). The last two use the width of the list too; it comes back with the other tabs.
+**The sidebar under Projects.** At the top is the name of the chosen project, or "All projects". Then:
 
-1. **Sessions**, in the list. The Codex sessions of the project, newest first: title, where it was
-   started (Argus, the Codex app, a terminal, `codex exec`, an editor: rest the pointer on the icon),
-   branch, and the state or the day of the last update. The "…" menu of the list can add Codex's own
-   background threads (titles, reviews, compaction) and side chats (`/side`). A click opens the session to read: your
-   requests, Codex's messages, and between them the commands with exit codes and durations, patches
-   with their files, tool and web calls. When you edited an earlier message, what was said before that
-   stays, and a line says where Codex went on. A running session is followed every second while it is open.
-   To write in one, open it under [Chat](#chat); a chat of Argus has **Open in Chat** in its "…" menu.
-2. **Worktrees.** A map of the main checkout and every worktree branching off it, and one
+- **Board**, with the number of open issues;
+- **Conversations**, with "2 live" when sessions run or wait;
+- **Reviews**, with their number;
+- **Services**, when the chosen project has any;
+- **Projects**: "All projects", then every project with the number of its sessions and a dot while one
+  runs or waits. A click chooses the project and stays on the page you are on;
+- **New project**.
+
+### Make a project
+
+Press **New project** in the sidebar. Type the folder, or press **Choose** and pick it; a name is
+optional. Then press **Make project**. Its board opens.
+
+- A git repository is one project, also with many services.
+- A folder inside a repository gives the project of that repository, and a message says so.
+- A plain folder becomes a project of its own. It has a board, chats and sessions; Worktrees, Branches
+  and Changes say "Not a git repository", and work on an issue needs a git repository.
+- Argus writes nothing into the folder, and making a project indexes nothing.
+
+When the engine refuses a folder or a name, its words stand under the field and what you typed stays.
+
+The **…** beside the project's name has:
+
+- **Rename**: another name in Argus. The folder keeps its name. An empty name brings the found one back.
+- **Services**: see below.
+- **Remove from Argus**, for a project you made. It asks once. The folder, its issues and its chats
+  stay. A project that Codex worked in, or that Argus has a graph of, stays listed under its found name.
+
+### Services of a monorepo
+
+A service is a folder inside the project, such as `apps/api`. Argus looks for them by itself: in the
+workspace files at the root (`package.json`, `pnpm-workspace.yaml`, `go.work`, `Cargo.toml`), and else
+in the folders one and two levels down that hold a manifest such as `package.json`, `go.mod` or
+`pyproject.toml`. It lists at most 60. Fewer than two found means none: a plain project.
+
+**Services** in the project's menu shows the list. You can change a name, take a service off the list,
+add a folder by its path, or press **Find again**, which looks through the folder and forgets your
+list. **Save** keeps it.
+
+A project with services has a group **Services** in the sidebar and a menu **Service** on its board.
+Choose one, and the board, the sessions and the live sessions show what belongs to it; the lists then
+say "Only sessions of api" with **Show all**. Click the service again, or **All services**, to see
+everything. Chats have no service.
+
+An issue can be about one service: set it on the issue. The model is then told which folder of the
+project the issue is about, when it plans and when it works. The work still starts at the top folder of
+the issue's worktree.
+
+### Conversations
+
+Three kinds, chosen in the control over the list: **Chats** ([section 4](#chat)), **Sessions** and
+**Live**.
+
+- **Sessions.** The Codex sessions of the project, or of all projects, newest first and by day: title,
+  where it was started (Argus, the Codex app, a terminal, `codex exec`, an editor: rest the pointer on
+  the icon), branch, and the state or the day of the last update. The "…" menu of the list can add
+  Codex's own background threads (titles, reviews, compaction) and side chats (`/side`). A click opens
+  the session to read: your requests, Codex's messages, and between them the commands with exit codes
+  and durations, patches with their files, tool and web calls. When you edited an earlier message, what
+  was said before that stays, and a line says where Codex went on. A running session is followed every
+  second while it is open. To write in one, open it under Chats; a chat of Argus has **Open in Chat**
+  in its "…" menu.
+- **Live.** The Codex sessions that run, wait for you or just finished, of the chosen project or of
+  all. The menu in the head of the
+  list picks which of them are listed: all, those that run, those that wait for you, those that just
+  finished. The selected one reads like a chat while it works: your request, Codex's messages, and the
+  commands and edits between them folded into one line that opens. It is read-only. When it is a chat
+  of Argus, **Open in Chat** in its "…" menu leads to where you can answer Codex and go on.
+
+<a id="repository"></a>
+
+### Repository
+
+The **Repository** icon (⌘2) shows the repository of the chosen project: its name, its folder and its
+remote, over one of five views that the sidebar picks.
+
+1. **Worktrees.** A map of the main checkout and every worktree branching off it, and one
    row per worktree: folder, lock, "● N changed" (uncommitted files), branch or detached
    HEAD, ahead and behind its upstream and the default branch, and the Codex session that
-   owns it (Codex-managed worktrees). Actions: **Review its work**, **Reveal in Finder**,
+   owns it (Codex-managed worktrees). Actions: **Show its changes**, **Reveal in Finder**,
    **Copy path**.
-3. **Branches.** The commit graph of all local and remote branches (up to 300 commits) with
+2. **Branches.** The commit graph of all local and remote branches (up to 300 commits) with
    ref pills, a "WIP" row for each worktree with uncommitted changes, and a chip on commits
    made by Codex; the chip opens the session that made it. A commit is linked to a session
    for certain when the session's own `git commit` printed it, and as a guess when exactly one
    session of that worktree was active at the time. Then the chip's tooltip says "Perhaps".
-4. **Review.** Pick a worktree: Argus compares it with the merge base of the default branch,
-   including uncommitted work (read through a temporary index, never the agent's own). You
-   get the commits, the changed files with +/− counts (generated files folded), and a diff per
-   file. Tick files as viewed; a file that changes again shows as unviewed. The marks are kept
-   in `~/.argus/desktop.json`.
+3. **Changes** (called Review before 0.6.0). Pick a worktree: Argus compares it with the merge base
+   of the default branch, including uncommitted work (read through a temporary index, never the
+   agent's own). You get the commits, the changed files with +/− counts (generated files folded),
+   and a diff per file. Tick files as viewed; a file that changes again shows as unviewed. The marks
+   are kept in `~/.argus/desktop.json`.
 
    At the end of the card are **Commit**, **Push** and **Create pull request**, each as long as there is
    something to do for it. A click opens a sheet with the folder, the branch (it says so when that is
@@ -459,7 +568,7 @@ graph). The last two use the width of the list too; it comes back with the other
    When git or `gh` refuses, the sheet shows its words. What you wrote is there again until the step is
    done, also after you closed the sheet or the window, but not after you quit the app. While a chat or a
    run of the Board works in the folder, the button waits. Argus never merges.
-5. **Tables.** The databases your project's files describe: migrations, schema files and classes
+4. **Tables.** The databases your project's files describe: migrations, schema files and classes
    that stand for tables. Argus does not open a database, so the real one can be different; a
    table or column that is not certain says so. The list shows each table with what it refers to
    and how many functions read and write it. A click opens one: columns with type and default,
@@ -467,13 +576,13 @@ graph). The last two use the width of the list too; it comes back with the other
    draws the foreign keys, first one table with its neighbours, with **All** every table. A solid line
    is declared, a dashed one is guessed. Drag to move, scroll to zoom. A click on a file shows it in
    the Finder.
-6. **Flame graph.** Where the time of a recorded run went. Argus starts no profiler: record a
+5. **Flame graph.** Where the time of a recorded run went. Argus starts no profiler: record a
    run with one of your language (the empty page has the commands for Node, Go, Rust, C, C++ and
-   Python), then press **Import a file…**. Blue is the code of the project, grey is libraries
-   and the system. A click on a call gives it the whole width, and the names over the graph lead back.
-   Type a name to mark it. The list has the functions with the most own time and says
-   whether one changed since the recording. One recording is one run: measure again after a
-   change.
+   Python), then press **Import a file…**. Navy is the code of the project (a light blue in the dark
+   version), grey is libraries and the system. A click on a call gives it the whole width, and the
+   names over the graph lead back. Type a name to mark it. The list has the functions with the most
+   own time and says whether one changed since the recording. One recording is one run: measure again
+   after a change.
 
 Paths, prompts and diffs stay on this Mac: they travel only between the daemon and the app on
 `127.0.0.1`, and neither writes them to a log. What you push, and the text of a pull request, go to
@@ -483,27 +592,123 @@ your remote and to GitHub, as from a terminal.
 
 ## 6. Board
 
-One board per project, and "All projects" for a look at all of them. The columns are
-**Contexts, Backlog, Todo, In progress, Hold, Canceled, Done**. Choose a project on the left,
-press **+** in a column, type a title, Enter. Drag a card to move it.
+**Projects → Board** is one board per project, and under **All projects** a look at all of them. Choose
+a project in the sidebar.
+
+**The columns** are **Contexts**, then the statuses of the project. A board starts with six: Backlog,
+Todo, In progress, On hold, Done, Canceled. You set them yourself: see [Statuses](#statuses). All
+projects together are shown in those six kinds.
+
+**Over the columns** are the name of the board, the number of open issues, **Statuses** and **New
+issue**, and under them a row of filters:
+
+- **Filter issues** finds the words you type in a title or a text, or a number such as `#12`.
+- **Service**, for a project with services, shows the issues of one of them.
+- **Has a plan**, **Running** and **With context** each keep the issues that fit.
+
+While a filter is on, the row says how many issues it shows, for example "Showing 6 of 8 issues",
+and **Clear** takes every filter away. Done and canceled issues are counted too.
+The filter stays while the app runs and is not saved.
+
+**Add an issue** with **New issue** over the columns, or with **New issue** at the foot of a column of
+a project's board: type a title and press Return. The field stays for the next one; Esc closes it. Under All projects the
+button asks in which project. Drag a card to another column, or to another place in its own.
+
+**A card** shows the status as a coloured dot with the service or the number of the issue, the title,
+and one grey line: "no plan yet", "plan 2/5", "task 2 of 5" once work has started, "run failed", and
+"pull request open" or "pull request merged" once Argus has looked for one. While a model works on the
+issue, a thin bar shows how many tasks are done.
 
 **A context** is a named text: a requirement, a decision, a meeting transcript. It can belong
-to a branch. Link it to an issue and the model reads it with that issue.
+to a branch. Link it to an issue and the model reads it with that issue. **New context** is at the
+foot of the Contexts column of one project.
 
-**An issue** opens as a page: what it is on the left, the conversation about it on the right.
+<a id="statuses"></a>
+
+### Statuses
+
+**Statuses** over the board opens **Settings → Board** for that project. Each status is a column and
+has a name, a colour and a **kind**. You can rename one, change its kind and colour, move it up or down,
+remove it, and add one, up to twelve. Nothing changes before you press **Save**; **Reset changes**
+brings back what is saved.
+
+The kind is what Argus goes by, whatever the status is called:
+
+| Kind | What Argus does with it |
+|---|---|
+| Backlog | Not planned yet. An issue from **New issue** over the board starts here. |
+| Todo | Planned. An issue in the backlog moves here when its plan is saved. |
+| In progress | Started. An issue moves here when work on it starts. |
+| On hold | Waiting for something. |
+| Done | Finished. It no longer counts as open. |
+| Canceled | Given up. It no longer counts as open. |
+
+With several statuses of one kind, Argus moves an issue to the one that comes before the others. The
+issues of a status you remove go to the status of the same kind that comes before the others, and to
+the leading status of the board when none of that kind is left; Settings → Board then says which
+kind has no status. An issue that has no status of its own yet (every issue from 0.5.5) stays in the
+status it stood in when you add, sort or change statuses. The rules under
+[AI providers](#ai-providers) go by the kind too. Statuses need the engine of 0.6.0; with an older
+one the page says so.
+
+### An issue, from the plan to the work
+
+A click on a card opens the issue as a page. The strip over it has **Board** (the way back), the
+number, the project, and four stages: **Plan**, **Run**, **Speed**, **Review**. The one the issue is at
+is dark, and those behind it have a tick.
+
 It is one conversation, whichever model answers: Codex, Claude or a model over an API, as set
 up under [AI providers](#ai-providers). A quiet line before each answer says which model it
 was, how long it took, how many tokens it used (with the summaries of its compactions and its agents)
-and why it was chosen. Three buttons:
+and why it was chosen.
 
-- **Ask** sends your question. The model reads the code and answers; it can change nothing.
-- **Make plan** lets it write the issue's plan, also without changing anything. You can
-  edit the plan.
-- **Start work** lets it do the work; only Codex and Claude can. Argus first makes a git worktree for the issue, at
-  `~/.argus/worktrees/<repository>/<number>-<title>` on a new branch
-  `argus/<number>-<title>` from the default branch (or uses the branch or worktree you linked),
-  and the model can write only there. Your own checkout stays as it is. Afterwards the button
-  says **Continue work**.
+**1. Plan.** While no work has started, the page is one column to read and write:
+
+- the title, the status, and the text: what should change, and how to check it;
+- the card **Plan**. **Make plan** lets a model write it, without changing a file. Argus asks for a
+  plan that ends with its tasks, each with the files it is about. You can tick a task, and **Edit**
+  changes the plan's text. After **Save** the tasks are the ones its part "## Tasks" names: a task
+  whose title you left as it was keeps its tick;
+- the card **What Codex gets**: the contexts, the service, the branch, and the folder, which is made
+  when the work starts;
+- the conversation, and the message box with **Ask** and **Make plan**. **Ask** sends your question:
+  the model reads the code and answers, and can change nothing.
+
+Title, text and plan are saved when you leave the field.
+
+**2. Start.** **Start** in the strip lets the model do the work; only Codex and Claude can. Argus
+makes a git worktree for the issue, at `~/.argus/worktrees/<repository>/<number>-<title>` on a
+branch `argus/<number>-<title>` from the default branch (or uses the branch or worktree you
+linked), and the model can write only there. Your own checkout stays as it is. When the button is grey,
+its tooltip says why. On an issue that is done it reads **Start again**.
+
+**3. The chat.** From then on the page is the conversation, like a chat. The message box has **Ask**,
+**Make plan** and **Continue work**, and **Stop** while a model answers. The line under it says what
+may be changed. The model gets the tasks of the plan. Codex marks the ones it has done, when its own
+list of steps has as many entries as the plan; a mark is never taken away by it.
+
+**4. The panel.** What the issue is stands in a panel at the right, over the conversation: title,
+status, service, branch, worktree, contexts, the text, the plan and the tasks with their tick boxes.
+The button in its corner folds it to a small tab; in a narrow window it starts folded. Opened there, it
+lies over the ends of the conversation's lines, and the message box makes room for it, so its buttons
+stay in reach. Under the tasks is **Then**, with what comes after the run:
+
+| Row | It says | A click opens |
+|---|---|---|
+| **Changes** | how many files and lines changed, for example "3 files · +41 −7" | Repository → [Changes](#repository) on the issue's worktree, where you commit, push and open a pull request |
+| **Flame graph** | the newest recording of the project and when it was made | Repository → Flame graph |
+| **Pull request** | its number and state, and whether it can be merged; "Create it under Changes" while there is none | the pull request on GitHub, or Changes |
+| **Review** | "4 findings", "No findings", "Running"; "Start a review" while there is none | that [code review](#7-code-review), or the page that starts one, on the issue's project and with its open pull request chosen, else its worktree |
+
+- When the branch does not merge into its base, a line names the files that conflict (rest the
+  pointer on it for their whole paths), and **Ask Codex to fix the conflicts** puts a request into
+  the message box.
+- When a review has findings, **Ask Codex to fix the findings** puts them into the message box.
+- Both only fill the box. You read the text, change it if you like, and press **Continue work** or
+  the Enter key: after one of these two the line under the box says "Enter sends this as work", and
+  Enter starts the work. For a text you typed yourself, Enter asks a question that reads only. Both
+  texts end with "Do not push."
+- **Check again** asks GitHub about the pull request now.
 
 The button under the message box shows the model: **Auto** follows your rules, and its tooltip
 says for each button which model that is now and why. Choose another one and this issue keeps it.
@@ -515,27 +720,22 @@ Before the model begins, the issue says what is prepared: "Reading the code" (on
 for up to 15 seconds) and "Making the worktree". **Stop** works then too, and puts your message back
 into the box of this issue. What you write and do not send stays with its issue while you look at others.
 
-Argus never commits or pushes on its own, and it never merges. **Show the changes** opens the worktree
-in the project's [Review](#5-projects), where a click commits it, pushes it or opens a pull request. Up
-to four runs go at once, one per issue; Stop ends one. Deleting an issue leaves its worktree and its
-branch alone.
-
 Codex works through Argus here also when you have not connected it. When Codex's settings name another
 address, it keeps that one, and the conversation says so once.
 
-For **Start work** Codex runs as `codex exec` does in a terminal, without questions. Codex 0.160 trusts
+For the work Codex runs as `codex exec` does in a terminal, without questions. Codex 0.160 trusts
 the project from then on, and the project's own settings for Codex, in `.codex`, count; a
 [chat](#4-chat) asks you before that. Newer versions (0.169 and later) leave them out until you trust the
 project, in a chat or in a terminal, and the conversation says so. What Codex itself warns about stands there
 too, each thing once.
 
-**To start over**, or when you removed the folder, open the "…" next to the worktree:
+**To start over**, or when you removed the folder, open the menu beside the worktree in the panel:
 
 - **Use a new worktree**: the next work starts from the issue's branch in a new folder.
 - **Use a new worktree and branch**: the next work starts from the default branch. Choose this one
   when the branch is gone as well.
 
-Neither deletes the old folder or branch. Once an issue has no worktree, the "…" next to its branch
+Neither deletes the old folder or branch. Once an issue has no worktree, the menu beside its branch
 has **Use a new branch**.
 
 **What every model knows.** Whichever model does the next step, it starts from the same brief: the
@@ -546,11 +746,38 @@ that is Codex, Claude or a model over an API. A finished code review is remember
 When nothing can run, the page says why and opens AI providers. Issues, contexts and
 conversations are kept in the daemon's database in `~/.argus`.
 
+### What Argus never does by itself
+
+- It never commits, pushes, opens a pull request or merges. A commit, a push and a pull request are
+  each made under Repository → Changes, with your click in a sheet that names the branch. Argus has
+  no button that merges.
+- It never posts a review. **Post to GitHub** shows the text, and posts it when you press the button
+  there.
+- The panel of an issue sends nothing to a model. **Ask Codex to fix …** fills the message box, and
+  nothing goes out before you press **Continue work** or Enter.
+- **Ask** and **Make plan** change no file. The work of an issue writes only in the issue's own
+  worktree.
+- It never deletes a folder, a worktree or a branch. Deleting an issue leaves its worktree and its
+  branch. **Remove from Argus** leaves the folder, its issues and its chats.
+- It writes nothing into a folder that you make a project of.
+- The statuses you set in Settings → Board are sent when you press **Save**, not before.
+- It looks for a pull request on GitHub, with your `gh` and reading only, when you open the page of
+  an issue that has a worktree (at most once in five minutes for each issue, and once more when you
+  come back to it from Repository → Changes, where a pull request is made) and when you press
+  **Check again**. The board itself asks GitHub nothing.
+
+What it does by itself on the board: it moves an issue to a status of the kind Todo when its plan is
+saved and to one of the kind In progress when work starts, and it makes the worktree and the branch of
+an issue when you press **Start**.
+
+Up to four runs go at once, one per issue; **Stop** ends one.
+
 ---
 
 ## 7. Code review
 
-An agent that reviews a change and then answers your questions about it. It is one agent,
+The reviews are under **Projects → Reviews**: of the chosen project, or of all. An agent reviews a
+change and then answers your questions about it. It is one agent,
 written for Argus in Rust, and talks to the OpenAI or the Anthropic API with **your own API
 key**.
 
@@ -558,7 +785,9 @@ key**.
 billed to that key, not to your ChatGPT or Claude plan. Settings → Code review has how many
 tokens one review may use. Pull requests come through the GitHub CLI: run `gh auth login` once.
 
-**Start a review** with "New review": pick the project, then a pull request, two branches, two
+**Start a review** with **+** over the list ("New review"), or from the row **Review** in the panel
+of an issue, which chooses the issue's project and its open pull request or its worktree for you:
+pick the project, then a pull request, two branches, two
 commits, or the work in a worktree. You can add a hint for the agent and choose another model
 for this review.
 
@@ -584,19 +813,23 @@ this version". Under the verdict stands how many were checked, and under the lis
 many were not found in total. It is a hint for you: the agent is not told, and a finding may name
 something because it is missing.
 
-**Post…** shows the exact text first and posts it under your GitHub name only when
-you press Post.
+**Post to GitHub** shows the exact text in a dialog and posts it under your GitHub name when you
+press the button there, not before.
 
 ---
 
 ## 8. Settings
 
-The gear, ⌘, and **Argus > Settings…** open them, at first on AI providers. A window that is already
-open stays on its page.
+Settings are a place of the main window, not a window of their own. The gear in the rail, ⌘, and
+**Argus > Settings…** open them on the page you left there, and on AI providers when there is none.
+The sidebar lists the pages in four groups: **AI** (AI providers, Code review), **Projects** (Board),
+**Engine** (Proxy, Codex, Tokens) and **App** (Appearance, Updates). `‹` leads back to where you were.
+Opened from the menu-bar panel while no window is open, they open the main window.
 
-| Group | What it has |
+| Page | What it has |
 |---|---|
 | **AI providers** | The connections, their models, and [which one does the work](#ai-providers). |
+| **Board** | The [statuses](#statuses) of a project's board: pick the project, then name, kind, colour and order of each status. |
 | **Proxy** | Running or not, version, address and process; Start, Restart, Stop (asks first); "Start Argus when you log in" (installs or removes the LaunchAgent `io.github.f8fvwgzc.argus.daemon`; turning it off asks first); the program, log file and the last 200 lines of the log. |
 | **Codex** | Whether Codex sends its requests through Argus; Connect, or "Connect anyway" when `config.toml` points somewhere else (asks first, and Disconnect puts that address back when it fits in one line); Connect without a question when it is Argus's own line for another port; Disconnect (asks first); the config file, model address, graph tools and backup file; the exact lines Argus writes, with a copy button; and how to connect by hand. When Codex uses another provider or your company's settings decide where its requests go, it says "Not through Argus" with the reason and offers no Connect (only Disconnect, when Argus's line is there and does nothing). A company list of MCP servers without `local_graph`, or with it only at another address, is shown too. The switch "Shorten what commands print" is `argus codex wrap on` and `off`; under it are how many outputs were shortened and by how much, and what is left to do when Codex has not run the hook yet. Disconnect takes the hook out too. |
 | **Code review** | Which model reviews now and why, the token limit of the [review agent](#7-code-review), and whether the GitHub CLI is signed in. |
@@ -605,7 +838,7 @@ open stays on its page.
 | **Updates** | Installed and latest version, Check now, Update now (asks first), the release page, and how an update would be installed. |
 
 Proxy, Codex and Updates run the `argus` command. If it is missing or older than 0.1.0, these
-groups say so and their buttons are disabled; everything else keeps working.
+pages say so and their buttons are disabled; everything else keeps working.
 
 The app's own preferences are in `~/.argus/desktop.json` (`~/.lge/desktop.json` until the
 data folder has moved from its name before 0.1.0; the move takes the file along).
@@ -658,7 +891,7 @@ page says so at the top, with what holds now. A damaged `providers.json` is copi
 ## 9. Updates
 
 The app runs `argus update check` 5 s after it starts and every 6 hours after that. When a
-newer release exists, the window shows an arrow above the gear, and the panel "Update <version>". **Update now** in
+newer release exists, the foot of the sidebar says "Update to <version>" (a click opens Settings → Updates), and the panel "Update <version>". **Update now** in
 Settings → Updates runs `argus update apply`:
 
 - with a published release, it downloads the command-line archive, checks its SHA-256,
@@ -713,8 +946,11 @@ opens directly. A company's Mac can have rules for programs that are built on it
 | "This chat is open in another Codex" | Codex has it open in a terminal, in an editor or in its own app, and only one can write in it. Close it there, or press **Go on in a copy**. After a terminal is closed, Codex keeps the chat for about a minute more. When it was closed while Codex waited for your answer, Codex keeps the chat until it has one: **Continue in Terminal** in the "…" menu copies the command that brings the question back. |
 | **Create pull request** is grey | Its tooltip says why: GitHub's `gh` command is missing (`brew install gh`) or signed out (`gh auth login`), or GitHub did not answer. ⌘R asks again. |
 | A commit or a push "took longer than 120 s and was stopped" | A hook that runs for long, or a signing key that asks for its password, needs a terminal: do that step there. |
-| Start work says "there is no folder …" or "… has no branch …" | The worktree or the branch of the issue was removed. Open the "…" next to it and choose a new one: see [Board](#6-board). |
-| Projects is empty | The daemon found no Codex sessions. It reads `~/.codex`, or the folder in `ARGUS_CODEX_HOME` / `CODEX_HOME` of the daemon's environment. |
+| **Start** or **Continue work** says "there is no folder …" or "… has no branch …" | The worktree or the branch of the issue was removed. Open the menu beside it on the issue and choose another one: see [Board](#6-board). |
+| No project is listed | The daemon found no Codex sessions. It reads `~/.codex`, or the folder in `ARGUS_CODEX_HOME` / `CODEX_HOME` of the daemon's environment. **New project** in the sidebar makes a project of any folder. |
+| Worktrees, Branches and Changes say "Not a git repository" | The project is a plain folder that you made a project. Tables and Flame graph work there; work on an issue needs a git repository. |
+| Settings → Board says "This engine is older than the app" | Statuses of a project's own need the engine of 0.6.0. Choose Argus > Set Up Argus… in the menu bar and press **Update**. |
+| An issue's panel says nothing about changes, a pull request or a review | The engine is older than 0.6.0, or the issue has no worktree yet. For the pull request, press **Check again**: it needs `gh`, signed in. |
 | The numbers are not those of the browser page | The app talks to another daemon: check the address in Settings → Appearance (`ARGUS_DAEMON` overrides it when set in the app's environment). |
 | The app looks stuck on "Connecting…" | Nothing answers at the address. `argus daemon status` in a terminal says where Argus runs, or that it does not. |
 | On a company network, Codex or a provider gets errors through Argus | Argus trusts the certificates in the macOS keychain and uses the Mac's secure web proxy (HTTPS) from System Settings → Network. When Argus starts, its log (`~/.argus/serve.log`) gets a line `argus: outbound: …` that says which certificates and which proxy it uses. An automatic proxy configuration (a PAC file) is not read. Argus reads the proxy setting when it starts: restart it (`argus daemon restart`) after you connect to or leave a VPN. More in the README, [On a company network](../README.md#on-a-company-network). |
@@ -742,10 +978,12 @@ HOME=$(mktemp -d) ARGUS_DAEMON=http://127.0.0.1:8890 target/debug/argus-desktop 
 cargo test && cargo clippy --all-targets -- -D warnings
 ```
 
-`ARGUS_DESKTOP_FIXTURES=1` (debug builds only) answers the calls of Chat, Projects, Board and Code
-review from `desktop/fixtures/projects/*.json`, so these views can be worked on without a daemon that
-has the endpoints; release builds ignore it. `ARGUS_DESKTOP_FIXTURES_DIR` names another folder of
-samples. Nothing can be changed then. `ARGUS_DESKTOP_SELFTEST=projects` opens the most recent project
+`ARGUS_DESKTOP_FIXTURES=1` (debug builds only) answers the calls of the chats, the projects, the board
+and the code reviews from `desktop/fixtures/projects/*.json`, so these views can be worked on without a
+daemon that has the endpoints; release builds ignore it. `ARGUS_DESKTOP_FIXTURES_DIR` names another
+folder of samples. Setting the statuses of a board, making and changing an issue, and making, changing
+and removing a project are answered as the engine answers them and kept in memory until the app quits;
+no file is written, and every other change is refused. `ARGUS_DESKTOP_SELFTEST=projects` opens the most recent project
 and walks through its views, logging one line per view.
 
 ### Sign and notarize a release

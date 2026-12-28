@@ -1,32 +1,52 @@
 //! The issue board (DESIGN.md section 8): contexts and issues of the connected projects in
-//! columns, and an issue as a page with its conversation.
+//! columns, and an issue as a page with its conversation. It is Projects > Board
+//! (`ProjectPart::Board`), the place the app opens on: the board of the chosen project, or of all.
 //!
 //! - `data.rs`: [`BoardData`], the issues and contexts and every change to them.
-//! - `columns.rs`: the columns, their cards, and drag and drop.
+//! - `columns.rs`: the head, the filters, the columns, and drag and drop.
+//! - `card.rs`: a card of the board; `filter.rs`: what the row of filters hides.
+//! - `statuses.rs`: [`StatusesPage`], the page of Settings that sets the statuses of a board.
 //! - `context.rs`: the dialog a context is written in.
-//! - `issue.rs`: the page of one issue, with `conversation.rs` (its right side), `talk.rs` (what
-//!   was said) and `place.rs` (its branch and worktree).
+//! - `issue.rs`: the page of one issue in its two phases, planned and then worked on, with
+//!   `conversation.rs` (the message box and what starts a run), `talk.rs` (what was said),
+//!   `place.rs` (its branch and worktree), `stages.rs` (Plan, Run, Speed, Review), `plan.rs`
+//!   (the tasks and their ticks), `panel.rs` (the floating panel of an issue that is worked on)
+//!   and `then.rs` (what comes after the run, in words).
 //! - `pending.rs`: which answers count while a change or the start of a run is on its way.
+//! - `after.rs`: what is known of an issue's work after its run, and when the engine is asked.
+//! - `engine_samples.rs` (tests only): answers of a real engine of 0.6.0, read with the app's types.
 
+mod after;
+mod card;
 mod columns;
 mod context;
 mod conversation;
 pub mod data;
+#[cfg(test)]
+mod engine_samples;
+mod filter;
 mod issue;
+mod panel;
 mod pending;
 mod place;
+mod plan;
+mod stages;
+mod statuses;
 mod talk;
+mod then;
 
 use gpui::{AppContext as _, Context, Entity, IntoElement, Render, Subscription, Window};
 
 pub use data::BoardData;
+pub use statuses::StatusesPage;
 
 use crate::state::AppState;
+use crate::ui::projects::data::ProjectData;
 use crate::ui::providers::ProviderData;
 use columns::ColumnsView;
 use issue::IssueView;
 
-/// The Board section: the columns, or the open issue.
+/// Projects > Board: the columns, or the open issue.
 pub struct BoardView {
     state: Entity<AppState>,
     columns: Entity<ColumnsView>,
@@ -39,11 +59,12 @@ impl BoardView {
         state: Entity<AppState>,
         data: Entity<BoardData>,
         providers: Entity<ProviderData>,
+        project: Entity<ProjectData>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let columns = cx.new(|cx| ColumnsView::new(state.clone(), data.clone(), window, cx));
-        let issue = cx.new(|cx| IssueView::new(state.clone(), data.clone(), providers.clone(), window, cx));
+        let issue = cx.new(|cx| IssueView::new(state.clone(), data.clone(), providers.clone(), project, window, cx));
         let subscriptions = vec![
             cx.observe(&state, |_, _, cx| cx.notify()),
             // Another default or rule changes which model does the work of every issue.

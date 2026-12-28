@@ -193,7 +193,7 @@ impl Shelf {
 
 impl Kept {
     /// When it was recorded, as far as known.
-    fn recorded_at(&self) -> i64 {
+    pub fn recorded_at(&self) -> i64 {
         self.mapped.recorded_at.unwrap_or(self.imported_at)
     }
 

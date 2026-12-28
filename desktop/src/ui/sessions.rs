@@ -35,7 +35,7 @@ use gpui_component::button::Button;
 use gpui_component::notification::Notification;
 use gpui_component::table::{Column, TableDelegate, TableEvent, TableState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use serde_json::{Map, Value};
 
 use crate::api;
@@ -48,6 +48,7 @@ use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::cache::{empty_row, mixed_text, note, read_only_table};
 use crate::ui::drawer::{self, api_message, task_title};
+use crate::ui::icons;
 use crate::ui::rules::{bold_ranges, content_width};
 use crate::ui::sheet::{self, Col, Fact, Fit, Fitted, Pair};
 use crate::ui::widgets::{self, UNKNOWN, counted, js_round, n, nn, pct, rate, to_fixed, when};
@@ -55,7 +56,7 @@ use crate::ui::widgets::{self, UNKNOWN, counted, js_round, n, nn, pct, rate, to_
 /// Height of a row of the three tables: two lines.
 const TWO_LINES: Pixels = px(46.);
 /// What the page has over and under the sessions table: the header, the numbers, the card's head.
-const AROUND_TABLE: f32 = 320.;
+const AROUND_TABLE: f32 = 356.;
 /// What each of the two columns of text under the cards needs.
 const TEXT_LEAST: f32 = 482.;
 /// Widest line of the texts at the end of the page: about 110 characters.
@@ -1157,7 +1158,7 @@ impl SessionsView {
             .hover(move |s| s.text_color(accent))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_whatif(cx)))
             .child(
-                Icon::new(if open {
+                icons::dense_kit(if open {
                     IconName::ChevronDown
                 } else {
                     IconName::ChevronRight
@@ -1486,7 +1487,7 @@ mod tests {
     #[test]
     fn the_columns_fit_their_cards_and_their_names() {
         for (widths, table) in [
-            widths::<Sessions>(668.),
+            widths::<Sessions>(theme::PAGE_MIN),
             widths::<Sessions>(700.),
             widths::<Background>(700.),
             widths::<Modes>(700.),

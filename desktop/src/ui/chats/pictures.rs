@@ -180,7 +180,7 @@ fn shown(pictures: &Entity<Pictures>, input: &Entity<TextareaState>, p: &Palette
             .tooltip(wide_tip(file.to_string_lossy().into_owned()))
             .child(
                 Button::new(("picture-remove", ix))
-                    .icon(icons::close().size(px(10.)).text_color(p.ink))
+                    .icon(icons::dense::close().size(px(10.)).text_color(p.ink))
                     .xsmall()
                     .absolute()
                     .top(px(2.))

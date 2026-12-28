@@ -45,8 +45,8 @@
 //! - **Borrows:** helper methods that take `&self` and `cx` must return `AnyElement`, not
 //!   `impl IntoElement` (edition 2024 capture rules cause E0502). Copy theme colours into
 //!   locals before `cx.listener(...)`. Elements built in loops need unique ids (`Label::id`).
-//! - **Messages:** use `AppState::say` (one global status line) instead of per-tab lines. Only the
-//!   main window shows it: a page of Settings pushes a `Notification`.
+//! - **Messages:** use `AppState::say` (one global status line) instead of per-tab lines. The
+//!   pages of Settings push a `Notification` instead, as they did when Settings was a window.
 //! - **Sheets:** the session drawer is shown with `window.open_sheet(...)` containing a
 //!   `DrawerView` entity.
 //! - Non-view helpers (`widgets.rs`, `projects/lanes.rs`) are plain functions.
@@ -64,22 +64,36 @@
 //! | `folders.rs` | `FoldersView` |
 //! | `replay.rs` | `ReplayView` |
 //! | `prompts.rs` | `PromptsView` |
-//! | `settings.rs` | `SettingsView` (in a window of its own) |
+//! | `settings.rs` | `SettingsView` (a place of the main window; its pages are rows of the sidebar) |
 //! | `setup.rs` | `SetupView` (over the main window, see `shell.rs`) |
-//! | `chats/` | `ChatListView` (list column), `ChatsView` |
-//! | `live.rs` | `LiveListView` (list column), `LiveView` |
-//! | `board/` | `BoardView` |
-//! | `reviewer/` | `ReviewListView` (list column), `ReviewerView` |
-//! | `providers/` | `ProvidersPage` (a page of Settings), `Picker` |
+//! | `work.rs` | `WorkView` (the Projects icon: picks one of the five views below by the place) |
+//! | `board/` | `BoardView` (Projects > Board, and an open issue) |
+//! | `chats/` | `ChatListView` (list column), `ChatsView` (Projects > Conversations > Chats) |
 //! | `projects/sessions.rs` | `SessionListView` (list column) |
-//! | `projects/page.rs` | `ProjectPage` (the project, or one of its sessions) |
-//! | `projects/project.rs` | `ProjectView` (header and tabs) |
+//! | `projects/page.rs` | `SessionPage` (Projects > Conversations > Sessions: one session) |
+//! | `live.rs` | `LiveListView` (list column), `LiveView` (Projects > Conversations > Live) |
+//! | `reviewer/` | `ReviewListView` (list column), `ReviewerView` (Projects > Reviews) |
+//! | `providers/` | `ProvidersPage` (a page of Settings), `Picker` |
+//! | `projects/project.rs` | `ProjectView` (the Repository icon: a short header over one of the five below) |
 //! | `projects/worktrees.rs` | `WorktreesView` |
 //! | `projects/branches.rs` | `BranchesView` |
-//! | `projects/review.rs` | `ReviewView` |
+//! | `projects/review.rs` | `ReviewView` (the view called Changes) |
+//! | `projects/tables.rs` | `TablesView` |
+//! | `projects/profiles.rs` | `ProfilesView` (Flame graph) |
 //! | `projects/lanes.rs` | `compute_graph(&[Commit]) -> Vec<GraphRow>` (algorithm, no view) |
 //!
-//! Around them: `shell.rs` (the window), `sidebar.rs`, `search.rs` (⌘K) and `ask.rs` (its tab "Ask the
+//! # Where the user is
+//!
+//! The rail has three places and Settings (`state::Rail`): **Projects** (work in ONE chosen
+//! project, or in all: its board, its conversations, its reviews), **Repository** (the
+//! repository of the same project) and **Dashboard** (the eight pages about the proxy). A view
+//! never compares sections to learn whether it is on the screen: it asks `AppState`
+//! (`shows_board()`, `shows_reviews()`, `shows_chat()`, `shows_sessions()`, `shows_live()`,
+//! `shows_dashboard()`, `shows_repository()`, `shows_repo_tab(tab)`), or the place
+//! (`place.is_board()`, `place.is_chats()`, …) where the window need not be visible.
+//!
+//! Around them: `shell.rs` (the window), `rail.rs` (`IconRail`, the icons at its left edge),
+//! `sidebar.rs` (the rows of the chosen icon), `search.rs` (⌘K) and `ask.rs` (its tab "Ask the
 //! code"), `parts.rs` and `widgets.rs` (what pages are built of), `reader.rs` (the header over a
 //! conversation), `chat.rs`, `items.rs` and `composer.rs` (every conversation), `charts.rs`,
 //! `icons.rs`.
@@ -101,6 +115,7 @@ pub mod parts;
 pub mod projects;
 pub mod prompts;
 pub mod providers;
+pub mod rail;
 pub mod reader;
 pub mod replay;
 pub mod reviewer;
@@ -115,3 +130,4 @@ pub mod shell;
 pub mod sidebar;
 pub mod transcript;
 pub mod widgets;
+pub mod work;

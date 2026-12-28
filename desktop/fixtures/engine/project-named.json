@@ -1,0 +1,38 @@
+{
+ "project": {
+  "id": "bbfeae793461e03f",
+  "name": "Shop monorepo",
+  "root": "/work/shop",
+  "key_kind": "git",
+  "missing": false,
+  "remote_url": null,
+  "default_branch": "main",
+  "current_branch": "main",
+  "sessions": 0,
+  "running": 0,
+  "waiting": 0,
+  "worktrees": 2,
+  "dirty_worktrees": 1,
+  "last_activity": 0,
+  "state": "idle",
+  "graph": {
+   "files": 8,
+   "symbols": 17
+  },
+  "services": [
+   {
+    "name": "api",
+    "path": "services/api"
+   },
+   {
+    "name": "web",
+    "path": "services/web"
+   },
+   {
+    "name": "worker",
+    "path": "services/worker"
+   }
+  ],
+  "made": true
+ }
+}

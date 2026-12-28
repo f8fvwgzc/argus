@@ -3,8 +3,9 @@
 //!
 //! Layout, sizes and behaviour follow Wake (<https://github.com/iAmCorey/Wake>, MIT, see
 //! `THIRD_PARTY_NOTICES.md`). Columns are told apart by a light line, rows by a filled round
-//! background when selected, and everything in the sidebar starts on one vertical axis: the
-//! centre of the red traffic light.
+//! background when selected. The icons of the rail stand on one vertical axis, the centre of the
+//! red traffic light, and everything in the sidebar next to it starts on one axis of its own, as
+//! far from the sidebar's left edge.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -25,7 +26,8 @@ use crate::theme::{self, Palette};
 
 /// Margin of the sidebar's rows.
 pub const SIDEBAR_EDGE: f32 = 10.;
-/// The axis of the sidebar: the centre of the red traffic light.
+/// The axis of the rail, from the left edge of the window: the centre of the red traffic light.
+/// The sidebar's rows start on an axis this far from its own left edge.
 const LEAD_AXIS: f32 = 26.75;
 /// Width of the icon slot of a row.
 const LEAD_BOX: f32 = 18.;
@@ -33,10 +35,9 @@ const LEAD_BOX: f32 = 18.;
 const NAV_ICON: f32 = 15.;
 /// Rows of a group start this much further in.
 const SUB_INDENT: f32 = 12.;
-/// Buttons of the sidebar's toolbar: six pages and the settings fit next to each other.
-const FOOTER_BUTTON: f32 = 26.;
-/// Height of the sidebar's toolbar.
-pub const FOOTER_HEIGHT: Pixels = px(43.);
+/// A button of the rail, and the icon in it.
+pub const RAIL_BUTTON: f32 = 34.;
+const RAIL_ICON: f32 = 18.;
 /// A full page's margin, and a list column's.
 pub const PAGE_INSET: Pixels = theme::XXL;
 pub const LIST_INSET: Pixels = theme::LG;
@@ -78,10 +79,11 @@ const LIGHTS_END: Pixels = px(90.);
 const CONTROL: Pixels = px(28.);
 const CONTROL_GAP: Pixels = px(2.);
 
-/// Left edge of the buttons: after the traffic lights, or where those are in full screen.
+/// Left edge of the buttons, from the left edge of the window: after the traffic lights. Full
+/// screen has none, and the first button stands on the sidebar's axis, clear of the rail.
 fn controls_start(fullscreen: bool) -> Pixels {
     if fullscreen {
-        axis_inset(CONTROL.as_f32(), 0.)
+        theme::RAIL_WIDTH + axis_inset(CONTROL.as_f32(), 0.)
     } else {
         LIGHTS_END
     }
@@ -92,8 +94,10 @@ fn controls_room(fullscreen: bool) -> Pixels {
     controls_start(fullscreen) + CONTROL * 3. + CONTROL_GAP * 2. + theme::MD
 }
 
-/// Hide or show the sidebar, back, forward: over the sidebar's title, and over the first column
-/// while the sidebar is hidden.
+/// Hide or show the sidebar, back, forward. The shell draws them once, over the top left of the
+/// window: they stand in the title strip over the sidebar, and over the first column while the
+/// sidebar is hidden, where [`Corner`] keeps the header's words out of their way. The rail's top
+/// is left empty for the traffic lights.
 #[derive(IntoElement)]
 pub struct WindowControls;
 
@@ -103,7 +107,7 @@ impl RenderOnce for WindowControls {
         let (hidden, back, forward) = {
             let s = state.read(cx);
             let words = |verb: &str, place: Option<&Place>, key: &str| match place {
-                Some(place) => format!("{verb} to {} ({key})", place.section.label()),
+                Some(place) => format!("{verb} to {} ({key})", place.label()),
                 None => format!("{verb} ({key})"),
             };
             (
@@ -146,6 +150,9 @@ impl RenderOnce for WindowControls {
 struct Corner {
     /// The header of the column left of the page, not of the page.
     first: bool,
+    /// The strip over a list that picks the kind of conversation ([`list_strip`]). It is the
+    /// top of the column then, and the header of the list under it needs no room of its own.
+    kinds: bool,
     /// Over the header's row with this height; else before its first item, which has this much
     /// room on its left already.
     over: Option<Pixels>,
@@ -158,13 +165,18 @@ impl RenderOnce for Corner {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let first = {
             let state = app_state(cx).read(cx);
-            state.prefs.sidebar_hidden && self.first == state.has_first_column()
+            let covered = self.first && !self.kinds && state.place.has_kinds();
+            state.prefs.sidebar_hidden && self.first == state.has_first_column() && !covered
         };
         let spacer = div().flex_none();
         match self.over {
             _ if !first => spacer.mr(-self.gap),
             Some(height) => spacer.w_full().h(height),
-            None => spacer.w(controls_room(window.is_fullscreen()) - self.inset - self.gap),
+            // The column starts after the rail, which is always there.
+            None => {
+                let room = controls_room(window.is_fullscreen()) - theme::RAIL_WIDTH - self.inset - self.gap;
+                spacer.w(room.max(Pixels::ZERO))
+            }
         }
     }
 }
@@ -174,27 +186,42 @@ impl RenderOnce for Corner {
 pub fn details_corner(inset: Pixels) -> impl IntoElement {
     Corner {
         first: true,
+        kinds: false,
         over: None,
         inset,
         gap: Pixels::ZERO,
     }
 }
 
-/// Width of the sidebar, nothing while it is hidden.
+/// Everything left of the page and its list: the rail, and the sidebar unless it is hidden. The
+/// one place that knows it; every computed width of a page starts from here.
 pub fn sidebar_width(cx: &App) -> Pixels {
-    if app_state(cx).read(cx).prefs.sidebar_hidden {
-        Pixels::ZERO
+    left_width(app_state(cx).read(cx).prefs.sidebar_hidden)
+}
+
+/// The rail, and the sidebar unless it is hidden.
+fn left_width(sidebar_hidden: bool) -> Pixels {
+    if sidebar_hidden {
+        theme::RAIL_WIDTH
     } else {
-        theme::SIDEBAR_WIDTH
+        theme::RAIL_WIDTH + theme::SIDEBAR_WIDTH
     }
+}
+
+/// The title strip at the top of the rail and of the sidebar: empty, as high as the traffic
+/// lights need, and the window moves by it.
+pub fn title_strip() -> Div {
+    moves_window(div()).flex_none().w_full().h(theme::TITLEBAR)
 }
 
 // ------------------------------------------------------------------------------------------
 // Sidebar
 // ------------------------------------------------------------------------------------------
 
-/// The page's name at the top of the sidebar; its first letter sits on the axis.
-pub fn sidebar_title(title: &'static str, window: &Window) -> Div {
+/// The name at the top of the sidebar: the chosen project's, or the icon's of the rail. Its first
+/// letter sits on the axis.
+pub fn sidebar_title(title: impl Into<SharedString>, window: &Window) -> Div {
+    let title: SharedString = title.into();
     let inset = title.chars().next().map_or(Pixels::ZERO, |first| {
         let mut font = window.text_style().font();
         font.weight = FontWeight::SEMIBOLD;
@@ -208,32 +235,6 @@ pub fn sidebar_title(title: &'static str, window: &Window) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .truncate()
         .child(title)
-}
-
-/// A field that opens the search: icon, words, shortcut.
-pub fn search_field(id: &'static str, words: &'static str, key: &'static str, p: &Palette) -> Stateful<Div> {
-    let p = *p;
-    h_flex()
-        .id(id)
-        .h(px(32.))
-        .px(px(SIDEBAR_EDGE))
-        .gap(theme::SM)
-        .rounded(theme::RADIUS_ROW)
-        .border_1()
-        .border_color(p.sidebar_line)
-        .bg(p.surface)
-        .text_size(theme::CAPTION)
-        .text_color(p.dim)
-        .cursor_pointer()
-        .hover(move |s| {
-            s.border_color(p.line_strong)
-                .text_size(theme::CAPTION)
-                .text_color(p.ink)
-        })
-        .active(move |s| s.bg(p.fill).text_size(theme::CAPTION).text_color(p.ink))
-        .child(icons::search().size(px(13.)).flex_none())
-        .child(div().flex_1().min_w_0().truncate().child(words))
-        .child(div().flex_none().text_size(theme::LABEL).text_color(p.dim).child(key))
 }
 
 /// A row of the sidebar.
@@ -369,12 +370,39 @@ pub fn group_header(
         .child(label.into())
 }
 
-/// An icon button of the sidebar's toolbar. `dot` marks work in progress.
-pub fn toolbar_button(
+/// The quiet name over a group of rows that does not fold; it starts where their icons do.
+pub fn group_label(label: impl Into<SharedString>, p: &Palette) -> Div {
+    h_flex()
+        .flex_none()
+        .h(px(26.))
+        .pl(axis_inset(LEAD_BOX, SIDEBAR_EDGE) + px((LEAD_BOX - NAV_ICON) / 2.))
+        .pr(px(SIDEBAR_EDGE))
+        .items_end()
+        .pb(theme::XS)
+        .text_size(theme::LABEL)
+        .text_color(p.dim)
+        .child(label.into())
+}
+
+/// An icon button of the rail. `dot` marks work in progress, or that something waits.
+pub fn rail_button(
     id: impl Into<ElementId>,
     icon: Icon,
     active: bool,
     words: impl Into<SharedString>,
+    dot: Option<AnyElement>,
+    p: &Palette,
+) -> Stateful<Div> {
+    rail_button_saying(id, icon, active, tip(words), dot, p)
+}
+
+/// The same with a tooltip that is made when it opens: for a button whose words change with
+/// what a click on it did, while the mouse is still on it.
+pub fn rail_button_saying(
+    id: impl Into<ElementId>,
+    icon: Icon,
+    active: bool,
+    says: impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static,
     dot: Option<AnyElement>,
     p: &Palette,
 ) -> Stateful<Div> {
@@ -383,27 +411,30 @@ pub fn toolbar_button(
         .id(id)
         .relative()
         .flex_none()
-        .size(px(FOOTER_BUTTON))
+        .size(px(RAIL_BUTTON))
         .justify_center()
-        .rounded(theme::RADIUS_BUTTON)
+        .rounded(theme::RADIUS_ROW)
+        .border_1()
         .cursor_pointer()
-        .when(active, |s| s.bg(p.sidebar_active).text_color(p.sidebar_active_ink))
+        // The chosen one: ink on the surface, with a light ring.
+        .when(active, |s| s.bg(p.surface).border_color(p.hairline).text_color(p.ink))
         .when(!active, |s| {
-            s.text_color(p.dim)
+            s.border_color(gpui::transparent_black())
+                .text_color(p.icon)
                 .hover(move |s| s.bg(p.fill_hover).text_color(p.ink))
-                .active(move |s| s.bg(p.fill_active))
+                .active(move |s| s.bg(p.fill_active).text_color(p.ink))
         })
-        .tooltip(tip(words))
-        .child(icon.size(px(14.)))
-        .children(dot.map(|dot| div().absolute().top(px(3.)).right(px(3.)).child(dot)))
+        .tooltip(says)
+        .child(icon.size(px(RAIL_ICON)))
+        .children(dot.map(|dot| div().absolute().top(px(4.)).right(px(4.)).child(dot)))
 }
 
-/// Left padding of the toolbar: the first icon sits on the axis.
-pub fn toolbar_inset() -> Pixels {
-    axis_inset(FOOTER_BUTTON, 0.)
+/// Left padding of the rail: its buttons stand on the axis.
+pub fn rail_inset() -> Pixels {
+    axis_inset(RAIL_BUTTON, 0.)
 }
 
-/// Left padding of the status line over the toolbar, whose lead is 12 px wide.
+/// Left padding of the status line at the sidebar's foot, whose lead is 12 px wide.
 pub fn status_inset() -> Pixels {
     axis_inset(12., 0.)
 }
@@ -414,7 +445,7 @@ pub fn status_inset() -> Pixels {
 
 /// Lets the window be moved by an element at its top, as by a title bar. A button in it that took
 /// the press keeps it.
-fn moves_window(element: Div) -> Div {
+pub fn moves_window(element: Div) -> Div {
     element.on_mouse_down(MouseButton::Left, |event, window, _| {
         if window.default_prevented() {
             return;
@@ -428,6 +459,8 @@ fn moves_window(element: Div) -> Div {
 }
 
 /// The head of a list column or a full page: title, a quiet line under it, buttons on the right.
+/// A full page has the strip of the content over it, with the place in words; a list column
+/// (`inset` = [`LIST_INSET`]) has none.
 pub fn page_header(
     title: impl Into<SharedString>,
     subtitle: impl Into<SharedString>,
@@ -435,11 +468,31 @@ pub fn page_header(
     inset: Pixels,
     p: &Palette,
 ) -> Div {
-    let subtitle: SharedString = subtitle.into();
+    header(title.into(), subtitle.into(), actions, inset, inset != LIST_INSET, p)
+}
+
+/// [`page_header`] of a page that lies over the whole window, the rail too: no strip.
+pub fn cover_header(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    actions: Vec<AnyElement>,
+    p: &Palette,
+) -> Div {
+    header(title.into(), subtitle.into(), actions, PAGE_INSET, false, p)
+}
+
+fn header(
+    title: SharedString,
+    subtitle: SharedString,
+    actions: Vec<AnyElement>,
+    inset: Pixels,
+    strip: bool,
+    p: &Palette,
+) -> Div {
     let row = h_flex()
         .w_full()
         .flex_none()
-        .h(px(88.))
+        .h(px(if strip { 80. } else { 88. }))
         .px(inset)
         .gap(theme::SM)
         .child(
@@ -453,7 +506,7 @@ pub fn page_header(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.ink)
                         .truncate()
-                        .child(title.into()),
+                        .child(title.clone()),
                 )
                 .when(!subtitle.is_empty(), |s| {
                     s.child(
@@ -467,16 +520,126 @@ pub fn page_header(
                 }),
         )
         .child(h_flex().flex_none().gap(theme::XS).children(actions));
-    moves_window(v_flex())
-        .w_full()
-        .flex_none()
-        .child(Corner {
+    let over = if strip {
+        // The strip every content has at its top: a soft ground that ends on a line. The
+        // window's buttons lie over its start while the sidebar is hidden.
+        h_flex()
+            .w_full()
+            .flex_none()
+            .h(theme::TITLEBAR)
+            .px(inset)
+            .gap(theme::ICON_GAP)
+            .bg(theme::gradient(180., p.page_grad))
+            .border_b_1()
+            .border_color(p.hairline)
+            .child(Corner {
+                first: false,
+                kinds: false,
+                over: None,
+                inset,
+                gap: theme::ICON_GAP,
+            })
+            .child(Crumb {
+                title,
+                dim: p.dim,
+                ink: p.ink,
+            })
+            .into_any_element()
+    } else {
+        Corner {
             first: inset == LIST_INSET,
+            kinds: false,
             over: Some(px(28.)),
             inset,
             gap: Pixels::ZERO,
+        }
+        .into_any_element()
+    };
+    moves_window(v_flex()).w_full().flex_none().child(over).child(row)
+}
+
+/// The strip of the content alone, with the place in words (the name of the rail's icon, then
+/// `place`): for a full page that draws its own head under it, as the board does. The same strip
+/// [`page_header`] has over its title.
+pub fn page_strip(place: impl Into<SharedString>, inset: Pixels, p: &Palette) -> Div {
+    moves_window(h_flex())
+        .w_full()
+        .flex_none()
+        .h(theme::TITLEBAR)
+        .px(inset)
+        .gap(theme::ICON_GAP)
+        .bg(theme::gradient(180., p.page_grad))
+        .border_b_1()
+        .border_color(p.hairline)
+        .child(Corner {
+            first: false,
+            kinds: false,
+            over: None,
+            inset,
+            gap: theme::ICON_GAP,
         })
-        .child(row)
+        .child(Crumb {
+            title: place.into(),
+            dim: p.dim,
+            ink: p.ink,
+        })
+}
+
+/// The strip at the top of the list column of Conversations: `control` picks the kind that is
+/// listed under it. As high as the strip over a page, so the two end on one line; the window
+/// moves by it. While the sidebar is hidden the window's buttons lie over its start and the
+/// control stands after them, in the same row: the column is wide enough for both
+/// (`the_kinds_fit_beside_the_buttons_of_the_window`).
+pub fn list_strip(control: AnyElement, p: &Palette) -> Div {
+    moves_window(h_flex())
+        .w_full()
+        .flex_none()
+        .h(theme::TITLEBAR)
+        .px(LIST_INSET)
+        .border_b_1()
+        .border_color(p.hairline)
+        .child(Corner {
+            first: true,
+            kinds: true,
+            over: None,
+            inset: LIST_INSET,
+            gap: Pixels::ZERO,
+        })
+        .child(control)
+}
+
+/// Where a full page is, in words, in the strip over it: the name of its icon of the rail, then
+/// its own. A page that is called like its icon (the Dashboard's first page) is named once.
+#[derive(IntoElement)]
+struct Crumb {
+    title: SharedString,
+    dim: Hsla,
+    ink: Hsla,
+}
+
+impl RenderOnce for Crumb {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let rail = app_state(cx).read(cx).place.section.rail().label();
+        let twice = self.title.as_ref() == rail;
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(theme::ICON_GAP)
+            .text_size(theme::CAPTION)
+            .text_color(self.dim)
+            .when(!twice, |this| {
+                this.child(div().flex_none().child(rail))
+                    .child(div().flex_none().child("/"))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(self.ink)
+                    .child(self.title),
+            )
+    }
 }
 
 /// A quiet icon button of a header.
@@ -529,17 +692,22 @@ impl ReaderHeader {
             .flex_none()
             .w_full()
             .bg(p.window)
-            .px(theme::XXL)
             .pb(theme::SM)
             .border_b_1()
             .border_color(p.hairline)
+            // The strip of the header: a soft ground that ends on a line.
             .child(
                 moves_window(h_flex())
                     .w_full()
                     .h(theme::TITLEBAR)
+                    .px(theme::XXL)
                     .gap(theme::MD)
+                    .bg(theme::gradient(180., p.page_grad))
+                    .border_b_1()
+                    .border_color(p.hairline)
                     .child(Corner {
                         first: false,
+                        kinds: false,
                         over: None,
                         inset: theme::XXL,
                         gap: theme::MD,
@@ -561,6 +729,7 @@ impl ReaderHeader {
                     .w_full()
                     .min_h(theme::TITLEBAR)
                     .min_w_0()
+                    .px(theme::XXL)
                     .py(theme::SM)
                     .child(title),
             )
@@ -569,6 +738,7 @@ impl ReaderHeader {
                     v_flex()
                         .w_full()
                         .min_w_0()
+                        .px(theme::XXL)
                         .pt(theme::SM)
                         .gap(theme::SM)
                         .text_size(theme::LABEL)
@@ -853,9 +1023,9 @@ pub fn fold_head(
         .hover(move |s| s.text_size(SIZE).text_color(ink))
         .child(
             if open {
-                icons::chevron_down()
+                icons::dense::chevron_down()
             } else {
-                icons::chevron_right()
+                icons::dense::chevron_right()
             }
             .size(px(11.))
             .flex_none(),
@@ -1031,23 +1201,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_buttons_fit_over_the_sidebar() {
-        assert!(controls_room(false) <= theme::SIDEBAR_WIDTH);
-        // Without the traffic lights the first button takes their place, on the axis.
-        assert_eq!(controls_start(true) + CONTROL / 2., px(LEAD_AXIS));
+    fn the_buttons_fit_over_the_rail_and_the_sidebar() {
+        // The traffic lights are wider than the rail: the buttons stand after them, in the title
+        // strip that runs over the rail and the sidebar.
+        assert!(LIGHTS_END > theme::RAIL_WIDTH);
+        assert_eq!(left_width(false), theme::RAIL_WIDTH + theme::SIDEBAR_WIDTH);
+        assert!(controls_room(false) <= left_width(false));
+        // Without the traffic lights the first button stands on the sidebar's axis; none is over
+        // the rail or across its edge.
+        assert_eq!(controls_start(true) + CONTROL / 2., theme::RAIL_WIDTH + px(LEAD_AXIS));
         assert!(controls_room(true) < controls_room(false));
+        // The sidebar is hidden: the rail stays, the buttons lie over the first column, and its
+        // header keeps that much room free, counted from its own left edge.
+        assert_eq!(left_width(true), theme::RAIL_WIDTH);
+        for fullscreen in [false, true] {
+            let room = controls_room(fullscreen) - left_width(true);
+            assert!(room > Pixels::ZERO);
+            assert!(
+                room.as_f32() < theme::PAGE_MIN / 2.,
+                "{room:?} leaves the header its words"
+            );
+        }
+        // The page in the smallest window is what the rail and the sidebar leave.
+        let page = theme::WINDOW_MIN.0 - left_width(false).as_f32() - 2. * PAGE_INSET.as_f32();
+        assert_eq!(page, theme::PAGE_MIN);
+    }
+
+    /// While the sidebar is hidden, the control that picks the kind of conversation stands after
+    /// the window's buttons in one strip, as high as the strip of the content beside it. Drawn
+    /// with the system font, "Chats | Sessions | Live" is 167 px wide.
+    #[test]
+    fn the_kinds_fit_beside_the_buttons_of_the_window() {
+        const KINDS: f32 = 167.;
+        for fullscreen in [false, true] {
+            let before = controls_room(fullscreen) - theme::RAIL_WIDTH;
+            let room = theme::LIST_WIDTH - before - LIST_INSET;
+            assert!(room.as_f32() >= KINDS + 8., "{room:?} for the control");
+        }
     }
 
     #[test]
-    fn everything_in_the_sidebar_starts_on_one_axis() {
+    fn everything_in_the_rail_and_in_the_sidebar_starts_on_one_axis() {
         let centre = |lead: f32, edge: f32| f32::from(axis_inset(lead, edge)) + lead / 2. + edge;
+        // The rows and group heads of the sidebar, the status line at its foot, the rail's buttons.
         for (lead, edge) in [
             (LEAD_BOX, SIDEBAR_EDGE),
             (NAV_ICON, SIDEBAR_EDGE),
-            (FOOTER_BUTTON, 0.),
             (12., 0.),
+            (RAIL_BUTTON, 0.),
         ] {
             assert_eq!(centre(lead, edge), LEAD_AXIS);
         }
+        // A button of the rail stays inside it, with room on both sides.
+        let left = f32::from(rail_inset());
+        let right = theme::RAIL_WIDTH.as_f32() - left - RAIL_BUTTON;
+        assert!(left >= 8. && right >= 8., "{left} {right}");
     }
 }

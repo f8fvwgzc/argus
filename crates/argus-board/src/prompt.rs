@@ -3,9 +3,10 @@
 //! An API has no thread: each question carries all of it, the start unchanged
 //! so that the provider has it in its cache. The instructions are constants.
 
-use crate::model::{Context, Issue, Mode, Thread, Told, ToldNote};
+use crate::model::{Context, Issue, Mode, PlanTask, Thread, Told, ToldNote};
 use crate::quote;
 use crate::talk::Said;
+use crate::tasks;
 use argus_core::content_hash;
 
 /// Longest input `codex exec` takes (`MAX_USER_INPUT_TEXT_CHARS` in its
@@ -31,6 +32,17 @@ Write a concrete plan for this issue. Read the code it touches first. This run i
 nothing. Your last message is saved as the plan and has to stand on its own, so put all of it there and \
 nothing else, as Markdown with these headings: Goal, Files to change, Steps, Tests, Risks, Open questions. \
 Name real files and functions, keep the steps small enough to check one by one, and say which tests prove \
+each one. End the plan with a last section under the heading `## Tasks`: one numbered line for each task of \
+the work, in the order to do them, as `1. <title>`, and under a task that changes files a line `   Files: \
+a/b.rs, c/d.rs` with their paths. Nothing comes after that section.";
+
+/// What a plan was asked with up to 0.5.5. A conversation that began with it goes on, and
+/// the proxy looks at its first message with every request.
+const PLAN_BEFORE: &str = "\
+Write a concrete plan for this issue. Read the code it touches first. This run is read-only: change \
+nothing. Your last message is saved as the plan and has to stand on its own, so put all of it there and \
+nothing else, as Markdown with these headings: Goal, Files to change, Steps, Tests, Risks, Open questions. \
+Name real files and functions, keep the steps small enough to check one by one, and say which tests prove \
 each one.";
 
 const WORK: &str = "\
@@ -40,6 +52,16 @@ tests of what you touched. Leave every change uncommitted: do not commit, push, 
 the developer reviews the changes first. Keep a decision that later work needs with the `retain_memory` \
 tool, if you have it. End with a short summary: what changed, which tests ran with their result, and what \
 is still open.";
+
+/// Goes with the tasks of an issue into a run that works on them.
+const TASKS: &str = "\
+These are the tasks of the plan as the developer has them now. Do them in this order; one marked as done \
+is done already. Keep your own list of steps (your plan or to-do list, if you have one) equal to them, one \
+item for each task in the same order, and mark an item as soon as its task is done.";
+
+/// Goes into a run that plans or works after the issue was about one folder of the
+/// project and is about none any more.
+const NO_FOLDER: &str = "This issue is no longer about one folder of the project.";
 
 const MESSAGE: &str = "Message from the developer:";
 
@@ -51,7 +73,9 @@ pub fn is_board_prompt(text: &str) -> bool {
     let goes_on = || text.starts_with("<plan>\n") && text.contains(&format!("\n</plan>\n\n{MESSAGE}\n\n"));
     [MESSAGE, CHANGED].iter().any(|begins| text.starts_with(begins))
         || goes_on()
-        || [DISCUSS, PLAN, WORK].iter().any(|rules| text.contains(rules))
+        || [DISCUSS, PLAN, PLAN_BEFORE, WORK]
+            .iter()
+            .any(|rules| text.contains(rules))
 }
 
 /// The developer's words in a request that has nothing else: the next question in a talk.
@@ -84,6 +108,16 @@ pub(crate) struct Prompt {
 pub(crate) fn build(q: &Question, thread: &Thread) -> Prompt {
     let before = thread.told.as_ref();
     let plan = plan_hash(q.issue);
+    let work_tasks = tasks_hash(&q.issue.tasks);
+    // Work is told its tasks as they are now, once: the developer changes, sorts and ticks them.
+    let with_tasks =
+        q.mode == Mode::Work && !work_tasks.is_empty() && before.is_none_or(|b| b.work_tasks != work_tasks);
+    // A plan and the work are told which folder of the project the issue is about, once,
+    // and again when it is another. They always come with their rules, by which the
+    // proxy knows the prompt as the Board's.
+    let service = q.issue.service.as_str();
+    let told_service = before.map(|b| b.service.as_str()).unwrap_or_default();
+    let with_folder = q.mode != Mode::Discuss && service != told_service;
     let told = Told {
         mode: Some(q.mode),
         title: hash(&q.issue.title),
@@ -95,6 +129,14 @@ pub(crate) fn build(q: &Question, thread: &Thread) -> Prompt {
             _ => before.map(|b| b.work_plan.clone()).unwrap_or_default(),
         },
         no_code: false,
+        work_tasks: match q.mode {
+            Mode::Work => work_tasks,
+            _ => before.map(|b| b.work_tasks.clone()).unwrap_or_default(),
+        },
+        service: match q.mode {
+            Mode::Discuss => told_service.to_string(),
+            Mode::Plan | Mode::Work => service.to_string(),
+        },
     };
     // Work always starts from the plan as it is now, also when the thread wrote
     // it itself: a long talk may have been compacted since.
@@ -126,8 +168,15 @@ pub(crate) fn build(q: &Question, thread: &Thread) -> Prompt {
             }
         }
     }
+    if with_folder {
+        parts.push(folder_of(service));
+    }
     if with_plan {
         parts.push(plan_of(q.issue));
+    }
+    if with_tasks {
+        parts.push(tasks::written(&q.issue.tasks));
+        parts.push(TASKS.to_string());
     }
     if !q.said.is_empty() {
         // A plan made in that talk is above already.
@@ -159,6 +208,10 @@ pub(crate) fn build_whole(q: &Question) -> String {
     if !plan.is_empty() && !q.said.iter().any(|s| s.text.trim() == plan) {
         parts.push(plan_of(q.issue));
     }
+    // Behind what stays the same from question to question.
+    if q.mode != Mode::Discuss && !q.issue.service.is_empty() {
+        parts.push(folder_of(&q.issue.service));
+    }
     parts.push(rules(q.mode).to_string());
     let message = q.message.trim();
     if !message.is_empty() {
@@ -183,6 +236,19 @@ fn about(q: &Question) -> Vec<String> {
     parts
 }
 
+/// The one line that says which folder of the project an issue is about; without
+/// one, that it is about none any more.
+fn folder_of(service: &str) -> String {
+    match service {
+        "" => NO_FOLDER.to_string(),
+        // The name cannot end the quote.
+        folder => format!(
+            "This issue is about the folder `{}` of the project.",
+            folder.replace('`', "'")
+        ),
+    }
+}
+
 fn plan_of(issue: &Issue) -> String {
     format!("<plan>\n{}\n</plan>", issue.plan.trim())
 }
@@ -192,6 +258,14 @@ fn plan_hash(issue: &Issue) -> String {
     match issue.plan.trim() {
         "" => String::new(),
         plan => hash(plan),
+    }
+}
+
+/// The hash [`Told`] keeps of the tasks a thread works on; empty without tasks.
+pub(crate) fn tasks_hash(tasks: &[PlanTask]) -> String {
+    match tasks {
+        [] => String::new(),
+        tasks => hash(&tasks::written(tasks)),
     }
 }
 
@@ -406,6 +480,185 @@ mod tests {
         let quoted = "Why is it slow? Message from the developer:";
         assert!(!is_board_prompt(quoted) && message_in(quoted).is_none());
         assert!(WORK.contains("`retain_memory`"));
+    }
+
+    #[test]
+    fn a_plan_is_asked_for_with_its_tasks_and_known_in_both_wordings() {
+        // The form `tasks::parse` reads.
+        assert!(PLAN.contains("under the heading `## Tasks`") && PLAN.contains("`1. <title>`"));
+        assert!(PLAN.contains("`   Files: a/b.rs, c/d.rs`"));
+        let issue = issue();
+        let asked = first(&ask(&issue, &[], Mode::Plan, "")).text;
+        assert!(asked.contains(PLAN) && is_board_prompt(&asked));
+        assert!(is_board_prompt(&build_whole(&ask(&issue, &[], Mode::Plan, ""))));
+        let known = after(first(&ask(&issue, &[], Mode::Discuss, "x")).told);
+        let again = build(&ask(&issue, &[], Mode::Plan, "Smaller"), &known).text;
+        assert_eq!(again, format!("{PLAN}\n\n{MESSAGE}\n\nSmaller\n"));
+        assert!(is_board_prompt(&again));
+        // A conversation that 0.5.5 began with a plan goes on: its first message is still the board's.
+        let before = "Write a concrete plan for this issue. Read the code it touches first. This run is read-only: \
+                      change nothing. Your last message is saved as the plan and has to stand on its own, so put all \
+                      of it there and nothing else, as Markdown with these headings: Goal, Files to change, Steps, \
+                      Tests, Risks, Open questions. Name real files and functions, keep the steps small enough to \
+                      check one by one, and say which tests prove each one.";
+        assert_eq!(before, PLAN_BEFORE);
+        assert!(before != PLAN);
+        let old = format!("Issue #12: Fix the cache\n\n{before}\n\n{ABOUT}\n");
+        assert!(is_board_prompt(&old) && is_board_prompt(before));
+        // Only the instructions make it the board's, not their first words.
+        assert!(!is_board_prompt("Write a concrete plan for this issue."));
+    }
+
+    #[test]
+    fn a_plan_and_the_work_are_told_the_folder_of_the_issue_once() {
+        const FOLDER: &str = "This issue is about the folder `apps/api` of the project.";
+        let mut issue = issue();
+        // Without a folder nothing is said, and nothing is kept.
+        for mode in [Mode::Discuss, Mode::Plan, Mode::Work] {
+            let none = first(&ask(&issue, &[], mode, "x"));
+            assert!(!none.text.contains("This issue is"), "{}", none.text);
+            assert_eq!(none.told.service, "");
+            assert!(!serde_json::to_string(&none.told).unwrap().contains("service"));
+        }
+        issue.service = "apps/api".into();
+        // A talk does not carry it: its next message may be the bare words of the developer.
+        let talk = first(&ask(&issue, &[], Mode::Discuss, "Why?"));
+        assert!(!talk.text.contains("This issue is"), "{}", talk.text);
+        assert_eq!(talk.told.service, "");
+        let next = build(&ask(&issue, &[], Mode::Discuss, "And?"), &after(talk.told.clone()));
+        assert_eq!(next.text, format!("{MESSAGE}\n\nAnd?\n"));
+        assert_eq!(next.told.service, "");
+
+        // The plan says it once, behind its rules, in one line.
+        let plan = build(&ask(&issue, &[], Mode::Plan, ""), &after(talk.told));
+        assert_eq!(plan.text, format!("{PLAN}\n\n{FOLDER}\n"));
+        assert!(is_board_prompt(&plan.text));
+        assert_eq!(plan.told.service, "apps/api");
+        let first_plan = first(&ask(&issue, &[], Mode::Plan, ""));
+        assert_eq!(
+            first_plan.text,
+            format!(
+                "Issue #12: Fix the cache\n\n{PLAN}\n\n{ABOUT}\n\n<description>\nIt forgets entries.\n</description>\n\n\
+                 {FOLDER}\n"
+            )
+        );
+        assert!(is_board_prompt(&first_plan.text));
+        assert_eq!(first_plan.text.matches("apps/api").count(), 1);
+        // The same question gives the same bytes.
+        assert_eq!(first(&ask(&issue, &[], Mode::Plan, "")).text, first_plan.text);
+
+        // The thread knows it then: the work and a later plan do not repeat it, a talk does not forget it.
+        let knows = after(plan.told);
+        for mode in [Mode::Plan, Mode::Work] {
+            let again = build(&ask(&issue, &[], mode, "Go"), &knows);
+            assert_eq!(again.text, format!("{}\n\n{MESSAGE}\n\nGo\n", rules(mode)));
+            assert!(is_board_prompt(&again.text));
+            assert_eq!(again.told.service, "apps/api");
+        }
+        let talk = build(&ask(&issue, &[], Mode::Discuss, "x"), &knows);
+        assert!(!talk.text.contains("This issue is"), "{}", talk.text);
+        assert_eq!(talk.told.service, "apps/api");
+
+        // Another folder, and none any more: said once each, with the rules of the run.
+        issue.service = "apps/`web`".into();
+        let moved = build(&ask(&issue, &[], Mode::Work, ""), &knows);
+        assert_eq!(
+            moved.text,
+            format!("{WORK}\n\nThis issue is about the folder `apps/'web'` of the project.\n")
+        );
+        assert!(is_board_prompt(&moved.text));
+        issue.service.clear();
+        let none = build(&ask(&issue, &[], Mode::Work, ""), &after(moved.told));
+        assert_eq!(none.text, format!("{WORK}\n\n{NO_FOLDER}\n"));
+        assert!(is_board_prompt(&none.text));
+        assert_eq!(none.told.service, "");
+        assert_eq!(
+            build(&ask(&issue, &[], Mode::Work, ""), &after(none.told)).text,
+            format!("{WORK}\n")
+        );
+
+        // It stands before the plan and the tasks.
+        issue.service = "apps/api".into();
+        issue.plan = "1. Do it".into();
+        let work = first(&ask(&issue, &[], Mode::Work, "Go"));
+        assert!(
+            work.text
+                .ends_with(&format!("{FOLDER}\n\n<plan>\n1. Do it\n</plan>\n\n{MESSAGE}\n\nGo\n")),
+            "{}",
+            work.text
+        );
+        // An API gets it with every plan, behind the talk, where the question changes anyway.
+        let said = [said("You", "Why?"), said("gpt-5.6-sol", "Because.")];
+        let q = |mode| Question {
+            said: &said,
+            ..ask(&issue, &[], mode, "Now?")
+        };
+        let whole = build_whole(&q(Mode::Plan));
+        assert!(
+            whole.ends_with(&format!(
+                "<plan>\n1. Do it\n</plan>\n\n{FOLDER}\n\n{PLAN}\n\n{MESSAGE}\n\nNow?\n"
+            )),
+            "{whole}"
+        );
+        let talk = build_whole(&q(Mode::Discuss));
+        assert!(!talk.contains("This issue is"), "{talk}");
+        let same = |a: &str, b: &str| a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count();
+        assert!(
+            same(&whole, &talk) > whole.find("<plan>").unwrap(),
+            "the start is the same"
+        );
+    }
+
+    #[test]
+    fn work_is_given_its_tasks_once() {
+        let mut issue = issue();
+        issue.plan = "1. Do it".into();
+        let none = first(&ask(&issue, &[], Mode::Work, ""));
+        assert!(!none.text.contains("<tasks>") && !none.text.contains(TASKS));
+        assert_eq!(none.told.work_tasks, "");
+
+        let task = |title: &str, files: &[&str]| PlanTask {
+            title: title.into(),
+            files: files.iter().map(|f| f.to_string()).collect(),
+            done: false,
+        };
+        issue.tasks = vec![task("Keep the entry", &["src/cache.rs"]), task("Test it", &[])];
+        let written = "<tasks>\n1. Keep the entry\n   Files: src/cache.rs\n2. Test it\n</tasks>";
+        // A talk and a plan do not carry them, and do not forget what the work was given.
+        for mode in [Mode::Discuss, Mode::Plan] {
+            let prompt = first(&ask(&issue, &[], mode, "x"));
+            assert!(!prompt.text.contains("<tasks>"), "{}", prompt.text);
+            assert_eq!(prompt.told.work_tasks, "");
+        }
+        let work = first(&ask(&issue, &[], Mode::Work, "Go"));
+        assert!(
+            work.text.ends_with(&format!(
+                "<plan>\n1. Do it\n</plan>\n\n{written}\n\n{TASKS}\n\n{MESSAGE}\n\nGo\n"
+            )),
+            "{}",
+            work.text
+        );
+        assert!(is_board_prompt(&work.text));
+        assert_eq!(work.told.work_tasks, tasks_hash(&issue.tasks));
+        let working = after(work.told);
+        assert_eq!(
+            build(&ask(&issue, &[], Mode::Work, ""), &working).text,
+            format!("{WORK}\n")
+        );
+        let talk = build(&ask(&issue, &[], Mode::Discuss, "x"), &working);
+        assert_eq!(talk.told.work_tasks, tasks_hash(&issue.tasks));
+        // A mark, another order or another task: the work hears of it.
+        issue.tasks[0].done = true;
+        let again = build(&ask(&issue, &[], Mode::Work, ""), &working).text;
+        let marked = written.replace("Keep the entry", "Keep the entry (done)");
+        assert_eq!(again, format!("{WORK}\n\n{marked}\n\n{TASKS}\n"));
+        assert!(is_board_prompt(&again));
+        // Without tasks nothing is said of them, also after there were some.
+        issue.tasks.clear();
+        assert_eq!(
+            build(&ask(&issue, &[], Mode::Work, ""), &working).text,
+            format!("{WORK}\n")
+        );
     }
 
     #[test]

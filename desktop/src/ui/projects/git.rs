@@ -35,7 +35,7 @@ use crate::api::projects::{
 };
 use crate::api::{ApiError, Client, OLDER_ENGINE};
 use crate::log::info;
-use crate::state::{AppState, ProjectTab, Section};
+use crate::state::{AppState, RepoTab};
 use crate::theme::{self, Palette};
 use crate::ui::composer;
 use crate::ui::transcript::sentence;
@@ -373,11 +373,7 @@ impl GitView {
     /// Follows the page, which is shown or not, and ⌘R.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let place = &state.place;
-        let shown = state.main_window_visible
-            && place.section == Section::Projects
-            && place.project_tab == ProjectTab::Review
-            && place.session.is_none();
+        let shown = state.shows_repo_tab(RepoTab::Changes);
         let asked = state.refreshes;
         let again = std::mem::replace(&mut self.refreshes, asked) != asked;
         let back = shown && !self.shown;
@@ -889,7 +885,7 @@ fn place(state: &GitState, folder: &str, p: &Palette) -> AnyElement {
                     .gap(sp::S2)
                     .text_size(theme::CAPTION)
                     .text_color(p.warn)
-                    .child(icons::alert().size(style::ICON_DENSE))
+                    .child(icons::dense::alert().size(style::ICON_DENSE))
                     .child("the default branch"),
             )
         });

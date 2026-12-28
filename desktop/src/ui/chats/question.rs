@@ -374,7 +374,10 @@ impl QuestionCard {
         }
         if let Some(folder) = elsewhere(question, &self.folder) {
             // Whole, however long it is: the answer counts for this folder.
-            let icon = h_flex().flex_none().h(px(16.)).child(icons::folder().size(px(12.)));
+            let icon = h_flex()
+                .flex_none()
+                .h(px(16.))
+                .child(icons::dense::folder().size(px(12.)));
             let folder = div().flex_1().min_w_0().child(folder);
             let folder = h_flex().items_start().gap(theme::XS).child(icon).child(folder);
             let small = div().text_size(theme::LABEL).line_height(px(16.));
@@ -486,7 +489,7 @@ impl QuestionCard {
                 }
                 let words = is_cut(&scroll).then(|| below(&drawn.borrow(), bounds.top()))?;
                 let button = Button::new("question-more")
-                    .icon(icons::chevron_down().size(px(12.)))
+                    .icon(icons::dense::chevron_down().size(px(12.)))
                     .label(words)
                     .ghost()
                     .xsmall()

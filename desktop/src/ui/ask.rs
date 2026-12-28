@@ -17,7 +17,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::InputState;
 use gpui_component::menu::DropdownMenu as _;
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::{IconName, Sizable as _, h_flex, v_flex};
 
 use super::chat::busy_dots;
 use super::projects::style;
@@ -27,7 +27,7 @@ use super::{icons, parts};
 use crate::api::ask::{self, Answer, Candidate, Certainty, Forms};
 use crate::api::models::Repo;
 use crate::api::{ApiError, OLDER_ENGINE};
-use crate::state::{AppState, Section};
+use crate::state::{AppState, Rail};
 use crate::theme::{self, Palette};
 
 /// The least height of a line that can be chosen.
@@ -236,13 +236,10 @@ impl AskView {
 
     fn folder_to_ask(&self, opened: bool, cx: &App) -> Option<SharedString> {
         let state = self.state.read(cx);
-        let place = &state.place;
-        let here = match place.section {
-            Section::Chat => place.chat_project.as_ref(),
-            Section::Projects => place.project.as_ref(),
-            Section::Board => state.board_project(),
-            Section::Reviews => place.review_project.as_ref(),
-            _ => None,
+        // The chosen project, on the pages that are about it.
+        let here = match state.place.section.rail() {
+            Rail::Projects | Rail::Repository => state.chosen_project(),
+            Rail::Dashboard | Rail::Settings => None,
         };
         let here = here.filter(|_| opened).and_then(|id| state.project(id));
         let active = state.projects_sorted().into_iter().map(|p| p.root.as_str());
@@ -620,7 +617,7 @@ impl AskView {
         .children(why.map(|why| word(format!("ask-word-{group}-{ix}"), Certainty::Maybe, why, p)))
         .children(place)
         .child(div().flex_none().size(px(12.)).children(steps.then(|| {
-            Icon::new(if open {
+            icons::dense_kit(if open {
                 IconName::ChevronDown
             } else {
                 IconName::ChevronRight

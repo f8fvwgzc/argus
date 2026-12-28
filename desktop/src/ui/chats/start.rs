@@ -25,7 +25,7 @@ use super::words::ACCESS;
 use super::{ChatData, words};
 use crate::api::chat::{Message, NewChat};
 use crate::api::projects::Project;
-use crate::state::{AppState, Section};
+use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::chat::column;
 use crate::ui::projects::style;
@@ -37,6 +37,9 @@ use crate::ui::{composer, icons, parts, widgets};
 const ROW_TEXT: Pixels = px(33.);
 /// The room under the text of a choice for the button of the branch.
 const BRANCH_ROOM: Pixels = px(38.);
+/// A window lower than this has the choices closer to each other: in the smallest one
+/// ([`theme::WINDOW_MIN`]) the last of them was under the message box.
+const LOW: Pixels = px(720.);
 
 /// Where a chat works.
 #[derive(Debug, Clone, PartialEq)]
@@ -117,6 +120,9 @@ pub struct StartView {
     pictures: Entity<Pictures>,
     /// The page was shown when the state was last looked at.
     shown: bool,
+    /// The window is low ([`LOW`]): the choices stand closer, so that the last of them is not
+    /// under the message box.
+    low: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -154,6 +160,7 @@ impl StartView {
             input,
             pictures,
             shown: false,
+            low: false,
             _subscriptions: subscriptions,
         };
         view.follow(window, cx);
@@ -163,13 +170,13 @@ impl StartView {
     /// Takes the project of the list, and at first the one that was open last.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let shown = state.place.section == Section::Chat && state.place.chat.is_none();
+        let shown = state.place.is_chats() && state.place.chat.is_none();
         let comes = comes(&mut self.shown, shown);
         if !shown {
             return;
         }
         let there = |p: &&Project| !p.missing;
-        let listed = state.place.chat_project.clone();
+        let listed = state.chosen_project().cloned();
         let project = if self.choice.list_moved(&listed) {
             listed.as_ref().and_then(|id| state.project(id)).filter(there)
         } else if self.choice.folder.is_none() {
@@ -377,6 +384,7 @@ impl StartView {
                 "chat-place-worktree",
                 self.choice.worktree,
                 ("In a new worktree", text),
+                self.low,
                 p,
             );
             row.when(self.choice.worktree, |s| s.pb(BRANCH_ROOM))
@@ -386,6 +394,7 @@ impl StartView {
                 "chat-place-folder",
                 !self.choice.worktree,
                 ("In the folder", here),
+                self.low,
                 p,
             ))
             .children(worktree)
@@ -455,6 +464,7 @@ impl StartView {
                     id,
                     access.id == chosen,
                     (access.name, words::access_text(access, full)),
+                    self.low,
                     p,
                 )
             }))
@@ -527,11 +537,13 @@ fn choices(id: &'static str, chosen: Option<usize>) -> RadioGroup {
     RadioGroup::vertical(id).flex_none().gap(px(2.)).selected_index(chosen)
 }
 
-/// One of them: its name, and a sentence that says what it means.
+/// One of them: its name, and a sentence that says what it means. `low`: in a low window, with
+/// less room around it.
 fn row(
     id: impl Into<SharedString>,
     chosen: bool,
     (name, text): (&'static str, impl Into<SharedString>),
+    low: bool,
     p: &Palette,
 ) -> Radio {
     let (hover, text) = (p.hover, text.into());
@@ -539,10 +551,10 @@ fn row(
         .accessibility_label(name)
         .aria_description(text.clone())
         .w_full()
-        .min_h(px(36.))
+        .min_h(px(if low { 28. } else { 36. }))
         .pl(theme::MD)
         .pr(ROW_TEXT)
-        .py(theme::SM)
+        .py(if low { theme::XS } else { theme::SM })
         .rounded(theme::RADIUS_ROW)
         .cursor_pointer()
         .when(chosen, |s| s.bg(p.list_active))
@@ -573,8 +585,10 @@ fn group(name: &'static str, rows: AnyElement, p: &Palette) -> AnyElement {
 }
 
 impl Render for StartView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
+        self.low = window.viewport_size().height < LOW;
+        let around = if self.low { theme::SM } else { theme::LG };
         let status = self.data.read(cx).status.clone();
         let header = parts::ReaderHeader {
             id: "chat-start-header",
@@ -605,8 +619,8 @@ impl Render for StartView {
             .child(
                 div().flex_1().min_h_0().overflow_y_scrollbar().child(column(
                     v_flex()
-                        .py(theme::LG)
-                        .gap(theme::LG)
+                        .py(around)
+                        .gap(around)
                         .child(group("Where it works", self.places(&p, cx), &p))
                         .child(group("What it may do", self.accesses(&p, cx), &p)),
                 )),

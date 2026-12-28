@@ -18,7 +18,9 @@
   "graph": {
    "files": 31,
    "symbols": 0
-  }
+  },
+  "services": [],
+  "made": false
  },
  "sessions": [
   {
@@ -48,7 +50,8 @@
    "background": false,
    "archived": false,
    "files_touched": 2,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   }
  ],
  "worktrees": [

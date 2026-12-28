@@ -1,5 +1,6 @@
 //! Code review (DESIGN.md section 9): the chat with the Reviewer agent, and the page a review is
-//! started from.
+//! started from. It is Projects > Reviews (`ProjectPart::Reviews`): the reviews of the chosen
+//! project, or of every project.
 //!
 //! - `data.rs`: [`ReviewData`], the reviews, the agent's settings and every change to them.
 //! - `list.rs`: [`ReviewListView`], the reviews in the list column.

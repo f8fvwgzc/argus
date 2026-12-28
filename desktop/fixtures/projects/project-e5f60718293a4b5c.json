@@ -15,7 +15,9 @@
   "dirty_worktrees": 0,
   "last_activity": 1795665600,
   "state": "idle",
-  "graph": null
+  "graph": null,
+  "services": [],
+  "made": false
  },
  "sessions": [
   {
@@ -45,7 +47,8 @@
    "background": false,
    "archived": false,
    "files_touched": 2,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "ec1fb725-c23f-442b-a59b-1f0b0f717d30",
@@ -74,7 +77,8 @@
    "background": false,
    "archived": false,
    "files_touched": 4,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "ea3a6497-f09d-49ce-ab34-9bc656020bdc",
@@ -103,7 +107,8 @@
    "background": false,
    "archived": false,
    "files_touched": 6,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "201401af-5e13-4511-ad65-964be66ec1d9",
@@ -132,7 +137,8 @@
    "background": false,
    "archived": false,
    "files_touched": 8,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "66314455-5003-4bc1-acca-41095756cf30",
@@ -161,7 +167,8 @@
    "background": false,
    "archived": false,
    "files_touched": 10,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   }
  ],
  "worktrees": [],

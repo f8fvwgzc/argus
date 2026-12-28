@@ -17,7 +17,7 @@ use serde_json::Value;
 use super::{ReviewData, checks};
 use crate::api::providers::{Route, Use};
 use crate::api::reviewer::{Target, Targets};
-use crate::state::{AppState, Section};
+use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::chat::column;
 use crate::ui::composer::Unsent;
@@ -61,6 +61,27 @@ struct Choice {
 }
 
 impl Choice {
+    /// What the row "Review" of an issue asks for: its open pull request, else its worktree.
+    fn of_issue(pull_request: Option<i64>, worktree: Option<&str>) -> (Kind, Self) {
+        match (pull_request, worktree) {
+            (Some(number), _) => (
+                Kind::PullRequest,
+                Self {
+                    pr: Some(number),
+                    ..Self::default()
+                },
+            ),
+            (None, Some(path)) => (
+                Kind::Worktree,
+                Self {
+                    worktree: Some(path.to_string()),
+                    ..Self::default()
+                },
+            ),
+            (None, None) => (Kind::default(), Self::default()),
+        }
+    }
+
     /// The API's target, once the choice is complete.
     fn target(&self, kind: Kind, targets: &Targets) -> Option<Value> {
         match kind {
@@ -107,6 +128,10 @@ pub struct StartView {
     state: Entity<AppState>,
     data: Entity<ReviewData>,
     project: Option<SharedString>,
+    /// The project of the sidebar this page took last: another one there is taken again.
+    followed: Option<SharedString>,
+    /// The number of the wish of an issue's page that was taken last ([`ReviewOf`]).
+    wished: u64,
     kind: Kind,
     choice: Choice,
     /// The model chosen for the next review; `None`: the rules decide.
@@ -136,6 +161,8 @@ impl StartView {
             state,
             data,
             project: None,
+            followed: None,
+            wished: 0,
             kind: Kind::default(),
             choice: Choice::default(),
             pick: None,
@@ -146,17 +173,39 @@ impl StartView {
         view
     }
 
-    /// The first time the page is shown it takes the project that was open last.
+    /// Takes the project that is chosen in the sidebar, each time another one is chosen there;
+    /// between two such choices the page's own choice stands. With all projects shown, the
+    /// first time, it takes the first project there is.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        if state.place.section == Section::Reviews && self.project.is_none() {
-            let project = state
+        if state.place.is_reviews() {
+            let there = |p: &&crate::api::projects::Project| !p.missing;
+            let chosen = state
                 .current_project()
-                .filter(|p| !p.missing)
-                .or_else(|| state.projects_sorted().into_iter().find(|p| !p.missing))
+                .filter(there)
                 .map(|p| SharedString::from(p.id.clone()));
+            let moved = chosen.is_some() && self.followed != chosen;
+            let project = if moved {
+                chosen.clone()
+            } else if self.project.is_none() {
+                let first = state.projects_sorted().into_iter().find(there);
+                first.map(|p| SharedString::from(p.id.clone()))
+            } else {
+                None
+            };
+            if state.projects.is_some() {
+                self.followed = chosen;
+            }
+            // An issue's page asked for a review of its work: its project, and its pull request
+            // or worktree chosen. Taken once; what the user picks after it stands.
+            let wish = state.review_of.clone().filter(|wish| wish.serial != self.wished);
             if let Some(project) = project {
                 self.choose_project(project, cx);
+            }
+            if let Some(wish) = wish {
+                self.wished = wish.serial;
+                self.choose_project(wish.project.clone(), cx);
+                (self.kind, self.choice) = Choice::of_issue(wish.pull_request, wish.worktree.as_deref());
             }
         }
         cx.notify();
@@ -620,6 +669,21 @@ mod tests {
         );
         choice.base = Some("feat/x".into());
         assert_eq!(choice.target(Kind::Branches, &targets), None, "a branch against itself");
+    }
+
+    #[test]
+    fn the_work_of_an_issue_is_chosen_for_its_review() {
+        let targets = targets();
+        // An open pull request: that one, in the list of pull requests.
+        let (kind, choice) = Choice::of_issue(Some(12), Some("/w/shop-5"));
+        assert_eq!(kind, Kind::PullRequest);
+        assert_eq!(choice.target(kind, &targets), Some(Target::pr(12)));
+        // No pull request: the worktree of the issue.
+        let (kind, choice) = Choice::of_issue(None, Some("/w/shop-5"));
+        assert_eq!(kind, Kind::Worktree);
+        assert_eq!(choice.target(kind, &targets), Some(Target::worktree("/w/shop-5")));
+        // Neither is known: the page as it starts, with nothing chosen.
+        assert_eq!(Choice::of_issue(None, None), (Kind::default(), Choice::default()));
     }
 
     #[test]

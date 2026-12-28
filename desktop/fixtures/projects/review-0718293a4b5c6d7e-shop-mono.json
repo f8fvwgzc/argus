@@ -1,0 +1,11 @@
+{
+ "worktree": "/Users/dev/src/shop-mono",
+ "branch": "main",
+ "base": "3d9e5c1a7b2f4e608192a3b4c5d6e7f801928374",
+ "base_ref": "origin/main",
+ "head": "3d9e5c1a7b2f4e608192a3b4c5d6e7f801928374",
+ "snapshot": null,
+ "dirty": 0,
+ "commits": [],
+ "files": []
+}

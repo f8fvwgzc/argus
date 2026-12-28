@@ -334,7 +334,7 @@ impl BranchesView {
                                 .text_size(theme::LABEL)
                                 .text_color(lane_color)
                                 .min_w_0()
-                                .child(Icon::new(IconName::Folder).size(style::ICON_DENSE))
+                                .child(icons::dense_kit(IconName::Folder).size(style::ICON_DENSE))
                                 .child(div().min_w_0().truncate().child(label)),
                         )
                         .into_any_element();
@@ -456,10 +456,10 @@ fn ref_pills(
         .tooltip(move |window, cx| Tooltip::new(all.clone()).build(window, cx))
         .children(pills.iter().take(MAX_PILLS).map(|(kind, name)| {
             let (color, border, icon): (Hsla, Hsla, Option<Icon>) = match kind {
-                RefKind::Local { .. } => (p.ink, style::alpha(lane_color, 0.8), Some(icons::git_branch())),
+                RefKind::Local { .. } => (p.ink, style::alpha(lane_color, 0.8), Some(icons::dense::git_branch())),
                 RefKind::Head => (p.ink, style::alpha(lane_color, 0.8), None),
                 RefKind::Remote => (p.dim, p.hairline, None),
-                RefKind::Tag => (p.dim, p.hairline, Some(Icon::new(IconName::Asterisk))),
+                RefKind::Tag => (p.dim, p.hairline, Some(icons::dense_kit(IconName::Asterisk))),
             };
             let head = matches!(kind, RefKind::Local { head: true } | RefKind::Head);
             let checked_out_elsewhere =
@@ -479,7 +479,11 @@ fn ref_pills(
                 .when_some(icon, |s, icon| s.child(icon.size(style::ICON_DENSE).text_color(p.dim)))
                 .child(div().min_w_0().truncate().child(name.clone()))
                 .when(checked_out_elsewhere, |s| {
-                    s.child(Icon::new(IconName::Folder).size(style::ICON_DENSE).text_color(p.dim))
+                    s.child(
+                        icons::dense_kit(IconName::Folder)
+                            .size(style::ICON_DENSE)
+                            .text_color(p.dim),
+                    )
                 })
         }))
         .when(more > 0, |s| {

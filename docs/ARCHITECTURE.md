@@ -34,7 +34,7 @@ argus-session   prompt builder and session runner              -> core, store, r
 argus-mcp       MCP server, ten tools                          -> core, store, retrieve, memory
 argus-bench     benchmark runner, argus ab, AGENTS.md texts       -> core, store, retrieve, router, session, usage
 argus-memory    long-term memory: retain, recall, pages, episodes -> core, store, retrieve, index
-argus-projects  Codex sessions, worktrees, traces, git steps   -> core, usage
+argus-projects  projects, services, Codex sessions, git steps  -> core, usage
 argus-providers AI providers: settings, keys, models, routes     -> core, projects
 argus-board     issue board and its runs on every provider       -> core, store, projects, providers, memory
 argus-agent     Reviewer agent and the loop for an API provider  -> core, store, projects, providers, memory
@@ -978,6 +978,85 @@ with the name (a template, a configuration) and `analyze_change_impact` names th
 are read up to 2 MB. That no other line has the name is said only when every file was read, or every
 file with code.
 
+## argus-projects
+
+The Projects API of the desktop app (`desktop/DESIGN.md` section 4): Codex's sessions grouped
+by repository, their worktrees, branches, commits and traces, read from the Codex home and
+from git. The crate has no database. A project is found, not stored: every folder with the
+same git common dir is one project of kind `git`, a folder outside git is a project of kind
+`folder` by its path, and its id is a hash of that key.
+
+`after.rs` looks at the work in a worktree for the board (`GET board/issues/<id>/after`, see
+argus-board): how much changed, whether it merges with the default branch, and the pull
+request of its branch. It only looks: git as everywhere in this crate (no shell, fixed
+arguments, no hooks, no optional locks, 5 s per call), `gh` with a time limit of the caller.
+
+### Projects the user makes or names
+
+The one thing that is stored is what the user said about a project. The daemon keeps it as a
+record of kind `project` in its own database (id: the project's id, no owner) and hands the
+records in with each call (`Shelf` in `stored.rs`):
+`{"id","name","root","services":[{"name","path"}]|null,"made":true|false}`. A record with
+`made` is a project the user made: its folder is one of the folders the list is built from, so
+it is listed when Codex never worked there and when there is no Codex home. A record without
+`made` only holds a name or services for a project the list has anyway. An engine that does not
+know the kind never reads it: every read of a record names its kind.
+
+| Call | What it does |
+|---|---|
+| `POST projects` with `{"root":"/abs/folder","name":"…"}` | Makes a project over a folder that exists. `name` may be left out. Answers `{"project":{…}}`, the project as the list has it |
+| `PATCH projects/<id>` with `{"name"?,"services"?}` | Sets the name (`""` or `null`: the found one again) and the services (`null`: found again). For any project. `POST` to the same path does the same. Answers `{"project":{…}}` |
+| `DELETE projects/<id>` | Forgets the record. Answers `{"removed":true,"listed":bool}`: a project that Codex worked in stays listed, under the name the list finds |
+
+A folder inside a git repository gives the project of that repository, with the id the list
+gives it, so its issues, chats and reviews stay; a made project that has the folder already is
+answered again. A plain folder gives a `folder` project by its path. The stored id wins over
+the one the folder gives later (a plain folder that becomes a repository), and a made project
+whose folder is gone stays listed as `missing` under its id. Making a project does not index the
+folder and writes nothing into it; forgetting one removes the record and nothing else. After
+each call the project list is built again. Only somebody on this machine may ask, and on a Mac
+not a program in a sandbox (as for the Board). Every refusal is a 400 with `{"error":"…"}`: a
+`root` that is missing, not absolute, not there or not a folder; a `name` of more than 80
+characters; an unknown project; a `DELETE` for a project nothing is stored of.
+
+### Services of a project
+
+Every project of `GET projects` has `"services":[{"name","path"}]` and `"made"` after the keys
+it had. A service is a folder of the project, `path` relative to its root with `/` between
+its parts. `services.rs` takes the first of these that gives two or more, and none otherwise:
+
+1. the list the user stored (it is taken as it is: an empty one makes a plain project);
+2. the workspace files at the root, all four together: `workspaces` of `package.json` (a list,
+   or an object with `packages`), `packages` of `pnpm-workspace.yaml`, the `use` folders of
+   `go.work`, `[workspace] members` of `Cargo.toml` without its `exclude`. A path names its
+   folder. A pattern with `*` in one part (`apps/*`, `svc-*`, `apps/*/client`; `**` counts as
+   `*`) names every folder there that holds a manifest, hidden ones and `node_modules` left out.
+   A pattern with `*` in two parts, or with `?`, `[` or `{`, names nothing; one that begins
+   with `!` leaves out what it names;
+3. the folders one and two levels down that hold `package.json`, `go.mod`, `Cargo.toml`,
+   `pyproject.toml`, `requirements.txt`, `pom.xml`, `build.gradle` or `build.gradle.kts`.
+   Hidden folders, `node_modules`, `target`, `dist`, `build` and `vendor` are not looked into,
+   and neither is a folder that holds a manifest itself.
+
+A service is named by the last part of its path, or by the whole path when two share that
+part. At most 60 are listed, in the order of their paths. Only the four workspace files are
+read (each up to 1 MiB); of everything else only names are looked at. A link is taken only
+when what it names is inside the root. For one project at most 2,000 folders are looked at and
+at most 20,000 directory entries are read, so a huge folder costs a bounded time and what lies
+beyond is not found. The services are found when the project list is built (at most every
+5 seconds) and kept with it.
+
+A stored service: `path` must be a folder inside the project (no `..`, not absolute) that
+exists when the project's folder does, no folder twice, at most 60; `name` is 1 to 60
+characters on one line, no two alike whatever the capital letters, and found as above when
+left out.
+
+Sessions say their service: a row of `projects/<id>` (`sessions`), of `sessions` and of `live`
+ends with `"service"`, the `path` of the service the session's folder is in (the deepest one
+when services lie in each other), measured from the root of its checkout. It is `""` at the
+root, beside the services and in a project without any. An issue's `service` holds the same
+path.
+
 ## argus-board
 
 The issues of a project, their contexts, and the runs of a model on them
@@ -987,13 +1066,142 @@ The issues of a project, their contexts, and the runs of a model on them
 | Module | Role |
 |---|---|
 | `lib.rs`, `model.rs`, `rows.rs` | The endpoints, the checks of what they are given, the records |
+| `tasks.rs` | The tasks of a plan: read from its last section, written for the model that works on them |
 | `route.rs`, `start.rs`, `prompt.rs` | Which model does a run, what it is told (brief, issue, what was said since with another provider) and where it works |
 | `cli.rs`, `codex.rs`, `claude.rs`, `events.rs` | How each CLI is called, and its output lines read as one kind of event |
 | `run.rs`, `follow.rs`, `ask.rs` | The runs that are going on and their stop (a CLI's process with its family: `family.rs` of `argus-core`), following a CLI's run, asking an API through `Host::ask` |
 | `steps.rs`, `talk.rs`, `job.rs` | The run as rows of the issue's conversation, and what is kept at its end: the answer, the plan, the thread, the episode |
+| `after.rs` | What the work of an issue has come to: changes, conflicts, pull request, review, recording |
 
 A conversation has one row per message, reasoning, tool call and run, written when it is
 done; `after=<seq>` gives the rows behind it and the earlier ones that changed since.
+
+### Columns of a board
+
+An issue's `status` is one of six kinds (`backlog`, `todo`, `in_progress`, `hold`, `done`,
+`canceled`). The provider rules, the two moves Argus makes by itself and a 0.5.5 engine go by
+it. A project can have columns of its own, each of one kind: the record `board_columns` (id and
+owner: the project's id) holds `{"columns":[{"id","name","kind","color"}]}` in their order. A
+project without the record has the default six: id = kind, the names Backlog, Todo, In progress,
+On hold, Done, Canceled, the colors grey, blue, navy, amber, green, grey.
+
+| Call | What it does |
+|---|---|
+| `GET board?project=<id>` | The answer has `"columns"` after `"codex"`: that project's. Without `project`: the default six |
+| `PUT board/columns?project=<id>` with `{"columns":[…]}` | Replaces the list and answers `{"columns":[…]}` as stored. `POST` does the same |
+| `POST board/issues`, `POST board/issues/<id>` | Take `column` (a column's id), `service` and `tasks` beside the old fields |
+
+A column in a `PUT`: `name` (1 to 40 characters, one line, no two alike whatever the capital
+letters), `kind` (one of the six), `color` (grey, navy, blue, teal, green, amber, red or
+violet; grey when left out) and `id`. An id the board has is kept, an empty one is a new column
+and gets an id from the engine, any other is refused: the id of a column that was removed never
+comes back. A board has 1 to 12 columns. Every refusal is a 400 with `{"error": "…"}`, and
+nothing is stored then.
+
+An issue keeps its column in `column` (empty: none of its own). It is shown in the column with
+that id, else in the first column of its status, else in the first column; `GET board` gives
+the issues of a project in that order, by `position` inside a column. Rules:
+
+- `column` in a request sets the status to that column's kind, whatever `status` says beside
+  it. An app can send both: an older engine moves the issue by `status`.
+- `status` without `column` is what an app from before the columns sends. The issue then has
+  no column of its own, also when the status did not change.
+- A move without `position` puts the issue behind the last one of the kind.
+- When a column is removed, its issues keep their status and lose `column`. When a column
+  changes its kind, the status of its issues follows.
+- An issue without a column of its own (every issue 0.5.5 wrote, and every one Argus moved by
+  itself) does not move when the list changes: when the new list would show it in another
+  column and the column it stood in is still there, that column becomes its own, and its status
+  becomes that column's kind. An issue that stood in the first column only because no column
+  had its status is left there by its status.
+- Work that starts sets `in_progress`, a saved plan turns `backlog` into `todo`. Either one
+  clears `column` only when that column is of another kind.
+
+`service` is a folder of the project the issue is about, relative to the project's root
+(`apps/api`), empty for none. The engine checks its form only: no `..`, no absolute path.
+
+### Tasks of a plan
+
+A plan run is asked to end its plan with a section `## Tasks`: per task a line `N. <title>`
+and, where it changes files, a next line `Files: a/b.rs, c/d.rs`. When the plan is saved,
+`tasks.rs` reads the last such section into `issue.tasks`, a list of
+`{"title","files":[…],"done":false}`; a plan without the section has none, and the plan text
+stays whole. `POST board/issues/<id>` takes `tasks` as the whole list (change, sort, tick): at
+most 100 tasks, a title of 1 to 200 characters, at most 50 files each. A `plan` that is changed
+by hand (sent without `tasks`, and another text than the stored one) is read again: the tasks are
+those of its `## Tasks` section, and a task whose title stands as before keeps its mark.
+
+A work run is given the tasks as they are, once and again after a change, in a `<tasks>` block
+with a sentence that asks the model to keep its own list of steps equal to them. `codex exec
+--json` prints that list as an item `todo_list` (`item.started`, `item.updated`,
+`item.completed`) with `items: [{"text","completed"}]`. During a work run of Codex, a list
+with as many items as the issue has tasks marks the tasks by position: `completed` sets
+`done`, and nothing takes a mark away. A list of another length, a run that talks or plans,
+and a run of another provider change no task; then only the developer's tick does.
+
+What is empty of `column`, `service` and `tasks` is not written, so the record of an issue that
+uses none of them is the one 0.5.5 wrote. A 0.5.5 engine reads a record that has them and
+drops them when it writes that issue again.
+
+### The folder of an issue
+
+`issue.service` is a folder of the project, relative to its root (the `path` of one of the
+project's services). A run that plans or works tells the model in one line which folder that
+is: `` This issue is about the folder `apps/api` of the project. `` The line is said once per
+thread, behind the rules of the run, and once more when the folder is another one or is taken
+away (then: `This issue is no longer about one folder of the project.`). `Told.service` keeps
+what a thread was told. A talk never carries the line, because its next message can be the
+developer's words alone. A plan or the work always comes with its rules, so `is_board_prompt`
+knows every prompt that has the line, and nothing that was sent before is sent again or
+changed. A question to an API carries the whole conversation each time: there the line stands
+behind the talk, just before the rules, where the text changes from question to question
+anyway. The run still starts in the project's folder or the issue's worktree, not in the
+service's folder.
+
+### Facts after a run
+
+`GET board/issues/<id>/after` says what the work of an issue has come to. It only reads, and
+its answer never holds the title, the text or the plan of the issue. The keys, always all six
+and in this order:
+
+```
+{"changes":{"files":3,"added":41,"removed":7}|null,
+ "base":"main",
+ "conflicts":{"checked_at":1798400000,"files":["src/a.rs"]}|null,
+ "pull_request":{"number":12,"url":"https://github.com/o/r/pull/12","state":"open","mergeable":"no","checked_at":1798400000}|null,
+ "review":{"id":"…","state":"idle","findings":4,"made_at":1798400000}|null,
+ "profile":{"id":"…","name":"…","recorded_at":1798400000}|null}
+```
+
+All times are Unix seconds. An issue nobody knows is answered like the other issue calls:
+HTTP 400 with `{"error":"no such issue: <id>"}`. Everything else that cannot be found is
+`null`, never an error.
+
+| Key | Where it comes from | `null` |
+|---|---|---|
+| `changes` | The issue's worktree against the commit where its work left the default branch (`git merge-base`), committed work, work that is not committed and new files together, counted as "Review its work" counts them (`review::changed` of `argus-projects`). Without a default branch, or without a common commit, only what is not committed is counted | The issue has no worktree, the folder is gone, or git cannot read it |
+| `base` | The project's default branch. It is compared with the ref the project list found for it (`origin/main`); when that is not there, with `origin/<base>`, then `<base>`. Nothing is fetched | Never: `""` when no default branch is known |
+| `conflicts` | `git merge-tree --write-tree --name-only -z --no-messages <base ref> <HEAD of the worktree>`: the files that do not merge, at most 1,000; none when it merges cleanly. When nothing of its own is committed, or the default branch has not moved, git is not asked and the list is empty. Work that is not committed is in no merge | No worktree, no base ref, no common commit, git older than 2.38, git failed or took longer than 5 s, or the repository's own settings name a merge program (`merge.<name>.driver`), which a look never starts |
+| `pull_request` | `gh pr list --head <branch> --state all --json number,url,state,mergeable --limit 1`, run in the project's folder with the `gh` on the daemon's PATH. `state` is `open`, `merged` or `closed`; `mergeable` is `yes`, `no` or `unknown` | Never asked yet, no pull request, no `gh`, nobody signed in, no remote, an answer that cannot be read, or `gh` took longer than 20 s |
+| `review` | The newest stored review of the Reviewer (`Reviewer::newest` of `argus-agent`) whose target is the known pull request, the issue's worktree, or two branches with the issue's branch as head. `state` is the Reviewer's (`running`, `idle`, `failed`, `stopped`); `findings` counts those that were not dismissed; `made_at` is when the review was made | None |
+| `profile` | The newest flame-graph recording of the project's repository, from the daemon's kept profiles. `name` is its title, else the name of its file | None |
+
+`merge-tree` writes the merged files into the object store and nothing else: no file of the
+worktree, no index and no ref changes (the tests compare all three before and after).
+
+Two rules keep the call cheap, because the app asks with each of its polls:
+
+- What git said about a worktree is given again for 5 seconds, and for 30 seconds while a run
+  changes the files there, because each look writes the changed files into the object store of
+  the repository (`checked_at` says when git was asked). A call with `remote=1` asks git anew.
+- GitHub is asked only by a call with `remote=1` from this machine, and then at most once in
+  60 seconds per issue. Every other call gets the last answer of this daemon's run, with its
+  `checked_at`. A lookup that fails counts as an answer: `null`, and the next lookup waits
+  for the 60 seconds as well. Where no `gh` is installed nothing is asked and nothing waits.
+
+The daemon answers for the review and the recording through `Host::review` and
+`Host::recording`, and names the `gh` through `Host::gh`; the board itself keeps nothing of
+this call in the database.
 
 ## argus-agent
 
@@ -1002,6 +1210,11 @@ that a finding, a summary or a chat answer mentions, in the version under review
 without the graph and without a model. The result is stored with the review and shown to the
 person. The model never hears of it, and no finding is dropped for it. Names past the first 40 of a
 text are counted as `not_looked_at`.
+
+`Reviewer::newest` gives the board the newest stored review that is about some work (a pull
+request by its number, a worktree by its folder, two branches by their head), with its state,
+the count of its findings that were not dismissed, and when it was made. A review that runs in
+this daemon is read from its session, which knows more than was written of it yet.
 
 `repeats.rs` asks the host for what a folder had already that comes closest to the functions and tables
 a change adds (`Host::nearby`), and puts those that stand in the version under review into the

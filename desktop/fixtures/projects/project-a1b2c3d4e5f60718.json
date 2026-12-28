@@ -18,7 +18,9 @@
   "graph": {
    "files": 812,
    "symbols": 9120
-  }
+  },
+  "services": [],
+  "made": false
  },
  "sessions": [
   {
@@ -48,7 +50,8 @@
    "background": false,
    "archived": false,
    "files_touched": 8,
-   "commits": 2
+   "commits": 2,
+   "service": ""
   },
   {
    "id": "cb05cab6-5afe-4ab8-ad38-31d92cfc68be",
@@ -77,7 +80,8 @@
    "background": false,
    "archived": false,
    "files_touched": 4,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "1ba8aba1-a88b-4c65-a57f-4a4e1b3cad3d",
@@ -106,7 +110,8 @@
    "background": false,
    "archived": false,
    "files_touched": 14,
-   "commits": 3
+   "commits": 3,
+   "service": ""
   },
   {
    "id": "8ab87d4f-b360-4cc5-afc0-c5c958a250b1",
@@ -135,7 +140,8 @@
    "background": false,
    "archived": false,
    "files_touched": 6,
-   "commits": 3
+   "commits": 3,
+   "service": ""
   },
   {
    "id": "fb9bf084-6e12-4893-ac7f-66803864fe84",
@@ -164,7 +170,8 @@
    "background": false,
    "archived": false,
    "files_touched": 2,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "26934eb3-7700-4f66-a372-89a5c93fe284",
@@ -193,7 +200,8 @@
    "background": false,
    "archived": false,
    "files_touched": 10,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "fadb7676-3385-427e-a7ec-386c9b6038f0",
@@ -222,7 +230,8 @@
    "background": false,
    "archived": false,
    "files_touched": 4,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "ec2f993a-ec2c-47fc-a501-19ab17b16cdb",
@@ -251,7 +260,8 @@
    "background": false,
    "archived": false,
    "files_touched": 2,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "0d111f56-9649-45f5-a2aa-aaf9d2980787",
@@ -280,7 +290,8 @@
    "background": false,
    "archived": true,
    "files_touched": 2,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "50c1f58b-e7f5-447e-af53-d64c094783c2",
@@ -309,7 +320,8 @@
    "background": false,
    "archived": false,
    "files_touched": 12,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "0852605d-65c2-4a78-a7c0-84356a1d3031",
@@ -338,7 +350,8 @@
    "background": true,
    "archived": false,
    "files_touched": 2,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   },
   {
    "id": "9ea41cc6-ac21-4711-a91e-6fafef4a7827",
@@ -367,7 +380,8 @@
    "background": true,
    "archived": false,
    "files_touched": 2,
-   "commits": 0
+   "commits": 0,
+   "service": ""
   }
  ],
  "worktrees": [

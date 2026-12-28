@@ -17,7 +17,27 @@
     "output": 21400,
     "reasoning": 9800
    },
-   "context_fill": 0.42
+   "context_fill": 0.42,
+   "service": ""
+  },
+  {
+   "id": "5d0c9b1e-3a47-4f6b-9c2d-71e8a4b6f013",
+   "project_id": "0718293a4b5c6d7e",
+   "project": "shop-mono",
+   "title": "Charge the saved card at checkout",
+   "model": "gpt-6-luna",
+   "status": "running",
+   "started_at": 1797479500,
+   "updated_at": 1797479900,
+   "turns": 3,
+   "tokens": {
+    "input": 930000,
+    "cached": 786000,
+    "output": 15600,
+    "reasoning": 5700
+   },
+   "context_fill": 0.33,
+   "service": "apps/api"
   },
   {
    "id": "cb05cab6-5afe-4ab8-ad38-31d92cfc68be",
@@ -35,7 +55,8 @@
     "output": 48200,
     "reasoning": 20100
    },
-   "context_fill": 0.88
+   "context_fill": 0.88,
+   "service": ""
   },
   {
    "id": "1ba8aba1-a88b-4c65-a57f-4a4e1b3cad3d",
@@ -53,7 +74,8 @@
     "output": 30900,
     "reasoning": 14700
    },
-   "context_fill": 0.31
+   "context_fill": 0.31,
+   "service": ""
   }
  ]
 }

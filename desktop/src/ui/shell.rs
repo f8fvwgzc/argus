@@ -1,44 +1,57 @@
-//! The main window: the sidebar, the list column of the page, and what is read or done
-//! (DESIGN.md section 2).
+//! The main window, the only one: the rail of icons, the sidebar of the chosen icon, the list
+//! column of the page, and what is read or done (DESIGN.md section 2).
 //!
 //! ```text
-//! ┌────────────┬──────────────────┬──────────────────────────────────┐
-//! │ ●●● ▯ ‹ ›  │ All sessions   ⟳ │ ⌂ Codex  repo-a  ⑂ main      …   │
-//! │ Projects   │ 128 sessions     │ Fix the flaky test               │
-//! │ ⌕ Search   │ Today ────────── │ gpt-5.5 · 12 turns · 1.8M in     │
-//! │ ▤ All …    │ Fix the flaky …  ├──────────────────────────────────┤
-//! │ ⌄ Projects │ Add a retry      │                                  │
-//! │   ▢ repo-a │ Yesterday ────── │ the conversation                 │
-//! │            │ …                │                                  │
-//! │ ▦ ▭ ▣ ◉ ▥ ⑂│                  │                                  │
-//! └────────────┴──────────────────┴──────────────────────────────────┘
-//!   224 px (⌘B)  336 px (⌘\ hides)  the rest
+//! ┌───┬────────────────┬──────────────────────┬──────────────────────────────┐
+//! │●●●│  ▯ ‹ ›         │ Chats│Sessions│Live  │ Projects / Sessions          │
+//! │ ▥ │ shop-mono      ├──────────────────────┤ ⌂ Codex  shop-mono  ⑂ main   │
+//! │ ⑂ │ ▥ Board      9 │ shop-mono          ⟳ │ Fix the flaky test           │
+//! │ ▦ │ ▭ Conversat…   │ 128 sessions         │ gpt-5.5 · 12 turns · 1.8M in │
+//! │   │ ⑂ Reviews    1 │ Today ────────────── ├──────────────────────────────┤
+//! │   │ ⌄ Projects     │ Fix the flaky …      │                              │
+//! │ ⌕ │   ▦ All proj…  │ Add a retry          │ the conversation             │
+//! │ ⚙ │   ▢ shop-mono  │ Yesterday ────────── │                              │
+//! │ • │ ● status       │ …                    │                              │
+//! └───┴────────────────┴──────────────────────┴──────────────────────────────┘
+//!  52   224 px (⌘B)      336 px (⌘\ hides)      the rest
 //! ```
 //!
-//! A light line divides the columns. Pages without a list (Overview, Board) use the whole width.
-//! While the sidebar is hidden, its buttons stay over the first column, whose header leaves room
-//! for them. The app name is never drawn. Section views are created the first time they
-//! are shown and kept (see `ui/mod.rs`).
+//! A light line divides the columns. Only two places have a list column
+//! ([`Place::has_list`](crate::state::Place::has_list)): Projects > Conversations, where a control
+//! at its top picks the kind (chats, sessions, live) and the list of that kind stands under it,
+//! and Projects > Reviews. The board, an issue, every view of the repository, the Dashboard and
+//! Settings use the whole width. In a window narrower than 1,200 px the list gives way by itself
+//! once something is open beside it (`AppState::shows_list`), and ⌘\ brings it back. The rail
+//! is always there. The window's buttons (hide the sidebar, back, forward) are drawn here, once,
+//! after the traffic lights: over the sidebar's title strip, and over the first column while the
+//! sidebar is hidden, whose header leaves room for them. The app name is never drawn.
+//!
+//! Views are created the first time they are shown and kept (see `ui/mod.rs`): one per
+//! [`Section`], and under Projects one per part (`work.rs`). The content of a place fades in
+//! once ([`theme::enter`]), named by [`Place::enter_key`](crate::state::Place::enter_key).
 
 use std::collections::HashMap;
 
 use gpui::{
     AnyElement, AnyView, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    NavigationDirection, ParentElement as _, Render, Styled as _, Subscription, Window, div,
+    NavigationDirection, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{h_flex, v_flex};
 
-use crate::state::{AppState, Rail, Section};
+use crate::state::{AppState, ConvKind, Rail, Section};
 use crate::theme;
-use crate::ui::board::{BoardData, BoardView};
-use crate::ui::chats::{ChatData, ChatListView, ChatsView};
-use crate::ui::live::{LiveData, LiveListView, LiveView};
+use crate::ui::board::BoardData;
+use crate::ui::chats::{ChatData, ChatListView};
+use crate::ui::live::{LiveData, LiveListView};
 use crate::ui::projects::data::ProjectData;
-use crate::ui::projects::{ProjectPage, SessionListView};
-use crate::ui::reviewer::{ReviewData, ReviewListView, ReviewerView};
+use crate::ui::projects::{ProjectView, SessionListView};
+use crate::ui::rail::IconRail;
+use crate::ui::reviewer::{ReviewData, ReviewListView};
 use crate::ui::search::SearchPanel;
+use crate::ui::settings::SettingsView;
 use crate::ui::sidebar::Sidebar;
+use crate::ui::work::{WorkData, WorkView};
 use crate::ui::{cache, folders, icons, overview, parts, prompts, replay, rules, savings, sessions, setup};
 
 /// Root view of the main window (wrapped in `gpui_component::Root` by `main`).
@@ -50,6 +63,7 @@ pub struct Shell {
     board: Entity<BoardData>,
     reviews: Entity<ReviewData>,
     chats: Entity<ChatData>,
+    rail: Entity<IconRail>,
     sidebar: Entity<Sidebar>,
     session_list: Entity<SessionListView>,
     live_list: Entity<LiveListView>,
@@ -60,7 +74,8 @@ pub struct Shell {
 }
 
 impl Shell {
-    /// Entry point (see `ui/mod.rs`). The Settings window shows the same `reviews`.
+    /// Entry point (see `ui/mod.rs`). `reviews` outlives the window: the menu-bar panel's app
+    /// keeps it, and with it the one list of AI providers that Settings and the board share.
     pub fn new(
         state: Entity<AppState>,
         reviews: Entity<ReviewData>,
@@ -71,17 +86,8 @@ impl Shell {
         let live = cx.new(|cx| LiveData::new(state.clone(), cx));
         let board = cx.new(|cx| BoardData::new(state.clone(), cx));
         let chats = crate::app::chats(cx);
-        let sidebar = cx.new(|cx| {
-            Sidebar::new(
-                state.clone(),
-                project.clone(),
-                live.clone(),
-                board.clone(),
-                reviews.clone(),
-                chats.clone(),
-                cx,
-            )
-        });
+        let rail = cx.new(|cx| IconRail::new(state.clone(), board.clone(), reviews.clone(), chats.clone(), cx));
+        let sidebar = cx.new(|cx| Sidebar::new(state.clone(), board.clone(), reviews.clone(), cx));
         let session_list = cx.new(|cx| SessionListView::new(state.clone(), project.clone(), cx));
         let live_list = cx.new(|cx| LiveListView::new(state.clone(), live.clone(), cx));
         let review_list = cx.new(|cx| ReviewListView::new(state.clone(), reviews.clone(), cx));
@@ -96,6 +102,9 @@ impl Shell {
                 cx,
             )
         });
+        // A narrow window has no room for the list beside what is open.
+        let width = window.viewport_size().width.as_f32();
+        state.update(cx, |s, cx| s.set_window_width(width, cx));
         let subscriptions = vec![
             cx.observe(&state, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |_, _, cx| theme::sync(cx)),
@@ -104,6 +113,8 @@ impl Shell {
                 this.state.update(cx, |s, cx| s.set_main_window_visible(visible, cx));
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
+                let width = window.viewport_size().width.as_f32();
+                this.state.update(cx, |s, cx| s.set_window_width(width, cx));
                 if !window.is_fullscreen() {
                     let b = window.bounds();
                     let frame = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
@@ -119,6 +130,7 @@ impl Shell {
             board,
             reviews,
             chats,
+            rail,
             sidebar,
             session_list,
             live_list,
@@ -145,26 +157,21 @@ impl Shell {
                 let live = self.live.clone();
                 cx.new(|cx| overview::OverviewView::new(state, live, cx)).into()
             }
-            Section::Chat => {
-                let data = self.chats.clone();
-                cx.new(|cx| ChatsView::new(state, data, window, cx)).into()
-            }
+            // The board, the conversations and the reviews of the chosen project.
             Section::Projects => {
+                let data = WorkData {
+                    project: self.project.clone(),
+                    live: self.live.clone(),
+                    board: self.board.clone(),
+                    reviews: self.reviews.clone(),
+                    chats: self.chats.clone(),
+                };
+                cx.new(|cx| WorkView::new(state, data, cx)).into()
+            }
+            // Its repository.
+            Section::Repository => {
                 let data = self.project.clone();
-                cx.new(|cx| ProjectPage::new(state, data, window, cx)).into()
-            }
-            Section::Live => {
-                let data = self.live.clone();
-                cx.new(|cx| LiveView::new(state, data, cx)).into()
-            }
-            Section::Board => {
-                let data = self.board.clone();
-                let providers = self.reviews.read(cx).providers.clone();
-                cx.new(|cx| BoardView::new(state, data, providers, window, cx)).into()
-            }
-            Section::Reviews => {
-                let data = self.reviews.clone();
-                cx.new(|cx| ReviewerView::new(state, data, window, cx)).into()
+                cx.new(|cx| ProjectView::new(state, data, window, cx)).into()
             }
             Section::Sessions => cx.new(|cx| sessions::SessionsView::new(state, window, cx)).into(),
             Section::Savings => cx.new(|cx| savings::SavingsView::new(state, window, cx)).into(),
@@ -173,24 +180,51 @@ impl Shell {
             Section::Folders => cx.new(|cx| folders::FoldersView::new(state, window, cx)).into(),
             Section::Replay => cx.new(|cx| replay::ReplayView::new(state, window, cx)).into(),
             Section::Prompts => cx.new(|cx| prompts::PromptsView::new(state, window, cx)).into(),
+            // Kept like every view: what the command-line tool says is read again on arrival.
+            Section::Settings => {
+                let (reviews, board) = (self.reviews.clone(), self.board.clone());
+                cx.new(|cx| SettingsView::new(state, reviews, board, window, cx)).into()
+            }
         };
         self.views.insert(section, view.clone());
         view
     }
 
-    /// The list column of the page, if it has one.
+    /// The list column of the page, if it has one: the reviews, or the conversations of the
+    /// chosen kind under the control that picks the kind.
     fn list(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let p = theme::palette(cx);
         let state = self.state.read(cx);
         if !state.shows_list() {
             return None;
         }
-        let list = match state.place.section.rail() {
-            Rail::Chat => self.chat_list.clone().into_any_element(),
-            Rail::Projects => self.session_list.clone().into_any_element(),
-            Rail::Live => self.live_list.clone().into_any_element(),
-            Rail::Reviews => self.review_list.clone().into_any_element(),
-            Rail::Overview | Rail::Board => return None,
+        let place = &state.place;
+        let list = match place.conversation() {
+            Some(kind) => {
+                let app = self.state.clone();
+                let kinds = parts::segmented(
+                    "conversation-kinds",
+                    ConvKind::ALL.iter().map(|kind| kind.label().into()).collect(),
+                    ConvKind::ALL.iter().position(|&k| k == kind),
+                    move |ix, _, cx| {
+                        if let Some(&kind) = ConvKind::ALL.get(ix) {
+                            app.update(cx, |s, cx| s.select_conversations(kind, cx));
+                        }
+                    },
+                );
+                let list = match kind {
+                    ConvKind::Chats => self.chat_list.clone().into_any_element(),
+                    ConvKind::Sessions => self.session_list.clone().into_any_element(),
+                    ConvKind::Live => self.live_list.clone().into_any_element(),
+                };
+                v_flex()
+                    .size_full()
+                    .child(parts::list_strip(kinds, &p))
+                    .child(div().flex_1().min_h_0().child(list))
+                    .into_any_element()
+            }
+            None if place.is_reviews() => self.review_list.clone().into_any_element(),
+            None => return None,
         };
         Some(
             div()
@@ -249,7 +283,7 @@ impl Shell {
     }
 }
 
-/// What a page of the Overview is for, under its title.
+/// What a page of the Dashboard is for, under its title.
 fn page_text(section: Section) -> &'static str {
     match section {
         Section::Sessions => "What each Codex session sent, and what Argus removed and added",
@@ -259,13 +293,14 @@ fn page_text(section: Section) -> &'static str {
         Section::Folders => "The repositories Argus has read into its graph",
         Section::Replay => "What the rules would have removed from your past sessions",
         Section::Prompts => "Your messages next to what Codex sent on",
-        Section::Overview | Section::Chat | Section::Projects | Section::Live | Section::Board | Section::Reviews => "",
+        Section::Overview | Section::Projects | Section::Repository | Section::Settings => "",
     }
 }
 
-/// A page of the Overview under its header. The Dashboard brings its own.
+/// A page of the Dashboard under its header. Its first page brings its own, and so does every
+/// page that is not of the Dashboard (Settings too: its header names the page that is shown).
 fn page(section: Section, body: AnyView, state: &Entity<AppState>, cx: &Context<Shell>) -> AnyElement {
-    if section == Section::Overview || section.rail() != Rail::Overview {
+    if section == Section::Overview || section.rail() != Rail::Dashboard {
         return body.into_any_element();
     }
     let state = state.clone();
@@ -287,9 +322,13 @@ fn page(section: Section, body: AnyView, state: &Entity<AppState>, cx: &Context<
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
-        let section = self.state.read(cx).place.section;
+        let (section, key) = {
+            let place = &self.state.read(cx).place;
+            (place.section, SharedString::from(place.enter_key()))
+        };
         let view = self.section_view(section, window, cx);
-        let body = page(section, view, &self.state, cx);
+        // Named by the place, so it fades in on arrival and never when a poll answers.
+        let body = theme::enter(key, div().size_full().child(page(section, view, &self.state, cx)));
         let list = self.list(cx);
         let message = self.message(cx);
         let sidebar_hidden = self.state.read(cx).prefs.sidebar_hidden;
@@ -308,6 +347,7 @@ impl Render for Shell {
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), move |_, _, cx| {
                 forward.update(cx, |s, cx| s.go_forward(cx))
             })
+            .child(self.rail.clone())
             .when(!sidebar_hidden, |s| s.child(self.sidebar.clone()))
             .children(list)
             .child(
@@ -318,9 +358,9 @@ impl Render for Shell {
                     .child(div().flex_1().min_h_0().child(body))
                     .children(message),
             )
-            .when(sidebar_hidden, |s| {
-                s.child(div().absolute().top_0().left_0().child(parts::WindowControls))
-            })
+            // After the traffic lights: in the title strip over the sidebar, or over the first
+            // column while the sidebar is hidden.
+            .child(div().absolute().top_0().left_0().child(parts::WindowControls))
             .children(setup::opened(cx).map(|page| div().absolute().inset_0().occlude().child(page)))
     }
 }

@@ -78,9 +78,9 @@ impl ProvidersPage {
     fn head(&self, provider: &Provider, open: bool, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let id = provider.id.clone();
         let chevron = if open {
-            icons::chevron_down()
+            icons::dense::chevron_down()
         } else {
-            icons::chevron_right()
+            icons::dense::chevron_right()
         };
         let toggle = Switch::new(SharedString::from(format!("provider-on-{id}")))
             .small()
@@ -135,7 +135,7 @@ impl ProvidersPage {
         let id = provider.id.clone();
         let check = Button::new("provider-check")
             .label("Check again")
-            .icon(icons::refresh().size(px(12.)))
+            .icon(icons::dense::refresh().size(px(12.)))
             .small()
             .rounded(theme::RADIUS_BUTTON)
             .loading(provider.state == "checking")

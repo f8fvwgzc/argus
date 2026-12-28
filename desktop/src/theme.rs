@@ -1,17 +1,25 @@
 //! Palette, type scale, spacing and light/dark handling (DESIGN.md section 2, "Design system").
 //!
 //! Sizes and spacing follow Wake (<https://github.com/iAmCorey/Wake>, MIT, see
-//! `THIRD_PARTY_NOTICES.md`). The colours are Argus' own: white pages, a sidebar and a list one
-//! soft step below them, a light line between the columns, greys of one cool hue, one blue, and
-//! only three text colours. The gpui-component theme is overwritten with the same palette so its
-//! buttons, tables, tabs and menus match. Light is the default; a choice in Settings also sets
-//! `NSApp.appearance`, so the traffic lights and native menus agree with the colours.
+//! `THIRD_PARTY_NOTICES.md`). The colours are Argus' own: grey, black and navy. White pages, a
+//! sidebar and a list one soft step below them, a rail one step further, a light line between the
+//! columns, greys of one cool hue. The main button is black (white in the dark); navy is for
+//! links, the running dot, the chosen tab and progress. Three soft gradients ([`gradient`]) and
+//! eight named colours for the statuses of a board ([`StatusColor`]). The gpui-component theme is
+//! overwritten with the same palette so its buttons, tables, tabs and menus match. Light is the
+//! default; a choice in Settings also sets `NSApp.appearance`, so the traffic lights and native
+//! menus agree with the colours.
 //!
 //! Views read colours with [`palette`] and copy them into locals before building listeners.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use gpui::{App, FontFeatures, Global, Hsla, Pixels, SharedString, WindowAppearance, px, rgba};
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, App, Background, ColorSpace, ElementId, FontFeatures, Global, Hsla,
+    IntoElement, Pixels, SharedString, Styled, WindowAppearance, ease_out_quint, linear_color_stop, linear_gradient,
+    px, rgba,
+};
 use gpui_component::scroll::ScrollbarMode;
 use gpui_component::{Theme, ThemeMode};
 use serde::{Deserialize, Serialize};
@@ -51,23 +59,141 @@ pub const XXL: Pixels = px(24.);
 /// Between an icon and the text after it, everywhere.
 pub const ICON_GAP: Pixels = px(6.);
 
-/// Panels, dialogs, cards.
-pub const RADIUS_CARD: Pixels = px(12.);
-/// Rows, inputs, boxes inside a page.
-pub const RADIUS_ROW: Pixels = px(8.);
-/// Buttons.
-pub const RADIUS_BUTTON: Pixels = px(6.);
+/// Panels, dialogs, cards, the columns of a board.
+pub const RADIUS_CARD: Pixels = px(14.);
+/// Rows, boxes inside a page, the buttons of the rail.
+pub const RADIUS_ROW: Pixels = px(9.);
+/// Buttons and inputs: the library's controls take this one.
+pub const RADIUS_BUTTON: Pixels = px(8.);
 /// Badges.
-pub const RADIUS_BADGE: Pixels = px(4.);
+pub const RADIUS_BADGE: Pixels = px(6.);
+/// A card in a column of the board: between a row and the column around it.
+pub const RADIUS_BOARD_CARD: Pixels = px(10.);
+
+// Widths. The numbers a `const fn` needs are kept as plain numbers next to their `Pixels`.
+
+const RAIL: f32 = 52.;
+const SIDEBAR: f32 = 224.;
+const PAGE_SIDE: f32 = 24.;
 
 /// The title bar over the sidebar and the first row of a reading area.
 pub const TITLEBAR: Pixels = px(44.);
-/// The sidebar.
-pub const SIDEBAR_WIDTH: Pixels = px(224.);
+/// The rail of icons at the left edge of the window.
+pub const RAIL_WIDTH: Pixels = px(RAIL);
+/// The sidebar next to the rail.
+pub const SIDEBAR_WIDTH: Pixels = px(SIDEBAR);
 /// The list column.
 pub const LIST_WIDTH: Pixels = px(336.);
 /// Widest text column.
 pub const READING_WIDTH: Pixels = px(720.);
+/// A window narrower than this has no room for the list column beside what is open: the list
+/// gives way by itself, and ⌘\ brings it back.
+pub const LIST_GIVES_WAY: f32 = 1200.;
+/// The smallest main window: width, height.
+pub const WINDOW_MIN: (f32, f32) = (1040., 640.);
+/// The main window when it opens for the first time: width, height.
+pub const WINDOW_DEFAULT: (f32, f32) = (1320., 820.);
+
+/// Width of a full page in a window `window` wide: what the rail, the sidebar and the page's own
+/// two sides ([`XXL`] each) leave. A page next to the list column has [`LIST_WIDTH`] less.
+pub const fn page_width(window: f32) -> f32 {
+    window - RAIL - SIDEBAR - 2. * PAGE_SIDE
+}
+
+/// The page in the smallest window: no table and no row of numbers may be wider.
+pub const PAGE_MIN: f32 = page_width(WINDOW_MIN.0);
+
+// Motion: three lengths, the same the library's own controls use.
+
+/// A control answers: a hover that fades, a mark that appears.
+pub const MOTION_FAST: Duration = Duration::from_millis(120);
+/// A place comes in.
+pub const MOTION: Duration = Duration::from_millis(180);
+/// A panel slides.
+pub const MOTION_SLOW: Duration = Duration::from_millis(280);
+
+/// Fades `element` in, once per `id`: make the id from the place that is shown, never from
+/// something a poll changes, or it plays again with every answer. With "Reduce motion" set in
+/// the system it is shown at once.
+pub fn enter(id: impl Into<ElementId>, element: impl IntoElement + Styled + 'static) -> AnyElement {
+    element
+        .with_animation(
+            id,
+            Animation::new(MOTION).with_easing(ease_out_quint()),
+            |element, t| element.opacity(t),
+        )
+        .into_any_element()
+}
+
+/// How long the floating panel of an issue takes to slide in.
+pub const MOTION_SPRING: Duration = Duration::from_millis(420);
+
+/// The way of a spring that is let go: fast at first, a little past its place, then at rest.
+/// 0 at the start and 1 at the end; the most it goes past is about a tenth.
+pub fn spring() -> impl Fn(f32) -> f32 {
+    |t| {
+        if t >= 1. {
+            return 1.;
+        }
+        1. - (-6.5 * t).exp() * (8. * t).cos()
+    }
+}
+
+/// A soft ground of two colours, for example `gradient(180., p.page_grad)`: `angle` in degrees as
+/// in CSS (180 runs from the top to the bottom, 90 from the left to the right). Only an element
+/// of our own takes it with `.bg(…)`; the library's controls take plain colours.
+pub fn gradient(angle: f32, stops: [Hsla; 2]) -> Background {
+    linear_gradient(angle, linear_color_stop(stops[0], 0.), linear_color_stop(stops[1], 1.))
+        .color_space(ColorSpace::Oklab)
+}
+
+/// The colour of a status of the board. A status stores the name, never a colour value, so both
+/// modes and the contrast test keep working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StatusColor {
+    #[default]
+    Grey,
+    Navy,
+    Blue,
+    Teal,
+    Green,
+    Amber,
+    Red,
+    Violet,
+}
+
+impl StatusColor {
+    /// In the order of [`Palette::status`].
+    pub const ALL: [Self; 8] = [
+        Self::Grey,
+        Self::Navy,
+        Self::Blue,
+        Self::Teal,
+        Self::Green,
+        Self::Amber,
+        Self::Red,
+        Self::Violet,
+    ];
+
+    /// The name the engine stores.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Grey => "grey",
+            Self::Navy => "navy",
+            Self::Blue => "blue",
+            Self::Teal => "teal",
+            Self::Green => "green",
+            Self::Amber => "amber",
+            Self::Red => "red",
+            Self::Violet => "violet",
+        }
+    }
+
+    /// The colour of a stored name; `None` for a name this version does not know.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|color| color.name() == name)
+    }
+}
 
 /// The user's appearance choice (Settings > Appearance).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -87,6 +213,25 @@ impl Appearance {
             Self::System => "System",
             Self::Light => "Light",
             Self::Dark => "Dark",
+        }
+    }
+
+    /// Whether this choice shows dark; `system_dark`: macOS is dark now.
+    pub fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::Light => false,
+            Self::Dark => true,
+            Self::System => system_dark,
+        }
+    }
+
+    /// The choice the rail's button makes: the opposite of what shows now. A choice that
+    /// follows macOS becomes a fixed one, the opposite of what macOS shows.
+    pub fn switched(self, system_dark: bool) -> Self {
+        if self.is_dark(system_dark) {
+            Self::Light
+        } else {
+            Self::Dark
         }
     }
 }
@@ -131,6 +276,25 @@ pub struct Palette {
     pub accent_soft: Hsla,
     /// Text on an accent background.
     pub on_accent: Hsla,
+    /// The main button: black, and white in the dark.
+    pub primary: Hsla,
+    pub primary_hover: Hsla,
+    pub primary_active: Hsla,
+    /// Text on the main button.
+    pub on_primary: Hsla,
+    /// Ground of the rail.
+    pub rail: Hsla,
+    /// An icon at rest: in the rail, next to a row. Not for text.
+    pub icon: Hsla,
+    /// The 44 px header strip of the content, from its top to its line.
+    pub page_grad: [Hsla; 2],
+    /// A column of the board, from its top to its foot.
+    pub board_grad: [Hsla; 2],
+    /// Progress bars and the mark of the chosen status; `on_accent` is read on it.
+    pub navy_grad: [Hsla; 2],
+    /// The colours a status of the board can have, in the order of [`StatusColor::ALL`]: each is
+    /// seen as a small dot on a page, a card and a column.
+    pub status: [Hsla; 8],
     /// Exit code 0, added lines, finished work.
     pub success: Hsla,
     /// "Needs you".
@@ -155,33 +319,48 @@ const SERIES: [u32; 6] = [0x7a8dff, 0x2db6c8, 0xc98a2e, 0x3aae8c, 0xb05ce6, 0xe4
 impl Palette {
     /// Dark palette: the light one's hue, each step towards the reading area a little lighter.
     pub fn dark() -> Self {
-        let accent = 0x5b8cff;
+        let accent = 0x8aa6e6;
         Self {
             dark: true,
-            window: hex(0x1a1b1f, 1.),
-            surface: hex(0x1f2126, 1.),
-            sidebar: hex(0x141519, 1.),
-            sidebar_ink: hex(0xc9ccd4, 1.),
-            sidebar_line: hex(0x26282e, 1.),
-            sidebar_active: hex(0x2a2d34, 1.),
-            sidebar_active_ink: hex(0xf2f3f6, 1.),
-            list: hex(0x17181c, 1.),
-            list_hover: hex(0x22242a, 1.),
-            list_active: hex(0x263350, 1.),
-            hairline: hex(0x2c2e35, 1.),
-            line_strong: hex(0x3b3e47, 1.),
-            muted: hex(0x2a2c32, 1.),
+            window: hex(0x111318, 1.),
+            surface: hex(0x171a21, 1.),
+            sidebar: hex(0x0c0e12, 1.),
+            sidebar_ink: hex(0xc6cad3, 1.),
+            sidebar_line: hex(0x20232b, 1.),
+            sidebar_active: hex(0x232733, 1.),
+            sidebar_active_ink: hex(0xf3f4f7, 1.),
+            list: hex(0x0f1115, 1.),
+            list_hover: hex(0x1a1d24, 1.),
+            list_active: hex(0x1c2740, 1.),
+            hairline: hex(0x262931, 1.),
+            line_strong: hex(0x353945, 1.),
+            muted: hex(0x20232b, 1.),
             hover: hex(0xffffff, 0.04),
-            fill: hex(0x282a30, 1.),
-            fill_hover: hex(0x32353c, 1.),
-            fill_active: hex(0x3a3d46, 1.),
+            fill: hex(0x1f222a, 1.),
+            fill_hover: hex(0x292d37, 1.),
+            fill_active: hex(0x333845, 1.),
             ink: hex(0xeceef2, 1.),
-            dim: hex(0xa3a9b6, 1.),
+            dim: hex(0xa0a6b4, 1.),
+            // Navy that is read as text on a dark page is a light blue.
             accent: hex(accent, 1.),
-            accent_hover: hex(0x6d99ff, 1.),
-            accent_active: hex(0x4a7cf0, 1.),
+            accent_hover: hex(0x9db5ec, 1.),
+            accent_active: hex(0x7794d8, 1.),
             accent_soft: hex(accent, 0.16),
-            on_accent: hex(0x0d1220, 1.),
+            on_accent: hex(0x0b1020, 1.),
+            primary: hex(0xeceef2, 1.),
+            primary_hover: hex(0xffffff, 1.),
+            primary_active: hex(0xd9dce3, 1.),
+            on_primary: hex(0x0b1020, 1.),
+            rail: hex(0x090a0d, 1.),
+            icon: hex(0x6e7583, 1.),
+            page_grad: [hex(0x151922, 1.), hex(0x11141a, 1.)],
+            board_grad: [hex(0x12151b, 1.), hex(0x0d0f13, 1.)],
+            // Not a dark navy: on a dark page that would not be seen.
+            navy_grad: [hex(accent, 1.), hex(0x5f7cc6, 1.)],
+            status: [
+                0x8b92a0, 0x8296c4, 0x4c8dff, 0x2db6c8, 0x56c789, 0xd9a741, 0xff7a70, 0xb58cf0,
+            ]
+            .map(|c| hex(c, 1.)),
             success: hex(0x56c789, 1.),
             warn: hex(0xd9a741, 1.),
             bad: hex(0xff7a70, 1.),
@@ -193,45 +372,69 @@ impl Palette {
 
     /// Light palette: white pages, and greys of one cool hue that stay close to them.
     pub fn light() -> Self {
-        let accent = 0x3366f0;
+        let (accent, ink) = (0x1f3a6e, 0x0f1320);
         Self {
             dark: false,
             window: hex(0xffffff, 1.),
             surface: hex(0xffffff, 1.),
             sidebar: hex(0xf6f7f9, 1.),
-            sidebar_ink: hex(0x3c4250, 1.),
-            sidebar_line: hex(0xe6e8ed, 1.),
-            sidebar_active: hex(0xe8eaef, 1.),
-            sidebar_active_ink: hex(0x1b1e25, 1.),
-            list: hex(0xfafbfc, 1.),
-            list_hover: hex(0xf1f2f5, 1.),
-            list_active: hex(0xe9effe, 1.),
-            hairline: hex(0xe8eaee, 1.),
-            line_strong: hex(0xdcdfe5, 1.),
-            muted: hex(0xf0f1f4, 1.),
-            hover: hex(0x1b1e25, 0.035),
-            fill: hex(0xf0f1f4, 1.),
-            fill_hover: hex(0xe6e8ed, 1.),
-            fill_active: hex(0xdcdfe5, 1.),
-            ink: hex(0x1b1e25, 1.),
-            dim: hex(0x5f6675, 1.),
+            sidebar_ink: hex(0x3a3f4b, 1.),
+            sidebar_line: hex(0xe4e6eb, 1.),
+            sidebar_active: hex(0xe7e9ee, 1.),
+            sidebar_active_ink: hex(ink, 1.),
+            list: hex(0xfafafb, 1.),
+            list_hover: hex(0xf0f1f4, 1.),
+            list_active: hex(0xe6eaf3, 1.),
+            hairline: hex(0xe7e8ec, 1.),
+            line_strong: hex(0xd9dce3, 1.),
+            muted: hex(0xeff0f3, 1.),
+            hover: hex(ink, 0.035),
+            fill: hex(0xeff0f3, 1.),
+            fill_hover: hex(0xe5e7ec, 1.),
+            fill_active: hex(0xd9dce3, 1.),
+            ink: hex(ink, 1.),
+            dim: hex(0x5b6170, 1.),
             accent: hex(accent, 1.),
-            accent_hover: hex(0x4a78f5, 1.),
-            accent_active: hex(0x2857d8, 1.),
+            accent_hover: hex(0x2a4a88, 1.),
+            accent_active: hex(0x172d57, 1.),
             accent_soft: hex(accent, 0.09),
             on_accent: hex(0xffffff, 1.),
+            primary: hex(ink, 1.),
+            primary_hover: hex(0x232838, 1.),
+            primary_active: hex(0x000000, 1.),
+            on_primary: hex(0xffffff, 1.),
+            rail: hex(0xf1f2f5, 1.),
+            icon: hex(0x808591, 1.),
+            page_grad: [hex(0xffffff, 1.), hex(0xf5f6f9, 1.)],
+            board_grad: [hex(0xf4f5f8, 1.), hex(0xeceef3, 1.)],
+            navy_grad: [hex(0x243760, 1.), hex(0x10151f, 1.)],
+            status: [
+                0x7d8390, accent, 0x3366f0, 0x0f8f94, 0x18794e, 0xb87503, 0xc62a32, 0x8b4fd0,
+            ]
+            .map(|c| hex(c, 1.)),
             success: hex(0x18794e, 1.),
             warn: hex(0x9a5b00, 1.),
             bad: hex(0xc62a32, 1.),
             model: hex(0xb4532f, 1.),
             lanes: SERIES.map(|c| hex(c, 1.)),
-            mix: [accent, 0x1ba3a8, 0xd98a1f, 0xa45ad6].map(|c| hex(c, 1.)),
+            // The token mix keeps its own blue: the dashboard's charts are as they were.
+            mix: [0x3366f0, 0x1ba3a8, 0xd98a1f, 0xa45ad6].map(|c| hex(c, 1.)),
         }
     }
 
     /// `ink` at another opacity.
     pub fn ink_alpha(&self, alpha: f32) -> Hsla {
         Hsla { a: alpha, ..self.ink }
+    }
+
+    /// The colour of a status.
+    pub fn status_color(&self, color: StatusColor) -> Hsla {
+        self.status[color as usize]
+    }
+
+    /// The colour of a status by the name the engine stores; grey for a name not known here.
+    pub fn status_named(&self, name: &str) -> Hsla {
+        self.status_color(StatusColor::from_name(name).unwrap_or_default())
     }
 }
 
@@ -296,18 +499,24 @@ pub fn set_appearance(appearance: Appearance, cx: &mut App) {
     sync(cx);
 }
 
+/// macOS shows dark now.
+pub fn system_is_dark(cx: &App) -> bool {
+    matches!(
+        cx.window_appearance(),
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
+/// The app shows dark now: the saved choice, or macOS when the choice follows it.
+pub fn is_dark(cx: &App) -> bool {
+    appearance(cx).is_dark(system_is_dark(cx))
+}
+
 /// Re-reads the OS appearance and reapplies the palette if the mode changed. Called from the
 /// windows' appearance observers.
 pub fn sync(cx: &mut App) {
     let choice = appearance(cx);
-    let dark = match choice {
-        Appearance::Light => false,
-        Appearance::Dark => true,
-        Appearance::System => matches!(
-            cx.window_appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        ),
-    };
+    let dark = choice.is_dark(system_is_dark(cx));
     if cx
         .try_global::<ThemeState>()
         .is_some_and(|state| state.applied == Some(dark))
@@ -326,6 +535,8 @@ pub fn sync(cx: &mut App) {
     Theme::update(cx, |theme| apply_palette(theme, &palette, mono));
 }
 
+/// Everything Argus sets on the library's theme is set here: `Theme::change` loads the library's
+/// own theme again with every switch between light and dark, and this runs after it.
 fn apply_palette(theme: &mut Theme, p: &Palette, mono: SharedString) {
     let clear = Hsla::transparent_black();
     let white = hex(0xffffff, 1.);
@@ -334,9 +545,12 @@ fn apply_palette(theme: &mut Theme, p: &Palette, mono: SharedString) {
     theme.font_size = BODY;
     theme.mono_font_family = mono;
     theme.mono_font_size = MESSAGE;
-    theme.radius = RADIUS_ROW;
+    theme.radius = RADIUS_BUTTON;
     theme.radius_lg = RADIUS_CARD;
     theme.shadow = true;
+    theme.motion.duration_fast = MOTION_FAST;
+    theme.motion.duration_normal = MOTION;
+    theme.motion.duration_slow = MOTION_SLOW;
     // Focus only colours the border: a ring around the box is cut off by every rounded parent.
     theme.focus_ring = false;
     // A scroll bar shows while its content moves, and not at rest.
@@ -372,18 +586,21 @@ fn apply_palette(theme: &mut Theme, p: &Palette, mono: SharedString) {
     c.progress_bar = p.accent;
     c.slider_bar = p.accent;
     c.slider_thumb = white;
-    c.switch = p.ink_alpha(0.18);
-    c.switch_thumb = white;
+    // A switch that is on has the main button's colour, so its knob has the colour of the text
+    // on that button; in the dark the track of one that is off is a grey the dark knob is seen on.
+    c.switch = if p.dark { hex(0x4a4f5c, 1.) } else { p.ink_alpha(0.18) };
+    c.switch_thumb = p.on_primary;
     c.scrollbar = clear;
-    c.scrollbar_thumb = hex(if p.dark { 0x3b3e47 } else { 0xd3d6dd }, 1.);
-    c.scrollbar_thumb_hover = hex(if p.dark { 0x4a4e59 } else { 0xb9bdc7 }, 1.);
+    c.scrollbar_thumb = hex(if p.dark { 0x353945 } else { 0xd3d6dd }, 1.);
+    c.scrollbar_thumb_hover = hex(if p.dark { 0x474c5a } else { 0xb9bdc7 }, 1.);
     c.drag_border = p.accent;
     c.drop_target = p.accent_soft;
 
-    c.primary = p.accent;
-    c.primary_hover = p.accent_hover;
-    c.primary_active = p.accent_active;
-    c.primary_foreground = p.on_accent;
+    // The main button, and what the library colours like it: a ticked box, a switch that is on.
+    c.primary = p.primary;
+    c.primary_hover = p.primary_hover;
+    c.primary_active = p.primary_active;
+    c.primary_foreground = p.on_primary;
     c.secondary = p.fill;
     c.secondary_hover = p.fill_hover;
     c.secondary_active = p.fill_active;
@@ -415,10 +632,10 @@ fn apply_palette(theme: &mut Theme, p: &Palette, mono: SharedString) {
     c.button_hover = p.fill_hover;
     c.button_active = p.fill_active;
     c.button_foreground = p.ink;
-    c.button_primary = p.accent;
-    c.button_primary_hover = p.accent_hover;
-    c.button_primary_active = p.accent_active;
-    c.button_primary_foreground = p.on_accent;
+    c.button_primary = p.primary;
+    c.button_primary_hover = p.primary_hover;
+    c.button_primary_active = p.primary_active;
+    c.button_primary_foreground = p.on_primary;
     c.button_secondary = p.fill;
     c.button_secondary_hover = p.fill_hover;
     c.button_secondary_active = p.fill_active;
@@ -465,8 +682,8 @@ fn apply_palette(theme: &mut Theme, p: &Palette, mono: SharedString) {
     c.sidebar_border = p.sidebar_line;
     c.sidebar_accent = p.sidebar_active;
     c.sidebar_accent_foreground = p.sidebar_active_ink;
-    c.sidebar_primary = p.accent;
-    c.sidebar_primary_foreground = p.on_accent;
+    c.sidebar_primary = p.primary;
+    c.sidebar_primary_foreground = p.on_primary;
 
     c.title_bar = p.sidebar;
     c.title_bar_border = p.sidebar;
@@ -533,19 +750,29 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
+    /// Text: 4.5. Something that is seen and not read (an icon, a dot, a bar): 3.
+    const TEXT: f32 = 4.5;
+    const MARK: f32 = 3.;
+
     #[test]
     fn every_text_colour_is_readable_where_it_is_used() {
         for p in [Palette::light(), Palette::dark()] {
+            let stops = [p.page_grad, p.board_grad].into_iter().flatten();
             let pages = [p.window, p.surface, p.list, p.muted, p.fill, p.list_active];
+            let grounds = pages
+                .into_iter()
+                .chain([p.sidebar, p.sidebar_active, p.rail])
+                .chain(stops.clone());
             for (name, ink) in [("ink", p.ink), ("dim", p.dim)] {
-                for ground in pages.into_iter().chain([p.sidebar, p.sidebar_active]) {
+                for ground in grounds.clone() {
                     let c = contrast(ink, ground);
-                    assert!(c >= 4.5, "{name} on {ground:?}, dark {}: {c:.2}", p.dark);
+                    assert!(c >= TEXT, "{name} on {ground:?}, dark {}: {c:.2}", p.dark);
                 }
             }
-            for ground in [p.sidebar, p.sidebar_active] {
-                assert!(contrast(p.sidebar_ink, ground) >= 4.5);
+            for ground in [p.sidebar, p.sidebar_active, p.rail] {
+                assert!(contrast(p.sidebar_ink, ground) >= TEXT);
             }
+            assert!(contrast(p.sidebar_active_ink, p.sidebar_active) >= TEXT);
             for (name, ink) in [
                 ("accent", p.accent),
                 ("success", p.success),
@@ -553,14 +780,79 @@ mod tests {
                 ("bad", p.bad),
                 ("model", p.model),
             ] {
-                for ground in [p.window, p.surface, p.list] {
+                // The model's badge is on pages only; the others are on a header and a column too.
+                let more = stops.clone().filter(|_| name != "model");
+                for ground in [p.window, p.surface, p.list].into_iter().chain(more) {
                     let c = contrast(ink, ground);
-                    assert!(c >= 4.5, "{name} on {ground:?}, dark {}: {c:.2}", p.dark);
+                    assert!(c >= TEXT, "{name} on {ground:?}, dark {}: {c:.2}", p.dark);
                 }
             }
-            for ground in [p.accent, p.accent_active, p.bad] {
+            for ground in [p.accent, p.accent_hover, p.accent_active, p.bad]
+                .into_iter()
+                .chain(p.navy_grad)
+            {
                 let c = contrast(p.on_accent, ground);
-                assert!(c >= 4.5, "text on a button, dark {}: {c:.2}", p.dark);
+                assert!(c >= TEXT, "text on navy, dark {}: {c:.2}", p.dark);
+            }
+            for ground in [p.primary, p.primary_hover, p.primary_active] {
+                let c = contrast(p.on_primary, ground);
+                assert!(c >= TEXT, "text on the main button, dark {}: {c:.2}", p.dark);
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_seen_and_not_read_stands_out_from_its_ground() {
+        for p in [Palette::light(), Palette::dark()] {
+            let stops = [p.page_grad, p.board_grad].into_iter().flatten();
+            // An icon at rest: on a page, a list, the sidebar, the rail, a header and a column.
+            for ground in [p.window, p.surface, p.list, p.sidebar, p.rail]
+                .into_iter()
+                .chain(stops)
+            {
+                let c = contrast(p.icon, ground);
+                assert!(c >= MARK, "an icon on {ground:?}, dark {}: {c:.2}", p.dark);
+            }
+            // The main button on what it stands on.
+            for ground in [p.window, p.surface, p.list, p.sidebar] {
+                assert!(contrast(p.primary, ground) >= MARK);
+            }
+            // A bar of progress on its page and in its track.
+            for stop in p.navy_grad {
+                for ground in [p.window, p.surface, p.muted] {
+                    let c = contrast(stop, ground);
+                    assert!(c >= MARK, "progress on {ground:?}, dark {}: {c:.2}", p.dark);
+                }
+            }
+            // The dot of a status: on a page, a card, a badge and a column of the board.
+            for color in StatusColor::ALL {
+                for ground in [p.window, p.surface, p.list, p.muted].into_iter().chain(p.board_grad) {
+                    let c = contrast(p.status_color(color), ground);
+                    assert!(c >= MARK, "{} on {ground:?}, dark {}: {c:.2}", color.name(), p.dark);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_keeps_its_colour_by_name() {
+        let p = Palette::light();
+        for (at, color) in StatusColor::ALL.into_iter().enumerate() {
+            assert_eq!(color as usize, at);
+            assert_eq!(StatusColor::from_name(color.name()), Some(color));
+            assert_eq!(p.status_named(color.name()), p.status[at]);
+        }
+        let names = StatusColor::ALL.map(StatusColor::name);
+        assert_eq!(
+            names,
+            ["grey", "navy", "blue", "teal", "green", "amber", "red", "violet"]
+        );
+        assert_eq!(StatusColor::from_name("pink"), None);
+        assert_eq!(p.status_named("pink"), p.status_color(StatusColor::Grey));
+        // Two statuses are told apart by their colour.
+        for p in [Palette::light(), Palette::dark()] {
+            for (at, a) in p.status.iter().enumerate() {
+                assert!(p.status[at + 1..].iter().all(|b| a != b), "dark {}", p.dark);
             }
         }
     }
@@ -568,10 +860,41 @@ mod tests {
     #[test]
     fn columns_are_told_apart_by_their_line() {
         for p in [Palette::light(), Palette::dark()] {
-            for (ground, line) in [(p.sidebar, p.sidebar_line), (p.window, p.hairline)] {
+            for (ground, line) in [
+                (p.sidebar, p.sidebar_line),
+                (p.rail, p.sidebar_line),
+                (p.window, p.hairline),
+                (p.surface, p.hairline),
+                // The header strip ends on a line.
+                (p.page_grad[1], p.hairline),
+            ] {
                 let c = contrast(ground, line);
                 assert!((1.1..1.6).contains(&c), "light, but there: {c:.2}");
             }
         }
+    }
+
+    #[test]
+    fn a_spring_starts_at_rest_ends_in_its_place_and_goes_a_little_past_it() {
+        let spring = spring();
+        assert_eq!(spring(0.), 0.);
+        assert_eq!(spring(1.), 1.);
+        let way: Vec<f32> = (0..=100).map(|step| spring(step as f32 / 100.)).collect();
+        let most = way.iter().copied().fold(0., f32::max);
+        assert!((1.02..1.12).contains(&most), "past its place, and not far: {most}");
+        assert!(way.iter().all(|at| *at >= 0.), "never behind where it began");
+        // Close to its place well before the end: the last step is no jump.
+        assert!((way[99] - 1.).abs() < 0.01, "{}", way[99]);
+        assert!(MOTION_SPRING > MOTION_SLOW);
+    }
+
+    #[test]
+    fn the_widths_add_up() {
+        assert_eq!(px(RAIL), RAIL_WIDTH);
+        assert_eq!(px(SIDEBAR), SIDEBAR_WIDTH);
+        assert_eq!(px(PAGE_SIDE), XXL);
+        assert_eq!(PAGE_MIN, 716.);
+        assert_eq!(page_width(WINDOW_DEFAULT.0), 996.);
+        assert!(WINDOW_MIN.0 < WINDOW_DEFAULT.0 && WINDOW_MIN.1 < WINDOW_DEFAULT.1);
     }
 }

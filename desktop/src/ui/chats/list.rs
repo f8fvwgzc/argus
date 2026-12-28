@@ -135,11 +135,9 @@ impl ChatListView {
     fn header(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let state = self.state.read(cx);
         let data = self.data.read(cx);
-        let title: SharedString = match state.place.chat_project.as_ref() {
+        let title: SharedString = match state.current_project() {
             _ if self.query.archived => "Archive".into(),
-            Some(id) => state
-                .project(id)
-                .map_or_else(|| "Project".into(), |p| p.name.clone().into()),
+            Some(project) => project.name.clone().into(),
             None => "All chats".into(),
         };
         let of_these = |chat: &&Thread| self.query.project.is_none() || chat.project_id == self.query.project;

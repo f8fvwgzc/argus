@@ -1,0 +1,45 @@
+{
+ "issues": [],
+ "contexts": [],
+ "codex": {
+  "path": null
+ },
+ "columns": [
+  {
+   "id": "backlog",
+   "name": "Backlog",
+   "kind": "backlog",
+   "color": "grey"
+  },
+  {
+   "id": "todo",
+   "name": "Todo",
+   "kind": "todo",
+   "color": "blue"
+  },
+  {
+   "id": "in_progress",
+   "name": "In progress",
+   "kind": "in_progress",
+   "color": "navy"
+  },
+  {
+   "id": "hold",
+   "name": "On hold",
+   "kind": "hold",
+   "color": "amber"
+  },
+  {
+   "id": "done",
+   "name": "Done",
+   "kind": "done",
+   "color": "green"
+  },
+  {
+   "id": "canceled",
+   "name": "Canceled",
+   "kind": "canceled",
+   "color": "grey"
+  }
+ ]
+}

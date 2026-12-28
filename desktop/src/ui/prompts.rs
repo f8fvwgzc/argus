@@ -49,8 +49,8 @@ pub fn empty_text(on: bool) -> &'static str {
 const KEPT: usize = 100;
 /// What the page has over and under its table: the header, the numbers, the head of the card and
 /// its three notes, next to each other or under each other.
-const ABOVE_TABLE: f32 = 390.;
-const ABOVE_TABLE_NARROW: f32 = 480.;
+const ABOVE_TABLE: f32 = 426.;
+const ABOVE_TABLE_NARROW: f32 = 516.;
 /// The three notes stand next to each other from this content width on.
 const THREE_NOTES: f32 = 860.;
 /// A tooltip shows at most this many characters of a prompt; the sheet has all of it.

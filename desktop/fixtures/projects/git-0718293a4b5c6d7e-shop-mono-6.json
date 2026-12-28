@@ -1,0 +1,18 @@
+{
+ "branch": "argus/6-show-the-order-state",
+ "default_branch": "main",
+ "changed": 0,
+ "files": [],
+ "ahead": 3,
+ "unpushed": 0,
+ "upstream": "origin/argus/6-show-the-order-state",
+ "remote": "origin",
+ "gh": true,
+ "pr": {
+  "number": 57,
+  "url": "https://github.com/example/shop-mono/pull/57",
+  "state": "OPEN",
+  "title": "Show the order state on the account page"
+ },
+ "error": ""
+}

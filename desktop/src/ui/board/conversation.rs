@@ -1,12 +1,10 @@
-//! The right side of an issue's page: its header, the conversation, and the box a run is started
-//! from, with the model that will do it.
+//! The conversation of an issue's page with the box a run is started from, and the model that
+//! will do it. While the issue is planned the box offers "Ask" and "Make plan" (the work starts
+//! with "Start" in the header); once it is worked on, "Continue work" too.
 
 use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    Anchor, AnyElement, Context, FontWeight, IntoElement as _, ParentElement as _, Styled as _, Window, div, px,
-};
+use gpui::{Anchor, AnyElement, Context, IntoElement as _, ParentElement as _, Pixels, Styled as _, Window, div, px};
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::Input;
 use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 
 use super::issue::IssueView;
@@ -15,7 +13,7 @@ use crate::theme::{self, Palette};
 use crate::ui::chat::{busy_dots, column};
 use crate::ui::projects::style;
 use crate::ui::providers::{Auto, Picker, blocked};
-use crate::ui::{composer, icons, parts, reader, widgets};
+use crate::ui::{composer, widgets};
 
 /// Why nothing can run on this issue; `None` when at least one button works.
 fn nothing_runs(routes: &Routes) -> Option<String> {
@@ -24,15 +22,33 @@ fn nothing_runs(routes: &Routes) -> Option<String> {
     Some(all?.first()?.replace('`', ""))
 }
 
-/// What the buttons may change.
-fn may_change(issue: &Issue) -> String {
+/// The name of the button that starts the work, or goes on with it.
+fn work_name(issue: &Issue) -> &'static str {
+    if issue.has_worktree() { "Continue work" } else { "Start" }
+}
+
+/// What the Enter key in the message box starts: a question that only reads, or the work when
+/// a link of the panel filled the box with a request to change files ("Ask Codex to fix the
+/// conflicts", "Ask Codex to fix the findings") and there is a worktree to change them in.
+pub(super) fn enter_mode(for_work: bool, has_worktree: bool) -> &'static str {
+    if for_work && has_worktree { "work" } else { "discuss" }
+}
+
+/// What the buttons may change, and what Enter sends when it is not a question.
+fn may_change(issue: &Issue, for_work: bool) -> String {
     if nothing_runs(&issue.routes).is_none()
         && let Some(error) = &issue.routes.work.error
     {
         return format!("Read only. {}", error.replace('`', ""));
     }
     match issue.worktree.as_deref() {
+        Some(folder) if for_work => format!(
+            "Enter sends this as work: it can edit files in {}",
+            style::base_name(folder)
+        ),
         Some(folder) => format!("Ask: read only. Work: can edit files in {}", style::base_name(folder)),
+        // A finished issue waits for no first start: what can be done here reads only.
+        None if !issue.is_open() => "Read only".into(),
         None => "Read only until you start the work".into(),
     }
 }
@@ -48,55 +64,9 @@ impl IssueView {
         }
         self.leave(cx);
         composer::clear(&self.message, window, cx);
+        self.for_work = false;
         self.data.update(cx, |data, cx| data.run(&issue.id, mode, message, cx));
         self.talk.update(cx, |talk, cx| talk.follow_end(cx));
-    }
-
-    fn header(&self, issue: &Issue, p: &Palette, cx: &Context<Self>) -> AnyElement {
-        let mut lead = vec![
-            icons::kanban().size(px(15.)).flex_none().into_any_element(),
-            div()
-                .flex_none()
-                .child(format!("Issue #{}", issue.number))
-                .into_any_element(),
-        ];
-        if let Some(project) = self.state.read(cx).project(&issue.project_id) {
-            let (id, name) = (project.id.clone().into(), project.name.clone().into());
-            lead.push(reader::project_badge(id, name, &self.state, p));
-        }
-        if let Some(branch) = issue.branch.clone().filter(|b| !b.is_empty()) {
-            lead.push(reader::branch(branch));
-        }
-        // The component's own line is too low for a title: it cuts the lower part of y and g.
-        let title = div()
-            .flex_1()
-            .min_w_0()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(
-                Input::new(&self.title)
-                    .appearance(false)
-                    .px_0()
-                    .line_height(px(28.))
-                    .text_size(theme::TITLE),
-            )
-            .into_any_element();
-        let mut meta = Vec::new();
-        if issue.created_at > 0 {
-            let mut dates = format!("Created {}", widgets::when_long(issue.created_at));
-            if issue.updated_at > issue.created_at {
-                dates = format!("{dates} · Updated {}", widgets::when_long(issue.updated_at));
-            }
-            meta.push(reader::fact("issue-dates", icons::calendar(), dates));
-        }
-        parts::ReaderHeader {
-            id: "issue-header",
-            lead,
-            actions: Vec::new(),
-            title,
-            meta,
-        }
-        .build(p)
-        .into_any_element()
     }
 
     /// The model of this issue, for every kind of work on it.
@@ -112,7 +82,7 @@ impl IssueView {
                 None => Auto::of(&[
                     ("Ask", &routes.discuss),
                     ("Make plan", &routes.plan),
-                    ("Start work", &routes.work),
+                    (work_name(issue), &routes.work),
                 ]),
             }),
             anchor: Anchor::BottomLeft,
@@ -149,7 +119,17 @@ impl IssueView {
         Some(column(row).into_any_element())
     }
 
-    pub(super) fn conversation(&self, issue: &Issue, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    /// What was said, what the model does now, and the message box. The whole page of an issue
+    /// that is worked on; under the header of one that is planned. `foot_room`: what the foot
+    /// (all but what was said) keeps free at its right for the open panel
+    /// ([`super::panel::foot_room`]).
+    pub(super) fn conversation(
+        &self,
+        issue: &Issue,
+        foot_room: Pixels,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let empty = composer::text(&self.message, cx).is_empty();
         let nothing = nothing_runs(&issue.routes);
         let button = |id: &'static str, label: &'static str, mode: &'static str, off: bool| {
@@ -174,24 +154,19 @@ impl IssueView {
             let stop = composer::stop_button("issue-stop", move |cx| data.update(cx, |data, cx| data.stop(&id, cx)));
             vec![stop.into_any_element()]
         } else {
-            let work = if issue.worktree.is_some() {
-                "Continue work"
-            } else {
-                "Start work"
-            };
-            vec![
+            let mut buttons = vec![
                 button("issue-ask", "Ask", "discuss", empty),
                 button("issue-make-plan", "Make plan", "plan", false),
-                button("issue-work", work, "work", false),
-            ]
+            ];
+            // The work of an issue that is planned starts with "Start" in the header.
+            if issue.has_worktree() {
+                buttons.push(button("issue-work", work_name(issue), "work", false));
+            }
+            buttons
         };
-        v_flex()
+        let foot = v_flex()
             .flex_1()
             .min_w_0()
-            .h_full()
-            .bg(p.surface)
-            .child(self.header(issue, p, cx))
-            .child(div().flex_1().min_h_0().child(self.talk.clone()))
             .children(self.status(issue, p, cx))
             .children(nothing.map(|why| {
                 column(
@@ -202,11 +177,25 @@ impl IssueView {
             }))
             .child(composer::composer(
                 &self.message,
-                Some(may_change(issue).into()),
+                Some(may_change(issue, self.for_work && !empty).into()),
                 vec![self.picker(issue, p, cx)],
                 actions,
                 p,
-            ))
+            ));
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(div().flex_1().min_h_0().child(self.talk.clone()))
+            // The open panel may lie over what was said, never over the box and its buttons.
+            .child(
+                h_flex()
+                    .flex_none()
+                    .w_full()
+                    .items_start()
+                    .child(foot)
+                    .when(foot_room > px(0.), |row| row.child(div().flex_none().w(foot_room))),
+            )
             .into_any_element()
     }
 }
@@ -219,14 +208,31 @@ mod tests {
     fn the_composer_says_what_may_change_and_what_is_missing() {
         let mut issue = Issue::default();
         assert_eq!(nothing_runs(&issue.routes), None, "an older daemon says nothing");
-        assert_eq!(may_change(&issue), "Read only until you start the work");
+        assert_eq!(may_change(&issue, false), "Read only until you start the work");
+        // Done or canceled without a folder: nothing is waited for.
+        for status in ["done", "canceled"] {
+            issue.status = status.into();
+            assert_eq!(may_change(&issue, false), "Read only");
+        }
+        issue.status = "todo".into();
         issue.worktree = Some("/src/repo-a-fix".into());
-        assert_eq!(may_change(&issue), "Ask: read only. Work: can edit files in repo-a-fix");
+        assert_eq!(
+            may_change(&issue, false),
+            "Ask: read only. Work: can edit files in repo-a-fix"
+        );
+        // A link of the panel filled the box: Enter is work then, and the line says so.
+        assert_eq!(
+            may_change(&issue, true),
+            "Enter sends this as work: it can edit files in repo-a-fix"
+        );
+        assert_eq!(enter_mode(true, true), "work");
+        assert_eq!(enter_mode(false, true), "discuss", "what the user typed is a question");
+        assert_eq!(enter_mode(true, false), "discuss", "no worktree, nothing to change");
 
         issue.routes.work.error = Some("OpenAI API cannot change files. Choose another model.".into());
         assert_eq!(nothing_runs(&issue.routes), None);
         assert_eq!(
-            may_change(&issue),
+            may_change(&issue, false),
             "Read only. OpenAI API cannot change files. Choose another model."
         );
 
@@ -237,6 +243,9 @@ mod tests {
             nothing_runs(&issue.routes).as_deref(),
             Some("Codex is not signed in. Run codex login in Terminal.")
         );
-        assert_eq!(may_change(&issue), "Ask: read only. Work: can edit files in repo-a-fix");
+        assert_eq!(
+            may_change(&issue, false),
+            "Ask: read only. Work: can edit files in repo-a-fix"
+        );
     }
 }

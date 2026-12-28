@@ -22,10 +22,22 @@ fn an_issue_has_the_shape_of_the_contract() {
     let b = Bench::new();
     let empty = b.get("board?project=p1");
     let codex = b.host.codex();
+    let column =
+        |kind: &str, name: &str, color: &str| json!({ "id": kind, "name": name, "kind": kind, "color": color });
+    let six = json!([
+        column("backlog", "Backlog", "grey"),
+        column("todo", "Todo", "blue"),
+        column("in_progress", "In progress", "navy"),
+        column("hold", "On hold", "amber"),
+        column("done", "Done", "green"),
+        column("canceled", "Canceled", "grey"),
+    ]);
+    assert_eq!(keys(&empty), ["issues", "contexts", "codex", "columns"]);
     assert_eq!(
         empty,
-        json!({ "issues": [], "contexts": [], "codex": { "path": codex } })
+        json!({ "issues": [], "contexts": [], "codex": { "path": codex }, "columns": six })
     );
+    assert_eq!(keys(&six[0]), ["id", "name", "kind", "color"]);
     let issue = b.post(
         "board/issues",
         json!({ "project_id": "p1", "title": " Fix  the cache ", "body": "It's \"lost\"\n" }),
@@ -49,7 +61,10 @@ fn an_issue_has_the_shape_of_the_contract() {
             "updated_at",
             "run",
             "use",
-            "routes"
+            "routes",
+            "column",
+            "service",
+            "tasks"
         ]
     );
     let mut rest = issue.clone();
@@ -65,12 +80,14 @@ fn an_issue_has_the_shape_of_the_contract() {
             "status": "backlog", "position": 1.0, "contexts": [], "branch": "", "worktree": null,
             "session_id": null, "plan": "", "created_at": at, "updated_at": at,
             "run": { "state": "idle", "mode": null, "use": null, "started_at": 0, "error": null, "last": "" },
-            "use": null, "routes": { "discuss": codex, "plan": codex, "work": codex }
+            "use": null, "routes": { "discuss": codex, "plan": codex, "work": codex },
+            "column": "", "service": "", "tasks": []
         })
     );
     assert_eq!(b.get("board?project=p1")["issues"], json!([issue]));
     assert_eq!(b.get("board?project=p2")["issues"], json!([]));
     assert_eq!(b.get("board/")["issues"], json!([issue]));
+    assert_eq!(b.get("board")["columns"], six, "all projects: one column per kind");
 
     *b.host.codex.lock().unwrap() = None;
     assert_eq!(b.get("board")["codex"], json!({ "path": null }));

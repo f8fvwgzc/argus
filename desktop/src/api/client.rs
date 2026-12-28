@@ -169,6 +169,13 @@ impl Client {
         self.request(&self.agent, "GET", &url, None)
     }
 
+    /// Raw body of `GET <prefix>/<path>` with a long timeout: for an answer that waits for a
+    /// program, such as the look for a pull request with the user's `gh`.
+    pub fn get_bytes_slow(&self, path: &str) -> Result<Vec<u8>, ApiError> {
+        let url = self.api_url(path)?;
+        self.request(&self.slow_agent, "GET", &url, None)
+    }
+
     /// `GET` parsed as JSON, keys in the daemon's order.
     pub fn get_value(&self, path: &str) -> Result<Value, ApiError> {
         decode_value(&self.get_bytes(path)?)

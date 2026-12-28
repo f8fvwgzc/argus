@@ -32,7 +32,7 @@ use crate::api::models::Proofs;
 use crate::api::projects::{
     LiveSession, ModelUse, Project, ProjectsResponse, UsageBucket, UsageSeries, usage_series_path,
 };
-use crate::state::{AppState, Connection, Section};
+use crate::state::{AppState, Connection, ConvKind};
 use crate::theme::{self, Palette};
 
 /// How often the numbers are asked for while the page is shown.
@@ -315,6 +315,7 @@ struct SessionRow {
     live: style::Live,
     /// The project and the state.
     line: SharedString,
+    project: Option<SharedString>,
     context_fill: Option<f64>,
 }
 
@@ -329,11 +330,12 @@ fn session_row(session: &LiveSession) -> SessionRow {
         title: session_title(&session.title),
         live,
         line: line.into(),
+        project: session.project_id.clone().map(SharedString::from),
         context_fill: session.context_fill,
     }
 }
 
-/// The Overview section.
+/// The Dashboard's first page (`Section::Overview`).
 pub struct OverviewView {
     state: Entity<AppState>,
     live: Entity<LiveData>,
@@ -416,8 +418,7 @@ impl OverviewView {
     fn follow(&mut self, cx: &mut Context<Self>) {
         let (shown, connection) = {
             let state = self.state.read(cx);
-            let shown = state.main_window_visible && state.place.section == Section::Overview;
-            (shown, state.connection)
+            (state.shows_dashboard(), state.connection)
         };
         // Once the engine answers again, the page begins anew: its next round can be minutes away.
         let is_back = self.engine_was_away && connection == Connection::Up;
@@ -673,7 +674,7 @@ impl OverviewView {
                 )))
                 .build(window, cx)
             })
-            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.select_project(id.clone(), cx)))
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.select_project_sessions(id.clone(), cx)))
         });
         card(
             "Projects",
@@ -708,6 +709,7 @@ impl OverviewView {
     /// Two lines: the title has the width, the project and the state stand under it.
     fn live_row(&self, session: &SessionRow, p: &Palette) -> AnyElement {
         let (state, id, hover) = (self.state.clone(), session.id.clone(), p.hover);
+        let project = session.project.clone();
         let title = session.title.clone();
         h_flex()
             .id(SharedString::from(format!("overview-live-{id}")))
@@ -724,7 +726,8 @@ impl OverviewView {
                 state.update(cx, |s, cx| {
                     s.go(
                         |place| {
-                            place.section = Section::Live;
+                            place.show_conversations(ConvKind::Live);
+                            place.hold(project.as_deref());
                             place.live = Some(id.clone());
                         },
                         cx,
@@ -1191,7 +1194,7 @@ mod tests {
         assert_eq!(widths(980., true), (980., 482.));
         assert_eq!(widths(1600., true), (WIDEST, 692.));
         // The names get what they need and leave most of the row to the bar.
-        for (card, names) in [(482., 179.2), (692., 240.), (668., 240.)] {
+        for (card, names) in [(482., 179.2), (692., 240.), (theme::PAGE_MIN, 240.)] {
             assert!((name_width(card) - names).abs() < 0.01, "{card}: {}", name_width(card));
         }
     }

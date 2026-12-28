@@ -21,7 +21,9 @@
 //! | `chat` | `chat.json`, with the chats that `open` names |
 //! | `chat/threads?project=P&search=S&archived=1&cursor=C` | `chat-threads.json` |
 //! | `chat/<id>[?after=R&epoch=E]` | `chat-<id>.json` (none: nothing was said), with the chat of `chat-threads.json` |
-//! | `live`, `board`, `reviews`, `providers` | `<path>.json` |
+//! | `live`, `reviews`, `providers` | `<path>.json` |
+//! | `board[?project=<id>]` | `board.json` (the issues and contexts of the project), with the columns of `columns-<id>.json` (none: the default six) |
+//! | `board/issues/<id>/after[?remote=1]` | `issue-after-<id>.json` (none: nothing is known); its pull request only once it was asked for with `remote=1` |
 //! | `schema?repo=R` (a POST with the folder in its body) | `schema-<name of R>.json` (none: no database) |
 //! | `profiles?repo=R` | `profiles-<name of R>.json` (none: no profile) |
 //! | `profiles/<id>/calls`, `profiles/<id>/hot` | `profile-calls-<id>.json`, `profile-hot-<id>.json` |
@@ -32,13 +34,29 @@
 //! | `reviewer/targets` | `reviewer-targets.json` |
 //! | `reviews/<id>[?after=S]`, `reviews/<id>/github` | `agent-review-<id>.json`, `agent-review-github.json` |
 //!
-//! Changes are refused ([`read_only`]).
+//! A project of `projects.json` without a file of its own has no sessions, worktrees or branches.
+//!
+//! **Times.** The times of `board.json` (`started_at`, `updated_at`) and of the conversations of
+//! its issues (`at`) were written down at [`BOARD_NOW`] and count from the moment the samples are
+//! first read: a run that goes on has gone on for minutes, not since the day the file was made.
+//! The chats do the same from the `now` of their own files.
+//!
+//! **Changes.** The calls of 0.6.0 that write are answered as the engine answers them, and what
+//! they change is kept in memory ([`Changes`]) until the app quits; no file is written:
+//! `POST board/columns?project=<id>`, `POST board/issues`, `POST board/issues/<id>`,
+//! `POST projects`, `POST projects/<id>` and `DELETE projects/<id>`. Every other change is
+//! refused ([`read_only`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::api::ApiError;
+use crate::api::board::{KINDS, default_columns};
+use crate::state::content_hash;
+use crate::theme::StatusColor;
 
 /// True when the fixture switch is on (debug builds with `ARGUS_DESKTOP_FIXTURES=1`).
 #[cfg(debug_assertions)]
@@ -77,6 +95,40 @@ pub fn get_bytes(path: &str) -> Result<Vec<u8>, ApiError> {
     get_bytes_in(&dir(), path)
 }
 
+/// What a `POST` answers while fixtures are shown: see [`Changes`].
+pub fn post(path: &str, body: &Value) -> Result<Value, ApiError> {
+    change_in(&dir(), &mut changes(), "POST", path, body)
+}
+
+/// What a `DELETE` answers while fixtures are shown.
+pub fn delete(path: &str) -> Result<Value, ApiError> {
+    change_in(&dir(), &mut changes(), "DELETE", path, &Value::Null)
+}
+
+/// What was changed while the samples are shown, on top of the files. The app holds one of these
+/// until it quits; a test has its own.
+#[derive(Debug, Default)]
+pub struct Changes {
+    /// Issues as they were created or changed, by id.
+    issues: BTreeMap<String, Value>,
+    /// The columns of a project's board as they were saved, by project id.
+    columns: BTreeMap<String, Value>,
+    /// Projects as they were made or changed, by id; `Null`: removed.
+    projects: BTreeMap<String, Value>,
+    /// Issues whose pull request was looked for (`after?remote=1`).
+    asked: BTreeSet<String>,
+}
+
+fn changes() -> MutexGuard<'static, Changes> {
+    static CHANGES: Mutex<Changes> = Mutex::new(Changes {
+        issues: BTreeMap::new(),
+        columns: BTreeMap::new(),
+        projects: BTreeMap::new(),
+        asked: BTreeSet::new(),
+    });
+    CHANGES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn not_found(what: &str) -> ApiError {
     ApiError::Status {
         status: 404,
@@ -96,6 +148,459 @@ fn bad_request(message: &str) -> ApiError {
     }
 }
 
+/// The moment the sample board was written down: its newest run began two minutes before. The
+/// times of the board and of the conversations of its issues count from it, so that a run that
+/// goes on has gone on for minutes, whatever the day.
+const BOARD_NOW: i64 = 1_797_479_700;
+
+/// The moment this program first read the samples: what their own "now" stands for.
+fn first_read() -> i64 {
+    static NOW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *NOW.get_or_init(crate::ui::widgets::unix_now)
+}
+
+/// The board of the files with what was changed since.
+fn board(dir: &Path, changes: &Changes) -> Result<Value, ApiError> {
+    let mut board = read(dir, "board.json")?;
+    // Before what was changed is put in: that has the times of the real clock.
+    move_times(&mut board, first_read() - BOARD_NOW);
+    if let Some(issues) = board["issues"].as_array_mut() {
+        for issue in issues.iter_mut() {
+            if let Some(changed) = changes.issues.get(text(issue, "id")) {
+                *issue = changed.clone();
+            }
+        }
+        let new = changes
+            .issues
+            .iter()
+            .filter(|(id, _)| !issues.iter().any(|i| i["id"] == id.as_str()));
+        let new: Vec<Value> = new.map(|(_, issue)| issue.clone()).collect();
+        issues.extend(new);
+    }
+    Ok(board)
+}
+
+/// The columns of a project's board: as they were saved, else of `columns-<id>.json`, else the
+/// default six.
+fn columns_of(dir: &Path, changes: &Changes, project: &str) -> Value {
+    if let Some(saved) = changes.columns.get(project) {
+        return saved.clone();
+    }
+    let own = read(dir, &format!("columns-{}.json", slug(project))).ok();
+    own.map(|mut file| file["columns"].take())
+        .filter(Value::is_array)
+        .unwrap_or_else(|| json!(default_columns()))
+}
+
+/// The list of projects of the files with what was made, changed and removed since.
+fn projects(dir: &Path, changes: &Changes) -> Result<Value, ApiError> {
+    let mut list = read(dir, "projects.json")?;
+    if let Some(projects) = list["projects"].as_array_mut() {
+        for project in projects.iter_mut() {
+            if let Some(changed) = changes.projects.get(text(project, "id")) {
+                *project = changed.clone();
+            }
+        }
+        projects.retain(|project| !project.is_null());
+        let new = changes
+            .projects
+            .iter()
+            .filter(|(id, _)| !projects.iter().any(|p| p["id"] == id.as_str()));
+        let new: Vec<Value> = new.map(|(_, p)| p.clone()).filter(|p| !p.is_null()).collect();
+        projects.extend(new);
+    }
+    Ok(list)
+}
+
+/// A listed project.
+fn project(dir: &Path, changes: &Changes, id: &str) -> Result<Value, ApiError> {
+    let list = projects(dir, changes)?;
+    let found = list["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["id"] == id);
+    found
+        .cloned()
+        .ok_or_else(|| bad_request(&format!("no such project: {id}")))
+}
+
+/// A text field of a JSON object; empty when it is missing or no text.
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or_default()
+}
+
+/// An id as the engine makes them: 16 hex digits.
+fn new_id(of: &[&str]) -> String {
+    format!("{:016x}", content_hash(of.join("\n").as_bytes()))
+}
+
+/// The place behind the last issue of a kind in a project.
+fn end_of(board: &Value, project: &str, kind: &str, but: &str) -> f64 {
+    let issues = board["issues"].as_array().into_iter().flatten();
+    let there = issues.filter(|i| i["project_id"] == project && i["status"] == kind && i["id"] != but);
+    there.filter_map(|i| i["position"].as_f64()).fold(0., f64::max) + 1.
+}
+
+/// `POST board/columns?project=<id>`, with the engine's checks and words.
+fn save_columns(dir: &Path, changes: &mut Changes, project_id: &str, body: &Value) -> Result<Value, ApiError> {
+    if project_id.is_empty() {
+        return Err(bad_request(
+            "`project` is required: columns belong to the board of one project",
+        ));
+    }
+    project(dir, changes, project_id)?;
+    let form = || bad_request("`columns` must be a list of columns, each with a name, a kind and a color");
+    let given = body["columns"].as_array().ok_or_else(form)?;
+    if given.is_empty() || given.len() > 12 {
+        let count = given.len();
+        return Err(bad_request(&format!(
+            "`columns` has {count} columns, a board has between 1 and 12"
+        )));
+    }
+    let before = columns_of(dir, changes, project_id);
+    let known = |id: &str| before.as_array().into_iter().flatten().any(|c| c["id"] == id);
+    let mut columns: Vec<Value> = Vec::new();
+    for (at, column) in given.iter().enumerate() {
+        let refuse = |why: String| Err(bad_request(&format!("column {}: {why}", at + 1)));
+        if !column.is_object() {
+            return Err(form());
+        }
+        let name = text(column, "name").split_whitespace().collect::<Vec<_>>().join(" ");
+        let (kind, id) = (text(column, "kind"), text(column, "id"));
+        let color = Some(text(column, "color")).filter(|c| !c.is_empty()).unwrap_or("grey");
+        let same = |other: &&Value| text(other, "name").to_lowercase() == name.to_lowercase();
+        match name.chars().count() {
+            0 => return refuse("`name` is empty, give the column a name".into()),
+            n if n > 40 => return refuse(format!("`name` has {n} characters, at most 40 are allowed")),
+            _ if columns.iter().any(|other| same(&other)) => {
+                let taken = "is taken by another column (capital letters make no difference)";
+                return refuse(format!("the name \"{name}\" {taken}"));
+            }
+            _ => {}
+        }
+        if !KINDS.contains(&kind) {
+            return refuse("`kind` must be backlog, todo, in_progress, hold, done or canceled".into());
+        }
+        if StatusColor::from_name(color).is_none() {
+            return refuse("`color` must be grey, navy, blue, teal, green, amber, red or violet".into());
+        }
+        if !id.is_empty() && !known(id) {
+            return refuse("`id` is not a column of this board, leave it empty for a new column".into());
+        }
+        if !id.is_empty() && columns.iter().any(|other| other["id"] == id) {
+            return refuse("`id` is the one of another column in the list".into());
+        }
+        let id = match id {
+            "" => new_id(&["column", project_id, &name, &changes.columns.len().to_string()]),
+            id => id.to_string(),
+        };
+        columns.push(json!({ "id": id, "name": name, "kind": kind, "color": color }));
+    }
+    // An issue of a column that is gone stands in the first column of its kind from then on; one
+    // whose column is of another kind now has that kind as its status.
+    let shown = board(dir, changes)?;
+    for issue in shown["issues"].as_array().into_iter().flatten() {
+        let own = text(issue, "column");
+        if issue["project_id"] != project_id || own.is_empty() {
+            continue;
+        }
+        let mut issue = issue.clone();
+        match columns.iter().find(|c| c["id"] == own) {
+            Some(column) if column["kind"] == issue["status"] => continue,
+            Some(column) => issue["status"] = column["kind"].clone(),
+            None => issue["column"] = Value::from(""),
+        }
+        issue["updated_at"] = Value::from(crate::ui::widgets::unix_now());
+        changes.issues.insert(text(&issue, "id").to_string(), issue);
+    }
+    let columns = Value::from(columns);
+    changes.columns.insert(project_id.to_string(), columns.clone());
+    Ok(json!({ "columns": columns }))
+}
+
+/// The fields of a request that an issue takes as they are.
+const ISSUE_FIELDS: [&str; 9] = [
+    "title", "body", "position", "contexts", "branch", "worktree", "plan", "use", "service",
+];
+
+/// Puts the fields of `body` into `issue` as the engine does: a column brings its kind as the
+/// status, a status alone takes the issue out of its column, and a move without a place puts it
+/// behind the others of its kind.
+fn set_issue(dir: &Path, changes: &Changes, issue: &mut Value, body: &Value) -> Result<(), ApiError> {
+    let project_id = text(issue, "project_id").to_string();
+    for key in ISSUE_FIELDS {
+        if let Some(value) = body.get(key) {
+            issue[key] = value.clone();
+        }
+    }
+    if text(issue, "title").trim().is_empty() {
+        return Err(bad_request("`title` is empty, give it a name"));
+    }
+    if let Some(tasks) = body.get("tasks") {
+        let wrong = || bad_request("`tasks` must be a list of tasks, each with a title");
+        let mut list = Vec::new();
+        for (at, task) in tasks.as_array().ok_or_else(wrong)?.iter().enumerate() {
+            let title = task["title"].as_str().ok_or_else(wrong)?.trim();
+            if title.is_empty() {
+                let n = at + 1;
+                return Err(bad_request(&format!("task {n}: `title` is empty, say what is to do")));
+            }
+            let files = task.get("files").filter(|files| files.is_array()).cloned();
+            let (files, done) = (
+                files.unwrap_or_else(|| json!([])),
+                task["done"].as_bool().unwrap_or(false),
+            );
+            list.push(json!({ "title": title, "files": files, "done": done }));
+        }
+        issue["tasks"] = Value::from(list);
+    }
+    let (before, was_in) = (text(issue, "status").to_string(), text(issue, "column").to_string());
+    match (body["column"].as_str().filter(|id| !id.is_empty()), body.get("status")) {
+        (Some(id), _) => {
+            let columns = columns_of(dir, changes, &project_id);
+            let column = columns.as_array().into_iter().flatten().find(|c| c["id"] == id);
+            let column = column.ok_or_else(|| bad_request(&format!("no such column: {id}")))?;
+            (issue["column"], issue["status"]) = (Value::from(id), column["kind"].clone());
+        }
+        (None, Some(status)) => {
+            let kind = status.as_str().filter(|kind| KINDS.contains(kind));
+            let kind =
+                kind.ok_or_else(|| bad_request("`status` must be backlog, todo, in_progress, hold, done or canceled"))?;
+            (issue["column"], issue["status"]) = (Value::from(""), Value::from(kind));
+        }
+        (None, None) if body.get("column").is_some() => issue["column"] = Value::from(""),
+        (None, None) => {}
+    }
+    let moved = before != text(issue, "status") || was_in != text(issue, "column");
+    if moved && body.get("position").is_none() {
+        let shown = board(dir, changes)?;
+        issue["position"] = Value::from(end_of(&shown, &project_id, text(issue, "status"), text(issue, "id")));
+    }
+    issue["updated_at"] = Value::from(crate::ui::widgets::unix_now());
+    Ok(())
+}
+
+/// `POST board/issues`: a new issue with every key the engine gives one.
+fn create_issue(dir: &Path, changes: &mut Changes, body: &Value) -> Result<Value, ApiError> {
+    let project_id = text(body, "project_id");
+    project(dir, changes, project_id)?;
+    if body["title"].as_str().is_none() {
+        return Err(bad_request("`title` is required, give it a name"));
+    }
+    let shown = board(dir, changes)?;
+    let of_project = || {
+        shown["issues"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| i["project_id"] == project_id)
+    };
+    let number = of_project().filter_map(|i| i["number"].as_i64()).max().unwrap_or(0) + 1;
+    // The models that would do its work: those of its neighbours.
+    let routes = of_project()
+        .next()
+        .map(|i| i["routes"].clone())
+        .unwrap_or_else(|| json!({}));
+    let now = crate::ui::widgets::unix_now();
+    let mut issue = json!({
+        "id": new_id(&["issue", project_id, &number.to_string()]), "project_id": project_id, "number": number,
+        "title": "", "body": "", "status": "", "position": 0.0, "contexts": [], "branch": null, "worktree": null,
+        "session_id": null, "plan": "", "created_at": now, "updated_at": now,
+        "run": { "state": "idle", "mode": null, "use": null, "started_at": 0, "error": null, "last": "" },
+        "use": null, "routes": routes, "column": "", "service": "", "tasks": [],
+    });
+    let mut body = body.clone();
+    if body.get("status").is_none() && body["column"].as_str().is_none_or(str::is_empty) {
+        body["status"] = Value::from(KINDS[0]);
+    }
+    set_issue(dir, changes, &mut issue, &body)?;
+    changes.issues.insert(text(&issue, "id").to_string(), issue.clone());
+    Ok(issue)
+}
+
+/// `POST board/issues/<id>`.
+fn update_issue(dir: &Path, changes: &mut Changes, id: &str, body: &Value) -> Result<Value, ApiError> {
+    let shown = board(dir, changes)?;
+    let issue = shown["issues"].as_array().into_iter().flatten().find(|i| i["id"] == id);
+    let mut issue = issue.cloned().ok_or_else(|| bad_request("no such issue"))?;
+    set_issue(dir, changes, &mut issue, body)?;
+    changes.issues.insert(id.to_string(), issue.clone());
+    Ok(issue)
+}
+
+/// The name a project has when the user gave it none: the name of its file, else its folder's.
+fn found_name(dir: &Path, project: &Value) -> String {
+    let files = read(dir, "projects.json").unwrap_or_default();
+    let file = files["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["id"] == project["id"]);
+    let named = file.map(|p| text(p, "name")).filter(|name| !name.is_empty());
+    named.unwrap_or_else(|| base_name(text(project, "root"))).to_string()
+}
+
+/// A name of a request as the engine keeps it: one line of at most `max` characters; `None`:
+/// the key is not there.
+fn name_in(body: &Value, max: usize) -> Result<Option<String>, ApiError> {
+    let name = match body.get("name") {
+        None => return Ok(None),
+        Some(Value::Null) => String::new(),
+        Some(Value::String(name)) => name.split_whitespace().collect::<Vec<_>>().join(" "),
+        Some(_) => return Err(bad_request("`name` must be a text")),
+    };
+    match name.chars().count() {
+        n if n > max => Err(bad_request(&format!(
+            "`name` has {n} characters, at most {max} are allowed"
+        ))),
+        _ => Ok(Some(name)),
+    }
+}
+
+/// `POST projects`: the project of a folder. Whether the folder is there is not looked at: the
+/// folders of the samples are invented.
+fn make_project(dir: &Path, changes: &mut Changes, body: &Value) -> Result<Value, ApiError> {
+    let root = match body.get("root") {
+        Some(Value::String(root)) if !root.trim().is_empty() => root.trim().trim_end_matches('/'),
+        None | Some(Value::Null | Value::String(_)) => {
+            return Err(bad_request(
+                "`root` is required: the folder of the project, as an absolute path",
+            ));
+        }
+        Some(_) => return Err(bad_request("`root` must be a text")),
+    };
+    let name = name_in(body, 80)?.filter(|name| !name.is_empty());
+    if !root.starts_with('/') {
+        return Err(bad_request(&format!("`root` must be an absolute path, got {root}")));
+    }
+    // The project that has this folder already, also one that was removed: its issues are back.
+    let files = read(dir, "projects.json").unwrap_or_default();
+    let files = files["projects"].as_array().into_iter().flatten();
+    let listed = projects(dir, changes)?;
+    let listed = listed["projects"].as_array().into_iter().flatten();
+    let mut project = match listed.chain(files).find(|p| p["root"] == root) {
+        Some(known) => known.clone(),
+        None => json!({
+            "id": new_id(&["project", root]), "name": base_name(root), "root": root, "key_kind": "folder",
+            "missing": false, "remote_url": null, "default_branch": null, "current_branch": null, "sessions": 0,
+            "running": 0, "waiting": 0, "worktrees": 0, "dirty_worktrees": 0, "last_activity": 0, "state": "idle",
+            "graph": null, "services": [], "made": true,
+        }),
+    };
+    project["made"] = Value::from(true);
+    if let Some(name) = name {
+        project["name"] = Value::from(name);
+    }
+    changes
+        .projects
+        .insert(text(&project, "id").to_string(), project.clone());
+    Ok(json!({ "project": project }))
+}
+
+/// `POST projects/<id>`: a name, or the services.
+fn set_project(dir: &Path, changes: &mut Changes, id: &str, body: &Value) -> Result<Value, ApiError> {
+    if !body.is_object() {
+        return Err(bad_request("the request needs a JSON object with `name` or `services`"));
+    }
+    if body.get("name").is_none() && body.get("services").is_none() {
+        return Err(bad_request(
+            "give `name` or `services`: nothing else of a project can be set",
+        ));
+    }
+    let mut project = project(dir, changes, id)?;
+    if let Some(name) = name_in(body, 80)? {
+        project["name"] = Value::from(match name.is_empty() {
+            true => found_name(dir, &project),
+            false => name,
+        });
+    }
+    match body.get("services") {
+        None => {}
+        // Found again: those of the file.
+        Some(Value::Null) => {
+            let files = read(dir, "projects.json").unwrap_or_default();
+            let file = files["projects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|p| p["id"] == id);
+            project["services"] = file
+                .map(|p| p["services"].clone())
+                .filter(Value::is_array)
+                .unwrap_or_else(|| json!([]));
+        }
+        Some(list) => {
+            let form = "`services` must be a list of services, each with a `path`, or null to find them again";
+            let mut services: Vec<Value> = Vec::new();
+            for (at, service) in list.as_array().ok_or_else(|| bad_request(form))?.iter().enumerate() {
+                let refuse = |why: String| Err(bad_request(&format!("service {}: {why}", at + 1)));
+                let path = text(service, "path").trim_start_matches("./").trim_end_matches('/');
+                let inside = !path.is_empty()
+                    && !path.starts_with('/')
+                    && path.split('/').all(|part| !matches!(part, "" | "." | ".."));
+                if !service.is_object() {
+                    return Err(bad_request(form));
+                }
+                if !inside {
+                    return refuse("`path` must be a folder inside the project, relative to its root".into());
+                }
+                if services.iter().any(|other| other["path"] == path) {
+                    return refuse(format!("the folder {path} is listed twice"));
+                }
+                let name = Some(text(service, "name").trim()).filter(|name| !name.is_empty());
+                services.push(json!({ "name": name.unwrap_or_else(|| base_name(path)), "path": path }));
+            }
+            project["services"] = Value::from(services);
+        }
+    }
+    changes.projects.insert(id.to_string(), project.clone());
+    Ok(json!({ "project": project }))
+}
+
+/// `DELETE projects/<id>`: forgets what is stored of a project. One the user made leaves the
+/// list; another one has its found name and services again.
+fn remove_project(dir: &Path, changes: &mut Changes, id: &str) -> Result<Value, ApiError> {
+    let project = project(dir, changes, id)?;
+    let files = read(dir, "projects.json").unwrap_or_default();
+    let file = files["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["id"] == id);
+    let stays = file.filter(|p| p["made"] != true);
+    if stays.is_some() && project["made"] != true && !changes.projects.contains_key(id) {
+        return Err(bad_request(
+            "nothing is stored of this project: it is listed because Codex worked in its folder or Argus has a graph \
+             of it",
+        ));
+    }
+    match stays {
+        Some(_) => changes.projects.remove(id),
+        None => changes.projects.insert(id.to_string(), Value::Null),
+    };
+    Ok(json!({ "removed": true, "listed": stays.is_some() }))
+}
+
+/// What a change answers, and keeps of it in `changes`.
+pub fn change_in(dir: &Path, changes: &mut Changes, method: &str, path: &str, body: &Value) -> Result<Value, ApiError> {
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let segments: Vec<String> = route.split('/').map(percent_decode).collect();
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match (method, segments.as_slice()) {
+        ("POST", ["board", "columns"]) => {
+            let project = query_param(query, "project").unwrap_or_default();
+            save_columns(dir, changes, &project, body)
+        }
+        ("POST", ["board", "issues"]) => create_issue(dir, changes, body),
+        ("POST", ["board", "issues", id]) => update_issue(dir, changes, id, body),
+        ("POST", ["projects"]) => make_project(dir, changes, body),
+        ("POST", ["projects", id]) => set_project(dir, changes, id, body),
+        ("DELETE", ["projects", id]) => remove_project(dir, changes, id),
+        _ => Err(read_only()),
+    }
+}
+
 fn read(dir: &Path, name: &str) -> Result<Value, ApiError> {
     let bytes = std::fs::read(dir.join(name))
         .or_else(|_| std::fs::read(default_dir().join(name)))
@@ -106,7 +611,6 @@ fn read(dir: &Path, name: &str) -> Result<Value, ApiError> {
 /// A file of the chats. `refused` in it stands for an answer that is an error. The times count from
 /// `now` in the file, so that a chat at work has just begun; a picture lies next to the file.
 fn read_chats(dir: &Path, name: &str) -> Result<Value, ApiError> {
-    static NOW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     let mut answer = read(dir, name)?;
     if let Some(refused) = answer.get("refused") {
         return Err(ApiError::Status {
@@ -114,7 +618,7 @@ fn read_chats(dir: &Path, name: &str) -> Result<Value, ApiError> {
             message: refused["error"].as_str().unwrap_or_default().to_string(),
         });
     }
-    let now = *NOW.get_or_init(crate::ui::widgets::unix_now);
+    let now = first_read();
     let later = now - answer["now"].as_i64().unwrap_or(now);
     move_times(&mut answer, later);
     Ok(answer)
@@ -230,15 +734,25 @@ fn query_param(query: &str, key: &str) -> Option<String> {
         .map(|(_, v)| percent_decode(v))
 }
 
-/// [`get_bytes`] against an explicit folder (tests).
+/// [`get_bytes`] against an explicit folder (tests), with what the app changed since it started.
 pub fn get_bytes_in(dir: &Path, path: &str) -> Result<Vec<u8>, ApiError> {
+    answer_in(dir, &mut changes(), path)
+}
+
+/// The answer of a path from the files of `dir` and what `changes` holds on top of them.
+pub fn answer_in(dir: &Path, changes: &mut Changes, path: &str) -> Result<Vec<u8>, ApiError> {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
     let segments: Vec<String> = route.split('/').map(percent_decode).collect();
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     match segments.as_slice() {
-        ["projects"] => encode(&read(dir, "projects.json")?),
+        ["projects"] => encode(&projects(dir, changes)?),
         ["projects", id] => {
-            let mut detail = read(dir, &format!("project-{id}.json"))?;
+            let Ok(project) = project(dir, changes, id) else {
+                return Err(not_found(&format!("project-{id}.json")));
+            };
+            let nothing = || json!({ "sessions": [], "worktrees": [], "branches": [] });
+            let mut detail = read(dir, &format!("project-{id}.json")).unwrap_or_else(|_| nothing());
+            detail["project"] = project;
             if query_param(query, "background").as_deref() != Some("1")
                 && let Some(sessions) = detail.get_mut("sessions").and_then(Value::as_array_mut)
             {
@@ -247,13 +761,13 @@ pub fn get_bytes_in(dir: &Path, path: &str) -> Result<Vec<u8>, ApiError> {
             encode(&detail)
         }
         ["sessions"] => {
-            let projects = read(dir, "projects.json")?;
+            let projects = projects(dir, changes)?;
             let mut all: Vec<Value> = Vec::new();
             for project in projects["projects"].as_array().into_iter().flatten() {
-                let detail = read(
-                    dir,
-                    &format!("project-{}.json", project["id"].as_str().unwrap_or_default()),
-                )?;
+                // A project the user made has no file: no sessions.
+                let Ok(detail) = read(dir, &format!("project-{}.json", text(project, "id"))) else {
+                    continue;
+                };
                 for session in detail["sessions"].as_array().into_iter().flatten() {
                     if session["background"] != true {
                         let mut session = session.clone();
@@ -342,7 +856,49 @@ pub fn get_bytes_in(dir: &Path, path: &str) -> Result<Vec<u8>, ApiError> {
             }
             encode(&detail)
         }
-        [name @ ("live" | "board" | "reviews" | "providers")] => encode(&read(dir, &format!("{name}.json"))?),
+        [name @ ("live" | "reviews" | "providers")] => encode(&read(dir, &format!("{name}.json"))?),
+        ["board"] => {
+            let mut board = board(dir, changes)?;
+            let project = query_param(query, "project").filter(|id| !id.is_empty());
+            if let Some(project) = &project {
+                for list in ["issues", "contexts"] {
+                    if let Some(list) = board[list].as_array_mut() {
+                        list.retain(|row| row["project_id"] == project.as_str());
+                    }
+                }
+            }
+            board["columns"] = match &project {
+                Some(project) => columns_of(dir, changes, project),
+                None => json!(default_columns()),
+            };
+            encode(&board)
+        }
+        ["board", "issues", id, "after"] => {
+            let board = board(dir, changes)?;
+            let issue = board["issues"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|i| i["id"] == *id);
+            let issue = issue.ok_or_else(|| ApiError::Status {
+                status: 404,
+                message: "no such issue".into(),
+            })?;
+            if query_param(query, "remote").as_deref() == Some("1") {
+                changes.asked.insert(id.to_string());
+            }
+            let base = if issue["worktree"].is_string() { "main" } else { "" };
+            let nothing = || {
+                json!({ "changes": null, "base": base, "conflicts": null, "pull_request": null, "review": null,
+                        "profile": null })
+            };
+            let mut after = read(dir, &format!("issue-after-{}.json", slug(id))).unwrap_or_else(|_| nothing());
+            // GitHub is asked only with `remote=1`; after that the engine remembers what it found.
+            if !changes.asked.contains(*id) {
+                after["pull_request"] = Value::Null;
+            }
+            encode(&after)
+        }
         ["reviewer"] => {
             let project = query_param(query, "project").unwrap_or_default();
             let own = format!("reviewer-{}.json", slug(&project));
@@ -362,7 +918,7 @@ pub fn get_bytes_in(dir: &Path, path: &str) -> Result<Vec<u8>, ApiError> {
         ["reviewer", "targets"] => encode(&read(dir, "reviewer-targets.json")?),
         ["providers", id, "models"] => encode(&read(dir, &format!("provider-models-{}.json", slug(id)))?),
         ["board", "issues", id, "items"] => {
-            let board = read(dir, "board.json")?;
+            let board = board(dir, changes)?;
             let issue = board["issues"]
                 .as_array()
                 .into_iter()
@@ -371,6 +927,8 @@ pub fn get_bytes_in(dir: &Path, path: &str) -> Result<Vec<u8>, ApiError> {
             let issue = issue.ok_or_else(|| bad_request("no such issue"))?;
             let mut detail = read(dir, &format!("issue-items-{}.json", slug(id)))
                 .unwrap_or_else(|_| serde_json::json!({ "items": [] }));
+            // What was said has the times of the board.
+            move_times(&mut detail, first_read() - BOARD_NOW);
             detail["issue"] = issue.clone();
             only_after(&mut detail, "items", query);
             encode(&detail)
@@ -413,9 +971,9 @@ mod tests {
     use super::*;
     use crate::api::models::from_value;
     use crate::api::projects::{
-        CommitsResponse, FileDiff, LiveResponse, ProjectDetail, ProjectsResponse, Review, SessionTrace,
-        SessionsResponse, UsageSeries, commits_path, diff_path, live_path, project_path, review_path, sessions_path,
-        trace_path, usage_series_path,
+        CodexSession as CodexSessionRow, CommitsResponse, FileDiff, LiveResponse, ProjectDetail, ProjectsResponse,
+        Review, SessionTrace, SessionsResponse, UsageSeries, commits_path, diff_path, live_path, project_path,
+        review_path, sessions_path, trace_path, usage_series_path,
     };
     use crate::api::{board, chat, encode_component, profiles, providers, reviewer, schema};
     use crate::ui::projects::{flame, lanes, tables_text};
@@ -427,6 +985,597 @@ mod tests {
     fn get<T: serde::de::DeserializeOwned + Default>(path: &str) -> T {
         let bytes = get_bytes_in(&fixture_dir(), path).unwrap_or_else(|e| panic!("{path}: {e}"));
         from_value(&serde_json::from_slice::<Value>(&bytes).unwrap())
+    }
+
+    /// The answer of a path with the changes of one test.
+    fn get_with<T: serde::de::DeserializeOwned + Default>(changes: &mut Changes, path: &str) -> T {
+        let bytes = answer_in(&fixture_dir(), changes, path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        from_value(&serde_json::from_slice::<Value>(&bytes).unwrap())
+    }
+
+    #[test]
+    fn a_run_of_the_sample_board_has_gone_on_for_minutes_whatever_the_day() {
+        let board: board::BoardResponse = get(board::board_path());
+        let now = crate::ui::widgets::unix_now();
+        let running: Vec<&board::Issue> = board.issues.iter().filter(|i| i.is_running()).collect();
+        assert!(running.len() >= 2, "the samples show runs that go on");
+        for issue in running {
+            let since = now - issue.run.started_at;
+            assert!((60..3600).contains(&since), "#{}: {since} s", issue.number);
+            // What is said in it has the same clock: a step that runs began in this run.
+            let detail: board::IssueDetail = get(&board::items_path(&issue.id, None));
+            for item in detail.items.iter().filter(|item| item.running) {
+                let began = item.at / 1000;
+                assert!(
+                    began >= issue.run.started_at && began <= now,
+                    "#{}: {began}",
+                    issue.number
+                );
+            }
+        }
+        // Nothing of the board is in the future, and what was finished long ago stays long ago.
+        assert!(
+            board
+                .issues
+                .iter()
+                .all(|i| i.updated_at <= now && i.created_at <= i.updated_at)
+        );
+        assert_eq!(first_read() - BOARD_NOW, first_read() - 1_797_479_700);
+    }
+
+    /// A change as the engine answers it, parsed; an error with its words.
+    fn change<T: serde::de::DeserializeOwned + Default>(
+        changes: &mut Changes,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Result<T, String> {
+        let answer = change_in(&fixture_dir(), changes, method, path, &body);
+        answer.map(|answer| from_value(&answer)).map_err(|e| e.to_string())
+    }
+
+    /// The monorepo with a board of its own columns, and the project the user made.
+    const SHOP: &str = "0718293a4b5c6d7e";
+    const MADE: &str = "18293a4b5c6d7e8f";
+
+    #[test]
+    fn the_samples_of_the_columns_the_services_and_the_tasks_fit_together() {
+        use crate::theme::StatusColor;
+        use crate::ui::board::data::{cards, shown_in};
+        let projects: ProjectsResponse = get("projects");
+        let project = |id: &str| projects.projects.iter().find(|p| p.id == id).unwrap();
+        let (shop, made) = (project(SHOP), project(MADE));
+        assert_eq!(shop.services.len(), 4);
+        assert!(!shop.made && shop.key_kind == "git");
+        assert!(made.made && made.key_kind == "folder" && !made.has_services());
+        assert!(projects.projects.iter().filter(|p| p.made).count() == 1);
+        assert!(projects.projects.iter().filter(|p| p.has_services()).count() == 1);
+        // A project the user made has no file of its own: nothing of Codex is in it.
+        let detail: ProjectDetail = get(&project_path(MADE, false));
+        assert_eq!(detail.project, *made);
+        assert!(detail.sessions.is_empty() && detail.worktrees.is_empty());
+
+        // The service of a session, in the three places that list sessions.
+        let of_shop = |service: &str| service.is_empty() || shop.service(service).is_some();
+        let detail: ProjectDetail = get(&project_path(SHOP, false));
+        assert!(detail.sessions.iter().all(|s| of_shop(&s.service)));
+        assert!(detail.sessions.iter().any(|s| s.service.is_empty()));
+        assert_eq!(detail.sessions.iter().filter(|s| !s.service.is_empty()).count(), 3);
+        let all: SessionsResponse = get(sessions_path());
+        let in_api = |s: &&CodexSessionRow| s.project_id == SHOP && s.service == "apps/api";
+        assert_eq!(all.sessions.iter().filter(in_api).count(), 1);
+        let live: LiveResponse = get(live_path());
+        let working = live.sessions.iter().find(|s| s.project_id.as_deref() == Some(SHOP));
+        assert_eq!(working.map(|s| s.service.as_str()), Some("apps/api"));
+
+        // Its board: five columns of its own, two of one kind, and issues that say where they stand.
+        let own: board::BoardResponse = get(&board::board_of_path(SHOP));
+        let names: Vec<&str> = own.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Ideas", "Ready", "Building", "In review", "Shipped"]);
+        assert_eq!(own.columns.iter().filter(|c| c.kind == "in_progress").count(), 2);
+        let mut colours: Vec<&str> = own.columns.iter().map(|c| c.color.as_str()).collect();
+        assert!(colours.iter().all(|name| StatusColor::from_name(name).is_some()));
+        colours.sort_unstable();
+        colours.dedup();
+        assert!(colours.len() >= 4, "{colours:?}");
+        assert!(!own.issues.is_empty() && own.issues.iter().all(|i| i.project_id == SHOP));
+        assert!(own.contexts.iter().all(|c| c.project_id == SHOP));
+        for issue in &own.issues {
+            let column = own.columns.iter().find(|c| c.id == issue.column);
+            assert!(
+                issue.column.is_empty() || column.is_some_and(|c| c.kind == issue.status),
+                "{}",
+                issue.id
+            );
+            assert!(of_shop(&issue.service), "{}", issue.id);
+            assert!(board::KINDS.contains(&issue.status.as_str()));
+        }
+        let shown: Vec<usize> = (0..5)
+            .map(|at| cards(&own.issues, &own.columns, at, Some(SHOP)).len())
+            .collect();
+        assert_eq!(shown, [2, 2, 2, 1, 1]);
+        let issue = |id: &str| own.issues.iter().find(|i| i.id == id).unwrap();
+        // One at work with three of seven steps done.
+        let working = issue("iss07shop");
+        assert!(working.is_running() && working.has_worktree());
+        assert_eq!(working.tasks_done(), (3, 7));
+        assert_eq!(own.columns[shown_in(&own.columns, working)].name, "Building");
+        // One without a plan, one with a plan and no steps, one done.
+        assert!(issue("iss03shop").plan.is_empty() && issue("iss03shop").tasks.is_empty());
+        assert!(!issue("iss04shop").plan.is_empty() && issue("iss04shop").tasks.is_empty());
+        assert_eq!(
+            (issue("iss02shop").status.as_str(), issue("iss02shop").tasks_done()),
+            ("done", (2, 2))
+        );
+        // One with no column of its own: the first column of its kind.
+        assert!(issue("iss01shop").column.is_empty() && issue("iss01shop").service.is_empty());
+        assert_eq!(own.columns[shown_in(&own.columns, issue("iss01shop"))].name, "Ready");
+
+        // Every other board has the six kinds, and so have all projects together.
+        let other: board::BoardResponse = get(&board::board_of_path("a1b2c3d4e5f60718"));
+        assert_eq!(other.columns, board::default_columns());
+        assert!(!other.issues.is_empty() && other.issues.iter().all(|i| i.project_id != SHOP));
+        let all: board::BoardResponse = get(board::board_path());
+        assert_eq!(all.columns, board::default_columns());
+        assert_eq!(all.issues.len(), own.issues.len() + other.issues.len() + 1);
+    }
+
+    #[test]
+    fn the_samples_of_what_is_known_after_a_run() {
+        let mut changes = Changes::default();
+        let reviewed = "iss06shop";
+        // GitHub is asked only when the call says so; after that the answer is remembered.
+        let local: board::After = get_with(&mut changes, &board::after_path(reviewed, false));
+        assert_eq!(local.pull_request, None);
+        let asked: board::After = get_with(&mut changes, &board::after_path(reviewed, true));
+        let pull = asked.pull_request.clone().expect("a pull request");
+        assert!(pull.is_open() && pull.is_blocked());
+        let again: board::After = get_with(&mut changes, &board::after_path(reviewed, false));
+        assert_eq!(again, asked);
+        // Two files in conflict, a review with findings, a recording: each one is there to open.
+        assert_eq!(asked.conflicts.as_ref().map(|c| c.files.len()), Some(2));
+        assert!(asked.has_changes() && asked.has_conflicts() && asked.has_findings());
+        assert_eq!(asked.base, "main");
+        let reviews: reviewer::ReviewsResponse = get(reviewer::reviews_path());
+        let review = asked.review.as_ref().unwrap();
+        let found = reviews.reviews.iter().find(|r| r.id == review.id).expect("the review");
+        assert_eq!(found.findings.len() as i64, review.findings);
+        assert_eq!(
+            (found.project_id.as_str(), found.target.number),
+            (SHOP, Some(pull.number))
+        );
+        let recordings: profiles::ProfilesResponse = get(&profiles::profiles_path("/Users/dev/src/shop-mono"));
+        let recording = asked.profile.as_ref().unwrap();
+        assert!(
+            recordings
+                .profiles
+                .iter()
+                .any(|p| p.id == recording.id && p.title == recording.name)
+        );
+        // The pull request Repository > Changes shows for that worktree is the same one.
+        let own: board::BoardResponse = get(&board::board_of_path(SHOP));
+        let issue = own.issues.iter().find(|i| i.id == reviewed).unwrap();
+        let git: crate::api::projects::GitState = get(&crate::api::projects::git_path(
+            SHOP,
+            issue.worktree.as_deref().unwrap(),
+            true,
+        ));
+        assert_eq!(git.pr.map(|pr| pr.number), Some(pull.number));
+
+        // Clean: it merges, and nothing else is there yet.
+        let clean: board::After = get_with(&mut changes, &board::after_path("iss05shop", true));
+        assert!(clean.has_changes() && !clean.has_conflicts());
+        assert!(clean.conflicts.is_some(), "it was checked");
+        assert_eq!((clean.pull_request, clean.review, clean.profile), (None, None, None));
+        // Nothing is known of the others; an issue without a worktree has no base either.
+        let working: board::After = get_with(&mut changes, &board::after_path("iss07shop", false));
+        assert_eq!(
+            working,
+            board::After {
+                base: "main".into(),
+                ..Default::default()
+            }
+        );
+        let planned: board::After = get_with(&mut changes, &board::after_path("iss04shop", false));
+        assert_eq!(planned, board::After::default());
+        let unknown = answer_in(&fixture_dir(), &mut changes, &board::after_path("nope", false)).unwrap_err();
+        assert!(matches!(unknown, ApiError::Status { status: 404, .. }));
+    }
+
+    #[test]
+    fn the_columns_of_a_board_are_saved_as_the_engine_saves_them() {
+        let mut changes = Changes::default();
+        let before: board::BoardResponse = get_with(&mut changes, &board::board_of_path(SHOP));
+        let path = board::columns_path(SHOP);
+        // A new name, a new column, another order, and "In review" is gone.
+        let mut wanted: Vec<board::Column> = before
+            .columns
+            .iter()
+            .filter(|c| c.name != "In review")
+            .cloned()
+            .collect();
+        wanted[1].name = "  Next   up ".into();
+        wanted.swap(0, 1);
+        wanted.push(board::Column {
+            name: "Waiting".into(),
+            kind: "hold".into(),
+            color: "amber".into(),
+            ..Default::default()
+        });
+        let saved: board::ColumnsResponse = change(&mut changes, "POST", &path, board::columns_body(&wanted)).unwrap();
+        let names: Vec<&str> = saved.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Next up", "Ideas", "Building", "Shipped", "Waiting"]);
+        assert_eq!(saved.columns[0].id, before.columns[1].id, "a known id is kept");
+        let new = &saved.columns[4].id;
+        assert!(new.len() == 16 && new.bytes().all(|b| b.is_ascii_hexdigit()), "{new}");
+        // The board has them from then on, and the issue of the column that is gone stands in the
+        // first column of its kind.
+        let after: board::BoardResponse = get_with(&mut changes, &board::board_of_path(SHOP));
+        assert_eq!(after.columns, saved.columns);
+        let moved = after.issues.iter().find(|i| i.id == "iss06shop").unwrap();
+        assert_eq!((moved.column.as_str(), moved.status.as_str()), ("", "in_progress"));
+        assert_eq!(
+            after.columns[crate::ui::board::data::shown_in(&after.columns, moved)].name,
+            "Building"
+        );
+        // A column that changes its kind takes its issues with it.
+        let mut held = saved.columns.clone();
+        held[2].kind = "hold".into();
+        let _: board::ColumnsResponse = change(&mut changes, "POST", &path, board::columns_body(&held)).unwrap();
+        let after: board::BoardResponse = get_with(&mut changes, &board::board_of_path(SHOP));
+        let working = after.issues.iter().find(|i| i.id == "iss07shop").unwrap();
+        assert_eq!(
+            (working.column.as_str(), working.status.as_str()),
+            (held[2].id.as_str(), "hold")
+        );
+        // Other boards are as they were.
+        let other: board::BoardResponse = get_with(&mut changes, &board::board_of_path("a1b2c3d4e5f60718"));
+        assert_eq!(other.columns, board::default_columns());
+
+        // What the engine refuses, in its words; nothing is stored then.
+        let refused = |changes: &mut Changes, project: &str, columns: Value| {
+            change::<board::ColumnsResponse>(
+                changes,
+                "POST",
+                &board::columns_path(project),
+                json!({ "columns": columns }),
+            )
+            .unwrap_err()
+        };
+        let one = |name: &str, kind: &str, color: &str, id: &str| json!({ "id": id, "name": name, "kind": kind, "color": color });
+        assert_eq!(
+            refused(&mut changes, SHOP, json!([])),
+            "`columns` has 0 columns, a board has between 1 and 12"
+        );
+        let many: Vec<Value> = (0..13).map(|n| one(&format!("c{n}"), "todo", "grey", "")).collect();
+        assert_eq!(
+            refused(&mut changes, SHOP, json!(many)),
+            "`columns` has 13 columns, a board has between 1 and 12"
+        );
+        assert_eq!(
+            refused(&mut changes, SHOP, json!([one(" ", "todo", "grey", "")])),
+            "column 1: `name` is empty, give the column a name"
+        );
+        assert_eq!(
+            refused(
+                &mut changes,
+                SHOP,
+                json!([one("Doing", "todo", "grey", ""), one("doing", "done", "grey", "")])
+            ),
+            "column 2: the name \"doing\" is taken by another column (capital letters make no difference)"
+        );
+        assert_eq!(
+            refused(&mut changes, SHOP, json!([one("Doing", "later", "grey", "")])),
+            "column 1: `kind` must be backlog, todo, in_progress, hold, done or canceled"
+        );
+        assert_eq!(
+            refused(&mut changes, SHOP, json!([one("Doing", "todo", "pink", "")])),
+            "column 1: `color` must be grey, navy, blue, teal, green, amber, red or violet"
+        );
+        assert_eq!(
+            refused(
+                &mut changes,
+                SHOP,
+                json!([one("Doing", "todo", "grey", "b7d2a4183f9a1c0e")])
+            ),
+            "column 1: `id` is not a column of this board, leave it empty for a new column",
+            "the id of the column that was removed never comes back"
+        );
+        assert_eq!(
+            refused(&mut changes, "nope", json!([one("Doing", "todo", "grey", "")])),
+            "no such project: nope"
+        );
+        assert_eq!(
+            refused(&mut changes, "", json!([one("Doing", "todo", "grey", "")])),
+            "`project` is required: columns belong to the board of one project"
+        );
+        let after: board::BoardResponse = get_with(&mut changes, &board::board_of_path(SHOP));
+        assert_eq!(after.columns, held);
+    }
+
+    #[test]
+    fn an_issue_is_moved_set_and_made_as_the_engine_does_it() {
+        let mut changes = Changes::default();
+        let own: board::BoardResponse = get_with(&mut changes, &board::board_of_path(SHOP));
+        let column = |name: &str| own.columns.iter().find(|c| c.name == name).unwrap().clone();
+        let post = |changes: &mut Changes, path: &str, body: Value| change::<board::Issue>(changes, "POST", path, body);
+        // Into a column: the kind comes with it, and the place is behind the others of the kind.
+        let planned = board::issue_path("iss04shop");
+        let moved = post(&mut changes, &planned, board::column_fields(&column("In review"))).unwrap();
+        assert_eq!(
+            (moved.column.as_str(), moved.status.as_str()),
+            (column("In review").id.as_str(), "in_progress")
+        );
+        assert_eq!(moved.position, 3., "two are of that kind already");
+        // With a place of its own.
+        let placed = board::with(board::column_fields(&column("Building")), json!({ "position": 1.5 }));
+        let moved = post(&mut changes, &planned, placed).unwrap();
+        assert_eq!(
+            (moved.column.as_str(), moved.position),
+            (column("Building").id.as_str(), 1.5)
+        );
+        // A place alone keeps the column; a status alone takes the issue out of it.
+        let moved = post(&mut changes, &planned, json!({ "position": 0.5 })).unwrap();
+        assert_eq!(moved.column, column("Building").id);
+        let moved = post(&mut changes, &planned, board::kind_fields("done")).unwrap();
+        assert_eq!((moved.column.as_str(), moved.status.as_str()), ("", "done"));
+        assert_eq!(
+            post(&mut changes, &planned, json!({ "column": "nope" })).unwrap_err(),
+            "no such column: nope"
+        );
+        // The service and the steps of the plan.
+        let set = post(&mut changes, &planned, board::service_fields(Some("apps/web"))).unwrap();
+        assert_eq!(set.service, "apps/web");
+        assert_eq!(
+            post(&mut changes, &planned, board::service_fields(None))
+                .unwrap()
+                .service,
+            ""
+        );
+        let mut tasks = own.issues.iter().find(|i| i.id == "iss07shop").unwrap().tasks.clone();
+        tasks[3].done = true;
+        let ticked = post(
+            &mut changes,
+            &board::issue_path("iss07shop"),
+            board::tasks_fields(&tasks),
+        )
+        .unwrap();
+        assert_eq!((ticked.tasks_done(), &ticked.tasks), ((4, 7), &tasks));
+        assert!(ticked.is_running(), "the rest of it is as it was");
+        assert_eq!(
+            post(&mut changes, &planned, json!({ "tasks": [{ "title": " " }] })).unwrap_err(),
+            "task 1: `title` is empty, say what is to do"
+        );
+        // A new issue: in a column, for a service, with the next number.
+        let body = json!({ "project_id": SHOP, "title": "Gift cards" });
+        let body = board::with(
+            board::with(body, board::column_fields(&column("Ready"))),
+            board::service_fields(Some("apps/api")),
+        );
+        let new = post(&mut changes, board::issues_path(), body).unwrap();
+        assert_eq!(
+            (new.number, new.status.as_str(), new.service.as_str()),
+            (9, "todo", "apps/api")
+        );
+        assert_eq!(new.column, column("Ready").id);
+        assert!(new.id.len() == 16 && new.routes.work.pick.is_some() && new.tasks.is_empty());
+        let plain = post(
+            &mut changes,
+            board::issues_path(),
+            json!({ "project_id": MADE, "title": "First note" }),
+        )
+        .unwrap();
+        assert_eq!(
+            (plain.number, plain.status.as_str(), plain.column.as_str()),
+            (1, "backlog", "")
+        );
+        assert_eq!(
+            post(&mut changes, board::issues_path(), json!({ "project_id": SHOP })).unwrap_err(),
+            "`title` is required, give it a name"
+        );
+        // The board and the page of the issue have all of it.
+        let after: board::BoardResponse = get_with(&mut changes, &board::board_of_path(SHOP));
+        assert_eq!(after.issues.len(), own.issues.len() + 1);
+        assert!(after.issues.contains(&new) && after.issues.contains(&ticked));
+        let detail: board::IssueDetail = get_with(&mut changes, &board::items_path("iss07shop", None));
+        assert_eq!(detail.issue, ticked);
+        assert!(!detail.items.is_empty());
+        // What fixtures do not answer is refused as before.
+        let refused = post(&mut changes, &board::run_path("iss04shop"), json!({ "mode": "plan" })).unwrap_err();
+        assert_eq!(refused, read_only().to_string());
+    }
+
+    #[test]
+    fn a_project_is_made_named_and_removed_as_the_engine_does_it() {
+        use crate::api::projects::{
+            ProjectAnswer, ProjectRemoved, Service, make_project_body, project_change_path, projects_path, rename_body,
+            services_body,
+        };
+        let mut changes = Changes::default();
+        let listed = |changes: &mut Changes| get_with::<ProjectsResponse>(changes, &projects_path()).projects;
+        let before = listed(&mut changes).len();
+        let post = |changes: &mut Changes, path: &str, body: Value| {
+            change::<ProjectAnswer>(changes, "POST", path, body).map(|answer| answer.project)
+        };
+        let remove = |changes: &mut Changes, id: &str| {
+            change::<ProjectRemoved>(changes, "DELETE", &project_change_path(id), Value::Null)
+        };
+        // A plain folder becomes a project of the user's.
+        let garden = post(
+            &mut changes,
+            &projects_path(),
+            make_project_body("/Users/dev/notes/garden/", Some("Garden")),
+        )
+        .unwrap();
+        assert!(garden.made && garden.key_kind == "folder" && !garden.has_services());
+        assert_eq!(
+            (garden.name.as_str(), garden.root.as_str()),
+            ("Garden", "/Users/dev/notes/garden")
+        );
+        assert_eq!(garden.id.len(), 16);
+        assert_eq!(listed(&mut changes).len(), before + 1);
+        let detail: ProjectDetail = get_with(&mut changes, &project_path(&garden.id, false));
+        assert_eq!(detail.project, garden);
+        let _: SessionsResponse = get_with(&mut changes, sessions_path());
+        // The same folder again is the same project; a name that is left out keeps the one it has.
+        let again = post(
+            &mut changes,
+            &projects_path(),
+            make_project_body("/Users/dev/notes/garden", None),
+        )
+        .unwrap();
+        assert_eq!(again, garden);
+        // A name, the found one again, and services.
+        let path = project_change_path(&garden.id);
+        assert_eq!(post(&mut changes, &path, rename_body("Beds")).unwrap().name, "Beds");
+        assert_eq!(post(&mut changes, &path, rename_body("")).unwrap().name, "garden");
+        let services = [
+            Service {
+                name: "North".into(),
+                path: "./beds/north/".into(),
+            },
+            Service {
+                name: String::new(),
+                path: "beds/south".into(),
+            },
+        ];
+        let set = post(&mut changes, &path, services_body(Some(&services))).unwrap();
+        let named: Vec<(&str, &str)> = set
+            .services
+            .iter()
+            .map(|s| (s.name.as_str(), s.path.as_str()))
+            .collect();
+        assert_eq!(named, [("North", "beds/north"), ("south", "beds/south")]);
+        assert!(
+            post(&mut changes, &path, services_body(None))
+                .unwrap()
+                .services
+                .is_empty(),
+            "found again: none"
+        );
+        let found = post(
+            &mut changes,
+            &project_change_path(SHOP),
+            services_body(Some(&services[..1])),
+        )
+        .unwrap();
+        assert_eq!(found.services.len(), 1);
+        assert_eq!(
+            post(&mut changes, &project_change_path(SHOP), services_body(None))
+                .unwrap()
+                .services
+                .len(),
+            4
+        );
+        // Removed: it leaves the list, its folder is nobody's business.
+        assert_eq!(
+            remove(&mut changes, &garden.id),
+            Ok(ProjectRemoved {
+                removed: true,
+                listed: false
+            })
+        );
+        assert_eq!(listed(&mut changes).len(), before);
+        assert_eq!(
+            remove(&mut changes, &garden.id).unwrap_err(),
+            format!("no such project: {}", garden.id)
+        );
+        // The one of the samples that the user made goes too, and comes back under its id.
+        assert_eq!(
+            remove(&mut changes, MADE),
+            Ok(ProjectRemoved {
+                removed: true,
+                listed: false
+            })
+        );
+        assert!(listed(&mut changes).iter().all(|p| p.id != MADE));
+        assert!(answer_in(&fixture_dir(), &mut changes, &project_path(MADE, false)).is_err());
+        let back = post(
+            &mut changes,
+            &projects_path(),
+            make_project_body("/Users/dev/notes/field-notes", None),
+        )
+        .unwrap();
+        assert_eq!(
+            (back.id.as_str(), back.name.as_str(), back.made),
+            (MADE, "Field notes", true)
+        );
+
+        // A project that Codex worked in can get a name, and only that is forgotten again.
+        let demo = "a1b2c3d4e5f60718";
+        let nothing = "nothing is stored of this project: it is listed because Codex worked in its folder or Argus has a \
+                       graph of it";
+        assert_eq!(remove(&mut changes, demo).unwrap_err(), nothing);
+        assert_eq!(
+            post(&mut changes, &project_change_path(demo), rename_body("Demo"))
+                .unwrap()
+                .name,
+            "Demo"
+        );
+        assert!(
+            listed(&mut changes)
+                .iter()
+                .any(|p| p.id == demo && p.name == "Demo" && !p.made)
+        );
+        assert_eq!(
+            remove(&mut changes, demo),
+            Ok(ProjectRemoved {
+                removed: true,
+                listed: true
+            })
+        );
+        assert!(
+            listed(&mut changes)
+                .iter()
+                .any(|p| p.id == demo && p.name == "argus-demo")
+        );
+
+        // What the engine refuses, in its words.
+        let words = |changes: &mut Changes, path: &str, body: Value| post(changes, path, body).unwrap_err();
+        assert_eq!(
+            words(&mut changes, &projects_path(), json!({})),
+            "`root` is required: the folder of the project, as an absolute path"
+        );
+        assert_eq!(
+            words(&mut changes, &projects_path(), json!({ "root": "notes" })),
+            "`root` must be an absolute path, got notes"
+        );
+        assert_eq!(
+            words(
+                &mut changes,
+                &projects_path(),
+                json!({ "root": "/n", "name": "n".repeat(81) })
+            ),
+            "`name` has 81 characters, at most 80 are allowed"
+        );
+        assert_eq!(
+            words(
+                &mut changes,
+                &project_change_path(demo),
+                json!({ "root": "/elsewhere" })
+            ),
+            "give `name` or `services`: nothing else of a project can be set"
+        );
+        assert_eq!(
+            words(
+                &mut changes,
+                &project_change_path(demo),
+                json!({ "services": [{ "path": "a" }, { "path": "./a/" }] })
+            ),
+            "service 2: the folder a is listed twice"
+        );
+        assert_eq!(
+            words(
+                &mut changes,
+                &project_change_path(demo),
+                json!({ "services": [{ "path": "../up" }] })
+            ),
+            "service 1: `path` must be a folder inside the project, relative to its root"
+        );
+        assert_eq!(
+            words(&mut changes, &project_change_path("nope"), rename_body("x")),
+            "no such project: nope"
+        );
     }
 
     #[test]

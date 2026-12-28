@@ -362,8 +362,23 @@ fn parse_files(name_status: &[u8], numstat: &[u8]) -> Vec<FileRow> {
     rows
 }
 
-/// Review the worktree at `wt` against `default_ref` (`origin/main`).
-pub(crate) fn prepare(wt: &Path, default_ref: Option<&str>) -> Result<Review> {
+/// What a worktree changed, before anything is said about its files and commits.
+pub(crate) struct Changed {
+    pub st: git::Status,
+    /// HEAD, or the empty tree before the first commit.
+    pub head: String,
+    /// The commit the work began at: the merge base with the default branch.
+    /// Without one it is `head`, and only what is not committed counts.
+    pub base: String,
+    /// The ref `base` was found with; `None` without a common commit.
+    pub base_ref: Option<String>,
+    pub snapshot: Option<String>,
+    pub files: Vec<FileRow>,
+}
+
+/// The files the worktree at `wt` changed against `default_ref`, work that is not
+/// committed included, each with its counts of lines.
+pub(crate) fn changed(wt: &Path, default_ref: Option<&str>) -> Result<Changed> {
     let st = git::status(wt).ok_or_else(|| anyhow!("cannot read the worktree's status"))?;
     let dirty = st.changed.len();
     let head = st.oid.clone().unwrap_or_else(|| EMPTY_TREE.to_string());
@@ -404,6 +419,27 @@ pub(crate) fn prepare(wt: &Path, default_ref: Option<&str>) -> Result<Review> {
         files.append(&mut left_out);
         files.sort_by(|a, b| a.path.cmp(&b.path));
     }
+    Ok(Changed {
+        st,
+        head,
+        base,
+        base_ref,
+        snapshot,
+        files,
+    })
+}
+
+/// Review the worktree at `wt` against `default_ref` (`origin/main`).
+pub(crate) fn prepare(wt: &Path, default_ref: Option<&str>) -> Result<Review> {
+    let Changed {
+        st,
+        head,
+        base,
+        base_ref,
+        snapshot,
+        mut files,
+    } = changed(wt, default_ref)?;
+    let dirty = st.changed.len();
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     let by_attribute = generated_by_attribute(wt, &paths);
     for f in &mut files {

@@ -1,9 +1,16 @@
-//! Live: the Codex sessions that run, wait or just finished, in every project, and the transcript
-//! of the selected one as it grows.
+//! Conversations > Live: the Codex sessions that run, wait or just finished, of the chosen project
+//! or of every project, and the transcript of the selected one as it grows.
 //!
 //! [`LiveData`] asks `GET live` every second while Live is shown in a visible window, and every
-//! three seconds for the list on the Overview. The shell draws [`LiveListView`] as the list column
-//! and [`LiveView`] beside it; both read the same data.
+//! three seconds for the list on the Dashboard. The shell draws [`LiveListView`] in the list column,
+//! under the control that picks the kind of conversation, and [`LiveView`] beside it; both read the
+//! same data. Which of the sessions are listed (all, running, waiting, just finished) is picked in
+//! the list's own header. While the chosen project is narrowed to one of its services, only the
+//! sessions of that service are listed, and a quiet line under the head says so.
+//!
+//! In a window with room for both, the first session of the list is shown before one is picked.
+//! A narrow window has no room for the list beside a conversation: there the content waits for
+//! a pick, and the list gives way once one is made (`AppState::shows_list`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,24 +19,26 @@ use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::v_flex;
 
 use super::projects::data::{Fetch, fetch};
 use super::projects::sessions::{loading_rows, session_title, state_and_time};
-use super::projects::style;
+use super::projects::{service, style};
 use super::reader::{SessionInfo, session_header};
 use super::transcript::TranscriptView;
 use super::{icons, parts, widgets};
 use crate::api::projects::{LiveResponse, LiveSession, live_path, session_status};
-use crate::state::{AppState, LiveFilter, Section};
+use crate::state::{AppState, LiveFilter};
 use crate::theme::{self, Palette};
 
-/// How often the sessions are asked for while `section` is shown; `None`: not at all.
-fn every(section: Section) -> Option<Duration> {
-    match section {
-        Section::Live => Some(Duration::from_secs(1)),
-        Section::Overview => Some(Duration::from_secs(3)),
-        _ => None,
+/// How often the sessions are asked for: while Live is on the screen, while the Dashboard lists
+/// them, else not at all.
+fn every(live: bool, dashboard: bool) -> Option<Duration> {
+    match (live, dashboard) {
+        (true, _) => Some(Duration::from_secs(1)),
+        (false, true) => Some(Duration::from_secs(3)),
+        (false, false) => None,
     }
 }
 
@@ -64,7 +73,7 @@ impl LiveData {
     fn follow(&mut self, cx: &mut Context<Self>) {
         let wanted = {
             let state = self.state.read(cx);
-            state.main_window_visible.then(|| every(state.place.section)).flatten()
+            every(state.shows_live(), state.shows_dashboard())
         };
         if wanted == self.every {
             return;
@@ -113,13 +122,19 @@ impl LiveData {
         }
     }
 
-    /// The selected session, or the first one of the filter while none is selected.
-    pub fn selected<'a>(&'a self, filter: LiveFilter, wanted: Option<&SharedString>) -> Option<&'a LiveSession> {
-        let live = self.live.as_ref()?;
-        match wanted {
-            Some(id) => live.sessions.iter().find(|s| s.id == id.as_ref()),
-            None => listed(live, filter).first().copied(),
-        }
+    /// The selected session, or the first one that is listed while none is selected.
+    pub fn selected<'a>(&'a self, shown: &Shown, wanted: Option<&SharedString>) -> Option<&'a LiveSession> {
+        selected_in(self.live.as_ref()?, shown, wanted)
+    }
+}
+
+/// The session of `live` that is shown: the one that was picked, else the first that is listed,
+/// and none of them where the content waits for a pick.
+fn selected_in<'a>(live: &'a LiveResponse, shown: &Shown, wanted: Option<&SharedString>) -> Option<&'a LiveSession> {
+    match wanted {
+        Some(id) => live.sessions.iter().find(|s| s.id == id.as_ref()),
+        None if shown.waits => None,
+        None => listed(live, shown).first().copied(),
     }
 }
 
@@ -130,9 +145,43 @@ fn is_active(session: &LiveSession) -> bool {
     )
 }
 
-/// The sessions a filter shows.
-fn listed(live: &LiveResponse, filter: LiveFilter) -> Vec<&LiveSession> {
-    live.sessions.iter().filter(|s| filter.takes(&s.status)).collect()
+/// Which of the live sessions are listed: those the filter takes, of the chosen project or of all.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Shown {
+    filter: LiveFilter,
+    project: Option<SharedString>,
+    /// The service the project is narrowed to: its path.
+    service: Option<String>,
+    /// Nothing is shown before a session is picked: the window is narrow, and the list is there
+    /// to pick from.
+    waits: bool,
+}
+
+impl Shown {
+    /// What the place asks for.
+    fn of(state: &AppState) -> (Self, Option<SharedString>) {
+        let shown = Self {
+            filter: state.place.live_filter,
+            project: state.chosen_project().cloned(),
+            service: service::chosen(state).map(|(path, _)| path),
+            // Only beside its list: with the list hidden there is nothing to pick from.
+            waits: state.is_narrow() && state.shows_list(),
+        };
+        (shown, state.place.live.clone())
+    }
+
+    fn takes(&self, session: &LiveSession) -> bool {
+        let of_project = self
+            .project
+            .as_deref()
+            .is_none_or(|id| session.project_id.as_deref() == Some(id));
+        of_project && service::takes(self.service.as_deref(), &session.service) && self.filter.takes(&session.status)
+    }
+}
+
+/// The sessions that are listed.
+fn listed<'a>(live: &'a LiveResponse, shown: &Shown) -> Vec<&'a LiveSession> {
+    live.sessions.iter().filter(|s| shown.takes(s)).collect()
 }
 
 /// The list column of Live: what runs or waits, then what just finished.
@@ -183,23 +232,59 @@ impl LiveListView {
         .on_click(move |_, _, cx| state.update(cx, |s, cx| s.go(|place| place.live = Some(id.clone()), cx)))
         .into_any_element()
     }
+
+    /// Which of them are listed: all, or those in one state.
+    fn filter_menu(&self, filter: LiveFilter) -> AnyElement {
+        let state = self.state.clone();
+        parts::icon_button("live-filter", icons::list_filter(), "What is listed")
+            .dropdown_menu(move |mut menu, _, _| {
+                for to in LiveFilter::ALL {
+                    let state = state.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(to.label())
+                            .checked(to == filter)
+                            .on_click(move |_, _, cx| {
+                                state.update(cx, |s, cx| {
+                                    s.go(
+                                        |place| {
+                                            place.live_filter = to;
+                                            place.live = None;
+                                        },
+                                        cx,
+                                    )
+                                })
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
 }
 
 impl Render for LiveListView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
-        let place = &self.state.read(cx).place;
-        let (filter, wanted) = (place.live_filter, place.live.clone());
+        let (shown, wanted) = Shown::of(self.state.read(cx));
+        let filter = shown.filter;
         let data = self.data.read(cx);
-        let selected = data.selected(filter, wanted.as_ref()).map(|s| s.id.clone());
+        let selected = data.selected(&shown, wanted.as_ref()).map(|s| s.id.clone());
         let (body, subtitle) = match &data.live {
             None => match &data.error {
                 Some(error) => (note("Live is not available", error.clone(), &p), String::new()),
                 None => (loading_rows(&p), String::new()),
             },
             Some(live) => {
-                let sessions = listed(live, filter);
-                let running = live.sessions.iter().filter(|s| is_active(s)).count();
+                let sessions = listed(live, &shown);
+                let of_project = Shown {
+                    filter: LiveFilter::All,
+                    ..shown.clone()
+                };
+                let running = live
+                    .sessions
+                    .iter()
+                    .filter(|s| of_project.takes(s) && is_active(s))
+                    .count();
                 let subtitle = match running {
                     0 => "No session is running".to_string(),
                     1 => "1 session at work".to_string(),
@@ -209,6 +294,8 @@ impl Render for LiveListView {
                     let text = match filter {
                         LiveFilter::Waiting => "No session waits for you.",
                         LiveFilter::Finished => "Sessions show up here when they are done.",
+                        _ if shown.service.is_some() => "Start Codex in this service: the session shows up here.",
+                        _ if shown.project.is_some() => "Start Codex in this project: the session shows up here.",
                         _ => "Start Codex in any project: the session shows up here.",
                     };
                     (note("Nothing here", text.into(), &p), subtitle)
@@ -239,15 +326,17 @@ impl Render for LiveListView {
                 }
             }
         };
+        let only = service::chosen(self.state.read(cx)).map(|(_, name)| name);
         v_flex()
             .size_full()
             .child(parts::page_header(
                 filter.label(),
                 subtitle,
-                Vec::new(),
+                vec![self.filter_menu(filter)],
                 parts::LIST_INSET,
                 &p,
             ))
+            .children(service::only_line(&self.state, only.as_ref(), &p))
             .child(div().flex_1().min_h_0().child(body))
     }
 }
@@ -288,13 +377,16 @@ impl LiveView {
         view
     }
 
+    /// Shows the selected session, or the first that is listed; none while another place is
+    /// shown, so it is not polled.
     fn follow(&mut self, cx: &mut Context<Self>) {
-        let place = &self.state.read(cx).place;
-        let (filter, wanted) = (place.live_filter, place.live.clone());
+        let state = self.state.read(cx);
+        let (shown, wanted) = Shown::of(state);
         let session = match wanted {
+            _ if !state.place.is_live() => None,
             Some(id) => Some(id),
             None => {
-                let first = self.data.read(cx).selected(filter, None);
+                let first = self.data.read(cx).selected(&shown, None);
                 first.map(|s| s.id.clone().into())
             }
         };
@@ -313,20 +405,33 @@ impl LiveView {
 impl Render for LiveView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
-        let place = &self.state.read(cx).place;
-        let (filter, wanted) = (place.live_filter, place.live.clone());
+        let (shown, wanted) = Shown::of(self.state.read(cx));
         let data = self.data.read(cx);
-        let session = data.selected(filter, wanted.as_ref()).map(SessionInfo::of_live);
+        let session = data.selected(&shown, wanted.as_ref()).map(SessionInfo::of_live);
         if session.is_none() && wanted.is_none() {
             return match (&data.live, &data.error) {
                 (None, None) => super::transcript::skeleton(),
                 (None, Some(error)) => {
                     parts::empty_card(icons::alert(), "Live is not available", error.clone(), None, &p)
                 }
+                // A narrow window: the list is beside this, and a pick makes room for the session.
+                (Some(live), _) if shown.waits && !listed(live, &shown).is_empty() => parts::empty_card(
+                    icons::radio(),
+                    "Pick a session",
+                    "Its conversation appears here as it happens.",
+                    None,
+                    &p,
+                ),
                 _ => parts::empty_card(
                     icons::radio(),
                     "No Codex session to show",
-                    "Start Codex in any project: its conversation appears here as it happens.",
+                    if shown.service.is_some() {
+                        "Start Codex in this service: its conversation appears here as it happens."
+                    } else if shown.project.is_some() {
+                        "Start Codex in this project: its conversation appears here as it happens."
+                    } else {
+                        "Start Codex in any project: its conversation appears here as it happens."
+                    },
                     None,
                     &p,
                 ),
@@ -346,24 +451,98 @@ mod tests {
 
     #[test]
     fn filters_split_the_sessions() {
-        let session = |id: &str, status: &str| LiveSession {
+        let session = |id: &str, status: &str, project: &str| LiveSession {
             id: id.into(),
             status: status.into(),
+            project_id: Some(project.into()),
             ..Default::default()
         };
         let live = LiveResponse {
             sessions: vec![
-                session("a", session_status::RUNNING),
-                session("b", session_status::WAITING),
-                session("c", session_status::DONE),
-                session("d", session_status::STALLED),
+                session("a", session_status::RUNNING, "p1"),
+                session("b", session_status::WAITING, "p2"),
+                session("c", session_status::DONE, "p2"),
+                session("d", session_status::STALLED, "p1"),
             ],
             ..Default::default()
         };
-        let ids = |filter| -> Vec<&str> { listed(&live, filter).iter().map(|s| s.id.as_str()).collect() };
-        assert_eq!(ids(LiveFilter::All), ["a", "b", "c", "d"]);
-        assert_eq!(ids(LiveFilter::Running), ["a"]);
-        assert_eq!(ids(LiveFilter::Waiting), ["b", "d"]);
-        assert_eq!(ids(LiveFilter::Finished), ["c"]);
+        let ids = |filter, project: Option<&str>| -> Vec<&str> {
+            let shown = Shown {
+                filter,
+                project: project.map(|id| SharedString::from(id.to_string())),
+                ..Default::default()
+            };
+            listed(&live, &shown).iter().map(|s| s.id.as_str()).collect()
+        };
+        assert_eq!(ids(LiveFilter::All, None), ["a", "b", "c", "d"]);
+        assert_eq!(ids(LiveFilter::Running, None), ["a"]);
+        assert_eq!(ids(LiveFilter::Waiting, None), ["b", "d"]);
+        assert_eq!(ids(LiveFilter::Finished, None), ["c"]);
+        // A chosen project lists its own sessions only.
+        assert_eq!(ids(LiveFilter::All, Some("p1")), ["a", "d"]);
+        assert_eq!(ids(LiveFilter::Waiting, Some("p1")), ["d"]);
+        assert_eq!(ids(LiveFilter::All, Some("p9")), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_narrowed_project_lists_the_live_sessions_of_its_service() {
+        let session = |id: &str, service: &str| LiveSession {
+            id: id.into(),
+            status: session_status::RUNNING.into(),
+            project_id: Some("p1".into()),
+            service: service.into(),
+            ..Default::default()
+        };
+        let live = LiveResponse {
+            sessions: vec![session("a", "apps/api"), session("b", "apps/web"), session("c", "")],
+            ..Default::default()
+        };
+        let ids = |service: Option<&str>| -> Vec<&str> {
+            let shown = Shown {
+                project: Some("p1".into()),
+                service: service.map(str::to_string),
+                ..Default::default()
+            };
+            listed(&live, &shown).iter().map(|s| s.id.as_str()).collect()
+        };
+        assert_eq!(ids(None), ["a", "b", "c"]);
+        assert_eq!(ids(Some("apps/web")), ["b"]);
+        assert_eq!(ids(Some("packages/ui")), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_narrow_window_shows_a_live_session_only_once_it_is_picked() {
+        let session = |id: &str| LiveSession {
+            id: id.into(),
+            status: session_status::RUNNING.into(),
+            ..Default::default()
+        };
+        let live = LiveResponse {
+            sessions: vec![session("a"), session("b")],
+            ..Default::default()
+        };
+        let shown = |waits| Shown {
+            waits,
+            ..Default::default()
+        };
+        let id = |shown: &Shown, wanted: Option<&str>| {
+            let wanted = wanted.map(|id| SharedString::from(id.to_string()));
+            selected_in(&live, shown, wanted.as_ref()).map(|s| s.id.as_str())
+        };
+        // With room for the list and the conversation, the first one is shown at once.
+        assert_eq!(id(&shown(false), None), Some("a"));
+        assert_eq!(id(&shown(false), Some("b")), Some("b"));
+        // A narrow window: the list alone, until one is picked.
+        assert_eq!(id(&shown(true), None), None);
+        assert_eq!(id(&shown(true), Some("b")), Some("b"));
+        assert_eq!(id(&shown(true), Some("gone")), None);
+    }
+
+    #[test]
+    fn live_is_asked_for_each_second_and_for_the_dashboard_every_three() {
+        assert_eq!(every(true, false), Some(Duration::from_secs(1)));
+        assert_eq!(every(true, true), Some(Duration::from_secs(1)));
+        assert_eq!(every(false, true), Some(Duration::from_secs(3)));
+        assert_eq!(every(false, false), None);
     }
 }

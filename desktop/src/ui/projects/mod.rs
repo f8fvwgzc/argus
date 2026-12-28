@@ -1,16 +1,20 @@
-//! Phase-2 project views (DESIGN.md section 2, "Project view"). Owner: projects UI wave.
+//! The sessions of a project and the views of its repository (DESIGN.md section 2, "Project view").
 //!
-//! - `sessions.rs`: [`SessionListView`], the list column: the sessions of the selected project, or
-//!   of every project.
-//! - `page.rs`: [`ProjectPage`], what is beside it: a session's conversation, or the project.
-//! - `project.rs`: [`ProjectView`], header + text tabs over `worktrees.rs`, `branches.rs` and
-//!   `review.rs`.
-//! - `git.rs`: [`git::GitView`], Commit, Push and Create pull request in Review, with their sheets.
+//! - `sessions.rs`: [`SessionListView`], the list column of Conversations > Sessions: the sessions of
+//!   the chosen project, or of every project.
+//! - `page.rs`: [`SessionPage`], what is beside it: a session's conversation.
+//! - `project.rs`: [`ProjectView`], the content of the Repository icon: a short header over
+//!   `worktrees.rs`, `branches.rs`, `review.rs` (the view called Changes), `tables.rs` or `profiles.rs`,
+//!   as the rows of the sidebar pick them.
+//! - `git.rs`: [`git::GitView`], Commit, Push and Create pull request in Changes, with their sheets.
 //! - `tables.rs`: [`TablesView`], the databases the project's files describe, with `tables_text.rs` (what
 //!   it says), `diagram.rs` (the layout of its diagram) and `diagram_view.rs` (its canvas).
 //! - `profiles.rs`: [`ProfilesView`], the recorded profiles, with `flame.rs` (the layout of a flame graph)
 //!   and `flame_view.rs` (its canvas). `paint.rs`, `plain_table.rs` and `blank.rs` are shared by the two.
 //! - `lanes.rs`: the lane-graph algorithm (plain functions, no view).
+//! - `manage.rs`: the sheets of the sidebar that make a project of a folder, name it, set its services and
+//!   remove it from Argus. `service.rs`: the services of a monorepo, as the sidebar and the lists of
+//!   sessions narrow to one of them.
 //! - `data.rs`: [`data::ProjectData`], the selected project's detail and commits, shared by the
 //!   views, the list and the sidebar; `fixtures.rs`: the debug-only `ARGUS_DESKTOP_FIXTURES=1` switch.
 //! - `style.rs`: tokens, dots, number and duration formats, icons used by these views.
@@ -20,8 +24,8 @@
 //! these endpoints: `AppState::projects_supported` is then `Some(false)`.
 //!
 //! `ARGUS_DESKTOP_SELFTEST=projects` (with `ARGUS_DESKTOP_FIXTURES=1` or a daemon that has the
-//! endpoints) opens the first project, a session, the Worktrees, Branches and Review views and a diff, and logs
-//! one line per view built.
+//! endpoints) opens the first project's repository, a session, then every view of the repository, and logs one line
+//! per view built.
 
 pub mod blank;
 pub mod branches;
@@ -33,6 +37,7 @@ pub mod flame;
 pub mod flame_view;
 pub mod git;
 pub mod lanes;
+pub mod manage;
 pub mod page;
 pub mod paint;
 pub mod plain_table;
@@ -40,6 +45,7 @@ pub mod profile_text;
 pub mod profiles;
 pub mod project;
 pub mod review;
+pub mod service;
 pub mod sessions;
 pub mod style;
 pub mod tables;
@@ -47,7 +53,7 @@ pub mod tables_text;
 pub mod worktrees;
 
 pub use branches::BranchesView;
-pub use page::ProjectPage;
+pub use page::SessionPage;
 pub use profiles::ProfilesView;
 pub use project::ProjectView;
 pub use review::ReviewView;

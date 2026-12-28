@@ -2,7 +2,8 @@
 //! ones. Without it an issue whose folder was removed could not be worked on again.
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Entity, IntoElement as _, ParentElement as _, SharedString, Styled as _, div, px,
+    AnyElement, App, ClipboardItem, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -13,6 +14,7 @@ use super::BoardData;
 use crate::api::board::Issue;
 use crate::theme::{self, Palette};
 use crate::ui::projects::style;
+use crate::ui::widgets::wide_tip;
 use crate::ui::{icons, parts};
 
 /// What an issue lets go of, so that its next work gets a new one. Nothing is deleted.
@@ -72,9 +74,43 @@ fn offers(issue: &Issue) -> Vec<Offer> {
     }
 }
 
+/// What the row "Branch" says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BranchShown {
+    /// The branch the issue holds.
+    Own(String),
+    /// The issue holds none: the branch its worktree is on, as the project's list of worktrees
+    /// has it.
+    OfWorktree(String),
+    /// The issue has a worktree and no branch is known for it.
+    Unknown,
+    /// Work has not started: the branch is made then.
+    Later,
+}
+
+/// `of_worktree`: the branch of the issue's worktree in the project's list of worktrees, when
+/// the app has that list and the worktree is on a branch.
+fn branch_shown(issue: &Issue, of_worktree: Option<String>) -> BranchShown {
+    let own = issue.branch.clone().filter(|name| !name.is_empty());
+    match (own, issue.has_worktree()) {
+        (Some(name), _) => BranchShown::Own(name),
+        (None, false) => BranchShown::Later,
+        (None, true) => of_worktree
+            .filter(|name| !name.is_empty())
+            .map_or(BranchShown::Unknown, BranchShown::OfWorktree),
+    }
+}
+
 /// The values of the facts "Branch" and "Worktree". What can be let go of is in the menu of the
-/// worktree, or in that of the branch once there is no worktree.
-pub(super) fn facts(issue: &Issue, data: &Entity<BoardData>, p: &Palette, cx: &App) -> (AnyElement, AnyElement) {
+/// worktree, or in that of the branch once there is no worktree. `of_worktree`: see
+/// [`branch_shown`].
+pub(super) fn facts(
+    issue: &Issue,
+    of_worktree: Option<String>,
+    data: &Entity<BoardData>,
+    p: &Palette,
+    cx: &App,
+) -> (AnyElement, AnyElement) {
     let path = |text: String| {
         div()
             .flex_1()
@@ -87,9 +123,11 @@ pub(super) fn facts(issue: &Issue, data: &Entity<BoardData>, p: &Palette, cx: &A
     let offers = offers(issue);
     let some = |text: &Option<String>| text.clone().filter(|t| !t.is_empty());
     let worktree = some(&issue.worktree);
-    let branch = match some(&issue.branch) {
-        None => quiet("Made when work starts", p),
-        Some(name) => {
+    let branch = match branch_shown(issue, of_worktree) {
+        BranchShown::Later => quiet("Made when work starts", p),
+        BranchShown::Unknown => quiet("None", p),
+        BranchShown::OfWorktree(name) => h_flex().child(path(name)).into_any_element(),
+        BranchShown::Own(name) => {
             let own = (worktree.is_none() && !offers.is_empty()).then(|| {
                 let fresh = with_offers(&offers, issue, data, p);
                 more("issue-branch").dropdown_menu(move |menu, _, _| fresh(menu))
@@ -104,7 +142,18 @@ pub(super) fn facts(issue: &Issue, data: &Entity<BoardData>, p: &Palette, cx: &A
     let Some(folder) = worktree else {
         return (branch, quiet("None yet", p));
     };
-    let shown = path(style::tilde(&folder));
+    // Worktrees of one project differ at the end of their paths: the start is what is cut.
+    let shown = div()
+        .id("issue-worktree-path")
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis_start()
+        .font_family(theme::mono(cx))
+        .text_size(theme::LABEL)
+        .tooltip(wide_tip(folder.clone()))
+        .child(style::tilde(&folder));
     let fresh = with_offers(&offers, issue, data, p);
     let menu = more("issue-worktree").dropdown_menu(move |menu, _, _| {
         let (copied, opened) = (folder.clone(), folder.clone());
@@ -195,6 +244,33 @@ mod tests {
         last.show(&mut issue);
         assert_eq!(issue.branch, None);
         assert!(names(&issue).is_empty());
+    }
+
+    #[test]
+    fn the_branch_row_says_what_is_true_of_the_issue() {
+        let known = || Some("fix/charge".to_string());
+        // Its own branch, whatever the list of worktrees says.
+        assert_eq!(
+            branch_shown(&issue("/w/7-fix", "argus/7-fix"), known()),
+            BranchShown::Own("argus/7-fix".into())
+        );
+        assert_eq!(
+            branch_shown(&issue("", "argus/7-fix"), None),
+            BranchShown::Own("argus/7-fix".into())
+        );
+        // A worktree and no branch of its own: the branch the worktree is on, when it is known.
+        assert_eq!(
+            branch_shown(&issue("/w/7-fix", ""), known()),
+            BranchShown::OfWorktree("fix/charge".into())
+        );
+        assert_eq!(branch_shown(&issue("/w/7-fix", ""), None), BranchShown::Unknown);
+        assert_eq!(
+            branch_shown(&issue("/w/7-fix", ""), Some(String::new())),
+            BranchShown::Unknown
+        );
+        // Only an issue whose work has not started gets its branch later.
+        assert_eq!(branch_shown(&issue("", ""), None), BranchShown::Later);
+        assert_eq!(branch_shown(&Issue::default(), known()), BranchShown::Later);
     }
 
     #[test]

@@ -476,7 +476,12 @@ impl ProfilesView {
         let mut line = h_flex().flex_1().min_w_0().overflow_hidden().gap(theme::XS);
         for (ix, step) in steps.into_iter().enumerate() {
             if ix > 0 {
-                line = line.child(icons::chevron_right().size(px(11.)).flex_none().text_color(p.dim));
+                line = line.child(
+                    icons::dense::chevron_right()
+                        .size(px(11.))
+                        .flex_none()
+                        .text_color(p.dim),
+                );
             }
             let is_last = ix + 1 == count;
             line = line.child(match step {

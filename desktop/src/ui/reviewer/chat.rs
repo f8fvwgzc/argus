@@ -25,7 +25,7 @@ use super::{ReviewData, checks, claims, github, severity, verdict};
 use crate::api::ApiError;
 use crate::api::providers::{Use, provider_name};
 use crate::api::reviewer::{AgentReview, Finding, ReviewDetail, ReviewItem, review_after_path, review_path};
-use crate::state::{AppState, Section, SettingsPage};
+use crate::state::{AppState, SettingsPage};
 use crate::theme::{self, Palette};
 use crate::ui::chat::{ChatView, code_box, column, words};
 use crate::ui::composer::{Drafts, Unsent};
@@ -132,7 +132,7 @@ impl ReviewChatView {
 
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let visible = state.main_window_visible && state.place.section == Section::Reviews;
+        let visible = state.shows_reviews();
         let id = state.place.review.clone();
         if !visible {
             self._poll = None;
@@ -378,7 +378,7 @@ impl ReviewChatView {
                     .child(place),
             )
             .child(
-                Icon::new(if open {
+                icons::dense_kit(if open {
                     IconName::ChevronDown
                 } else {
                     IconName::ChevronRight
@@ -549,7 +549,9 @@ impl ReviewChatView {
             .when(!review.project.is_empty(), |s| {
                 let (id, name) = (review.project_id.clone(), review.project.clone());
                 let badge = reader::project_badge(id.into(), name.into(), &self.state, p);
-                s.child(h_flex().flex_none().h_full().child(badge))
+                // Straight in the line: the badge may take half of what it stands in, and in a
+                // box of its own, only as wide as itself, its name was cut to half.
+                s.child(badge)
             });
         let lead = vec![state.into_any_element()];
 
@@ -624,7 +626,7 @@ impl ReviewChatView {
             if review.updated_at > review.created_at {
                 dates = format!("{dates} · Updated {}", widgets::when_long(review.updated_at));
             }
-            meta.push(reader::fact("review-dates", icons::calendar(), dates));
+            meta.push(reader::fact("review-dates", icons::dense::calendar(), dates));
         }
 
         let can_post = review.target.kind == "pr" && !review.is_running() && review.verdict.is_some();
@@ -634,7 +636,7 @@ impl ReviewChatView {
                 Button::new("review-on-github")
                     .label("GitHub")
                     .tooltip("Open the posted review")
-                    .icon(Icon::new(IconName::ExternalLink).size(px(12.)))
+                    .icon(icons::dense_kit(IconName::ExternalLink).size(px(12.)))
                     .small()
                     .rounded(theme::RADIUS_BUTTON)
                     .on_click(move |_, _, cx| cx.open_url(&url))
@@ -644,8 +646,9 @@ impl ReviewChatView {
                 let (state, data, id) = (self.state.clone(), self.data.clone(), review.id.clone());
                 actions.push(
                     Button::new("review-post")
-                        .label("Post…")
-                        .tooltip("Post the review to GitHub")
+                        // The whole name: three dots after one word read as a name that was cut.
+                        .label("Post to GitHub")
+                        .tooltip("Shows the text first, then posts it with your gh")
                         .small()
                         .rounded(theme::RADIUS_BUTTON)
                         .on_click(move |_, window, cx| github::open(&state, &data, &id, target.clone(), window, cx))

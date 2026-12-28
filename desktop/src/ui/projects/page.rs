@@ -1,37 +1,28 @@
-//! What the Projects section shows beside its list: the session that is read, the project when no
-//! session is open, or a hint.
+//! What Conversations > Sessions shows beside its list: the session that is read, or a hint.
 
 use gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div,
 };
 use gpui_component::v_flex;
 
-use super::ProjectView;
 use super::data::ProjectData;
 use super::style;
-use crate::state::{AppState, Section};
+use crate::state::AppState;
 use crate::theme;
 use crate::ui::reader::{SessionInfo, session_header};
 use crate::ui::transcript::TranscriptView;
 use crate::ui::{icons, parts};
 
-/// The Projects section.
-pub struct ProjectPage {
+/// A session of the list, as a transcript.
+pub struct SessionPage {
     state: Entity<AppState>,
     data: Entity<ProjectData>,
-    project: Entity<ProjectView>,
     transcript: Entity<TranscriptView>,
     _subscriptions: Vec<Subscription>,
 }
 
-impl ProjectPage {
-    pub fn new(
-        state: Entity<AppState>,
-        data: Entity<ProjectData>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let project = cx.new(|cx| ProjectView::new(state.clone(), data.clone(), window, cx));
+impl SessionPage {
+    pub fn new(state: Entity<AppState>, data: Entity<ProjectData>, cx: &mut Context<Self>) -> Self {
         let transcript = cx.new(|cx| TranscriptView::new(state.clone(), cx));
         let subscriptions = vec![
             cx.observe(&state, |this: &mut Self, _, cx| this.follow(cx)),
@@ -40,7 +31,6 @@ impl ProjectPage {
         let mut page = Self {
             state,
             data,
-            project,
             transcript,
             _subscriptions: subscriptions,
         };
@@ -48,10 +38,10 @@ impl ProjectPage {
         page
     }
 
-    /// Shows the selected session; none while another section is shown, so it is not polled.
+    /// Shows the selected session; none while another place is shown, so it is not polled.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let place = &self.state.read(cx).place;
-        let session = place.session.clone().filter(|_| place.section == Section::Projects);
+        let session = place.session.clone().filter(|_| place.is_sessions());
         let working = session.as_ref().is_some_and(|id| {
             let data = self.data.read(cx);
             data.session(id).is_some_and(|s| style::is_live_status(&s.status))
@@ -64,31 +54,27 @@ impl ProjectPage {
     }
 }
 
-impl Render for ProjectPage {
+impl Render for SessionPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let state = self.state.read(cx);
         let Some(id) = state.place.session.clone() else {
-            if state.place.project.is_some() {
-                return self.project.clone().into_any_element();
-            }
             return parts::empty_card(
                 icons::messages(),
                 "Pick a session",
-                "Its conversation with Codex opens here. A project in the sidebar shows its worktrees, branches and \
-                 changes.",
+                "Its conversation with Codex opens here.",
                 None,
                 &p,
             );
         };
-        let project = state
-            .current_project()
-            .map(|p| (p.id.clone().into(), p.name.clone().into()));
-        let info = self
-            .data
-            .read(cx)
-            .session(&id)
-            .map(|s| SessionInfo::of_session(s, project));
+        let data = self.data.read(cx);
+        let info = data.session(&id).map(|s| {
+            // Used where the session does not name its project itself.
+            let project = state
+                .current_project()
+                .map(|p| (p.id.clone().into(), p.name.clone().into()));
+            SessionInfo::of_session(s, project)
+        });
         v_flex()
             .size_full()
             .children(info.map(|info| session_header(&info, &self.state, &p)))

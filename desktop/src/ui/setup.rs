@@ -601,9 +601,13 @@ impl Render for SetupView {
             });
             (step, on)
         });
-        let state = self.state.clone();
         let add_ai = button("setup-ai", ai.button, false).map(|b| {
-            b.on_click(move |_, _, cx| state.update(cx, |s, cx| s.select_settings(SettingsPage::Providers, cx)))
+            // Settings is a place of the window this page lies over: it gives way first.
+            b.on_click(cx.listener(|this, _, _, cx| {
+                this.set_open(false, cx);
+                this.state
+                    .update(cx, |s, cx| s.select_settings(SettingsPage::Providers, cx));
+            }))
         });
 
         let lines = self.codex.as_ref().filter(|_| codex.button.is_some());
@@ -677,11 +681,10 @@ impl Render for SetupView {
             .text_color(p.ink)
             // The traffic lights.
             .child(div().flex_none().h(px(28.)))
-            .child(parts::page_header(
+            .child(parts::cover_header(
                 "Set up Argus",
                 "Nothing is installed or changed before you press its button",
                 vec![close.into_any_element()],
-                parts::PAGE_INSET,
                 &p,
             ))
             .child(

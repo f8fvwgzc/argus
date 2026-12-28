@@ -131,7 +131,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "argus-agent"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anthropic",
  "anyhow",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "argus-bench"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "argus-board"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "argus-chat"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "argus-cli"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-bench",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "argus-core"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "libc",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "argus-filter"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "argus-index"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "argus-mcp"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "argus-memory"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "argus-profile"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "argus-projects"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "argus-providers"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anthropic",
  "anyhow",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "argus-proxy"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-agent",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "argus-resolve"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "argus-retrieve"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "argus-router"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "argus-session"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "argus-store"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "argus-usage"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argus-core",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "argus-wrap"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "argus-core",
  "argus-filter",

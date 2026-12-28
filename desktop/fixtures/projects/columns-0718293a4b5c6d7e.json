@@ -1,0 +1,34 @@
+{
+ "columns": [
+  {
+   "id": "backlog",
+   "name": "Ideas",
+   "kind": "backlog",
+   "color": "grey"
+  },
+  {
+   "id": "3f9a1c0e5b7d2a41",
+   "name": "Ready",
+   "kind": "todo",
+   "color": "blue"
+  },
+  {
+   "id": "8e2b6d4f0a1c3e57",
+   "name": "Building",
+   "kind": "in_progress",
+   "color": "navy"
+  },
+  {
+   "id": "b7d2a4183f9a1c0e",
+   "name": "In review",
+   "kind": "in_progress",
+   "color": "violet"
+  },
+  {
+   "id": "done",
+   "name": "Shipped",
+   "kind": "done",
+   "color": "green"
+  }
+ ]
+}

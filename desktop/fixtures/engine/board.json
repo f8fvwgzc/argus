@@ -1,0 +1,244 @@
+{
+ "issues": [
+  {
+   "id": "e0938d2c81a5846b",
+   "project_id": "bbfeae793461e03f",
+   "number": 2,
+   "title": "Worker retries a failed job",
+   "body": "",
+   "status": "hold",
+   "position": 1.0,
+   "contexts": [],
+   "branch": "",
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1798443351,
+   "updated_at": 1798443352,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "use": null,
+    "started_at": 0,
+    "error": null,
+    "last": ""
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": null,
+     "provider": "",
+     "label": "",
+     "why": "",
+     "error": "No model is set up yet. Install Codex or Claude, or add a key and a model in Settings > AI providers."
+    },
+    "plan": {
+     "use": null,
+     "provider": "",
+     "label": "",
+     "why": "",
+     "error": "No model is set up yet. Install Codex or Claude, or add a key and a model in Settings > AI providers."
+    },
+    "work": {
+     "use": null,
+     "provider": "",
+     "label": "",
+     "why": "",
+     "error": "Changing files needs Codex or Claude. Install one of them and sign in."
+    }
+   },
+   "column": "",
+   "service": "services/worker",
+   "tasks": []
+  },
+  {
+   "id": "2fb99754991c195f",
+   "project_id": "bbfeae793461e03f",
+   "number": 1,
+   "title": "Search answers in half the time",
+   "body": "The search page waits too long for the first answer.",
+   "status": "todo",
+   "position": 1.0,
+   "contexts": [
+    "b7d8aeb421776a2f"
+   ],
+   "branch": "",
+   "worktree": null,
+   "session_id": null,
+   "plan": "Measure first, then keep the last answers.\n\n## Tasks\n1. Measure the search call\n   Files: services/api/src/search.js\n2. Keep the last answers\n   Files: services/api/src/search.js, config/limits.toml\n3. Show the time on the page\n   Files: services/web/src/page.js\n",
+   "created_at": 1798443351,
+   "updated_at": 1798443352,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "use": null,
+    "started_at": 0,
+    "error": null,
+    "last": ""
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": null,
+     "provider": "",
+     "label": "",
+     "why": "",
+     "error": "No model is set up yet. Install Codex or Claude, or add a key and a model in Settings > AI providers."
+    },
+    "plan": {
+     "use": null,
+     "provider": "",
+     "label": "",
+     "why": "",
+     "error": "No model is set up yet. Install Codex or Claude, or add a key and a model in Settings > AI providers."
+    },
+    "work": {
+     "use": null,
+     "provider": "",
+     "label": "",
+     "why": "",
+     "error": "Changing files needs Codex or Claude. Install one of them and sign in."
+    }
+   },
+   "column": "9c613409e14748a6",
+   "service": "services/api",
+   "tasks": [
+    {
+     "title": "Measure the search call",
+     "files": [
+      "services/api/src/search.js"
+     ],
+     "done": true
+    },
+    {
+     "title": "Keep the last answers",
+     "files": [
+      "services/api/src/search.js",
+      "config/limits.toml"
+     ],
+     "done": false
+    },
+    {
+     "title": "Show the time on the page",
+     "files": [
+      "services/web/src/page.js"
+     ],
+     "done": false
+    }
+   ]
+  },
+  {
+   "id": "7c096db0b921fec7",
+   "project_id": "bbfeae793461e03f",
+   "number": 3,
+   "title": "Smaller pages and a cache",
+   "body": "",
+   "status": "in_progress",
+   "position": 1.0,
+   "contexts": [],
+   "branch": "",
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1798443351,
+   "updated_at": 1798443351,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "use": null,
+    "started_at": 0,
+    "error": null,
+    "last": ""
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": null,
+     "provider": "",
+     "label": "",
+     "why": "",
+     "error": "No model is set up yet. Install Codex or Claude, or add a key and a model in Settings > AI providers."
+    },
+    "plan": {
+     "use": null,
+     "provider": "",
+     "label": "",
+     "why": "",
+     "error": "No model is set up yet. Install Codex or Claude, or add a key and a model in Settings > AI providers."
+    },
+    "work": {
+     "use": null,
+     "provider": "",
+     "label": "",
+     "why": "",
+     "error": "Changing files needs Codex or Claude. Install one of them and sign in."
+    }
+   },
+   "column": "53b08a38e92165c7",
+   "service": "services/api",
+   "tasks": [
+    {
+     "title": "Lower the page size",
+     "files": [
+      "config/limits.toml"
+     ],
+     "done": true
+    },
+    {
+     "title": "Add the cache",
+     "files": [
+      "services/api/src/search.js"
+     ],
+     "done": false
+    }
+   ]
+  }
+ ],
+ "contexts": [
+  {
+   "id": "b7d8aeb421776a2f",
+   "project_id": "bbfeae793461e03f",
+   "title": "How search is measured",
+   "body": "Time to the first answer, at the 95th percentile, on the page.",
+   "branch": "",
+   "worktree": null,
+   "created_at": 1798443352,
+   "updated_at": 1798443352
+  }
+ ],
+ "codex": {
+  "path": null
+ },
+ "columns": [
+  {
+   "id": "backlog",
+   "name": "Ideas",
+   "kind": "backlog",
+   "color": "grey"
+  },
+  {
+   "id": "9c613409e14748a6",
+   "name": "Next up",
+   "kind": "todo",
+   "color": "teal"
+  },
+  {
+   "id": "53b08a38e92165c7",
+   "name": "Doing",
+   "kind": "in_progress",
+   "color": "navy"
+  },
+  {
+   "id": "8349e43a8b8bc070",
+   "name": "In review",
+   "kind": "in_progress",
+   "color": "violet"
+  },
+  {
+   "id": "done",
+   "name": "Shipped",
+   "kind": "done",
+   "color": "green"
+  }
+ ]
+}

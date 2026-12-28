@@ -16,7 +16,7 @@ use crate::api::providers::{
     providers_path,
 };
 use crate::api::{ApiError, Client};
-use crate::state::{AppState, Section, SettingsPage};
+use crate::state::{AppState, SettingsPage};
 use crate::ui::projects::data::{Fetch, Remote, fetch, get_slow, load, post};
 
 /// How often the providers are asked for while a page shows them, and while one is looked at.
@@ -119,14 +119,16 @@ impl ProviderData {
     /// Asks while a page is shown that names a model.
     fn wanted(&self, cx: &Context<Self>) -> bool {
         let state = self.state.read(cx);
-        let settings =
-            state.settings_open && matches!(state.settings_page, SettingsPage::Providers | SettingsPage::Review);
-        settings || (state.main_window_visible && matches!(state.place.section, Section::Board | Section::Reviews))
+        let settings = matches!(
+            state.settings_shown(),
+            Some(SettingsPage::Providers | SettingsPage::Review)
+        );
+        settings || state.shows_board() || state.shows_reviews()
     }
 
     fn follow(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let page_shown = state.settings_open && state.settings_page == SettingsPage::Providers;
+        let page_shown = state.settings_shown() == Some(SettingsPage::Providers);
         let client = state.client();
         if page_shown && !self.page_shown {
             load(self, cx, client, board_path().into(), |d| &mut d.board, |_, _| {});

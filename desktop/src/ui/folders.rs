@@ -81,7 +81,7 @@ const BULKY_SHOWN: usize = 5;
 /// Height of a row: a name and a quiet second line.
 const FOLDER_ROW: Pixels = px(48.);
 /// What the page has over and under a table: the header, the numbers, the head of a card.
-const ABOVE_TABLES: f32 = 330.;
+const ABOVE_TABLES: f32 = 366.;
 /// Widest the path input gets with its two buttons.
 const ADD_WIDTH: Pixels = px(640.);
 /// Height and least width of a folder in the picker, and the lines of them it shows at first.

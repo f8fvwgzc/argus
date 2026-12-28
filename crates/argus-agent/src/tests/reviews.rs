@@ -679,3 +679,109 @@ fn a_review_starts_without_candidates_when_they_cannot_be_had() {
     let got = lab.provider.got();
     assert!(!got.is_empty() && !got[0].body.contains("candidate"));
 }
+
+#[test]
+fn the_newest_review_of_some_work_is_found_by_what_it_is_about() {
+    use crate::{About, Newest};
+    let repo = change();
+    let root = repo.path().canonicalize().unwrap();
+    let mut first = vec![call("list_changes", json!({}))];
+    first.extend(reads());
+    let lab = Setup::of(&root).lab(vec![
+        turn(first),
+        turn(vec![finding(json!({}))]),
+        turn(vec![finish("request_changes")]),
+    ]);
+    let none = About {
+        pull_request: None,
+        worktree: None,
+        branch: "",
+    };
+    let of_branch = About {
+        branch: "feat/x",
+        ..none
+    };
+    let newest = |about: &About| lab.reviewer.newest(&*lab.host, "p", about);
+    assert_eq!(newest(&of_branch), None);
+
+    let seen = lab.review(branches());
+    let id = seen["review"]["id"].as_str().unwrap().to_string();
+    let made_at = seen["review"]["created_at"].as_i64().unwrap();
+    let found = Newest {
+        id: id.clone(),
+        state: "idle",
+        findings: 1,
+        made_at,
+    };
+    assert_eq!(newest(&of_branch), Some(found.clone()));
+    assert_eq!(lab.reviewer.newest(&*lab.host, "other", &of_branch), None);
+    // Not of work that names nothing, of another branch, of a pull request or of a folder.
+    let others = [
+        none,
+        About { branch: "feat", ..none },
+        About { branch: "x", ..none },
+        About { branch: "main", ..none },
+        About {
+            pull_request: Some(7),
+            ..none
+        },
+        About {
+            worktree: Some(&root),
+            ..none
+        },
+    ];
+    for about in &others {
+        assert_eq!(newest(about), None, "{about:?}");
+    }
+    // A finding the user dismissed is not one to fix.
+    let dismissal = json!({ "state": "dismissed", "reason": "Lists are never empty here" });
+    lab.post(&format!("reviews/{id}/findings/f1"), dismissal);
+    assert_eq!(newest(&of_branch), Some(Newest { findings: 0, ..found }));
+
+    // A later review of the folder, named as the caller has it; nothing answers it.
+    write(&root, "src/pay.rs", PAY);
+    let second = lab.review(json!({ "kind": "worktree", "path": root }));
+    let second_id = second["review"]["id"].as_str().unwrap();
+    assert_ne!(second_id, id);
+    let of_folder = About {
+        worktree: Some(repo.path()),
+        ..none
+    };
+    let found = newest(&of_folder).unwrap();
+    assert_eq!(
+        (found.id.as_str(), found.state),
+        (second_id, second["review"]["state"].as_str().unwrap())
+    );
+    assert_ne!(found.state, "running");
+    // Work that has both gets the newer one.
+    let both = About {
+        worktree: Some(&root),
+        ..of_branch
+    };
+    assert_eq!(newest(&both).unwrap().id, second_id);
+    assert_eq!(newest(&of_branch).unwrap().id, id);
+    // The same after a restart of the daemon.
+    let reviewer = crate::Reviewer::new();
+    assert_eq!(reviewer.newest(&*lab.host, "p", &both).unwrap().id, second_id);
+
+    // A pull request by its number, a branch also as it was fetched, two commits never.
+    use crate::review::Target;
+    let pull = About {
+        pull_request: Some(12),
+        ..of_branch
+    };
+    let branches = |head: &str| Target::Branches {
+        base: "main".into(),
+        head: head.into(),
+    };
+    let commits = Target::Commits {
+        base: "main".into(),
+        head: "feat/x".into(),
+    };
+    let about = crate::api::is_about;
+    assert!(about(&Target::Pr { number: 12 }, &pull) && !about(&Target::Pr { number: 13 }, &pull));
+    assert!(!about(&Target::Pr { number: 12 }, &of_branch));
+    assert!(about(&branches("origin/feat/x"), &pull) && about(&branches("refs/heads/feat/x"), &pull));
+    assert!(!about(&branches("origin/feat/xy"), &pull) && !about(&branches("upstream/x"), &pull));
+    assert!(!about(&branches(""), &none) && !about(&commits, &pull));
+}

@@ -5,14 +5,17 @@
 //! | Part | What it does |
 //! |---|---|
 //! | `model`, `rows` | what is stored, and the checks on what a caller sends |
+//! | `tasks` | the tasks of a plan: read from its last section, written for the work |
 //! | `start`, `route` | a run begins: which model, what it is told, where it works |
 //! | `prompt`, `quote`, `talk` | what a model is told; the conversation, whoever answers |
 //! | `run`, `job`, `steps` | the table of runs; one run, its rows and its result |
 //! | `follow`, `cli`, `codex`, `claude`, `permissions`, `events` | a run of a CLI: its process and what it prints |
 //! | `ask` | a run over an API |
+//! | `after` | what the work of an issue has come to: changes, conflicts, pull request, review, recording |
 //!
 //! Nothing is logged but ids, modes, durations and exit codes.
 
+mod after;
 mod ask;
 mod claude;
 mod cli;
@@ -30,14 +33,17 @@ mod run;
 mod start;
 mod steps;
 mod talk;
+mod tasks;
 
+use after::Afters;
+pub use after::{Recording, Reviewed, Work};
 use anyhow::{anyhow, bail, Result};
 use argus_memory::forget_episodes;
 use argus_projects::checkout;
 pub use argus_projects::{Call, ProjectInfo};
 use argus_providers::{Answer, ApiAsk, Heard, ProviderId, Providers, Tokens};
 use argus_store::GraphStore;
-use model::{Context, Fields, Issue, Status};
+use model::{default_columns, shown_in, Column, Context, Fields, Issue, Status};
 pub use prompt::{is_board_prompt, message_in};
 use route::Names;
 use rows::{new_id, Rows};
@@ -99,6 +105,19 @@ pub trait Host: Send + Sync + 'static {
     fn mcp_url(&self) -> Option<String>;
     /// Put one question to a model over an API; returns when it has answered.
     fn ask(&self, ask: ApiAsk, hear: &mut dyn FnMut(Heard)) -> Result<Answer>;
+    /// The GitHub CLI; `None` when it is not installed.
+    fn gh(&self) -> Option<PathBuf> {
+        argus_core::programs::find_program("gh")
+    }
+    /// The newest review of the Reviewer that is about `work`: its pull request,
+    /// its worktree or its branch.
+    fn review(&self, _work: &Work) -> Option<Reviewed> {
+        None
+    }
+    /// The newest flame-graph recording of the repository of `project`.
+    fn recording(&self, _project: &ProjectInfo) -> Option<Recording> {
+        None
+    }
 }
 
 /// What Argus knows about new work.
@@ -139,6 +158,7 @@ struct Shared {
     writes: Mutex<()>,
     runs: Runs,
     talks: Talks,
+    afters: Afters,
 }
 
 /// A poisoned lock only means another thread panicked; the data is still whole.
@@ -146,14 +166,48 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The position behind the last issue of a column.
-fn end_of(issues: &[Issue], column: Status) -> f64 {
+/// The position behind the last issue of a kind, which is behind the last one of each
+/// of its columns.
+fn end_of(issues: &[Issue], kind: Status) -> f64 {
     issues
         .iter()
-        .filter(|i| i.status == column)
+        .filter(|i| i.status == kind)
         .map(|i| i.position)
         .fold(0.0, f64::max)
         + 1.0
+}
+
+/// Move an issue to the end of `kind`, as Argus does by itself when work starts or a plan
+/// is saved. It leaves a column of its own only when that one is of another kind.
+fn move_to(rows: &Rows, issue: &mut Issue, kind: Status) -> Result<()> {
+    if !issue.column.is_empty() {
+        let columns = rows.columns(&issue.project_id)?;
+        if !columns.iter().any(|c| c.id == issue.column && c.kind == kind) {
+            issue.column.clear();
+        }
+    }
+    issue.status = kind;
+    issue.position = end_of(&rows.issues(&issue.project_id)?, kind);
+    Ok(())
+}
+
+/// The column `id` of a project, for an issue that is put into it.
+/// The column an issue without one of its own stood in under `before`, when `after`
+/// still has that column and would show the issue in another one. An issue that stood
+/// in the first column only because no column had its status is left to that rule.
+fn stays_in<'a>(before: &[Column], after: &'a [Column], issue: &Issue) -> Option<&'a Column> {
+    let was = before.get(shown_in(before, issue))?;
+    if was.kind != issue.status {
+        return None;
+    }
+    let at = after.iter().position(|c| c.id == was.id)?;
+    (shown_in(after, issue) != at).then(|| &after[at])
+}
+
+fn column_of(rows: &Rows, project_id: &str, id: &str) -> Result<Column> {
+    let columns = rows.columns(project_id)?;
+    let found = columns.into_iter().find(|c| c.id == id);
+    found.ok_or_else(|| anyhow!("no such column: {id}"))
 }
 
 impl Shared {
@@ -209,6 +263,7 @@ fn issue_json(names: &Names, issue: &Issue, run: &Shown) -> Value {
         "branch": issue.branch, "worktree": issue.worktree, "session_id": codex, "plan": issue.plan,
         "created_at": issue.created_at, "updated_at": issue.updated_at, "run": run,
         "use": issue.pick, "routes": route::all(names, issue),
+        "column": issue.column, "service": issue.service, "tasks": issue.tasks,
     })
 }
 
@@ -256,6 +311,16 @@ impl Board {
                 self.answer(&**host, id, || Rows(host.store()).issue(id))
             }
             ("GET", ["issues", id, "items"]) => self.items(&**host, id, call.param("after")),
+            ("GET", ["issues", id, "after"]) => {
+                // GitHub is asked for the user alone, not for a caller on another machine.
+                let remote = call.param("remote").is_some_and(|v| v != "0" && v != "false");
+                let at_work = |dir: &Path| self.shared.runs.work_in(dir);
+                self.shared.afters.of(&**host, id, remote && call.local, &at_work)
+            }
+            // The app has no PUT of its own: a POST replaces the list as well.
+            ("PUT" | "POST", ["columns"]) => {
+                self.put_columns(&**host, call.param("project").as_deref().unwrap_or(""), call.body)
+            }
             ("POST", ["contexts"]) => self.create_context(&**host, call.body),
             ("POST", ["contexts", id]) => self.update_context(&**host, id, call.body),
             ("DELETE", ["contexts", id]) => self.delete_context(&**host, id),
@@ -282,21 +347,27 @@ impl Board {
     }
 
     /// The issues and contexts of one project or ("") of all, issues in the
-    /// order of the board.
+    /// order of the board, and the columns of that project's board. All projects
+    /// together have the six columns of the kinds.
     fn list(&self, host: &dyn Host, project_id: &str) -> Result<Value> {
         // The runs first, as in `answer`.
         let runs = self.shared.runs.all_shown();
         let rows = Rows(host.store());
         let mut issues = rows.issues(project_id)?;
         let contexts = rows.contexts(project_id)?;
+        let columns = match project_id {
+            "" => default_columns(),
+            project_id => rows.columns(project_id)?,
+        };
         // Asked often while a model works: the projects are looked at only when
         // there is nothing to show.
         if !project_id.is_empty() && issues.is_empty() && contexts.is_empty() {
             project(host, project_id)?;
         }
+        let at = |i: &Issue| shown_in(&columns, i);
         issues.sort_by(|a, b| {
-            (&a.project_id, a.status)
-                .cmp(&(&b.project_id, b.status))
+            (&a.project_id, at(a))
+                .cmp(&(&b.project_id, at(b)))
                 .then(a.position.total_cmp(&b.position))
                 .then(a.number.cmp(&b.number))
         });
@@ -306,7 +377,46 @@ impl Board {
             "issues": issues.iter().map(shown).collect::<Vec<_>>(),
             "contexts": contexts.iter().map(context_json).collect::<Vec<_>>(),
             "codex": { "path": host.codex() },
+            "columns": columns,
         }))
+    }
+
+    /// Replace the columns of a project's board. An issue of a column that is gone
+    /// keeps its status and stands in the first column of it from then on; one whose
+    /// column is of another kind now has that kind as its status.
+    fn put_columns(&self, host: &dyn Host, project_id: &str, body: &Value) -> Result<Value> {
+        if project_id.is_empty() {
+            bail!("`project` is required: columns belong to the board of one project");
+        }
+        let project = project(host, project_id)?;
+        let f = Fields::of(body)?;
+        let _writes = lock(&self.shared.writes);
+        let rows = Rows(host.store());
+        let before = rows.columns(&project.id)?;
+        let mut columns = f.columns(&before)?;
+        for column in columns.iter_mut().filter(|c| c.id.is_empty()) {
+            column.id = new_id("column");
+        }
+        let now = host.now();
+        let mut moved = Vec::new();
+        for mut issue in rows.issues(&project.id)? {
+            match columns.iter().find(|c| c.id == issue.column) {
+                // An issue without a column of its own stands where its status puts it.
+                // When the new list would show it elsewhere and the column it stood in
+                // is still there, that column becomes its own and it stays.
+                _ if issue.column.is_empty() => match stays_in(&before, &columns, &issue) {
+                    Some(column) => (issue.status, issue.column) = (column.kind, column.id.clone()),
+                    None => continue,
+                },
+                Some(column) if column.kind == issue.status => continue,
+                Some(column) => issue.status = column.kind,
+                None => issue.column.clear(),
+            }
+            issue.updated_at = now;
+            moved.push(issue);
+        }
+        rows.put_columns(&project.id, &columns, &moved, now)?;
+        Ok(json!({ "columns": columns }))
     }
 
     fn create_issue(&self, host: &dyn Host, body: &Value) -> Result<Value> {
@@ -316,11 +426,14 @@ impl Board {
             f.project_id()?.ok_or_else(|| anyhow!("`project_id` is required"))?,
         )?;
         let now = host.now();
+        let column = f.column()?.unwrap_or("");
         let mut issue = Issue {
             id: new_id("issue"),
             title: f.new_title()?,
             body: f.long("body")?.unwrap_or_default(),
             status: f.status()?.unwrap_or_default(),
+            service: f.service()?.unwrap_or_default(),
+            tasks: f.tasks()?.unwrap_or_default(),
             contexts: f.contexts()?.unwrap_or_default(),
             branch: f.branch()?.unwrap_or_default(),
             worktree: checked_worktree(host, &project.id, f.worktree()?.flatten())?,
@@ -333,6 +446,11 @@ impl Board {
             let _writes = lock(&self.shared.writes);
             let rows = Rows(host.store());
             check_contexts(&rows, &issue.project_id, &issue.contexts)?;
+            if !column.is_empty() {
+                // The column says the status, whatever was sent beside it.
+                issue.status = column_of(&rows, &issue.project_id, column)?.kind;
+                issue.column = column.to_string();
+            }
             let others = rows.issues(&issue.project_id)?;
             issue.position = end_of(&others, issue.status);
             rows.add_issue(&mut issue, &others)?;
@@ -350,6 +468,7 @@ impl Board {
         let (title, text, plan) = (f.title()?, f.long("body")?, f.long("plan")?);
         let (status, position, contexts) = (f.status()?, f.position()?, f.contexts()?);
         let (branch, pick) = (f.branch()?, f.pick()?);
+        let (column, service, tasks) = (f.column()?, f.service()?, f.tasks()?);
         let worktree = match f.worktree()? {
             Some(sent) => Some(checked_worktree(host, &project_id, sent)?),
             None => None,
@@ -359,10 +478,18 @@ impl Board {
                 check_contexts(rows, &project_id, &contexts)?;
                 issue.contexts = contexts;
             }
-            let moved = status.filter(|s| *s != issue.status);
-            if let Some(status) = moved {
-                issue.status = status;
-                if position.is_none() {
+            // A column says the status, whatever was sent beside it. A status alone is
+            // what an app from before the columns sends: the issue goes to the first
+            // column of it.
+            let place = match column {
+                Some("") => Some((status.unwrap_or(issue.status), String::new())),
+                Some(id) => Some((column_of(rows, &project_id, id)?.kind, id.to_string())),
+                None => status.map(|status| (status, String::new())),
+            };
+            if let Some((status, column)) = place {
+                let moved = status != issue.status || column != issue.column;
+                (issue.status, issue.column) = (status, column);
+                if moved && position.is_none() {
                     issue.position = end_of(&rows.issues(&project_id)?, status);
                 }
             }
@@ -376,6 +503,11 @@ impl Board {
                 issue.body = text;
             }
             if let Some(plan) = plan {
+                // The tasks are the ones the plan names: a plan changed by hand is read
+                // again, unless the tasks come with it.
+                if tasks.is_none() && plan != issue.plan {
+                    issue.tasks = tasks::read_again(&plan, &issue.tasks);
+                }
                 issue.plan = plan;
             }
             if let Some(branch) = branch {
@@ -386,6 +518,12 @@ impl Board {
             }
             if let Some(pick) = pick {
                 issue.pick = pick;
+            }
+            if let Some(service) = service {
+                issue.service = service;
+            }
+            if let Some(tasks) = tasks {
+                issue.tasks = tasks;
             }
             issue.updated_at = host.now();
             Ok(())
@@ -406,6 +544,7 @@ impl Board {
         rows.delete_issue(id)?;
         self.shared.runs.forget(id);
         self.shared.talks.forget(id);
+        self.shared.afters.forget(id);
         Ok(json!({ "deleted": true }))
     }
 
