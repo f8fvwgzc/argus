@@ -32,10 +32,9 @@ use gpui::{
     StyledText, Subscription, Task, Window, div, px,
 };
 use gpui_component::button::Button;
-use gpui_component::notification::Notification;
 use gpui_component::table::{Column, TableDelegate, TableEvent, TableState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Map, Value};
 
 use crate::api;
@@ -49,6 +48,7 @@ use crate::theme::{self, Palette};
 use crate::ui::cache::{empty_row, mixed_text, note, read_only_table};
 use crate::ui::drawer::{self, api_message, task_title};
 use crate::ui::icons;
+use crate::ui::overlay::Notice;
 use crate::ui::rules::{bold_ranges, content_width};
 use crate::ui::sheet::{self, Col, Fact, Fit, Fitted, Pair};
 use crate::ui::widgets::{self, UNKNOWN, counted, js_round, n, nn, pct, rate, to_fixed, when};
@@ -1005,12 +1005,12 @@ impl SessionsView {
                             "sessions view: import-history imported {}, skipped {}, background {}, unreadable {}",
                             answer.imported, answer.skipped, answer.background, answer.unreadable
                         );
-                        window.push_notification(Notification::success(import_message(&answer)), cx);
+                        Notice::ok(import_message(&answer)).show(window, cx);
                         this.state.update(cx, |state, cx| state.refresh(cx));
                     }
                     Err(error) => {
                         info!("sessions view: import-history failed: {error:?}");
-                        window.push_notification(Notification::error(api_message(&error)), cx);
+                        Notice::failed(api_message(&error)).show(window, cx);
                     }
                 }
                 cx.notify();

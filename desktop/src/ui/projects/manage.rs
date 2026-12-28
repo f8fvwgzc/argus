@@ -21,15 +21,16 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dialog::DialogId;
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 
 use super::data;
 use crate::api::projects::{Project, Service};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
+use crate::ui::overlay::{self, Width};
 use crate::ui::widgets::{self, Tone};
 use crate::ui::{icons, parts};
 
@@ -187,7 +188,7 @@ fn quiet(text: impl Into<SharedString>, p: &Palette) -> AnyElement {
 }
 
 fn button(id: &'static str, label: &'static str) -> Button {
-    Button::new(id).label(label).small().rounded(theme::RADIUS_BUTTON)
+    overlay::button(id, label)
 }
 
 /// The project a sheet is opened for, if it is still listed.
@@ -215,15 +216,8 @@ struct NewForm {
 pub fn open_new(state: &Entity<AppState>, window: &mut Window, cx: &mut App) {
     let state = state.clone();
     let form = cx.new(|cx| NewForm::new(state, window, cx));
-    let opened = form.clone();
-    let dialog = window.open_dialog(cx, move |dialog, _, _| {
-        let form = form.clone();
-        dialog
-            .title("New project")
-            .w(px(520.))
-            .content(move |content, _, _| content.child(form.clone()))
-    });
-    opened.update(cx, |form, cx| {
+    let dialog = overlay::open("New project", Width::Form, &form, window, cx);
+    form.update(cx, |form, cx| {
         form.dialog = Some(dialog);
         form.folder.update(cx, |input, cx| input.focus(window, cx));
     });
@@ -344,7 +338,7 @@ impl NewForm {
 }
 
 impl Render for NewForm {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let empty = self.root(cx).is_empty();
         let at = self.refusal.as_deref().map(field_of);
@@ -360,28 +354,21 @@ impl Render for NewForm {
                     .disabled(self.sent)
                     .on_click(cx.listener(|this, _, window, cx| this.choose(window, cx))),
             );
-        v_flex()
+        let body = v_flex()
             .gap(theme::MD)
             .child(field("Folder", folder, refusal(Field::Folder), &p))
             .child(field("Name", Input::new(&self.name), refusal(Field::Name), &p))
-            .child(quiet(NEW_NOTE, &p))
+            .child(quiet(NEW_NOTE, &p));
+        let foot = overlay::foot()
+            .child(overlay::cancel("project-new-cancel", self.sent).on_click(|_, window, cx| window.close_dialog(cx)))
             .child(
-                h_flex()
-                    .pt(theme::XS)
-                    .gap(theme::SM)
-                    .child(div().flex_1())
-                    .child(
-                        button("project-new-cancel", if self.sent { "Close" } else { "Cancel" })
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        button("project-make", "Make project")
-                            .primary()
-                            .loading(self.sent)
-                            .disabled(empty || self.sent)
-                            .on_click(cx.listener(|this, _, window, cx| this.make(window, cx))),
-                    ),
-            )
+                button("project-make", "Make project")
+                    .primary()
+                    .loading(self.sent)
+                    .disabled(empty || self.sent)
+                    .on_click(cx.listener(|this, _, window, cx| this.make(window, cx))),
+            );
+        overlay::inside(body, foot, window)
     }
 }
 
@@ -404,15 +391,8 @@ pub fn open_rename(state: &Entity<AppState>, id: &str, window: &mut Window, cx: 
     let Some(project) = listed(state, id, cx) else { return };
     let state = state.clone();
     let form = cx.new(|cx| RenameForm::new(state, &project, window, cx));
-    let opened = form.clone();
-    let dialog = window.open_dialog(cx, move |dialog, _, _| {
-        let form = form.clone();
-        dialog
-            .title("Rename project")
-            .w(px(420.))
-            .content(move |content, _, _| content.child(form.clone()))
-    });
-    opened.update(cx, |form, cx| {
+    let dialog = overlay::open("Rename project", Width::Form, &form, window, cx);
+    form.update(cx, |form, cx| {
         form.dialog = Some(dialog);
         form.name.update(cx, |input, cx| input.focus(window, cx));
     });
@@ -479,29 +459,24 @@ impl RenameForm {
 }
 
 impl Render for RenameForm {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
-        v_flex()
+        let body = v_flex()
             .gap(theme::MD)
             .child(field("Name", Input::new(&self.name), self.refusal.clone(), &p))
-            .child(quiet("Leave it empty to use the found name again.", &p))
+            .child(quiet("Leave it empty to use the found name again.", &p));
+        let foot = overlay::foot()
             .child(
-                h_flex()
-                    .pt(theme::XS)
-                    .gap(theme::SM)
-                    .child(div().flex_1())
-                    .child(
-                        button("project-rename-cancel", if self.sent { "Close" } else { "Cancel" })
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        button("project-rename-save", "Save")
-                            .primary()
-                            .loading(self.sent)
-                            .disabled(self.sent)
-                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                    ),
+                overlay::cancel("project-rename-cancel", self.sent).on_click(|_, window, cx| window.close_dialog(cx)),
             )
+            .child(
+                button("project-rename-save", "Save")
+                    .primary()
+                    .loading(self.sent)
+                    .disabled(self.sent)
+                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+            );
+        overlay::inside(body, foot, window)
     }
 }
 
@@ -513,20 +488,10 @@ impl Render for RenameForm {
 pub fn ask_remove(state: &Entity<AppState>, id: &str, window: &mut Window, cx: &mut App) {
     let Some(project) = listed(state, id, cx) else { return };
     let (state, id, name) = (state.clone(), project.id.clone(), project.name.clone());
-    let title = format!("Remove {name} from Argus?");
-    window.open_alert_dialog(cx, move |alert, _, _| {
-        let (state, id, name) = (state.clone(), id.clone(), name.clone());
-        alert
-            .title(title.clone())
-            .description(REMOVE_NOTE)
-            .show_cancel(true)
-            .ok_text("Remove")
-            .ok_variant(ButtonVariant::Danger)
-            .on_ok(move |_, _, cx| {
-                remove(&state, id.clone(), name.clone(), cx);
-                true
-            })
-    });
+    overlay::Question::new(format!("Remove {name} from Argus?"))
+        .text(REMOVE_NOTE)
+        .deletes("Remove project")
+        .ask(window, cx, move |_, cx| remove(&state, id.clone(), name.clone(), cx));
 }
 
 fn remove(state: &Entity<AppState>, id: String, name: String, cx: &mut App) {
@@ -591,15 +556,8 @@ pub fn open_services(state: &Entity<AppState>, id: &str, window: &mut Window, cx
     let title = format!("Services of {}", project.name);
     let state = state.clone();
     let form = cx.new(|cx| ServicesForm::new(state, &project, window, cx));
-    let opened = form.clone();
-    let dialog = window.open_dialog(cx, move |dialog, _, _| {
-        let form = form.clone();
-        dialog
-            .title(title.clone())
-            .w(px(560.))
-            .content(move |content, _, _| content.child(form.clone()))
-    });
-    opened.update(cx, |form, cx| {
+    let dialog = overlay::open(title, Width::Large, &form, window, cx);
+    form.update(cx, |form, cx| {
         form.dialog = Some(dialog);
         form.add.update(cx, |input, cx| input.focus(window, cx));
     });
@@ -747,7 +705,7 @@ impl ServicesForm {
                 )
                 .child(div().flex_none().w(px(200.)).child(Input::new(&row.name)))
                 .child(
-                    parts::icon_button(
+                    parts::row_button(
                         SharedString::from(format!("service-remove-{at}")),
                         icons::close(),
                         "Remove from the list",
@@ -774,7 +732,7 @@ impl ServicesForm {
 }
 
 impl Render for ServicesForm {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let busy = self.sent.is_some();
         let nothing = self.add.read(cx).value().trim().is_empty();
@@ -783,7 +741,7 @@ impl Render for ServicesForm {
             (None, Some(note)) => Some(quiet(note.clone(), &p)),
             (None, None) => None,
         };
-        v_flex()
+        let body = v_flex()
             .gap(theme::MD)
             .child(quiet(
                 "Folders inside the project. The board and the conversations can be narrowed to one of them.",
@@ -800,32 +758,26 @@ impl Render for ServicesForm {
                             .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
                     ),
             )
-            .children(said)
+            .children(said);
+        let foot = overlay::foot()
             .child(
-                h_flex()
-                    .pt(theme::XS)
-                    .gap(theme::SM)
-                    .child(
-                        button("services-find", "Find again")
-                            .ghost()
-                            .tooltip("Look through the folder for its services, and forget this list")
-                            .loading(self.sent == Some(Sent::Find))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.send(Sent::Find, window, cx))),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        button("services-cancel", if busy { "Close" } else { "Cancel" })
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        button("services-save", "Save")
-                            .primary()
-                            .loading(self.sent == Some(Sent::Save))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.send(Sent::Save, window, cx))),
-                    ),
+                button("services-find", "Find again")
+                    .ghost()
+                    .tooltip("Look through the folder for its services, and forget this list")
+                    .loading(self.sent == Some(Sent::Find))
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.send(Sent::Find, window, cx))),
             )
+            .child(overlay::gap())
+            .child(overlay::cancel("services-cancel", busy).on_click(|_, window, cx| window.close_dialog(cx)))
+            .child(
+                button("services-save", "Save")
+                    .primary()
+                    .loading(self.sent == Some(Sent::Save))
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.send(Sent::Save, window, cx))),
+            );
+        overlay::inside(body, foot, window)
     }
 }
 

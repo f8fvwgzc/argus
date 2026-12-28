@@ -43,6 +43,7 @@ use crate::api::{self, ApiError, Client};
 use crate::cli::{self, DaemonAction, UpdateCheck};
 use crate::log::{debug, info};
 use crate::theme::{self, Appearance};
+use crate::ui::overlay::{NOTICE_STAYS, goes_by_itself};
 use crate::ui::widgets::{DotState, Tone};
 
 /// Status poll period (also while every window is closed: it feeds the menu bar).
@@ -59,8 +60,6 @@ const LOUD_POLLS: u64 = 3;
 const FRAME_REST: Duration = Duration::from_millis(600);
 /// Places kept for going back.
 const HISTORY: usize = 50;
-/// How long an ok/dim message stays.
-const MESSAGE_TTL: Duration = Duration::from_secs(8);
 
 /// The icons of the rail at the left edge of the window. Each one shows its own rows in the
 /// sidebar next to it.
@@ -772,6 +771,8 @@ pub struct Message {
     pub text: SharedString,
     pub tone: Tone,
     pub at: Instant,
+    /// Another number for each message of this run of the app: what names its card.
+    pub serial: u64,
 }
 
 /// Saved preferences (`~/.argus/desktop.json`). Unknown keys are kept, so an older app never
@@ -814,6 +815,11 @@ pub struct Prefs {
     pub panel: Option<String>,
     /// project id -> `last_activity` the user has seen.
     pub seen: BTreeMap<String, i64>,
+    /// Groups of the sidebar by name -> folded. A group that is not named here is as it is at
+    /// first: open, but for the deleted folders. A file from before 0.7.0 names none; something
+    /// else than groups under this key reads as none and leaves the rest of the file as it is.
+    #[serde(deserialize_with = "crate::api::models::lenient")]
+    pub sidebar_folded: BTreeMap<String, bool>,
     #[serde(flatten)]
     pub other: serde_json::Map<String, Value>,
 }
@@ -1174,17 +1180,22 @@ impl AppState {
         .detach();
     }
 
-    /// Shows a message in the global status line. Ok and dim messages fade after a few seconds.
+    /// Shows a message on the card under the page. The rule of every notice holds
+    /// (`ui/overlay.rs`): what went well or only tells something goes by itself after
+    /// [`NOTICE_STAYS`]; a failure and a warning stay until they are closed.
     pub fn say(&mut self, text: impl Into<SharedString>, tone: Tone, cx: &mut Context<Self>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
         let message = Message {
             text: text.into(),
             tone,
             at: Instant::now(),
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
         };
         self.message = Some(message.clone());
-        self._message_timer = matches!(tone, Tone::Ok | Tone::Dim | Tone::Neutral).then(|| {
+        self._message_timer = goes_by_itself(tone).then(|| {
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(MESSAGE_TTL).await;
+                cx.background_executor().timer(NOTICE_STAYS).await;
                 this.update(cx, |state, cx| state.take_back(message.at, cx)).ok();
             })
         });
@@ -2424,6 +2435,24 @@ mod tests {
         assert_eq!((rules.section, rules.page), (Section::Rules, Section::Rules));
         assert_eq!(rules.project.as_deref(), Some("p1"));
         assert!(saved(r#"{"section":"overview"}"#).section == Section::Overview);
+    }
+
+    #[test]
+    fn the_folded_groups_of_the_sidebar_are_kept_and_an_older_file_still_reads() {
+        // A file of 0.6.0 names no group: nothing is lost of it, and no group is named.
+        let old = prefs(r#"{"look":"dark","sidebar_hidden":true,"seen":{"p1":7}}"#);
+        assert!(old.sidebar_folded.is_empty());
+        assert!(old.sidebar_hidden && old.seen["p1"] == 7);
+        // What is folded comes back through the file.
+        let mut kept = old.clone();
+        kept.sidebar_folded.insert("Services".into(), true);
+        kept.sidebar_folded.insert("Deleted folders".into(), false);
+        let read = prefs(&serde_json::to_string(&kept).unwrap());
+        assert_eq!(read, kept);
+        assert_eq!(read.sidebar_folded.get("Services"), Some(&true));
+        // Something else than yes or no for a group does not take the rest of the file with it.
+        let odd = prefs(r#"{"sidebar_hidden":true,"sidebar_folded":"all"}"#);
+        assert!(odd.sidebar_hidden && odd.sidebar_folded.is_empty());
     }
 
     #[test]

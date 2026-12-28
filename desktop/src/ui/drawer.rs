@@ -31,10 +31,9 @@ use crate::api::{self, ApiError};
 use crate::log::{debug, info};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
+use crate::ui::overlay::{self, Side};
 use crate::ui::widgets::{self, UNKNOWN, counted, n, pct, rate, when};
 
-/// Width of the sheet: the page's `min(620px, 100vw)` (the sheet can be resized).
-pub const SHEET_WIDTH: f32 = 620.;
 /// Title of a session whose task is empty.
 pub const NO_TYPED_MESSAGE: &str = "(no typed message)";
 /// Height of one row of the request trace table.
@@ -304,21 +303,10 @@ pub fn open_prompt(state: &Entity<AppState>, prompt: &PromptRewrite, window: &mu
 
 fn show_sheet(view: Entity<DrawerView>, window: &mut Window, cx: &mut App) {
     window.open_sheet(cx, move |sheet, _, cx| {
-        let p = theme::palette(cx);
         let title = view.read(cx).title();
-        sheet
-            .title(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(theme::BODY)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .size(px(SHEET_WIDTH))
-            // The page's drawer has no backdrop: the table behind stays usable.
-            .overlay(false)
-            .bg(p.surface)
+        // Wide, and nothing over the page behind it: the table stays usable.
+        overlay::sheet(sheet, Side::Wide, cx)
+            .title(overlay::sheet_title(title))
             .child(view.clone())
     });
 }

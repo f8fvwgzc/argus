@@ -20,7 +20,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::skeleton::Skeleton;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, Icon, IconName, h_flex, v_flex};
 
 use super::data::ProjectData;
 use super::lanes;
@@ -29,6 +29,7 @@ use crate::api::projects::{ProjectDetail, Worktree};
 use crate::log::info;
 use crate::state::{AppState, RepoTab};
 use crate::theme::{self, Palette};
+use crate::ui::overlay::ButtonHeights as _;
 use crate::ui::widgets::{self, Tone};
 
 /// Height of a map node.
@@ -217,7 +218,7 @@ impl WorktreesView {
                 Button::new(("wt-review", ix))
                     .icon(icons::dense::file_diff())
                     .ghost()
-                    .xsmall()
+                    .dense_icon()
                     .disabled(missing)
                     .tooltip("Show its changes")
                     .on_click(cx.listener(move |this, _, _, cx| this.review(review_path.clone(), cx))),
@@ -226,7 +227,7 @@ impl WorktreesView {
                 Button::new(("wt-reveal", ix))
                     .icon(icons::dense_kit(IconName::ExternalLink))
                     .ghost()
-                    .xsmall()
+                    .dense_icon()
                     .disabled(missing)
                     .tooltip("Reveal in Finder")
                     .on_click(move |_, _, cx| cx.reveal_path(Path::new(&reveal_path))),
@@ -235,7 +236,7 @@ impl WorktreesView {
                 Button::new(("wt-copy", ix))
                     .icon(icons::dense_kit(IconName::Copy))
                     .ghost()
-                    .xsmall()
+                    .dense_icon()
                     .tooltip("Copy path")
                     .on_click(cx.listener(move |this, _, _, cx| this.copy_path(copy.clone(), cx))),
             );

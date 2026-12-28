@@ -10,13 +10,14 @@ use gpui::{
     Styled as _, Window, div, px,
 };
 use gpui_component::button::Button;
+use gpui_component::h_flex;
 use gpui_component::input::TextareaState;
-use gpui_component::{Sizable as _, h_flex};
 
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::chat::picture;
 use crate::ui::composer::Extras;
+use crate::ui::overlay::ButtonHeights as _;
 use crate::ui::widgets::{Tone, wide_tip};
 use crate::ui::{icons, parts};
 
@@ -158,7 +159,7 @@ pub fn extras(pictures: &Entity<Pictures>, input: &Entity<TextareaState>, p: &Pa
 /// The button that asks for picture files.
 pub fn button(id: &'static str, pictures: &Entity<Pictures>) -> AnyElement {
     let pictures = pictures.clone();
-    parts::icon_button(id, icons::image(), "Add pictures. You can also paste or drop them.")
+    parts::row_button(id, icons::image(), "Add pictures. You can also paste or drop them.")
         .on_click(move |_, _, cx| pictures.update(cx, |pictures, cx| pictures.choose(cx)))
         .into_any_element()
 }
@@ -180,12 +181,12 @@ fn shown(pictures: &Entity<Pictures>, input: &Entity<TextareaState>, p: &Palette
             .tooltip(wide_tip(file.to_string_lossy().into_owned()))
             .child(
                 Button::new(("picture-remove", ix))
-                    .icon(icons::dense::close().size(px(10.)).text_color(p.ink))
-                    .xsmall()
+                    .icon(icons::dense::close().size(px(12.)).text_color(p.ink))
+                    // The least size for a click, in the corner of the picture.
+                    .dense_icon()
                     .absolute()
                     .top(px(2.))
                     .right(px(2.))
-                    .size(px(18.))
                     .rounded_full()
                     .bg(p.surface)
                     .border_1()

@@ -16,7 +16,7 @@ use argus_providers::{sign_in_command, Heard, ProviderId, Tokens};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Child;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,16 @@ pub(crate) enum Message {
     Stop(Patience),
     /// It closed its output.
     Output(Report),
+}
+
+/// How a process ended that was waited for.
+struct Ended {
+    /// Somebody asked for its end.
+    stopped: bool,
+    report: Report,
+    code: Option<i32>,
+    /// The end of what it wrote beside its output; nothing of one that was stopped.
+    stderr: String,
 }
 
 /// What the output of a run said.
@@ -206,17 +216,9 @@ fn used(job: &Job, thread: Option<&str>, before: Tokens, own: Option<Tokens>) ->
     own
 }
 
-/// Wait for the process, stop it when asked, and record how it ended.
-/// `counted`: what Argus had counted for its thread before it.
-fn follow(
-    job: &Job,
-    start: &Start,
-    mut child: Child,
-    messages: &Receiver<Message>,
-    stderr: &Receiver<String>,
-    began: Instant,
-    counted: Tokens,
-) {
+/// Wait for the process, stop it when asked, and say how it ended. What it left in its
+/// own group ends with it.
+fn wait(mut child: Child, messages: &Receiver<Message>, stderr: &Receiver<String>) -> Ended {
     let mut report: Option<Report> = None;
     let mut ending: Option<Ending> = None;
     loop {
@@ -263,6 +265,31 @@ fn follow(
         true => String::new(),
         false => stderr.recv_timeout(DRAIN_GRACE).unwrap_or_default(),
     };
+    Ended {
+        stopped,
+        report: report.unwrap_or_default(),
+        code,
+        stderr,
+    }
+}
+
+/// Wait for the process of a run and record how it ended. `counted`: what Argus had
+/// counted for its thread before it.
+fn follow(
+    job: &Job,
+    start: &Start,
+    child: Child,
+    messages: &Receiver<Message>,
+    stderr: &Receiver<String>,
+    began: Instant,
+    counted: Tokens,
+) {
+    let Ended {
+        stopped,
+        report,
+        code,
+        stderr,
+    } = wait(child, messages, stderr);
     eprintln!(
         "argus: issue {}: {} run of {} {} after {} s, exit code {}",
         job.task.issue,
@@ -272,7 +299,6 @@ fn follow(
         began.elapsed().as_secs(),
         code.map_or("none".to_string(), |c| c.to_string()),
     );
-    let report = report.unwrap_or_default();
     let error = match stopped {
         true => None,
         false => failure(job, start, code, &report, &start.redact(&stderr)),
@@ -285,6 +311,102 @@ fn follow(
             answer: report.answer,
         },
     );
+}
+
+/// A CLI that was started for one question outside every conversation: nothing of it
+/// becomes a row, and no issue keeps its thread.
+pub(crate) struct Quiet {
+    start: Arc<Start>,
+    child: Child,
+    messages: Receiver<Message>,
+    stderr: Receiver<String>,
+    began: Instant,
+}
+
+/// Start a CLI for one question outside every conversation. The sender ends it.
+pub(crate) fn start_quiet(start: Start) -> Result<(Quiet, Sender<Message>)> {
+    let name = start.pick.provider.name();
+    let codex = start.pick.provider == ProviderId::Codex;
+    let terminal = codex.then(terminal::variables).flatten();
+    let child = start.command(terminal.as_ref()).spawn();
+    let mut child = child.with_context(|| format!("{name} could not be started"))?;
+    let (sender, messages) = channel();
+    if let Some(mut stdin) = child.stdin.take() {
+        let prompt = start.prompt.clone();
+        std::thread::spawn(move || stdin.write_all(prompt.as_bytes()));
+    }
+    let stderr = keep_tail(child.stderr.take());
+    let start = Arc::new(start);
+    if let Some(stdout) = child.stdout.take() {
+        let (sender, start) = (sender.clone(), start.clone());
+        std::thread::spawn(move || {
+            let report = read_quietly(&start, BufReader::new(stdout));
+            let _ = sender.send(Message::Output(report));
+        });
+    }
+    let quiet = Quiet {
+        start,
+        child,
+        messages,
+        stderr,
+        began: Instant::now(),
+    };
+    Ok((quiet, sender))
+}
+
+/// Read what a CLI says to its end: its last message is the answer.
+fn read_quietly(start: &Start, stdout: impl BufRead) -> Report {
+    let dialect = dialect(start.pick.provider);
+    let mut report = Report::default();
+    each_line(stdout, |line| {
+        let line = start.redact(&String::from_utf8_lossy(line));
+        let Ok(line) = serde_json::from_str::<Value>(&line) else {
+            return;
+        };
+        for event in (dialect.read)(&line, &start.dir) {
+            match event {
+                Event::Thread(id) => report.thread = Some(id),
+                Event::Heard(Heard::Text { text, .. }) => report.answer = Some(text),
+                Event::Done => report.done = true,
+                Event::Failed(error) => report.failed = Some(error),
+                Event::Error(error) => report.error = Some(error),
+                _ => {}
+            }
+        }
+    });
+    report
+}
+
+impl Quiet {
+    /// Wait for its end. The answer, or why there is none, in words for the developer;
+    /// `None` when it was stopped. `what` names it in the log, which gets no text of it.
+    pub(crate) fn answer(self, what: &str) -> Option<Result<String, String>> {
+        let Quiet {
+            start,
+            child,
+            messages,
+            stderr,
+            began,
+        } = self;
+        let name = start.pick.provider.name();
+        let ended = wait(child, &messages, &stderr);
+        eprintln!(
+            "argus: {what} by {name} {} after {} s, exit code {}",
+            if ended.stopped { "stopped" } else { "ended" },
+            began.elapsed().as_secs(),
+            ended.code.map_or("none".to_string(), |c| c.to_string()),
+        );
+        if ended.stopped {
+            return None;
+        }
+        let stderr = start.redact(&ended.stderr);
+        Some(
+            match error_of(name, Mode::Discuss, ended.code, &ended.report, &stderr) {
+                Some(error) => Err(in_words(&start, error)),
+                None => Ok(ended.report.answer.unwrap_or_default()),
+            },
+        )
+    }
 }
 
 /// Why a run that nobody stopped failed, and what to do about it; `None` when
@@ -306,22 +428,28 @@ fn failure(job: &Job, start: &Start, code: Option<i32>, report: &Report, stderr:
             "the {name} thread of this issue is gone, run again to start a new one"
         ));
     }
+    Some(in_words(start, error))
+}
+
+/// The error of a CLI that did not end well, or what to do where it only lacks a sign-in.
+fn in_words(start: &Start, error: String) -> String {
+    let name = start.pick.provider.name();
     if terminal::is_missing(&error) {
         // The user may set it before the next run.
         terminal::forget();
     }
-    if needs_sign_in(dialect, &error) {
-        return Some(match start.cli.key {
-            Some(_) => {
-                format!("{name} could not use the API key. Check it in Settings > AI providers, then try again.")
-            }
-            None => format!(
-                "{name} is not signed in. Run `{}` in Terminal, then try again.",
-                sign_in_command(start.pick.provider)
-            ),
-        });
+    if !needs_sign_in(dialect(start.pick.provider), &error) {
+        return error;
     }
-    Some(error)
+    match start.cli.key {
+        Some(_) => {
+            format!("{name} could not use the API key. Check it in Settings > AI providers, then try again.")
+        }
+        None => format!(
+            "{name} is not signed in. Run `{}` in Terminal, then try again.",
+            sign_in_command(start.pick.provider)
+        ),
+    }
 }
 
 fn needs_sign_in(dialect: &Dialect, error: &str) -> bool {

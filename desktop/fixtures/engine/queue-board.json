@@ -1,0 +1,413 @@
+{
+ "issues": [
+  {
+   "id": "85f06e76f258a586",
+   "project_id": "dd9a09ab91047977",
+   "number": 2,
+   "title": "Worker retries a failed job",
+   "body": "",
+   "status": "backlog",
+   "position": 1.0,
+   "contexts": [],
+   "branch": "",
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1798480406,
+   "updated_at": 1798480413,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "use": null,
+    "started_at": 0,
+    "error": null,
+    "last": ""
+   },
+   "use": {
+    "provider": "claude",
+    "model": "sonnet",
+    "effort": "high"
+   },
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "claude",
+      "model": "sonnet",
+      "effort": "high"
+     },
+     "provider": "Claude",
+     "label": "Sonnet · high",
+     "why": "Chosen for this issue",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "claude",
+      "model": "sonnet",
+      "effort": "high"
+     },
+     "provider": "Claude",
+     "label": "Sonnet · high",
+     "why": "Chosen for this issue",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "claude",
+      "model": "sonnet",
+      "effort": "high"
+     },
+     "provider": "Claude",
+     "label": "Sonnet · high",
+     "why": "Chosen for this issue",
+     "error": null
+    }
+   },
+   "column": "",
+   "service": "services/worker",
+   "tasks": [
+    {
+     "title": "Try a failed job again",
+     "files": [
+      "services/worker/main.go"
+     ],
+     "done": false
+    },
+    {
+     "title": "Count the tries",
+     "files": [
+      "services/worker/main.go"
+     ],
+     "done": false,
+     "detail": "Keep the number of tries with the job.\nCheck: a job is tried three times at most."
+    },
+    {
+     "title": "Say so in the guide",
+     "files": [],
+     "done": false,
+     "detail": "One line under Worker.",
+     "skip": true
+    },
+    {
+     "title": "Name the limit",
+     "files": [
+      "config/limits.toml"
+     ],
+     "done": true
+    }
+   ]
+  },
+  {
+   "id": "42e3d37340f860e1",
+   "project_id": "dd9a09ab91047977",
+   "number": 3,
+   "title": "An issue without a plan",
+   "body": "",
+   "status": "backlog",
+   "position": 2.0,
+   "contexts": [],
+   "branch": "",
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1798480406,
+   "updated_at": 1798480406,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "use": null,
+    "started_at": 0,
+    "error": null,
+    "last": ""
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "",
+      "effort": ""
+     },
+     "provider": "Codex",
+     "label": "Codex's own setting",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "",
+      "effort": ""
+     },
+     "provider": "Codex",
+     "label": "Codex's own setting",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "",
+      "effort": ""
+     },
+     "provider": "Codex",
+     "label": "Codex's own setting",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "",
+   "service": "",
+   "tasks": []
+  },
+  {
+   "id": "1797dd8bea3b4015",
+   "project_id": "dd9a09ab91047977",
+   "number": 1,
+   "title": "Search answers in half the time",
+   "body": "The search page waits too long for the first answer.",
+   "status": "in_progress",
+   "position": 1.0,
+   "contexts": [],
+   "branch": "argus/1-search-answers-in-half-the-time",
+   "worktree": "/data/worktrees/Shop/1-search-answers-in-half-the-time",
+   "session_id": "lab-thread-1",
+   "plan": "# Goal\nThe search page shows its first answer in half the time.\n\n## Files to change\n- services/api/src/search.js\n- config/limits.toml\n- services/web/src/page.js\n\n## Steps\n1. Measure the search call.\n2. Keep the last answers.\n3. Show the time on the page.\n\n## Tests\nThe tests of the API service.\n\n## Risks\nAn answer that is kept too long is an old one.\n\n## Open questions\nNone.\n\n## Tasks\n1. Measure the search call\n   Files: services/api/src/search.js\n   Write down the time of each call in `search`.\n   Check: the log has one line for each call.\n2. Keep the last answers\n   Files: services/api/src/search.js, config/limits.toml\n   Keep the last twenty answers for one minute.\n   Check: a second call with the same words is answered from them.\n3. Show the time on the page\n   Files: services/web/src/page.js\n   Put the time of the last search under the list.\n   Check: the page shows it after a search.\n4. Say so in the guide\n   One paragraph in the guide of the repository.\n   Check: the guide names the limit.",
+   "created_at": 1798480404,
+   "updated_at": 1798480420,
+   "run": {
+    "state": "idle",
+    "mode": "work",
+    "use": {
+     "provider": "codex",
+     "model": "",
+     "effort": ""
+    },
+    "started_at": 1798480419,
+    "error": null,
+    "last": "Task 4 is done. The tests pass."
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "",
+      "effort": ""
+     },
+     "provider": "Codex",
+     "label": "Codex's own setting",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "",
+      "effort": ""
+     },
+     "provider": "Codex",
+     "label": "Codex's own setting",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "",
+      "effort": ""
+     },
+     "provider": "Codex",
+     "label": "Codex's own setting",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "",
+   "service": "services/api",
+   "tasks": [
+    {
+     "title": "Measure the search call",
+     "files": [
+      "services/api/src/search.js"
+     ],
+     "done": true,
+     "detail": "Write down the time of each call in `search`.\nCheck: the log has one line for each call."
+    },
+    {
+     "title": "Keep the last answers for five minutes",
+     "files": [
+      "services/api/src/search.js",
+      "config/limits.toml"
+     ],
+     "done": true,
+     "detail": "Keep the last twenty answers for five minutes.\nRead the time from `config/limits.toml`.\nCheck: a second call with the same words is answered from them."
+    },
+    {
+     "title": "Show the time on the page",
+     "files": [
+      "services/web/src/page.js"
+     ],
+     "done": true,
+     "detail": "Put the time of the last search under the list.\nCheck: the page shows it after a search."
+    },
+    {
+     "title": "Say so in the guide",
+     "files": [],
+     "done": true,
+     "detail": "One paragraph in the guide of the repository.\nCheck: the guide names the limit."
+    }
+   ],
+   "queue": {
+    "state": "done",
+    "at": null,
+    "why": ""
+   }
+  },
+  {
+   "id": "0de55ef756f603c2",
+   "project_id": "dd9a09ab91047977",
+   "number": 4,
+   "title": "Show the price with tax",
+   "body": "The page shows the price without tax.",
+   "status": "in_progress",
+   "position": 2.0,
+   "contexts": [],
+   "branch": "argus/4-show-the-price-with-tax",
+   "worktree": "/data/worktrees/Shop/4-show-the-price-with-tax",
+   "session_id": "lab-thread-11",
+   "plan": "Read the rate, then show both prices.\n\n## Tasks\n1. Read the tax rate\n   Files: config/limits.toml\n   Add `tax_rate` to the settings.\n   Check: the settings are read at the start.\n2. Work out the price with tax\n   Files: services/api/src/search.js\n   Round to two places.\n   Check: 10.00 at 20 percent is 12.00.\n3. Show both prices\n   Files: services/web/src/page.js\n   The price with tax first.\n   Check: the page shows both.\n4. Say so in the guide\n   One line under Prices.\n   Check: the guide names the rate.\n",
+   "created_at": 1798480420,
+   "updated_at": 1798480426,
+   "run": {
+    "state": "idle",
+    "mode": "work",
+    "use": {
+     "provider": "codex",
+     "model": "",
+     "effort": ""
+    },
+    "started_at": 1798480422,
+    "error": null,
+    "last": "Stopped"
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "",
+      "effort": ""
+     },
+     "provider": "Codex",
+     "label": "Codex's own setting",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "",
+      "effort": ""
+     },
+     "provider": "Codex",
+     "label": "Codex's own setting",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "",
+      "effort": ""
+     },
+     "provider": "Codex",
+     "label": "Codex's own setting",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "",
+   "service": "services/web",
+   "tasks": [
+    {
+     "title": "Read the tax rate",
+     "files": [
+      "config/limits.toml"
+     ],
+     "done": true,
+     "detail": "Add `tax_rate` to the settings.\nCheck: the settings are read at the start."
+    },
+    {
+     "title": "Work out the price with tax",
+     "files": [
+      "services/api/src/search.js"
+     ],
+     "done": false,
+     "detail": "Round to two places.\nCheck: 10.00 at 20 percent is 12.00."
+    },
+    {
+     "title": "Show both prices",
+     "files": [
+      "services/web/src/page.js"
+     ],
+     "done": false,
+     "detail": "The price with tax first.\nCheck: the page shows both."
+    },
+    {
+     "title": "Say so in the guide",
+     "files": [],
+     "done": false,
+     "detail": "One line under Prices.\nCheck: the guide names the rate."
+    }
+   ],
+   "queue": {
+    "state": "stopped",
+    "at": 1,
+    "why": ""
+   }
+  }
+ ],
+ "contexts": [],
+ "codex": {
+  "path": "/usr/local/bin/codex"
+ },
+ "columns": [
+  {
+   "id": "backlog",
+   "name": "Backlog",
+   "kind": "backlog",
+   "color": "grey"
+  },
+  {
+   "id": "todo",
+   "name": "Todo",
+   "kind": "todo",
+   "color": "blue"
+  },
+  {
+   "id": "in_progress",
+   "name": "In progress",
+   "kind": "in_progress",
+   "color": "navy"
+  },
+  {
+   "id": "hold",
+   "name": "On hold",
+   "kind": "hold",
+   "color": "amber"
+  },
+  {
+   "id": "done",
+   "name": "Done",
+   "kind": "done",
+   "color": "green"
+  },
+  {
+   "id": "canceled",
+   "name": "Canceled",
+   "kind": "canceled",
+   "color": "grey"
+  }
+ ]
+}

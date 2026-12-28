@@ -34,6 +34,7 @@ use crate::api::chat::{Choice, Field, Question, Thread};
 use crate::api::reviewer::ChangedFile;
 use crate::theme::{self, Palette};
 use crate::ui::chat::{code, column, diff};
+use crate::ui::overlay::ButtonHeights as _;
 use crate::ui::projects::style;
 use crate::ui::{composer, icons, widgets};
 
@@ -492,7 +493,8 @@ impl QuestionCard {
                     .icon(icons::dense::chevron_down().size(px(12.)))
                     .label(words)
                     .ghost()
-                    .xsmall()
+                    // As high as the line it fills ([`MORE`]): the least height for a click.
+                    .dense()
                     .w_full()
                     .rounded(theme::RADIUS_BUTTON)
                     .text_color(dim)

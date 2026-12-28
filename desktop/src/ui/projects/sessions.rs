@@ -427,4 +427,21 @@ mod tests {
             "Write a concrete plan for this issue"
         );
     }
+
+    #[test]
+    fn a_session_of_one_task_or_of_its_rewriting_is_named_after_it() {
+        use crate::ui::widgets::board_texts;
+        let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        // The rewriting of a task has a session of its own in the CLI: whole, and cut as a title is.
+        let asked = board_texts::refine();
+        assert_eq!(session_title(&asked), "Rewrite task 2: Fix the cache");
+        let cut = format!("{}…", &one_line(&asked)[..72]);
+        assert_eq!(session_title(&cut), "Rewrite task 2: Fix the cache");
+        // A session that begins with one task of a plan, and the thread of an issue, whose
+        // first turn was a task: that one keeps the issue's name.
+        assert_eq!(session_title(&board_texts::queue_next()), "Task 2: Say so");
+        assert_eq!(session_title(&board_texts::queue_first()), "Issue #1: Fix the cache");
+        let cut = format!("{}…", &one_line(&board_texts::queue_first())[..64]);
+        assert_eq!(session_title(&cut), "Issue #1: Fix the cache");
+    }
 }

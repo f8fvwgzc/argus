@@ -15,6 +15,7 @@ use gpui_component::{Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex};
 
 use super::ask::{AskView, OpenFolders};
 use super::board::BoardData;
+use super::overlay::Width;
 use super::projects::data::ProjectData;
 use super::projects::sessions::{client_icon, session_title};
 use super::projects::style;
@@ -28,8 +29,8 @@ actions!(argus_search, [SearchUp, SearchDown, SearchNextTab, SearchPreviousTab])
 /// Key context of the panel (bindings in `app.rs`).
 pub const KEY_CONTEXT: &str = "ArgusSearch";
 
-/// Width, distance from the top and height of the panel.
-const WIDTH: f32 = 680.;
+/// Distance from the top and height of the panel. It keeps its own place, near the top, and
+/// takes the width of a large dialog.
 const TOP: f32 = 72.;
 const HEIGHT: f32 = 492.;
 /// Height of a result.
@@ -217,7 +218,7 @@ impl SearchPanel {
             let height = px(HEIGHT).min(window.viewport_size().height - px(TOP + 48.));
             let closed = panel.clone();
             dialog
-                .w(px(WIDTH))
+                .w(Width::Large.px())
                 .margin_top(px(TOP))
                 .px(theme::XL)
                 .py(theme::LG)
@@ -566,16 +567,14 @@ impl Render for SearchPanel {
                             .bordered(false)
                             .prefix(icons::search().size(px(16.)).text_color(p.dim))
                             .when(typed, |input| {
-                                input.suffix(
-                                    parts::icon_button("search-clear", icons::close(), "Clear")
-                                        .with_size(Size::Size(px(24.)))
-                                        .on_click(move |_, window, cx| {
-                                            clear.update(cx, |input, cx| {
-                                                input.set_value("", window, cx);
-                                                input.focus(window, cx);
-                                            });
-                                        }),
-                                )
+                                input.suffix(parts::row_button("search-clear", icons::close(), "Clear").on_click(
+                                    move |_, window, cx| {
+                                        clear.update(cx, |input, cx| {
+                                            input.set_value("", window, cx);
+                                            input.focus(window, cx);
+                                        });
+                                    },
+                                ))
                             }),
                     )
                     .child(

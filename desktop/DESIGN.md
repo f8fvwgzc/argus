@@ -20,7 +20,7 @@ framework Zed is built on. It replaces the browser page for daily use. The page 
 | TLS | The app speaks plain HTTP to `127.0.0.1` only (`ureq` with `default-features = false`). GitHub calls happen in the CLI. |
 | Menu bar | gpui 0.3.0 has no status-item API, so `NSStatusItem` is created with `objc2-app-kit` on the main thread inside `Application::run`. Clicks go through a `futures` mpsc channel into a `cx.spawn` loop. Never call `AsyncApp::update` from an AppKit callback. |
 | Lifetime | `QuitMode::Explicit`. Closing the window keeps Argus in the menu bar and switches the activation policy to `Accessory` (no Dock icon); opening a window switches to `Regular`. Quit only from the menu bar panel, the app menu or Cmd-Q. The proxy is a LaunchAgent, so it keeps running when the app quits (JetBrains Toolbox model). |
-| Look | One window (section 2): a rail of icons, a sidebar whose content follows the chosen icon, a list column where a page has a list, and the content. White pages, cool grey for the rail and the sidebar, navy as the accent, a main button in the colour of the text, no app name drawn anywhere in the window. |
+| Look | One window (section 2): a rail of icons, a sidebar whose content follows the chosen icon, a list column where a page has a list, and the content. White pages, a rail and a sidebar close to white with slim light lines between them, navy as the accent and as the main button, the colours of the statuses on chips and counts, no app name drawn anywhere in the window. |
 | Names | Bundle id `io.github.f8fvwgzc.argus`, LaunchAgent label `io.github.f8fvwgzc.argus.daemon`, CLI `~/.local/bin/argus`, data `~/.argus` (old `~/.lge` migrated, left as a symlink). |
 | Licences | ADAR (MIT, (c) 2026 Mikel García) algorithms may be ported with a header comment and an entry in `THIRD_PARTY_NOTICES.md`; the same holds for Wake (MIT, (c) 2026 Corey Chiu). Their names and logos are not used. |
 
@@ -52,7 +52,7 @@ the window**.
 
 - **Rail** (52 px, `ui/rail.rs`): icons, each with a tooltip that names the place and its key. From the top
   Projects ⌘1, Repository ⌘2 and Dashboard ⌘3; at the foot the button for light and dark, Search ⌘K, Settings ⌘,
-  and a 7 px dot for the engine. The button for light and dark is a moon while the app is light ("Switch to
+  and a 6 px dot for the engine. The button for light and dark is a moon while the app is light ("Switch to
   dark") and a sun while it is dark ("Switch to light"). A click sets the opposite of what shows now and saves
   it as the choice of Settings > Appearance (`Appearance::switched`); a choice that followed macOS becomes Light
   or Dark.
@@ -67,7 +67,10 @@ the window**.
   review, the page of Settings. The tooltip names the place. The shell draws them once, over the sidebar's top;
   with the sidebar hidden they stay where they are, over the column that is then next to the rail.
 - **Sidebar** (224 px, ⌘B hides it, the rail stays; `ui/sidebar.rs`): a 44 px strip that the window buttons lie
-  over, a title (HEADING), then the rows and groups of the chosen icon (table below). At its foot one status line
+  over, a title (HEADING), then the rows and groups of the chosen icon (table below). A group begins with a 1 px
+  line from the sidebar's left edge to its right one (`sidebar_line`) and its name, small and quiet (`LABEL`,
+  medium, `dim`; a group that folds has a small chevron before it). The chosen row is filled softly
+  (`sidebar_active`) and its name is medium. At its foot one status line
   appears when there is something to say: "Connecting…", "Argus is not running" (with Start), a settings error, or
   "Update to 0.6.1". A click on it opens the page of Settings that belongs to it.
 - **List column** (336 px, ⌘\ hides it): only Projects > Conversations and Projects > Reviews have one. Below
@@ -81,7 +84,7 @@ the window**.
 
 | Icon | Title of the sidebar | Rows | Groups | List column | Content |
 |---|---|---|---|---|---|
-| Projects ⌘1 | the chosen project, or "All projects" | Board (open issues), Conversations ("2 live": sessions that run or wait), Reviews (their number) | Services (only for a project that has them); Projects ("All projects", then every project with its number of sessions and a dot while it runs or waits); "New project"; Deleted folders | Conversations: a control "Chats, Sessions, Live" and the list of that kind. Reviews: the reviews, newest first. Board: none | the board or an issue (section 8); a chat or the page that starts one (section 14); a session; a live session as it happens; a review's chat or the page that starts one (section 9) |
+| Projects ⌘1 | the chosen project, or "All projects" | Board (open issues), Conversations ("2 live": sessions that run or wait), Reviews (their number) | Projects ("All projects", then every project with its number of sessions and a dot while it runs or waits); "New project"; Services (only for a project that has them); Deleted folders | Conversations: a control "Chats, Sessions, Live" and the list of that kind. Reviews: the reviews, newest first. Board: none | the board or an issue (section 8); a chat or the page that starts one (section 14); a session; a live session as it happens; a review's chat or the page that starts one (section 9) |
 | Repository ⌘2 | the chosen project, or "Repository" | Worktrees (their number), Branches, Changes, Tables, Flame graph | Projects (every project with its number of worktrees); "New project"; Deleted folders | none | that view of the chosen project's repository; "Pick a project" while none is chosen |
 | Dashboard ⌘3 | "Dashboard" | Dashboard | Activity: Sessions, Prompts. Savings: Savings, Rules, Replay, Cache. Graph: Folders | none | that page |
 | Settings ⌘, | "Settings" | none | AI: AI providers, Code review. Projects: Board. Engine: Proxy, Codex, Tokens. App: Appearance, Updates | none | that page |
@@ -98,9 +101,28 @@ keeps the place that is left for Back (50 steps). The question "is this on the s
   again. Choosing another project closes the issue, chat, session and review that were open and forgets the
   service. The menu "…" behind the title has Rename, Services and, for a project the user made, Remove from
   Argus (section 4).
-- **Services** (the group under Projects): "All services", then one row for each service of the chosen project with
+- **Projects of one name** (two clones named "repo") are told apart by the folder above each, dim, at the
+  right of the row before the number: "repo  client-a", "repo  client-b". It takes as many folders as it needs
+  ("one/app", "two/app"). Projects of one name in ONE folder (two neighbours the user gave the same name) have
+  nothing above them that differs: they show their own folders ("api", "web"). A project whose name no other
+  has shows the name alone (`sidebar::told_apart`).
+  - The words are at most 84 px wide and are cut where what stays in sight differs (`sidebar::cut_for`;
+    10 letters surely stay): at their front, so that the end stays ("…roject-alpha", "…project-beta"), and at
+    their end only when every word begins in its own way and two of them end alike
+    ("alpha-customer-project", "beta-customer-project"). A
+    cut that leaves the same letters in two rows tells nothing apart. The tooltip of the row has the whole path.
+  - Words that differ only in the middle read the same under both cuts; the tooltip tells them apart
+    then.
+- **Services** (the group under the projects and "New project", so that a project with many services never pushes
+  the list of projects out of sight): "All services", then one row for each service of the chosen project with
   its open issues and its path as the tooltip. A click narrows the board, the sessions and the live sessions to
   that service (`Place::service`, the service's path); a second click on it shows all again. Chats have no service.
+  A project with more than 8 services lists the first 8 and a row "Show all 20"; with all of them listed the row
+  says "Show fewer". The service that is chosen is always among the 8 that are listed
+  (`sidebar::listed_services`). Which project shows all of them is forgotten when the app quits.
+- **Folded groups.** A click on the name of a group folds it and opens it again. Which groups are folded is kept
+  in the preferences (`sidebar_folded`, the name of the group and yes or no) and holds for both icons. A file
+  from before 0.7.0 has no such key: then every group is open but "Deleted folders".
 - **Remembered**: the icon, the part, the kind of conversation, the project, the view of the repository and the
   window's frame (`~/.argus/desktop.json`). Settings is never the place the app opens on. A file of 0.5.5 that
   names "board", "chat", "live", "reviews" or "projects" opens the place that took its role. Conversations opens
@@ -125,9 +147,11 @@ keeps the place that is left for Back (50 steps). The question "is this on the s
   main window, not a window of its own. The sidebar lists its eight pages in four groups, and Back and Forward work
   as everywhere. A page is the strip, a title, one sentence, and cards with hairlines between their rows, at most
   720 px wide. Asked for while no window is open, it opens the main window on that page.
-- **Messages** ("Saved", an error with what failed) are a small card in a row of its own under the page, so it never covers a message
-  box or a button. An error stays until it is closed; that of a chat goes with the next try there. The pages of
-  Settings show a notification of the library instead.
+- **Messages** ("Saved", an error with what failed) are notices, by the one rule of "Sizes" below: 320 px wide, at
+  the bottom in the middle of the content. Most pages show the card in a row of its own under the page, so it never
+  covers a message box or a button; the pages of Settings and of the Dashboard show notices over the page. What
+  went well goes by itself after 5 seconds; an error stays until it is closed, and that of a chat goes with the
+  next try there.
 - **Drag** the window by the strip over a page, a page's header or the first line over what is read; a double click
   there does what macOS does with a title bar.
 
@@ -241,9 +265,9 @@ keeps the place that is left for Back (50 steps). The question "is this on the s
   preferences is still `review`): a worktree against the merge base with the default branch, files left and diff
   right, one above the other when the page is narrower than 600 px. Opened from a chat or an issue it shows the
   worktree their folder is in; when there is none it says so, without the changes of another one. Its card ends
-  with Commit, Push and Create pull request, each only while there is something to do for it. A click opens a sheet
-  that names the branch and says what git will do; only the button of the sheet does it. What was typed in a sheet
-  waits for the step while the app runs, also without the sheet and the window. **Tables** and **Flame graph** are
+  with Commit, Push and Create pull request, each only while there is something to do for it. A click opens a dialog
+  (640 px, "Sizes" below) that names the branch and says what git will do; only the button of the dialog does it.
+  What was typed in a dialog waits for the step while the app runs, also without the dialog and the window. **Tables** and **Flame graph** are
   full pages (section 13).
   - A project the user made of a plain folder is no git repository: Worktrees, Branches and Changes then say "Not a
     git repository" in one sentence and ask git nothing; Tables and Flame graph stay. When the folder of such a
@@ -267,46 +291,50 @@ Colours, type, spacing, radii, motion and fixed widths are constants in `theme.r
 `theme::palette(cx)`. Rows, headers, badges, cards and empty states are built once in `ui/parts.rs` and
 `ui/widgets.rs`. Views never use a raw hex or a font size that is not there.
 
-**Colour.** Grey, black and navy. White pages, a sidebar and a list one soft step below them, the rail one step
-further, a light line between the columns. Light is the default; dark or "follow the system" in Settings. Every
-field of `Palette`, with the values of `theme.rs`:
+**Colour.** Grey and navy, and the eight colours of the statuses. White pages; the sidebar one soft step below
+them and the rail one more, both close to white (in the dark: close to the page, each a step darker); a slim
+light line between the columns. Light is the default; dark or "follow the system" in Settings. Every field of
+`Palette`, with the values of `theme.rs`:
 
 | Role | Light | Dark | Use |
 |---|---|---|---|
 | `window` | `#ffffff` | `#111318` | full pages, the header over what is read |
 | `surface` | `#ffffff` | `#171a21` | what is read, cards, tables, menus, dialogs |
-| `rail` | `#f1f2f5` | `#090a0d` | the rail |
-| `sidebar` | `#f6f7f9` | `#0c0e12` | the sidebar |
+| `rail` | `#f7f8fa` | `#0d0f13` | the rail |
+| `sidebar` | `#fbfbfc` | `#0f1116` | the sidebar |
 | `sidebar_ink` | `#3a3f4b` | `#c6cad3` | text of its rows |
-| `sidebar_line` | `#e4e6eb` | `#20232b` | the line right of the rail and of the sidebar |
-| `sidebar_active` | `#e7e9ee` | `#232733` | its selected row (hovered: 55%) |
+| `sidebar_line` | `#e8eaee` | `#20232b` | the line right of the rail and of the sidebar; the line over a group of the sidebar |
+| `sidebar_active` | `#eef0f4` | `#1e222b` | its selected row, a soft fill (hovered: 55%) |
 | `sidebar_active_ink` | `#0f1320` | `#f3f4f7` | text of the selected row |
 | `list` | `#fafafb` | `#0f1115` | the list column |
 | `list_hover` | `#f0f1f4` | `#1a1d24` | a row of it under the pointer |
 | `list_active` | `#e6eaf3` | `#1c2740` | a selected row outside the sidebar |
-| `hairline` | `#e7e8ec` | `#262931` | 1 px lines |
+| `hairline` | `#e9eaee` | `#262931` | 1 px lines: under a strip, around a card, a chip and a column of the board, under the head of a column |
 | `line_strong` | `#d9dce3` | `#353945` | borders of inputs and message boxes; a board card under the pointer |
 | `muted` | `#eff0f3` | `#20232b` | badges, the user's bubble, icon circles, empty tracks |
 | `hover` | `ink` at 3.5% | white at 4% | a row under the pointer on any surface |
 | `fill` | `#eff0f3` | `#1f222a` | quiet buttons, the search field |
-| `fill_hover` | `#e5e7ec` | `#292d37` | the same under the pointer; the count of a board column |
+| `fill_hover` | `#e5e7ec` | `#292d37` | the same under the pointer |
 | `fill_active` | `#d9dce3` | `#333845` | the same while pressed |
 | `ink` | `#0f1320` | `#eceef2` | text |
 | `dim` | `#5b6170` | `#a0a6b4` | everything that is not the main text |
 | `icon` | `#808591` | `#6e7583` | an icon at rest: in the rail, next to a row. Never text |
-| `accent` | `#1f3a6e` | `#8aa6e6` | navy: links, the running dot, the line of the chosen tab, progress, the border of a field that has the focus |
+| `accent` | `#1f3a6e` | `#8aa6e6` | navy: links ("New issue" at the foot of a column, "Clear"), the running dot, the line of the chosen tab, progress, the border of a field that has the focus, a filter that is on |
 | `accent_hover` | `#2a4a88` | `#9db5ec` | a link under the pointer |
 | `accent_active` | `#172d57` | `#7794d8` | a link while pressed |
-| `accent_soft` | `accent` at 9% | `accent` at 16% | a place something can be dropped on |
+| `accent_soft` | `accent` at 9% | `accent` at 16% | a place something can be dropped on; the ground of a filter that is on and of a link of a column under the pointer |
 | `on_accent` | `#ffffff` | `#0b1020` | text on the accent, on `bad` and on `navy_grad` |
-| `primary` | `#0f1320` | `#eceef2` | the main button: black, white in the dark; what the library colours like it (a ticked box, a switch that is on) |
-| `primary_hover` | `#232838` | `#ffffff` | the main button under the pointer |
-| `primary_active` | `#000000` | `#d9dce3` | the main button while pressed |
-| `on_primary` | `#ffffff` | `#0b1020` | text on the main button |
-| `page_grad` | `#ffffff` to `#f5f6f9` | `#151922` to `#11141a` | the 44 px strip over the content, from its top to its line |
-| `board_grad` | `#f4f5f8` to `#eceef3` | `#12151b` to `#0d0f13` | a column of the board, from its top to its foot |
+| `primary` | `#1f3a6e` | `#8aa6e6` | the main button: navy, the light navy in the dark (the accent, step for step); what the library colours like it (a ticked box, a switch that is on) |
+| `primary_hover` | `#2a4a88` | `#9db5ec` | the main button under the pointer |
+| `primary_active` | `#172d57` | `#7794d8` | the main button while pressed |
+| `on_primary` | `#ffffff` | `#0b1020` | text on the main button: white, dark in the dark |
+| `page_grad` | `#ffffff` to `#f8f9fb` | `#151922` to `#11141a` | the 44 px strip over the content, from its top to its line |
+| `column` | `#f6f7f9` | `#0d0f13` | the flat pale ground of a column of the board |
+| `board_grad` | `column` twice | `column` twice | a column was a gradient up to 0.6.0; kept for code that reads it |
 | `navy_grad` | `#243760` to `#10151f` | `#8aa6e6` to `#5f7cc6` | bars of progress: the bar of a card whose run goes on, the bar of the tasks |
-| `status` | `#7d8390 #1f3a6e #3366f0 #0f8f94 #18794e #b87503 #c62a32 #8b4fd0` | `#8b92a0 #8296c4 #4c8dff #2db6c8 #56c789 #d9a741 #ff7a70 #b58cf0` | the eight colours a status of a board can have: grey, navy, blue, teal, green, amber, red, violet |
+| `status` | `#7d8390 #1f3a6e #3366f0 #0f8f94 #18794e #b87503 #c62a32 #8b4fd0` | `#8b92a0 #8296c4 #4c8dff #2db6c8 #56c789 #d9a741 #ff7a70 #b58cf0` | the eight colours a status of a board can have: grey, navy, blue, teal, green, amber, red, violet; as a dot |
+| `status_text` | `#596070 #1f3a6e #2553d4 #0a6c70 #146c45 #8a5200 #b4232b #7440b8` | `#a3a9b6 #9db0dc #7aa9ff #4cc6d6 #6fd29b #e0b455 #ff8f86 #c3a1f4` | the same eight as a step that is read: the words of a status chip, the number in the count box of a column |
+| `status_soft` | `status` at 14% | `status` at 18% | the same eight as a soft tint: the count box of a column |
 | `success` | `#18794e` | `#56c789` | exit code 0, added lines, finished work |
 | `warn` | `#9a5b00` | `#d9a741` | something waits for the user |
 | `bad` | `#c62a32` | `#ff7a70` | what failed, a button that deletes |
@@ -318,17 +346,35 @@ field of `Palette`, with the values of `theme.rs`:
   what is seen and not read (an icon, a dot, a bar of progress, the main button) at least 3; a line between two
   columns stays between 1.1 and 1.6, so it is there and light. All three are tested in `theme.rs` for both modes,
   with the stops of the gradients as grounds.
-- There are three text colours: `ink`, `dim` and `accent`. State is a dot and a word, never a filled badge.
-- The main button is black (white in the dark) and the accent is navy. The library's main button, and what it
-  colours like it (a ticked box, a switch that is on), take `primary`; its links, its progress and the border of a
-  field that has the focus take `accent`.
+- The regions: the page is the lightest, the sidebar one soft step below it and the rail one more (each step a
+  contrast between 1.01 and 1.06, tested). They are divided by lines of 1 px and never by a shadow.
+- There are three text colours: `ink`, `dim` and `accent`. Words take another colour in two cases only, and in
+  both the colour says what state they are in:
+  - The words of a chip that says a status, and the number in the count box of a board column, take the text
+    step of that status' colour (`status_text`, at least 4.5 on a page, a card, a column and on its own tint,
+    tested for both modes). State is a dot and a word, never a filled badge: a chip is outlined, and the only
+    tinted grounds are the count box of a column (`status_soft`, a contrast between 1.1 and 1.6 to the column,
+    tested) and the marks of a proposal.
+  - The words of something that failed take `bad`, the words of something that waits for the user take `warn`
+    ("Not saved"), and what was added and removed takes `success` and `bad`: the counts of the lines of a diff,
+    and the words that come and go in a proposal for a task (section 8, "The marks of a proposal"). The colour
+    never says it alone: a failure has its sentence, a count its sign, and a marked word a line under or
+    through it.
+- The main button is navy with white text, and the light navy with dark text in the dark: `primary` is the
+  accent and its steps (under the pointer, while pressed), which a test holds. The library's main button, and
+  what it colours like it (a ticked box, a switch that is on), take `primary`; its links, its progress and the
+  border of a field that has the focus take `accent`.
+- A link, such as "New issue" at the foot of a column, takes `accent`; under the pointer `accent_hover` on
+  `accent_soft`.
 - A gradient is made with `theme::gradient(angle, stops)`, in Oklab, with the angle as in CSS (180 runs from the
   top to the bottom). Only an element of the app takes one; the library's controls take plain colours.
 - A status stores the name of its colour (`StatusColor`: `grey`, `navy`, `blue`, `teal`, `green`, `amber`, `red`,
   `violet`), never a value, so both modes and the contrast test keep working. A name this version does not know
-  is drawn grey (`Palette::status_named`).
+  is drawn grey (`Palette::status_named`). `Palette::status_tone` and `status_tone_named` give the three steps of
+  one colour together (`StatusTone`: `dot`, `text`, `soft`).
 - The token mix is always shown with its names. The tokens are called thinking; reasoning is the word for the
-  level. A count in a list or a header is a plain number; the count of a board column stands in a small box.
+  level. A count in a list or a header is a plain number; the count of a board column stands in a small box with
+  the soft tint of the column's colour.
 
 **Type.** SF Pro (`.SystemUIFont`); SF Mono, or Menlo, for paths, ids and code.
 
@@ -349,11 +395,18 @@ On the card of a question nothing of a path is cut.
 **Spacing** on a 4 px grid: `XS` 4, `SM` 8, `MD` 12, `LG` 16, `XL` 20, `XXL` 24; `ICON_GAP` 6 between an icon
 and its text everywhere. Pages have 24 px at the sides, the list column 16.
 
-**Radius.** `RADIUS_BADGE` 6 for badges; `RADIUS_BUTTON` 8 for buttons and inputs, which the library's controls
+**Radius.** `RADIUS_BADGE` 6 for chips; `RADIUS_BUTTON` 8 for buttons and inputs, which the library's controls
 take; `RADIUS_ROW` 9 for rows, boxes inside a page and the buttons of the rail; `RADIUS_BOARD_CARD` 10 for a card in
-a column of the board; `RADIUS_CARD` 14 for panels, dialogs, cards and the columns of a board.
+a column of the board; `RADIUS_COLUMN` 12 for a column of the board; `RADIUS_CARD` 14 for panels, dialogs and cards.
+A chip has one shape everywhere (`parts::chip_box`): `CHIP` 22 px high, radius 6, `LABEL` medium on one line. A
+badge (`parts::badge`, `parts::outline_badge`), a pill (`widgets::pill`), the chip of a status
+(`parts::status_chip`) and a filter of the board are made of it; only ground, border and colour differ. A dot that
+says a state or a status has one size: `DOT` 6 px (`parts::dot`, `widgets::state_dot`). A button with words in the
+head of a page is made with `parts::head_button` (`BUTTON` 28 px high, radius 8, its icon through
+`parts::head_icon`), an icon alone in a head with `parts::icon_button` (28 px square): the size of a head's
+buttons is set there and nowhere else. An icon alone in a row is 24 px square (`BUTTON_SMALL`).
 
-**Buttons**: 24 px high in rows and headers, 32 in dialogs and Settings.
+**Buttons**: three heights, 24, 28 and 32, and one radius: see "Sizes" below.
 
 **Icons** (`ui/icons.rs`): Lucide only, as thin lines of one weight. Lucide draws on a 24 px grid with a line of
 2; Argus draws a line of 1.5 (`icons::STROKE`). An icon drawn at 12 px or smaller keeps the line of 2, because 1.5
@@ -362,16 +415,12 @@ for an icon of the library's bundle. `icons::Assets` serves the library's bundle
 inside its own controls have the same weight; it stands in place of `gpui_kit_assets::Assets` wherever an app
 context is made.
 
-**Shadow.** None on content at rest. Menus, dialogs, the search panel and the floating panel of an issue have
-one; a card of the board has one only under the pointer.
+**Shadow.** None on content at rest: regions, columns, cards and chips are told apart by a 1 px line and by
+their ground. Menus, dialogs, the search panel and the floating panel of an issue have one; a card of the board
+has one only under the pointer and while it is dragged, and the approved plan of an issue has one while it goes
+up into the head (section 8).
 
-**Motion.** Three lengths, set on the library's theme too: `MOTION_FAST` 120 ms when a control answers (a hover
-that fades, a mark that appears), `MOTION` 180 ms when a place comes in, `MOTION_SLOW` 280 ms when a panel slides.
-The content fades in over 180 ms with `ease_out_quint`, once for each place (`theme::enter`, keyed by
-`Place::enter_key`) and never when a poll answers. The floating panel of an issue slides in over `MOTION_SPRING`
-420 ms on `theme::spring()`, `1 − e^(−6.5t)·cos(8t)`: fast at the start, about a tenth past its place, then at
-rest. The running dot breathes only while it is visible. With macOS Reduce motion nothing pulses, what would
-fade in is shown at once, and the moving bar of a board card stands still in the middle of its track.
+**Motion**: the lengths, the ways and what "Reduce motion" does: see "Motion" below.
 
 **Window.** `WINDOW_DEFAULT` 1320×820 when it opens for the first time, `WINDOW_MIN` 1040×640. A full page is
 `page_width(window)` wide, what the rail, the sidebar and its own two sides of 24 px leave: 716 px in the smallest
@@ -380,8 +429,8 @@ window (`PAGE_MIN`; no table and no row of numbers may be wider), 996 px in the 
 Native full screen (green button, ⌃⌘F). Keys: ⌘1 Projects, ⌘2 Repository, ⌘3 Dashboard, ⌘, Settings, ⌘K search,
 ⌘N a chat, ⌘[ ⌘] back and forward, ⌘B (and ⌃⌘S) the sidebar, ⌘\ the list, ⌘R refresh, ⌘W closes the window, ⌘Q
 quits, Esc closes what is open. The View menu has the same places and commands. In a dialog Return presses the
-button that has the focus and no other. A question ("Delete this issue?") and "Post to GitHub" begin at Cancel,
-the Push sheet at its button.
+button that has the focus. "Post to GitHub" begins at Cancel, a step of git (Push, Commit) at its button. In a
+question Return presses the main button, unless that button deletes: then Return does nothing ("Sizes" below).
 
 **States.** When the daemon lacks something the app needs, every page says the same: "The Argus engine is older than this app. Choose
 Set Up Argus… in the Argus menu to update it." Every region has loading (skeletons in the final shape), empty (one sentence and the action that
@@ -390,6 +439,143 @@ fills it) and error (what failed) states. After an outage the last numbers stay.
 **Smoothness.** HTTP and the CLI run on the background executor; a poll notifies only when its answer changed;
 long lists use `uniform_list`, `v_virtual_list` or `DataTable`; while every window is hidden only the 3 s status
 poll of the menu-bar panel runs.
+
+#### Sizes
+
+One set of sizes for everything that lies over a page, and for every button. The numbers are constants in
+`theme.rs`; the shapes are made in ONE file, `ui/overlay.rs`, and no other file writes the width of a dialog or of
+a sheet, or the height of a button in one.
+
+**Dialogs** sit in the middle of the window, over a dimmed page.
+
+| Width | Constant | Use it for | In the app |
+|---|---|---|---|
+| 360 | `DIALOG_SMALL` | a question with two buttons | every question: remove a project; delete an issue, a context, a graph, a review, a profile, a key; stop Argus; re-enable a rule |
+| 480 | `DIALOG` | a form with a few fields | New project, Rename |
+| 640 | `DIALOG_LARGE` | a list, or a long text | Services, a context, a step of git, Post to GitHub; the search panel |
+
+- A dialog has a title, a body and a foot. The body scrolls inside when it is long; the title and the foot stay.
+  A dialog is at most 600 px high, and never higher than the window less 16 px over and under it: in the smallest
+  window (640 high) the whole dialog is in view.
+- The buttons stand in the foot at the bottom right: Cancel, then the main one, 8 px apart, each 32 high
+  (`BUTTON_LARGE`). After the request went out Cancel says "Close". Something else the dialog can do, which is
+  not its main button, stands at the left of the foot ("Find again", "Delete context"). When that deletes, it
+  only opens the question: a button that changes its own words for a second click would be pressed twice by a
+  double click.
+- Esc cancels. A form also has a close button at its top right. A click beside a form does not close it: what
+  was typed would be lost.
+- A question (`overlay::Question`) has no close button and is not closed by a click beside it: it is answered.
+  Return presses its main button, unless that button deletes.
+- A button that deletes, removes or cannot be undone is red, says what goes ("Delete graph", "Remove project",
+  never "Delete" or "OK" alone), and is never what Return presses.
+- The search panel takes the large width and keeps its own place, 72 px under the top edge: it grows downwards
+  while its list fills.
+
+**Sheets** come in from the right edge, under the title strip, as high as the window.
+
+| Width | Constant | Use it for | In the app |
+|---|---|---|---|
+| 320 | `SHEET_NARROW` | a few facts about what is chosen | none yet |
+| 480 | `SHEET` | one thing to read and to change | a task of the plan of an issue |
+| 640 | `SHEET_WIDE` | a long text | a session with its requests, a prompt before and after |
+
+- Every sheet is made with `overlay::sheet` and one of its three widths (`Side::Narrow`, `Standard`, `Wide`).
+- The page behind a sheet is not dimmed and stays in use: a click on another row of the list shows that row in
+  the sheet. This holds for every sheet.
+- Esc closes it, and the close button at its top right. Its title is one line; a cut title has the whole of it as
+  its tooltip. Buttons at its foot are 32 high, as in a dialog.
+- A page that has the room keeps it free beside the sheet: the page of an issue does so in a window of 1,200 px
+  or more, so the list of tasks and the buttons under it stay in view. In a narrower window the sheet lies over
+  the right part of the page.
+
+**Notices** tell what happened. One rule for all of them:
+
+| | |
+|---|---|
+| Width | 320 (`TOAST_WIDTH`) |
+| Place | at the bottom, in the middle of the content (what is right of the sidebar and the list) |
+| Goes by itself | after 5 seconds, when it says that something went well or only tells something |
+| Stays until it is closed | a failure, a warning, and whatever leaves something to do |
+| Lines | at most two when it goes by itself, the rest in its tooltip; all of its text when it stays |
+| At once | the card of the page, and over it at most three notices |
+
+There are two ways to show one, with the same look (the ground of a card, a hairline, radius 14, text of 12 px in
+the colour of its tone):
+
+- `AppState::say(text, tone)` shows the card under the page: a line of its own at the foot of the content, so it
+  never covers a message box or a button. A newer message takes the place of the one before. It fades in.
+- `overlay::Notice` lies over the page, for a page that tells more than one thing at a time (the pages of
+  Settings and of the Dashboard). While the card shows, the notices stand over it, never on it.
+
+Something that needs a decision is never a notice: it is a question, or a line in the page with its button.
+
+**Buttons** have three heights and one radius, 8 (`RADIUS_BUTTON`).
+
+| Height | Constant | How | Where |
+|---|---|---|---|
+| 24 | `BUTTON_SMALL` | `.small()`; `.dense()` in a table whose text is 12 px; `parts::row_button` for an icon alone | in a row, a card, a list, a bar inside a page; an icon alone in a row |
+| 28 | `BUTTON` | `parts::head_button`, `.head()`; `parts::icon_button` for an icon alone | in the head of a page or of a list: every button there, with words or without; the icons in the head of a sheet and of the panel of an issue |
+| 32 | `BUTTON_LARGE` | `overlay::button` | in a dialog and at the foot of a sheet |
+
+A button that is an icon only has a tooltip that says what it does, and is at least 24 by 24, also where its icon
+is 12 (`.dense_icon()`). No button is lower than 24. The same holds for a mark that is clicked and has no
+words: a colour of a status in Settings > Board is a ring of 18 in a room of 24 by 24, and the room takes the
+click.
+
+#### Motion
+
+Seven lengths. The first three are also the lengths of the library's own controls. What moves from one place of
+a page to another (the approved plan of an issue, the panel that grows out of its chip) is built in ONE file,
+`ui/motion.rs`.
+
+| Length | Constant | When |
+|---|---|---|
+| 120 ms | `MOTION_FAST` | a control answers: a hover that fades, a mark that appears |
+| 180 ms | `MOTION` | a place comes in; a dialog comes in |
+| 280 ms | `MOTION_SLOW` | a panel slides |
+| 420 ms | `MOTION_SPRING` | nothing since 0.7.0: the floating panel of an issue slid in on the spring in 0.6.0. The value and `theme::spring()` are kept |
+| 240 ms | `MOTION_IN` | what lies over a page comes in: the card of a message, the panel of an issue out of its chip, the message box of an issue after the approval |
+| 150 ms | `MOTION_OUT` | it leaves, faster than it came: the panel of an issue back into its chip |
+| 400 ms | `MOTION_MOVE` | a large part of a page moves to another place and stays in view: the approved plan of an issue goes up into the head |
+
+Three ways to move, each a curve from 0 to 1 over the length:
+
+| Way | Function | Curve | When |
+|---|---|---|---|
+| in | `theme::ease_enter()` | Bezier (0, 0, 0.38, 0.9): fast at first, slower at its place | something comes in |
+| out | `theme::ease_leave()` | Bezier (0.2, 0, 1, 0.9): slow at first, then fast | something leaves |
+| move | `theme::ease_move()` | Bezier (0.2, 0, 0.38, 0.9): slow, fast, slow | something goes from one place to another |
+
+Beside them: the content of a place fades in over 180 ms with `ease_out_quint`, once for each place
+(`theme::enter`, keyed by `Place::enter_key`) and never when a poll answers. The running dot breathes only while
+it is visible. The card of a message fades in over `MOTION_IN` on `ease_enter`, without moving.
+
+What comes in fades, or moves a short way (a dialog a few pixels, a notice less than 100, the message box of an
+issue 96). Two things go from one place to another, both on the page of an issue (section 8): the approved plan
+goes up into the chip of the head, once, and the panel grows out of that chip and goes back into it. GPUI cannot
+make a box smaller with what is in it, so what moves is a box whose place, width and height change while what
+it carries keeps its width and is cut at the box's edges (`motion::fly`, `grow`, `shrink`); what leaves is drawn
+until its way has ended (`motion::Leaving`). On its way a box takes no clicks. What leaves is whole for two thirds
+of its way and fades in the last one; what comes has faded in after the first third.
+Leaving is shorter than coming. Nothing moves when a poll answers.
+
+A movement belongs to the moment of its click and does not outlive it. Each part is started by a click and ends
+by its own length; all of it is forgotten when the page is left, when another issue is opened and when the
+engine refuses the start (`issue::Moves`). What follows another movement (the message box and the panel after
+the plan has gone up) plays only when that movement ended at most 400 ms ago, so a page that was not drawn
+meanwhile shows itself as it is. A later visit of a page never plays the way in again.
+
+**Reduce motion** (macOS, Accessibility, Display): what would come in once is shown at its end at once, with
+no fade and no slide; what repeats stands still at its start. So nothing pulses, a place, a dialog and a message
+are there at once, and the moving bar of a board card stands still in the middle of its track. The movements of
+`ui/motion.rs` do not move then: what leaves fades where it stands and what comes fades in at its place, each in
+120 ms at most (`motion::REDUCED`), so the approved plan fades on the page, and the message box and the panel
+fade in where they belong. The order of things does not change with it, and a notice stays its 5 seconds.
+
+**What the library decides** and the app cannot set without changing it: a dialog comes in over 180 ms and is at
+most as high as the window less 16 px over and under it; a sheet slides over 150 ms; a notice slides in over 400 ms
+and out over 200, has a shadow, and shows its close button only under the pointer, 20 px and without a tooltip;
+the close button of a dialog and of a sheet has a name for a screen reader, and no tooltip.
 
 ## 3. Module map (`desktop/src`)
 
@@ -409,10 +595,12 @@ poll of the menu-bar panel runs.
 | `cli.rs` | foundation | finds the CLI (`~/.local/bin/argus`, then `~/.local/bin/lge`, then a path from settings) and runs subcommands with `--json` on the background executor |
 | `state.rs` | foundation | `AppState` entity: polling (status 3 s, projects 5 s while visible), last-good snapshot, errors, seen-marks, prefs (`~/.argus/desktop.json`); where the user is (`Place`, `Rail`, `Section`, `ProjectPart`, `ConvKind`, `RepoTab`, `SettingsPage`), the history of places, and the `shows_*` questions |
 | `ui/shell.rs` | foundation | the window: rail, sidebar, list column and content, the window buttons, which view a place shows, the fade of a place that comes in, the message card |
+| `ui/overlay.rs` | foundation | everything that lies over a page, in one set of sizes ("Sizes" in section 2): the dialogs (`open`, `inside`, `foot`, `button`), a question (`Question`), a sheet at the right edge (`sheet`), a notice (`Notice`, and the words of the message card), and the heights of a button (`ButtonHeights`) |
+| `ui/motion.rs` | foundation | movement between two places of a page ("Motion" in section 2): where an element was drawn last (`Seen`, `watch`), a way between two places (`Route`, `Pin`, `slot`), a box that goes along it (`fly`: gone at its end; `grow`, `rest`, `shrink`: the panel out of a chip and back), what leaves and is still drawn (`Leaving`, `still_leaving`), and the short fade that takes their place with "Reduce motion" (`REDUCED`) |
 | `ui/rail.rs` | foundation | the rail of icons: the three places, the button for light and dark, Search, Settings, the dot of the engine |
 | `ui/work.rs` | foundation | what the Projects icon shows: the board or an issue, a chat, a session, a live session or a review, each view made when its part is shown and kept |
 | `ui/sidebar.rs` | foundation | what the sidebar lists for each icon of the rail, the menu of the chosen project, and its status line |
-| `ui/parts.rs` | foundation | the parts every page is built of: sidebar rows, the buttons of the rail, the strip over the content with the place in words, page and reader headers, list rows, badges, cards, dialogs, empty states |
+| `ui/parts.rs` | foundation | the parts every page is built of: sidebar rows, the buttons of the rail, the strip over the content with the place in words, page and reader headers, the buttons of a head (`head_button`, `icon_button`), list rows, the one chip shape and the one dot, badges, cards, empty states |
 | `ui/search.rs`, `ui/ask.rs` | foundation | the ⌘K panel, and its tab "Ask the code" |
 | `ui/reader.rs` | conversations | the header over a conversation and its facts |
 | `ui/widgets.rs`, `ui/icons.rs` | foundation | shared pieces: rows, state dot, section header, empty state, number/byte/percent/time formatters (ported verbatim from the web page's JS); the Lucide icons the default bundle lacks |
@@ -424,7 +612,9 @@ poll of the menu-bar panel runs.
 | `ui/chats/mod.rs`, `data.rs`, `list.rs`, `start.rs`, `page.rs`, `words.rs` | chats | section 14: the view of Conversations > Chats; the chats and every change to them (one entity, shared with the menu-bar panel); the list; the page that starts a chat; the open chat; states, facts and groups in words |
 | `ui/chats/follow.rs`, `question.rs`, `model.rs`, `pictures.rs`, `draft.rs` | chats | what of a chat is here already and what to ask for; the card of a question and which key answers; the buttons of access, model and level, and what of them is sent; the pictures of a message; what was typed and not sent |
 | `ui/board/mod.rs`, `data.rs`, `columns.rs`, `card.rs`, `filter.rs`, `context.rs` | board | section 8: the view of Projects > Board; the board's data, the columns of each project and every change to an issue or a context; the head, the filter row and the columns; a card; what narrows the board; the dialog of a context |
-| `ui/board/issue.rs`, `conversation.rs`, `panel.rs`, `plan.rs`, `stages.rs`, `then.rs`, `talk.rs`, `pending.rs`, `place.rs`, `after.rs` | board | section 8, the page of an issue: `issue.rs` is the header strip and the page while the issue is planned, `conversation.rs` the conversation with its message box, `panel.rs` the floating panel of an issue that is worked on, `plan.rs` the tasks with their tick boxes, `stages.rs` the four stages, `then.rs` the words of the group "Then"; `pending.rs` knows which answers count while something is on its way, `place.rs` is the branch and worktree of an issue, `talk.rs` follows what is said in it, `after.rs` keeps what is known of an issue's work after its run and says when the engine is asked |
+| `ui/board/issue.rs`, `conversation.rs`, `panel.rs`, `plan.rs`, `stages.rs`, `then.rs`, `talk.rs`, `pending.rs`, `place.rs`, `after.rs` | board | section 8, the page of an issue: `issue.rs` is the header strip, the page before the plan is approved and the plan on its way up into the head at the approval; `conversation.rs` the bar at the foot of a plan, the conversation with its message box and the line of the queue over it; `panel.rs` the chip of the plan in the header and the floating panel that grows out of it; `plan.rs` the list of the tasks with their boxes and marks, and the one box for all; `stages.rs` the four stages, `then.rs` the words of the group "Then"; `pending.rs` knows which answers count while something is on its way, `place.rs` is the branch and worktree of an issue, `talk.rs` follows what is said in it, takes along what a model proposes for a task, and draws a task the queue sent as a marker row, `after.rs` keeps what is known of an issue's work after its run and says when the engine is asked |
+| `ui/board/task_sheet.rs` | board | section 8, the sheet of one task at the right edge: the tabs Task and Whole plan, the fields with Save and Discard and whose words they hold when the task changes elsewhere (`news`), what was typed and not saved for each task, "Your ideas" and the request to a model to rewrite the task, its proposal with Reject, Edit first and Accept, a proposal that is out of date, and the read-only view of a task that is done or at work |
+| `ui/board/marks.rs` | board | section 8, the marks of a proposal: two texts compared word by word, and character by character where a script puts no spaces between its words (`diff`: what stays, what goes, what comes), and drawn as one text with its marks (`text`); no colour of its own, only values of the palette |
 | `ui/board/statuses.rs` | board | Settings > Board: the statuses of a project's board |
 | `ui/board/engine_samples.rs` | board | tests only: the answers an engine of 0.6.0 gave over HTTP, kept in `desktop/fixtures/engine/` with invented folders, read with the app's own types and written again, so that a key the types drop is seen |
 | `ui/reviewer/mod.rs`, `data.rs`, `list.rs`, `start.rs`, `chat.rs`, `claims.rs`, `github.rs`, `settings.rs` | reviewer | section 9; `claims.rs` says which names were not found |
@@ -434,7 +624,7 @@ poll of the menu-bar panel runs.
 | `ui/rules.rs`, `ui/savings.rs` | tabs B | Rules tab (modes, demotions), Savings tab (the proof, the tests, compact what-if); `rules.rs` has the mode buttons and the pending mode both use |
 | `ui/cache.rs`, `ui/folders.rs` | tabs C | Cache tab, Folders tab (add/re-index/remove, browse picker, graphs, prune) |
 | `ui/replay.rs`, `ui/prompts.rs`, `ui/settings.rs` | tabs D | Replay, Prompts, Settings (a place of the main window: its eight pages, incl. proxy, Codex, tokens, updates, appearance) |
-| `ui/projects/mod.rs`, `page.rs`, `project.rs`, `sessions.rs`, `worktrees.rs`, `lanes.rs`, `branches.rs`, `review.rs`, `git.rs` | projects UI | phase-2 views: `sessions.rs` is the list of Conversations > Sessions and `page.rs` the session that is read; `project.rs` is the Repository icon, a short header over one of its five views; `review.rs` is the view called Changes; `git.rs` is Commit, Push and Create pull request in Changes, and their sheets |
+| `ui/projects/mod.rs`, `page.rs`, `project.rs`, `sessions.rs`, `worktrees.rs`, `lanes.rs`, `branches.rs`, `review.rs`, `git.rs` | projects UI | phase-2 views: `sessions.rs` is the list of Conversations > Sessions and `page.rs` the session that is read; `project.rs` is the Repository icon, a short header over one of its five views; `review.rs` is the view called Changes; `git.rs` is Commit, Push and Create pull request in Changes, and their dialogs |
 | `ui/projects/manage.rs`, `service.rs` | projects UI | the four dialogs of a project (make one of a folder, rename it, set its services, remove it from Argus); the services of a monorepo as the sidebar and the lists of conversations use them |
 | `ui/projects/data.rs`, `style.rs`, `fixtures.rs` | projects UI | the selected project's detail and commits shared by its views (fetched off the main thread, notify on change); tokens and formats of these views; the debug-only `ARGUS_DESKTOP_FIXTURES=1` switch that answers from `desktop/fixtures/projects` (a constant `false` in release builds); `ARGUS_DESKTOP_FIXTURES_DIR` puts a small folder in front of it, such as one of `desktop/fixtures/chat-*`, one for each state of the page of a chat. The samples answer the writes of 0.6.0 (columns, an issue, a project) as the engine does and keep the result in memory until the app quits |
 | `ui/projects/tables.rs`, `tables_text.rs`, `diagram.rs`, `diagram_view.rs` | projects UI | section 13, Tables: the page, its words and rows, the layout of the diagram, its canvas |
@@ -528,8 +718,8 @@ about, and the dialog stays open with what was typed. Paths and names are never 
   look through the folder and forget the list ("Found 3 services.", or "No services found: this is a plain
   project."); Cancel and Save. A project without services says "No services: this is a plain project."
 - **Remove from Argus** (the same menu, only for a project with `made`): asks once, "Remove shop-mono from Argus?",
-  with "The folder, its issues and its chats stay. A project that Codex worked in stays listed." The keyboard
-  starts at Cancel. After it: "shop-mono was removed from Argus. Its folder was not touched.", or "shop-mono stays
+  with "The folder, its issues and its chats stay. A project that Codex worked in stays listed." The buttons are
+  Cancel and a red "Remove project", which Return does not press. After it: "shop-mono was removed from Argus. Its folder was not touched.", or "shop-mono stays
   listed: Codex worked in its folder, or Argus has a graph of it." When the removed project was the chosen one and
   is gone from the list, the place goes to all projects.
 
@@ -800,6 +990,16 @@ The layout of 0.6.0 (the rail, Settings in the main window, the board, the page 
 project) was checked by tests and in pictures that are drawn without a window from the sample data. It was not
 looked at in a real window before this text was written.
 
+The page of an issue of 0.7.0 (the plan as a list of tasks, the sheet of a task, the marks of a proposal, the
+approval with its movement, the chip, the panel and the line of the queue), the lighter look and the one set of
+sizes were checked by tests and in pictures drawn without a window from the sample data, light and dark, at
+1320×820 and 1040×640. Nothing of it was tried against a real model or the real Codex and Claude programs, and
+the movements were seen as single pictures at chosen moments, not as they run in a window. Some states are
+covered by tests alone and were seen in no picture, because the sample data cannot bring them about: a proposal
+that waits under words that are not saved, fields that hold words for a task that was replaced, a proposal that
+comes back after the engine refused the accept, marks over Chinese or Japanese text, and the line "The plan is
+not approved" while its approval is blocked.
+
 ## 8. The issue board
 
 A board, kept simple: **issues** and **contexts** per project, columns that are the statuses of that project,
@@ -815,10 +1015,15 @@ Projects > Board (`ProjectPart::Board`): the board of the chosen project, or of 
   branch or worktree. An issue links any number of them; their text goes to the model with the issue.
 - **Runs** (by the daemon, with the model the user's settings choose): `discuss` and `plan` run read-only;
   `work` may write, only in the issue's own worktree. The issue is one conversation, whoever answers
-  (section 11). A finished run leaves its changes in the worktree, for Repository > Changes. There the user commits, pushes and
-  opens a pull request, each with a click of its own and after a sheet that names the branch. Argus does none of it
+  (section 11). From 0.7.0 the work of a plan with tasks is a **queue**: the user approves the plan, and the
+  engine sends the chosen tasks to the model one at a time, the next when the turn before ended well (below).
+  A model can also be asked to rewrite one task after the user's ideas (a **refine**): that is a call of its
+  own, which starts only with the user's click, changes nothing of the issue and is no part of its
+  conversation. A finished run leaves its changes in the worktree, for Repository > Changes. There the user commits, pushes and
+  opens a pull request, each with a click of its own and after a dialog that names the branch. Argus does none of it
   on its own, and it never merges.
-- **Start** links a worktree when the issue has none: `git worktree add` at
+- **The start of the work** (the approval of a plan, or "Start" for a plan without tasks) links a worktree when
+  the issue has none: `git worktree add` at
   `<data dir>/worktrees/<repo>/<number>-<slug>` on the new branch `argus/<number>-<slug>`, from the default
   branch. Deleting an issue never deletes a worktree, a branch or a CLI's thread. The menu beside the
   worktree lets the issue go of it: "Use a new worktree" (`{"worktree":null}`, the next work starts from the issue's branch) or "Use a new
@@ -849,8 +1054,12 @@ reason, once while the reason stays the same. The note is for the developer: no 
 
 **What a model is told** (`argus-board/src/prompt.rs`): the rule of the mode, the issue, its contexts and plan,
 then the user's message; a later message with nothing changed goes alone, except the one that brings a late brief (section 11). The issue's conversation shows the
-user's own words ("Make a plan", "Do the work" for the buttons); Sessions and Live show them too where they
-know the form of the prompt.
+user's own words ("Make a plan", "Do the work" for the buttons, "Task 2: <title>" for a task the queue sent); Sessions and Live show them too where they
+know the form of the prompt. They know the two forms of 0.7.0 (`widgets::queue_turn`, `refine_turn`): a turn of
+the queue reads "Task 2: <title of the task>", with the developer's words under it when some went with it, and
+the prompt of a refine reads "Rewrite task 2: <title>". That title is the issue's, the one the prompt begins
+with: the title of a session is cut long before the task itself. The session of an issue's thread keeps the
+name of the issue also when its first turn was a task, because the other tasks follow in it.
 
 | Endpoint | Body → answer |
 |---|---|
@@ -912,10 +1121,69 @@ above; an engine before 0.6.0 sends and takes none of it, and the app then shows
     the last answer again. `review.findings` counts the findings that were not dismissed.
   - An issue that is not known is a 400 with `{"error":"no such issue: <id>"}`.
 
+**From 0.7.0: what a task says, tasks that are left out, the queue, a task rewritten by a model.** All of it is
+added to the calls above, and `docs/ARCHITECTURE.md` (`argus-board`) has every rule. A record without the new
+keys is the one 0.6.0 wrote, and an engine of 0.6.0 reads a record that has them.
+
+- A task is `{"title","files","done"}` and, only when they say something, `"detail"` (what to do and how to check
+  it, at most 4,000 characters) and `"skip": true` (left out of the run). A plan run is asked for two to five
+  lines under each task, and the engine keeps them as its `detail`. `POST board/issues/<id>` with `tasks` keeps
+  both keys; the app always sends the whole list.
+  - The limit of a detail is counted without the space around the text. A longer one that is sent with `tasks`
+    is refused (400, "task 2: `detail` has 4099 characters, at most 4000 are allowed"): what the developer typed
+    is never cut without a word. What a model writes beyond it, in a plan or in a rewritten task, is cut.
+  - In a plan, a numbered line under a task is a line of its detail only when it stands two spaces or a tab
+    deeper than the line of the task. One space more is still a task: the numbers of a list may drift by a
+    space.
+  - A plan that is changed by hand (`plan` without `tasks`) is read again. When its `## Tasks` part reads as
+    before, the list stays whole. Else a task whose title stands keeps its marks, and its files and detail as
+    the list has them, each unless the text says another thing of it than it did.
+  - While the queue runs, a change that leaves no task with the title of the task at work is refused (400,
+    "task 2 is being worked on: change its title when it has ended, or stop the run first"): the run finds its
+    task again by the title when it ends. This holds in the moment between two tasks too, for the next one.
+- **Approving** is `POST board/issues/<id>/run` with `{"mode":"work","queue":true,"message"?}`. The issue then has
+  `"queue":{"state":"on|stopped|failed|done","at":<place in tasks, from 0>|null,"why":""}`, and the first task
+  that is chosen and not done is sent. Each task is one run in the issue's own thread and worktree; when it ends
+  well the engine ticks that task and starts the next by itself, and `run.state` stays `running` from the first
+  to the last. The row of the user for a task is `Task <place+1>: <title>`, with the user's words under it when
+  some came with the request. `stopped`: the user's Stop (`why` is empty), or the engine was stopped or started
+  again while a task ran (`why` is a sentence that says so); `failed`: `why` says how; `done`: `at` is `null`.
+  The same request goes on with a queue that is stopped or failed. It is refused (400, a sentence) when no
+  chosen task is left. `queue` is absent before the approval, and absent again after a plan run saved a new
+  plan. An engine before 0.7.0 does not know `queue` and starts one run for the whole plan.
+  - A queue that does not run follows the list: `at` is the next task that is chosen and not done, and the
+    queue is `done` when none is left. `failed` is only ever said of the task that failed: when that task is
+    ticked or left out, or a task before it is chosen again, the queue is `stopped` with an empty `why`. A
+    stopped queue drops its `why` in the same way when another task becomes the next one, since the sentence
+    spoke of the task it stood at.
+  - A run of work without `queue` ("Continue work") is no turn of the queue. The model is given the whole list
+    with the details, the tasks that Codex ticks in its own list are ticked as in 0.6.0, and the queue follows.
+    So `tasks[n].done` and `queue` can change during a run that is not the queue's.
+- **A refine** is `POST board/issues/<id>/refine` with `{"task":<place from 0>,"note":"<the user's ideas>"}`. It
+  answers `{"task","state":"running|done|failed","title","files","detail","error","by"}`, and
+  `GET board/issues/<id>/items` carries the same as `"refine"` while there is one. `by` is the id of the provider
+  that answers; the model is the one the route for plans names. One per issue: while a model writes one, a
+  second request is refused (400) until the first has ended or is dropped; one that has ended gives way to the
+  next. It counts as one of the four runs while the model writes. It is kept in the running engine only, changes nothing of the issue and writes no row
+  of its conversation. A CLI is asked in a read-only run with a thread of its own, which is not the issue's
+  thread: each such refine leaves one session in that CLI's own list, named "Task N of issue #M: <title>".
+  `DELETE board/issues/<id>/refine` drops the proposal, and stops the model while it writes; it answers
+  `{"deleted":true}` also when there was none. Accepting is the app's `POST board/issues/<id>` with the changed
+  `tasks`, then the `DELETE`: the task takes title, files and detail of the proposal and keeps its tick and its
+  choice. A proposal names its task by its place alone, so the app keeps the title the task had when it asked
+  (`BoardData::refine_out_of_date`).
+- The ideas of the user, the details of the tasks and the proposals are never logged.
+
 In `BoardData`: `columns(project)`, `columns_known(project)` (the engine has said which columns that board has),
 `engine_has_columns()` (`None` until it answered; false for an engine before 0.6.0), `column_of`, `ask_columns`,
-`save_columns`, `move_to_column`, `move_to_kind`, `set_service`, `set_tasks`, `tick_task`, `create_issue_in`,
-`after`, `after_checking`, `check_after`. The columns of the shown project come with `GET board?project=<id>` on
+`save_columns`, `move_to_column`, `move_to_kind`, `set_service`, `tick_task`, `create_issue_in`,
+`after`, `after_checking`, `check_after`; from 0.7.0 `change_tasks`, `choose_task`, `choose_all_tasks`, `run`,
+`approve`, `continue_queue`, `refine`, `drop_refine`, `accept_refine`, `refine_of`, `refining`,
+`refine_out_of_date`. No view sends a list of tasks: a view says what changes (`TaskChange`: a tick, a choice,
+the choice of all, the words of one task), and `change_tasks` makes the list from the issue as the board has it
+at that moment, so a tick the engine set meanwhile is not taken away by an older copy. The conversation of the
+open issue (`GET board/issues/<id>/items`) is asked for every 800 ms while a model works on the issue or
+rewrites one of its tasks; the answer brings the proposal along. The columns of the shown project come with `GET board?project=<id>` on
 arrival and then every 15 s; what the app saves is kept at once. The board itself (`GET board`, every project at
 once, filtered in the app) is asked for every 4 s while it is shown, every second while a model works on an
 issue, and every 15 s while only the sidebar counts its open issues. A change shows at once and is sent in the
@@ -928,14 +1196,15 @@ Projects > Board is the place the app opens on. From the top: the strip ("Projec
 of filters, the columns.
 
 - **Head** (56 px): the name of the board once (the project's name, or "All projects"), "7 open issues", and at
-  the right "Statuses" and the main button "New issue". "Statuses" is there for one project and opens
+  the right "Statuses" and the main button "New issue", both 28 px high (`parts::head_button`). "Statuses" is there for one project and opens
   Settings > Board. On one project "New issue" opens a title field in the column of the kind Backlog that comes
   before the others, or in the leading column of a board without one; on all projects it is a menu "In which
   project?" with the projects whose folder exists, and the pick chooses that project and opens the field on its
   board. On all projects the count ends with "· choose a project to add contexts".
 - **Filters** (40 px): a field "Filter issues" (120 to 240 px wide; it finds the words in a title or a text, or a
   number as `#12`), a menu "Service" when the project has services or one is set ("All services", then each; its
-  label is then "Service: api"), and three chips: "Has a plan", "Running", "With context". While a filter is on,
+  label is then "Service: api"), and three chips: "Has a plan", "Running", "With context" (a chip that is on is
+  ticked, with the accent as its words and border on `accent_soft`). While a filter is on,
   the right end says "Showing 6 of 8 issues" with "Clear", which takes every filter away, the service too. Both
   numbers are counted over the cards the columns hold, done and canceled ones too, so they are not the "open
   issues" of the head. The service is `Place::service`, the same one the sidebar's Services
@@ -945,27 +1214,38 @@ of filters, the columns.
   answered for the columns of the chosen project, the page shows its head and the grey boxes of a board that
   loads, not the six kinds; an engine before 0.6.0 has no columns to give, so its six show at once
   (`columns_answered`). Each column is
-  between 192 and 320 px wide with 8 px between two; a wide window shares its room between them, a narrower one
-  scrolls sideways. A column is a box on `board_grad` with a hairline and radius 14, as high as its cards; past the
-  room of the window its cards scroll inside it. Its head (40 px) has a 6 px dot in the colour of the status, the
-  name, and the count in a small box. A column draws 60 cards, then "Show 12 more". On one project its foot has
-  "New issue": a title field ("What needs doing?") in that column. Return makes the issue and keeps the field for
+  between 188 and 320 px wide with 12 px between two; a wide window shares its room between them, a narrower one
+  scrolls sideways. A column is a flat pale box (`column`) with a hairline around it and radius 12, no shadow, as
+  high as its cards; past the room of the window its cards scroll inside it. Its head (44 px) ends on a hairline
+  of its own and has a 6 px dot in the colour of the status, the name (`BODY`, medium), and the count in a box of
+  20 px with the soft tint of that colour and the number in its text step (grey for Contexts). The cards stand
+  12 px from the column's edges with 10 px between two. A column draws 60 cards, then "Show 12 more". On one
+  project its foot (40 px) has "New issue" as a link in the accent, which starts where the cards do: a title
+  field ("What needs doing?") in that column. Return makes the issue and keeps the field for
   the next one; Esc, or leaving the empty field, closes it. An issue made while the board is narrowed to a service
   gets that service.
 - **Contexts** column: its cards, and on one project "New context" at its foot. Empty, it says "Requirements,
   decisions and transcripts. Link them to issues and the model reads them." A context opens as a dialog: name,
   text, branch; Return in the name or the branch saves. It closes when the daemon has saved it; until then the text
   stays there, with the error when there is one. What was typed and not saved is there again the next time, while
-  the app runs; only Cancel throws it away.
-- **Card** (`card.rs`): `surface`, a hairline, radius 10, padding 10; under the pointer the border is `line_strong`
-  and it has a small shadow. From the top: a badge (a dot in the colour of its status, then the name of its
-  service, or `#12` without one); the title in at most two lines, dim for an issue that is done or canceled; a
-  3 px bar in `navy_grad` while a model works on it (the share of its tasks that is done, or a part that moves
-  when it has no tasks); one dim line of facts joined by "·". The facts: "run failed" with a red dot; then "no
-  plan yet", "plan, no tasks", "plan 2/5" while the issue has no worktree, "task 2 of 5" once it has one; "pull
-  request open" or "pull request merged" when the facts after its run are known; on all projects the name of the
-  project. A done or canceled issue without a plan says nothing of a plan. No dates, no picture of a person, no
-  estimate.
+  the app runs; only Cancel throws it away, and the deletion of the context. "Delete context", at the left of its foot for a context that is
+  saved, only asks (`overlay::Question`, 360 px): "Delete this context?", "It is taken out of every issue that
+  links it. This cannot be undone.", the name of the context, Cancel and a red "Delete context". Only that red
+  button deletes; Return does not press it, and neither does the second click of a double click on the button
+  of the dialog, which lies under the question by then.
+- **Card** (`card.rs`): `surface`, a hairline, radius 10, padding 12, 8 px between its lines, no shadow at rest;
+  under the pointer the border is `line_strong` and it has a small shadow. From the top: a chip (outlined, 22 px
+  high: a dot in the colour of its status, then the name of its service, or `#12` without one, in the text step
+  of that colour); the title in at most two lines, dim for an issue that is done or canceled; a 3 px bar in
+  `navy_grad` while a model works on it (the share of its tasks that is done, or a part that moves when it has no
+  tasks); one dim line of facts (`card::marks`). A fact that is a count is a 12 px icon and a number, a fact that
+  needs a word keeps it: "run failed" with a red dot; then "no plan yet", "plan, no tasks", a list with ticks and
+  `2/5` while the issue has no worktree (in words "plan 2/5"), a tick and `2/5` once it has one ("task 2 of 5");
+  a notebook and the number of contexts the issue links ("2 contexts"); a pull request icon and "open", or a
+  merge icon and "merged", when the facts after its run are known ("pull request open", "pull request merged");
+  on all projects a folder and the name of the project. The tooltip of the line says all of it in the words in
+  brackets, joined by "·". Facts that have no room go to a second line; only a name longer than the card is cut.
+  A done or canceled issue without a plan says nothing of a plan. No dates, no picture of a person, no estimate.
 - **Moving**: a card is dragged to another column or to another place in its own; dropped on a card it stands
   before that card. On the board of one project whose columns are known the app sends the column
   (`move_to_column`: `column`, and the kind as `status` beside it); on all projects, and with an engine before
@@ -978,7 +1258,8 @@ chosen project at the top), the sentence "Each status has a kind that Argus uses
 removed status go to the first status of the same kind. When no status of that kind is left, they stand in
 the first status of the board and keep their kind.", and the group "Statuses": one row for each with a
 field for its name, a menu for its kind (Backlog, Todo, In progress, On hold, Done, Canceled, each with one
-sentence of what Argus does with it), eight dots for its colour, the number of its issues, "Move up", "Move
+sentence of what Argus does with it), eight marks for its colour (a dot of 10 px in a ring of 18, each in a
+room of 24 by 24 that takes the click and has the name of the colour as its tooltip), the number of its issues, "Move up", "Move
 down" and "Remove" (off for the last status that is left). Under them "Add status" (off at 12; it adds "New
 status" of the kind Todo in a colour that is free), and, once something was changed, "Not saved yet", "Reset
 changes" and "Save". Nothing is sent before "Save" (`save_columns`). The engine checks the list, and what it
@@ -996,63 +1277,401 @@ With an engine before 0.6.0 the page says "This engine is older than the app. St
 is updated." and offers nothing; without a project, "No project yet. Open a folder as a project; its board starts
 with six statuses, which are set here."
 
-### The page of an issue (`ui/board/issue.rs`, `conversation.rs`, `panel.rs`)
+### The page of an issue (`ui/board/issue.rs`, `conversation.rs`, `plan.rs`, `task_sheet.rs`, `marks.rs`, `panel.rs`, `talk.rs`)
 
-An issue opens as a page in place of the board, not as a modal. It has two phases on one conversation
-(section 11): **planned** while the issue has no worktree, **worked on** once it has one.
+An issue opens as a page in place of the board, not as a modal. Since 0.7.0 the page has two forms, and one
+movement between them:
 
-- **Header** (44 px, on `page_grad`), the same in both phases: "Board" (back to the board), `#12`, the project,
-  the four stages, and at the right the main button and the icon that deletes the issue ("Delete this issue?",
-  "Its worktree and its branch stay."). The main button is there while the issue is planned: "Start", or a quiet
-  "Start again" when its status is of the kind `done`. While it cannot start it is off and its tooltip says why:
-  "It is answering. Wait for the answer, or stop it.", or what the route of the work says (section 10).
+- **Before approval** (`Issue::awaits_approval`: the issue has no worktree and no queue) the page **is the plan**:
+  head, text, the card "Plan" as a list of tasks, the card "What Codex gets", and one bar at the foot. There is
+  no conversation and no message box.
+- **The approval** is one click on "Approve and start". The plan goes up into a chip in the header, and the
+  message box comes up from the bottom.
+- **After approval** (the issue has a queue, or a worktree) the page is the conversation of section 11 with its
+  message box, as a chat. The plan and what the issue is are behind the chip, in a panel that grows out of it.
+  The engine sends the chosen tasks to the model one by one.
+
+An issue can have a worktree and no queue: it was started before 0.7.0 or from a plan without tasks, or a new
+plan was written in its conversation. Its page is the conversation with the chip and the panel. While it has
+tasks that are chosen and not done, the line over the message box says that the plan is not approved and
+approves it there (below); without such tasks there is no line of a queue.
+
+- **Header** (44 px, on `page_grad`), the same on both faces: "Board" (back to the board), `#12`, the project,
+  the four stages, the chip of the plan once the work was started, and the icon that deletes the issue. Its
+  buttons are those of every head: 28 px high, with words through `parts::head_button`, an icon alone through
+  `parts::icon_button`. The header has no main button: the work is started in the bar at the foot of the plan
+  and goes on at the message box.
+- **Deleting** asks first, with `overlay::Question` (360 px, "Sizes" in section 2): "Delete this issue?", "Its
+  worktree and its branch stay.", Cancel and a red "Delete issue", which Return does not press.
 - **Stages** (`stages.rs`): Plan, Run, Speed, Review, drawn as done (a tick), now (in ink) or still to come
-  (quiet). Plan: no worktree. Run: it has one, and a run goes on or no changes are known. Speed: no run goes on,
-  files were changed, and there is neither a pull request nor a review: the moment to look at a flame graph.
-  Review: a pull request or a review exists. A status of the kind `done` has all four behind it. Without the
-  facts after the run (an engine before 0.6.0) an issue with a worktree stays at Run.
-- **Planned**: one reading column with one scroll; the head of the page is the row at the top of the
-  conversation's list. The title (a field), the status (a menu of the project's statuses), the text ("What should
-  change, and how to check it"), then two cards and the conversation.
-  - Card **Plan**: "2 of 5" and "Edit" (then "Save") in its head; the tasks, numbered, each with a tick box and
-    its files in mono; "Plan text" folded under them. A plan without tasks shows its text. Without a plan: "No
-    plan yet. Talk it through first, or let it write one." and "Make plan". "Edit" changes the plan's text;
-    the engine then reads the tasks again from its `## Tasks` part and keeps the mark of a task whose title
-    stands. A tick sends the whole list of tasks with that one tick changed (`plan.rs`, `set_tasks`).
-  - Card **What Codex gets**: Contexts (add one, take one away, "New context…"), Service (a menu with "None",
-    when the project has services), Branch ("Made when work starts" while there is none), and Folder ("None
-    yet").
-  - The message box ("Ask about this issue") has "Ask" and "Make plan"; under it "Read only until you start the
-    work", and "Read only" for an issue that is done or canceled.
-  - While nothing was said yet, a line under the cards invites: "Talk this issue through with Codex" and how it
-    goes. A done or canceled issue says "This issue is done" (or "… is canceled") and "Nothing was said in its
-    conversation. You can still ask about it."
-  - Title, text and plan are saved when their field loses the focus. The status menu sends the column when the
-    project's columns are known, else the kind.
-- **Worked on**: the page is the conversation with its message box, as a chat. The box has "Ask", "Make plan"
-  and the main button "Continue work"; while a model answers, "Stop". Under it: "Ask: read only. Work: can edit
-  files in 12-fix-cache", the name of the worktree's folder. What the issue is lives in the floating panel.
-- **A plan in the conversation**: where a model writes the files of a task in a line under it (`   Files: a.rs`),
-  markdown would draw the task and its files as one line. The app draws that line by itself, under the task, in
-  small quiet text (`pieces` in `ui/chat.rs`). Only the drawing changes: what is stored and sent stays as it is.
-- **Panel** (`panel.rs`): 300 px wide at the right of the page, 16 px from its top, right and bottom edge,
-  `surface` with a hairline, radius 14 and a shadow. Folded it is a tab at the top right, 30 px high, with "2 of
-  5" or "Issue" (tooltip "Show the issue"). In a window of 1,200 px or more it starts open and the conversation
-  keeps 316 px for it; in a narrower one it starts folded, and opened it lies over the conversation, but never
-  over the message box: the foot of the page (the box and the line over it that says what the model does) then
-  ends at least 16 px left of the panel (`foot_room`), so Stop, Ask, Make plan and Continue work can always be clicked.
-  The user's click wins until another issue is opened. When the work starts while the page is open, it slides in once from
-  40 px below, over 420 ms on the spring of section 2. From the top:
-  - "Issue #12" and the button that folds it; the title (a click changes it);
+  (quiet). Plan: the plan is not approved. Run: it is approved or the issue has a worktree, and a run goes on,
+  the folder is not made yet, or no changes are known. Speed: no run goes on, files were changed, and there is
+  neither a pull request nor a review: the moment to look at a flame graph. Review: a pull request or a review
+  exists. A status of the kind `done` has all four behind it. Without the facts after the run (an engine before
+  0.6.0) an issue with a worktree stays at Run.
+
+#### Before approval: the page is the plan
+
+One reading column (at most 720 px) with one scroll, and under it the bar, which does not scroll.
+
+- **Head and text**: the title (a field in `TITLE`), the status (a menu of the project's statuses, each with the
+  dot of its colour), and the text ("What should change, and how to check it"). Title and text are saved when
+  their field loses the focus; Return saves the title. The status menu sends the column when the project's
+  columns are known, else the kind.
+- Card **Plan**. Its head (40 px) has, from the left: one box for all tasks, "Plan", and at the right "3 of 5
+  chosen" (with ", 1 done" when a task is done already), "Whole plan" (opens the sheet on that tab; tooltip
+  "Read the whole answer of the model that wrote the plan") and "Edit" (then "Save"), which changes the plan's
+  text by hand. The engine then reads the tasks again from its `## Tasks` part. When that part reads as before,
+  the list stays as it is. Else a task whose title stands keeps its marks, and its files and detail as the list
+  has them unless the text says another thing of them than it did: what was changed in the list alone is not
+  lost to an edit of the text.
+  - **The one box for all** (`plan::select_all`, `plan::Chosen`): ticked when every task that is not done is
+    chosen, a dash when some are, empty when none is. A click chooses all, or leaves all out when all are
+    chosen (tooltips "Choose every task", "Leave every task out"). It is off when every task is done.
+  - **A task is one row** (`plan::List`). Box, number and title stand on ONE centre line: a line of a fixed
+    height of 30 px (`plan::LINE`) in which all three are centred, 8 px apart. The box has a room of 18 px
+    (`plan::BOX`), the number ("2.", dim, tabular figures) one of 22 px, and the title is 13 px on one line, cut
+    with "…". A title of more than 40 characters has the whole of it as its tooltip (`plan::may_be_cut`): the
+    narrowest row has room for about 46 letters, so a shorter title is never cut and needs no tooltip that only
+    says it again. At the right end stand what a model does with the task ("Rewriting" with a dot that pulses,
+    a chip "Proposal", a chip "Not rewritten", and in place of all three an amber chip "Out of date" when the
+    plan changed since the rewrite was asked for) and a small arrow. The files stand under the
+    title, where the title begins, in mono at 11 px, dim, on one line; the tooltip lists them one on a line.
+  - A row under the pointer takes `list_hover`, the row of the task that is open in the sheet `list_active`
+    (radius 9). A click on the row opens the sheet for that task; a click in the room of the box is for the box
+    and never opens the sheet.
+  - **The mark in front of a task** (`plan::Mark`, `plan::mark`):
+
+    | Mark | When | Drawn as | Tooltip |
+    |---|---|---|---|
+    | chosen | before approval, `skip` not set | a ticked box | "It goes to the model with the run" |
+    | left out | before approval, `skip` set | an empty box; title dim, files at 60% | "Left out of the run" |
+    | done | before approval | a green check of 12 px and no box, on a soft green ground under the pointer; a click takes the mark away; title dim | "Done already: it goes to no run. Click to take the mark away." |
+    | done | after approval | a ticked box, which the user may untick; title dim | none |
+    | at work | after approval, the task the queue works on | a dot that pulses, no box | "The model works on this task now" |
+    | left out | after approval | a short dim dash, no box; title dim | "Left out of the run" |
+    | waiting | after approval, its turn has not come | an empty box, which the user may tick | none |
+
+  - A click on a mark says what changes (`plan::click`, a `TaskChange`), and the list that is sent is made from
+    the issue as the board has it at that moment (`BoardData::change_tasks`). The task at work and a task that
+    was left out of a run that goes on take no click.
+  - **A task that is done goes to no run, and can always be made one that is not.** Before the approval its
+    check stays a check, so that it is not read as "chosen", and a click on it takes the mark away: the task is
+    then one like the others, with a box, and can be chosen, changed and refined. Without that a task ticked
+    before the approval could neither be chosen nor changed, and a plan with every task ticked could not be
+    started at all. The way back is in the sheet of the task ("Done already", below).
+  - **While a model writes the plan**, one slim line (40 px) stands under the head of the card: a dot that
+    pulses, where the boxes stand, who does what ("Codex writes the plan"; "Writing the plan" when the engine
+    names no one), its last step (dim, cut, whole in its tooltip), the time, and "Stop". A run that ended without
+    a plan says why in a red line: "The plan was not written." and the engine's reason ("The work did not
+    start." for a start that failed).
+  - A plan without tasks shows its text. Without a plan the card says "No plan yet. Let a model write one, with
+    your words for it if you like."
+- Card **What Codex gets**: Contexts (add one, take one away, "New context…"), Service (a menu with "None", when
+  the project has services), Branch ("Made when work starts" while there is none), and Folder ("None yet").
+- **No conversation, no message box.** What was said in an issue before its approval (by an engine before
+  0.7.0) is shown again after the approval.
+- **The bar at the foot** (`conversation::action_bar`), over a hairline, as wide as the reading column. From
+  the left, all centred on one line of 36 px:
+  - a line for words (placeholder "Words for the model"; it grows when more is typed, and the rest stays at
+    its last line);
+  - the model of this issue, as a button (section 10);
+  - "Make plan" while there is no plan (the main button then, with a quiet "Start without a plan" before it),
+    else "Plan again": a plan run with the words of the line;
+  - the main button **"Approve and start"** for a plan with tasks; for a plan in words alone it reads "Start".
+    In an issue that is done or canceled no button of the bar is the main one: nothing waits there. They work
+    all the same.
+  - **The reason line** stands over them, small and dim, while the main button is off and no model writes: a
+    button that is off shows no tooltip, so the reason is said in the page (`conversation::cannot_approve`). It
+    is the first of these that holds: what the route of the work says (section 10); "Save or discard the change
+    in the open task first.", while the open sheet holds a change that is not saved, because the approval sends
+    the task as it is saved and what was typed would not go with it; "Every task is done. Take the mark off a
+    task to run it again."; "No task is chosen. Tick the tasks the model should do." While a model
+    writes the plan, the buttons are off and the line in the card says what goes on.
+  - Return in the line starts a plan only while there is none. No key approves: the work is started with a
+    click, never by a key that was meant for a new line.
+  - When no model can run at all, a line over the bar says why, with a button to Settings > AI providers.
+- While the sheet of a task is open in a window of 1,200 px or more, the page keeps 480 px free at its right,
+  so the list and the bar stay in view beside the sheet.
+
+#### The sheet of a task (`task_sheet.rs`)
+
+A click on a task opens it in a sheet at the right edge: `overlay::sheet` at the standard width, 480 px
+(`SHEET`), with no dimmed page behind it. The list stays in use: a click on another row shows that task in the
+same sheet. The sheet closes with Esc and with its close button, when its issue leaves the screen, and when the
+plan page turns into the conversation at the approval.
+
+- **Head**: "Task 2 of 5" ("Plan" for a plan without tasks), the buttons "Previous task" and "Next task" when
+  there is more than one task, and the close button.
+- Two tabs: **Task** and **Whole plan**.
+- **Task**, from the top:
+  - "Do this task", a box that is the box of the row: saved at once. Before the approval the sheet of a task
+    that is not done also has a quiet button "Done already" (tooltip "Mark this task as done. It goes to no
+    run."). A task that is done says "Done" with a green check and has the quiet button "Not done" (tooltip
+    "Take the mark away: the task can be chosen and changed again"), before the approval and after it. One the
+    model works on says "The model works on this task now" with the dot. So the mark of a done task can be set
+    and taken away in the place where the task says what it is, and a click by mistake can be taken back.
+  - The fields **Title** ("What is to do"), **Files** (in mono, "One path on a line") and **Detail** ("What to
+    do, and how to check it", four to fourteen lines).
+  - A change by hand is never lost without a word. While the fields hold one, a line under them says "Not saved"
+    in the colour of a warning, with "Discard" and the main button "Save". The line says in its place why Save
+    is off: "A task needs a title" while the title is empty, and "The detail has 4,099 characters, at most
+    4,000." for a detail that is longer than a task keeps. The engine refuses such a detail, so the sheet does
+    not send it, and neither Return nor ⌘Return does. The characters are counted as the engine counts them,
+    without the space around the text.
+  - What is saved is sent in the form the engine keeps a task in (the title on one line with one space between
+    its words, a path once, the detail without the space around it), so that the answer of the engine is what
+    was sent.
+  - What was typed and not saved is kept for each task while another task or nothing is shown, and is there
+    again when the task is opened, as long as the task still says what it said then.
+  - **Whose words the fields hold** (`task_sheet::news`). The fields follow the task: when it changes elsewhere,
+    when a proposal is accepted, and when the engine took a save in a form of its own, they show the task as
+    it is then. They keep what the user typed in three cases only:
+    - it is not saved yet;
+    - a save was not taken, and the task is again what it was before: the fields keep the words, as "Not
+      saved";
+    - another task took the place (the plan was written again, or the list changed). Then the line says
+      "The plan changed while you typed this. Discard it to see the task as it is now.", Save is off, and
+      the words stay to be read. When the task that was shown is gone (the list is shorter now), what was
+      typed for it, fields and ideas, is kept as the draft of that task at its own place, and the last
+      task is shown with its own draft; no line is shown then. When the last task says what the fields were
+      filled from (a task before it was taken out), it is the same task and keeps what was typed. They are never
+      saved over a task they were not typed for. A task counts as another one when its title, its files or
+      its detail differ; a tick or a choice changes nothing of that.
+  - **"Your ideas"** (three to ten lines, "What should be different in this task?") and the main button
+    **"Refine with GPT-6-Luna"**: the model that the route for plans names, without its level, as the model
+    button of the page names it; the tooltip has the route and why. The click asks that model to rewrite this
+    one task after the ideas (`POST …/refine`). The button is off when the route cannot run, while a model
+    rewrites another task of the issue ("Task 2 is being rewritten. Wait for it, or stop it there."), when the
+    fields hold a change ("Save or discard your changes first: the model rewrites the task as it is saved.")
+    and while the ideas are empty. The reason stands beside the button; the empty field alone needs no
+    sentence, it is in sight over the button.
+  - **Running**: a dot that pulses, "Codex rewrites this task" ("Rewriting this task" when no one is named) and
+    "Stop", which drops the request (`DELETE …/refine`). The field of the ideas is off meanwhile, and so are
+    Title, Files and Detail: the model rewrites the task as it is saved, and its proposal must find nothing
+    typed under it.
+  - **The proposal** takes the place of the fields: a box (radius 9, a hairline, a soft `muted` ground) headed
+    "Codex proposes", with the two words "goes" and "comes" drawn as the marks are, and under it Title, Files and
+    Detail with the marks of the next part ("None" for a part that is empty; "The proposal is the task as it
+    is." when nothing differs). Under the box, at the right: **"Reject"** (the proposal is dropped), **"Edit
+    first"** (the proposal goes into the fields, to be changed and saved by hand; the proposal is dropped) and
+    the main button **"Accept"** (the task takes title, files and detail of the proposal and keeps its tick and
+    its choice; then the proposal is dropped and the ideas are emptied). Under them "Your ideas" again, with
+    "Refine again with GPT-6-Luna".
+  - **A proposal is never laid over words that are typed and not saved.** If one meets such words (it was
+    asked for in another window, for example), the fields stay in sight with Save and Discard, an amber banner
+    over them says "A proposal for this task waits. Save or discard your change to see it.", and "Edit first"
+    and "Accept" are not on the screen: the first would replace the words and the second would leave them over
+    another task, both without a word.
+  - **An accept the engine does not take** says why in a message. The proposal is in sight again at once, with
+    its marks, and the task is shown as it stood before, so the user can accept once more or reject it. The
+    ideas stay emptied.
+  - **Out of date**: a proposal names its task by its place in the list. When no task stands at that place any
+    more, or the task there has another title than the one the rewrite was asked for (the plan was written
+    again, its text was edited, or the title was changed), the proposal is not for the task that stands there
+    now. It is not laid over that task and cannot be accepted. In place of "Your ideas" stand an amber banner,
+    "The plan changed since this was asked for.", the button "Dismiss" directly under it (it drops the
+    proposal in the engine and stops a rewrite that still runs), and what was proposed as plain dim text
+    without marks, headed "Codex proposed". The row of the list says "Out of date". One whose place is gone is
+    shown with the task that is open, so that it can be dismissed. A tick, a choice, other files or another
+    detail under the same title do not make a proposal out of date.
+  - **Failed**: a red line, "The task was not rewritten." and the reason, with "Dismiss" and "Try again", which
+    asks once more with the ideas of the field, or with those it was last asked with.
+  - The engine keeps one proposal for an issue and takes one rewrite at a time. While another task has one,
+    the sheet says so in a quiet button ("Task 2 has a proposal", "Task 2 is being rewritten", "Task 2 was not
+    rewritten", "The proposal at task 2 is out of date") that shows that task. Asking here takes the place of
+    one that has ended; one that is still written must end or be stopped first.
+- **A task that is done, or that the model works on now, is read and not changed**: Title, Files and Detail
+  stand as text ("None" for an empty one), with "A task that is done is not changed. Take its mark away to
+  change it." or "It was sent as it stands here. Stop the run to change it.", and there are no ideas to give. A
+  proposal from before is still answered. A task that waits for its turn, or was left out, is changed and
+  refined after the approval as before it: the engine sends a task as it stands when its turn comes.
+- **Whole plan**: the whole answer of the model that wrote the plan (`issue.plan`), drawn as the words of a
+  conversation, with the ends of its lines kept, scrolling in the sheet. "No plan was written yet." without one;
+  the tab Task of a plan without tasks says "This plan has no list of tasks. Its text is under Whole plan."
+- **Keys**: Esc closes the sheet. Return in Title saves; ⌘Return in Files or Detail saves; ⌘Return in "Your
+  ideas" asks for the rewrite, under the same conditions as the button.
+
+#### The marks of a proposal (`marks.rs`)
+
+A proposal is shown over the task as it is, word by word (`marks::diff`): each part of the two texts stays, goes
+or comes. Words, the spaces between them and the ends of lines are all kept, so what stays and comes is exactly
+the proposal, and what stays and goes exactly the task. `marks::text` draws the parts as one text that wraps.
+
+| Part | Text | Line | Ground |
+|---|---|---|---|
+| goes | `bad` (`#c62a32`, dark `#ff7a70`) | through the words, 1 px, `bad` | `bad` at 14% |
+| comes | `success` (`#18794e`, dark `#56c789`) | under the words, 1 px, `success` | `success` at 14% |
+| stays | as the text around it (`ink`) | none | none |
+
+- The colour never says it alone: what goes is struck through, what comes is underlined.
+- Title, files and detail are each compared by themselves; the files as one path on a line.
+- **A text without spaces.** Chinese and Japanese are written without spaces between the words, so a whole
+  sentence would be one word that goes and comes when one character changed. There each character is a piece
+  of its own (Han, Hiragana, Katakana, and the marks of full width that are used with them); a word in Latin
+  letters or a number inside such a text stays whole. Korean puts spaces between its words and is compared
+  word by word.
+- The work is bounded: at most 4,000,000 pairs of pieces are compared one by one, not counting what both texts
+  begin and end with. Two details of 4,000 characters in words stay under it, and so does a long text without
+  spaces with a change in it. Two texts over the bound are compared line by line, and two with very many
+  lines are shown as one part that goes and one that comes. Two texts without spaces of the greatest length
+  that neither begin nor end alike are over the bound too, and are compared line by line; a text of one line
+  is then one part that goes and one that comes.
+- `marks.rs` holds no colour: both come from the palette, so both modes work.
+
+#### The approval
+
+A click on "Approve and start" (and on "Start" and "Start without a plan") does three things at once: the
+sheet of a task closes, the request goes out (`{"mode":"work","queue":true}` with the words of the line, if
+any; "Start" and "Start without a plan" send no `queue`), and the page turns into the conversation, before the
+engine has answered (`IssueView::take_off`, `conversation::Approval`).
+
+- **What flies where.** The card "Plan" and the card "What Codex gets" go up as ONE box into the chip of the
+  plan in the header (`motion::fly`). The box is drawn as the cards stood at the click, begins at the part of
+  them that was in view (`issue::in_view`), has the ground of the page, radius 14 and a shadow, and gets smaller
+  towards the chip. The cards in it keep their width and are cut at the box's edges, held at its left, so the
+  boxes and the titles of the tasks are what is seen on the way. It is whole for two thirds of its way and fades
+  in the last one, so it is gone when it has the size of the chip. On its way it takes no clicks.
+- **How long.** 400 ms (`MOTION_MOVE`) on `ease_move`: slow, fast, slow.
+- **What comes after.** When the box has arrived, the message box with the line of the queue over it comes up
+  from 96 px under its place, over 240 ms (`MOTION_IN`) on `ease_enter`; it is fully there from half of that
+  way on, and it has its room from the start, so what was said does not move while it comes. In a window of
+  1,200 px or more the panel grows out of the chip at the same moment; in a narrower one it stays hidden. When
+  nothing of the cards was in view at the click, nothing flies and the message box comes up at once.
+- **Once.** The movement plays only for a start that was made with a click in this window. An issue that is
+  opened in its work, and every later answer of a poll, shows the page as it is. What moves is kept in one
+  place (`issue::Moves`) and is forgotten when the page is left, when another issue is opened and when the
+  start is refused. The message box and the panel come only when the plan arrived at most 400 ms ago; a click
+  on the chip while the plan is on its way starts no movement of the panel. So the same issue, opened again
+  later, never plays the way in of its approval a second time, and a panel that was hidden on the way does not
+  show after it.
+- **Not from the conversation.** An approval that is given from the line over the message box (below) plays
+  none of this: the page is the conversation already, so nothing goes up and the message box stays where it is.
+- **Refused.** When the engine does not take the start (the issue still waits for its approval and nothing
+  runs), the page is the plan again and a message says why.
+- **Reduce motion**: nothing moves. The box fades where it stands, in 120 ms at most, and then the message box
+  and the panel fade in at their places.
+
+#### After approval: the conversation, the chip, the panel, the queue
+
+The page is the conversation with its message box. The box has "Ask" and "Make plan", and the main button
+"Continue work" once the issue has a worktree; while a model answers, "Stop". Under it: "Ask: read only. Work:
+can edit files in 12-fix-cache", the name of the worktree's folder ("Read only until you start the work" while
+there is none). "Make plan" there writes a new plan with new tasks and no queue. The issue keeps its worktree,
+so the page stays the conversation, and the new plan is approved from the line over the message box ("The plan
+is not approved", below). "Continue work" stays what it is: one run of work with the words of the box, in which
+the model is given the whole plan and which is no turn of a queue.
+
+- **The chip** (`panel::plan_chip`) stands in the header, right of the stages, for every issue whose work was
+  started. It takes the place of the folded tab of 0.6.0. From the left: a small list icon, "Plan · 3 of 7" (the
+  tasks that are done, of all; "Issue" for a plan without tasks), a bar of 26 by 4 px with the share that is
+  done in `navy_grad`, and, when the queue is not simply on, a dot and a word:
+
+  | Queue | Chip | Second line of its tooltip |
+  |---|---|---|
+  | on | nothing more | "The model gets the chosen tasks one by one." |
+  | stopped | an amber dot, "Stopped" | "The queue is stopped. Continue it over the message box." |
+  | failed | a red dot, "Failed" | "A task failed. Continue the queue over the message box." |
+  | done | a green dot, "Done" | "Every chosen task was sent to the model." |
+  | none, and the line over the message box says that the plan is not approved | nothing more | "The plan is not approved. Approve it over the message box." |
+  | none, and nothing to approve | nothing more | none |
+
+  The first line of the tooltip says what a click does: "Show the plan and the issue" or "Hide the plan and the
+  issue". The chip is outlined on `surface`; while the panel is open its ground is `list_active` and its border
+  `line_strong`. A press on it does not move the window.
+- **The panel** (`panel.rs`) is 300 px wide and lies at the right of the page under the header, 16 px from the
+  top, the right and the bottom edge: `surface` with a hairline, radius 14 and a shadow, as high as what is in
+  it and no higher than its place, where it scrolls inside.
+  - **It grows out of the chip and goes back into it** (`motion::grow`, `shrink`): out over 240 ms (`MOTION_IN`)
+    on `ease_enter`, back over 150 ms (`MOTION_OUT`) on `ease_leave`. What is in it keeps its width and is cut
+    on the way; it is drawn until its way back has ended, and the message box keeps its narrow width until
+    then. A panel that is open when its page comes is there at once, with no movement (`motion::rest`). On its
+    way it takes no clicks.
+  - In a window of 1,200 px or more it starts open and the conversation keeps 316 px for it. In a narrower one
+    it starts hidden, and opened it lies over the conversation, but never over the message box: the foot of
+    the page (the box and the line over it) then ends at least 16 px left of the panel (`foot_room`), so Stop,
+    Ask, Make plan, Continue work and the button of the line can always be clicked. The user's click wins until
+    another issue is opened. The open sheet of a task lies over the panel; in a wide window the conversation
+    then keeps the room of the sheet in place of the panel's.
+  - From the top: "Issue #12" and the icon "Hide the panel"; the title (a click changes it); **"Plan 3 of 7"**
+    with the link "Whole plan", a bar, and the tasks as a dense list (no numbers, 12 px, a title in as many
+    lines as it takes) with the marks of the table above: a ticked box for what is done, the dot for the task
+    at work, a dash for what was left out, an empty box for what waits. A click on a task opens it in the sheet;
+    a box ticks it by hand, and a click on a ticked box takes the tick away. Whether a task goes with the run
+    is set in its sheet ("Do this task"), not in this list;
   - Status, Service, Branch, Worktree and Contexts. An issue that holds no branch shows the branch its worktree
     is on, from the project's list of worktrees, else "None". The path of the worktree is cut at its start, so
     its end stays; the tooltip has the whole path. The menu of the worktree has "Show in Finder", "Copy path"
     and the ways to let the issue go of it: "Use a new worktree", "Use a new worktree and branch", "Use a new
     branch". Nothing is deleted by them;
-  - "Text" folded, and "Plan text" folded when there is one;
-  - "Tasks 2 of 5" with a bar and the tick boxes, when the plan has tasks;
+  - "Text" folded; for a plan without tasks "Plan text" folded too (a plan with tasks is read whole in the
+    sheet);
   - the group **Then**, four rows that lead to the pages where the next step is made. The icon of the row to look
     at next is in the accent: Changes at the stage Run, Flame graph at Speed, Pull request and Review at Review.
+- **The line over the message box** (`conversation::queue_line`, `QueueLine`) is one slim line, in 11 px. It
+  has four states:
+
+  | State | The line | At its right |
+  |---|---|---|
+  | a task is at work | a dot that pulses, "Task 4 of 7", the title of the task (at most half the line), the last step of the run (dim) | the time of the run |
+  | stopped | an amber dot, "Stopped before task 4", then the title of that task; when the engine stopped the queue itself, its reason in place of the title | "Continue with task 4" |
+  | failed | a red dot, "Task 4 failed" in `bad`, the engine's reason | "Continue with task 4" |
+  | the plan is not approved | an amber dot, "The plan is not approved", then "Task 2: <title>", the task an approval sends first; when it cannot be approved now, the reason in place of the task | "Approve and start" |
+
+  - What is cut has the whole of it as its tooltip. Where a reason stands in place of a title, the tooltip has
+    the reason and under it "Task 4: <title>".
+  - **Stopped, with a reason.** After the user's Stop the queue has no reason, and the line names the task that
+    comes next. When the engine stopped the queue itself (Argus was stopped or started again while a task ran),
+    its sentence is what the user needs to read ("Argus was restarted while this task ran. Continue to go on
+    with it."); the title is in the list of the plan and in the tooltip. The engine drops that reason when
+    another task becomes the next one.
+  - **Failed.** The number is that of the task that failed, and the reason is the engine's (`queue.why`, else
+    the error of the run). The engine says "failed" only of the task that failed: when that task is ticked or
+    left out, the line becomes "Stopped before task 5" with no reason.
+  - **"Continue with task 4"** (24 px) names the task it sends: the first one that is chosen and not done. It
+    sends the same request as the approval, without words (tooltip "Send this task to the model, then the
+    chosen tasks after it one by one"). The name keeps it apart from "Continue work" in the message box under
+    it, which sends the words of the box as one more run of work. Without a task to send the button reads
+    "Continue" and is off ("No task is left: every task is done or left out."); it is also off when the work
+    cannot start now, with that reason.
+  - **The plan is not approved.** The issue is open, has a worktree and no queue, nothing runs, and a task is
+    chosen and not done: a plan that was written again in the conversation, a start the engine took back after
+    the folder was made, or an issue from before there were queues. "Approve and start" (24 px) is the approval
+    itself, sent from where the user stands (`IssueView::approve_here`): the same request, without words (the
+    message box under the line keeps what is written in it) and without the movement of the plan page. It is
+    off for the same reasons as on the plan page (`cannot_approve`), and its tooltip is that of "Continue with
+    task 4", or the reason. The dot is the amber one of the stopped line; the words and the button differ.
+  - There is no line for an issue without a queue that has nothing to approve, for a queue that is done, and
+    while a run goes on that is not the queue's: then the usual line says what the model does. "Task 4 of 7" counts
+    every task of the plan, those left out too, so the 4 is the number of that task in the list, in the sheet and
+    in the conversation.
+- **A task in the conversation is a marker, not a message** (`talk::task_mark`, `rows_of_work`). The engine
+  writes each task it sends as a row of the user: "Task 4: <title>". Nobody typed that, so it is drawn as a
+  quiet row: "Task 4" (small, semibold, dim), the title (in ink, cut, whole in its tooltip) and a hairline to
+  the edge. What follows is the model's work on that task. Words of the user that came with the approval stand
+  under the marker as a message of the user. A row of the user is a marker when all of this holds:
+  - its first line is exactly "Task <number>: <title>", with a number from 1 on and a title, and after it comes
+    nothing, or an empty line and then the user's words, as the engine writes it;
+  - the run that answers it is a run of work (the engine writes the row of a run directly after the row it
+    answers; a last row with no run yet belongs to the run of work that goes on, when it was written since
+    that run began);
+  - the issue has tasks or a queue.
+
+  Neither the number nor the title is compared with the plan as it is now, so a task that got another title
+  later stays a marker, and so do the tasks of an older plan after a new one was written. What the user typed
+  and sent with "Ask" or "Make plan" is always a message, whatever it says. One limit stays: in an issue with a
+  plan, a message whose first line is exactly such a line, sent with "Continue work", is drawn as a marker;
+  only a field of the engine on the row could tell that one apart.
+- **What was just said** is shown from the click on, before the engine has written it down: for an approval
+  the marker "Task 2: <title>" and under it the words that went with it, exactly as the engine will write them,
+  so the row does not change when the conversation has it. It is shown once: it goes when a row of the user of
+  this run is in the conversation, also when the next task of the queue is written down in the same run.
+- **Stop** ends the run of the task that is at work; the queue is then stopped, and "Continue with task 4" goes
+  on with the next task that is chosen and not done. A task that failed is not ticked, so the button sends it
+  again.
+- **A plan in the conversation**: where a model writes the files of a task in a line under it (`   Files: a.rs`),
+  markdown would draw the task and its files as one line. The app draws that line by itself, under the task, in
+  small quiet text (`pieces` in `ui/chat.rs`). Only the drawing changes: what is stored and sent stays as it is.
 
 | Row of "Then" | Its line (`then.rs`) | A click |
 |---|---|---|
@@ -1061,21 +1680,28 @@ An issue opens as a page in place of the board, not as a modal. It has two phase
 | Pull request | "#57 · open · can be merged", "#57 · open · has conflicts", "#57 · merged"; "Create it under Changes" while none is known | its page on GitHub in the browser (an `https` link only), else Repository > Changes |
 | Review | "4 findings", "No findings", "Running", "Failed", "Stopped"; "Start a review" while there is none | Projects > Reviews on that review, or on the page that starts one with the issue's project chosen and its open pull request, else its worktree (`AppState::start_review_of`, `then::review_target`; nothing is started there before the user's click) |
 
-  - Under Pull request, when the work does not merge into its base: an amber line, "2 files conflict with main:
-    a.rs, b.rs" (three names at most, then a count; its tooltip lists every file with its whole path), and "Ask
-    Codex to fix the conflicts". With the facts there
-    is also "Check again" ("Checking" while GitHub is asked), which asks with `remote=1`.
-  - Under Review, when it has findings: "Ask Codex to fix the findings" ("Reading the findings" while the review
-    is read). When every finding was dismissed: "Every finding of this review was dismissed."
-  - **Nothing is sent from the panel.** The two "Ask Codex to fix …" buttons only put a text into the message
-    box; the user reads it and presses "Continue work" or Enter. After one of them filled the box, Enter sends
-    work and the line under the box says "Enter sends this as work: it can edit files in <folder>"
-    (`conversation::enter_mode`); for a typed text Enter stays the read-only "Ask". Both texts end with "Do
-    not push." A commit, a push, a
-    pull request and a posted review are made on their own pages, each with the user's click.
+- Under Pull request, when the work does not merge into its base: an amber line, "2 files conflict with main:
+  a.rs, b.rs" (three names at most, then a count; its tooltip lists every file with its whole path), and "Ask
+  Codex to fix the conflicts". With the facts there
+  is also "Check again" ("Checking" while GitHub is asked), which asks with `remote=1`.
+- Under Review, when it has findings: "Ask Codex to fix the findings" ("Reading the findings" while the review
+  is read). When every finding was dismissed: "Every finding of this review was dismissed."
+- **Nothing is sent from the panel.** The two "Ask Codex to fix …" buttons only put a text into the message
+  box; the user reads it and presses "Continue work" or Enter. After one of them filled the box, Enter sends
+  work and the line under the box says "Enter sends this as work: it can edit files in <folder>"
+  (`conversation::enter_mode`); for a typed text Enter stays the read-only "Ask". Both texts end with "Do
+  not push." A commit, a push, a
+  pull request and a posted review are made on their own pages, each with the user's click.
 
 The line of the message box says what may be changed. When the route of the work cannot write (for example the
 OpenAI API as its provider), it says "Read only." and the reason.
+
+**Which calls go to a model, and when.** "Make plan", "Plan again", "Refine with …" and "Try again" are each one
+call to the model that the user set for plans (section 10); "Approve and start", "Start", "Continue with task
+4" and "Continue work" start the work, and "Ask" a question. Each starts only with the user's click (or Return, for a
+question and for a first plan). Opening an issue, choosing tasks, changing a task by hand, opening the sheet or
+the panel, and accepting or rejecting a proposal call no model. After an approval the engine sends the next
+task by itself when the turn before ended well, until the queue is done, stopped or failed.
 
 ## 9. The Reviewer agent
 
@@ -1294,7 +1920,7 @@ time, the start unchanged so that it is cached.
 
 | Endpoint | Body → answer |
 |---|---|
-| `GET board/issues/<id>/items?after=<seq>` | `{"issue":Issue,"items":[Item]}`, as `reviews/<id>` |
+| `GET board/issues/<id>/items?after=<seq>` | `{"issue":Issue,"items":[Item]}`, as `reviews/<id>`; from 0.7.0 also `"refine"` while a model rewrites a task or its proposal waits (section 8) |
 | `POST board/issues/<id>` | also `"use":Use\|null` (null: by the rules) |
 
 `Issue` also has `"use":Use|null` and `"routes":{"discuss":Route,"plan":Route,"work":Route}`; `run` also has
@@ -1328,7 +1954,7 @@ Item (run): {"seq":7,"at":…,"kind":"run","text":"plan","use":Use,"label":"GPT-
 to its sign-in or key, its models with their reasoning level, and "Check again"; below, **Which model does the work**: the default, then the
 rules as sentences ("*Plans* in *any project* with *any context* and *any status* use *Opus 5.5* *high*", each part a menu) and "Add a rule".
 A rule about code reviews has no context and no status. A rule whose project or context is gone says that it never applies.
-An issue's composer has the model as a button, "Auto · GPT-6-Luna · high" with the reason as its tooltip, opening to Auto and every
+An issue has the model as a button, in the bar at the foot of its plan and then in its message box (section 8): "Auto · GPT-6-Luna · high" with the reason as its tooltip, opening to Auto and every
 configured model, and the level beside it once a model is chosen; with different models for Ask, Make plan and the work (Start, Continue work) it says
 "Auto · 2 models" (one model at different levels: its name alone). When none of the three can run, one line says why, with a button to AI providers. The start of a review has the same
 button, with the model and the reason for the chosen project. Settings > Updates opens "Set up Argus" again. Settings > Code review keeps the token limit and

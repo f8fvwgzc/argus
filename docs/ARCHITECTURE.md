@@ -1070,7 +1070,8 @@ The issues of a project, their contexts, and the runs of a model on them
 | `route.rs`, `start.rs`, `prompt.rs` | Which model does a run, what it is told (brief, issue, what was said since with another provider) and where it works |
 | `cli.rs`, `codex.rs`, `claude.rs`, `events.rs` | How each CLI is called, and its output lines read as one kind of event |
 | `run.rs`, `follow.rs`, `ask.rs` | The runs that are going on and their stop (a CLI's process with its family: `family.rs` of `argus-core`), following a CLI's run, asking an API through `Host::ask` |
-| `steps.rs`, `talk.rs`, `job.rs` | The run as rows of the issue's conversation, and what is kept at its end: the answer, the plan, the thread, the episode |
+| `steps.rs`, `talk.rs`, `job.rs` | The run as rows of the issue's conversation, and what is kept at its end: the answer, the plan, the thread, the episode; for a run of the queue, the mark of its task and the start of the next one |
+| `refine.rs` | One task rewritten by a model after the developer's ideas: a proposal beside the issue |
 | `after.rs` | What the work of an issue has come to: changes, conflicts, pull request, review, recording |
 
 A conversation has one row per message, reasoning, tool call and run, written when it is
@@ -1122,26 +1123,198 @@ the issues of a project in that order, by `position` inside a column. Rules:
 
 ### Tasks of a plan
 
-A plan run is asked to end its plan with a section `## Tasks`: per task a line `N. <title>`
-and, where it changes files, a next line `Files: a/b.rs, c/d.rs`. When the plan is saved,
-`tasks.rs` reads the last such section into `issue.tasks`, a list of
-`{"title","files":[…],"done":false}`; a plan without the section has none, and the plan text
-stays whole. `POST board/issues/<id>` takes `tasks` as the whole list (change, sort, tick): at
-most 100 tasks, a title of 1 to 200 characters, at most 50 files each. A `plan` that is changed
-by hand (sent without `tasks`, and another text than the stored one) is read again: the tasks are
-those of its `## Tasks` section, and a task whose title stands as before keeps its mark.
+A plan run is asked to end its plan with a section `## Tasks`: per task a line `N. <title>`,
+where it changes files a next line `Files: a/b.rs, c/d.rs`, and then two to five short lines,
+set in like the line of files, that say what to do in the task and how to check that it is
+done. When the plan is saved, `tasks.rs` reads the last such section into `issue.tasks`, a
+list of `{"title","files":[…],"done":false}`, each with a `"detail"` when the plan gave it
+lines; a plan without the section has none, and the plan text stays whole.
+
+How the lines under a task are read: a `Files:` line is its files, wherever it stands, and
+every other line is a line of its `detail`, without the spaces around it, until the next task
+(a numbered line set in by at most three spaces) or the next heading. A line that is set in
+deeper than the line of its task, by two spaces or more or by a tab, is never a task and
+never a heading, whatever it begins with: the lines under a task may be a numbered list, or a
+command with a `#` line above it. A plan of 0.6.0 gives the tasks it gave unless a numbered
+line stood two or more spaces deeper than the task above it: 0.6.0 read that line as a task,
+and it is a line of detail now. An empty line between set-in lines stays as one empty line. A line that is not set in
+and follows an empty line ends the detail of that task, and nothing behind it counts: there
+the closing words begin that some models add. A detail has at most 4,000 characters; what a
+model wrote beyond that (in a plan, or in a rewritten task) is cut, between two characters.
+
+`POST board/issues/<id>` takes `tasks` as the whole list (change, sort, tick): at most 100
+tasks, a title of 1 to 200 characters, at most 50 files each, and per task
+
+- `"detail"`: a text of at most 4,000 characters, counted without the space around it; kept
+  only when it is not empty. A longer one is refused with a sentence (`task N: `detail` has
+  … characters, at most 4000 are allowed`), as a title is: what the developer typed is never
+  cut without a word;
+- `"skip"`: `true` for a task the developer leaves out of the work; kept only when `true`.
+
+A task written without them is `{"title","files","done"}` as in 0.6.0, key for key.
+
+A `plan` that is changed by hand (sent without `tasks`, and another text than the stored one)
+is read again. The list is the developer's as much as the plan's: a title, files or a detail
+that are changed in the list (by hand, or by an accepted proposal) are sent as `tasks` alone,
+and the text of the plan keeps its old wording. So the text decides only where it was changed:
+
+- The `## Tasks` section reads as it did before (another part of the plan was changed, and
+  the section has tasks): the list stays as it is, whole. An issue that has no list gets
+  the tasks of the section: an older engine drops the tasks of an issue it writes.
+- Else the tasks are those of the section. A task whose title stands as before keeps its
+  mark and stays left out when it was (each earlier task gives that once, in the order of the
+  list). Its files and its detail are the ones the list has, each unless the plan says another
+  thing of it than the plan said before: then the plan is the newer hand and wins.
+- A task that the plan words exactly as before (title, files, lines), at whose place the
+  list has a task under a title the plan never had, was given that title in the list: it
+  stays whole. This holds only while the list is as long as the one the plan named; in a
+  list that was sorted, a task under a title of the plan is never taken for another one.
+- Every other task is a new one, as the plan words it, with no mark. A plan without the
+  section has no tasks.
 
 A work run is given the tasks as they are, once and again after a change, in a `<tasks>` block
-with a sentence that asks the model to keep its own list of steps equal to them. `codex exec
---json` prints that list as an item `todo_list` (`item.started`, `item.updated`,
-`item.completed`) with `items: [{"text","completed"}]`. During a work run of Codex, a list
-with as many items as the issue has tasks marks the tasks by position: `completed` sets
-`done`, and nothing takes a mark away. A list of another length, a run that talks or plans,
-and a run of another provider change no task; then only the developer's tick does.
+with their details, and with a sentence that asks the model to keep its own list of steps equal
+to them. A task that is done is written with `(done)`, one that is left out with
+`(left out)`, and then one more sentence says not to do it. `codex exec --json` prints the
+model's list as an item `todo_list` (`item.started`, `item.updated`, `item.completed`) with
+`items: [{"text","completed"}]`. During a work run of Codex, a list with as many items as the
+issue has tasks marks the tasks by position: `completed` sets `done`, and nothing takes a mark
+away. A list of another length, a run that talks or plans, and a run of another provider change
+no task; then only the developer's tick does. A run that does one task of a queue (below)
+never marks this way: its list is of the steps inside its task, and the end of the run marks
+that one task. A work run without the queue marks what it did also when the issue has a
+queue, and the queue, which does not run beside it, follows: it stands at the next waiting
+task, or is `done`.
 
-What is empty of `column`, `service` and `tasks` is not written, so the record of an issue that
-uses none of them is the one 0.5.5 wrote. A 0.5.5 engine reads a record that has them and
-drops them when it writes that issue again.
+What a thread was last given of the tasks is kept as a hash (`told.work_tasks`), of the list
+in the form it was given: the whole list with details for a run on all tasks (for a list
+without details and left-out tasks the hash 0.6.0 kept), the short list for a run of the
+queue. The two are never equal. So a run on all tasks that follows a turn of the queue is
+given the whole list with the details and the sentence above, once, and the next turn of the
+queue is told again that the tasks come one at a time. A detail that changes between two
+turns does not bring the short list again: it comes with its task.
+
+What is empty of `column`, `service` and `tasks` is not written, and `queue` is written only
+when the issue has one, so the record of an issue that uses none of them is the one 0.5.5
+wrote, and one without details, left-out tasks and a queue is the one 0.6.0 wrote. An older
+engine reads a record that has them and drops them when it writes that issue again.
+
+### The queue of an issue
+
+Approving a plan is `POST board/issues/<id>/run` with `{"mode":"work","queue":true}` (and a
+`"message"`, if the developer has words for the first task). From then on the issue has
+
+    "queue": { "state": "on" | "stopped" | "failed" | "done", "at": <place from 0> | null, "why": "" }
+
+`at` is the place of the task that runs, or of the one that comes next when the queue does
+not run; it is `null` when no task waits. A task waits when it is neither done nor left out.
+The request is refused with a 400 when no task waits, and with another mode than `work`.
+Without `queue` (or with `false`) a run is what it always was. It leaves a queue that does
+not run as it is, unless it marks tasks: then the queue follows the list (above, and below).
+
+Each task is one run in the issue's own thread and worktree. Its prompt is a work prompt as
+ever (the rules, and what the thread has not been told yet: the issue, the plan, the list),
+with two differences: the `<tasks>` block is the short list without details, followed by a
+sentence that says the tasks come one at a time; and at its end stands
+
+    Do only this task of the plan now:
+
+    <task>
+    N. <title>
+       Files: <files>
+       <detail>
+    </task>
+
+    Stop when this task is done, and say in one or two lines what was done. Do not start the
+    next task: it is given to you when this one is done.
+
+In a thread that has the rest, a turn is the rules and this part alone. The row of the
+developer in the conversation is `Task <N>: <title>`, with the message behind it when one came
+with the request.
+
+When such a run ends well (not stopped, no error), `job.rs` marks its task as done (the one
+at its place when the title there is still the same, else the first open task with that
+title), notes for the thread that it knows the list with this mark, so the list is not sent
+again for it, and starts the next waiting task by itself. The slot of the run is handed over
+without a gap: the issue shows `running` from the first task to the last, and the limit of
+four runs cannot refuse a next task. The continuation holds the shared state of the board
+and not a `Board`, so the end of a run never ends the others. What ends a queue:
+
+| What happened | `state` | `why` |
+|---|---|---|
+| No task waits any more | `done` (`at` is `null`) | empty |
+| The developer stopped the run | `stopped` | empty |
+| The daemon ended while a task ran | `stopped` | a sentence that says so |
+| The run failed, or the next one could not start | `failed` | the error, at most 1,000 characters |
+| The next run was refused (the daemon ends, or the limit of runs) | `stopped` | the refusal |
+
+`failed` and its reason are said of the task at `at`, the one that failed.
+
+The same request goes on with a queue that does not run: it starts the first waiting task.
+The stored record also keeps which engine set the queue `on` (`engine`, an id made new at
+each start of the daemon; the API does not show it). A queue that is `on` for another engine
+has no run any more: it is shown as `stopped` with the reason `Argus was restarted while this
+task ran. Continue to go on with it.`, and nothing is written for that. A queue that is `on`
+for this engine while the issue has no run (the end of its run could not be stored) is shown
+as `stopped` too. A run without `queue` that starts on such an issue writes `stopped` into the
+record.
+
+A change of the tasks or of the plan by hand keeps the queue in step, and so does a work run
+without the queue that marks tasks. While the queue does not run, `at` becomes the first
+waiting task; with none it is `done`, and a `done` queue that gets a waiting task again is
+`stopped`. A `failed` queue whose next task is another one than the task that failed (that
+one was ticked or left out, or a task before it is chosen again) becomes `stopped` with an
+empty `why`: the next task did not fail. While a task runs, `at` follows that task by its
+title when the list is sorted, and the run finds its task by that title at its end. So a
+change that leaves no task with the title of the task at work (it is worded anew or taken
+away, in `tasks` or in the text of the plan) is refused with a 400: `task N is being worked
+on: change its title when it has ended, or stop the run first`. Nothing of such a request is
+kept. `tasks` is taken as the whole list, so a client that changes it while the queue is on
+must send the list as the engine has it now, with the marks the queue has set. A plan that a
+plan run saves has new tasks and no queue: it waits for its own approval.
+
+### A task rewritten by a model
+
+`POST board/issues/<id>/refine` with `{"task": <place from 0>, "note": "<ideas>"}` asks the
+model that the route for a plan names to rewrite that one task. The answer, and `"refine"`
+in the answer of `GET board/issues/<id>/items` while there is one, is
+
+    { "task": 2, "state": "running" | "done" | "failed", "title": "", "files": [], "detail": "",
+      "error": null, "by": "codex" }
+
+`by` is the id of the provider (`codex`, `claude`, `openai`, `anthropic`). The proposal is
+kept in the running engine only (in the table of runs) and is gone when the daemon ends. It
+changes nothing of the issue and writes no row of its conversation. An API provider is asked
+through `Host::ask`; a CLI in a read-only run with a new thread of its own, which is neither
+the issue's thread nor kept for it. `DELETE board/issues/<id>/refine` drops the proposal, and
+stops the model when it still works. A model that was dropped is asked to end once and stays
+in the table of runs until it has, so a daemon that closes meanwhile hurries it like every
+other run. Accepting is the app's `POST board/issues/<id>` with the
+changed `tasks`, and then the `DELETE`. A new `POST` takes the place of a proposal that is
+done or failed; while one is being written for an issue, a second one is refused.
+
+The prompt names the task in its first line (`Task N of issue #M: <title>`), then gives the
+rules, the description of the issue, the short list of all tasks, the one task as it is, and
+the ideas in an `<ideas>` block (without ideas: a sentence that asks only for a clearer task).
+The list says which tasks are done or left out; the one task stands in its `<task>` block
+without such a mark, which a model would take for a part of the title it is asked for.
+The model answers in a fixed form:
+
+    Title: <the task in one line>
+    Files: <paths with commas between them, or none>
+    <two to five short lines>
+
+It is read with some tolerance (marks of emphasis and list signs around the labels, a
+missing `Files:` line, a code fence around it); the last message of a CLI counts. Without a
+`Title:` line there is no proposal: the state is `failed` with a sentence that says the model
+did not answer in the form asked for. A run that fails gives its error as a run of the issue
+would.
+
+While a model writes one, it counts as one of the four runs the daemon allows at once, and
+it ends with the daemon like a run. `is_board_prompt` knows the prompt, so the proxy puts no
+template around it, does not compare it as a typed message, and the router does not change
+its level. The proxy may still put its pack behind it, as behind any first message of a
+thread that brings no brief. The title, the text, the tasks and the ideas are never logged.
 
 ### The folder of an issue
 

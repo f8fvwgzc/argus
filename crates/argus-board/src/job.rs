@@ -2,8 +2,9 @@
 //! becomes rows of the conversation, and at the end its result is kept.
 //! What needs the daemon's database is here; `follow` and `ask` drive it.
 
-use crate::model::{Issue, Mode, Status, Thread, Told, BODY_MAX};
+use crate::model::{Issue, Mode, Queue, QueueState, Status, Thread, Told, BODY_MAX};
 use crate::rows::Rows;
+use crate::run::Slot;
 use crate::steps::{in_words, Steps};
 use crate::talk::{Ran, Talk};
 use crate::{lock, move_to, prompt, tasks, Host, Shared};
@@ -29,7 +30,28 @@ pub(crate) struct Task {
     pub dir: PathBuf,
     /// What the developer should know of it. No model is told.
     pub note: Option<String>,
+    /// The one task of the issue's queue that it does.
+    pub turn: Option<Turn>,
 }
+
+/// The task of a queue that a run does: its place in the list, from 0, and its title when
+/// the run began, by which it is found again when the developer sorted the list meanwhile.
+pub(crate) struct Turn {
+    pub place: usize,
+    pub title: String,
+}
+
+impl Turn {
+    /// What stands in the conversation where the developer's words would.
+    pub(crate) fn words(&self) -> String {
+        format!("Task {}: {}", self.place + 1, self.title)
+    }
+}
+
+/// Why a queue waits whose task was cut off by the end of the daemon, and the same for
+/// one that another engine left on (said by `lib`, which sees it).
+pub(crate) const CLOSED_IN_TASK: &str = "Argus was stopped while this task ran. Continue to go on with it.";
+pub(crate) const RESTARTED: &str = "Argus was restarted while this task ran. Continue to go on with it.";
 
 /// How a run ended that nobody stopped.
 #[derive(Default)]
@@ -127,13 +149,19 @@ impl Job {
     }
 
     /// Codex's own list of steps says which tasks are done, by their place in it. That
-    /// holds only while it has one step for each task, which is what a work run is asked
-    /// for. A mark is set and never taken away: what the developer ticked stays.
+    /// holds only while it has one step for each task, which is what a work run on all
+    /// tasks is asked for. A mark is set and never taken away: what the developer ticked
+    /// stays.
+    ///
+    /// A run that does one task of the issue's queue is not asked for that: its list is of
+    /// the steps inside its task, and as many steps as the plan has tasks would mark the
+    /// wrong ones. The end of such a run marks its task. A run without a task of its own
+    /// marks what it did also when the issue has a queue, and a queue that waits follows.
     pub(crate) fn mark_tasks(&self, done: &[bool]) {
         let Some(host) = self.host.upgrade() else {
             return;
         };
-        if self.task.mode != Mode::Work || !done.contains(&true) {
+        if self.task.mode != Mode::Work || self.task.turn.is_some() || !done.contains(&true) {
             return;
         }
         let _writes = lock(&self.shared.writes);
@@ -156,6 +184,11 @@ impl Job {
                 told.work_tasks = prompt::tasks_hash(&issue.tasks);
             }
         }
+        // The queue does not run beside a run like this one (`Shared::run` halts one that
+        // is on): it stands at the next task that is left, or is done.
+        if let Some(queue) = &mut issue.queue {
+            queue.follow(&issue.tasks, &self.shared.engine);
+        }
         issue.updated_at = host.now();
         if rows.put_issue(&issue).is_err() {
             eprintln!(
@@ -166,7 +199,8 @@ impl Job {
     }
 
     /// Keep what the run gave, then show that it is over: whoever sees it ended
-    /// finds its result.
+    /// finds its result. A run that did a task of the issue's queue and ended well is
+    /// followed by the next task at once.
     pub(crate) fn finish(&self, stopped: bool, mut outcome: Outcome) {
         // Held until the run is marked as ended: when this is the last holder of
         // the daemon, dropping it waits for the runs.
@@ -174,6 +208,7 @@ impl Job {
         if stopped {
             outcome.error = None;
         }
+        let mut goes_on = false;
         if let Some(host) = &host {
             if !stopped && outcome.error.is_none() && self.task.mode == Mode::Plan {
                 outcome.error = self.save_plan(&**host, outcome.answer.as_deref()).err();
@@ -184,9 +219,71 @@ impl Job {
             if !stopped && self.remember(&**host, &outcome, ms).is_err() {
                 eprintln!("argus: issue {}: its run could not be remembered", self.task.issue);
             }
+            if let Some(turn) = &self.task.turn {
+                goes_on = self.task_ended(&**host, turn, stopped, outcome.error.as_deref());
+            }
         }
-        self.shared.runs.end(&self.task.issue, stopped, outcome.error);
+        match &host {
+            Some(host) if goes_on => {
+                let slot = Slot::pass_on(&self.shared, &self.task.issue, host.now());
+                self.shared.go_on(host, slot, &self.task.issue);
+            }
+            _ => self.shared.runs.end(&self.task.issue, stopped, outcome.error),
+        }
         drop(host);
+    }
+
+    /// The run of a task of the issue's queue is over. One that ended well marks its
+    /// task as done, and the queue stands at the next task that is chosen and not done, or
+    /// is done; else the queue says why it waits. Returns whether a next task is to start.
+    fn task_ended(&self, host: &dyn Host, turn: &Turn, stopped: bool, error: Option<&str>) -> bool {
+        let ok = !stopped && error.is_none();
+        let closing = self.shared.runs.closed();
+        let provider = self.provider();
+        let mut goes_on = false;
+        let changed = self.shared.change_issue(host, &self.task.issue, |_, issue| {
+            // The task itself, where it stands now.
+            let same = |at: &usize| issue.tasks.get(*at).is_some_and(|task| task.title == turn.title);
+            let open = || {
+                issue
+                    .tasks
+                    .iter()
+                    .position(|task| !task.done && task.title == turn.title)
+            };
+            let at = Some(turn.place).filter(same).or_else(open);
+            if let (true, Some(at)) = (ok, at) {
+                // What the thread has is the short list of a run that goes task by task.
+                let before = prompt::turns_hash(&issue.tasks);
+                issue.tasks[at].done = true;
+                // The thread did the task itself, so it is not told of the mark.
+                let thread = issue.threads.get_mut(&provider);
+                if let Some(told) = thread.and_then(|thread| thread.told.as_mut()) {
+                    if told.work_tasks == before {
+                        told.work_tasks = prompt::turns_hash(&issue.tasks);
+                    }
+                }
+            }
+            let next = tasks::next(&issue.tasks);
+            if let Some(queue) = &mut issue.queue {
+                *queue = match (ok, error, next) {
+                    (true, _, Some(next)) => Queue::on(next, &self.shared.engine),
+                    (true, _, None) => Queue::halted(QueueState::Done, None, ""),
+                    (false, Some(error), _) => Queue::halted(QueueState::Failed, at.or(next), error),
+                    (false, None, _) if closing => Queue::halted(QueueState::Stopped, at.or(next), CLOSED_IN_TASK),
+                    (false, None, _) => Queue::halted(QueueState::Stopped, at.or(next), ""),
+                };
+                goes_on = queue.state == QueueState::On;
+            }
+            issue.updated_at = host.now();
+            Ok(())
+        });
+        if changed.is_err() {
+            eprintln!(
+                "argus: issue {}: the end of a task of its plan could not be stored",
+                self.task.issue
+            );
+        }
+        changed.is_ok() && goes_on
     }
 
     /// The answer of a plan run is the issue's plan, and an issue with a plan is
@@ -202,8 +299,9 @@ impl Job {
             if let Some(told) = thread.and_then(|thread| thread.told.as_mut()) {
                 told.plan = prompt::hash(&plan);
             }
-            // The developer's marks went with the old plan.
+            // The developer's marks went with the old plan, and so did its approval.
             issue.tasks = tasks::parse(&plan);
+            issue.queue = None;
             if issue.status == Status::Backlog {
                 move_to(rows, issue, Status::Todo)?;
             }
@@ -211,7 +309,11 @@ impl Job {
             Ok(())
         };
         match self.shared.change_issue(host, &self.task.issue, save) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                // A task that was being rewritten was one of the old plan.
+                self.shared.runs.refine_drop(&self.task.issue);
+                Ok(())
+            }
             Err(_) => Err("the plan could not be stored, ask again".to_string()),
         }
     }

@@ -1,0 +1,22 @@
+{
+ "by": "codex",
+ "proposals": [
+  {
+   "task": 0,
+   "title": "List the steps of the last two releases",
+   "files": [
+    "docs/release.md"
+   ],
+   "detail": "Read the notes of the last two releases and write every step down in the order it was done. Mark the steps that only one of them had.\nCheck: someone who was there reads the list and misses nothing."
+  },
+  {
+   "task": 1,
+   "title": "Say who does each step, and where",
+   "files": [
+    "docs/release.md",
+    "docs/roles.md"
+   ],
+   "detail": "For each step, name the role that does it, the place it is done in, and who does it when that person is away.\nCheck: no step is left without a role and a second person."
+  }
+ ]
+}

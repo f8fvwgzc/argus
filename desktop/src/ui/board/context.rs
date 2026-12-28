@@ -8,15 +8,34 @@ use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, Global, IntoElement, ParentElement as _, Render, SharedString,
     Styled as _, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::ButtonVariants as _;
 use gpui_component::dialog::DialogId;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use serde_json::json;
 
 use super::BoardData;
 use crate::api::board::BoardContext;
 use crate::theme;
+use crate::ui::overlay::{self, Width};
+
+/// The button that deletes a context says what it deletes. It only asks: the question has the
+/// button that deletes ([`delete_question`]).
+const DELETE: &str = "Delete context";
+
+/// The question before a context is deleted: the small dialog of the app, whose red button
+/// says what goes and is pressed by a click on it alone, not by Return and not by the second
+/// click of a double click on "Delete context" (that button is under the question by then).
+/// `name`: the name of the context as it is saved.
+fn delete_question(name: &str) -> overlay::Question {
+    let question = overlay::Question::new("Delete this context?")
+        .text("It is taken out of every issue that links it. This cannot be undone.")
+        .deletes(DELETE);
+    match name.trim() {
+        "" => question,
+        name => question.about(name.to_string()),
+    }
+}
 
 /// What stands in the fields.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -56,8 +75,6 @@ struct ContextForm {
     saved: Words,
     /// It began with what was typed before and not saved.
     waited: bool,
-    /// Delete was clicked once.
-    sure: bool,
     /// Save was pressed. It stays so while the dialog closes; only a failure ends it.
     sent: bool,
     /// Why the last try failed.
@@ -76,15 +93,8 @@ pub fn open(
     let (data, project, context) = (data.clone(), project.to_string(), context.cloned());
     let title = if context.is_some() { "Context" } else { "New context" };
     let form = cx.new(|cx| ContextForm::new(data, project, context, window, cx));
-    let opened = form.clone();
-    let dialog = window.open_dialog(cx, move |dialog, _, _| {
-        let form = form.clone();
-        dialog
-            .title(title)
-            .w(px(640.))
-            .content(move |content, _, _| content.child(form.clone()))
-    });
-    opened.update(cx, |form, cx| {
+    let dialog = overlay::open(title, Width::Large, &form, window, cx);
+    form.update(cx, |form, cx| {
         form.dialog = Some(dialog);
         form.title.update(cx, |input, cx| input.focus(window, cx));
     });
@@ -136,7 +146,6 @@ impl ContextForm {
             branch,
             saved: Words::default(),
             waited: false,
-            sure: false,
             sent: false,
             error: None,
             dialog: None,
@@ -227,27 +236,30 @@ impl ContextForm {
         cx.notify();
     }
 
+    /// Asks before the context is deleted. Only the red button of the question deletes it;
+    /// then what was typed here is thrown away and this dialog closes too.
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.sure {
-            self.sure = true;
-            cx.notify();
-            return;
-        }
-        if let Some(id) = self.id.clone() {
-            self.data.update(cx, |data, cx| data.delete_context(&id, cx));
-        }
-        self.forget(cx);
-        window.close_dialog(cx);
+        let Some(id) = self.id.clone() else { return };
+        let (form, data) = (cx.entity().downgrade(), self.data.clone());
+        delete_question(&self.saved.title).ask(window, cx, move |window, cx| {
+            data.update(cx, |data, cx| data.delete_context(&id, cx));
+            form.update(cx, |form, cx| {
+                form.forget(cx);
+                if let Some(dialog) = form.dialog {
+                    window.close_dialog_by_id(dialog, cx);
+                }
+            })
+            .ok();
+        });
     }
 }
 
 impl Render for ContextForm {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let small = |color| div().text_size(theme::CAPTION).text_color(color);
         let empty = self.title.read(cx).value().trim().is_empty();
-        let delete: SharedString = if self.sure { "Really delete" } else { "Delete" }.into();
-        v_flex()
+        let body = v_flex()
             .gap(theme::MD)
             .child(Input::new(&self.title))
             .child(Textarea::new(&self.body).h(px(300.)))
@@ -267,52 +279,62 @@ impl Render for ContextForm {
                 Some(error) => Some(small(p.bad).child(error.clone())),
                 None if self.waited => Some(small(p.dim).child("This was not saved yet. Cancel throws it away.")),
                 None => None,
+            });
+        // The button that deletes stands apart, at the left. It opens the question.
+        let foot = overlay::foot()
+            .when(self.id.is_some(), |s| {
+                s.child(
+                    overlay::button("context-delete", DELETE)
+                        .ghost()
+                        .text_color(p.bad)
+                        .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))),
+                )
             })
+            .child(overlay::gap())
             .child(
-                h_flex()
-                    .pt(theme::XS)
-                    .gap(theme::SM)
-                    .when(self.id.is_some(), |s| {
-                        s.child(
-                            Button::new("context-delete")
-                                .label(delete)
-                                .ghost()
-                                .small()
-                                .rounded(theme::RADIUS_BUTTON)
-                                .text_color(p.bad)
-                                .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("context-cancel")
-                            .label(if self.sent { "Close" } else { "Cancel" })
-                            .small()
-                            .rounded(theme::RADIUS_BUTTON)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.sent {
-                                    this.forget(cx);
-                                }
-                                window.close_dialog(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("context-save")
-                            .label("Save")
-                            .primary()
-                            .small()
-                            .rounded(theme::RADIUS_BUTTON)
-                            .loading(self.sent)
-                            .disabled(empty || self.sent)
-                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                    ),
+                overlay::cancel("context-cancel", self.sent).on_click(cx.listener(|this, _, window, cx| {
+                    if !this.sent {
+                        this.forget(cx);
+                    }
+                    window.close_dialog(cx);
+                })),
             )
+            .child(
+                overlay::button("context-save", "Save")
+                    .primary()
+                    .loading(self.sent)
+                    .disabled(empty || self.sent)
+                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+            );
+        overlay::inside(body, foot, window)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_context_is_deleted_only_through_the_question() {
+        let question = delete_question(" Retry rules ");
+        assert!(
+            !question.return_confirms(),
+            "the button deletes: Return does not press it"
+        );
+        // It says what goes, in the words of the button that opened it, and names the context.
+        let said = format!("{question:?}");
+        for words in [
+            "Delete this context?",
+            "It is taken out of every issue that links it. This cannot be undone.",
+            "\"Delete context\"",
+            "\"Retry rules\"",
+            "deletes: true",
+        ] {
+            assert!(said.contains(words), "{words}: {said}");
+        }
+        // A context without a name is asked about without one.
+        assert!(format!("{:?}", delete_question("")).contains("about: None"));
+    }
 
     #[test]
     fn what_was_typed_for_a_context_waits_for_it() {

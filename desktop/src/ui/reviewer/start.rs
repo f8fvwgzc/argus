@@ -266,11 +266,9 @@ impl StartView {
             .map(|p| (p.id.clone().into(), p.name.clone()))
             .collect();
         let (view, current) = (cx.entity(), self.project.clone());
-        Button::new("review-project")
+        parts::head_button("review-project")
             .label(name)
             .dropdown_caret(true)
-            .small()
-            .rounded(theme::RADIUS_BUTTON)
             .dropdown_menu(move |menu, _, _| {
                 projects
                     .iter()

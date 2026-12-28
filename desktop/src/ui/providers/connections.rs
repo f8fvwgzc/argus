@@ -5,10 +5,10 @@ use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::switch::Switch;
-use gpui_component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 
 use super::{ProvidersPage, words};
 use crate::api::providers::Provider;
@@ -16,7 +16,7 @@ use crate::theme::{self, Palette};
 use crate::ui::projects::style;
 use crate::ui::prompts::{copy_chip, rich_text};
 use crate::ui::settings::{group, setting_row};
-use crate::ui::{icons, widgets};
+use crate::ui::{icons, overlay, widgets};
 
 /// What differs between the two companies.
 struct Company {
@@ -293,20 +293,10 @@ impl ProvidersPage {
 
     fn remove_key(&self, id: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (data, id) = (self.data.clone(), id.to_string());
-        let title = format!("Remove the key of {name}?");
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (data, id) = (data.clone(), id.clone());
-            alert
-                .title(title.clone())
-                .description("Argus deletes its copy on this Mac. What uses this key stops working until you add one.")
-                .show_cancel(true)
-                .ok_text("Remove")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    data.update(cx, |d, cx| d.remove_key(&id, cx));
-                    true
-                })
-        });
+        overlay::Question::new(format!("Remove the key of {name}?"))
+            .text("Argus deletes its copy on this Mac. What uses this key stops working until you add one.")
+            .deletes("Remove key")
+            .ask(window, cx, move |_, cx| data.update(cx, |d, cx| d.remove_key(&id, cx)));
     }
 }
 

@@ -4,7 +4,7 @@
    "kind": "user",
    "text": "Make a plan",
    "seq": 1,
-   "at": 1797479001000
+   "at": 1797478001000
   },
   {
    "kind": "run",
@@ -27,19 +27,19 @@
    "ok": true,
    "running": false,
    "seq": 2,
-   "at": 1797479002000
+   "at": 1797478002000
   },
   {
    "kind": "assistant",
    "text": "### Goal\nEvery order on the account page says where it is.\n\n## Tasks\n1. Read the state with the orders\n   Files: apps/web/src/api/orders.ts\n2. A badge for the state of an order\n   Files: packages/ui/src/badge.tsx, packages/ui/src/index.ts\n3. Show it on the account page\n   Files: apps/web/src/account/orders.tsx, apps/web/src/account/order_state.tsx\n4. Tests for every state\n   Files: apps/web/test/account.orders.test.tsx",
    "seq": 3,
-   "at": 1797479003000
+   "at": 1797478003000
   },
   {
    "kind": "user",
-   "text": "Do the work",
+   "text": "Task 1: Read the state with the orders",
    "seq": 4,
-   "at": 1797479004000
+   "at": 1797478004000
   },
   {
    "kind": "run",
@@ -52,29 +52,64 @@
    "label": "GPT-6-Luna · high",
    "provider": "Codex",
    "why": "The default",
-   "ms": 412000,
+   "ms": 74200,
    "tokens": {
-    "input": 52000,
-    "cached": 41000,
-    "output": 2100,
-    "reasoning": 900
+    "input": 48000,
+    "cached": 39000,
+    "output": 1800,
+    "reasoning": 700
    },
    "ok": true,
    "running": false,
    "seq": 5,
-   "at": 1797479005000
+   "at": 1797478005000
   },
   {
    "kind": "tool",
    "text": "",
    "tool": "edit",
-   "args": "apps/web/src/account/orders.tsx",
+   "args": "apps/web/src/api/orders.ts",
    "output": null,
    "ms": 0,
    "ok": true,
    "running": false,
    "seq": 6,
-   "at": 1797479006000
+   "at": 1797478006000
+  },
+  {
+   "kind": "assistant",
+   "text": "The orders are asked for together with their state, in one request.",
+   "seq": 7,
+   "at": 1797478007000
+  },
+  {
+   "kind": "user",
+   "text": "Task 2: A badge for the state of an order",
+   "seq": 8,
+   "at": 1797478008000
+  },
+  {
+   "kind": "run",
+   "text": "work",
+   "use": {
+    "provider": "codex",
+    "model": "gpt-6-luna",
+    "effort": "high"
+   },
+   "label": "GPT-6-Luna · high",
+   "provider": "Codex",
+   "why": "The default",
+   "ms": 102300,
+   "tokens": {
+    "input": 48000,
+    "cached": 39000,
+    "output": 1800,
+    "reasoning": 700
+   },
+   "ok": true,
+   "running": false,
+   "seq": 9,
+   "at": 1797478009000
   },
   {
    "kind": "tool",
@@ -85,26 +120,120 @@
    "ms": 0,
    "ok": true,
    "running": false,
-   "seq": 7,
-   "at": 1797479007000
+   "seq": 10,
+   "at": 1797478010000
+  },
+  {
+   "kind": "assistant",
+   "text": "A badge names the state of an order in a word, with a colour per state.",
+   "seq": 11,
+   "at": 1797478011000
+  },
+  {
+   "kind": "user",
+   "text": "Task 3: Show it on the account page",
+   "seq": 12,
+   "at": 1797478012000
+  },
+  {
+   "kind": "run",
+   "text": "work",
+   "use": {
+    "provider": "codex",
+    "model": "gpt-6-luna",
+    "effort": "high"
+   },
+   "label": "GPT-6-Luna · high",
+   "provider": "Codex",
+   "why": "The default",
+   "ms": 118900,
+   "tokens": {
+    "input": 48000,
+    "cached": 39000,
+    "output": 1800,
+    "reasoning": 700
+   },
+   "ok": true,
+   "running": false,
+   "seq": 13,
+   "at": 1797478013000
+  },
+  {
+   "kind": "tool",
+   "text": "",
+   "tool": "edit",
+   "args": "apps/web/src/account/orders.tsx",
+   "output": null,
+   "ms": 0,
+   "ok": true,
+   "running": false,
+   "seq": 14,
+   "at": 1797478014000
+  },
+  {
+   "kind": "assistant",
+   "text": "The account page shows the state of every order with a badge.",
+   "seq": 15,
+   "at": 1797478015000
+  },
+  {
+   "kind": "user",
+   "text": "Task 4: Tests for every state",
+   "seq": 16,
+   "at": 1797478016000
+  },
+  {
+   "kind": "run",
+   "text": "work",
+   "use": {
+    "provider": "codex",
+    "model": "gpt-6-luna",
+    "effort": "high"
+   },
+   "label": "GPT-6-Luna · high",
+   "provider": "Codex",
+   "why": "The default",
+   "ms": 214600,
+   "tokens": {
+    "input": 48000,
+    "cached": 39000,
+    "output": 1800,
+    "reasoning": 700
+   },
+   "ok": false,
+   "running": false,
+   "seq": 17,
+   "at": 1797478017000
+  },
+  {
+   "kind": "tool",
+   "text": "",
+   "tool": "edit",
+   "args": "apps/web/test/account.orders.test.tsx",
+   "output": null,
+   "ms": 0,
+   "ok": true,
+   "running": false,
+   "seq": 18,
+   "at": 1797478018000
   },
   {
    "kind": "tool",
    "text": "",
    "tool": "shell",
    "args": "pnpm --filter web test account",
-   "output": "Tests  14 passed (14)",
+   "output": "Tests  2 failed | 12 passed (14)",
    "ms": 9200,
    "ok": true,
    "running": false,
-   "seq": 8,
-   "at": 1797479008000
+   "seq": 19,
+   "at": 1797478019000
   },
   {
-   "kind": "assistant",
-   "text": "The account page shows the state of every order with a badge. All four tasks are done and the tests pass.",
-   "seq": 9,
-   "at": 1797479009000
+   "kind": "error",
+   "text": "The tests of the account page failed twice. The model stopped after the second try.",
+   "seq": 20,
+   "at": 1797478020000
   }
  ]
 }

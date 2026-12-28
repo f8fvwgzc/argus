@@ -91,6 +91,43 @@ wire! {
         /// The files it is about, relative to the project.
         pub files: Vec<String>,
         pub done: bool,
+        /// What to do and how to check it: the lines under the task in the plan. Empty from an
+        /// engine before 0.7.0, which also drops it when the tasks are sent.
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub detail: String,
+        /// Not chosen for the run: the work leaves it out. Since 0.7.0.
+        #[serde(skip_serializing_if = "is_false")]
+        pub skip: bool,
+    }
+
+    /// The tasks of an approved plan go to the model one by one (since 0.7.0).
+    pub struct Queue {
+        /// `"on"` (a task is worked on, or the next one starts), `"stopped"` (by the user, or
+        /// by the engine: it was started again or closed while a task ran, and `why` says so),
+        /// `"failed"` (a turn failed, `why` says how), `"done"` (every chosen task is done).
+        pub state: String,
+        /// The place in `tasks` of the task that is worked on or comes next; none when done.
+        pub at: Option<i64>,
+        /// Why it does not go on, in the engine's words. Empty while it does, and after a
+        /// stop of the user's; a sentence when it failed, and when the engine stopped it
+        /// itself ("Argus was restarted while this task ran. Continue to go on with it.").
+        pub why: String,
+    }
+
+    /// What a model proposes for one task after the user's ideas (since 0.7.0). It is kept by
+    /// the running engine only, and nothing of the issue changes before the user accepts it.
+    pub struct Refine {
+        /// The place of the task in `tasks`.
+        pub task: i64,
+        /// `"running" | "done" | "failed"`.
+        pub state: String,
+        /// The proposal, when done.
+        pub title: String,
+        pub files: Vec<String>,
+        pub detail: String,
+        pub error: Option<String>,
+        /// Who answers, as the engine names it: `"codex"`, `"claude"`, `"openai"`, `"anthropic"`.
+        pub by: String,
     }
 
     /// One issue. `title`, `body` and `plan` are the user's text: never log them.
@@ -124,6 +161,9 @@ wire! {
         pub service: String,
         /// The steps of its plan, in order.
         pub tasks: Vec<PlanTask>,
+        /// Set once the plan was approved: its tasks go one by one. `None`: not approved, or an
+        /// engine before 0.7.0.
+        pub queue: Option<Queue>,
     }
 
     /// What would do each kind of work on an issue now.
@@ -137,6 +177,9 @@ wire! {
     pub struct IssueDetail {
         pub issue: Issue,
         pub items: Vec<ReviewItem>,
+        /// A proposal for one task that waits for the user, or is being written. The engine
+        /// leaves the key out when there is none; `null` is read the same way.
+        pub refine: Option<Refine>,
     }
 
     /// The run of an issue.
@@ -295,6 +338,89 @@ impl Issue {
     pub fn tasks_done(&self) -> (usize, usize) {
         (self.tasks.iter().filter(|t| t.done).count(), self.tasks.len())
     }
+
+    /// Its plan waits for the user's approval: no work was started on it (no folder of its own)
+    /// and its tasks are in no queue. Until then its page is the plan, not a conversation.
+    pub fn awaits_approval(&self) -> bool {
+        !self.has_worktree() && self.queue.is_none()
+    }
+
+    /// How many tasks would go to the model (chosen and not done), and how many tasks there are.
+    pub fn tasks_chosen(&self) -> (usize, usize) {
+        (self.tasks.iter().filter(|t| t.is_chosen()).count(), self.tasks.len())
+    }
+
+    /// The place of the task an approval sends first, and a continued queue next: the first one
+    /// that is chosen and not done. `None`: no task is left for a run.
+    pub fn next_task(&self) -> Option<usize> {
+        self.tasks.iter().position(PlanTask::is_chosen)
+    }
+
+    /// The place of the task the queue works on now: its `at` while it is on. `None` when the
+    /// queue is not on, there is none, or `at` names no task.
+    pub fn task_at_work(&self) -> Option<usize> {
+        let queue = self.queue.as_ref().filter(|queue| queue.is_on())?;
+        let at = usize::try_from(queue.at?).ok()?;
+        (at < self.tasks.len()).then_some(at)
+    }
+}
+
+impl PlanTask {
+    /// It goes to the model with the run: not left out, and not done already.
+    pub fn is_chosen(&self) -> bool {
+        !self.skip && !self.done
+    }
+}
+
+impl Queue {
+    /// A task is worked on, or the next one starts by itself.
+    pub fn is_on(&self) -> bool {
+        self.state == "on"
+    }
+
+    /// It waits for the user: stopped (by the user, or the engine was started again) or failed.
+    /// The same request that approved the plan goes on with it.
+    pub fn can_continue(&self) -> bool {
+        matches!(self.state.as_str(), "stopped" | "failed")
+    }
+
+    /// A turn failed; `why` says how.
+    pub fn is_failed(&self) -> bool {
+        self.state == "failed"
+    }
+}
+
+impl Refine {
+    /// The model still writes it.
+    pub fn is_running(&self) -> bool {
+        self.state == "running"
+    }
+
+    /// The proposal is here and waits for the user.
+    pub fn is_done(&self) -> bool {
+        self.state == "done"
+    }
+
+    /// It was not written; `error` says why.
+    pub fn is_failed(&self) -> bool {
+        self.state == "failed"
+    }
+
+    /// The place of its task in `tasks`; `None` for a number that is none.
+    pub fn place(&self) -> Option<usize> {
+        usize::try_from(self.task).ok()
+    }
+
+    /// The task as the proposal would have it: title, files and detail of the proposal, the
+    /// tick and the choice of the task as it is.
+    pub fn applied_to(&self, task: &PlanTask) -> PlanTask {
+        PlanTask {
+            title: self.title.clone(),
+            files: self.files.clone(),
+            detail: self.detail.clone(),
+            ..task.clone()
+        }
+    }
 }
 
 /// Body of `POST board/columns?project=<id>`: the whole list, in order. A column without an id
@@ -319,6 +445,12 @@ pub fn kind_fields(kind: &str) -> Value {
 /// The field that sets the service of an issue; `None` clears it.
 pub fn service_fields(service: Option<&str>) -> Value {
     json!({ "service": service.unwrap_or_default() })
+}
+
+/// For `skip_serializing_if`: a mark that is not set is not sent, so the tasks of a plan nobody
+/// changed look to an engine before 0.7.0 as they always did.
+fn is_false(mark: &bool) -> bool {
+    !*mark
 }
 
 /// The field that replaces the steps of an issue's plan: the whole list.
@@ -379,6 +511,34 @@ pub fn run_path(id: &str) -> String {
     format!("{}/run", issue_path(id))
 }
 
+/// Body of `POST board/issues/<id>/run`: the kind of work, and the user's words when there are
+/// any. With `queue` it approves the plan (or goes on with a queue that stopped or failed): the
+/// chosen tasks go to the model one by one. An engine before 0.7.0 does not know the key and
+/// starts one run for the whole plan.
+pub fn run_body(mode: &str, queue: bool, message: &str) -> Value {
+    let mut body = json!({ "mode": mode });
+    if queue {
+        body["queue"] = true.into();
+    }
+    if !message.is_empty() {
+        body["message"] = message.into();
+    }
+    body
+}
+
+/// `board/issues/<id>/refine`: `POST` asks a model to rewrite one task after the user's ideas,
+/// `DELETE` drops what it proposed (and stops it while it writes). The engine answers a
+/// `DELETE` with `{"deleted": true}`, also when it had none; the app does not read that answer.
+pub fn refine_path(id: &str) -> String {
+    format!("{}/refine", issue_path(id))
+}
+
+/// Body of `POST board/issues/<id>/refine`: the place of the task, and the user's ideas. Never
+/// log the note.
+pub fn refine_body(task: usize, note: &str) -> Value {
+    json!({ "task": task, "note": note })
+}
+
 /// `board/issues/<id>/stop`.
 pub fn stop_path(id: &str) -> String {
     format!("{}/stop", issue_path(id))
@@ -427,6 +587,7 @@ mod tests {
                 title: "Keep the entry".into(),
                 files: vec!["src/cache.rs".into(), "src/lib.rs".into()],
                 done: false,
+                ..Default::default()
             }]
         );
         assert_eq!(issue.tasks_done(), (0, 1));
@@ -519,6 +680,7 @@ mod tests {
             title: "Keep the entry".into(),
             files: vec!["src/cache.rs".into()],
             done: true,
+            ..Default::default()
         }];
         assert_eq!(
             tasks_fields(&tasks),
@@ -538,6 +700,171 @@ mod tests {
                 { "id": "", "name": "Review", "kind": "in_progress", "color": "violet" },
             ] })
         );
+    }
+
+    #[test]
+    fn an_approval_is_the_run_request_with_the_queue_and_a_refine_names_its_task() {
+        assert_eq!(run_body("plan", false, ""), json!({ "mode": "plan" }));
+        assert_eq!(
+            run_body("discuss", false, "Why?"),
+            json!({ "mode": "discuss", "message": "Why?" })
+        );
+        assert_eq!(run_body("work", true, ""), json!({ "mode": "work", "queue": true }));
+        assert_eq!(
+            run_body("work", true, "Mind the tests"),
+            json!({ "mode": "work", "queue": true, "message": "Mind the tests" })
+        );
+        assert_eq!(run_path("i/1"), "board/issues/i%2F1/run");
+        assert_eq!(refine_path("i/1"), "board/issues/i%2F1/refine");
+        assert_eq!(
+            refine_body(2, "Name the owner of each step"),
+            json!({ "task": 2, "note": "Name the owner of each step" })
+        );
+    }
+
+    #[test]
+    fn a_plan_waits_for_approval_until_it_has_a_queue_or_a_folder() {
+        let task = |title: &str, done: bool, skip: bool| PlanTask {
+            title: title.into(),
+            done,
+            skip,
+            ..Default::default()
+        };
+        let mut issue = Issue {
+            tasks: vec![
+                task("a", true, false),
+                task("b", false, true),
+                task("c", false, false),
+                task("d", false, false),
+            ],
+            ..Default::default()
+        };
+        assert!(issue.awaits_approval());
+        assert_eq!(issue.tasks_chosen(), (2, 4), "a done task and one left out do not go");
+        assert_eq!(issue.next_task(), Some(2));
+        assert_eq!(issue.task_at_work(), None, "no queue");
+        // Approved: the engine says where the queue stands.
+        issue.queue = Some(Queue {
+            state: "on".into(),
+            at: Some(2),
+            why: String::new(),
+        });
+        assert!(!issue.awaits_approval());
+        assert_eq!(issue.task_at_work(), Some(2));
+        let queue = issue.queue.as_mut().unwrap();
+        assert!(queue.is_on() && !queue.can_continue() && !queue.is_failed());
+        // Stopped or failed: nothing runs, and the same request goes on.
+        for state in ["stopped", "failed"] {
+            issue.queue.as_mut().unwrap().state = state.into();
+            assert_eq!(issue.task_at_work(), None, "{state}");
+            assert!(issue.queue.as_ref().unwrap().can_continue());
+        }
+        assert!(issue.queue.as_ref().unwrap().is_failed());
+        // Done: no place, nothing to go on with.
+        issue.queue = Some(Queue {
+            state: "done".into(),
+            at: None,
+            why: String::new(),
+        });
+        assert_eq!(issue.task_at_work(), None);
+        assert!(!issue.queue.as_ref().unwrap().can_continue());
+        // A place that names no task is none.
+        for at in [-1, 4] {
+            issue.queue = Some(Queue {
+                state: "on".into(),
+                at: Some(at),
+                why: String::new(),
+            });
+            assert_eq!(issue.task_at_work(), None, "{at}");
+        }
+        // A folder of its own without a queue: work that was started the way of 0.6.0.
+        issue.queue = None;
+        issue.worktree = Some("/work/wt".into());
+        assert!(!issue.awaits_approval());
+        // Nothing is left for a run.
+        let done = Issue {
+            tasks: vec![task("a", true, false), task("b", false, true)],
+            ..Default::default()
+        };
+        assert_eq!((done.tasks_chosen(), done.next_task()), ((0, 2), None));
+        assert_eq!(Issue::default().next_task(), None);
+    }
+
+    #[test]
+    fn the_new_keys_of_a_task_a_queue_and_a_refine_parse_and_are_sent_only_when_set() {
+        let detail: IssueDetail = parsed(
+            r#"{"issue":{"id":"a","tasks":[{"title":"Keep the entry","files":["src/cache.rs"],"done":false,
+                "detail":"Keep it until the answer is read.\nCheck: cargo test cache","skip":true}],
+                "queue":{"state":"failed","at":0,"why":"The model stopped answering."}},
+                "items":[],
+                "refine":{"task":0,"state":"done","title":"Keep the entry for a minute","files":["src/cache.rs","src/lib.rs"],
+                "detail":"Keep it for a minute.","error":null,"by":"codex"}}"#,
+        );
+        let task = &detail.issue.tasks[0];
+        assert!(task.skip && task.detail.ends_with("cargo test cache"));
+        assert!(!task.is_chosen());
+        let queue = detail.issue.queue.as_ref().unwrap();
+        assert_eq!(
+            (queue.at, queue.why.as_str()),
+            (Some(0), "The model stopped answering.")
+        );
+        let refine = detail.refine.as_ref().unwrap();
+        assert!(refine.is_done() && !refine.is_running() && !refine.is_failed());
+        assert_eq!((refine.place(), refine.by.as_str()), (Some(0), "codex"));
+        // Accepted, the task has the proposal's words and keeps its own marks.
+        let accepted = refine.applied_to(task);
+        assert_eq!(accepted.title, "Keep the entry for a minute");
+        assert_eq!(accepted.files, ["src/cache.rs", "src/lib.rs"]);
+        assert!(accepted.skip && !accepted.done && accepted.detail == "Keep it for a minute.");
+        assert_eq!(
+            tasks_fields(&[accepted]),
+            json!({ "tasks": [{ "title": "Keep the entry for a minute", "files": ["src/cache.rs", "src/lib.rs"],
+                "done": false, "detail": "Keep it for a minute.", "skip": true }] })
+        );
+        // An engine before 0.7.0 sends none of it.
+        let old: IssueDetail = parsed(r#"{"issue":{"id":"a","tasks":[{"title":"T"}]},"items":[]}"#);
+        assert!(old.refine.is_none() && old.issue.queue.is_none() && old.issue.tasks[0].is_chosen());
+        let odd = Refine {
+            task: -1,
+            ..Default::default()
+        };
+        assert_eq!(odd.place(), None);
+    }
+
+    #[test]
+    fn no_refine_and_no_queue_are_read_the_same_whether_the_key_is_absent_or_null() {
+        // The engine leaves `refine` out when there is none, and `queue` before the approval.
+        let absent: IssueDetail = parsed(r#"{"issue":{"id":"a","tasks":[{"title":"T"}]},"items":[]}"#);
+        // An answer that says it with `null` is read the same.
+        let null: IssueDetail =
+            parsed(r#"{"issue":{"id":"a","tasks":[{"title":"T"}],"queue":null},"items":[],"refine":null}"#);
+        assert_eq!(absent, null);
+        assert!(absent.refine.is_none() && absent.issue.queue.is_none());
+        assert!(absent.issue.awaits_approval());
+        // A value of another shape is no refine either, and does not take the answer with it.
+        let odd: IssueDetail = parsed(r#"{"issue":{"id":"a"},"items":[],"refine":"none"}"#);
+        assert!(odd.refine.is_none() && odd.issue.id == "a");
+    }
+
+    #[test]
+    fn a_queue_the_engine_stopped_itself_says_why() {
+        // As the engine answers after it was started again while a task ran.
+        let issue: Issue = parsed(
+            r#"{"id":"a","worktree":"/w/a","tasks":[{"title":"One","done":true},{"title":"Two"}],
+                "queue":{"state":"stopped","at":1,
+                "why":"Argus was restarted while this task ran. Continue to go on with it."}}"#,
+        );
+        let queue = issue.queue.as_ref().unwrap();
+        assert!(queue.can_continue() && !queue.is_on() && !queue.is_failed());
+        assert_eq!(queue.at, Some(1));
+        assert_eq!(
+            queue.why,
+            "Argus was restarted while this task ran. Continue to go on with it."
+        );
+        assert_eq!(issue.next_task(), Some(1));
+        // A stop of the user's has no reason.
+        let stopped: Queue = parsed(r#"{"state":"stopped","at":1,"why":""}"#);
+        assert!(stopped.can_continue() && stopped.why.is_empty());
     }
 
     #[test]

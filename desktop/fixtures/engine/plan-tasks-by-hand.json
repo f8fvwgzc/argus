@@ -1,0 +1,93 @@
+{
+ "id": "85f06e76f258a586",
+ "project_id": "dd9a09ab91047977",
+ "number": 2,
+ "title": "Worker retries a failed job",
+ "body": "",
+ "status": "backlog",
+ "position": 1.0,
+ "contexts": [],
+ "branch": "",
+ "worktree": null,
+ "session_id": null,
+ "plan": "",
+ "created_at": 1798480406,
+ "updated_at": 1798480406,
+ "run": {
+  "state": "idle",
+  "mode": null,
+  "use": null,
+  "started_at": 0,
+  "error": null,
+  "last": ""
+ },
+ "use": null,
+ "routes": {
+  "discuss": {
+   "use": {
+    "provider": "codex",
+    "model": "",
+    "effort": ""
+   },
+   "provider": "Codex",
+   "label": "Codex's own setting",
+   "why": "The default",
+   "error": null
+  },
+  "plan": {
+   "use": {
+    "provider": "codex",
+    "model": "",
+    "effort": ""
+   },
+   "provider": "Codex",
+   "label": "Codex's own setting",
+   "why": "The default",
+   "error": null
+  },
+  "work": {
+   "use": {
+    "provider": "codex",
+    "model": "",
+    "effort": ""
+   },
+   "provider": "Codex",
+   "label": "Codex's own setting",
+   "why": "The default",
+   "error": null
+  }
+ },
+ "column": "",
+ "service": "services/worker",
+ "tasks": [
+  {
+   "title": "Try a failed job again",
+   "files": [
+    "services/worker/main.go"
+   ],
+   "done": false
+  },
+  {
+   "title": "Count the tries",
+   "files": [
+    "services/worker/main.go"
+   ],
+   "done": false,
+   "detail": "Keep the number of tries with the job.\nCheck: a job is tried three times at most."
+  },
+  {
+   "title": "Say so in the guide",
+   "files": [],
+   "done": false,
+   "detail": "One line under Worker.",
+   "skip": true
+  },
+  {
+   "title": "Name the limit",
+   "files": [
+    "config/limits.toml"
+   ],
+   "done": true
+  }
+ ]
+}

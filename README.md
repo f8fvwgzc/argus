@@ -40,9 +40,9 @@ also works out what a change touches, and counts the tokens.
 - [Chats](docs/DESKTOP.md#chat) to develop with Codex. You see its commands and its edits, say yes or no when it
   asks, stop it or go on another day, then commit, push and open a pull request with a click. The Codex
   CLI works underneath, with your login; Codex's own app is not needed for it.
-- A [board](docs/DESKTOP.md#6-board) for each project. Codex, Claude or a model over an API answers questions about an
-  issue and plans it; Codex or Claude does the work, in a git worktree of that issue. You choose which model
-  does what.
+- A [board](docs/DESKTOP.md#6-board) for each project. Codex, Claude or a model over an API plans an issue as a
+  list of tasks, which you choose, change and approve; Codex or Claude then does them one by one, in a git
+  worktree of that issue, and any of them answers questions about it. You choose which model does what.
 - Every Codex session on the Mac while it works, and your projects with their worktrees and branches.
 - The Reviewer, the one agent of our own. It follows a change through the graph, and a finding must quote the
   line it is about: when that line is not in the file, Argus refuses the finding. It needs an API key.
@@ -234,8 +234,8 @@ Requirements: macOS 13.3 or later on Apple silicon.
 4. Start the first chat: ⌘N, choose a project, type what Codex should do and send it. The Codex
    command-line tool has to be installed and signed in for that.
 5. Or write an issue: open Projects (⌘1), choose a project in the sidebar, press **New issue** on its
-   board, type a title, press Return, and click the card. Ask about it, let the model make a plan, then
-   press **Start**.
+   board, type a title, press Return, and click the card. Press **Make plan**, choose the tasks the
+   model should do, open one to change it, then press **Approve and start**.
 
 [docs/DESKTOP.md](docs/DESKTOP.md#1-install) has the same steps in more detail.
 
@@ -737,8 +737,9 @@ Three more work with your projects:
   did not allow, and nothing counts as a yes by accident: it takes a click, or the number of an
   answer while its card has the focus. The Codex CLI does the work, with its own
   sign-in and settings, so the same chat goes on in a terminal (`codex resume`) and the other way round.
-- **Board**: contexts and issues in columns. Discuss an issue with Codex, Claude or a model over
-  an API, let it write a plan, and let Codex or Claude work in a git worktree of that issue.
+- **Board**: contexts and issues in columns. Let Codex, Claude or a model over an API write the
+  plan of an issue as a list of tasks, choose and change the tasks, approve, and let Codex or Claude
+  do them one by one in a git worktree of that issue; ask about it at any time after that.
   It stays one conversation when you change the model: every model gets the same brief from the
   graph and the memory, and what it did is remembered for the next one. Argus commits, pushes
   and opens a pull request only when you click it, and never merges.

@@ -30,14 +30,17 @@
 //! [`Section`], and under Projects one per part (`work.rs`). The content of a place fades in
 //! once ([`theme::enter`]), named by [`Place::enter_key`](crate::state::Place::enter_key).
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AnyView, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    NavigationDirection, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, AnyElement, AnyView, AppContext as _, Context, Entity, InteractiveElement as _,
+    IntoElement, MouseButton, NavigationDirection, ParentElement as _, Pixels, Render, SharedString, Styled as _,
+    Subscription, Window, canvas, div, prelude::FluentBuilder as _,
 };
-use gpui_component::{h_flex, v_flex};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{Sizable as _, h_flex, v_flex};
 
 use crate::state::{AppState, ConvKind, Rail, Section};
 use crate::theme;
@@ -52,7 +55,7 @@ use crate::ui::search::SearchPanel;
 use crate::ui::settings::SettingsView;
 use crate::ui::sidebar::Sidebar;
 use crate::ui::work::{WorkData, WorkView};
-use crate::ui::{cache, folders, icons, overview, parts, prompts, replay, rules, savings, sessions, setup};
+use crate::ui::{cache, folders, icons, overlay, overview, parts, prompts, replay, rules, savings, sessions, setup};
 
 /// Root view of the main window (wrapped in `gpui_component::Root` by `main`).
 pub struct Shell {
@@ -70,6 +73,8 @@ pub struct Shell {
     review_list: Entity<ReviewListView>,
     chat_list: Entity<ChatListView>,
     search: Entity<SearchPanel>,
+    /// How high the line of the message card was drawn last: the library's notices stand over it.
+    message_height: Rc<Cell<Pixels>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -137,6 +142,7 @@ impl Shell {
             review_list,
             chat_list,
             search,
+            message_height: Rc::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -240,44 +246,73 @@ impl Shell {
     }
 
     /// The last message, on a card under the page: a line of its own, so that it never covers a
-    /// message box or a button.
+    /// message box or a button. One rule for every notice (`overlay.rs`): it is
+    /// [`theme::TOAST_WIDTH`] wide and stands in the middle under the content; what went well
+    /// has at most two lines and goes by itself, a failure shows all of its text and stays until
+    /// it is closed.
     fn message(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let p = theme::palette(cx);
         let message = self.state.read(cx).message.clone()?;
         let state = self.state.clone();
+        let goes = overlay::goes_by_itself(message.tone);
+        let card = h_flex()
+            .w(theme::TOAST_WIDTH)
+            .flex_none()
+            .gap(theme::SM)
+            .pl(theme::LG)
+            .pr(theme::XS)
+            .py(theme::XS)
+            .rounded(theme::RADIUS_CARD)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.hairline)
+            .child(overlay::notice_words(
+                "message-words",
+                None,
+                message.text,
+                message.tone,
+                goes,
+                cx,
+            ))
+            .child(
+                Button::new("message-close")
+                    .icon(icons::close())
+                    .ghost()
+                    .small()
+                    .flex_none()
+                    .tooltip("Close")
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.clear_message(cx))),
+            );
+        // Named by the message, so each one comes in once: a fade, no movement.
+        let card = card.with_animation(
+            ("message", message.serial),
+            Animation::new(theme::MOTION_IN).with_easing(theme::ease_enter()),
+            |card, t| card.opacity(t),
+        );
+        // How high this line is: known once it is drawn, and drawn again when it changed.
+        let height = self.message_height.clone();
+        let measure = canvas(
+            move |bounds, window, _| {
+                if height.get() != bounds.size.height {
+                    height.set(bounds.size.height);
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         Some(
             h_flex()
+                .relative()
                 .flex_none()
                 .w_full()
                 .px(theme::XXL)
                 .pt(theme::SM)
                 .pb(theme::MD)
                 .justify_center()
-                .child(
-                    h_flex()
-                        .max_w(px(560.))
-                        .min_w_0()
-                        .gap(theme::SM)
-                        .pl(theme::LG)
-                        .pr(theme::XS)
-                        .py(theme::XS)
-                        .rounded(theme::RADIUS_CARD)
-                        .bg(p.surface)
-                        .border_1()
-                        .border_color(p.hairline)
-                        .text_size(theme::CAPTION)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(message.tone.color(&p))
-                                .child(message.text),
-                        )
-                        .child(
-                            parts::icon_button("message-close", icons::close(), "Close")
-                                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.clear_message(cx))),
-                        ),
-                )
+                .child(measure)
+                .child(card)
                 .into_any_element(),
         )
     }
@@ -332,6 +367,22 @@ impl Render for Shell {
         let list = self.list(cx);
         let message = self.message(cx);
         let sidebar_hidden = self.state.read(cx).prefs.sidebar_hidden;
+        // The library's notices stand where the card of a message stands: in the middle under
+        // the content, which begins after the rail, the sidebar and the list.
+        let mut left = parts::sidebar_width(cx);
+        if list.is_some() {
+            left += theme::LIST_WIDTH;
+        }
+        let seat = overlay::Seat {
+            left,
+            width: window.viewport_size().width - left,
+            // The line of the card has a gap over the card, which is the gap between the two.
+            over: match message {
+                Some(_) => (self.message_height.get() - theme::MD).max(Pixels::ZERO),
+                None => Pixels::ZERO,
+            },
+        };
+        overlay::seat_notices(Some(seat), cx);
         let (back, forward) = (self.state.clone(), self.state.clone());
         h_flex()
             .relative()

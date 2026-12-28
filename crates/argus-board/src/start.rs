@@ -1,19 +1,19 @@
 //! A run begins: which model does it, what it is told, and where it works.
 
 use crate::cli::Start;
-use crate::job::Task;
-use crate::model::{Context, Fields, Issue, Mode, Status, Told};
+use crate::job::{Task, Turn, RESTARTED};
+use crate::model::{Context, Fields, Issue, Mode, PlanTask, Queue, QueueState, Status, Told};
 use crate::prompt::{self, Question};
 use crate::route::{route, Names};
 use crate::rows::Rows;
-use crate::run::Slot;
+use crate::run::{Refused, Slot};
 use crate::talk::Ran;
-use crate::{ask, follow, lock, move_to, project, Board, Brief, BriefAsk, Call, Host};
+use crate::{ask, follow, lock, move_to, project, tasks, Brief, BriefAsk, Call, Host, Shared};
 use anyhow::{bail, Result};
 use argus_projects::{checkout, ProjectInfo};
 use argus_providers::{ApiAsk, ProviderId, Use};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,9 @@ const LEFT_OUT: &str = "This project has settings of its own for Codex (.codex/c
 here until you trust the project: Codex asks when you start `codex` in its folder, and so does a new chat that \
 may change files.";
 
+/// Why a queue waits whose next task was not started because the daemon was ending.
+const CLOSED_BEFORE: &str = "Argus was stopped before this task began. Continue to go on.";
+
 /// The words of a button that was clicked without a message.
 fn words(mode: Mode) -> &'static str {
     match mode {
@@ -41,7 +44,7 @@ fn words(mode: Mode) -> &'static str {
 
 /// The folder a run can work in before one is made for it: the issue's
 /// worktree while it is there, else the project's.
-fn folder(project: &ProjectInfo, issue: &Issue) -> PathBuf {
+pub(crate) fn folder(project: &ProjectInfo, issue: &Issue) -> PathBuf {
     let worktree = issue.worktree.as_ref().map(PathBuf::from);
     worktree
         .filter(|path| path.is_dir())
@@ -127,7 +130,7 @@ fn own_setting(pick: &mut Use, own: (Option<String>, Option<String>), was_named:
     true
 }
 
-fn check_length(prompt: &str) -> Result<()> {
+pub(crate) fn check_length(prompt: &str) -> Result<()> {
     let length = prompt.chars().count();
     if length > prompt::PROMPT_MAX {
         bail!(
@@ -139,66 +142,167 @@ fn check_length(prompt: &str) -> Result<()> {
     Ok(())
 }
 
-impl Board {
+/// What a run of a CLI is started with beyond its prompt: the address of the graph tools
+/// and, for Codex, the settings of the daemon. With them comes what the developer should
+/// know of it. `thread`: the one it goes on in.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cli_start(
+    host: &dyn Host,
+    project: &ProjectInfo,
+    dir: &Path,
+    mode: Mode,
+    pick: Use,
+    named: bool,
+    thread: Option<String>,
+    prompt: String,
+) -> Result<(Start, Option<String>)> {
+    let cli = host.providers().cli(pick.provider)?;
+    let codex = pick.provider == ProviderId::Codex;
+    let version = codex.then(|| host.providers().version(pick.provider)).flatten();
+    let mut tells = !codex || !host.codex_starts_graph_tools();
+    let mut options = Vec::new();
+    let mut note = None;
+    if codex {
+        options = host.codex_options();
+        // Codex goes by the settings of a project that it trusts.
+        let trusts = argus_projects::trusts(&host.codex_home(), dir);
+        let waits = version.is_none_or(|version| version >= WAITS_FOR_TRUST);
+        let counts = trusts.unwrap_or(!waits && mode == Mode::Work && thread.is_none());
+        tells &= !(counts && argus_projects::project_starts_graph_tools(dir));
+        if counts && argus_projects::compact_limit(dir).is_some() {
+            options.retain(|(key, _)| key != argus_projects::COMPACT_LIMIT);
+        }
+        // Nobody is there to answer a question, unless a model does. Codex 0.160 sees that
+        // itself; 0.180 asks all the same, and each time the answer is no.
+        if !host.codex_model_reviews() && !(counts && argus_projects::model_reviews(dir)) {
+            options.push(("approval_policy".to_string(), json!("never")));
+        }
+        let left_out = trusts.is_none() && waits && argus_projects::has_own_settings(dir);
+        let left_out = left_out.then(|| LEFT_OUT.to_string());
+        note = host.codex_elsewhere().or(left_out);
+    }
+    let start = Start {
+        cli,
+        version,
+        pick,
+        named,
+        mode,
+        dir: dir.to_path_buf(),
+        project: project.root.clone(),
+        git: project.git,
+        repository: match mode {
+            Mode::Work => checkout::repository(dir),
+            _ => None,
+        },
+        thread,
+        mcp_url: host.mcp_url().filter(|_| tells),
+        options,
+        prompt,
+    };
+    Ok((start, note))
+}
+
+/// Whether somebody names a model or a level for a run of a CLI with `pick` in `dir`: the
+/// choice itself, or Codex's own settings.
+pub(crate) fn is_named(host: &dyn Host, pick: &Use, dir: &Path) -> bool {
+    if pick.is_named() || pick.provider != ProviderId::Codex {
+        return pick.is_named();
+    }
+    let home = host.codex_home();
+    let trusted = argus_projects::trusts(&home, dir) == Some(true);
+    let own = argus_projects::own_model(&home, trusted.then_some(dir));
+    own.0.is_some() || own.1.is_some()
+}
+
+/// What a queue is told that cannot go on by itself: `(state, why)`. A run that was
+/// refused only waits for the developer; anything else is a failure of the task.
+fn halt(error: &anyhow::Error) -> (QueueState, String) {
+    let why = match error.downcast_ref::<Refused>() {
+        // The developer's stop came between two tasks.
+        Some(Refused::Stopped) => String::new(),
+        Some(Refused::Closing) => CLOSED_BEFORE.to_string(),
+        Some(refused) => capital(&refused.to_string()),
+        None => return (QueueState::Failed, format!("{error:#}")),
+    };
+    (QueueState::Stopped, why)
+}
+
+/// `text` with a capital first letter, as a sentence of its own.
+fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => String::new(),
+    }
+}
+
+impl Shared {
     /// Start a model on an issue. The answer comes once it runs.
-    pub(crate) fn run(&self, host: &Arc<dyn Host>, id: &str, call: &Call) -> Result<Value> {
+    ///
+    /// With `"queue": true` the plan is approved, or its queue goes on: the first task
+    /// that is chosen and not done is the run, and when a task ends well the next one
+    /// starts by itself ([`Shared::go_on`]).
+    pub(crate) fn run(self: &Arc<Shared>, host: &Arc<dyn Host>, id: &str, call: &Call) -> Result<Value> {
         if !call.local {
             bail!("a run can only be started on the computer Argus runs on");
         }
         let f = Fields::of(call.body)?;
         let mode = f.mode()?;
+        let queue = f.flag("queue")?;
+        if queue && mode != Mode::Work {
+            bail!("`queue` goes with the mode work only: it sends the tasks of the plan one by one");
+        }
         let message = f.long("message")?.unwrap_or_default();
         if mode == Mode::Discuss && message.trim().is_empty() {
             bail!("`message` is required, write what you want to ask");
         }
         let rows = Rows(host.store());
         rows.issue(id)?;
-        let slot = Slot::take(&self.shared, id, mode, host.now())?;
+        let slot = Slot::take(self, id, mode, host.now())?;
         // Read after the slot is taken: from here on the issue cannot be deleted.
         let issue = {
-            let _writes = lock(&self.shared.writes);
+            let _writes = lock(&self.writes);
             rows.issue(id)?
         };
-        let project = project(&**host, &issue.project_id)?;
-        host.prepare(&project.root);
-        let notes: Vec<Context> = issue
-            .contexts
-            .iter()
-            .map(|id| rows.context(id))
-            .collect::<Result<_>>()?;
-        let route = route(&Names::of(&**host), &issue, mode);
-        let (label, provider, why) = (route.label.clone(), route.provider.clone(), route.why.clone());
-        let pick = route.usable()?;
-        slot.uses(&pick);
-        let asked = Question {
-            issue: &issue,
-            notes: &notes,
-            mode,
-            message: message.trim(),
-            brief: None,
-            said: &[],
-        };
-        let task = Task {
-            issue: id.to_string(),
-            talk: self.shared.talks.of(&**host, id)?,
-            mode,
-            asked: match asked.message {
-                "" => words(mode).to_string(),
-                message => message.to_string(),
-            },
-            dir: folder(&project, &issue),
-            ran: Ran {
-                pick,
-                label,
-                provider,
-                why,
-            },
-            note: None,
-        };
-        if task.ran.pick.provider.is_cli() {
-            self.run_cli(host, slot, &project, asked, task)?;
+        if queue {
+            let Some(place) = tasks::next(&issue.tasks) else {
+                bail!("no chosen task is left to do: choose a task of the plan, or take the mark off one");
+            };
+            // Said before the run starts, which may end before this call does. Taken
+            // back when nothing was started.
+            let before = issue.queue.clone();
+            let on = Queue::on(place, &self.engine);
+            let issue = self.change_issue(&**host, id, |_, issue| {
+                issue.queue = Some(on);
+                Ok(())
+            })?;
+            if let Err(error) = self.start(host, slot, &issue, mode, message.trim(), Some(place)) {
+                let back = self.change_issue(&**host, id, |_, issue| {
+                    issue.queue = before;
+                    Ok(())
+                });
+                if back.is_err() {
+                    eprintln!("argus: issue {id}: its queue could not be stored");
+                }
+                return Err(error);
+            }
         } else {
-            self.ask_api(host, slot, &project, asked, task)?;
+            // A queue that is still on has no run, or the slot was not free: it waits.
+            let stale = |issue: &Issue| issue.queue.as_ref().is_some_and(|queue| queue.state == QueueState::On);
+            let issue = match stale(&issue) {
+                true => self.change_issue(&**host, id, |_, issue| {
+                    if let Some(queue) = issue.queue.as_mut().filter(|queue| queue.state == QueueState::On) {
+                        let why = match queue.engine == self.engine {
+                            true => "",
+                            false => RESTARTED,
+                        };
+                        *queue = Queue::halted(QueueState::Stopped, queue.at, why);
+                    }
+                    Ok(())
+                })?,
+                false => issue,
+            };
+            self.start(host, slot, &issue, mode, message.trim(), None)?;
         }
         if mode != Mode::Work {
             return self.answer(&**host, id, || rows.issue(id));
@@ -210,12 +314,132 @@ impl Board {
             }
             Ok(())
         };
-        self.answer(&**host, id, || self.shared.change_issue(&**host, id, begin))
+        self.answer(&**host, id, || self.change_issue(&**host, id, begin))
+    }
+
+    /// The queue of the issue `id` goes on by itself with the next task that is chosen
+    /// and not done, in the run `slot` stands for. The run before it ended well. Where
+    /// nothing can be started the queue says why and waits for the developer.
+    pub(crate) fn go_on(self: &Arc<Shared>, host: &Arc<dyn Host>, slot: Result<Slot>, id: &str) {
+        let started = slot.and_then(|slot| {
+            let mut issue = {
+                let _writes = lock(&self.writes);
+                Rows(host.store()).issue(id)?
+            };
+            let place = |issue: &Issue| {
+                let on = issue.queue.as_ref().filter(|queue| queue.state == QueueState::On);
+                let at = on.and_then(|queue| queue.at);
+                at.filter(|at| issue.tasks.get(*at).is_some_and(PlanTask::waits))
+            };
+            if place(&issue).is_none() {
+                // The developer changed the list since the run ended.
+                issue = self.change_issue(&**host, id, |_, issue| {
+                    if let Some(queue) = issue.queue.as_mut().filter(|queue| queue.state == QueueState::On) {
+                        match tasks::next(&issue.tasks) {
+                            Some(at) => queue.at = Some(at),
+                            None => *queue = Queue::halted(QueueState::Done, None, ""),
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            match place(&issue) {
+                Some(place) => self.start(host, slot, &issue, Mode::Work, "", Some(place)),
+                // Nothing is left to do, or the queue is gone.
+                None => Ok(()),
+            }
+        });
+        let Err(error) = started else {
+            return;
+        };
+        let (state, why) = halt(&error);
+        eprintln!(
+            "argus: issue {id}: the next task of its plan was not started, its queue is {}",
+            if state == QueueState::Failed {
+                "failed"
+            } else {
+                "stopped"
+            }
+        );
+        let halted = self.change_issue(&**host, id, |_, issue| {
+            if let Some(queue) = &mut issue.queue {
+                *queue = Queue::halted(state, tasks::next(&issue.tasks), &why);
+                queue.follow(&issue.tasks, &self.engine);
+                issue.updated_at = host.now();
+            }
+            Ok(())
+        });
+        if halted.is_err() {
+            eprintln!("argus: issue {id}: its queue could not be stored");
+        }
+    }
+
+    /// Start the run `slot` stands for on the issue as it is now: who does it, what it is
+    /// told, where it works. `only`: the place of the one task of a queue to do in it.
+    fn start(
+        self: &Arc<Shared>,
+        host: &Arc<dyn Host>,
+        slot: Slot,
+        issue: &Issue,
+        mode: Mode,
+        message: &str,
+        only: Option<usize>,
+    ) -> Result<()> {
+        let rows = Rows(host.store());
+        let project = project(&**host, &issue.project_id)?;
+        host.prepare(&project.root);
+        let notes: Vec<Context> = issue
+            .contexts
+            .iter()
+            .map(|id| rows.context(id))
+            .collect::<Result<_>>()?;
+        let route = route(&Names::of(&**host), issue, mode);
+        let (label, provider, why) = (route.label.clone(), route.provider.clone(), route.why.clone());
+        let pick = route.usable()?;
+        slot.uses(&pick);
+        let turn = only.and_then(|place| {
+            let title = issue.tasks.get(place)?.title.clone();
+            Some(Turn { place, title })
+        });
+        let asked = Question {
+            issue,
+            notes: &notes,
+            mode,
+            message,
+            brief: None,
+            said: &[],
+            only: turn.as_ref().map(|turn| turn.place),
+        };
+        let task = Task {
+            issue: issue.id.clone(),
+            talk: self.talks.of(&**host, &issue.id)?,
+            mode,
+            asked: match (&turn, message) {
+                (Some(turn), "") => turn.words(),
+                (Some(turn), message) => format!("{}\n\n{message}", turn.words()),
+                (None, "") => words(mode).to_string(),
+                (None, message) => message.to_string(),
+            },
+            dir: folder(&project, issue),
+            ran: Ran {
+                pick,
+                label,
+                provider,
+                why,
+            },
+            note: None,
+            turn,
+        };
+        if task.ran.pick.provider.is_cli() {
+            self.run_cli(host, slot, &project, asked, task)
+        } else {
+            self.ask_api(host, slot, &project, asked, task)
+        }
     }
 
     /// Go on in the thread the CLI has of the issue, or begin one.
     fn run_cli(
-        &self,
+        self: &Arc<Shared>,
         host: &Arc<dyn Host>,
         slot: Slot,
         project: &ProjectInfo,
@@ -224,7 +448,8 @@ impl Board {
     ) -> Result<()> {
         // What the Board shows stays in `task`, and what the CLI is told is this one.
         let mut pick = task.ran.pick.clone();
-        let cli = host.providers().cli(pick.provider)?;
+        // Asked first: without the program nothing below is worth doing.
+        host.providers().cli(pick.provider)?;
         let mut thread = asked.issue.threads.get(&pick.provider).cloned().unwrap_or_default();
         let codex = pick.provider == ProviderId::Codex;
         let version = codex.then(|| host.providers().version(pick.provider)).flatten();
@@ -255,51 +480,23 @@ impl Board {
         check_length(&prompt.text)?;
         // Last, as it is the only step before the start that changes anything.
         task.dir = self.place(&**host, &slot, project, asked.issue, task.mode)?;
-        let mut tells = !codex || !host.codex_starts_graph_tools();
-        let mut options = Vec::new();
-        if codex {
-            options = host.codex_options();
-            // Codex goes by the settings of a project that it trusts.
-            let trusts = argus_projects::trusts(&host.codex_home(), &task.dir);
-            let waits = version.is_none_or(|version| version >= WAITS_FOR_TRUST);
-            let counts = trusts.unwrap_or(!waits && task.mode == Mode::Work && thread.id.is_none());
-            tells &= !(counts && argus_projects::project_starts_graph_tools(&task.dir));
-            if counts && argus_projects::compact_limit(&task.dir).is_some() {
-                options.retain(|(key, _)| key != argus_projects::COMPACT_LIMIT);
-            }
-            // Nobody is there to answer a question, unless a model does. Codex 0.160 sees that
-            // itself; 0.180 asks all the same, and each time the answer is no.
-            if !host.codex_model_reviews() && !(counts && argus_projects::model_reviews(&task.dir)) {
-                options.push(("approval_policy".to_string(), json!("never")));
-            }
-            let left_out = trusts.is_none() && waits && argus_projects::has_own_settings(&task.dir);
-            let left_out = left_out.then(|| LEFT_OUT.to_string());
-            task.note = host.codex_elsewhere().or(left_out);
-        }
-        let start = Start {
-            cli,
-            version,
+        let (start, note) = cli_start(
+            &**host,
+            project,
+            &task.dir,
+            task.mode,
             pick,
             named,
-            mode: task.mode,
-            dir: task.dir.clone(),
-            project: project.root.clone(),
-            git: project.git,
-            repository: match task.mode {
-                Mode::Work => checkout::repository(&task.dir),
-                _ => None,
-            },
-            thread: thread.id,
-            mcp_url: host.mcp_url().filter(|_| tells),
-            options,
-            prompt: prompt.text,
-        };
-        follow::start(slot, &self.shared, host, task, start, prompt.told)
+            thread.id,
+            prompt.text,
+        )?;
+        task.note = note;
+        follow::start(slot, self, host, task, start, prompt.told)
     }
 
     /// Put the whole talk to an API, which keeps nothing of it.
     fn ask_api(
-        &self,
+        self: &Arc<Shared>,
         host: &Arc<dyn Host>,
         slot: Slot,
         project: &ProjectInfo,
@@ -324,7 +521,7 @@ impl Board {
             cache_key: format!("argus-issue-{}", task.issue),
             cancel: Arc::default(),
         };
-        ask::start(slot, &self.shared, host, task, question)
+        ask::start(slot, self, host, task, question)
     }
 
     /// The folder of a run: the issue's worktree, made now for the first work,
@@ -375,7 +572,7 @@ impl Board {
             &issue.title,
             &issue.branch,
         )?;
-        self.shared.change_issue(host, &issue.id, |_, issue| {
+        self.change_issue(host, &issue.id, |_, issue| {
             issue.branch.clone_from(&made.branch);
             issue.worktree = Some(made.path.to_string_lossy().into_owned());
             issue.updated_at = host.now();

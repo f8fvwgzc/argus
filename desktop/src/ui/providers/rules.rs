@@ -235,7 +235,7 @@ impl ProvidersPage {
         });
         sentence.extend([word(said.verb).into_any_element(), model]);
 
-        let remove = parts::icon_button(("rule-remove", ix), icons::trash(), "Remove this rule").on_click(cx.listener(
+        let remove = parts::row_button(("rule-remove", ix), icons::trash(), "Remove this rule").on_click(cx.listener(
             move |this, _, _, cx| {
                 this.data.update(cx, |d, cx| {
                     d.edit_rules(

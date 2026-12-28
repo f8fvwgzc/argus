@@ -14,27 +14,33 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::notification::Notification;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 
 use super::BoardData;
 use super::data::cards;
 use crate::api::board::{Column, KINDS};
 use crate::state::AppState;
 use crate::theme::{self, Palette, StatusColor};
+use crate::ui::overlay::{ButtonHeights as _, Notice};
 use crate::ui::settings::{group, setting_row};
 use crate::ui::widgets::{self, Tone};
 use crate::ui::{icons, parts};
 
 /// The most statuses a board can have, as the engine checks it.
 pub const MOST: usize = 12;
+
+/// The box around a colour mark of a status: what a click on the mark hits. It is a control
+/// without words, so it is as large as a button that is an icon only.
+const COLOR_MARK: Pixels = theme::BUTTON_SMALL;
+/// The ring of a colour mark, in the middle of its box: what is seen of it.
+const COLOR_RING: Pixels = px(18.);
 
 /// A kind in plain words: spelled as the status a board starts with of that kind.
 pub fn kind_label(kind: &str) -> &'static str {
@@ -400,7 +406,7 @@ impl StatusesPage {
                     Ok(()) if this.project.as_deref() == Some(project.as_str()) => {
                         this.saved = this.data.read(cx).columns(Some(&project));
                         this.fill(&this.saved.to_vec(), window, cx);
-                        window.push_notification(Notification::success("The statuses are saved."), cx);
+                        Notice::ok("The statuses are saved.").show(window, cx);
                     }
                     // Another project is shown meanwhile: nothing of this one waits any more.
                     Ok(()) => drop(this.drafts.remove(&project)),
@@ -476,35 +482,39 @@ impl StatusesPage {
                     })
                 })
         };
+        // What is clicked is the whole box around a mark, 24 by 24 as every button that is
+        // an icon only; what is seen is the ring of 18 in its middle, as before.
         let colors = StatusColor::ALL.map(|color| {
             let on = StatusColor::from_name(&row.color).unwrap_or_default() == color;
             let (ring, hover) = (p.ink, p.line_strong);
-            h_flex()
-                .id(SharedString::from(format!("status-color-{key}-{}", color.name())))
+            let id = SharedString::from(format!("status-color-{key}-{}", color.name()));
+            let mark = h_flex()
                 .flex_none()
-                .size(px(18.))
+                .size(COLOR_RING)
                 .justify_center()
                 .rounded_full()
                 .border_1()
-                .cursor_pointer()
                 .when(on, |s| s.border_color(ring))
                 .when(!on, |s| {
                     s.border_color(gpui::transparent_black())
-                        .hover(move |s| s.border_color(hover))
+                        .group_hover(id.clone(), move |s| s.border_color(hover))
                 })
+                .child(div().size(px(10.)).rounded_full().bg(p.status_color(color)));
+            h_flex()
+                .id(id.clone())
+                .group(id)
+                .flex_none()
+                .size(COLOR_MARK)
+                .justify_center()
+                .cursor_pointer()
                 .tooltip(move |window, cx| Tooltip::new(color_label(color)).build(window, cx))
-                .child(div().size(px(10.)).rounded_full().bg(p.status_color(color)))
+                .child(mark)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.change(key, |row| row.color = color.name().to_string(), cx);
                 }))
         });
         let small = |id: &'static str, icon: gpui_component::Icon, words: &'static str| {
-            Button::new((id, key))
-                .icon(icon)
-                .ghost()
-                .xsmall()
-                .rounded(theme::RADIUS_BUTTON)
-                .tooltip(words)
+            Button::new((id, key)).icon(icon).ghost().dense_icon().tooltip(words)
         };
         h_flex()
             .w_full()
@@ -516,7 +526,7 @@ impl StatusesPage {
                     .child(Input::new(&row.name).small().disabled(self.saving)),
             )
             .child(div().flex_none().w(px(116.)).child(kind))
-            .child(h_flex().flex_none().gap(px(1.)).children(colors))
+            .child(h_flex().flex_none().children(colors))
             .child(
                 div()
                     .flex_none()
@@ -712,6 +722,17 @@ fn missing_kinds(columns: &[Column], used: &[String]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::api::board::default_columns;
+
+    #[test]
+    fn a_colour_mark_is_a_click_target_of_24_by_24() {
+        // No control that is clicked is smaller than the smallest button.
+        assert_eq!(COLOR_MARK, px(24.));
+        assert!(COLOR_MARK >= theme::BUTTON_SMALL);
+        // What is seen stays the ring of 18 with the dot of 10 in it.
+        assert!(COLOR_RING < COLOR_MARK);
+        // The marks of one status stand box by box, with no gap between the boxes.
+        assert_eq!(COLOR_MARK * StatusColor::ALL.len() as f32, px(192.));
+    }
 
     #[test]
     fn a_kind_without_a_status_is_warned_about() {

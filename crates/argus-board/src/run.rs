@@ -3,12 +3,14 @@
 
 use crate::follow::Message;
 use crate::model::{brief, Mode};
+use crate::refine::Refined;
 use crate::{lock, Shared};
 use anyhow::{bail, Result};
 use argus_core::family::{ASKED, CLOSING};
 use argus_providers::Use;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -21,8 +23,36 @@ const RUNS_MAX: usize = 4;
 const CLOSE_MAX: Duration = Duration::from_millis(4_500);
 /// Longest `last` line, in characters.
 const LAST_MAX: usize = 120;
-const CLOSED: &str = "Argus is stopping, start the run again once it is back";
-const STOPPED: &str = "the run was stopped before it started";
+
+/// Why a run was not started that could have been at another moment. The queue of an
+/// issue tells these from a failure: it waits for the developer then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The daemon is ending.
+    Closing,
+    /// Somebody stopped the run before it had started.
+    Stopped,
+    /// The issue has a run.
+    Busy,
+    /// [`RUNS_MAX`] runs go on.
+    Full,
+    /// A task of the issue is being rewritten already.
+    Refining,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refused::Closing => f.write_str("Argus is stopping, start the run again once it is back"),
+            Refused::Stopped => f.write_str("the run was stopped before it started"),
+            Refused::Busy => f.write_str("a model already works on this issue, stop that run or wait until it ends"),
+            Refused::Full => write!(f, "{RUNS_MAX} runs are active already, stop one or wait until one ends"),
+            Refused::Refining => f.write_str("a model rewrites a task of this issue already, wait for it or drop that"),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,12 +109,37 @@ struct Entry {
     dir: Option<PathBuf>,
 }
 
+/// One task that a model rewrites, or has rewritten (`refine`). It is no run of the
+/// issue, but while it goes on it is one of the [`RUNS_MAX`].
+struct Refining {
+    issue: String,
+    shown: Refined,
+    /// Until its thread has ended.
+    going: bool,
+    stopper: Option<Stopper>,
+    /// Nobody wants its answer any more. It stays in the table until it has ended, so
+    /// that a closing daemon waits for its process.
+    dropped: bool,
+}
+
 #[derive(Default)]
 struct Table {
     /// By issue id.
     entries: HashMap<String, Entry>,
+    /// By a number of their own: an issue can have one that was dropped and still ends
+    /// beside a new one.
+    refines: HashMap<u64, Refining>,
+    last_refine: u64,
     /// The daemon is ending: no run may start any more.
     closed: bool,
+}
+
+impl Table {
+    /// How many of the [`RUNS_MAX`] are taken.
+    fn busy(&self) -> usize {
+        let runs = self.entries.values().filter(|e| e.shown.state == State::Running);
+        runs.count() + self.refines.values().filter(|r| r.going).count()
+    }
 }
 
 /// The runs of all issues.
@@ -146,7 +201,16 @@ impl Runs {
         let mut table = lock(&self.table);
         table.closed = true;
         table.entries.values_mut().for_each(|e| e.stop(true));
-        while table.entries.values().any(|e| e.launching || e.stopper.is_some()) {
+        for refine in table.refines.values().filter(|r| r.going) {
+            if let Some(stopper) = &refine.stopper {
+                stopper.stop(true);
+            }
+        }
+        let goes_on = |table: &Table| {
+            let runs = table.entries.values().any(|e| e.launching || e.stopper.is_some());
+            runs || table.refines.values().any(|r| r.going)
+        };
+        while goes_on(&table) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -170,25 +234,132 @@ impl Runs {
     /// ended before it was done.
     pub(crate) fn end(&self, issue: &str, stopped: bool, error: Option<String>) {
         if let Some(entry) = lock(&self.table).entries.get_mut(issue) {
-            entry.shown.state = match error {
-                Some(_) => State::Failed,
-                None => State::Idle,
-            };
-            entry.shown.error = error;
-            if stopped {
-                entry.shown.last = "Stopped".to_string();
-            } else if entry.stop {
-                // It ended by itself just before the request to stop arrived.
-                entry.shown.last = "Ended".to_string();
-            }
-            entry.stopper = None;
-            entry.stop = false;
+            entry.end(stopped, error);
         }
         self.ended.notify_all();
+    }
+
+    /// Whether the daemon is ending.
+    pub(crate) fn closed(&self) -> bool {
+        lock(&self.table).closed
+    }
+
+    /// The task of `issue` that a model rewrites or has rewritten.
+    pub(crate) fn refine_of(&self, issue: &str) -> Option<Refined> {
+        let table = lock(&self.table);
+        let mut refines = table.refines.values().filter(|r| !r.dropped);
+        refines.find(|r| r.issue == issue).map(|r| r.shown.clone())
+    }
+
+    /// A model begins to rewrite a task of `issue`, as `shown` says; the number of that.
+    /// One that has ended makes room, one that goes on does not.
+    pub(crate) fn refine_begin(&self, issue: &str, shown: Refined) -> Result<u64> {
+        let mut table = lock(&self.table);
+        if table.closed {
+            bail!(Refused::Closing);
+        }
+        let of_issue = |r: &Refining| r.issue == issue && !r.dropped;
+        if table.refines.values().any(|r| of_issue(r) && r.going) {
+            bail!(Refused::Refining);
+        }
+        if table.busy() >= RUNS_MAX {
+            bail!(Refused::Full);
+        }
+        table.refines.retain(|_, r| !of_issue(r));
+        table.last_refine += 1;
+        let number = table.last_refine;
+        let refining = Refining {
+            issue: issue.to_string(),
+            shown,
+            going: true,
+            stopper: None,
+            dropped: false,
+        };
+        table.refines.insert(number, refining);
+        Ok(number)
+    }
+
+    /// The rewriting `number` was started and ends with `stopper`. It is used at once
+    /// when nobody wants the answer any more, or the daemon is ending; and it is kept until
+    /// the rewriting has ended, so that a daemon that closes later can still hurry it.
+    pub(crate) fn refine_started(&self, number: u64, stopper: Stopper) {
+        let mut table = lock(&self.table);
+        let closing = table.closed;
+        match table.refines.get_mut(&number) {
+            Some(refine) => {
+                if refine.dropped || closing {
+                    stopper.stop(closing);
+                }
+                refine.stopper = Some(stopper);
+            }
+            None => stopper.stop(closing),
+        }
+    }
+
+    /// The rewriting `number` has ended: `change` puts its result into what is shown,
+    /// unless nobody wants it any more.
+    pub(crate) fn refine_end(&self, number: u64, change: impl FnOnce(&mut Refined)) {
+        let mut table = lock(&self.table);
+        match table.refines.get_mut(&number) {
+            Some(refine) if !refine.dropped => {
+                (refine.going, refine.stopper) = (false, None);
+                change(&mut refine.shown);
+            }
+            _ => drop(table.refines.remove(&number)),
+        }
+        drop(table);
+        self.ended.notify_all();
+    }
+
+    /// Nobody wants what a model rewrites or has rewritten for `issue`: it is shown no
+    /// more, and one that goes on is ended. It is asked to end once, and keeps the means
+    /// to end it until it has: a daemon that closes meanwhile hurries it with them
+    /// ([`Runs::close`]), and a second drop must not slow that down again.
+    pub(crate) fn refine_drop(&self, issue: &str) {
+        let mut table = lock(&self.table);
+        let closing = table.closed;
+        let wanted = |r: &&mut Refining| r.issue == issue && !r.dropped;
+        for refine in table.refines.values_mut().filter(wanted) {
+            refine.dropped = true;
+            if let Some(stopper) = &refine.stopper {
+                stopper.stop(closing);
+            }
+        }
+        table.refines.retain(|_, r| r.going || !r.dropped);
     }
 }
 
 impl Entry {
+    fn end(&mut self, stopped: bool, error: Option<String>) {
+        self.shown.state = match error {
+            Some(_) => State::Failed,
+            None => State::Idle,
+        };
+        self.shown.error = error;
+        if stopped {
+            self.shown.last = "Stopped".to_string();
+        } else if self.stop {
+            // It ended by itself just before the request to stop arrived.
+            self.shown.last = "Ended".to_string();
+        }
+        self.stopper = None;
+        self.stop = false;
+    }
+
+    /// One that runs since `now`.
+    fn running(mode: Mode, now: i64) -> Entry {
+        Entry {
+            shown: Shown {
+                state: State::Running,
+                mode: Some(mode),
+                started_at: now,
+                last: "Starting".to_string(),
+                ..Shown::default()
+            },
+            ..Entry::default()
+        }
+    }
+
     fn stop(&mut self, closing: bool) {
         // Asked twice is asked once, but a stop under way has to hurry when the
         // daemon closes.
@@ -217,26 +388,47 @@ impl Slot {
     pub(crate) fn take(shared: &Arc<Shared>, issue: &str, mode: Mode, now: i64) -> Result<Slot> {
         let mut table = lock(&shared.runs.table);
         if table.closed {
-            bail!("{CLOSED}");
+            bail!(Refused::Closing);
         }
         let busy = |e: &&Entry| e.shown.state == State::Running;
         if table.entries.get(issue).filter(busy).is_some() {
-            bail!("a model already works on this issue, stop that run or wait until it ends");
+            bail!(Refused::Busy);
         }
-        if table.entries.values().filter(busy).count() >= RUNS_MAX {
-            bail!("{RUNS_MAX} runs are active already, stop one or wait until one ends");
+        if table.busy() >= RUNS_MAX {
+            bail!(Refused::Full);
         }
-        let entry = Entry {
-            shown: Shown {
-                state: State::Running,
-                mode: Some(mode),
-                started_at: now,
-                last: "Starting".to_string(),
-                ..Shown::default()
-            },
-            ..Entry::default()
-        };
-        let before = table.entries.insert(issue.to_string(), entry);
+        let before = table.entries.insert(issue.to_string(), Entry::running(mode, now));
+        Ok(Slot {
+            shared: shared.clone(),
+            issue: issue.to_string(),
+            before,
+            started: false,
+        })
+    }
+
+    /// The work run of `issue` has ended well, and the issue is taken at once for the
+    /// next one: it never shows as idle between the tasks of its queue, and no other run
+    /// takes its place among the [`RUNS_MAX`]. Refused, with the run shown as ended, when
+    /// the daemon is ending or the developer asked for a stop that came too late for the
+    /// run.
+    pub(crate) fn pass_on(shared: &Arc<Shared>, issue: &str, now: i64) -> Result<Slot> {
+        let mut table = lock(&shared.runs.table);
+        let closed = table.closed;
+        let asked = table.entries.get(issue).is_some_and(|entry| entry.stop);
+        if let Some(entry) = table.entries.get_mut(issue) {
+            entry.end(false, None);
+        }
+        shared.runs.ended.notify_all();
+        if closed {
+            bail!(Refused::Closing);
+        }
+        if asked {
+            bail!(Refused::Stopped);
+        }
+        if table.busy() >= RUNS_MAX {
+            bail!(Refused::Full);
+        }
+        let before = table.entries.insert(issue.to_string(), Entry::running(Mode::Work, now));
         Ok(Slot {
             shared: shared.clone(),
             issue: issue.to_string(),
@@ -253,7 +445,7 @@ impl Slot {
     pub(crate) fn still_wanted(&self) -> Result<()> {
         let table = lock(&self.shared.runs.table);
         if table.entries.get(&self.issue).is_some_and(|entry| entry.stop) {
-            bail!("{STOPPED}");
+            bail!(Refused::Stopped);
         }
         Ok(())
     }
@@ -275,12 +467,12 @@ impl Slot {
         {
             let mut table = lock(&self.shared.runs.table);
             if table.closed {
-                bail!("{CLOSED}");
+                bail!(Refused::Closing);
             }
             if let Some(entry) = table.entries.get_mut(&self.issue) {
                 // Making a worktree can take minutes.
                 if entry.stop {
-                    bail!("{STOPPED}");
+                    bail!(Refused::Stopped);
                 }
                 entry.launching = true;
                 entry.dir = dir;

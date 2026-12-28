@@ -6,7 +6,8 @@
 //! |---|---|
 //! | `model`, `rows` | what is stored, and the checks on what a caller sends |
 //! | `tasks` | the tasks of a plan: read from its last section, written for the work |
-//! | `start`, `route` | a run begins: which model, what it is told, where it works |
+//! | `start`, `route` | a run begins: which model, what it is told, where it works; the queue that sends the tasks of an approved plan one by one |
+//! | `refine` | one task rewritten by a model after the developer's ideas, outside the conversation |
 //! | `prompt`, `quote`, `talk` | what a model is told; the conversation, whoever answers |
 //! | `run`, `job`, `steps` | the table of runs; one run, its rows and its result |
 //! | `follow`, `cli`, `codex`, `claude`, `permissions`, `events` | a run of a CLI: its process and what it prints |
@@ -27,6 +28,7 @@ mod model;
 mod permissions;
 mod prompt;
 mod quote;
+mod refine;
 mod route;
 mod rows;
 mod run;
@@ -43,7 +45,7 @@ use argus_projects::checkout;
 pub use argus_projects::{Call, ProjectInfo};
 use argus_providers::{Answer, ApiAsk, Heard, ProviderId, Providers, Tokens};
 use argus_store::GraphStore;
-use model::{default_columns, shown_in, Column, Context, Fields, Issue, Status};
+use model::{default_columns, shown_in, Column, Context, Fields, Issue, Queue, QueueState, Status};
 pub use prompt::{is_board_prompt, message_in};
 use route::Names;
 use rows::{new_id, Rows};
@@ -150,7 +152,6 @@ pub struct Board {
 }
 
 /// What the board shares with the threads of its runs.
-#[derive(Default)]
 struct Shared {
     /// Held while records are read and written back. It is taken before the
     /// lock of `runs`, never the other way round, and never while a process is
@@ -159,6 +160,21 @@ struct Shared {
     runs: Runs,
     talks: Talks,
     afters: Afters,
+    /// Names this board among all that ever wrote to the database: a queue says which
+    /// one runs it.
+    engine: String,
+}
+
+impl Default for Shared {
+    fn default() -> Shared {
+        Shared {
+            writes: Mutex::default(),
+            runs: Runs::default(),
+            talks: Talks::default(),
+            afters: Afters::default(),
+            engine: new_id("engine"),
+        }
+    }
 }
 
 /// A poisoned lock only means another thread panicked; the data is still whole.
@@ -225,6 +241,28 @@ impl Shared {
         rows.put_issue(&issue)?;
         Ok(issue)
     }
+
+    /// The issue `id` as `read` gives it, with its run. The run is looked at
+    /// first: what a run stores is stored before it shows as ended, so an ended
+    /// run never comes with an issue that lacks its result.
+    fn answer(&self, host: &dyn Host, id: &str, read: impl FnOnce() -> Result<Issue>) -> Result<Value> {
+        let run = self.runs.shown(id);
+        Ok(issue_json(&Names::of(host), &read()?, &run, &self.engine))
+    }
+}
+
+/// The queue of an issue as the API shows it. One that is on for another engine was cut
+/// off: runs are in memory, so nothing of it goes on, and it shows as stopped. So does one
+/// of this engine whose issue has no run (`running`): its run ended and could not store
+/// that, and the developer must be able to go on.
+fn queue_json(queue: &Queue, engine: &str, running: bool) -> Value {
+    let on = queue.state == QueueState::On;
+    let (state, why) = match on {
+        true if queue.engine != engine => (QueueState::Stopped, job::RESTARTED),
+        true if !running => (QueueState::Stopped, ""),
+        _ => (queue.state, queue.why.as_str()),
+    };
+    json!({ "state": state, "at": queue.at, "why": why })
 }
 
 fn project(host: &dyn Host, id: &str) -> Result<ProjectInfo> {
@@ -255,16 +293,23 @@ fn check_contexts(rows: &Rows, project_id: &str, ids: &[String]) -> Result<()> {
 
 /// `session_id` is Codex's thread: the app shows its trace for an issue from
 /// before the conversation was kept.
-fn issue_json(names: &Names, issue: &Issue, run: &Shown) -> Value {
+///
+/// `queue` is there once the plan was approved, and absent before: an issue without one
+/// has the keys of 0.6.0. `engine` names the board that answers.
+fn issue_json(names: &Names, issue: &Issue, run: &Shown, engine: &str) -> Value {
     let codex = issue.threads.get(&ProviderId::Codex).and_then(|t| t.id.as_ref());
-    json!({
+    let mut shown = json!({
         "id": issue.id, "project_id": issue.project_id, "number": issue.number, "title": issue.title,
         "body": issue.body, "status": issue.status, "position": issue.position, "contexts": issue.contexts,
         "branch": issue.branch, "worktree": issue.worktree, "session_id": codex, "plan": issue.plan,
         "created_at": issue.created_at, "updated_at": issue.updated_at, "run": run,
         "use": issue.pick, "routes": route::all(names, issue),
         "column": issue.column, "service": issue.service, "tasks": issue.tasks,
-    })
+    });
+    if let Some(queue) = &issue.queue {
+        shown["queue"] = queue_json(queue, engine, run.state == run::State::Running);
+    }
+    shown
 }
 
 fn context_json(c: &Context) -> Value {
@@ -305,7 +350,13 @@ impl Board {
             ("POST", ["issues"]) => self.create_issue(&**host, call.body),
             ("POST", ["issues", id]) => self.update_issue(&**host, id, call.body),
             ("DELETE", ["issues", id]) => self.delete_issue(&**host, id),
-            ("POST", ["issues", id, "run"]) => self.run(host, id, call),
+            ("POST", ["issues", id, "run"]) => self.shared.run(host, id, call),
+            ("POST", ["issues", id, "refine"]) => self.shared.refine(host, id, call),
+            ("DELETE", ["issues", id, "refine"]) => {
+                Rows(host.store()).issue(id)?;
+                self.shared.runs.refine_drop(id);
+                Ok(json!({ "deleted": true }))
+            }
             ("POST", ["issues", id, "stop"]) => {
                 self.shared.runs.stop(id);
                 self.answer(&**host, id, || Rows(host.store()).issue(id))
@@ -328,22 +379,23 @@ impl Board {
         }
     }
 
-    /// The issue `id` as `read` gives it, with its run. The run is looked at
-    /// first: what a run stores is stored before it shows as ended, so an ended
-    /// run never comes with an issue that lacks its result.
     fn answer(&self, host: &dyn Host, id: &str, read: impl FnOnce() -> Result<Issue>) -> Result<Value> {
-        let run = self.shared.runs.shown(id);
-        Ok(issue_json(&Names::of(host), &read()?, &run))
+        self.shared.answer(host, id, read)
     }
 
     /// The issue and the rows of its conversation after `after`, with those
-    /// before it that changed since.
+    /// before it that changed since; and, while there is one, the task of it that a
+    /// model rewrites or has rewritten, as `refine`.
     fn items(&self, host: &dyn Host, id: &str, after: Option<String>) -> Result<Value> {
         let after = after.map(|n| n.parse::<i64>()).transpose();
         let after = after.map_err(|_| anyhow!("`after` must be a number"))?;
         let issue = self.answer(host, id, || Rows(host.store()).issue(id))?;
         let talk = self.shared.talks.of(host, id)?;
-        Ok(json!({ "issue": issue, "items": talk.rows(after) }))
+        let mut answer = json!({ "issue": issue, "items": talk.rows(after) });
+        if let Some(refine) = self.shared.runs.refine_of(id) {
+            answer["refine"] = json!(refine);
+        }
+        Ok(answer)
     }
 
     /// The issues and contexts of one project or ("") of all, issues in the
@@ -372,7 +424,8 @@ impl Board {
                 .then(a.number.cmp(&b.number))
         });
         let (none, names) = (Shown::default(), Names::of(host));
-        let shown = |i: &Issue| issue_json(&names, i, runs.get(&i.id).unwrap_or(&none));
+        let engine = &self.shared.engine;
+        let shown = |i: &Issue| issue_json(&names, i, runs.get(&i.id).unwrap_or(&none), engine);
         Ok(json!({
             "issues": issues.iter().map(shown).collect::<Vec<_>>(),
             "contexts": contexts.iter().map(context_json).collect::<Vec<_>>(),
@@ -458,7 +511,12 @@ impl Board {
         // Its first run finds the graph ready then, or almost.
         host.prepare(&project.root);
         // Without the lock: the name of a project can take git a while.
-        Ok(issue_json(&Names::of(host), &issue, &Shown::default()))
+        Ok(issue_json(
+            &Names::of(host),
+            &issue,
+            &Shown::default(),
+            &self.shared.engine,
+        ))
     }
 
     fn update_issue(&self, host: &dyn Host, id: &str, body: &Value) -> Result<Value> {
@@ -502,11 +560,14 @@ impl Board {
             if let Some(text) = text {
                 issue.body = text;
             }
+            let mut listed = tasks.is_some();
+            let listed_before = issue.queue.is_some().then(|| issue.tasks.clone());
             if let Some(plan) = plan {
                 // The tasks are the ones the plan names: a plan changed by hand is read
                 // again, unless the tasks come with it.
                 if tasks.is_none() && plan != issue.plan {
-                    issue.tasks = tasks::read_again(&plan, &issue.tasks);
+                    issue.tasks = tasks::read_again(&plan, &issue.plan, &issue.tasks);
+                    listed = true;
                 }
                 issue.plan = plan;
             }
@@ -524,6 +585,26 @@ impl Board {
             }
             if let Some(tasks) = tasks {
                 issue.tasks = tasks;
+            }
+            if let (true, Some(queue)) = (listed, &mut issue.queue) {
+                let listed_before = listed_before.unwrap_or_default();
+                // The run of a task finds its task again by the title: a task that is
+                // worded anew or taken away while it is worked on would not be ticked at
+                // the end, and would be sent a second time.
+                let runs = queue.state == QueueState::On && queue.engine == self.shared.engine;
+                let at_work = queue.at.filter(|_| runs && self.shared.runs.running(id));
+                if let Some((at, task)) = at_work.and_then(|at| Some((at, listed_before.get(at)?))) {
+                    if !issue.tasks.iter().any(|now| now.title == task.title) {
+                        bail!(
+                            "task {} is being worked on: change its title when it has ended, or stop the run first",
+                            at + 1
+                        );
+                    }
+                }
+                // A queue that waits points at the next task of the list as it is now,
+                // and one that runs at its task, wherever that stands now.
+                queue.keep_at(&listed_before, &issue.tasks);
+                queue.follow(&issue.tasks, &self.shared.engine);
             }
             issue.updated_at = host.now();
             Ok(())
@@ -543,6 +624,7 @@ impl Board {
         forget_episodes(host.store(), &project_id, id)?;
         rows.delete_issue(id)?;
         self.shared.runs.forget(id);
+        self.shared.runs.refine_drop(id);
         self.shared.talks.forget(id);
         self.shared.afters.forget(id);
         Ok(json!({ "deleted": true }))

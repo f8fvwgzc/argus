@@ -1,43 +1,71 @@
-//! The page of one issue. It has two phases on one conversation:
+//! The page of one issue. It has three phases:
 //!
-//! - **Planned** (the issue has no worktree): one reading column with the title, the text, the
-//!   card "Plan" (the tasks with their files, the plan's text folded under them) and the card
-//!   "What Codex gets" (contexts, service, branch, folder), then what was said, and the message
-//!   box at the foot. All of it is one list with one scroll: the head is the first row of the
-//!   conversation (`talk.rs`). The main button "Start" is in the header.
-//! - **Worked on** (it has a worktree): the page is the conversation with the message box, as a
-//!   chat. What the issue is lives in a floating panel at the right (`panel.rs`).
+//! - **Before the plan is approved** (no folder of its own, no queue): one reading column with
+//!   the title, the text, the card "Plan" and the card "What Codex gets" (contexts, service,
+//!   branch, folder). No conversation and no message box: the page is the plan. The card "Plan"
+//!   lists the tasks with a box each that says whether the task goes with the run, and one box
+//!   for all; a click on a task opens it in the sheet at the right (`task_sheet.rs`), where it is
+//!   changed by hand or rewritten by a model after the user's ideas. While a model writes the
+//!   plan, a slim line in the card says so and stops it; a run that failed says why. The bar at
+//!   the foot (`conversation.rs`) makes the plan and approves it.
+//! - **The approval**: a click on "Approve and start" turns the page into the conversation at
+//!   once, before the engine has answered. The card "Plan" and the card "What Codex gets" go up
+//!   into a chip in the header as one box that gets smaller and fades (`ui/motion.rs`), once;
+//!   when it has arrived the message box comes up from the bottom edge. This plays only for a
+//!   start that was made with a click in this window: an issue that is opened in its work, and
+//!   every later poll, shows the page as it is. With "Reduce motion" nothing moves. A start the
+//!   engine refuses gives the plan back. What moves is kept in [`Moves`] and does not outlive
+//!   its moment: it is forgotten when the page is left.
+//! - **Approved or worked on** (it has a queue, or a folder of its own): the page is the
+//!   conversation with the message box, as a chat. The plan and what the issue is live behind
+//!   the chip "Plan · 2 of 5" in the header: a click opens the floating panel at the right, which
+//!   grows out of the chip and goes back into it (`panel.rs`).
 //!
-//! The header is the same in both: back to the board, the number and the project, the four
-//! stages (`stages.rs`), and the main button while it is planned.
+//! The header is the same in all: back to the board, the number and the project, the four
+//! stages (`stages.rs`), and the chip once there is one.
 //!
-//! Title, text and plan are edited in place and saved when the field loses focus. "Ask" and "Make
-//! plan" are read-only; "Start" and "Continue work" let the model edit files in the issue's own
-//! worktree. Nothing is committed, pushed or posted from this page.
+//! Title, text and plan are edited in place and saved when the field loses focus. "Make plan"
+//! reads only; "Approve and start" and "Continue work" let the model edit files in the issue's
+//! own worktree. Nothing is committed, pushed or posted from this page.
+
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, div, px,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::text::TextViewState;
-use gpui_component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
+use super::conversation::{
+    Approval, Foot, approval, doing, enter_before_approval, enter_mode, is_plan_page, run_failed,
+};
 use super::stages::{self, Mark};
+use super::task_sheet::{self, Tab, TaskSheet};
 use super::{BoardData, context, panel, place, plan, talk::TalkView};
 use crate::api::board::{After, Issue};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
-use crate::ui::chat::words;
+use crate::ui::chat::{column, words};
 use crate::ui::composer::{Drafts, Unsent};
+use crate::ui::motion::{self, Leaving, Pin, Route, Seen};
 use crate::ui::projects::data::ProjectData;
-use crate::ui::providers::{Auto, ProviderData};
-use crate::ui::{composer, icons, parts, reader, widgets};
+use crate::ui::projects::style;
+use crate::ui::providers::ProviderData;
+use crate::ui::widgets::{DotState, Tone};
+use crate::ui::{composer, icons, overlay, parts, reader, widgets};
+
+/// What the line of the bar at the foot of a plan invites to write.
+const WORDS_FOR_PLAN: &str = "Words for the model";
+/// What the message box of a conversation invites to write.
+const WORDS_FOR_TALK: &str = "Ask about this issue";
 
 /// A field that is being edited and what it was when the edit began.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +81,119 @@ pub(super) fn cannot_start(issue: &Issue) -> Option<String> {
         return Some("It is answering. Wait for the answer, or stop it.".into());
     }
     issue.routes.work.error.as_ref().map(|error| error.replace('`', ""))
+}
+
+/// The part of the cards of a plan that is in view, and how much of their top is hidden over it:
+/// where the box begins that carries them up into the head. `cards`: where they are laid out,
+/// `view`: the part of the page they scroll in. `None` when nothing of them is in view.
+pub(super) fn in_view(cards: Bounds<Pixels>, view: Bounds<Pixels>) -> Option<(Bounds<Pixels>, Pixels)> {
+    let part = cards.intersect(&view);
+    let some = part.size.width > px(0.) && part.size.height > px(0.);
+    some.then(|| (part, part.top() - cards.top()))
+}
+
+/// The plan on its way up into the head after the click that approved it.
+struct Flight {
+    /// The issue as it stood at the click: the cards are drawn from it, so that they look on
+    /// their way as they looked on the page.
+    issue: Issue,
+    /// The part of the cards that was in view.
+    from: Bounds<Pixels>,
+    /// How much of their top was hidden over it.
+    hidden: Pixels,
+}
+
+/// What follows the way up of the plan (the message box comes up, the panel grows out of the
+/// chip) plays only when that way ended at most this long ago: the page was drawn until its
+/// end. A page that was not drawn meanwhile shows itself as it is.
+const LANDS_WITHIN: Duration = theme::MOTION_MOVE;
+
+/// What moves on the page for a moment after a click: the plan on its way up into the head, the
+/// message box that comes up after it, the panel on its way out of the chip or back into it.
+///
+/// **Nothing of it outlives its moment.** Each part is set at a click and ends by its own
+/// length. All of it is forgotten when another issue is opened, when a start is refused and
+/// when the page is left ([`Moves::forget`]); and what follows the way up plays only when the
+/// page was drawn until that way ended ([`Moves::land`]). So a later visit of the page never
+/// plays the way in of an approval again.
+#[derive(Default)]
+pub(super) struct Moves {
+    /// The plan goes up into the head.
+    flight: Option<Flight>,
+    going_up: Option<Leaving>,
+    /// The message box comes up from the bottom edge.
+    rising: Option<Leaving>,
+    /// The panel grows out of the chip: since the click that opened it.
+    panel_coming: Option<Leaving>,
+    /// The panel goes back into the chip: it is drawn until its way has ended.
+    panel_leaving: Option<Leaving>,
+}
+
+impl Moves {
+    /// Nothing moves any more.
+    fn forget(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The plan was approved with a click at `now`: it goes up into the head (`flight`: the
+    /// part of it that was in view), or, with nothing of it in view, the message box comes up
+    /// at once.
+    fn take_off(&mut self, flight: Option<Flight>, now: Instant, reduce: bool) {
+        self.forget();
+        match flight {
+            Some(_) => self.going_up = Some(Leaving::at(theme::MOTION_MOVE, now, reduce)),
+            None => self.rising = Some(Leaving::at(theme::MOTION_IN, now, reduce)),
+        }
+        self.flight = flight;
+    }
+
+    /// The plan is on its way up at `now`.
+    fn flies(&self, now: Instant) -> bool {
+        self.going_up.is_some_and(|up| !up.is_over(now))
+    }
+
+    /// The way up `up` has ended: the plan is in the head. The message box comes up and the
+    /// panel, where it is open, grows out of the chip; but only when that end is this moment.
+    /// When it is longer ago than [`LANDS_WITHIN`] (the page was left or hidden meanwhile),
+    /// nothing plays: the page is as it is.
+    fn land(&mut self, up: Leaving, now: Instant, reduce: bool) {
+        self.forget();
+        if up.over_for(now) <= LANDS_WITHIN {
+            self.rising = Some(Leaving::at(theme::MOTION_IN, now, reduce));
+            self.panel_coming = Some(Leaving::at(theme::MOTION_IN, now, reduce));
+        }
+    }
+
+    /// A click on the chip at `now` opens the panel or hides it (`was_open`): it grows out of
+    /// the chip, or goes back into it. Not while the plan is on its way up: the panel is not
+    /// drawn then, so it has nothing to go back from, and it comes by itself when the plan has
+    /// landed and it is open then.
+    pub(super) fn turn_panel(&mut self, was_open: bool, now: Instant, reduce: bool) {
+        (self.panel_coming, self.panel_leaving) = match (self.flies(now), was_open) {
+            (true, _) => (None, None),
+            (false, true) => (None, Some(Leaving::at(theme::MOTION_OUT, now, reduce))),
+            (false, false) => (Some(Leaving::at(theme::MOTION_IN, now, reduce)), None),
+        };
+    }
+}
+
+/// What news of the place means for the page of an issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// Another issue is open than the one the fields belong to.
+    Another,
+    /// The same issue: only what is not being edited follows.
+    Same,
+    /// No issue is open (the board, or another page of the app): the page is left.
+    Left,
+}
+
+fn turn(open: Option<&SharedString>, shown: Option<&SharedString>) -> Turn {
+    match open {
+        None => Turn::Left,
+        Some(_) if open != shown => Turn::Another,
+        Some(_) => Turn::Same,
+    }
 }
 
 /// The page of the open issue.
@@ -76,16 +217,29 @@ pub struct IssueView {
     pub(super) editing_title: bool,
     /// The panel shows the text of the issue.
     pub(super) text_open: bool,
-    /// The user folded the panel, or opened it; `None`: as the width of the window says.
+    /// The user hid the panel, or opened it; `None`: as the width of the window says.
     pub(super) panel_choice: Option<bool>,
-    /// The issue that is shown had a worktree when it was last looked at.
-    had_worktree: Option<bool>,
-    /// The issue whose work started while its page was open: its panel slides in, once.
-    pub(super) slides: Option<SharedString>,
+    /// The issue whose work was started with a click in this window, until the engine says so
+    /// itself or refuses: its page is the conversation already.
+    started: Option<SharedString>,
+    /// What moves for a moment: the plan on its way up, the message box, the panel.
+    pub(super) moves: Moves,
+    /// Where things were drawn last: the page (what moves is laid out in it), the chip in the
+    /// header, the cards of the plan with the part of the page they scroll in, and the region
+    /// under the header the panel floats in.
+    pub(super) stage: Seen,
+    pub(super) chip: Seen,
+    cards: Seen,
+    plan_view: Seen,
+    pub(super) area: Seen,
     pub(super) message: Entity<TextareaState>,
     /// What was written to other issues.
     drafts: Drafts,
     pub(super) talk: Entity<TalkView>,
+    /// The sheet one task of the plan is read, changed and refined in.
+    pub(super) sheet: Entity<TaskSheet>,
+    /// The line of the bar invites to words for the plan, not to a question.
+    for_plan: Option<bool>,
     /// The findings of a review on their way into the message box.
     pub(super) filling: Option<Task<()>>,
     /// A link of the panel filled the message box with a request to change files: Enter sends
@@ -112,18 +266,8 @@ impl IssueView {
         let plan = cx.new(|cx| TextareaState::new(window, cx).auto_grow(6, 24).placeholder("The plan"));
         let message = composer::input("Ask about this issue", window, cx);
         let talk = cx.new(|cx| TalkView::new(state.clone(), data.clone(), cx));
-        // The head of a planned issue is the first row of its conversation, drawn here.
-        let page = cx.weak_entity();
-        talk.update(cx, |talk, cx| {
-            talk.set_head(
-                move |window, cx| {
-                    page.update(cx, |this, cx| this.planning_head(window, cx))
-                        .unwrap_or_else(|_| div().into_any_element())
-                },
-                cx,
-            )
-        });
         let plan_text = cx.new(|cx| TextViewState::markdown("", cx));
+        let sheet = cx.new(|cx| TaskSheet::new(state.clone(), data.clone(), window, cx));
         let saved = |field: Field| {
             move |this: &mut Self, event: &InputEvent, cx: &mut Context<Self>| {
                 if matches!(event, InputEvent::Blur | InputEvent::PressEnter { secondary: true, .. }) {
@@ -136,6 +280,8 @@ impl IssueView {
             cx.observe_in(&state, window, |this, _, window, cx| this.follow(window, cx)),
             cx.observe_in(&data, window, |this, _, window, cx| this.follow(window, cx)),
             cx.observe(&providers, |_, _, cx| cx.notify()),
+            // Another task is open in the sheet: its row has another ground.
+            cx.observe(&sheet, |_, _, cx| cx.notify()),
             // The list of worktrees arrives: the row "Branch" may name one.
             cx.observe(&project, |_, _, cx| cx.notify()),
             cx.subscribe_in(&data, window, |this, _, unsent: &Unsent, window, cx| {
@@ -158,8 +304,14 @@ impl IssueView {
                 window,
                 |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::PressEnter { shift: false, .. } => {
-                        let has_worktree = this.issue(cx).is_some_and(Issue::has_worktree);
-                        this.send(super::conversation::enter_mode(this.for_work, has_worktree), window, cx)
+                        let Some(issue) = this.issue(cx) else { return };
+                        let mode = match this.is_plan(issue) {
+                            true => enter_before_approval(issue),
+                            false => Some(enter_mode(this.for_work, issue.has_worktree())),
+                        };
+                        if let Some(mode) = mode {
+                            this.send(mode, window, cx)
+                        }
                     }
                     InputEvent::Change => {
                         // An emptied box is no request of a link any more.
@@ -186,11 +338,18 @@ impl IssueView {
             editing_title: false,
             text_open: false,
             panel_choice: None,
-            had_worktree: None,
-            slides: None,
+            started: None,
+            moves: Moves::default(),
+            stage: Seen::new(),
+            chip: Seen::new(),
+            cards: Seen::new(),
+            plan_view: Seen::new(),
+            area: Seen::new(),
             message,
             drafts: Drafts::default(),
             talk,
+            sheet,
+            for_plan: None,
             filling: None,
             for_work: false,
             _subscriptions: subscriptions,
@@ -220,7 +379,8 @@ impl IssueView {
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let place = &self.state.read(cx).place;
         let open = place.issue.clone().filter(|_| place.is_board());
-        if open.is_some() && open != self.shown {
+        let turn = turn(open.as_ref(), self.shown.as_ref());
+        if turn == Turn::Another {
             self.leave(cx);
             let before = std::mem::replace(&mut self.shown, open.clone());
             self.editing_plan = false;
@@ -228,27 +388,86 @@ impl IssueView {
             self.editing_title = false;
             self.text_open = false;
             self.panel_choice = None;
-            self.had_worktree = None;
-            self.slides = None;
+            self.started = None;
+            self.moves.forget();
+            // Another page: where the things of the one before stood says nothing of it.
+            for seen in [&self.chip, &self.cards, &self.plan_view, &self.area] {
+                seen.forget();
+            }
             self.filling = None;
             self.for_work = false;
             self.drafts.switch(&self.message, (before, open.as_ref()), window, cx);
             self.fill(true, window, cx);
-        } else if open.is_some() {
+        } else if turn == Turn::Same {
             self.fill(false, window, cx);
+        } else {
+            // The page is left: what moved on it is over. The same issue opened again later
+            // shows its page as it is.
+            self.moves.forget();
         }
-        let has_worktree = self.issue(cx).map(Issue::has_worktree);
-        if let Some(has) = has_worktree {
-            // The work started while the page was open: what the issue is moves into the panel.
-            if panel::slides_in(self.had_worktree, has) {
-                self.slides = self.shown.clone();
-                self.panel_choice = None;
+        // What became of a start that was made here: the engine knows it now, or it refused and
+        // the page is the plan again.
+        let begun = self.issue(cx).filter(|issue| self.started_here(issue)).map(approval);
+        match begun {
+            Some(Approval::Stands) => self.started = None,
+            Some(Approval::Refused) => {
+                self.started = None;
+                self.moves.forget();
             }
-            self.had_worktree = Some(has);
+            Some(Approval::Waits) | None => {}
         }
-        let planned = has_worktree == Some(false);
-        self.talk.update(cx, |talk, cx| talk.show(open, planned, cx));
+        self.talk.update(cx, |talk, cx| talk.show(open, cx));
+        // The one box for words says what they are for.
+        let for_plan = self.issue(cx).map(|issue| self.is_plan(issue));
+        if for_plan.is_some() && for_plan != self.for_plan {
+            self.for_plan = for_plan;
+            let words = if for_plan == Some(true) {
+                WORDS_FOR_PLAN
+            } else {
+                WORDS_FOR_TALK
+            };
+            self.message
+                .update(cx, |input, cx| input.set_placeholder(words, window, cx));
+        }
         cx.notify();
+    }
+
+    /// The work of this issue was started with a click in this window, and the engine has not
+    /// said so itself yet.
+    pub(super) fn started_here(&self, issue: &Issue) -> bool {
+        self.started.as_deref() == Some(issue.id.as_str())
+    }
+
+    /// The page of this issue is its plan: no conversation and no message box.
+    pub(super) fn is_plan(&self, issue: &Issue) -> bool {
+        is_plan_page(issue, self.started_here(issue))
+    }
+
+    /// The work was started from the plan with a click: the page is the conversation from now
+    /// on, and the cards of the plan go up into the head, once. `issue`: as it stands at the
+    /// click, before the run is shown on it.
+    pub(super) fn take_off(&mut self, issue: &Issue, cx: &mut Context<Self>) {
+        self.started = Some(issue.id.clone().into());
+        self.panel_choice = None;
+        let seen = self.cards.get().zip(self.plan_view.get());
+        let flight = seen
+            .and_then(|(cards, view)| in_view(cards, view))
+            .map(|(from, hidden)| Flight {
+                issue: issue.clone(),
+                from,
+                hidden,
+            });
+        self.moves
+            .take_off(flight, cx.background_executor().now(), cx.reduce_motion());
+        cx.notify();
+    }
+
+    /// Opens a task of the plan of the issue that is shown in the sheet at the right, or the
+    /// whole plan ([`Tab::Plan`]).
+    pub(super) fn open_task(&self, at: usize, tab: Tab, window: &mut Window, cx: &mut App) {
+        if let Some(id) = &self.shown {
+            task_sheet::open(&self.sheet, id, at, tab, window, cx);
+        }
     }
 
     /// Puts the issue's texts into the fields; those with the focus only when `all`.
@@ -318,27 +537,22 @@ impl IssueView {
         self.data.update(cx, |data, cx| data.edit_issue(id, patch, shown, cx));
     }
 
+    /// Asks before the issue is deleted: the one small question of the app, whose red button
+    /// says what goes and is not pressed by Return.
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.shown.clone() else { return };
         let view = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (view, id) = (view.clone(), id.clone());
-            alert
-                .title("Delete this issue?")
-                .description("Its worktree and its branch stay.")
-                .show_cancel(true)
-                .ok_text("Delete")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.shown = None;
-                        this.data.update(cx, |data, cx| data.delete_issue(&id, cx));
-                        this.state.update(cx, |s, cx| s.go(|place| place.issue = None, cx));
-                    })
-                    .ok();
-                    true
+        overlay::Question::new("Delete this issue?")
+            .text("Its worktree and its branch stay.")
+            .deletes("Delete issue")
+            .ask(window, cx, move |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.shown = None;
+                    this.data.update(cx, |data, cx| data.delete_issue(&id, cx));
+                    this.state.update(cx, |s, cx| s.go(|place| place.issue = None, cx));
                 })
-        });
+                .ok();
+            });
     }
 
     // ---------------------------------------------------------------- what both phases show
@@ -351,27 +565,24 @@ impl IssueView {
         let board = self.data.read(cx);
         let (columns, now) = (board.columns(Some(&issue.project_id)), board.column_of(issue));
         let own = board.columns_known(&issue.project_id);
-        let dot = |color: &str| div().flex_none().size(px(7.)).rounded_full().bg(p.status_named(color));
         let (data, id, p) = (self.data.clone(), issue.id.clone(), *p);
+        // The chip of the status as a card of the board has it, with a mark that it opens a
+        // menu. The button around it only takes the click: it has no ground and no border.
+        let chip = parts::status_chip(p.status_tone_named(&now.color), now.name.clone(), &p)
+            .child(icons::dense::chevron_down().size(px(10.)).text_color(p.dim).flex_none());
         Button::new("issue-status")
-            .child(
-                h_flex()
-                    .gap(theme::ICON_GAP)
-                    .child(dot(&now.color))
-                    .child(now.name.clone()),
-            )
-            .dropdown_caret(true)
+            .child(chip)
+            .ghost()
             .small()
-            .rounded(theme::RADIUS_BUTTON)
+            .h(theme::CHIP)
+            .px_0()
+            .rounded(theme::RADIUS_BADGE)
             .dropdown_menu(move |menu, _, _| {
                 columns.iter().fold(menu, |menu, column| {
                     let (data, id, to) = (data.clone(), id.clone(), column.clone());
                     let (name, color) = (column.name.clone(), p.status_named(&column.color));
                     let row = PopupMenuItem::element(move |_, _| {
-                        h_flex()
-                            .gap(theme::SM)
-                            .child(div().flex_none().size(px(7.)).rounded_full().bg(color))
-                            .child(name.clone())
+                        h_flex().gap(theme::SM).child(parts::dot(color)).child(name.clone())
                     });
                     menu.item(row.checked(column.id == now.id).on_click(move |_, _, cx| {
                         data.update(cx, |data, cx| match own {
@@ -560,14 +771,19 @@ impl IssueView {
     // ---------------------------------------------------------------- header
 
     /// The strip over the page: back to the board, the number and the project, the stages, and
-    /// the main button of an issue that is planned.
-    fn header(&self, issue: &Issue, marks: [Mark; 4], p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let back = Button::new("issue-back")
+    /// the chip of the plan once the work was started (`chip`, see `panel.rs`).
+    fn header(
+        &self,
+        issue: &Issue,
+        marks: [Mark; 4],
+        chip: Option<AnyElement>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let back = parts::head_button("issue-back")
             .label("Board")
-            .icon(icons::chevron_left().size(px(14.)))
+            .icon(parts::head_icon(icons::chevron_left()))
             .ghost()
-            .small()
-            .rounded(theme::RADIUS_BUTTON)
             .on_click({
                 let state = self.state.clone();
                 move |_, _, cx| state.update(cx, |s, cx| s.go(|place| place.issue = None, cx))
@@ -584,23 +800,6 @@ impl IssueView {
             let (id, name) = (project.id.clone().into(), project.name.clone().into());
             lead.push(reader::project_badge(id, name, &self.state, p));
         }
-        let start = (!issue.has_worktree()).then(|| {
-            let blocked = cannot_start(issue);
-            let what = match &blocked {
-                Some(why) => why.clone(),
-                None => Auto::of(&[("Start", &issue.routes.work)]).why.join("\n"),
-            };
-            // An issue that is done is finished, not waiting: its button does not call.
-            let done = issue.status == "done";
-            Button::new("issue-start")
-                .label(if done { "Start again" } else { "Start" })
-                .when(!done, |b| b.primary())
-                .small()
-                .rounded(theme::RADIUS_BUTTON)
-                .disabled(blocked.is_some())
-                .when(!what.is_empty(), |b| b.tooltip(widgets::folded(&what)))
-                .on_click(cx.listener(|this, _, window, cx| this.send("work", window, cx)))
-        });
         parts::moves_window(h_flex())
             .id("issue-header")
             .flex_none()
@@ -623,7 +822,7 @@ impl IssueView {
                     .children(lead),
             )
             .child(stages::row(marks, p))
-            .children(start)
+            .children(chip)
             .child(
                 parts::icon_button("issue-delete", icons::trash(), "Delete the issue")
                     .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))),
@@ -633,8 +832,9 @@ impl IssueView {
 
     // ---------------------------------------------------------------- planned
 
-    /// A card of the planning column: a name, what stands at its right, and its rows.
-    fn card(name: &'static str, right: Vec<AnyElement>, p: &Palette) -> gpui::Div {
+    /// A card of the planning column: what leads its head, its name, what stands at its right;
+    /// its rows follow.
+    fn card(lead: Option<AnyElement>, name: &'static str, right: Vec<AnyElement>, p: &Palette) -> gpui::Div {
         widgets::pane(p).w_full().child(
             h_flex()
                 .w_full()
@@ -642,6 +842,7 @@ impl IssueView {
                 .pl(theme::LG)
                 .pr(theme::SM)
                 .gap(theme::SM)
+                .children(lead)
                 .child(
                     div()
                         .flex_1()
@@ -654,10 +855,67 @@ impl IssueView {
         )
     }
 
-    /// The card "Plan": the tasks with their files and a tick box each, the plan's text folded
-    /// under them; the text alone for a plan without tasks; one line and "Make plan" for none.
+    /// The slim line of the card "Plan" while a model writes the plan (or the work starts):
+    /// who does what, its last step, for how long, and "Stop".
+    fn plan_run(&self, issue: &Issue, p: &Palette) -> AnyElement {
+        let (what, last) = doing(issue);
+        let seconds = widgets::unix_now() - issue.run.started_at;
+        let time = (issue.run.started_at > 0 && seconds > 0).then(|| style::duration(seconds * 1000));
+        let (data, id) = (self.data.clone(), issue.id.clone());
+        let stop = composer::stop_button("issue-stop", move |cx| data.update(cx, |data, cx| data.stop(&id, cx)));
+        h_flex()
+            .w_full()
+            .h(px(40.))
+            .pl(theme::LG)
+            .pr(theme::SM)
+            .gap(theme::SM)
+            .border_t_1()
+            .border_color(p.hairline)
+            .text_size(theme::CAPTION)
+            // The dot stands where the boxes of the tasks stand.
+            .child(
+                h_flex()
+                    .flex_none()
+                    .w(plan::BOX)
+                    .justify_center()
+                    .child(widgets::state_dot("issue-plan-run", DotState::Working, p)),
+            )
+            .child(div().flex_none().text_color(p.ink).child(what))
+            .child(
+                div()
+                    .id("issue-plan-run-last")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(p.dim)
+                    .when(!last.is_empty(), |step| step.tooltip(widgets::wide_tip(last.clone())))
+                    .child(last),
+            )
+            .children(time.map(|time| {
+                div()
+                    .flex_none()
+                    .text_size(theme::LABEL)
+                    .text_color(p.dim)
+                    .font_features(theme::tabular())
+                    .child(time)
+            }))
+            .child(stop)
+            .into_any_element()
+    }
+
+    /// The card "Plan". Before the approval: the tasks with their files, a box each that says
+    /// whether the task goes with the run, and one box for all; a click on a task opens it in
+    /// the sheet. Later the same list with a tick for what is done. The text alone for a plan
+    /// without tasks; one line for none. While a model writes the plan a slim line says so; a
+    /// run that failed says why.
     fn plan_card(&self, issue: &Issue, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let count = plan::count(issue.tasks_done()).map(|count| {
+        let before = issue.awaits_approval();
+        let has_tasks = !issue.tasks.is_empty();
+        let count = match before {
+            true => plan::chosen_line(&issue.tasks),
+            false => plan::count(issue.tasks_done()),
+        };
+        let count = count.map(|count| {
             div()
                 .flex_none()
                 .text_size(theme::LABEL)
@@ -666,59 +924,76 @@ impl IssueView {
                 .child(count)
                 .into_any_element()
         });
-        let right = count.into_iter().chain([self.edit_plan_button(cx)]).collect();
-        let card = Self::card("Plan", right, p);
+        let whole = (has_tasks && !issue.plan.is_empty() && !self.editing_plan).then(|| {
+            Button::new("issue-plan-whole")
+                .label("Whole plan")
+                .ghost()
+                .small()
+                .rounded(theme::RADIUS_BUTTON)
+                .tooltip("Read the whole answer of the model that wrote the plan")
+                .on_click(cx.listener(|this, _, window, cx| this.open_task(0, Tab::Plan, window, cx)))
+                .into_any_element()
+        });
+        let right = count
+            .into_iter()
+            .chain(whole)
+            .chain((!issue.plan.is_empty() || self.editing_plan).then(|| self.edit_plan_button(cx)))
+            .collect();
+        let lead = (before && has_tasks && !self.editing_plan).then(|| plan::select_all(issue, &self.data));
+        let running = (before && issue.is_running()).then(|| self.plan_run(issue, p));
+        let failed = run_failed(issue).filter(|_| before).map(|why| {
+            div()
+                .w_full()
+                .px(theme::LG)
+                .pb(theme::MD)
+                .child(widgets::text_banner(Tone::Bad, why, p))
+        });
+        let card = Self::card(lead, "Plan", right, p).children(running).children(failed);
         let inset = |el: AnyElement| div().w_full().px(theme::LG).pb(theme::MD).child(el);
         if self.editing_plan {
             return card.child(inset(self.plan_words())).into_any_element();
         }
-        if !issue.tasks.is_empty() {
-            let fold = parts::fold_head("issue-plan-fold", "Plan text", "", self.plan_open, p)
-                .px(theme::LG)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.plan_open = !this.plan_open;
-                    cx.notify();
-                }));
+        if has_tasks {
+            let (view, data) = (cx.entity().downgrade(), self.data.read(cx));
+            let list = plan::List {
+                issue,
+                data: &self.data,
+                dense: false,
+                open: Some(std::rc::Rc::new(move |at, window, cx| {
+                    view.update(cx, |this, cx| this.open_task(at, Tab::Task, window, cx))
+                        .ok();
+                })),
+                shown: self.sheet.read(cx).shown_task(&issue.id),
+                refine: data.refine_of(&issue.id),
+                out_of_date: data.refine_out_of_date(&issue.id),
+            };
+            // The rows reach as far to the sides as their ground on hover; their boxes stand
+            // under the one of the head.
             return card
                 .child(
                     div()
                         .w_full()
-                        .px(theme::LG)
+                        .px(theme::LG - plan::ROW_SIDE)
                         .pb(theme::SM)
-                        .child(plan::list(issue, &self.data, false, p, cx)),
+                        .child(list.build(p, cx)),
                 )
-                .when(!issue.plan.is_empty(), |card| {
-                    card.child(div().w_full().border_t_1().border_color(p.hairline).child(fold))
-                        .when(self.plan_open, |card| card.child(inset(self.plan_words())))
-                })
                 .into_any_element();
         }
         if !issue.plan.is_empty() {
             return card.child(inset(self.plan_words())).into_any_element();
         }
-        let route = &issue.routes.plan;
-        let make = Button::new("issue-plan-make")
-            .label("Make plan")
-            .small()
-            .rounded(theme::RADIUS_BUTTON)
-            .disabled(issue.is_running() || route.error.is_some())
-            .on_click(cx.listener(|this, _, window, cx| this.send("plan", window, cx)));
-        card.child(
-            h_flex()
-                .w_full()
-                .px(theme::LG)
-                .pb(theme::MD)
-                .gap(theme::MD)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(theme::CAPTION)
-                        .text_color(p.dim)
-                        .child("No plan yet. Talk it through first, or let it write one."),
-                )
-                .child(make),
-        )
+        let none = match (before, issue.is_running()) {
+            (true, true) => return card.into_any_element(),
+            (true, false) => "No plan yet. Let a model write one, with your words for it if you like.",
+            (false, _) => "No plan was written.",
+        };
+        card.child(inset(
+            div()
+                .text_size(theme::CAPTION)
+                .text_color(p.dim)
+                .child(none)
+                .into_any_element(),
+        ))
         .into_any_element()
     }
 
@@ -750,13 +1025,23 @@ impl IssueView {
                 .border_t_1()
                 .border_color(p.hairline)
         });
-        Self::card("What Codex gets", Vec::new(), p)
+        Self::card(None, "What Codex gets", Vec::new(), p)
             .children(rows)
             .into_any_element()
     }
 
-    /// The head of a planned issue: the first row of its conversation. Title and text are
-    /// edited in place.
+    /// The card "Plan" and the card "What Codex gets" under each other: what goes up into the
+    /// head when the plan is approved.
+    fn plan_cards(&self, issue: &Issue, p: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+        v_flex()
+            .w_full()
+            .gap(theme::LG)
+            .child(self.plan_card(issue, p, cx))
+            .child(self.gets_card(issue, p, cx))
+    }
+
+    /// The page of an issue before its plan is approved: title, text, the card "Plan" and the
+    /// card "What Codex gets". Title and text are edited in place.
     fn planning_head(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
         let Some(issue) = self.issue(cx).cloned() else {
@@ -770,16 +1055,6 @@ impl IssueView {
                 .line_height(px(28.))
                 .text_size(theme::TITLE),
         );
-        let invitation = self.talk.read(cx).invitation(&issue).map(|(who, how)| {
-            v_flex()
-                .w_full()
-                .pt(theme::SM)
-                .gap(px(2.))
-                .text_size(theme::CAPTION)
-                .text_color(p.dim)
-                .child(div().font_weight(FontWeight::MEDIUM).text_color(p.ink).child(who))
-                .child(how)
-        });
         v_flex()
             .w_full()
             .gap(theme::LG)
@@ -797,10 +1072,32 @@ impl IssueView {
                             .child(composer::text_area(&self.body)),
                     ),
             )
-            .child(self.plan_card(&issue, &p, cx))
-            .child(self.gets_card(&issue, &p, cx))
-            .children(invitation)
+            // Where the cards stand is kept: an approval carries them up from there.
+            .child(motion::watch(&self.cards, self.plan_cards(&issue, &p, cx)))
             .into_any_element()
+    }
+
+    /// The cards of the plan on their way up into the chip of the header, while that lasts: one
+    /// box over the page that begins where they stood, gets smaller towards the chip and fades
+    /// at the end. They are drawn as they stood at the click.
+    fn flying_plan(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (flight, stage) = self.moves.flight.as_ref().zip(self.stage.get())?;
+        // A chip that is new is not seen in its first frame: the box begins where it stands anyway.
+        let to = self.chip.get().unwrap_or(flight.from);
+        let cards = self.plan_cards(&flight.issue, p, cx);
+        // The ground of the page behind the cards, so that the gap between them is not a hole.
+        // It is lifted off the page while it goes.
+        let frame = div().rounded(theme::RADIUS_CARD).bg(p.window).shadow_lg();
+        Some(motion::fly(
+            SharedString::from(format!("issue-plan-up-{}", flight.issue.id)),
+            // Held at the left: the boxes and the titles of the tasks are what is seen on the way.
+            Route::new(flight.from, to, stage).pin(Pin::Left),
+            theme::MOTION_MOVE,
+            theme::ease_move(),
+            frame,
+            // What was hidden over the part in view stays hidden.
+            div().w_full().mt(-flight.hidden).child(cards),
+        ))
     }
 }
 
@@ -826,36 +1123,96 @@ impl Render for IssueView {
         let after = self.data.read(cx).after(&issue.id).cloned();
         let after: Option<&After> = after.as_deref();
         let marks = stages::marks(&issue, after);
-        let header = self.header(&issue, marks, &p, cx);
         let width = window.viewport_size().width.as_f32();
-        let open = issue.has_worktree() && panel::is_open(self.panel_choice, width);
-        let talk = self.conversation(&issue, panel::foot_room(open, width), &p, cx);
-        let page = if issue.has_worktree() {
-            let room = panel::keeps_room(open, width);
-            let floating = match open {
-                true => self.panel(&issue, after, &p, cx),
-                false => self.tab(&issue, &p, cx),
-            };
-            div()
+        if self.is_plan(&issue) {
+            // The page is the plan: its head in a scroll of its own, and the bar at the foot.
+            let header = self.header(&issue, marks, None, &p, cx);
+            let head = self.planning_head(window, cx);
+            let bar = self.action_bar(&issue, &p, cx);
+            let room = task_sheet::keeps_room(self.sheet.read(cx).is_open(&issue.id), width);
+            let scroll = div()
+                .id("issue-plan-page")
                 .flex_1()
                 .min_h_0()
-                .relative()
-                .child(
-                    h_flex()
-                        .size_full()
-                        .child(talk)
-                        .when(room, |row| row.child(div().flex_none().h_full().w(panel::ROOM))),
-                )
-                .child(floating)
-        } else {
-            div().flex_1().min_h_0().child(talk)
+                .overflow_y_scrollbar()
+                .child(column(div().w_full().py(theme::XL).child(head)));
+            let page = v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(motion::watch(&self.plan_view, scroll))
+                .child(bar);
+            let root = v_flex().size_full().bg(p.window).child(header).child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(page)
+                    // The open sheet stands beside the plan, not over it.
+                    .when(room, |row| row.child(div().flex_none().h_full().w(theme::SHEET))),
+            );
+            return motion::watch(&self.stage, root).into_any_element();
+        }
+
+        // The plan goes up into the head; when it has arrived the message box comes up and the
+        // panel, where it is open, grows out of the chip.
+        let up = self.moves.going_up;
+        let flying = motion::still_leaving(&mut self.moves.going_up, window, cx);
+        if let Some(up) = up.filter(|_| !flying) {
+            self.moves.land(up, cx.background_executor().now(), cx.reduce_motion());
+        }
+        let risen = motion::passed(&self.moves.rising, cx);
+        let foot = match (flying, motion::still_leaving(&mut self.moves.rising, window, cx)) {
+            (true, _) => Foot::Hidden,
+            (false, true) => Foot::Rising {
+                share: risen,
+                moves: !cx.reduce_motion(),
+            },
+            (false, false) => Foot::There,
         };
-        v_flex()
+        let coming = motion::still_leaving(&mut self.moves.panel_coming, window, cx);
+        let leaving = motion::still_leaving(&mut self.moves.panel_leaving, window, cx);
+        let open = panel::is_open(self.panel_choice, width);
+        // A panel on its way back into the chip still lies where it lay: its room stays so long.
+        let there = open || leaving;
+        // The open sheet of a task lies over the panel: in a wide window the conversation
+        // keeps its room in place of the panel's.
+        let sheet = task_sheet::keeps_room(self.sheet.read(cx).is_open(&issue.id), width);
+        let room = match (sheet, panel::keeps_room(there, width)) {
+            (true, _) => Some(theme::SHEET),
+            (false, true) => Some(panel::ROOM),
+            (false, false) => None,
+        };
+        let foot_room = if sheet { px(0.) } else { panel::foot_room(there, width) };
+        let chip = self.plan_chip(&issue, open, &p, cx);
+        let header = self.header(
+            &issue,
+            marks,
+            Some(motion::watch(&self.chip, chip).into_any_element()),
+            &p,
+            cx,
+        );
+        let talk = self.conversation(&issue, foot_room, foot, &p, cx);
+        let floating = match flying {
+            // The plan is still on its way into the chip.
+            true => None,
+            false => self.floating_panel(&issue, after, panel::Shown::of(open, coming, leaving), &p, cx),
+        };
+        let page = div().flex_1().min_h_0().child(
+            h_flex()
+                .size_full()
+                .child(talk)
+                .when_some(room, |row, room| row.child(div().flex_none().h_full().w(room))),
+        );
+        let root = v_flex()
             .size_full()
             .bg(p.window)
             .child(header)
-            .child(page)
-            .into_any_element()
+            .child(motion::watch(&self.area, page))
+            // What moves is laid out in the page itself and lies over all of it.
+            .children(floating)
+            .children(self.flying_plan(&p, cx));
+        motion::watch(&self.stage, root).into_any_element()
     }
 }
 
@@ -889,5 +1246,122 @@ mod tests {
         assert!(cannot_start(&issue).is_some());
         issue.run.state = "idle".into();
         assert_eq!(cannot_start(&issue), None);
+    }
+
+    fn flight() -> Option<Flight> {
+        Some(Flight {
+            issue: Issue::default(),
+            from: Bounds::default(),
+            hidden: px(0.),
+        })
+    }
+
+    #[test]
+    fn the_way_in_of_an_approval_does_not_play_again_on_a_later_visit() {
+        let click = Instant::now();
+        let ms = Duration::from_millis;
+        // The click: the plan goes up, and nothing else moves yet.
+        let mut moves = Moves::default();
+        moves.take_off(flight(), click, false);
+        assert!(moves.flies(click + ms(399)) && !moves.flies(click + theme::MOTION_MOVE));
+        assert!(moves.flight.is_some() && moves.rising.is_none() && moves.panel_coming.is_none());
+        // The page was drawn until the plan arrived: the message box comes up and the panel
+        // grows out of the chip, once.
+        let up = moves.going_up.expect("on its way");
+        let landed = click + theme::MOTION_MOVE + ms(16);
+        moves.land(up, landed, false);
+        assert!(moves.flight.is_none() && moves.going_up.is_none());
+        assert_eq!(moves.rising, Some(Leaving::at(theme::MOTION_IN, landed, false)));
+        assert_eq!(moves.panel_coming, moves.rising);
+
+        // The board was opened within the way up, and the same issue minutes later: the first
+        // frame of that visit finds a way up that ended long ago. Nothing plays.
+        let mut moves = Moves::default();
+        moves.take_off(flight(), click, false);
+        let up = moves.going_up.expect("on its way");
+        moves.land(up, click + Duration::from_secs(180), false);
+        assert!(moves.rising.is_none() && moves.panel_coming.is_none());
+        assert!(moves.flight.is_none() && moves.going_up.is_none());
+        // And the page forgets what moved as soon as it is left.
+        assert_eq!(turn(None, Some(&"iss1".into())), Turn::Left);
+        assert_eq!(turn(None, None), Turn::Left);
+        assert_eq!(turn(Some(&"iss2".into()), Some(&"iss1".into())), Turn::Another);
+        assert_eq!(turn(Some(&"iss1".into()), None), Turn::Another);
+        assert_eq!(turn(Some(&"iss1".into()), Some(&"iss1".into())), Turn::Same);
+        let mut moves = Moves::default();
+        moves.take_off(flight(), click, false);
+        moves.turn_panel(false, click + ms(500), false);
+        moves.forget();
+        assert!(moves.flight.is_none() && moves.going_up.is_none() && moves.rising.is_none());
+        assert!(moves.panel_coming.is_none() && moves.panel_leaving.is_none());
+
+        // Nothing of the plan was in view at the click: the message box comes up at once.
+        moves.take_off(None, click, false);
+        assert!(!moves.flies(click) && moves.going_up.is_none());
+        assert_eq!(moves.rising, Some(Leaving::at(theme::MOTION_IN, click, false)));
+        // With "Reduce motion" each part is a short fade.
+        moves.take_off(flight(), click, true);
+        assert_eq!(moves.going_up.map(|up| up.length), Some(motion::REDUCED));
+    }
+
+    #[test]
+    fn a_panel_that_was_hidden_while_the_plan_went_up_does_not_show_after_it() {
+        let click = Instant::now();
+        let ms = Duration::from_millis;
+        let mut moves = Moves::default();
+        moves.take_off(flight(), click, false);
+        // A click on the chip in the last part of the way up hides the panel, which is open
+        // in a wide window. It is not drawn while the plan flies: it has no way back.
+        moves.turn_panel(true, click + ms(300), false);
+        assert_eq!((moves.panel_coming, moves.panel_leaving), (None, None));
+        let up = moves.going_up.expect("on its way");
+        moves.land(up, click + ms(400), false);
+        assert_eq!(moves.panel_leaving, None);
+        assert_eq!(
+            panel::Shown::of(false, moves.panel_coming.is_some(), moves.panel_leaving.is_some()),
+            None,
+            "hidden: nothing of the panel is drawn"
+        );
+        // A way back that was begun all the same does not outlive the landing.
+        moves.take_off(flight(), click, false);
+        moves.panel_leaving = Some(Leaving::at(theme::MOTION_OUT, click + ms(300), false));
+        moves.land(up, click + ms(400), false);
+        assert_eq!(moves.panel_leaving, None);
+
+        // A second click within the way up opens it again: it grows when the plan has landed.
+        moves.take_off(flight(), click, false);
+        moves.turn_panel(true, click + ms(200), false);
+        moves.turn_panel(false, click + ms(300), false);
+        assert_eq!((moves.panel_coming, moves.panel_leaving), (None, None));
+        moves.land(up, click + ms(400), false);
+        assert!(moves.panel_coming.is_some());
+
+        // On a page at rest the chip moves the panel as ever.
+        let mut moves = Moves::default();
+        let now = click + Duration::from_secs(5);
+        moves.turn_panel(true, now, false);
+        assert_eq!(moves.panel_leaving, Some(Leaving::at(theme::MOTION_OUT, now, false)));
+        assert_eq!(moves.panel_coming, None);
+        moves.turn_panel(false, now, false);
+        assert_eq!(moves.panel_coming, Some(Leaving::at(theme::MOTION_IN, now, false)));
+        assert_eq!(moves.panel_leaving, None);
+    }
+
+    #[test]
+    fn the_plan_flies_up_from_the_part_of_it_that_is_in_view() {
+        use gpui::{point, size};
+        let at = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let view = at(300., 44., 700., 500.);
+        // All of the cards are in view: the box is the cards.
+        let cards = at(400., 100., 500., 300.);
+        assert_eq!(in_view(cards, view), Some((cards, px(0.))));
+        // Scrolled: their top is hidden over the view, and the box begins where the view does.
+        let cards = at(400., -56., 500., 300.);
+        assert_eq!(in_view(cards, view), Some((at(400., 44., 500., 200.), px(100.))));
+        // Longer than the view: the box ends where the view does.
+        let cards = at(400., 100., 500., 900.);
+        assert_eq!(in_view(cards, view), Some((at(400., 100., 500., 444.), px(0.))));
+        // Scrolled away: there is nothing to carry up.
+        assert_eq!(in_view(at(400., -400., 500., 300.), view), None);
     }
 }

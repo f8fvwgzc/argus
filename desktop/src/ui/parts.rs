@@ -2,10 +2,14 @@
 //! header over what is read, badges, cards, statistics (DESIGN.md section 2).
 //!
 //! Layout, sizes and behaviour follow Wake (<https://github.com/iAmCorey/Wake>, MIT, see
-//! `THIRD_PARTY_NOTICES.md`). Columns are told apart by a light line, rows by a filled round
-//! background when selected. The icons of the rail stand on one vertical axis, the centre of the
-//! red traffic light, and everything in the sidebar next to it starts on one axis of its own, as
-//! far from the sidebar's left edge.
+//! `THIRD_PARTY_NOTICES.md`). Columns are told apart by a slim light line, rows by a soft filled
+//! round background when selected, the groups of the sidebar by a line from edge to edge and a
+//! small quiet name. The icons of the rail stand on one vertical axis, the centre of the red
+//! traffic light, and everything in the sidebar next to it starts on one axis of its own, as far
+//! from the sidebar's left edge.
+//!
+//! Two shapes are set here once for every page: a chip ([`chip_box`], with [`dot`]) and a button
+//! in the head of a page ([`head_button`]).
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -22,7 +26,7 @@ use gpui_component::{Disableable as _, Icon, Sizable as _, Size, h_flex, v_flex}
 use super::icons;
 use crate::app::app_state;
 use crate::state::Place;
-use crate::theme::{self, Palette};
+use crate::theme::{self, Palette, StatusTone};
 
 /// Margin of the sidebar's rows.
 pub const SIDEBAR_EDGE: f32 = 10.;
@@ -35,12 +39,18 @@ const LEAD_BOX: f32 = 18.;
 const NAV_ICON: f32 = 15.;
 /// Rows of a group start this much further in.
 const SUB_INDENT: f32 = 12.;
+/// The row with the name of a group of the sidebar, under its line.
+const GROUP_HEAD: f32 = 28.;
+/// The chevron of a group that folds: small, so it keeps the heavier line ([`icons::dense`]).
+const GROUP_CHEVRON: f32 = 11.;
 /// A button of the rail, and the icon in it.
 pub const RAIL_BUTTON: f32 = 34.;
 const RAIL_ICON: f32 = 18.;
 /// A full page's margin, and a list column's.
 pub const PAGE_INSET: Pixels = theme::XXL;
 pub const LIST_INSET: Pixels = theme::LG;
+/// The icon before the words of a button in the head of a page.
+const HEAD_ICON: f32 = 13.;
 /// Width of a menu whose rows have more than a name.
 pub const MENU_ROW: Pixels = px(280.);
 
@@ -325,6 +335,7 @@ impl SidebarRow {
                     .min_w_0()
                     .truncate()
                     .text_size(if sub { theme::CAPTION } else { theme::BODY })
+                    .when(active, |s| s.font_weight(FontWeight::MEDIUM))
                     .child(label),
             )
             .children(mark)
@@ -339,7 +350,35 @@ impl SidebarRow {
     }
 }
 
-/// The head of a group of rows: a chevron and its name. Opens and closes the group.
+/// The line over a group of the sidebar: 1 px from the sidebar's left edge to its right one, out
+/// of the margin its rows keep, with a little room over and under it.
+fn group_line(p: &Palette) -> Div {
+    div()
+        .flex_none()
+        .h(px(1.))
+        .mx(px(-SIDEBAR_EDGE))
+        .mt(theme::SM)
+        .mb(theme::XS)
+        .bg(p.sidebar_line)
+}
+
+/// The row with the small quiet name of a group, `lead` before it.
+fn group_name(lead: Option<AnyElement>, label: SharedString, lead_inset: Pixels, p: &Palette) -> Div {
+    h_flex()
+        .flex_none()
+        .h(px(GROUP_HEAD))
+        .pl(lead_inset)
+        .pr(px(SIDEBAR_EDGE))
+        .gap(theme::ICON_GAP)
+        .text_size(theme::LABEL)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.dim)
+        .children(lead)
+        .child(div().flex_1().min_w_0().truncate().child(label))
+}
+
+/// The head of a group of rows that folds: the line that divides it from what is over it, then a
+/// small chevron and its small quiet name. Opens and closes the group.
 pub fn group_header(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -347,41 +386,38 @@ pub fn group_header(
     p: &Palette,
 ) -> Stateful<Div> {
     let ink = p.ink;
-    h_flex()
+    let chevron = if open {
+        icons::dense::chevron_down()
+    } else {
+        icons::dense::chevron_right()
+    };
+    // The chevron stands in a slot as wide as the icon of a row, on the same axis.
+    let lead = h_flex()
+        .flex_none()
+        .w(px(NAV_ICON))
+        .justify_center()
+        .child(chevron.size(px(GROUP_CHEVRON)))
+        .into_any_element();
+    v_flex()
         .id(id)
         .flex_none()
-        .h(px(32.))
-        .pl(axis_inset(NAV_ICON, SIDEBAR_EDGE))
-        .pr(px(SIDEBAR_EDGE))
-        .gap(theme::ICON_GAP)
-        .text_size(theme::BODY)
-        .text_color(p.dim)
         .cursor_pointer()
-        .hover(move |s| s.text_size(theme::BODY).text_color(ink))
         .active(|s| s.opacity(0.7))
+        .child(group_line(p))
         .child(
-            if open {
-                icons::chevron_down()
-            } else {
-                icons::chevron_right()
-            }
-            .size(px(NAV_ICON)),
+            group_name(Some(lead), label.into(), axis_inset(NAV_ICON, SIDEBAR_EDGE), p)
+                .hover(move |s| s.text_size(theme::LABEL).text_color(ink)),
         )
-        .child(label.into())
 }
 
-/// The quiet name over a group of rows that does not fold; it starts where their icons do.
+/// The head of a group of rows that does not fold: the line that divides it from what is over
+/// it, then its small quiet name, which starts where the icons of its rows do.
 pub fn group_label(label: impl Into<SharedString>, p: &Palette) -> Div {
-    h_flex()
+    let inset = axis_inset(LEAD_BOX, SIDEBAR_EDGE) + px((LEAD_BOX - NAV_ICON) / 2.);
+    v_flex()
         .flex_none()
-        .h(px(26.))
-        .pl(axis_inset(LEAD_BOX, SIDEBAR_EDGE) + px((LEAD_BOX - NAV_ICON) / 2.))
-        .pr(px(SIDEBAR_EDGE))
-        .items_end()
-        .pb(theme::XS)
-        .text_size(theme::LABEL)
-        .text_color(p.dim)
-        .child(label.into())
+        .child(group_line(p))
+        .child(group_name(None, label.into(), inset, p))
 }
 
 /// An icon button of the rail. `dot` marks work in progress, or that something waits.
@@ -642,14 +678,43 @@ impl RenderOnce for Crumb {
     }
 }
 
-/// A quiet icon button of a header.
+/// A button with words in the head of a page: [`theme::BUTTON`] high, with the one radius of
+/// buttons. Every head makes its buttons here, so their size is set in one place; add the label,
+/// the icon, the kind (`.primary()`, `.ghost()`, none for the quiet grey one) and the click.
+pub fn head_button(id: impl Into<ElementId>) -> Button {
+    Button::new(id)
+        .small()
+        .h(theme::BUTTON)
+        .px(px(10.))
+        .rounded(theme::RADIUS_BUTTON)
+}
+
+/// The icon of a [`head_button`], at the one size such an icon has.
+pub fn head_icon(icon: Icon) -> Icon {
+    icon.size(px(HEAD_ICON))
+}
+
+/// A quiet icon button of a header: a square as high as [`head_button`].
 pub fn icon_button(id: impl Into<ElementId>, icon: Icon, words: impl Into<SharedString>) -> Button {
     Button::new(id)
         .icon(icon)
         .ghost()
         // The icon is three quarters of the button's size.
         .with_size(Size::Size(px(20.)))
-        .size(px(28.))
+        .size(theme::BUTTON)
+        .rounded(theme::RADIUS_BUTTON)
+        .tooltip(words.into())
+}
+
+/// A quiet icon button in a row, a table, a field or a message box: [`theme::BUTTON_SMALL`]
+/// square, the least for a click, with its words as a tooltip. In the head of a page it is
+/// [`icon_button`]; in a table whose text is 12 px, `overlay::ButtonHeights::dense_icon`.
+pub fn row_button(id: impl Into<ElementId>, icon: Icon, words: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .icon(icon)
+        .ghost()
+        .small()
+        .size(theme::BUTTON_SMALL)
         .rounded(theme::RADIUS_BUTTON)
         .tooltip(words.into())
 }
@@ -902,33 +967,61 @@ pub fn text_tabs(
 // Badges and cards
 // ------------------------------------------------------------------------------------------
 
+/// The one shape of a chip: [`theme::CHIP`] high, radius [`theme::RADIUS_BADGE`], small medium
+/// words on one line. A badge, a pill, the chip of a status and a filter are all made of it; what
+/// differs is the ground, the border and the colour of the words.
+pub fn chip_box() -> Div {
+    h_flex()
+        .max_w_full()
+        .h(theme::CHIP)
+        .px(theme::ICON_GAP)
+        .gap(px(5.))
+        .rounded(theme::RADIUS_BADGE)
+        .text_size(theme::LABEL)
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+}
+
+/// The words of a chip: cut when the chip has no room for them.
+fn chip_words(text: SharedString) -> Div {
+    div().min_w_0().truncate().child(text)
+}
+
+/// The one dot that says a state or a status: [`theme::DOT`] across.
+pub fn dot(color: Hsla) -> Div {
+    div().flex_none().size(theme::DOT).rounded_full().bg(color)
+}
+
+/// The chip of a status: outlined, with its dot and its words in the colour of the status.
+pub fn status_chip(tone: StatusTone, words: impl Into<SharedString>, p: &Palette) -> Div {
+    chip_box()
+        .flex_none()
+        .border_1()
+        .border_color(p.hairline)
+        .text_color(tone.text)
+        .font_features(theme::tabular())
+        .child(dot(tone.dot))
+        .child(chip_words(words.into()))
+}
+
 /// A filled, quiet badge: a project, a branch. Counts are plain numbers.
 pub fn badge(text: impl Into<SharedString>, p: &Palette) -> AnyElement {
-    div()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(theme::RADIUS_BADGE)
+    chip_box()
+        .min_w_0()
         .bg(p.muted)
         .text_color(p.dim)
-        .font_weight(FontWeight::MEDIUM)
-        .truncate()
-        .child(text.into())
+        .child(chip_words(text.into()))
         .into_any_element()
 }
 
 /// A badge that is only an outline: a model, a client, a source.
 pub fn outline_badge(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
-    div()
+    chip_box()
         .min_w_0()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(theme::RADIUS_BADGE)
         .border_1()
         .border_color(color)
         .text_color(color)
-        .font_weight(FontWeight::MEDIUM)
-        .truncate()
-        .child(text.into())
+        .child(chip_words(text.into()))
         .into_any_element()
 }
 
@@ -1079,7 +1172,8 @@ pub fn stat(
         .children(note.map(|(text, color)| div().text_size(theme::LABEL).text_color(color).child(text)))
 }
 
-/// ‹ name ›: steps through the views of a section.
+/// ‹ name ›: steps through the views of a card, in the card's head. A card is content of a page,
+/// so the two buttons are those of a row ([`row_button`]).
 pub fn arrows(
     id: &'static str,
     label: impl Into<SharedString>,
@@ -1089,13 +1183,7 @@ pub fn arrows(
     let step = std::rc::Rc::new(step);
     let button = |ix: usize, icon: Icon, by: isize, words: &'static str| {
         let step = step.clone();
-        Button::new((id, ix))
-            .icon(icon.size(px(14.)))
-            .ghost()
-            .small()
-            .rounded(theme::RADIUS_BUTTON)
-            .tooltip(words)
-            .on_click(move |_, window, cx| step(by, window, cx))
+        row_button((id, ix), icon, words).on_click(move |_, window, cx| step(by, window, cx))
     };
     h_flex()
         .flex_none()
@@ -1244,6 +1332,8 @@ mod tests {
     fn everything_in_the_rail_and_in_the_sidebar_starts_on_one_axis() {
         let centre = |lead: f32, edge: f32| f32::from(axis_inset(lead, edge)) + lead / 2. + edge;
         // The rows and group heads of the sidebar, the status line at its foot, the rail's buttons.
+        // The chevron of a group that folds is smaller than the slot it is centred in.
+        const { assert!(GROUP_CHEVRON <= NAV_ICON) };
         for (lead, edge) in [
             (LEAD_BOX, SIDEBAR_EDGE),
             (NAV_ICON, SIDEBAR_EDGE),
@@ -1256,5 +1346,19 @@ mod tests {
         let left = f32::from(rail_inset());
         let right = theme::RAIL_WIDTH.as_f32() - left - RAIL_BUTTON;
         assert!(left >= 8. && right >= 8., "{left} {right}");
+    }
+
+    #[test]
+    fn a_chip_a_dot_and_a_button_of_a_head_have_one_size_each() {
+        // One height for chips, under the smallest button, so a chip is never taken for one.
+        assert_eq!(theme::CHIP, px(22.));
+        assert_eq!(theme::RADIUS_BADGE, px(6.));
+        assert_eq!(theme::DOT, px(6.));
+        assert!(theme::CHIP < theme::BUTTON_SMALL);
+        // A button in the head of a page, with words or with an icon alone.
+        assert_eq!(theme::BUTTON, px(28.));
+        assert!(HEAD_ICON < theme::BUTTON.as_f32() / 2.);
+        // The line of a group of the sidebar reaches both edges: it leaves the margin of the rows.
+        const { assert!(SIDEBAR_EDGE > 0. && GROUP_HEAD < 32.) };
     }
 }

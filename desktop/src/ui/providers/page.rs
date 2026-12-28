@@ -8,14 +8,14 @@ use gpui::{
 };
 use gpui_component::button::Button;
 use gpui_component::input::{InputEvent, InputState};
-use gpui_component::notification::Notification;
-use gpui_component::{Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Sizable as _, h_flex, v_flex};
 
 use super::ProviderData;
 use super::data::News;
 use crate::api::providers::ProvidersResponse;
 use crate::state::{AppState, SettingsPage};
 use crate::theme::{self, Palette};
+use crate::ui::overlay::Notice;
 use crate::ui::widgets::{self, Tone};
 
 /// The AI providers page of Settings. One connection is open at a time: the fields are its.
@@ -105,7 +105,7 @@ impl ProvidersPage {
             News::KeyStored(id) if self.open.as_ref() == Some(id) => self.clear_key(window, cx),
             News::AddressStored(id) if self.open.as_ref() == Some(id) => self.settle_address(window, cx),
             News::KeyStored(_) | News::AddressStored(_) => {}
-            News::Refused(why) => window.push_notification(Notification::error(why.clone()), cx),
+            News::Refused(why) => Notice::failed(why.clone()).show(window, cx),
         }
     }
 

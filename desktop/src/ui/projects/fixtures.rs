@@ -44,8 +44,10 @@
 //! **Changes.** The calls of 0.6.0 that write are answered as the engine answers them, and what
 //! they change is kept in memory ([`Changes`]) until the app quits; no file is written:
 //! `POST board/columns?project=<id>`, `POST board/issues`, `POST board/issues/<id>`,
-//! `POST projects`, `POST projects/<id>` and `DELETE projects/<id>`. Every other change is
-//! refused ([`read_only`]).
+//! `POST projects`, `POST projects/<id>` and `DELETE projects/<id>`. Of 0.7.0: a run with
+//! `queue` (`POST board/issues/<id>/run`: the plan is approved, or its queue goes on),
+//! `POST board/issues/<id>/stop`, and `POST` and `DELETE board/issues/<id>/refine`. Every other
+//! change is refused ([`read_only`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -117,6 +119,9 @@ pub struct Changes {
     projects: BTreeMap<String, Value>,
     /// Issues whose pull request was looked for (`after?remote=1`).
     asked: BTreeSet<String>,
+    /// What a model proposes for one task of an issue, by issue id, with how often the
+    /// conversation was asked for since: a proposal is "written" for the first two answers.
+    refines: BTreeMap<String, (Value, u32)>,
 }
 
 fn changes() -> MutexGuard<'static, Changes> {
@@ -125,6 +130,7 @@ fn changes() -> MutexGuard<'static, Changes> {
         columns: BTreeMap::new(),
         projects: BTreeMap::new(),
         asked: BTreeSet::new(),
+        refines: BTreeMap::new(),
     });
     CHANGES.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -319,6 +325,158 @@ fn save_columns(dir: &Path, changes: &mut Changes, project_id: &str, body: &Valu
     Ok(json!({ "columns": columns }))
 }
 
+/// The longest detail of a task the engine keeps, in characters.
+const DETAIL_MAX: usize = 4_000;
+
+/// An issue of the board as it is shown now.
+fn issue_now(dir: &Path, changes: &Changes, id: &str) -> Result<Value, ApiError> {
+    let shown = board(dir, changes)?;
+    let issue = shown["issues"].as_array().into_iter().flatten().find(|i| i["id"] == id);
+    issue.cloned().ok_or_else(|| bad_request("no such issue"))
+}
+
+/// The place of the first task that is chosen for the run and not done.
+fn next_task(issue: &Value) -> Option<usize> {
+    let tasks = issue["tasks"].as_array()?;
+    tasks
+        .iter()
+        .position(|task| task["done"] != true && task["skip"] != true)
+}
+
+/// `POST board/issues/<id>/run` with `"queue": true`: the plan is approved. The issue gets a
+/// folder of its own and a queue that is on at the first chosen task, and its run goes on. The
+/// samples have no model: the run stays as it is until the app quits. Every other run is
+/// refused, as every change the samples do not answer.
+fn approve(dir: &Path, changes: &mut Changes, id: &str, body: &Value) -> Result<Value, ApiError> {
+    if body["queue"] != true || body["mode"] != "work" {
+        return Err(read_only());
+    }
+    let mut issue = issue_now(dir, changes, id)?;
+    // Refused in the words of the engine.
+    if issue["run"]["state"] == "running" {
+        return Err(bad_request(
+            "a model already works on this issue, stop that run or wait until it ends",
+        ));
+    }
+    let at = next_task(&issue).ok_or_else(|| {
+        bad_request("no chosen task is left to do: choose a task of the plan, or take the mark off one")
+    })?;
+    let now = crate::ui::widgets::unix_now();
+    if !issue["worktree"].as_str().is_some_and(|path| !path.is_empty()) {
+        let number = issue["number"].as_i64().unwrap_or(0);
+        issue["worktree"] = Value::from(format!("/Users/dev/.argus/worktrees/issue-{number}"));
+        let name = slug(text(&issue, "title")).to_lowercase().replace('_', "-");
+        issue["branch"] = Value::from(format!("argus/{number}-{name}"));
+    }
+    issue["queue"] = json!({ "state": "on", "at": at, "why": "" });
+    issue["run"] = json!({ "state": "running", "mode": "work", "started_at": now, "error": null, "last": "",
+        "use": issue["routes"]["work"]["use"].clone() });
+    if matches!(text(&issue, "status"), "backlog" | "todo") {
+        (issue["status"], issue["column"]) = (Value::from("in_progress"), Value::from(""));
+    }
+    issue["updated_at"] = Value::from(now);
+    changes.issues.insert(id.to_string(), issue.clone());
+    Ok(issue)
+}
+
+/// `POST board/issues/<id>/stop`: the run of the issue ends, and a queue that was on is stopped
+/// where it stands, as the engine does it when the user stops a task. An issue without a run
+/// is answered as it is.
+fn stop(dir: &Path, changes: &mut Changes, id: &str) -> Result<Value, ApiError> {
+    let mut issue = issue_now(dir, changes, id)?;
+    if issue["run"]["state"] != "running" {
+        return Ok(issue);
+    }
+    issue["run"] = json!({ "state": "idle", "mode": null, "started_at": 0, "error": null, "last": null, "use": null });
+    if issue["queue"]["state"] == "on" {
+        issue["queue"]["state"] = Value::from("stopped");
+    }
+    issue["updated_at"] = Value::from(crate::ui::widgets::unix_now());
+    changes.issues.insert(id.to_string(), issue.clone());
+    Ok(issue)
+}
+
+/// `POST board/issues/<id>/refine`: a model is asked to rewrite one task after the user's
+/// ideas. The answer says that it runs; the proposal comes with the conversation. As in the
+/// engine, the ideas may be empty, a place the plan does not have is refused, and so is a
+/// second refine while the first one is still written.
+fn refine(dir: &Path, changes: &mut Changes, id: &str, body: &Value) -> Result<Value, ApiError> {
+    let issue = issue_now(dir, changes, id)?;
+    let tasks = issue["tasks"].as_array().map_or(0, Vec::len);
+    let at = body["task"]
+        .as_u64()
+        .ok_or_else(|| bad_request("`task` must be the place of a task in the list, counted from 0"))?;
+    if at as usize >= tasks {
+        return Err(bad_request(&format!(
+            "the plan of this issue has no task {}, it has {tasks}",
+            at + 1
+        )));
+    }
+    if changes
+        .refines
+        .get(id)
+        .is_some_and(|(refine, _)| refine["state"] == "running")
+    {
+        return Err(bad_request(
+            "a model rewrites a task of this issue already, wait for it or drop that",
+        ));
+    }
+    let by = read(dir, &format!("issue-refine-{}.json", slug(id)))
+        .ok()
+        .and_then(|sample| sample["by"].as_str().map(str::to_string));
+    let running = json!({ "task": at, "state": "running", "title": "", "files": [], "detail": "", "error": null,
+        "by": by.unwrap_or_else(|| "codex".into()) });
+    changes.refines.insert(id.to_string(), (running.clone(), 0));
+    Ok(running)
+}
+
+/// How many answers of the conversation a proposal is still "written" for: long enough to be
+/// seen, with the conversation asked for every 800 ms.
+const REFINE_ANSWERS: u32 = 2;
+
+/// What a refine of the samples ends as: failed when `issue-refine-<id>.json` has an `error`;
+/// else the proposal of that file for the task; else the task with a few words more, so that
+/// title, files and detail all differ from it.
+fn refined(dir: &Path, issue: &Value, running: &Value) -> Value {
+    let mut end = running.clone();
+    let sample = read(dir, &format!("issue-refine-{}.json", slug(text(issue, "id")))).unwrap_or_default();
+    if let Some(error) = sample["error"].as_str() {
+        (end["state"], end["error"]) = (Value::from("failed"), Value::from(error));
+        return end;
+    }
+    let proposals = sample["proposals"].as_array().into_iter().flatten();
+    let own = proposals
+        .into_iter()
+        .find(|proposal| proposal["task"] == running["task"]);
+    let task = &issue["tasks"][running["task"].as_u64().unwrap_or(0) as usize];
+    let proposal = own.cloned().unwrap_or_else(|| {
+        let mut files = task["files"].as_array().cloned().unwrap_or_default();
+        files.push(Value::from("docs/notes.md"));
+        json!({
+            "title": format!("{}, step by step", text(task, "title")),
+            "files": files,
+            "detail": format!("{}\nCheck: the notes say what was done.", text(task, "detail")).trim(),
+        })
+    });
+    end["state"] = Value::from("done");
+    for key in ["title", "files", "detail"] {
+        end[key] = proposal[key].clone();
+    }
+    end
+}
+
+/// What the conversation of an issue says of its refine, and what it will say next time.
+fn refine_now(dir: &Path, changes: &mut Changes, issue: &Value) -> Option<Value> {
+    let (refine, answers) = changes.refines.get_mut(text(issue, "id"))?;
+    if refine["state"] == "running" {
+        *answers += 1;
+        if *answers > REFINE_ANSWERS {
+            *refine = refined(dir, issue, refine);
+        }
+    }
+    Some(refine.clone())
+}
+
 /// The fields of a request that an issue takes as they are.
 const ISSUE_FIELDS: [&str; 9] = [
     "title", "body", "position", "contexts", "branch", "worktree", "plan", "use", "service",
@@ -351,7 +509,15 @@ fn set_issue(dir: &Path, changes: &Changes, issue: &mut Value, body: &Value) -> 
                 files.unwrap_or_else(|| json!([])),
                 task["done"].as_bool().unwrap_or(false),
             );
-            list.push(json!({ "title": title, "files": files, "done": done }));
+            let mut kept = json!({ "title": title, "files": files, "done": done });
+            // What to do, and whether it is left out of the run: written only when set.
+            if let Some(detail) = task["detail"].as_str().map(str::trim).filter(|d| !d.is_empty()) {
+                kept["detail"] = Value::from(detail.chars().take(DETAIL_MAX).collect::<String>());
+            }
+            if task["skip"] == true {
+                kept["skip"] = Value::from(true);
+            }
+            list.push(kept);
         }
         issue["tasks"] = Value::from(list);
     }
@@ -594,6 +760,15 @@ pub fn change_in(dir: &Path, changes: &mut Changes, method: &str, path: &str, bo
         }
         ("POST", ["board", "issues"]) => create_issue(dir, changes, body),
         ("POST", ["board", "issues", id]) => update_issue(dir, changes, id, body),
+        ("POST", ["board", "issues", id, "run"]) => approve(dir, changes, id, body),
+        ("POST", ["board", "issues", id, "stop"]) => stop(dir, changes, id),
+        ("POST", ["board", "issues", id, "refine"]) => refine(dir, changes, id, body),
+        ("DELETE", ["board", "issues", id, "refine"]) => {
+            issue_now(dir, changes, id)?;
+            // As the engine answers it, also when there was none to drop.
+            changes.refines.remove(*id);
+            Ok(json!({ "deleted": true }))
+        }
         ("POST", ["projects"]) => make_project(dir, changes, body),
         ("POST", ["projects", id]) => set_project(dir, changes, id, body),
         ("DELETE", ["projects", id]) => remove_project(dir, changes, id),
@@ -632,6 +807,8 @@ fn move_times(value: &mut Value, later: i64) {
                 match (key.as_str(), value.as_i64().filter(|at| *at > 0)) {
                     ("started_at" | "updated_at", Some(at)) => *value = Value::from(at + later),
                     ("at", Some(at)) => *value = Value::from(at + later * 1000),
+                    // The `at` of a queue is the place of a task, no moment.
+                    ("queue", _) => {}
                     ("images", _) => {
                         for image in value.as_array_mut().into_iter().flatten() {
                             let file = default_dir().join(image.as_str().unwrap_or_default());
@@ -930,6 +1107,9 @@ pub fn answer_in(dir: &Path, changes: &mut Changes, path: &str) -> Result<Vec<u8
             // What was said has the times of the board.
             move_times(&mut detail, first_read() - BOARD_NOW);
             detail["issue"] = issue.clone();
+            if let Some(refine) = refine_now(dir, changes, issue) {
+                detail["refine"] = refine;
+            }
             only_after(&mut detail, "items", query);
             encode(&detail)
         }
@@ -1093,8 +1273,17 @@ mod tests {
         let shown: Vec<usize> = (0..5)
             .map(|at| cards(&own.issues, &own.columns, at, Some(SHOP)).len())
             .collect();
-        assert_eq!(shown, [2, 2, 2, 1, 1]);
+        assert_eq!(shown, [2, 2, 3, 1, 1]);
         let issue = |id: &str| own.issues.iter().find(|i| i.id == id).unwrap();
+        // One whose queue the engine stopped itself, with the engine's sentence for it.
+        let cut_off = issue("iss09shop");
+        let queue = cut_off.queue.as_ref().unwrap();
+        assert!(queue.can_continue() && !queue.is_failed() && !cut_off.is_running());
+        assert_eq!(
+            queue.why,
+            "Argus was restarted while this task ran. Continue to go on with it."
+        );
+        assert_eq!((cut_off.next_task(), cut_off.tasks_done()), (Some(1), (1, 3)));
         // One at work with three of seven steps done.
         let working = issue("iss07shop");
         assert!(working.is_running() && working.has_worktree());
@@ -1306,7 +1495,7 @@ mod tests {
             (moved.column.as_str(), moved.status.as_str()),
             (column("In review").id.as_str(), "in_progress")
         );
-        assert_eq!(moved.position, 3., "two are of that kind already");
+        assert_eq!(moved.position, 4., "three are of that kind already");
         // With a place of its own.
         let placed = board::with(board::column_fields(&column("Building")), json!({ "position": 1.5 }));
         let moved = post(&mut changes, &planned, placed).unwrap();
@@ -1355,7 +1544,7 @@ mod tests {
         let new = post(&mut changes, board::issues_path(), body).unwrap();
         assert_eq!(
             (new.number, new.status.as_str(), new.service.as_str()),
-            (9, "todo", "apps/api")
+            (10, "todo", "apps/api")
         );
         assert_eq!(new.column, column("Ready").id);
         assert!(new.id.len() == 16 && new.routes.work.pick.is_some() && new.tasks.is_empty());
@@ -1383,6 +1572,239 @@ mod tests {
         // What fixtures do not answer is refused as before.
         let refused = post(&mut changes, &board::run_path("iss04shop"), json!({ "mode": "plan" })).unwrap_err();
         assert_eq!(refused, read_only().to_string());
+    }
+
+    #[test]
+    fn a_plan_of_the_samples_is_chosen_refined_and_approved_as_the_engine_does_it() {
+        let mut changes = Changes::default();
+        let own: board::BoardResponse = get_with(&mut changes, &board::board_of_path(SHOP));
+        let issue = |id: &str| own.issues.iter().find(|i| i.id == id).unwrap().clone();
+        let post = |changes: &mut Changes, path: &str, body: Value| change::<board::Issue>(changes, "POST", path, body);
+        // Every task of the samples says what to do, within what the engine keeps.
+        let planned: Vec<&board::Issue> = own.issues.iter().filter(|i| !i.tasks.is_empty()).collect();
+        assert!(planned.len() >= 6);
+        for task in planned.iter().flat_map(|i| &i.tasks) {
+            assert!(!task.detail.is_empty() && task.detail.chars().count() <= DETAIL_MAX);
+            assert!(task.detail.contains("Check: "), "a detail says how the task is checked");
+        }
+        // The plan that waits for approval: four of its five tasks are chosen.
+        let waiting = issue("iss01shop");
+        assert!(waiting.awaits_approval() && waiting.queue.is_none());
+        assert_eq!((waiting.tasks_chosen(), waiting.next_task()), ((4, 5), Some(0)));
+        assert!(waiting.tasks[4].skip && waiting.tasks.iter().filter(|t| t.skip).count() == 1);
+        // A queue that is on at a middle task, which is the place of a task and no moment.
+        let on = issue("iss07shop");
+        assert!(on.is_running() && on.queue.as_ref().is_some_and(board::Queue::is_on));
+        assert_eq!(on.task_at_work(), Some(3));
+        assert!(on.tasks[2].done && !on.tasks[3].done);
+        // One that failed says why, and can go on.
+        let failed = issue("iss06shop");
+        let queue = failed.queue.clone().unwrap();
+        assert!(queue.is_failed() && queue.can_continue() && !queue.why.is_empty());
+        assert_eq!(
+            (queue.at, failed.task_at_work(), failed.next_task()),
+            (Some(3), None, Some(3))
+        );
+        assert!(!failed.is_running() && !failed.awaits_approval());
+        // A plan that is being written, and one that was not written.
+        let written = issue("iss03shop");
+        assert!(written.is_running() && written.run.mode.as_deref() == Some("plan") && written.awaits_approval());
+        let not_written = issue("iss04shop");
+        assert!(!not_written.is_running() && not_written.run.error.is_some() && not_written.awaits_approval());
+
+        // The tasks keep what to do and whether they are left out; a detail is cut at its limit.
+        let mut tasks = waiting.tasks.clone();
+        (tasks[0].skip, tasks[4].skip) = (true, false);
+        tasks[2].detail = "x".repeat(DETAIL_MAX + 10);
+        let set = post(
+            &mut changes,
+            &board::issue_path("iss01shop"),
+            board::tasks_fields(&tasks),
+        )
+        .unwrap();
+        tasks[2].detail = "x".repeat(DETAIL_MAX);
+        assert_eq!(set.tasks, tasks);
+        assert_eq!((set.tasks_chosen(), set.next_task()), ((4, 5), Some(1)));
+
+        // A refine: it runs, and the proposal comes with the conversation.
+        let refine = board::refine_path("iss01shop");
+        let ask = |changes: &mut Changes, path: &str, body: Value| change::<board::Refine>(changes, "POST", path, body);
+        // Refused in the words of the engine: a place the plan does not have, and no place.
+        assert_eq!(
+            ask(&mut changes, &refine, board::refine_body(9, "Name a stand-in")).unwrap_err(),
+            "the plan of this issue has no task 10, it has 5"
+        );
+        assert_eq!(
+            ask(
+                &mut changes,
+                &refine,
+                json!({ "task": "two", "note": "Name a stand-in" })
+            )
+            .unwrap_err(),
+            "`task` must be the place of a task in the list, counted from 0"
+        );
+        let items =
+            |changes: &mut Changes, id: &str| -> board::IssueDetail { get_with(changes, &board::items_path(id, None)) };
+        assert_eq!(items(&mut changes, "iss01shop").refine, None, "nothing was asked for");
+        let running = ask(&mut changes, &refine, board::refine_body(1, "Name a stand-in")).unwrap();
+        assert!(running.is_running() && running.place() == Some(1) && running.by == "codex");
+        // While it is written a second one is refused, for whichever task. Empty ideas are taken.
+        assert_eq!(
+            ask(&mut changes, &refine, board::refine_body(3, "")).unwrap_err(),
+            "a model rewrites a task of this issue already, wait for it or drop that"
+        );
+        for _ in 0..REFINE_ANSWERS {
+            assert_eq!(items(&mut changes, "iss01shop").refine.as_ref(), Some(&running));
+        }
+        let detail = items(&mut changes, "iss01shop");
+        let proposal = detail.refine.clone().unwrap();
+        assert!(proposal.is_done() && proposal.place() == Some(1) && proposal.error.is_none());
+        let task = &set.tasks[1];
+        assert!(proposal.title != task.title && proposal.files != task.files && proposal.detail != task.detail);
+        assert!(!proposal.title.is_empty() && !proposal.files.is_empty() && !proposal.detail.is_empty());
+        assert_eq!(
+            detail.issue.tasks, set.tasks,
+            "nothing of the issue changes before it is accepted"
+        );
+        assert_eq!(
+            items(&mut changes, "iss01shop").refine,
+            Some(proposal.clone()),
+            "it waits"
+        );
+        // Accepted: the tasks with the proposal, then the proposal is dropped.
+        let mut accepted = set.tasks.clone();
+        accepted[1] = proposal.applied_to(&accepted[1]);
+        let saved = post(
+            &mut changes,
+            &board::issue_path("iss01shop"),
+            board::tasks_fields(&accepted),
+        )
+        .unwrap();
+        assert_eq!(saved.tasks, accepted);
+        let dropped: Value = change(&mut changes, "DELETE", &refine, Value::Null).unwrap();
+        assert_eq!(dropped, json!({ "deleted": true }), "as the engine answers it");
+        assert_eq!(items(&mut changes, "iss01shop").refine, None);
+        // A task without a proposal of its own in the samples still gets one that differs.
+        ask(&mut changes, &refine, board::refine_body(3, "")).unwrap();
+        let proposal = (0..=REFINE_ANSWERS)
+            .filter_map(|_| items(&mut changes, "iss01shop").refine)
+            .last()
+            .unwrap();
+        let task = &saved.tasks[3];
+        assert!(proposal.is_done() && proposal.place() == Some(3));
+        assert!(proposal.title != task.title && proposal.files != task.files && proposal.detail != task.detail);
+        // One that fails says why; dropping what is not there is no error.
+        let refine = board::refine_path("iss08shop");
+        ask(
+            &mut changes,
+            &refine,
+            board::refine_body(0, "Per account, not per address"),
+        )
+        .unwrap();
+        let failed = (0..=REFINE_ANSWERS)
+            .filter_map(|_| items(&mut changes, "iss08shop").refine)
+            .last()
+            .unwrap();
+        assert!(failed.is_failed() && failed.place() == Some(0) && failed.title.is_empty());
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("The model gave no answer in 120 seconds.")
+        );
+        let dropped: Value = change(&mut changes, "DELETE", &board::refine_path("iss02shop"), Value::Null).unwrap();
+        assert_eq!(
+            dropped,
+            json!({ "deleted": true }),
+            "the same answer when there was none"
+        );
+        assert!(change::<Value>(&mut changes, "DELETE", &board::refine_path("nosuch"), Value::Null).is_err());
+
+        // The approval: a folder of its own, a queue that is on at the first chosen task, a run.
+        let run = board::run_path("iss01shop");
+        let approved = post(&mut changes, &run, board::run_body("work", true, "Mind the tone")).unwrap();
+        assert!(approved.has_worktree() && approved.is_running() && !approved.awaits_approval());
+        assert_eq!(
+            approved.branch.as_deref(),
+            Some("argus/1-write-down-how-a-release-is-cut")
+        );
+        assert_eq!(
+            (approved.task_at_work(), approved.status.as_str()),
+            (Some(1), "in_progress")
+        );
+        assert_eq!(approved.tasks, accepted, "the tasks are as they were approved");
+        assert_eq!(
+            post(&mut changes, &run, board::run_body("work", true, "")).unwrap_err(),
+            "a model already works on this issue, stop that run or wait until it ends"
+        );
+        let after: board::BoardResponse = get_with(&mut changes, &board::board_of_path(SHOP));
+        assert!(after.issues.contains(&approved));
+        // Nothing is left to do: refused with a sentence. A run without the queue: as before.
+        assert_eq!(
+            post(
+                &mut changes,
+                &board::run_path("iss02shop"),
+                board::run_body("work", true, "")
+            )
+            .unwrap_err(),
+            "no chosen task is left to do: choose a task of the plan, or take the mark off one"
+        );
+        for body in [board::run_body("work", false, ""), board::run_body("plan", true, "")] {
+            assert_eq!(
+                post(&mut changes, &board::run_path("iss08shop"), body).unwrap_err(),
+                read_only().to_string()
+            );
+        }
+
+        // Stop: the run ends and the queue is stopped where it stands; the same request that
+        // approved the plan goes on with it.
+        let stop = |changes: &mut Changes, id: &str| -> board::Issue {
+            change(changes, "POST", &board::stop_path(id), json!({})).unwrap()
+        };
+        let stopped = stop(&mut changes, "iss07shop");
+        let queue = stopped.queue.clone().unwrap();
+        assert!(!stopped.is_running() && !queue.is_on() && queue.can_continue() && !queue.is_failed());
+        assert_eq!(
+            (queue.at, stopped.next_task(), stopped.task_at_work()),
+            (Some(3), Some(3), None)
+        );
+        assert_eq!(
+            stop(&mut changes, "iss07shop"),
+            stopped,
+            "nothing runs: it is as it was"
+        );
+        let again = post(
+            &mut changes,
+            &board::run_path("iss07shop"),
+            board::run_body("work", true, ""),
+        )
+        .unwrap();
+        assert!(again.is_running() && again.task_at_work() == Some(3));
+        // A queue that failed goes on the same way, at the task that is left.
+        let failed = post(
+            &mut changes,
+            &board::run_path("iss06shop"),
+            board::run_body("work", true, ""),
+        )
+        .unwrap();
+        assert!(failed.is_running() && failed.task_at_work() == Some(3));
+        // An issue without a queue: only its run ends.
+        let plain = stop(&mut changes, "iss12a1b2");
+        assert!(!plain.is_running() && plain.queue.is_none());
+
+        // The conversation of a queue names each task it sent, in their order, and the one that
+        // runs is the task the queue is at.
+        for (id, sent) in [("iss07shop", 4), ("iss06shop", 4)] {
+            let mut fresh = Changes::default();
+            let detail: board::IssueDetail = get_with(&mut fresh, &board::items_path(id, None));
+            let said = detail.items.iter().filter(|item| item.kind == "user");
+            let tasks: Vec<&str> = said.filter_map(|item| item.text.strip_prefix("Task ")).collect();
+            let titles = detail.issue.tasks.iter().take(sent).enumerate();
+            let wanted: Vec<String> = titles.map(|(at, task)| format!("{}: {}", at + 1, task.title)).collect();
+            assert_eq!(tasks, wanted, "{id}");
+            assert_eq!(
+                detail.issue.queue.as_ref().and_then(|queue| queue.at),
+                Some(sent as i64 - 1)
+            );
+        }
     }
 
     #[test]

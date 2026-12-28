@@ -21,7 +21,6 @@
 //! toast and a status refresh. CLI output is read on the background executor; nothing here
 //! blocks the main thread. Spec: `.notes/map_web-ui.md` §6.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
@@ -29,13 +28,12 @@ use gpui::{
     IntoElement, ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::notification::Notification;
 use gpui_component::radio::RadioGroup;
 use gpui_component::switch::Switch;
-use gpui_component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use serde::de::DeserializeOwned;
 
 use crate::api::client::normalize_base;
@@ -47,6 +45,7 @@ use crate::state::{AppState, Connection, Section, SettingsPage};
 use crate::theme::{self, Appearance, Palette};
 use crate::ui::board::{BoardData, StatusesPage};
 use crate::ui::icons;
+use crate::ui::overlay::{self, ButtonHeights as _, Notice};
 use crate::ui::parts;
 use crate::ui::prompts::{api_error_kind, api_error_text, copy_chip, pre_block, rich_text};
 use crate::ui::providers::ProvidersPage;
@@ -371,9 +370,10 @@ fn disconnect_lines(codex: &CodexStatus) -> String {
     }
 }
 
-/// Asks before an action that changes what the user set (AlertDialog with a danger OK button),
-/// and runs `action` on the view on OK. Settings asks so before every destructive action, and
-/// Set up Argus before it replaces an address.
+/// Asks before an action that changes what the user set ([`overlay::Question`] with a red main
+/// button that Return does not press), and runs `action` on the view when it is pressed. `ok`
+/// says what is done to what ("Stop Argus", never "OK"). Settings asks so before every action
+/// that takes something away, and Set up Argus before it replaces an address.
 pub fn ask<V: 'static>(
     view: WeakEntity<V>,
     window: &mut Window,
@@ -383,22 +383,12 @@ pub fn ask<V: 'static>(
     ok: &'static str,
     action: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) {
-    let description: SharedString = description.into();
-    let action = Rc::new(action);
-    window.open_alert_dialog(cx, move |alert, _, _| {
-        let view = view.clone();
-        let action = action.clone();
-        alert
-            .title(title)
-            .description(description.clone())
-            .show_cancel(true)
-            .ok_text(ok)
-            .ok_variant(ButtonVariant::Danger)
-            .on_ok(move |_, window, cx| {
-                view.update(cx, |this, cx| action(this, window, cx)).ok();
-                true
-            })
-    });
+    overlay::Question::new(title)
+        .text(description)
+        .deletes(ok)
+        .ask(window, cx, move |window, cx| {
+            view.update(cx, |this, cx| action(this, window, cx)).ok();
+        });
 }
 
 /// How Codex stands on its Settings page: the dot, the word, and one line after it.
@@ -929,25 +919,23 @@ impl SettingsView {
                 cx.notify();
             });
             let note = match &result {
-                Ok(answer) => {
-                    Notification::success(answer.message.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| {
-                        if answer.running {
-                            "Argus is running.".into()
-                        } else {
-                            "Argus is stopped.".into()
-                        }
-                    }))
-                }
+                Ok(answer) => Notice::ok(answer.message.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| {
+                    if answer.running {
+                        "Argus is running.".into()
+                    } else {
+                        "Argus is stopped.".into()
+                    }
+                })),
                 Err(error) => {
                     info!(
                         "settings: `argus daemon {}` failed: {}",
                         action.word(),
                         cli_error_kind(error)
                     );
-                    Notification::error(error.to_string())
+                    Notice::failed(error.to_string())
                 }
             };
-            cx.update(|window, cx| window.push_notification(note, cx)).ok();
+            cx.update(|window, cx| note.show(window, cx)).ok();
             this.update(cx, |this, cx| {
                 if let Ok(answer) = result {
                     this.daemon.value = Some(answer);
@@ -968,7 +956,7 @@ impl SettingsView {
         args: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        done: impl FnOnce(&mut Self, Result<T, CliError>, &mut Context<Self>) -> Notification + 'static,
+        done: impl FnOnce(&mut Self, Result<T, CliError>, &mut Context<Self>) -> Notice + 'static,
     ) where
         T: DeserializeOwned + Default + Send + 'static,
     {
@@ -996,7 +984,7 @@ impl SettingsView {
                 .ok();
             state.update(cx, |s, cx| s.refresh(cx));
             if let Some(note) = note {
-                cx.update(|window, cx| window.push_notification(note, cx)).ok();
+                cx.update(|window, cx| note.show(window, cx)).ok();
             }
         })
         .detach();
@@ -1023,9 +1011,9 @@ impl SettingsView {
                         .unwrap_or_else(|| "Argus now starts when you log in.".into());
                     this.daemon.value = Some(answer);
                     this.daemon.error = None;
-                    Notification::success(text)
+                    Notice::ok(text)
                 }
-                Err(error) => Notification::error(error.to_string()),
+                Err(error) => Notice::failed(error.to_string()),
             }
         });
     }
@@ -1037,13 +1025,13 @@ impl SettingsView {
             this.load_daemon(cx);
             this.load_logs(cx);
             match result {
-                Ok(answer) => Notification::success(
+                Ok(answer) => Notice::ok(
                     answer
                         .message
                         .filter(|m| !m.is_empty())
                         .unwrap_or_else(|| "Argus no longer starts when you log in.".into()),
                 ),
-                Err(error) => Notification::error(error.to_string()),
+                Err(error) => Notice::failed(error.to_string()),
             }
         });
     }
@@ -1053,15 +1041,15 @@ impl SettingsView {
         self.run_action::<CodexStatus>(Busy::Connect, args, window, cx, |this, result, _| match result {
             Ok(answer) => {
                 let note = match answer.blocked() {
-                    Some(why) => Notification::warning(format!("Argus's line has no effect: {why}")),
+                    Some(why) => Notice::warned(format!("Argus's line has no effect: {why}")),
                     // More than anybody reads in the five seconds that a notice stays.
-                    None => Notification::success(connected_text(&answer)).autohide(answer.next.is_none()),
+                    None => Notice::ok(connected_text(&answer)).stays(answer.next.is_some()),
                 };
                 this.codex.value = Some(answer);
                 this.codex.error = None;
                 note
             }
-            Err(error) => Notification::error(error.to_string()),
+            Err(error) => Notice::failed(error.to_string()),
         });
     }
 
@@ -1077,9 +1065,9 @@ impl SettingsView {
                     let text = wrapped_text(on, answer.wrap.as_ref());
                     this.codex.value = Some(answer);
                     this.codex.error = None;
-                    Notification::success(text)
+                    Notice::ok(text)
                 }
-                Err(error) => Notification::error(error.to_string()),
+                Err(error) => Notice::failed(error.to_string()),
             },
         );
     }
@@ -1091,9 +1079,9 @@ impl SettingsView {
                 let text = disconnected_text(this.codex.value.as_ref(), &answer);
                 this.codex.value = Some(answer);
                 this.codex.error = None;
-                Notification::success(text).autohide(false)
+                Notice::ok(text).stays(true)
             }
-            Err(error) => Notification::error(error.to_string()),
+            Err(error) => Notice::failed(error.to_string()),
         });
     }
 
@@ -1108,14 +1096,14 @@ impl SettingsView {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let note = match &result {
-                Ok(check) if check.available => Notification::info(format!(
+                Ok(check) if check.available => Notice::told(format!(
                     "Argus {} is available.",
                     check.latest.clone().unwrap_or_default()
                 )),
-                Ok(check) => Notification::success(format!("Argus {} is up to date.", check.current)),
+                Ok(check) => Notice::ok(format!("Argus {} is up to date.", check.current)),
                 Err(error) => {
                     info!("settings: update check failed: {}", cli_error_kind(error));
-                    Notification::error(error.to_string())
+                    Notice::failed(error.to_string())
                 }
             };
             if let Ok(check) = &result {
@@ -1133,7 +1121,7 @@ impl SettingsView {
                 cx.notify();
             })
             .ok();
-            cx.update(|window, cx| window.push_notification(note, cx)).ok();
+            cx.update(|window, cx| note.show(window, cx)).ok();
         })
         .detach();
     }
@@ -1160,9 +1148,9 @@ impl SettingsView {
                             cx.notify();
                         });
                     }
-                    Notification::success(text)
+                    Notice::ok(text)
                 }
-                Err(error) => Notification::error(error.to_string()),
+                Err(error) => Notice::failed(error.to_string()),
             }
         });
     }
@@ -1236,10 +1224,10 @@ impl SettingsView {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let note = match &result {
-                Ok(_) => Notification::success("Settings saved."),
+                Ok(_) => Notice::ok("Settings saved."),
                 Err(error) => {
                     info!("settings: saving {} failed: {}", choice.name, api_error_kind(error));
-                    Notification::error(api_error_text(error))
+                    Notice::failed(api_error_text(error))
                 }
             };
             this.update(cx, |this, cx| {
@@ -1256,7 +1244,7 @@ impl SettingsView {
                 cx.notify();
             })
             .ok();
-            cx.update(|window, cx| window.push_notification(note, cx)).ok();
+            cx.update(|window, cx| note.show(window, cx)).ok();
         })
         .detach();
     }
@@ -1277,10 +1265,10 @@ impl SettingsView {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let note = match &result {
-                Ok(_) => Notification::success("Settings saved."),
+                Ok(_) => Notice::ok("Settings saved."),
                 Err(error) => {
                     info!("settings: saving the budget failed: {}", api_error_kind(error));
-                    Notification::error(api_error_text(error))
+                    Notice::failed(api_error_text(error))
                 }
             };
             this.update_in(cx, |this, window, cx| {
@@ -1294,7 +1282,7 @@ impl SettingsView {
                 cx.notify();
             })
             .ok();
-            cx.update(|window, cx| window.push_notification(note, cx)).ok();
+            cx.update(|window, cx| note.show(window, cx)).ok();
         })
         .detach();
     }
@@ -1315,28 +1303,22 @@ impl SettingsView {
                     .update(cx, |s, cx| s.update_prefs(|prefs| prefs.daemon_url = value, cx));
                 self.daemon_url
                     .update(cx, |input, cx| input.set_value(shown, window, cx));
-                window.push_notification(
-                    Notification::success("Saved. Argus.app uses this address from its next start."),
-                    cx,
-                );
+                Notice::ok("Saved. Argus.app uses this address from its next start.").show(window, cx);
             }
-            Err(error) => window.push_notification(Notification::error(error.to_string()), cx),
+            Err(error) => Notice::failed(error.to_string()).show(window, cx),
         }
     }
 
     fn save_cli_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.cli_path.read(cx).value().trim().to_string();
         if !text.is_empty() && !std::path::Path::new(&text).is_absolute() {
-            window.push_notification(
-                Notification::error("Give the full path of the argus tool, starting with /."),
-                cx,
-            );
+            Notice::failed("Give the full path of the argus tool, starting with /.").show(window, cx);
             return;
         }
         let value = (!text.is_empty()).then_some(text);
         self.state
             .update(cx, |s, cx| s.update_prefs(|prefs| prefs.cli_path = value, cx));
-        window.push_notification(Notification::success("Saved."), cx);
+        Notice::ok("Saved.").show(window, cx);
     }
 
     // ------------------------------------------------------------------ rendering
@@ -1428,7 +1410,7 @@ impl SettingsView {
                                 "Stop Argus?",
                                 "While the proxy is stopped, Codex's model requests and the graph tools fail until \
                                  it runs again, unless you disconnect Codex first.",
-                                "Stop",
+                                "Stop Argus",
                                 |this, window, cx| this.run_daemon(DaemonAction::Stop, window, cx),
                             )
                         })),
@@ -1493,7 +1475,7 @@ impl SettingsView {
                             "Stop starting Argus at login?",
                             "This removes the LaunchAgent. Argus goes on running until you log out. After that, \
                              Codex's model requests fail until you start Argus, unless you disconnect Codex first.",
-                            "Remove",
+                            "Remove the LaunchAgent",
                             |this, window, cx| this.uninstall(window, cx),
                         );
                     }
@@ -1540,7 +1522,7 @@ impl SettingsView {
                 Button::new("proxy-log-reload")
                     .icon(icons::dense::refresh())
                     .ghost()
-                    .xsmall()
+                    .dense_icon()
                     .tooltip("Read the log again")
                     .loading(self.logs.loading)
                     .on_click(cx.listener(|this, _, _, cx| this.load_logs(cx))),
@@ -1601,7 +1583,7 @@ impl SettingsView {
                                 cx,
                                 "Disconnect Codex?",
                                 text.clone(),
-                                "Disconnect",
+                                "Disconnect Codex",
                                 |this, window, cx| this.disconnect_codex(window, cx),
                             )
                         })),
@@ -1975,7 +1957,7 @@ impl SettingsView {
                                 cx,
                                 "Update Argus?",
                                 update_text(&to),
-                                "Update",
+                                "Update Argus",
                                 |this, window, cx| this.apply_update(window, cx),
                             )
                         })),

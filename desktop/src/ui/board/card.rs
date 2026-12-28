@@ -1,22 +1,33 @@
-//! A card of the board: a small badge (a dot in the colour of its status, and the service it is
-//! about or its number), the title in two lines at most, a thin bar while a model works on it,
-//! and one line of small grey facts. No dates, nobody's picture, no estimate: there is one user.
+//! A card of the board: a small chip (a dot and words in the colour of its status: the service
+//! it is about or its number), the title in two lines at most, a thin bar while a model works on
+//! it, and one line of small grey facts. A fact that is a count is a small icon and a number
+//! (tasks done of all, linked contexts); a fact that needs a word keeps it. The whole line in
+//! words is its tooltip. No dates, nobody's picture, no estimate: there is one user.
 //!
-//! What a card says is worked out here in plain functions ([`badge`], [`facts`], [`progress`]);
-//! `columns.rs` puts the cards into their columns and gives them their clicks and drops.
+//! What a card says is worked out here in plain functions ([`badge`], [`marks`], [`facts`],
+//! [`progress`]); `columns.rs` puts the cards into their columns and gives them their clicks and
+//! drops.
 
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, Styled as _, div, px, relative,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div, px, relative,
 };
-use gpui_component::{h_flex, v_flex};
+use gpui_component::{Icon, h_flex, v_flex};
 
 use crate::api::board::{After, Issue};
 use crate::api::projects::Project;
-use crate::theme::{self, Palette};
+use crate::theme::{self, Palette, StatusTone};
+use crate::ui::{icons, parts, widgets};
+
+/// Inside a card: its padding, and the gap between its lines.
+const PADDING: f32 = 12.;
+/// The small icon of a fact. 12 px: it keeps the heavier line ([`icons::dense`]).
+const MARK_ICON: f32 = 12.;
+/// Between two facts of the line.
+const MARK_GAP: f32 = 10.;
 
 /// One round of the bar that moves while a run has no tasks to count.
 const MOVING: Duration = Duration::from_millis(1600);
@@ -32,14 +43,74 @@ pub fn badge(issue: &Issue, project: Option<&Project>) -> String {
     }
 }
 
-/// The small grey facts of a card, in order, only those the data has: how far its plan is, the
-/// pull request once the engine was asked about it (`after`), and the name of its project on the
-/// board of all projects.
-pub fn facts(issue: &Issue, after: Option<&After>, project: Option<&str>) -> Vec<String> {
-    let mut facts = Vec::new();
+/// The small icon of a fact of a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkIcon {
+    /// A plan whose tasks wait.
+    Plan,
+    /// Tasks the work goes through.
+    Tasks,
+    /// Contexts the issue links.
+    Contexts,
+    /// A pull request that is open.
+    Pull,
+    /// A pull request that was merged.
+    Merged,
+    /// The project of the issue, on the board of all projects.
+    Project,
+}
+
+impl MarkIcon {
+    fn icon(self) -> Icon {
+        match self {
+            Self::Plan => icons::dense::list_checks(),
+            Self::Tasks => icons::dense::check(),
+            Self::Contexts => icons::dense::note(),
+            Self::Pull => icons::dense::pull_request(),
+            Self::Merged => icons::dense::merge(),
+            Self::Project => icons::dense::folder(),
+        }
+    }
+}
+
+/// One fact of a card as it is drawn: a small icon and a number, or words alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark {
+    /// None for a fact that is said in words alone.
+    pub icon: Option<MarkIcon>,
+    /// What stands on the card: `3/7`, `2`, `open`, or the words of a fact that needs words.
+    pub short: String,
+    /// The fact in words, for the tooltip of the line.
+    pub says: String,
+}
+
+impl Mark {
+    fn words(says: &str) -> Self {
+        Self {
+            icon: None,
+            short: says.to_string(),
+            says: says.to_string(),
+        }
+    }
+
+    fn with(icon: MarkIcon, short: impl Into<String>, says: impl Into<String>) -> Self {
+        Self {
+            icon: Some(icon),
+            short: short.into(),
+            says: says.into(),
+        }
+    }
+}
+
+/// The facts of a card as they are drawn, in order, only those the data has: a failed run, how
+/// far its plan is, the contexts it links, the pull request once the engine was asked about it
+/// (`after`), and the name of its project on the board of all projects. A count is an icon and a
+/// number; what it counts is said in [`Mark::says`].
+pub fn marks(issue: &Issue, after: Option<&After>, project: Option<&str>) -> Vec<Mark> {
+    let mut marks = Vec::new();
     let failed = issue.run.state == "failed";
     if failed {
-        facts.push("run failed".to_string());
+        marks.push(Mark::words("run failed"));
     }
     let (done, all) = issue.tasks_done();
     let has_text = !issue.plan.trim().is_empty();
@@ -47,19 +118,53 @@ pub fn facts(issue: &Issue, after: Option<&After>, project: Option<&str>) -> Vec
         // An issue that is done or canceled without a plan needs none any more, and a run that
         // failed is said before a plan that is missing.
         (0, _) if !has_text && (failed || !issue.is_open()) => {}
-        (0, _) if !has_text => facts.push("no plan yet".into()),
-        (0, _) => facts.push("plan, no tasks".into()),
+        (0, _) if !has_text => marks.push(Mark::words("no plan yet")),
+        (0, _) => marks.push(Mark::words("plan, no tasks")),
         // Planned: the tasks wait. Started: the work goes through them.
-        (_, false) => facts.push(format!("plan {done}/{all}")),
-        (_, true) => facts.push(format!("task {done} of {all}")),
+        (_, false) => marks.push(Mark::with(
+            MarkIcon::Plan,
+            format!("{done}/{all}"),
+            format!("plan {done}/{all}"),
+        )),
+        (_, true) => marks.push(Mark::with(
+            MarkIcon::Tasks,
+            format!("{done}/{all}"),
+            format!("task {done} of {all}"),
+        )),
+    }
+    let contexts = issue.contexts.len();
+    if contexts > 0 {
+        marks.push(Mark::with(
+            MarkIcon::Contexts,
+            widgets::n(contexts as i64),
+            widgets::counted(contexts, "context"),
+        ));
     }
     match after.and_then(|after| after.pull_request.as_ref()) {
-        Some(pull) if pull.is_open() => facts.push("pull request open".into()),
-        Some(pull) if pull.state == "merged" => facts.push("pull request merged".into()),
+        Some(pull) if pull.is_open() => marks.push(Mark::with(MarkIcon::Pull, "open", "pull request open")),
+        Some(pull) if pull.state == "merged" => {
+            marks.push(Mark::with(MarkIcon::Merged, "merged", "pull request merged"));
+        }
         _ => {}
     }
-    facts.extend(project.filter(|name| !name.is_empty()).map(str::to_string));
-    facts
+    marks.extend(
+        project
+            .filter(|name| !name.is_empty())
+            .map(|name| Mark::with(MarkIcon::Project, name, name)),
+    );
+    marks
+}
+
+/// The facts of a card in words, in order: what [`marks`] says without the contexts, which a
+/// card shows as a number only. The tests of the board read a card through it, those with the
+/// answers of a real engine too (`engine_samples.rs`).
+#[cfg(test)]
+pub fn facts(issue: &Issue, after: Option<&After>, project: Option<&str>) -> Vec<String> {
+    marks(issue, after, project)
+        .into_iter()
+        .filter(|mark| mark.icon != Some(MarkIcon::Contexts))
+        .map(|mark| mark.says)
+        .collect()
 }
 
 /// The bar of a card while a model works on the issue.
@@ -86,6 +191,8 @@ pub fn progress(issue: &Issue) -> Option<Progress> {
 pub struct Look {
     /// The colour of the status the card stands in.
     pub dot: Hsla,
+    /// The same colour as a step that is read, for the words of the chip; dim without one.
+    pub label: Option<Hsla>,
     pub badge: SharedString,
     pub title: SharedString,
     /// Its status is done or canceled: the title steps back.
@@ -93,6 +200,9 @@ pub struct Look {
     pub progress: Option<Progress>,
     /// The run failed: the facts begin with a red dot.
     pub failed: bool,
+    /// The line of facts as it is drawn.
+    pub marks: Vec<Mark>,
+    /// The same line in words: its tooltip.
     pub facts: SharedString,
 }
 
@@ -101,27 +211,39 @@ impl Look {
     /// own; `with_project` adds its name to the facts (the board of all projects).
     pub fn of(issue: &Issue, dot: Hsla, project: Option<&Project>, after: Option<&After>, with_project: bool) -> Self {
         let name = project.filter(|_| with_project).map(|project| project.name.as_str());
+        let marks = marks(issue, after, name);
+        let facts: Vec<&str> = marks.iter().map(|mark| mark.says.as_str()).collect();
         Self {
             dot,
+            label: None,
             badge: badge(issue, project).into(),
             title: issue.title.clone().into(),
             quiet: !issue.is_open(),
             progress: progress(issue),
             failed: issue.run.state == "failed",
-            facts: facts(issue, after, name).join(" · ").into(),
+            facts: facts.join(" · ").into(),
+            marks,
         }
+    }
+
+    /// The card of a column in the colour `tone`: the dot and the words of its chip take it.
+    pub fn in_tone(mut self, tone: StatusTone) -> Self {
+        self.dot = tone.dot;
+        self.label = Some(tone.text);
+        self
     }
 }
 
-/// The box of a card: white on the grey of its column, a shadow only under the mouse.
+/// The box of a card: white on the pale ground of its column, with a light line around it and
+/// no shadow at rest; under the mouse the line is stronger and a soft shadow shows.
 pub fn card_box(id: impl Into<ElementId>, p: &Palette) -> Stateful<Div> {
     let strong = p.line_strong;
     v_flex()
         .id(id)
         .flex_none()
         .w_full()
-        .gap(theme::ICON_GAP)
-        .p(px(10.))
+        .gap(theme::SM)
+        .p(px(PADDING))
         .rounded(theme::RADIUS_BOARD_CARD)
         .border_1()
         .border_color(p.hairline)
@@ -131,28 +253,35 @@ pub fn card_box(id: impl Into<ElementId>, p: &Palette) -> Stateful<Div> {
         .hover(move |s| s.border_color(strong).shadow_sm())
 }
 
-/// The badge of a card: a dot and a word or two.
-pub fn badge_box(dot: Hsla, words: impl Into<SharedString>, p: &Palette) -> Div {
-    h_flex()
-        .flex_none()
-        .max_w_full()
-        .h(px(20.))
-        .px(theme::ICON_GAP)
-        .gap(px(5.))
-        .rounded(theme::RADIUS_BADGE)
-        .border_1()
-        .border_color(p.hairline)
-        .text_size(theme::LABEL)
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(p.dim)
-        .font_features(theme::tabular())
-        .child(status_dot(dot))
-        .child(div().min_w_0().truncate().child(words.into()))
+/// The chip of a card: outlined, a dot in the colour of its status and a word or two, in the
+/// text step of that colour when `label` gives it and dim otherwise. The one shape of a chip
+/// ([`parts::chip_box`]).
+pub fn badge_box(dot: Hsla, label: Option<Hsla>, words: impl Into<SharedString>, p: &Palette) -> Div {
+    let tone = StatusTone {
+        dot,
+        text: label.unwrap_or(p.dim),
+        soft: gpui::transparent_black(),
+    };
+    parts::status_chip(tone, words, p)
 }
 
-/// The dot of a status, 6 px.
+/// The dot of a status: the one size of a dot.
 pub fn status_dot(color: Hsla) -> Div {
-    div().flex_none().size(px(6.)).rounded_full().bg(color)
+    parts::dot(color)
+}
+
+/// One fact of the line: its small icon and its number, or its words; `lead` stands before it.
+fn mark_item(mark: Mark, lead: Option<Div>, last: bool) -> Div {
+    let Mark { icon, short, .. } = mark;
+    h_flex()
+        // Only the last fact gives way when the card is narrow: a name is cut, a number is not.
+        .when(!last, |s| s.flex_none())
+        .min_w_0()
+        .max_w_full()
+        .gap(theme::XS)
+        .children(lead)
+        .children(icon.map(|icon| icon.icon().size(px(MARK_ICON)).flex_none()))
+        .child(div().min_w_0().truncate().child(short))
 }
 
 /// The thin bar of a run: as much of it filled as tasks are done, or a part that moves.
@@ -196,15 +325,18 @@ fn moving_left(t: f32) -> f32 {
 pub fn issue_card(id: impl Into<ElementId>, bar: impl Into<ElementId>, look: Look, p: &Palette) -> Stateful<Div> {
     let Look {
         dot,
+        label,
         badge,
         title,
         quiet,
         progress,
         failed,
+        marks,
         facts,
     } = look;
+    let count = marks.len();
     card_box(id, p)
-        .child(h_flex().w_full().min_w_0().child(badge_box(dot, badge, p)))
+        .child(h_flex().w_full().min_w_0().child(badge_box(dot, label, badge, p)))
         .child(
             div()
                 .w_full()
@@ -216,22 +348,28 @@ pub fn issue_card(id: impl Into<ElementId>, bar: impl Into<ElementId>, look: Loo
                 .child(title),
         )
         .children(progress.map(|progress| div().w_full().py(px(2.)).child(progress_bar(bar, progress, p))))
-        .when(!facts.is_empty(), |s| {
+        .when(count > 0, |s| {
             s.child(
                 h_flex()
+                    .id("facts")
                     .w_full()
                     .min_w_0()
-                    .gap(theme::ICON_GAP)
-                    .when(failed, |s| s.child(status_dot(p.bad)))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(theme::LABEL)
-                            .text_color(p.dim)
-                            .font_features(theme::tabular())
-                            .child(facts),
-                    ),
+                    .overflow_hidden()
+                    // A narrow card puts the facts that have no room on a second line: a number
+                    // is never cut, and a name only when it is longer than the card is wide.
+                    .flex_wrap()
+                    .gap_x(px(MARK_GAP))
+                    .gap_y(px(2.))
+                    .text_size(theme::LABEL)
+                    .text_color(p.dim)
+                    .font_features(theme::tabular())
+                    // An icon stands for a word: the whole line in words.
+                    .tooltip(widgets::wide_tip(facts))
+                    .children(marks.into_iter().enumerate().map(|(at, mark)| {
+                        // The red dot belongs to the words it stands before.
+                        let lead = (failed && at == 0).then(|| status_dot(p.bad));
+                        mark_item(mark, lead, at + 1 == count)
+                    })),
             )
         })
 }
@@ -373,6 +511,80 @@ mod tests {
         assert_eq!(facts(&issue, None, Some("shop-mono")), ["run failed", "shop-mono"]);
         issue.plan = "First this.".into();
         assert_eq!(facts(&issue, None, None), ["run failed", "plan, no tasks"]);
+    }
+
+    #[test]
+    fn a_count_is_an_icon_and_a_number_and_the_words_stay_in_the_tooltip() {
+        let mut issue = Issue {
+            status: "todo".into(),
+            tasks: tasks(0, 6),
+            ..Default::default()
+        };
+        let short = |marks: &[Mark]| -> Vec<(Option<MarkIcon>, String)> {
+            marks.iter().map(|mark| (mark.icon, mark.short.clone())).collect()
+        };
+        // Planned: the tasks wait.
+        let planned = marks(&issue, None, None);
+        assert_eq!(short(&planned), [(Some(MarkIcon::Plan), "0/6".to_string())]);
+        assert_eq!(planned[0].says, "plan 0/6");
+        // Started, with two contexts, a pull request and the name of its project.
+        issue.worktree = Some("/work/wt".into());
+        issue.tasks = tasks(3, 7);
+        issue.contexts = vec!["a".into(), "b".into()];
+        let started = marks(&issue, Some(&pull("open")), Some("shop-mono"));
+        assert_eq!(
+            short(&started),
+            [
+                (Some(MarkIcon::Tasks), "3/7".to_string()),
+                (Some(MarkIcon::Contexts), "2".to_string()),
+                (Some(MarkIcon::Pull), "open".to_string()),
+                (Some(MarkIcon::Project), "shop-mono".to_string()),
+            ]
+        );
+        let says: Vec<&str> = started.iter().map(|mark| mark.says.as_str()).collect();
+        assert_eq!(says, ["task 3 of 7", "2 contexts", "pull request open", "shop-mono"]);
+        // The line in words is the tooltip of the card's line; `facts` leaves the contexts out.
+        let look = Look::of(
+            &issue,
+            Palette::light().status_named("navy"),
+            None,
+            Some(&pull("merged")),
+            false,
+        );
+        assert_eq!(look.facts.as_ref(), "task 3 of 7 · 2 contexts · pull request merged");
+        assert_eq!(look.marks.len(), 3);
+        assert_eq!(look.marks[2].icon, Some(MarkIcon::Merged));
+        assert_eq!(
+            facts(&issue, Some(&pull("merged")), None),
+            ["task 3 of 7", "pull request merged"]
+        );
+        issue.contexts.truncate(1);
+        assert_eq!(marks(&issue, None, None)[1].says, "1 context");
+        // What needs a word keeps it, and has no icon.
+        issue.run.state = "failed".into();
+        issue.tasks.clear();
+        issue.contexts.clear();
+        issue.plan = "First this.".into();
+        let failed = marks(&issue, None, None);
+        assert_eq!(
+            short(&failed),
+            [(None, "run failed".to_string()), (None, "plan, no tasks".to_string())]
+        );
+        assert!(failed.iter().all(|mark| mark.short == mark.says));
+    }
+
+    #[test]
+    fn the_chip_of_a_card_takes_the_colour_of_its_column() {
+        let p = Palette::light();
+        let issue = Issue::default();
+        let plain = Look::of(&issue, p.status_named("red"), None, None, false);
+        assert_eq!((plain.dot, plain.label), (p.status_named("red"), None));
+        let tone = p.status_tone_named("red");
+        let toned = Look::of(&issue, p.dim, None, None, false).in_tone(tone);
+        assert_eq!((toned.dot, toned.label), (tone.dot, Some(tone.text)));
+        // The words are not the dot's colour where that one is too light to read.
+        let amber = p.status_tone_named("amber");
+        assert_ne!(amber.dot, amber.text);
     }
 
     #[test]

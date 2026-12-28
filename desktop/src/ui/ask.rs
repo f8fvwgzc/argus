@@ -20,6 +20,7 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{IconName, Sizable as _, h_flex, v_flex};
 
 use super::chat::busy_dots;
+use super::overlay::ButtonHeights as _;
 use super::projects::style;
 use super::prompts::rich_text;
 use super::widgets::{self, wide_tip};
@@ -276,7 +277,8 @@ impl AskView {
             .label(cut(&name, NAME))
             .dropdown_caret(true)
             .ghost()
-            .xsmall()
+            // The text of the tabs beside it, and the least height for a click.
+            .dense()
             .rounded(theme::RADIUS_BUTTON)
             .tooltip(format!("The folder that is asked about: {}", style::tilde(&current)))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {

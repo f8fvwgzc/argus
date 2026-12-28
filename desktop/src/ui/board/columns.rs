@@ -1,8 +1,10 @@
 //! The board: a head (its name once, how many issues are open, "Statuses" and "New issue"), a row
 //! of filters, and the columns. The contexts come first, then the statuses of the project's
-//! board, or the six kinds for all projects together. A column is as high as its cards; a card
-//! is dragged to another column or to another place in its own, and "New issue" at a column's
-//! foot adds one right there.
+//! board, or the six kinds for all projects together. A column is a flat pale box with a light
+//! line around it: a head with a line of its own (a dot, its name, its count in a box that has
+//! the soft tint of its colour), its cards, and "New issue" at its foot as a link, which adds one
+//! right there. A column is as high as its cards; a card is dragged to another column or to
+//! another place in its own.
 //!
 //! - `card.rs`: what a card says and how it looks.
 //! - `filter.rs`: what the row of filters hides.
@@ -13,7 +15,7 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    AnyElement, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, div, px,
 };
@@ -31,16 +33,20 @@ use super::data::cards;
 use super::filter::{self, Fact, Filter};
 use crate::api::board::{BoardContext, Column, Issue};
 use crate::state::{AppState, SettingsPage};
-use crate::theme::{self, Palette};
+use crate::theme::{self, Palette, StatusColor, StatusTone};
 use crate::ui::{icons, parts, rules, widgets};
 
 /// Narrowest column: five of them show in the window as it first opens, and three and a half in
 /// the smallest one. A wider window shares its room between them; a narrower one scrolls sideways.
-const COLUMN_MIN: f32 = 192.;
+const COLUMN_MIN: f32 = 188.;
 /// Widest column: a board of two statuses does not stretch over a wide window.
 const COLUMN_MAX: f32 = 320.;
 /// Between two columns.
-const GAP: f32 = 8.;
+const GAP: f32 = 12.;
+/// Inside a column, around its cards.
+const PADDING: f32 = 12.;
+/// Between two cards of a column.
+const CARD_GAP: f32 = 10.;
 /// Cards drawn in a column before "Show more".
 const CARDS: usize = 60;
 /// The row with the board's name, and the row of filters under it.
@@ -48,11 +54,11 @@ const HEAD: f32 = 56.;
 const FILTERS: f32 = 40.;
 /// The width of the field that filters by words.
 const SEARCH: f32 = 180.;
-/// The head and the foot of a column.
-const COLUMN_HEAD: f32 = 40.;
-const COLUMN_FOOT: f32 = 36.;
-/// A control of the row of filters.
-const CONTROL: f32 = 24.;
+/// The head of a column, which ends on a line, and its foot.
+const COLUMN_HEAD: f32 = 44.;
+const COLUMN_FOOT: f32 = 40.;
+/// The box with the count of a column.
+const COUNT: f32 = 20.;
 
 /// Width of a column when the page has `room` px for `columns` of them (the contexts count as
 /// one): they share the room, each between [`COLUMN_MIN`] and [`COLUMN_MAX`].
@@ -135,7 +141,7 @@ impl Render for DraggedIssue {
         let p = theme::palette(cx);
         div()
             .w(self.width)
-            .p(px(10.))
+            .p(theme::MD)
             .rounded(theme::RADIUS_BOARD_CARD)
             .bg(p.surface)
             .border_1()
@@ -310,11 +316,9 @@ impl ColumnsView {
         }
         let statuses = project.is_some().then(|| {
             let state = self.state.clone();
-            Button::new("board-statuses")
+            parts::head_button("board-statuses")
                 .label("Statuses")
-                .icon(icons::sliders().size(px(13.)))
-                .small()
-                .rounded(theme::RADIUS_BUTTON)
+                .icon(parts::head_icon(icons::sliders()))
                 .tooltip("Set the statuses of this board")
                 .on_click(move |_, _, cx| {
                     // Settings is a place of this window; the page there shows the chosen project.
@@ -323,12 +327,10 @@ impl ColumnsView {
                     });
                 })
         });
-        let add = Button::new("board-add")
+        let add = parts::head_button("board-add")
             .label("New issue")
-            .icon(icons::plus().size(px(13.)))
-            .primary()
-            .small()
-            .rounded(theme::RADIUS_BUTTON);
+            .icon(parts::head_icon(icons::plus()))
+            .primary();
         let add = match project {
             Some(_) => add
                 .on_click(cx.listener(|this, _, window, cx| this.add(Adding::First, window, cx)))
@@ -573,6 +575,7 @@ impl ColumnsView {
             icons::dense::note().size(px(12.)).text_color(p.dim).into_any_element(),
             "Contexts",
             count,
+            p.status_tone(StatusColor::Grey),
             p,
         );
         let room = cards_room(shown.window, foot.is_some());
@@ -584,7 +587,7 @@ impl ColumnsView {
             .child(
                 column_box(p)
                     .child(head)
-                    .children(card_list(cards, room))
+                    .children(card_list(cards, room, foot.is_some()))
                     .children(foot),
             )
             .into_any_element()
@@ -603,11 +606,11 @@ impl ColumnsView {
         let count = issues.len();
         let most = self.more.get(&column.id).copied().unwrap_or(CARDS);
         let target = target(column, shown.own);
-        let dot = p.status_named(&column.color);
+        let tone = p.status_tone_named(&column.color);
         let mut list: Vec<AnyElement> = issues
             .iter()
             .take(most)
-            .map(|issue| self.card(issue, dot, &target, shown, p, cx))
+            .map(|issue| self.card(issue, tone, &target, shown, p, cx))
             .collect();
         if count > most {
             let id = column.id.clone();
@@ -631,10 +634,11 @@ impl ColumnsView {
             if adding {
                 div()
                     .flex_none()
-                    .mx(theme::SM)
+                    .mx(px(PADDING))
                     .mb(theme::SM)
+                    .when(list.is_empty(), |s| s.mt(px(PADDING)))
                     .p(theme::XS)
-                    .rounded(theme::RADIUS_ROW)
+                    .rounded(theme::RADIUS_BOARD_CARD)
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.accent)
@@ -652,7 +656,13 @@ impl ColumnsView {
                     .into_any_element()
             }
         });
-        let head = column_head(card::status_dot(dot).into_any_element(), column.name.clone(), count, p);
+        let head = column_head(
+            card::status_dot(tone.dot).into_any_element(),
+            column.name.clone(),
+            count,
+            tone,
+            p,
+        );
         let room = cards_room(shown.window, foot.is_some());
         let (group, over, soft) = (
             SharedString::from(format!("board-column-{at}")),
@@ -666,7 +676,7 @@ impl ColumnsView {
             .flex_none()
             .w(shown.width)
             .h_full()
-            .rounded(theme::RADIUS_CARD)
+            .rounded(theme::RADIUS_COLUMN)
             .drag_over::<DraggedIssue>(move |s, _, _, _| s.bg(soft))
             .on_drop(cx.listener(move |this, dragged: &DraggedIssue, _, cx| {
                 this.dropped(dragged, &target, None, cx);
@@ -675,7 +685,7 @@ impl ColumnsView {
                 column_box(p)
                     .group_drag_over::<DraggedIssue>(group, move |s| s.border_color(over))
                     .child(head)
-                    .children(card_list(list, room))
+                    .children(card_list(list, room, foot.is_some()))
                     .children(foot),
             )
             .into_any_element()
@@ -684,7 +694,7 @@ impl ColumnsView {
     fn card(
         &self,
         issue: &Issue,
-        dot: Hsla,
+        tone: StatusTone,
         target: &Target,
         shown: &Shown,
         p: &Palette,
@@ -694,12 +704,13 @@ impl ColumnsView {
         let dragged = DraggedIssue {
             id: id.clone(),
             title: issue.title.clone().into(),
-            width: shown.width - px(18.),
+            // As wide as the card it was: the column without its line and its padding.
+            width: shown.width - px(2. * PADDING + 2.),
         };
         let look = {
             let project = self.state.read(cx).project(&issue.project_id);
             let after = self.data.read(cx).after(&issue.id).map(|after| after.as_ref());
-            Look::of(issue, dot, project, after, shown.project.is_none())
+            Look::of(issue, tone.dot, project, after, shown.project.is_none()).in_tone(tone)
         };
         let accent = p.accent;
         let (state, open_id, target) = (self.state.clone(), id.clone(), target.clone());
@@ -737,8 +748,8 @@ impl ColumnsView {
                 column_box(p)
                     .w(px(COLUMN_MIN))
                     .flex_none()
-                    .gap(theme::SM)
-                    .p(theme::SM)
+                    .gap(px(CARD_GAP))
+                    .p(px(PADDING))
                     .child(Skeleton::new().w(px(90.)).h(px(12.)).my(theme::SM))
                     .children(
                         (0..(3 - i % 3)).map(|_| Skeleton::new().w_full().h(px(72.)).rounded(theme::RADIUS_BOARD_CARD)),
@@ -748,87 +759,95 @@ impl ColumnsView {
     }
 }
 
-/// The visible box of a column: as high as what is in it, and no higher than the page.
+/// The visible box of a column: flat and pale, with a light line around it; as high as what is
+/// in it, and no higher than the page.
 fn column_box(p: &Palette) -> Div {
     v_flex()
         .w_full()
         .max_h_full()
-        .rounded(theme::RADIUS_CARD)
+        .rounded(theme::RADIUS_COLUMN)
         .border_1()
         .border_color(p.hairline)
-        .bg(theme::gradient(180., p.board_grad))
+        .bg(p.column)
 }
 
-/// The head of a column: a mark, its name, and how many cards it has in a small quiet box.
-fn column_head(mark: AnyElement, name: impl Into<SharedString>, count: usize, p: &Palette) -> Div {
+/// The head of a column, which ends on a line of its own: a mark, its name, and how many cards
+/// it has in a small box with the soft tint of the column's colour.
+fn column_head(mark: AnyElement, name: impl Into<SharedString>, count: usize, tone: StatusTone, p: &Palette) -> Div {
     h_flex()
         .flex_none()
         .w_full()
         .h(px(COLUMN_HEAD))
-        .px(theme::MD)
+        .px(px(PADDING))
         .gap(theme::SM)
+        .border_b_1()
+        .border_color(p.hairline)
         .child(mark)
         .child(
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(theme::CAPTION)
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(theme::BODY)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(p.ink)
                 .child(name.into()),
         )
         .child(
             h_flex()
                 .flex_none()
-                .min_w(px(18.))
-                .h(px(18.))
+                .min_w(px(COUNT))
+                .h(px(COUNT))
                 .px(px(5.))
                 .justify_center()
                 .rounded(theme::RADIUS_BADGE)
-                .bg(p.fill_hover)
+                .bg(tone.soft)
                 .text_size(theme::LABEL)
-                .text_color(p.dim)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tone.text)
                 .font_features(theme::tabular())
                 .child(widgets::n(count as i64)),
         )
 }
 
 /// The cards of a column, which scroll once they are higher than `room`. Nothing for none.
-fn card_list(cards: Vec<AnyElement>, room: Pixels) -> Option<AnyElement> {
+/// `foot`: a foot follows, which brings its own room under the last card.
+fn card_list(cards: Vec<AnyElement>, room: Pixels, foot: bool) -> Option<AnyElement> {
     (!cards.is_empty()).then(|| {
         v_flex()
             .w_full()
             .max_h(room)
-            .gap(theme::SM)
-            .px(theme::SM)
-            .pb(theme::SM)
+            .gap(px(CARD_GAP))
+            .px(px(PADDING))
+            .pt(px(PADDING))
+            .pb(if foot { theme::SM } else { px(PADDING) })
             .children(cards)
             .overflow_y_scrollbar()
             .into_any_element()
     })
 }
 
-/// The foot of a column: a quiet "+" and what it adds.
+/// The foot of a column: a link in the accent, "+" and what it adds. It starts where the cards
+/// over it do.
 fn foot(id: impl Into<gpui::ElementId>, words: &'static str, p: &Palette) -> Stateful<Div> {
-    let (hover, ink) = (p.fill_hover, p.ink);
+    let (soft, hover) = (p.accent_soft, p.accent_hover);
     h_flex()
         .id(id)
         .flex_none()
-        .h(px(COLUMN_FOOT - 4.))
+        .h(px(COLUMN_FOOT - 8.))
         .mx(theme::XS)
-        .mb(theme::XS)
+        .my(theme::XS)
         .px(theme::SM)
         .gap(theme::ICON_GAP)
         .rounded(theme::RADIUS_ROW)
         .text_size(theme::CAPTION)
-        .text_color(p.dim)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.accent)
         .cursor_pointer()
-        .hover(move |s| s.bg(hover).text_color(ink))
+        .hover(move |s| s.bg(soft).text_color(hover))
         .child(icons::dense::plus().size(px(12.)))
         .child(words)
 }
 
-/// A filter that is on or off.
 /// The first line of the menu of "New issue" on the board of all projects. With no project
 /// there is nothing to pick: it says where one is made.
 fn menu_head(projects: usize) -> &'static str {
@@ -838,23 +857,22 @@ fn menu_head(projects: usize) -> &'static str {
     }
 }
 
+/// A filter that is on or off: a chip, in the one shape chips have. On, it is filled with the
+/// soft accent and ticked.
 fn chip(id: impl Into<gpui::ElementId>, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
     let hover = p.fill;
-    h_flex()
+    parts::chip_box()
         .id(id)
         .flex_none()
-        .h(px(CONTROL))
         .px(theme::SM)
         .gap(theme::XS)
-        .rounded(theme::RADIUS_BUTTON)
         .border_1()
-        .text_size(theme::CAPTION)
         .cursor_pointer()
         .when(on, |s| {
-            s.bg(p.fill_active)
-                .border_color(p.line_strong)
-                .text_color(p.ink)
-                .child(icons::dense::check().size(px(12.)))
+            s.bg(p.accent_soft)
+                .border_color(p.accent)
+                .text_color(p.accent)
+                .child(icons::dense::check().size(px(11.)))
         })
         .when(!on, |s| {
             s.border_color(p.hairline).text_color(p.dim).hover(move |s| s.bg(hover))

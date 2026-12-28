@@ -1,0 +1,194 @@
+{
+ "issue": {
+  "id": "1797dd8bea3b4015",
+  "project_id": "dd9a09ab91047977",
+  "number": 1,
+  "title": "Search answers in half the time",
+  "body": "The search page waits too long for the first answer.",
+  "status": "todo",
+  "position": 1.0,
+  "contexts": [],
+  "branch": "",
+  "worktree": null,
+  "session_id": "lab-thread-1",
+  "plan": "# Goal\nThe search page shows its first answer in half the time.\n\n## Files to change\n- services/api/src/search.js\n- config/limits.toml\n- services/web/src/page.js\n\n## Steps\n1. Measure the search call.\n2. Keep the last answers.\n3. Show the time on the page.\n\n## Tests\nThe tests of the API service.\n\n## Risks\nAn answer that is kept too long is an old one.\n\n## Open questions\nNone.\n\n## Tasks\n1. Measure the search call\n   Files: services/api/src/search.js\n   Write down the time of each call in `search`.\n   Check: the log has one line for each call.\n2. Keep the last answers\n   Files: services/api/src/search.js, config/limits.toml\n   Keep the last twenty answers for one minute.\n   Check: a second call with the same words is answered from them.\n3. Show the time on the page\n   Files: services/web/src/page.js\n   Put the time of the last search under the list.\n   Check: the page shows it after a search.\n4. Say so in the guide\n   One paragraph in the guide of the repository.\n   Check: the guide names the limit.",
+  "created_at": 1798480404,
+  "updated_at": 1798480406,
+  "run": {
+   "state": "idle",
+   "mode": "plan",
+   "use": {
+    "provider": "codex",
+    "model": "",
+    "effort": ""
+   },
+   "started_at": 1798480404,
+   "error": null,
+   "last": "Goal"
+  },
+  "use": null,
+  "routes": {
+   "discuss": {
+    "use": {
+     "provider": "codex",
+     "model": "",
+     "effort": ""
+    },
+    "provider": "Codex",
+    "label": "Codex's own setting",
+    "why": "The default",
+    "error": null
+   },
+   "plan": {
+    "use": {
+     "provider": "codex",
+     "model": "",
+     "effort": ""
+    },
+    "provider": "Codex",
+    "label": "Codex's own setting",
+    "why": "The default",
+    "error": null
+   },
+   "work": {
+    "use": {
+     "provider": "codex",
+     "model": "",
+     "effort": ""
+    },
+    "provider": "Codex",
+    "label": "Codex's own setting",
+    "why": "The default",
+    "error": null
+   }
+  },
+  "column": "",
+  "service": "services/api",
+  "tasks": [
+   {
+    "title": "Measure the search call",
+    "files": [
+     "services/api/src/search.js"
+    ],
+    "done": false,
+    "detail": "Write down the time of each call in `search`.\nCheck: the log has one line for each call."
+   },
+   {
+    "title": "Keep the last answers",
+    "files": [
+     "services/api/src/search.js",
+     "config/limits.toml"
+    ],
+    "done": false,
+    "detail": "Keep the last twenty answers for one minute.\nCheck: a second call with the same words is answered from them."
+   },
+   {
+    "title": "Show the time on the page",
+    "files": [
+     "services/web/src/page.js"
+    ],
+    "done": false,
+    "detail": "Put the time of the last search under the list.\nCheck: the page shows it after a search."
+   },
+   {
+    "title": "Say so in the guide",
+    "files": [],
+    "done": false,
+    "detail": "One paragraph in the guide of the repository.\nCheck: the guide names the limit.",
+    "skip": true
+   }
+  ]
+ },
+ "items": [
+  {
+   "seq": 1,
+   "at": 1798480405277,
+   "kind": "user",
+   "text": "Make a plan",
+   "tool": null,
+   "args": null,
+   "output": null,
+   "ms": 0,
+   "tokens": null,
+   "ok": true,
+   "running": false
+  },
+  {
+   "seq": 2,
+   "at": 1798480405277,
+   "kind": "run",
+   "text": "plan",
+   "use": {
+    "provider": "codex",
+    "model": "",
+    "effort": ""
+   },
+   "label": "Codex's own setting",
+   "provider": "Codex",
+   "why": "The default",
+   "tool": null,
+   "args": null,
+   "output": null,
+   "ms": 1253,
+   "tokens": {
+    "input": 0,
+    "cached": 0,
+    "output": 0,
+    "reasoning": 0
+   },
+   "ok": true,
+   "running": false
+  },
+  {
+   "seq": 3,
+   "at": 1798480405312,
+   "kind": "tool",
+   "text": "",
+   "tool": "shell",
+   "args": "rg search",
+   "output": null,
+   "ms": 0,
+   "tokens": null,
+   "ok": false,
+   "running": false
+  },
+  {
+   "seq": 4,
+   "at": 1798480406513,
+   "kind": "assistant",
+   "text": "Let me look at the search call.",
+   "tool": null,
+   "args": null,
+   "output": null,
+   "ms": 0,
+   "tokens": null,
+   "ok": true,
+   "running": false
+  },
+  {
+   "seq": 5,
+   "at": 1798480406518,
+   "kind": "assistant",
+   "text": "# Goal\nThe search page shows its first answer in half the time.\n\n## Files to change\n- services/api/src/search.js\n- config/limits.toml\n- services/web/src/page.js\n\n## Steps\n1. Measure the search call.\n2. Keep the last answers.\n3. Show the time on the page.\n\n## Tests\nThe tests of the API service.\n\n## Risks\nAn answer that is kept too long is an old one.\n\n## Open questions\nNone.\n\n## Tasks\n1. Measure the search call\n   Files: services/api/src/search.js\n   Write down the time of each call in `search`.\n   Check: the log has one line for each call.\n2. Keep the last answers\n   Files: services/api/src/search.js, config/limits.toml\n   Keep the last twenty answers for one minute.\n   Check: a second call with the same words is answered from them.\n3. Show the time on the page\n   Files: services/web/src/page.js\n   Put the time of the last search under the list.\n   Check: the page shows it after a search.\n4. Say so in the guide\n   One paragraph in the guide of the repository.\n   Check: the guide names the limit.\n",
+   "tool": null,
+   "args": null,
+   "output": null,
+   "ms": 0,
+   "tokens": null,
+   "ok": true,
+   "running": false
+  }
+ ],
+ "refine": {
+  "task": 1,
+  "state": "done",
+  "title": "Keep the last answers for five minutes",
+  "files": [
+   "services/api/src/search.js",
+   "config/limits.toml"
+  ],
+  "detail": "Keep the last twenty answers for five minutes.\nRead the time from `config/limits.toml`.\nCheck: a second call with the same words is answered from them.",
+  "error": null,
+  "by": "codex"
+ }
+}

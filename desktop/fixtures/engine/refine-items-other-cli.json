@@ -1,0 +1,111 @@
+{
+ "issue": {
+  "id": "85f06e76f258a586",
+  "project_id": "dd9a09ab91047977",
+  "number": 2,
+  "title": "Worker retries a failed job",
+  "body": "",
+  "status": "backlog",
+  "position": 1.0,
+  "contexts": [],
+  "branch": "",
+  "worktree": null,
+  "session_id": null,
+  "plan": "",
+  "created_at": 1798480406,
+  "updated_at": 1798480413,
+  "run": {
+   "state": "idle",
+   "mode": null,
+   "use": null,
+   "started_at": 0,
+   "error": null,
+   "last": ""
+  },
+  "use": {
+   "provider": "claude",
+   "model": "sonnet",
+   "effort": "high"
+  },
+  "routes": {
+   "discuss": {
+    "use": {
+     "provider": "claude",
+     "model": "sonnet",
+     "effort": "high"
+    },
+    "provider": "Claude",
+    "label": "Sonnet · high",
+    "why": "Chosen for this issue",
+    "error": null
+   },
+   "plan": {
+    "use": {
+     "provider": "claude",
+     "model": "sonnet",
+     "effort": "high"
+    },
+    "provider": "Claude",
+    "label": "Sonnet · high",
+    "why": "Chosen for this issue",
+    "error": null
+   },
+   "work": {
+    "use": {
+     "provider": "claude",
+     "model": "sonnet",
+     "effort": "high"
+    },
+    "provider": "Claude",
+    "label": "Sonnet · high",
+    "why": "Chosen for this issue",
+    "error": null
+   }
+  },
+  "column": "",
+  "service": "services/worker",
+  "tasks": [
+   {
+    "title": "Try a failed job again",
+    "files": [
+     "services/worker/main.go"
+    ],
+    "done": false
+   },
+   {
+    "title": "Count the tries",
+    "files": [
+     "services/worker/main.go"
+    ],
+    "done": false,
+    "detail": "Keep the number of tries with the job.\nCheck: a job is tried three times at most."
+   },
+   {
+    "title": "Say so in the guide",
+    "files": [],
+    "done": false,
+    "detail": "One line under Worker.",
+    "skip": true
+   },
+   {
+    "title": "Name the limit",
+    "files": [
+     "config/limits.toml"
+    ],
+    "done": true
+   }
+  ]
+ },
+ "items": [],
+ "refine": {
+  "task": 0,
+  "state": "done",
+  "title": "Try a failed job three times",
+  "files": [
+   "services/worker/main.go"
+  ],
+  "detail": "Wait one second before each new try.\nCheck: a job that fails twice ends well.",
+  "error": null,
+  "by": "claude"
+ }
+}

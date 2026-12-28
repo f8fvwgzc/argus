@@ -9,29 +9,33 @@
 //!  ▥ Board              9     its open issues
 //!  ▭ Conversations  2 live    its sessions that run or wait
 //!  ⑂ Reviews            1
-//!  ⌄ Services                 only for a project that has services (a monorepo): a click narrows
-//!     ▦ All services          its board and its sessions to one, a second click shows all again
-//!     ◇ api             3     its open issues
 //!  ⌄ Projects                 every project; a click chooses it and stays on the page
 //!     ▦ All projects
 //!     ▢ shop-mono   ●  24
-//!     ▢ frontend-app    7
-//!  + New project              a sheet: a folder becomes a project (`projects/manage.rs`)
+//!     ▢ repo    client-a  7   two projects of one name: the folder above each, dim ([`told_apart`])
+//!     ▢ repo    client-b  3
+//!  + New project              a dialog: a folder becomes a project (`projects/manage.rs`)
+//!  ⌄ Services                 only for a project that has services (a monorepo): a click narrows
+//!     ▦ All services          its board and its sessions to one, a second click shows all again
+//!     ◇ api             3     its open issues
+//!     ⌄ Show all 20           at most eight are listed until this is clicked ([`listed_services`])
 //!
 //!  ● Argus is not running     only while there is something to say
 //! ```
 //!
 //! | icon       | rows                                                    | groups                       |
 //! |------------|---------------------------------------------------------|------------------------------|
-//! | Projects   | Board, Conversations, Reviews                           | Services, Projects, Deleted folders |
-//! | Repository | Worktrees, Branches, Changes, Tables, Flame graph       | the same, without "All"      |
+//! | Projects   | Board, Conversations, Reviews                           | Projects, Services, Deleted folders |
+//! | Repository | Worktrees, Branches, Changes, Tables, Flame graph       | Projects (without "All"), Deleted folders |
 //! | Dashboard  | Dashboard                                               | Activity, Savings, Graph     |
 //! | Settings   | none                                                    | the three groups of its pages |
 //!
 //! The project is ONE for Projects and Repository ([`Place::project`]): choosing it under one icon
-//! chooses it under the other.
+//! chooses it under the other. The projects come before the services: a project with many
+//! services does not push the list of projects out of sight. Whether a group is folded is kept
+//! in the preferences ([`Prefs::sidebar_folded`](crate::state::Prefs::sidebar_folded)).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -41,7 +45,7 @@ use gpui::{
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::spinner::Spinner;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Icon, Sizable as _, Size, h_flex, v_flex};
+use gpui_component::{Icon, IconName, Sizable as _, Size, h_flex, v_flex};
 
 use super::board::BoardData;
 use super::parts::{self, SidebarRow};
@@ -58,6 +62,8 @@ use crate::theme::{self, Palette};
 const PROJECTS: &str = "Projects";
 const SERVICES: &str = "Services";
 const GONE: &str = "Deleted folders";
+/// The services that are listed until "Show all" is clicked.
+const SERVICES_SHOWN: usize = 8;
 
 /// The sidebar.
 pub struct Sidebar {
@@ -66,8 +72,8 @@ pub struct Sidebar {
     board: Entity<BoardData>,
     /// For the number behind Reviews.
     reviews: Entity<ReviewData>,
-    /// Groups that are folded.
-    folded: HashSet<&'static str>,
+    /// The project whose services are all listed: "Show all" was clicked for it.
+    all_services: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -87,7 +93,7 @@ impl Sidebar {
             state,
             board,
             reviews,
-            folded: HashSet::from([GONE]),
+            all_services: None,
             _subscriptions: subscriptions,
         }
     }
@@ -111,14 +117,20 @@ impl Sidebar {
         if rows.is_empty() {
             return None;
         }
-        let open = !self.folded.contains(name);
+        let open = !folded(&self.state.read(cx).prefs.sidebar_folded, name);
+        let state = self.state.clone();
+        // Remembered: the preferences keep it for the next start.
         let head = parts::group_header(SharedString::from(format!("group-{name}")), name, open, p).on_click(
-            cx.listener(move |this, _, _, cx| {
-                if !this.folded.remove(name) {
-                    this.folded.insert(name);
-                }
-                cx.notify();
-            }),
+            move |_, _, cx| {
+                state.update(cx, |s, cx| {
+                    s.update_prefs(
+                        |prefs| {
+                            prefs.sidebar_folded.insert(name.to_string(), open);
+                        },
+                        cx,
+                    )
+                })
+            },
         );
         Some(
             v_flex()
@@ -132,10 +144,12 @@ impl Sidebar {
 
     /// The Projects group and the one of the deleted folders: one row per project, and before
     /// them "All projects" where the page can show all. A click chooses the project and stays on
-    /// the page. `count` is the number behind a name.
+    /// the page. `count` is the number behind a name; `services` is the group of the chosen
+    /// project's services, which stands between the two.
     fn project_groups(
         &self,
         with_all: bool,
+        services: Option<AnyElement>,
         count: impl Fn(&Project) -> i64,
         p: &Palette,
         cx: &Context<Self>,
@@ -143,15 +157,43 @@ impl Sidebar {
         let state = self.state.read(cx);
         let chosen = state.chosen_project();
         let (mut there, mut gone) = (Vec::new(), Vec::new());
-        for project in state.projects_sorted() {
+        let projects = state.projects_sorted();
+        let above = told_apart(&projects);
+        for project in projects {
             let id: SharedString = project.id.clone().into();
-            let mark = (project.running > 0 || project.waiting > 0).then(|| {
+            let dot = (project.running > 0 || project.waiting > 0).then(|| {
                 style::dot(
                     SharedString::from(format!("sidebar-dot-{id}")),
                     state.project_dot(project).into(),
                     style::DOT,
                     p,
                 )
+            });
+            // Another project has the same name: the folder above this one says which it is.
+            // The whole path is in the tooltip of the row. Words that are too long are cut
+            // where the projects of that name read the same, so that what differs stays.
+            let above = above.get(&project.id).map(|(above, cut)| {
+                div()
+                    .flex_none()
+                    .max_w(px(ABOVE_MOST))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .map(|words| match cut {
+                        Cut::Front => words.text_ellipsis_start(),
+                        Cut::End => words.text_ellipsis(),
+                    })
+                    .text_size(theme::CAPTION)
+                    .text_color(p.dim)
+                    .child(SharedString::from(above.clone()))
+                    .into_any_element()
+            });
+            let mark = (above.is_some() || dot.is_some()).then(|| {
+                h_flex()
+                    .flex_none()
+                    .gap(theme::ICON_GAP)
+                    .children(above)
+                    .children(dot)
+                    .into_any_element()
             });
             let tip = project_tip(project);
             let row = SidebarRow::new(icons::folder(), project.name.clone(), chosen == Some(&id))
@@ -189,6 +231,8 @@ impl Sidebar {
         let mut groups = Vec::new();
         groups.extend(self.group(PROJECTS, there, p, cx));
         groups.push(new);
+        // The services of the chosen project stand under the projects, never over them.
+        groups.extend(services);
         groups.extend(self.group(GONE, gone, p, cx));
         groups
     }
@@ -208,7 +252,11 @@ impl Sidebar {
             .on_click(move |_, _, cx| app.update(cx, |s, cx| s.set_service(None, cx)))
             .into_any_element();
         let mut rows = vec![all];
-        for (service, open) in project.services.iter().zip(open) {
+        let count = project.services.len();
+        let every = self.all_services.as_deref() == Some(project.id.as_str());
+        let at = project.services.iter().position(|s| chosen == Some(s.path.as_str()));
+        for ix in listed_services(count, at, every) {
+            let (service, open) = (&project.services[ix], open[ix]);
             let (app, path, tip) = (self.state.clone(), service.path.clone(), service.path.clone());
             let to = service::toggled(chosen, &path);
             let row = SidebarRow::new(icons::cube(), service.name.clone(), chosen == Some(path.as_str()))
@@ -219,6 +267,24 @@ impl Sidebar {
                 .on_click(move |_, _, cx| app.update(cx, |s, cx| s.set_service(to.clone(), cx)))
                 .into_any_element();
             rows.push(row);
+        }
+        // A long list is cut: the projects under it stay in reach.
+        if let Some(words) = more_words(count, every) {
+            let icon = if every {
+                Icon::new(IconName::ChevronUp)
+            } else {
+                icons::chevron_down()
+            };
+            let id = project.id.clone();
+            let more = SidebarRow::new(icon, words, false)
+                .sub()
+                .build("sidebar-service-more", p)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.all_services = (!every).then(|| id.clone());
+                    cx.notify();
+                }))
+                .into_any_element();
+            rows.push(more);
         }
         self.group(SERVICES, rows, p, cx)
     }
@@ -296,8 +362,8 @@ impl Sidebar {
                         p,
                     )
                 });
-                let mut groups: Vec<AnyElement> = self.services(p, cx).into_iter().collect();
-                groups.extend(self.project_groups(true, |project| project.sessions, p, cx));
+                let services = self.services(p, cx);
+                let groups = self.project_groups(true, services, |project| project.sessions, p, cx);
                 (rows.into(), groups)
             }
             Rail::Repository => {
@@ -312,7 +378,7 @@ impl Sidebar {
                 });
                 (
                     rows.into(),
-                    self.project_groups(false, |project| project.worktrees, p, cx),
+                    self.project_groups(false, None, |project| project.worktrees, p, cx),
                 )
             }
             Rail::Dashboard => {
@@ -381,7 +447,7 @@ impl Sidebar {
                 .with_size(Size::Size(px(12.)))
                 .color(p.dim)
                 .into_any_element(),
-            Lead::Bad => div().size(px(7.)).rounded_full().bg(p.bad).into_any_element(),
+            Lead::Bad => parts::dot(p.bad).into_any_element(),
             Lead::Update => icons::dense::download().size(px(12.)).into_any_element(),
         };
         let start = (state.connection == Connection::Down && state.daemon_busy.is_none()).then(|| {
@@ -478,6 +544,131 @@ impl EngineNote {
     }
 }
 
+/// The widest the folder above a project is drawn; the rest is cut.
+const ABOVE_MOST: f32 = 84.;
+
+/// Whether the group `name` is folded: as the preferences say, and without a word of theirs
+/// only the deleted folders are.
+fn folded(kept: &BTreeMap<String, bool>, name: &str) -> bool {
+    kept.get(name).copied().unwrap_or(name == GONE)
+}
+
+/// Where words that do not fit are cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// At their front: their end stays.
+    Front,
+    /// At their end: their front stays.
+    End,
+}
+
+/// How many letters of a word that is cut surely stay in sight ([`ABOVE_MOST`] wide).
+const CUT_SHOWS: usize = 10;
+
+/// Where the words that tell projects of one name apart are cut when they do not fit: where
+/// what stays in sight differs. Of each word about the first and the last [`CUT_SHOWS`] letters
+/// are looked at. The end is cut only when every word then begins in its own way and two of
+/// them end alike ("alpha-customer-project", "beta-customer-project"). In every other case the
+/// front is cut: words that begin alike ("customer-project-alpha", "customer-project-beta",
+/// also beside a third that begins in another way) keep the end that differs, and when nothing
+/// says more the folder nearest to the project stands last.
+fn cut_for(words: &[String]) -> Cut {
+    // What stays in sight of every word under one cut is different for each of them.
+    let differ = |seen: &dyn Fn(&String) -> String| -> bool {
+        let mut seen: Vec<String> = words.iter().map(seen).collect();
+        seen.sort();
+        seen.windows(2).all(|pair| pair[0] != pair[1])
+    };
+    let front = |word: &String| -> String { word.chars().take(CUT_SHOWS).collect() };
+    let end = |word: &String| -> String {
+        let letters: Vec<char> = word.chars().collect();
+        letters[letters.len().saturating_sub(CUT_SHOWS)..].iter().collect()
+    };
+    if differ(&front) && !differ(&end) {
+        Cut::End
+    } else {
+        Cut::Front
+    }
+}
+
+/// What tells projects of one name apart, by the id of the project: the words, and where they
+/// are cut when they do not fit ([`cut_for`]). The words are the folders above its own, as few
+/// as it takes ("client-a", or "work/client-a" when that folder has a twin too). Projects of
+/// one name in one folder (two neighbours the user gave the same name) are told apart by their
+/// own folders instead ("api", "web"). A project whose name no other has is not in it.
+fn told_apart(projects: &[&Project]) -> HashMap<String, (String, Cut)> {
+    let folders = |project: &Project| -> Vec<String> {
+        let parts = project.root.split('/').filter(|part| !part.is_empty());
+        parts.map(str::to_string).collect()
+    };
+    let last = |parts: &[String], depth: usize| parts[parts.len().saturating_sub(depth)..].join("/");
+    // The fewest of the last folders that give every one of them words of its own.
+    let fewest = |paths: &[Vec<String>]| -> Option<usize> {
+        let deepest = paths.iter().map(Vec::len).max().unwrap_or(0);
+        (1..=deepest).find(|&depth| {
+            let mut words: Vec<String> = paths.iter().map(|parts| last(parts, depth)).collect();
+            words.sort();
+            words.windows(2).all(|pair| pair[0] != pair[1])
+        })
+    };
+    let mut by_name: HashMap<&str, Vec<&Project>> = HashMap::new();
+    for project in projects {
+        by_name.entry(project.name.as_str()).or_default().push(project);
+    }
+    let mut told = HashMap::new();
+    for same in by_name.into_values().filter(|same| same.len() > 1) {
+        let whole: Vec<Vec<String>> = same.iter().map(|project| folders(project)).collect();
+        let above: Vec<Vec<String>> = whole
+            .iter()
+            .map(|parts| parts[..parts.len().saturating_sub(1)].to_vec())
+            .collect();
+        let deepest = above.iter().map(Vec::len).max().unwrap_or(0);
+        let words: Vec<String> = match fewest(&above) {
+            Some(depth) => above.iter().map(|parts| last(parts, depth)).collect(),
+            // The folders above say the same for two of them. Their own folders tell them
+            // apart, when every one has a folder; else all the folders above (the same folder
+            // twice: nothing tells it from itself).
+            None => match fewest(&whole).filter(|_| whole.iter().all(|parts| !parts.is_empty())) {
+                Some(depth) => whole.iter().map(|parts| last(parts, depth)).collect(),
+                None => above.iter().map(|parts| last(parts, deepest)).collect(),
+            },
+        };
+        let cut = cut_for(&words);
+        for (project, words) in same.iter().zip(words) {
+            if !words.is_empty() {
+                told.insert(project.id.clone(), (words, cut));
+            }
+        }
+    }
+    told
+}
+
+/// The services that are listed, by their place: all of them when there are few or "Show all"
+/// was clicked; else the first [`SERVICES_SHOWN`], with the chosen one in the last place when it
+/// stands further down, so that what narrows the board is always in sight.
+fn listed_services(count: usize, chosen: Option<usize>, all: bool) -> Vec<usize> {
+    if all || count <= SERVICES_SHOWN {
+        return (0..count).collect();
+    }
+    let mut listed: Vec<usize> = (0..SERVICES_SHOWN).collect();
+    if let Some(chosen) = chosen.filter(|&at| at >= SERVICES_SHOWN && at < count) {
+        listed[SERVICES_SHOWN - 1] = chosen;
+    }
+    listed
+}
+
+/// The row under a long list of services: "Show all 20", or "Show fewer" once all are listed.
+/// Nothing for a list that is short anyway.
+fn more_words(count: usize, all: bool) -> Option<String> {
+    (count > SERVICES_SHOWN).then(|| {
+        if all {
+            "Show fewer".to_string()
+        } else {
+            format!("Show all {}", widgets::n(count as i64))
+        }
+    })
+}
+
 /// Where a project is, and what it has.
 fn project_tip(project: &Project) -> String {
     let mut facts = vec![style::tilde(&project.root)];
@@ -569,8 +760,9 @@ impl Render for Sidebar {
             .border_r_1()
             .border_color(p.sidebar_line)
             .text_color(p.sidebar_ink)
-            // The shell draws the window's buttons over this strip.
-            .child(parts::title_strip())
+            // The shell draws the window's buttons over this strip. It ends on a line, as the
+            // strip of the content beside it does, so the two lines meet.
+            .child(parts::title_strip().border_b_1().border_color(p.sidebar_line))
             .child(
                 h_flex()
                     .flex_none()
@@ -636,6 +828,183 @@ impl Sidebar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn project(id: &str, name: &str, root: &str) -> Project {
+        Project {
+            id: id.into(),
+            name: name.into(),
+            root: root.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The words of [`told_apart`] alone, by the id of the project.
+    fn words_of(projects: &[Project]) -> HashMap<String, String> {
+        let told = told_apart(&projects.iter().collect::<Vec<_>>());
+        told.into_iter().map(|(id, (words, _))| (id, words)).collect()
+    }
+
+    #[test]
+    fn projects_of_one_name_in_one_folder_are_told_apart_by_their_own_folders() {
+        // Two neighbours the user gave one name: the folder above says the same for both.
+        let named = [project("a", "Shop", "/work/api"), project("b", "Shop", "/work/web")];
+        let told = words_of(&named);
+        assert_eq!((told["a"].as_str(), told["b"].as_str()), ("api", "web"));
+        // A third one of that name whose own folder has a twin: as many folders as it takes.
+        let three = [
+            project("a", "Shop", "/work/api"),
+            project("b", "Shop", "/work/web"),
+            project("c", "Shop", "/srv/web"),
+        ];
+        let told = words_of(&three);
+        assert_eq!(
+            (told["a"].as_str(), told["b"].as_str(), told["c"].as_str()),
+            ("work/api", "work/web", "srv/web")
+        );
+        // Folders at the top of the disk have nothing above them.
+        let top = [project("a", "Shop", "/api"), project("b", "Shop", "/web")];
+        let told = words_of(&top);
+        assert_eq!((told["a"].as_str(), told["b"].as_str()), ("api", "web"));
+        // The folders above differ: they are the words, as before.
+        let apart = [
+            project("a", "repo", "/work/client-a/repo"),
+            project("b", "repo", "/work/client-b/repo"),
+        ];
+        let told = words_of(&apart);
+        assert_eq!((told["a"].as_str(), told["b"].as_str()), ("client-a", "client-b"));
+    }
+
+    #[test]
+    fn words_that_do_not_fit_are_cut_where_they_read_the_same() {
+        let words = |all: &[&str]| -> Vec<String> { all.iter().map(|word| word.to_string()).collect() };
+        // They begin alike: the front is cut, the end that differs stays.
+        assert_eq!(
+            cut_for(&words(&["customer-project-alpha", "customer-project-beta"])),
+            Cut::Front
+        );
+        // They only end alike: the end is cut.
+        assert_eq!(
+            cut_for(&words(&["alpha-customer-project", "beta-customer-project"])),
+            Cut::End
+        );
+        // Nothing says more: the end stays, where the folder nearest to the project stands.
+        assert_eq!(cut_for(&words(&["api", "web"])), Cut::Front);
+        assert_eq!(cut_for(&words(&["work", "work"])), Cut::Front);
+        assert_eq!(cut_for(&words(&[])), Cut::Front);
+        // Three of one name, two of them begin alike and all three end with the same letter:
+        // the front is cut, or the two long ones would read the same.
+        assert_eq!(
+            cut_for(&words(&[
+                "customer-project-alpha",
+                "customer-project-beta",
+                "other-data"
+            ])),
+            Cut::Front
+        );
+        let three = [
+            project("a", "app", "/src/customer-project-alpha/app"),
+            project("b", "app", "/src/customer-project-beta/app"),
+            project("c", "app", "/src/other-data/app"),
+        ];
+        let told = told_apart(&three.iter().collect::<Vec<_>>());
+        assert_eq!(told["a"], ("customer-project-alpha".to_string(), Cut::Front));
+        assert_eq!(told["b"], ("customer-project-beta".to_string(), Cut::Front));
+        assert_eq!(told["c"], ("other-data".to_string(), Cut::Front));
+        // Three that begin each in its own way, two of them end alike: the end is cut.
+        assert_eq!(
+            cut_for(&words(&[
+                "alpha-customer-project",
+                "beta-customer-project",
+                "other-data"
+            ])),
+            Cut::End
+        );
+        // Two that begin each in its own way and end alike for as far as can be seen.
+        assert_eq!(cut_for(&words(&["alpha-dashboard", "omega-dashboard"])), Cut::End);
+        // The cut is the same for all of one name, and is given with the words.
+        let long = [
+            project("a", "app", "/src/customer-project-alpha/app"),
+            project("b", "app", "/src/customer-project-beta/app"),
+            project("c", "other", "/src/other"),
+        ];
+        let told = told_apart(&long.iter().collect::<Vec<_>>());
+        assert_eq!(told["a"], ("customer-project-alpha".to_string(), Cut::Front));
+        assert_eq!(told["b"], ("customer-project-beta".to_string(), Cut::Front));
+        assert!(!told.contains_key("c"));
+    }
+
+    #[test]
+    fn projects_of_one_name_are_told_apart_by_the_folder_above_them() {
+        let all = [
+            project("a", "repo", "/work/client-a/repo"),
+            project("b", "repo", "/work/client-b/repo"),
+            project("c", "repo", "/home/tools/repo/"),
+            project("d", "shop-mono", "/work/client-a/shop-mono"),
+        ];
+        let told = words_of(&all);
+        let of = |id: &str| told.get(id).map(String::as_str);
+        assert_eq!(
+            (of("a"), of("b"), of("c")),
+            (Some("client-a"), Some("client-b"), Some("tools"))
+        );
+        assert_eq!(of("d"), None, "no other project has its name");
+
+        // The folder above has a twin too: one more folder, for all of that name.
+        let deep = [
+            project("a", "repo", "/work/one/app/repo"),
+            project("b", "repo", "/work/two/app/repo"),
+            project("c", "repo", "/work/three/web/repo"),
+        ];
+        let told = words_of(&deep);
+        assert_eq!(told["a"], "one/app");
+        assert_eq!(told["b"], "two/app");
+        assert_eq!(told["c"], "three/web");
+
+        // A name the user gave twice: the folders above still differ.
+        let named = [project("a", "Shop", "/work/api"), project("b", "Shop", "/srv/web")];
+        let told = words_of(&named);
+        assert_eq!((told["a"].as_str(), told["b"].as_str()), ("work", "srv"));
+
+        // Nothing tells the same folder from itself, and a project without a folder has no words.
+        let same = [project("a", "repo", "/work/repo"), project("b", "repo", "/work/repo")];
+        let told = words_of(&same);
+        assert_eq!((told["a"].as_str(), told["b"].as_str()), ("work", "work"));
+        let bare = [project("a", "repo", ""), project("b", "repo", "/repo")];
+        assert!(told_apart(&bare.iter().collect::<Vec<_>>()).is_empty());
+        assert!(told_apart(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_long_list_of_services_is_cut_and_keeps_the_chosen_one_in_sight() {
+        let first: Vec<usize> = (0..SERVICES_SHOWN).collect();
+        assert_eq!(listed_services(3, None, false), [0, 1, 2]);
+        assert_eq!(listed_services(SERVICES_SHOWN, None, false), first);
+        assert_eq!(listed_services(20, None, false), first);
+        assert_eq!(
+            listed_services(20, Some(2), false),
+            first,
+            "it is among the first anyway"
+        );
+        assert_eq!(listed_services(20, Some(15), false), [0, 1, 2, 3, 4, 5, 6, 15]);
+        assert_eq!(listed_services(20, Some(99), false), first, "a service that is gone");
+        assert_eq!(listed_services(20, Some(15), true), (0..20).collect::<Vec<_>>());
+        assert_eq!(listed_services(0, None, false), Vec::<usize>::new());
+
+        assert_eq!(more_words(SERVICES_SHOWN, false), None);
+        assert_eq!(more_words(20, false).as_deref(), Some("Show all 20"));
+        assert_eq!(more_words(20, true).as_deref(), Some("Show fewer"));
+    }
+
+    #[test]
+    fn a_group_is_folded_as_the_preferences_say() {
+        let mut kept = BTreeMap::new();
+        // A file from before 0.7.0 says nothing: only the deleted folders are folded.
+        assert!(!folded(&kept, PROJECTS) && !folded(&kept, SERVICES));
+        assert!(folded(&kept, GONE));
+        kept.insert(SERVICES.to_string(), true);
+        kept.insert(GONE.to_string(), false);
+        assert!(folded(&kept, SERVICES) && !folded(&kept, GONE) && !folded(&kept, PROJECTS));
+    }
 
     #[test]
     fn the_engine_is_spoken_of_only_while_there_is_something_to_say() {

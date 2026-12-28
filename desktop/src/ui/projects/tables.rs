@@ -636,7 +636,7 @@ impl TablesView {
         let open = middle.clone();
         let zoom = |id: &'static str, icon: Icon, words: &'static str, by: f32| {
             let diagram = self.diagram.clone();
-            parts::icon_button(id, icon, words).on_click(move |_, _, cx| diagram.update(cx, |d, cx| d.zoom(by, cx)))
+            parts::row_button(id, icon, words).on_click(move |_, _, cx| diagram.update(cx, |d, cx| d.zoom(by, cx)))
         };
         let all = self.diagram.clone();
         let bar = h_flex()
@@ -674,7 +674,7 @@ impl TablesView {
                     ))
                     .child(zoom("diagram-larger", icons::plus(), "Larger", 1.25))
                     .child(
-                        parts::icon_button("diagram-fit", Icon::new(IconName::Maximize), "Show all of it")
+                        parts::row_button("diagram-fit", Icon::new(IconName::Maximize), "Show all of it")
                             .on_click(move |_, _, cx| all.update(cx, |d, cx| d.fit(cx))),
                     ),
             );

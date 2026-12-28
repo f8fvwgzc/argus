@@ -45,10 +45,12 @@
 //! - **Borrows:** helper methods that take `&self` and `cx` must return `AnyElement`, not
 //!   `impl IntoElement` (edition 2024 capture rules cause E0502). Copy theme colours into
 //!   locals before `cx.listener(...)`. Elements built in loops need unique ids (`Label::id`).
-//! - **Messages:** use `AppState::say` (one global status line) instead of per-tab lines. The
-//!   pages of Settings push a `Notification` instead, as they did when Settings was a window.
-//! - **Sheets:** the session drawer is shown with `window.open_sheet(...)` containing a
-//!   `DrawerView` entity.
+//! - **Messages:** use `AppState::say` (the one card under a page) instead of per-tab lines. A
+//!   page of Settings or of the Dashboard shows an `overlay::Notice` instead. One rule for both
+//!   (`overlay.rs`): what went well goes by itself, a failure stays until it is closed.
+//! - **Dialogs, questions and sheets:** only through `overlay.rs` (`open`, `Question`, `sheet`),
+//!   which has their widths and the height of their buttons. The session drawer is a sheet with
+//!   a `DrawerView` entity in it.
 //! - Non-view helpers (`widgets.rs`, `projects/lanes.rs`) are plain functions.
 //!
 //! # Entry points
@@ -96,7 +98,9 @@
 //! `sidebar.rs` (the rows of the chosen icon), `search.rs` (⌘K) and `ask.rs` (its tab "Ask the
 //! code"), `parts.rs` and `widgets.rs` (what pages are built of), `reader.rs` (the header over a
 //! conversation), `chat.rs`, `items.rs` and `composer.rs` (every conversation), `charts.rs`,
-//! `icons.rs`.
+//! `icons.rs`,
+//! `motion.rs` (what moves between two places of a page: `watch`, `fly`, `grow`, `rest`, `shrink`), and
+//! `overlay.rs` (every dialog, sheet at the right edge and notice, and the heights of buttons: one set of sizes).
 
 pub mod ask;
 pub mod board;
@@ -110,6 +114,8 @@ pub mod folders;
 pub mod icons;
 pub mod items;
 pub mod live;
+pub mod motion;
+pub mod overlay;
 pub mod overview;
 pub mod parts;
 pub mod projects;

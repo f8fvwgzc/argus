@@ -276,3 +276,272 @@ fn codex_marks_the_tasks_it_has_done() {
     assert_eq!(marks(&b.ended(&id)), [false, true, true]);
     assert!(!b.called(5).stdin.contains("<tasks>"));
 }
+
+/// What is stored of an issue.
+fn stored(b: &Bench, id: &str) -> Value {
+    use argus_board::Host;
+    let record = b.host.store().get_record("issue", id).unwrap().unwrap();
+    serde_json::from_str(&record.data).unwrap()
+}
+
+#[test]
+fn a_task_keeps_its_detail_and_whether_it_is_left_out() {
+    let b = Bench::new();
+    let id = b.issue("Fix the cache");
+    let path = format!("board/issues/{id}");
+    // A task as 0.6.0 sent and stored it stays as it was, key for key.
+    let old = b.post(&path, json!({ "tasks": [task("Keep the entry", &["a.rs"], true)] }));
+    assert_eq!(old["tasks"], json!([task("Keep the entry", &["a.rs"], true)]));
+    for kept in [&old["tasks"][0], &stored(&b, &id)["tasks"][0]] {
+        let keys: Vec<&String> = kept.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["title", "files", "done"]);
+    }
+    assert_eq!(
+        stored(&b, &id)["tasks"].to_string(),
+        r#"[{"title":"Keep the entry","files":["a.rs"],"done":true}]"#
+    );
+    // What says nothing is not written either.
+    let empty = json!({ "title": "Keep the entry", "detail": " \n ", "skip": false });
+    let plain = b.post(&path, json!({ "tasks": [empty] }));
+    assert_eq!(plain["tasks"], json!([task("Keep the entry", &[], false)]));
+    let nothing = json!({ "title": "Keep the entry", "detail": null, "skip": null });
+    assert_eq!(b.post(&path, json!({ "tasks": [nothing] }))["tasks"], plain["tasks"]);
+
+    // A detail keeps its lines, and a task that is left out says so.
+    let sent = json!({ "tasks": [
+        { "title": "Keep the entry", "files": ["a.rs"], "detail": "\n  Change `put`.\r\n\r\n  Check: `cargo test`.  \n", "skip": true },
+        { "title": "Test it", "done": true, "skip": true, "detail": "Twice." },
+    ] });
+    let tasks = json!([
+        { "title": "Keep the entry", "files": ["a.rs"], "done": false,
+          "detail": "Change `put`.\n\n  Check: `cargo test`.", "skip": true },
+        { "title": "Test it", "files": [], "done": true, "detail": "Twice.", "skip": true },
+    ]);
+    let kept = b.post(&path, sent);
+    assert_eq!(kept["tasks"], tasks);
+    let keys: Vec<&String> = kept["tasks"][0].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["title", "files", "done", "detail", "skip"]);
+    assert_eq!(stored(&b, &id)["tasks"], tasks);
+    assert_eq!(b.read(&id)["tasks"], tasks);
+    assert_eq!(
+        b.post(&path, json!({ "title": "Uno" }))["tasks"],
+        tasks,
+        "other changes keep them"
+    );
+    let items = b.get(&format!("{path}/items"));
+    assert_eq!(items["issue"]["tasks"], tasks);
+
+    // A detail has at most 4,000 characters, counted as it is kept: without the space
+    // around it. One of that length is kept whole. A longer one is refused with a sentence,
+    // as a title is: nothing the developer typed is cut without a word.
+    let most = format!("{}é", "ä".repeat(3_999));
+    let whole = b.post(
+        &path,
+        json!({ "tasks": [{ "title": "Long", "detail": format!("  {most}\r\n") }] }),
+    );
+    assert_eq!(whole["tasks"][0]["detail"], most);
+    let longer = json!({ "tasks": [{ "title": "Short" }, { "title": "Long", "detail": format!("{most} and more") }] });
+    assert_eq!(
+        b.refused("POST", &path, longer),
+        "task 2: `detail` has 4009 characters, at most 4000 are allowed"
+    );
+    for (body, says) in [
+        (
+            json!({ "tasks": [{ "title": "A", "detail": 7 }] }),
+            "task 1: `detail` must be a text",
+        ),
+        (
+            json!({ "tasks": [{ "title": "A" }, { "title": "B", "detail": ["x"] }] }),
+            "task 2: `detail` must be a text",
+        ),
+        (
+            json!({ "tasks": [{ "title": "A", "skip": "yes" }] }),
+            "task 1: `skip` must be true or false",
+        ),
+        (
+            json!({ "tasks": [{ "title": "A", "skip": 1 }] }),
+            "task 1: `skip` must be true or false",
+        ),
+    ] {
+        let error = b.refused("POST", &path, body.clone());
+        assert!(error.contains(says), "{body}: {error}");
+    }
+    assert_eq!(b.read(&id)["tasks"], whole["tasks"]);
+}
+
+#[test]
+fn a_plan_edited_by_hand_keeps_what_the_list_alone_changed() {
+    let b = Bench::new();
+    let id = b.issue("Fix the cache");
+    let path = format!("board/issues/{id}");
+    let plan = "# Goal\nKeep entries.\n\n## Tasks\n\
+                1. Keep the entry\n   Files: src/cache.rs\n   Change `put`.\n\
+                2. Test it\n   Files: tests/cache.rs\n   Run the tests.\n\
+                3. Say so\n   In the guide.";
+    let planned = b.post(&path, json!({ "plan": plan }));
+    let read = json!([
+        { "title": "Keep the entry", "files": ["src/cache.rs"], "done": false, "detail": "Change `put`." },
+        { "title": "Test it", "files": ["tests/cache.rs"], "done": false, "detail": "Run the tests." },
+        { "title": "Say so", "files": [], "done": false, "detail": "In the guide." },
+    ]);
+    assert_eq!(planned["tasks"], read);
+
+    // As the app does it: a proposal for the second task is accepted (another title,
+    // other files, another detail) and the task is ticked, the first task gets another
+    // file by hand, and the third is left out. Only `tasks` is sent, so the text of the
+    // plan keeps its old wording.
+    let mine = json!([
+        { "title": "Keep the entry", "files": ["src/cache.rs", "src/store.rs"], "done": false,
+          "detail": "Change `put`." },
+        { "title": "Test the cache with two entries", "files": ["tests/two.rs"], "done": true,
+          "detail": "Add a test that puts two entries." },
+        { "title": "Say so", "files": [], "done": false, "detail": "In the guide.", "skip": true },
+    ]);
+    let changed = b.post(&path, json!({ "tasks": mine }));
+    assert_eq!((&changed["tasks"], &changed["plan"]), (&mine, &json!(plan)));
+
+    // "Edit" on the plan sends the text alone. One word of the goal is another one: the
+    // tasks stay as they are, all of them.
+    let goal = plan.replace("Keep entries.", "Keep all entries.");
+    let edited = b.post(&path, json!({ "plan": goal }));
+    assert_eq!(edited["tasks"], mine);
+    assert_eq!(edited["plan"], goal);
+    assert_eq!(b.read(&id)["tasks"], mine);
+    // A task more in the text: what the text did not change stays as well.
+    let more = format!("{goal}\n4. Measure it\n   Twice.");
+    let edited = b.post(&path, json!({ "plan": more }));
+    let mut longer = mine.clone();
+    let added = json!({ "title": "Measure it", "files": [], "done": false, "detail": "Twice." });
+    longer.as_array_mut().unwrap().push(added);
+    assert_eq!(edited["tasks"], longer);
+    // Where the text itself says another thing of a task, that is the newer hand.
+    let other = more.replace("   Files: src/cache.rs\n", "   Files: src/cache.rs, src/lib.rs\n");
+    let edited = b.post(&path, json!({ "plan": other }));
+    longer[0]["files"] = json!(["src/cache.rs", "src/lib.rs"]);
+    assert_eq!(edited["tasks"], longer);
+}
+
+#[test]
+fn a_numbered_line_under_a_task_is_its_detail_and_no_task() {
+    let b = Bench::new();
+    let id = b.issue("Fix the cache");
+    // The lines under a task as a model may well write them: a numbered list, set in like
+    // the line of files, and a command with a `#` line above it.
+    let plan = "# Goal\nKeep entries.\n\n## Tasks\n\
+                1. Keep the entry\n   Files: src/cache.rs\n   1. Change `put`.\n   2. Check with:\n   \
+                # from the folder of the crate\n   cargo test cache\n\
+                2. Test it\n\t1) With two entries.\n\
+                3. Say so";
+    b.behave(&says(&[answer(plan)]));
+    b.run(&id, json!({ "mode": "plan" }));
+    let planned = b.ended(&id);
+    assert_eq!(planned["run"]["state"], "idle", "{planned}");
+    assert_eq!(
+        planned["tasks"],
+        json!([
+            { "title": "Keep the entry", "files": ["src/cache.rs"], "done": false,
+              "detail": "1. Change `put`.\n2. Check with:\n# from the folder of the crate\ncargo test cache" },
+            { "title": "Test it", "files": [], "done": false, "detail": "1) With two entries." },
+            { "title": "Say so", "files": [], "done": false },
+        ])
+    );
+    // Approved, each task is one run: no line of a detail is sent as a task of its own.
+    b.behave(common::ANSWER);
+    b.run(&id, json!({ "mode": "work", "queue": true }));
+    let done = common::until("the queue is done", || {
+        let issue = b.read(&id);
+        (issue["queue"]["state"] == "done" && issue["run"]["state"] != "running").then_some(issue)
+    });
+    assert_eq!((marks(&done), b.calls()), (vec![true, true, true], 4));
+}
+
+#[test]
+fn a_plan_gives_its_tasks_their_details() {
+    let b = Bench::new();
+    let id = b.issue("Fix the cache");
+    let path = format!("board/issues/{id}");
+    // As a model writes it: the line of files first or in between, a list or plain lines.
+    let plan = "# Goal\nKeep entries.\n\n## Tasks\n\
+                1. Keep the entry in `Cache::put`\n   Files: src/cache.rs\n   - Change `put` so that it keeps the entry.\n   \
+                - Check: `cargo test cache` passes.\n\
+                2. Say so in the guide\n   One paragraph under Caching.\n   Files: docs/guide.md\n   Check: the guide \
+                names the limit.\n\
+                3. Test it\n\nThat is the whole plan.";
+    b.behave(&says(&[answer(plan)]));
+    b.run(&id, json!({ "mode": "plan" }));
+    let planned = b.ended(&id);
+    let tasks = json!([
+        { "title": "Keep the entry in `Cache::put`", "files": ["src/cache.rs"], "done": false,
+          "detail": "- Change `put` so that it keeps the entry.\n- Check: `cargo test cache` passes." },
+        { "title": "Say so in the guide", "files": ["docs/guide.md"], "done": false,
+          "detail": "One paragraph under Caching.\nCheck: the guide names the limit." },
+        { "title": "Test it", "files": [], "done": false },
+    ]);
+    assert_eq!(planned["tasks"], tasks);
+    assert_eq!(planned["plan"], plan, "the plan is kept whole");
+    // The model was asked for these lines.
+    let asked = b.called(1).stdin;
+    assert!(
+        asked.contains("Under each task then two to five short lines, set in like the line of files"),
+        "{asked}"
+    );
+    assert!(argus_board::is_board_prompt(&asked));
+
+    // The developer writes a detail anew, leaves a task out and ticks one. A plan changed
+    // by hand keeps all of that for a task whose title stands, as long as the plan says of
+    // it what it said before.
+    let mut mine = tasks.clone();
+    mine[0]["detail"] = json!("Mine: keep it in `put`.");
+    mine[0]["done"] = json!(true);
+    mine[1]["skip"] = json!(true);
+    mine[2]["detail"] = json!("With two entries.");
+    b.post(&path, json!({ "tasks": mine }));
+    let by_hand = b.post(
+        &path,
+        json!({ "plan": plan.replace("Keep entries.", "Keep all entries.") }),
+    );
+    assert_eq!(by_hand["tasks"], mine);
+    // Where the plan gives a task other lines than before, those are the newer ones.
+    let rewritten = by_hand["plan"].as_str().unwrap().replace(
+        "   One paragraph under Caching.\n",
+        "   Two paragraphs under Caching.\n",
+    );
+    let rewritten = rewritten.replace("3. Test it\n", "3. Test it\n   In `tests/cache.rs`.\n");
+    let by_hand = b.post(&path, json!({ "plan": rewritten }));
+    let mut newer = mine.clone();
+    newer[1]["detail"] = json!("Two paragraphs under Caching.\nCheck: the guide names the limit.");
+    newer[2]["detail"] = json!("In `tests/cache.rs`.");
+    assert_eq!(by_hand["tasks"], newer);
+    assert_eq!(by_hand["tasks"][1]["skip"], true);
+    assert_eq!(by_hand["tasks"][0]["done"], true);
+    // A task that is worded anew is a new one: the detail of the plan, no mark.
+    let reworded = rewritten.replace("2. Say so in the guide", "2. Say so in the guide and the notes");
+    let by_hand = b.post(&path, json!({ "plan": reworded }));
+    assert_eq!(
+        by_hand["tasks"][1],
+        json!({
+            "title": "Say so in the guide and the notes", "files": ["docs/guide.md"], "done": false,
+            "detail": "Two paragraphs under Caching.\nCheck: the guide names the limit.",
+        })
+    );
+
+    // The work on all tasks at once is given the details, and told what is left out.
+    let mut tasks = by_hand["tasks"].clone();
+    tasks[1]["skip"] = json!(true);
+    b.post(&path, json!({ "plan": "1. Do it", "tasks": tasks }));
+    b.behave(common::ANSWER);
+    b.run(&id, json!({ "mode": "work" }));
+    b.ended(&id);
+    let told = b.called(2).stdin;
+    let written =
+        "<tasks>\n1. Keep the entry in `Cache::put` (done)\n   Files: src/cache.rs\n   Mine: keep it in `put`.\n\
+                   2. Say so in the guide and the notes (left out)\n   Files: docs/guide.md\n   Two paragraphs under \
+                   Caching.\n   Check: the guide names the limit.\n\
+                   3. Test it\n   In `tests/cache.rs`.\n</tasks>\n\n\
+                   These are the tasks of the plan as the developer has them now.";
+    assert!(told.contains(written), "{told}");
+    assert!(
+        told.ends_with("Do not do a task marked as left out: the developer chose that.\n"),
+        "{told}"
+    );
+}

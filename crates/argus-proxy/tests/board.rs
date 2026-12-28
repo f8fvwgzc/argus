@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Writes down how it was called, then answers; a run that may write changes a
-/// file, and one asked to wait does so until it is ended.
+/// file, one asked to wait does so until it is ended, and one asked to rewrite a task
+/// answers in the form for that.
 const CODEX: &str = r#"#!/bin/sh
 here=$(cd "$(dirname "$0")" && pwd)
 case "$*" in
@@ -26,6 +27,12 @@ echo '{"type":"thread.started","thread_id":"board-thread"}'
 echo '{"type":"turn.started"}'
 case "$prompt" in *"wait for me"*) exec sleep 60 ;; esac
 case "$*" in *workspace-write*) echo 'fn b() {}' > b.rs ;; esac
+case "$prompt" in *"Rewrite one task of the plan"*)
+cat <<'END'
+{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"Title: Test the cache twice\nFiles: tests/cache.rs\nPut two entries.\nCheck: `cargo test`."}}
+{"type":"turn.completed","usage":{}}
+END
+exit ;; esac
 echo '{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"The answer."}}'
 echo '{"type":"turn.completed","usage":{}}'
 "#;
@@ -536,6 +543,182 @@ fn the_board_over_http() {
         (&stopped["run"]["state"], &stopped["run"]["last"]),
         (&json!("idle"), &json!("Stopped"))
     );
+
+    // The tasks of a plan keep their details and what is left out. Until the plan is
+    // approved the issue has no queue.
+    let tasks = json!([
+        { "title": "Keep the entry", "files": ["a.rs"], "detail": "Change `warm_cache`.\nCheck: `cargo test`." },
+        { "title": "Say so", "skip": true },
+        { "title": "Test it" },
+    ]);
+    let planned = api.post(&path, json!({ "plan": "1. Do it", "tasks": tasks }));
+    assert_eq!(
+        planned["tasks"],
+        json!([
+            { "title": "Keep the entry", "files": ["a.rs"], "done": false,
+              "detail": "Change `warm_cache`.\nCheck: `cargo test`." },
+            { "title": "Say so", "files": [], "done": false, "skip": true },
+            { "title": "Test it", "files": [], "done": false },
+        ])
+    );
+    assert!(planned.get("queue").is_none(), "{planned}");
+    let (run, refine, items) = (format!("{path}/run"), format!("{path}/refine"), format!("{path}/items"));
+    // A page on another site approves nothing, asks no model and drops nothing.
+    let foreign = [json_type, ("Origin", "https://evil.example")];
+    for (path, body) in [
+        (&run, json!({ "mode": "work", "queue": true })),
+        (&refine, json!({ "task": 0 })),
+    ] {
+        let (status, answer) = api.send(path, &foreign, &body);
+        assert_eq!(status, 403, "{path}: {answer}");
+    }
+    let drop = api.agent.delete(format!("{}{refine}", api.base));
+    let (status, answer) = read(drop.header("Origin", "https://evil.example").call().unwrap());
+    assert_eq!(status, 403, "{answer}");
+    let (status, answer) = api.try_post(&run, json!({ "mode": "plan", "queue": true }));
+    assert_eq!(status, 400, "{answer}");
+
+    // Approved, the chosen tasks go to Codex one by one, each a run in the issue's thread
+    // and worktree, and the engine marks each when its run has ended well.
+    let before = calls().len();
+    let on = api.post(&run, json!({ "mode": "work", "queue": true }));
+    assert_eq!(on["queue"], json!({ "state": "on", "at": 0, "why": "" }));
+    assert_eq!(on["run"]["state"], "running", "{on}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let done = loop {
+        let issue = api.get(&board)["issues"][0].clone();
+        if issue["queue"]["state"] != "on" && issue["run"]["state"] != "running" {
+            break issue;
+        }
+        assert!(Instant::now() < deadline, "the queue does not end: {issue}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(done["queue"], json!({ "state": "done", "at": null, "why": "" }));
+    let marks: Vec<&Value> = done["tasks"].as_array().unwrap().iter().map(|t| &t["done"]).collect();
+    assert_eq!(marks, [&json!(true), &json!(false), &json!(true)]);
+    let work = format!(
+        "exec --json -s workspace-write {} {given} resume board-thread -",
+        in_folder(&api, &worktree)
+    );
+    assert_eq!(calls()[before..], [work.clone(), work]);
+    let said = api.get(&items)["items"].clone();
+    let mine: Vec<&Value> = said
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "user")
+        .collect();
+    let mine: Vec<&Value> = mine.iter().rev().take(2).rev().map(|i| &i["text"]).collect();
+    assert_eq!(mine, [&json!("Task 1: Keep the entry"), &json!("Task 3: Test it")]);
+    // The last run was told its one task and nothing of what the thread has; the proxy
+    // knows that message as the board's and sends it on as it is.
+    let told = std::fs::read_to_string(bin.join("prompt")).unwrap();
+    assert!(
+        told.starts_with("Do the work of this issue in the current folder"),
+        "{told}"
+    );
+    assert!(
+        told.contains(
+            "\n\nDo only this task of the plan now:\n\n<task>\n3. Test it\n</task>\n\nStop when this task is done"
+        ),
+        "{told}"
+    );
+    assert!(!told.contains("<plan>") && !told.contains("<tasks>"), "{told}");
+    let (sent, forwarded) = through("board-thread", &told);
+    assert_eq!(forwarded["input"], sent["input"]);
+    assert!(enhance(&told, &Templates::default()).is_none());
+    let none_left = "no chosen task is left to do: choose a task of the plan, or take the mark off one";
+    assert_eq!(
+        api.try_post(&run, json!({ "mode": "work", "queue": true })),
+        (400, json!({ "error": none_left }))
+    );
+
+    // One task is rewritten after the developer's ideas: a proposal beside the issue, by
+    // the model that would plan, in a run that only reads and says nothing in the conversation.
+    assert!(api.get(&items).get("refine").is_none());
+    let before = (
+        calls().len(),
+        api.get(&items)["items"].clone(),
+        api.get(&board)["issues"][0].clone(),
+    );
+    let asked = api.post(&refine, json!({ "task": 2, "note": "With two entries." }));
+    assert_eq!(
+        asked,
+        json!({ "task": 2, "state": "running", "title": "", "files": [], "detail": "", "error": null, "by": "codex" })
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let proposal = loop {
+        let refine = api.get(&items)["refine"].clone();
+        if refine["state"] != "running" {
+            break refine;
+        }
+        assert!(Instant::now() < deadline, "the task is not rewritten: {refine}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        proposal,
+        json!({
+            "task": 2, "state": "done", "title": "Test the cache twice", "files": ["tests/cache.rs"],
+            "detail": "Put two entries.\nCheck: `cargo test`.", "error": null, "by": "codex",
+        })
+    );
+    assert_eq!(
+        calls()[before.0..],
+        [format!(
+            "exec --json -s read-only {} {given} -",
+            in_folder(&api, &worktree)
+        )]
+    );
+    assert_eq!(api.get(&items)["items"], before.1, "no row of the conversation");
+    assert_eq!(api.get(&board)["issues"][0], before.2, "nothing of the issue");
+    let told = std::fs::read_to_string(bin.join("prompt")).unwrap();
+    assert!(
+        told.starts_with("Task 3 of issue #1: Fix the cache\n\nRewrite one task of the plan"),
+        "{told}"
+    );
+    // The list says that the task is done; the task itself stands there without that
+    // mark, which a model would take for a part of the title it is asked for.
+    assert!(
+        told.ends_with(
+            "3. Test it (done)\n</tasks>\n\n<task>\n3. Test it\n</task>\n\n<ideas>\nWith two entries.\n</ideas>"
+        ),
+        "{told}"
+    );
+    // The proxy knows it as the board's: the message goes on as it is, with no template
+    // around it. It is the first of a thread and has no brief, so the proxy may put its
+    // pack behind it, as behind any such message.
+    let (sent, forwarded) = through("a-thread-of-its-own", &told);
+    assert_eq!(
+        (&forwarded["input"][0], &forwarded["input"][1]),
+        (&sent["input"][0], &sent["input"][1])
+    );
+    assert!(enhance(&told, &Templates::default()).is_none());
+    // Accepting it is a change of the tasks by the app, and then the proposal is dropped.
+    let mut tasks = done["tasks"].clone();
+    tasks[2] = json!({ "title": proposal["title"], "files": proposal["files"], "detail": proposal["detail"] });
+    let accepted = api.post(&path, json!({ "tasks": tasks }));
+    assert_eq!(accepted["tasks"][2]["title"], "Test the cache twice");
+    assert_eq!(
+        accepted["queue"],
+        json!({ "state": "stopped", "at": 2, "why": "" }),
+        "a task waits again"
+    );
+    assert_eq!(api.get(&items)["refine"], proposal);
+    assert_eq!(api.delete(&refine), (200, json!({ "deleted": true })));
+    assert!(api.get(&items).get("refine").is_none());
+    // One that is dropped while the model works ends its run; what cannot be asked is said.
+    api.post(&refine, json!({ "task": 0, "note": "wait for me" }));
+    assert_eq!(api.get(&items)["refine"]["state"], "running");
+    let (status, answer) = api.try_post(&refine, json!({ "task": 1 }));
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(api.delete(&refine), (200, json!({ "deleted": true })));
+    assert!(api.get(&items).get("refine").is_none());
+    let no_task = "the plan of this issue has no task 4, it has 3";
+    assert_eq!(
+        api.try_post(&refine, json!({ "task": 3, "note": "x" })),
+        (400, json!({ "error": no_task }))
+    );
+    assert_eq!(api.delete("board/issues/nope/refine").0, 400);
 
     // What a run writes is committed once it is over.
     let git_path = format!("projects/{project}/git");

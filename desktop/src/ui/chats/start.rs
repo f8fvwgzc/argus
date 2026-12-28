@@ -336,12 +336,10 @@ impl StartView {
         let projects = state.projects_sorted().into_iter().filter(|p| !p.missing);
         let projects: Vec<(SharedString, String)> = projects.map(|p| (p.id.clone().into(), p.name.clone())).collect();
         let (view, current) = (cx.entity(), self.choice.folder.clone());
-        Button::new("chat-folder")
+        parts::head_button("chat-folder")
             .label(name.unwrap_or_else(|| "Choose a folder".into()))
             .dropdown_caret(true)
-            .small()
             .min_w_0()
-            .rounded(theme::RADIUS_BUTTON)
             .dropdown_menu(move |menu, _, _| {
                 let other = view.clone();
                 let menu = projects

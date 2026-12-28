@@ -1,5 +1,135 @@
 # Changelog
 
+## v0.7.0 (2026-12-29)
+
+The plan of an issue is a list of tasks that you read, choose and change before any work starts, and the work
+then goes task by task. The window is lighter, and dialogs, sheets and messages have one set of sizes. Issues,
+plans and conversations stay where they are stored. An app of 0.7.0 with an older engine starts one run for the
+whole plan, as 0.6.0 did.
+
+- **Before you approve, the page of an issue is its plan.** The page has the title, the text, the plan and what
+  the model gets. It has no conversation and no message box until the work starts. A bar at the foot has a line
+  for your words to the model, the model as a button, "Make plan" (then "Plan again") and the main button
+  "Approve and start". While that button is off, a line over it says why.
+- **The plan is a list of tasks.** Each task is one row with a box, a number and its title on one line, and its
+  files under the title. A ticked task goes to the model; an unticked one is left out. One box in the head of
+  the card chooses all or none, and the card counts them ("3 of 5 chosen"). A task that is done has a green tick
+  and goes to no run. Before you approve, a click on the tick takes the mark away, so the task can be chosen and
+  changed again; "Done already" in its sheet sets the mark again.
+  A model that writes a plan is asked for a few lines under each task on what to do and how to check it.
+- **A task opens in a sheet.** A click on a row opens the task at the right edge, and the list stays in use. The
+  sheet has the tabs "Task" and "Whole plan". Title, files and detail are fields; a change shows "Not saved" with
+  "Save" and "Discard", and what was typed is kept for each task while the app runs. A detail of more than 4,000
+  characters typed in the sheet is not saved: the sheet says how many characters it has, and "Save" is off. When
+  the task changes while the sheet is open, the fields follow, but never over words you typed: when the plan was
+  written again under them, the sheet says so and does not save them over another task. "Whole plan" shows the
+  whole answer of the model that wrote the plan. A task that is done, or that the model works on, is read only;
+  "Not done" in the sheet takes the mark of a done task away.
+- **Refine a task with your own ideas.** Under the fields is "Your ideas" and a button "Refine with" and the name
+  of the model that is set for plans. The model rewrites that one task, one task of an issue at a time; while it
+  writes, the fields of the task are read only. Its answer is a proposal, laid over the task word by word, and
+  character by character for Chinese and Japanese: what would go is red and struck through, what would come is
+  green and underlined. "Accept" makes it the task, "Edit first" puts it into the fields, "Reject" drops it. A
+  proposal is never laid over a change that is not saved. When the plan changed since you asked and another
+  title stands at the place of the task, the proposal is shown as out of date and can only be dismissed. When
+  Argus cannot save an accepted proposal, the proposal is in sight again. A rewrite that failed says why, with
+  "Try again" and "Dismiss".
+- **When a model is called.** A plan and a refine are calls to the model you set for plans, and each starts only
+  with your click. A refine changes nothing of the issue before you accept it, and it is no part of the issue's
+  conversation. When Codex or Claude is that model, each refine leaves one session in that program's own list.
+- **Approve and start.** One click starts the work; no key does. The plan goes up into a chip in the strip over
+  the page (400 ms), then the message box comes up from the bottom (240 ms), and the page is the conversation.
+  "Approve and start" is off while no task is chosen, while every task is done and while the open sheet holds a
+  change that is not saved; a line says which.
+- **A plan written after the work has started** is approved from the conversation. The line over the message
+  box says "The plan is not approved" and names the first task, with "Approve and start" at its right. Nothing
+  moves on the page then. The same line shows for an issue from before 0.7.0 that still has tasks to do.
+- **The tasks go to the model one by one.** Argus sends the next chosen task when the one before ended well, and
+  ticks a task that is done. In the conversation each task begins with a quiet row, "Task 2" and its title. A line
+  over the message box says "Task 2 of 5" with the title and the last step; after "Stop" it says "Stopped before
+  task 3", after a failure "Task 3 failed" and why. Each has a button that names the task it sends, "Continue
+  with task 3": the next chosen task that is not done, and then the ones after it. When Argus itself stopped the
+  list (for example it was stopped or started again while a task ran, or four runs were going when the next
+  task was due), the line says that reason in place of the title. A
+  task that waits for its turn can still be changed, refined or left out. A message you type and send as a
+  question stays a message, also when it begins like the row of a task.
+- **The chip and the panel.** The chip in the strip says "Plan · 2 of 5", and "Stopped", "Failed" or "Done" with a
+  dot when the list is not simply at work. A click lets the panel of the issue grow out of the chip, and a second
+  click puts it back. The panel has the plan with its tasks at the top: a ticked box for what is done, a dot for
+  the task at work, a short line for what was left out. The tab that the panel folded to in 0.6.0 is gone, and so
+  is "Start" in the strip.
+- **Colours.** The rail and the sidebar are close to white, with thin light lines between the parts. The main
+  button is navy with white text (it was black in 0.6.0), and a light navy in the dark version. A card of the board has an
+  outlined chip with a dot and its words in the colour of its status, and the count over a column has that
+  colour. The line of a card shows its counts as small icons with numbers, and its tooltip says them in
+  words.
+- **The sidebar.** Under Projects the projects stand before the services. At most 8 services are listed, then
+  "Show all 20" lists the rest. Which groups are folded is remembered. Two projects of the same name each show the
+  folder above their own, and their own folders when they lie in the same one.
+- **One set of sizes.** A dialog is 360, 480 or 640 points wide: a question, a form, a list or a long text. A
+  sheet is 320, 480 or 640 wide. A message at the foot of a page is 320 wide; it goes after 5 seconds when it
+  says that something went well, and stays until it is closed when something failed. A button is 24 points high
+  in a row, 28 in the head of a page and 32 in a dialog. A question that deletes has a red button that says what
+  goes, such as "Delete issue" or "Delete context", and Return does not press it. A colour of a status in
+  Settings → Board takes a click in a room of 24 by 24.
+- **Reduce motion.** With that setting of macOS the plan, the message box and the panel do not move: what leaves
+  fades where it stands and what comes fades in at its place.
+- **What the engine gained.** A task has `detail` (at most 4,000 characters) and `skip` (left out of the run)
+  beside `title`, `files` and `done`. A longer detail that is sent with the tasks is refused with a sentence;
+  what a model writes beyond the limit, in a plan or in a rewritten task, is cut. In a plan, a numbered line
+  under a task is a line of its detail only when it stands two spaces or a tab deeper than the task.
+  `POST board/issues/<id>/run` with `{"mode":"work","queue":true}` approves a
+  plan and goes on with one that was stopped or failed; the issue then has `queue` with its state (`on`,
+  `stopped`, `failed`, `done`), the place of the task and the reason. `POST board/issues/<id>/refine` with the
+  place of a task and the ideas asks for a rewrite, `DELETE board/issues/<id>/refine` drops it or stops it, and
+  `GET board/issues/<id>/items` carries `"refine"` while there is one. A refine counts as one of the four runs
+  while the model writes. A list of tasks that does not run follows the tasks: it names "failed" only of the
+  task that failed, and drops the reason of a stop when another task becomes the next one. A run of work that
+  is not a task of the list ("Continue work") gets the whole list and ticks what Codex ticked. While a task is
+  worked on, a change that takes its title away is refused. A plan text that is edited by hand keeps what was
+  changed in the list alone. A record without the added keys is the one 0.6.0 wrote, and an engine of 0.6.0 reads a
+  record that has them; it drops them when it writes that issue again. The calls are described in
+  `docs/ARCHITECTURE.md` and `desktop/DESIGN.md`.
+- **Not in this version.**
+  - A plan that is written after the work has started has no page of its own. It is approved from the line over
+    the message box; its tasks are read in the panel and chosen in their sheets, and nothing moves at that
+    approval.
+  - Tasks are not added, removed or sorted in the list. Before the work starts that goes through the text of
+    the plan ("Edit" in the card), as in 0.6.0. After the work has started the text of the plan cannot be
+    edited: only "Make plan" in the message box writes a new plan, and its tasks need a new approval. The marks and the details of the tasks go when a model writes the
+    plan again.
+  - There is one proposal for an issue at a time, and it is kept only while the engine runs.
+  - A refine through Codex or Claude leaves a session in that program's own list; Argus does not remove it. In
+    Sessions it is named "Rewrite task 2:" with the title of the issue, not of the task.
+  - In a window narrower than 1,200 points the sheet of a task lies over the right part of the list and of the
+    bar at the foot; at the smallest width that includes "Approve and start".
+  - What moves is cut at its edges on the way, not drawn smaller.
+- **From the review.** AI reviewers read the code of this version. All 27 things they found were repaired, or
+  are named here; two were repaired in part. What stays, and what you can notice:
+  - With an engine of 0.6.0, which keeps no detail, a detail typed in the sheet stays "Not saved" after "Save",
+    and no line says why.
+  - When long folder names of projects of one name differ only in the middle, two rows of the sidebar can show
+    the same cut words; the tooltip of the row has the whole path.
+  - In an issue with a plan, a message whose first line reads exactly like "Task 2: some words", sent with
+    "Continue work", is drawn as the quiet row of a task.
+  - After an "Accept" that could not be saved, the proposal is back, but the field "Your ideas" is empty.
+  - When a plan is written again with fewer tasks while the sheet shows a task that is gone, the sheet shows
+    the last task, and what you typed for the task that is gone leaves the screen. It is kept while the app
+    runs and shows again only if that task comes back at its place.
+  - When a model writes a new plan without tasks after tasks were sent, the quiet rows of the old tasks are
+    drawn as messages.
+  - Three saves of one task that are sent before the first is answered, with more typed after the last, can
+    end in "The plan changed while you typed this."; then only "Discard" works.
+  - A proposal whose task got another title while the app was closed is not seen as out of date.
+  - In a narrow window with the panel open, a long reason in the line over the message box is cut early; its
+    tooltip has all of it.
+- **Not tried.** Nothing of this version was run against a real model or the real Codex and Claude programs: the
+  engine was tested with small test programs that answer in their place. The window was checked in pictures
+  drawn from sample data, light and dark, not in a real window, and the movements were seen as single pictures
+  at chosen moments. Some states were checked by tests alone and seen in no picture, among them a proposal that
+  waits under words that are not saved, a refused accept, and marks over Chinese or Japanese text.
+- Tests: 5,583 of the engine and 709 of the app pass.
+
 ## v0.6.0 (2026-12-28)
 
 The window of the app is laid out again, and the work of a project is in one place. Issues, chats, reviews and

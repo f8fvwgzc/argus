@@ -21,7 +21,7 @@ use gpui::{
 };
 use gpui_component::clipboard::Clipboard;
 use gpui_component::table::{Column, TableDelegate, TableState};
-use gpui_component::{IconName, WindowExt as _, h_flex, v_flex};
+use gpui_component::{IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 
 use crate::api::ApiError;
 use crate::api::models::{PromptRewrite, Prompts, Status};
@@ -29,6 +29,7 @@ use crate::log::info;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::cache;
+use crate::ui::overlay::{self, Side};
 use crate::ui::projects::style::tilde;
 use crate::ui::rules::{ROW, content_width};
 use crate::ui::sheet::{self, Col, Fact, Fit, Fitted, middle};
@@ -344,9 +345,9 @@ impl TableDelegate for PromptTable {
 pub fn open_prompt_sheet(prompt: Arc<PromptRewrite>, window: &mut Window, cx: &mut App) {
     window.open_sheet(cx, move |sheet, _, cx| {
         let p = theme::palette(cx);
-        sheet
-            .title(SharedString::from(format!("Prompt ({})", prompt.kind)))
-            .size(px(620.))
+        // As the session sheet: wide, and nothing over the table behind it.
+        overlay::sheet(sheet, Side::Wide, cx)
+            .title(overlay::sheet_title(format!("Prompt ({})", prompt.kind)))
             .child(
                 v_flex()
                     .gap(theme::MD)
@@ -446,9 +447,10 @@ pub fn rich_text(segments: &[(String, bool)], color: Hsla, cx: &App) -> StyledTe
     StyledText::new(text).with_runs(runs)
 }
 
-/// A small "copy to clipboard" button.
+/// A small "copy to clipboard" button: 24 by 24, the least for a click (the library's own is 20).
 pub fn copy_chip(id: impl Into<gpui::ElementId>, text: &str) -> AnyElement {
     Clipboard::new(id)
+        .small()
         .value(SharedString::from(text.to_string()))
         .tooltip("Copy")
         .into_any_element()

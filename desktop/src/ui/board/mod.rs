@@ -10,11 +10,14 @@
 //! - `issue.rs`: the page of one issue in its two phases, planned and then worked on, with
 //!   `conversation.rs` (the message box and what starts a run), `talk.rs` (what was said),
 //!   `place.rs` (its branch and worktree), `stages.rs` (Plan, Run, Speed, Review), `plan.rs`
-//!   (the tasks and their ticks), `panel.rs` (the floating panel of an issue that is worked on)
-//!   and `then.rs` (what comes after the run, in words).
+//!   (the tasks: chosen before the plan is approved, done after), `task_sheet.rs` (the sheet
+//!   one task is read, changed and refined in), `marks.rs` (what a proposal takes away and
+//!   adds, word by word), `panel.rs` (the floating panel of an issue that is worked on) and
+//!   `then.rs` (what comes after the run, in words).
 //! - `pending.rs`: which answers count while a change or the start of a run is on its way.
 //! - `after.rs`: what is known of an issue's work after its run, and when the engine is asked.
-//! - `engine_samples.rs` (tests only): answers of a real engine of 0.6.0, read with the app's types.
+//! - `engine_samples.rs` (tests only): answers of a real engine of 0.6.0 and of 0.7.0, read with
+//!   the app's types.
 
 mod after;
 mod card;
@@ -26,6 +29,7 @@ pub mod data;
 mod engine_samples;
 mod filter;
 mod issue;
+mod marks;
 mod panel;
 mod pending;
 mod place;
@@ -33,6 +37,7 @@ mod plan;
 mod stages;
 mod statuses;
 mod talk;
+mod task_sheet;
 mod then;
 
 use gpui::{AppContext as _, Context, Entity, IntoElement, Render, Subscription, Window};

@@ -90,7 +90,7 @@ impl IconRail {
             .map(|rail| {
                 let mark = works.mark(rail);
                 let dot =
-                    mark.map(|mark| style::dot(SharedString::from(format!("rail-dot-{rail:?}")), mark, px(6.), p));
+                    mark.map(|mark| style::dot(SharedString::from(format!("rail-dot-{rail:?}")), mark, theme::DOT, p));
                 let name = format!("{} ({})", rail.label(), rail.shortcut());
                 let words = match chats::words::at_work(open_chats).filter(|_| rail == Rail::Projects) {
                     Some(at_work) => format!("{name}\nChats: {at_work}"),
@@ -132,7 +132,8 @@ impl IconRail {
             .id("rail-engine")
             .flex_none()
             .w(px(parts::RAIL_BUTTON))
-            .h(px(20.))
+            // The dot is small; what is clicked is as high as the smallest button.
+            .h(theme::BUTTON_SMALL)
             .justify_center()
             .cursor_pointer()
             .tooltip(move |window, cx| Tooltip::new(words.clone()).build(window, cx))
@@ -140,7 +141,7 @@ impl IconRail {
                 // The window is open: it was clicked in.
                 state.update(cx, |s, cx| s.go(|at| at.show_settings(Some(page)), cx))
             })
-            .child(div().size(px(7.)).rounded_full().bg(color))
+            .child(parts::dot(color))
             .into_any_element()
     }
 }

@@ -29,10 +29,9 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, WeakEntity, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonGroup};
-use gpui_component::notification::Notification;
 use gpui_component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Disableable as _, IconName, Selectable as _, Sizable as _, Size, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, IconName, Selectable as _, Sizable as _, Size, h_flex, v_flex};
 
 use crate::api::models::{Cohort, RuleRow, Settings, SettingsPatch, Status, Thresholds};
 use crate::api::{self, ApiError};
@@ -40,6 +39,7 @@ use crate::log::info;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::cache::{self, num_cell};
+use crate::ui::overlay::{self, ButtonHeights as _, Notice};
 use crate::ui::sheet::{self, Col, Fact, Fit, Fitted, middle};
 use crate::ui::widgets::{self, UNKNOWN, counted, n, pct, rate};
 
@@ -434,6 +434,7 @@ pub(crate) fn mode_buttons(
             let selected = selected == Some(ix);
             Button::new(*label)
                 .label(*label)
+                .h(theme::BUTTON_SMALL)
                 .selected(selected)
                 .text_color(if selected { p.accent } else { p.dim })
                 .when(selected, |button| button.bg(p.accent_soft))
@@ -947,18 +948,14 @@ impl RulesView {
                         if let Some(pending) = this.pending.get_mut(&id) {
                             pending.done(seen);
                         }
-                        window.push_notification(
-                            Notification::success(format!("\"{}\" now runs {}.", in_words(&id).0, mode_phrase(mode))),
-                            cx,
-                        );
+                        Notice::ok(format!("\"{}\" now runs {}.", in_words(&id).0, mode_phrase(mode))).show(window, cx);
                     }
                     Err(error) => {
                         this.pending.remove(&id);
                         info!("rule mode change failed: {error:?}");
-                        window.push_notification(
-                            Notification::error(error_text(&error)).title("The rule was not changed"),
-                            cx,
-                        );
+                        Notice::failed(error_text(&error))
+                            .title("The rule was not changed")
+                            .show(window, cx);
                     }
                 }
                 this.state.update(cx, |s, cx| s.refresh(cx));
@@ -982,21 +979,13 @@ impl RulesView {
              the rule's mode again, and its recovery rate is counted afresh from now."
         )
         .into();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let view = view.clone();
-            let id = id.clone();
-            alert
-                .title(title.clone())
-                .description(description.clone())
-                .show_cancel(true)
-                .ok_text("Re-enable")
-                .cancel_text("Cancel")
-                .on_ok(move |_, window, cx| {
-                    let id = id.clone();
-                    view.update(cx, |this, cx| this.clear_demotion(id, window, cx)).ok();
-                    true
-                })
-        });
+        overlay::Question::new(title)
+            .text(description)
+            .ok("Re-enable")
+            .ask(window, cx, move |window, cx| {
+                let id = id.clone();
+                view.update(cx, |this, cx| this.clear_demotion(id, window, cx)).ok();
+            });
     }
 
     /// `POST settings {"clear_demotion": <id>}`, the page's Re-enable.
@@ -1020,19 +1009,16 @@ impl RulesView {
             this.update_in(cx, |this, window, cx| {
                 this.enabling = None;
                 match result {
-                    Ok(_) => window.push_notification(
-                        Notification::success(format!(
-                            "\"{}\" is re-enabled: new outputs get its mode again.",
-                            in_words(&id).0
-                        )),
-                        cx,
-                    ),
+                    Ok(_) => Notice::ok(format!(
+                        "\"{}\" is re-enabled: new outputs get its mode again.",
+                        in_words(&id).0
+                    ))
+                    .show(window, cx),
                     Err(error) => {
                         info!("re-enable failed: {error:?}");
-                        window.push_notification(
-                            Notification::error(error_text(&error)).title("The rule was not re-enabled"),
-                            cx,
-                        );
+                        Notice::failed(error_text(&error))
+                            .title("The rule was not re-enabled")
+                            .show(window, cx);
                     }
                 }
                 this.state.update(cx, |s, cx| s.refresh(cx));
@@ -1070,7 +1056,7 @@ impl RulesView {
                     .child(
                         Button::new(("rule-enable", ix))
                             .label("Re-enable")
-                            .xsmall()
+                            .dense()
                             .outline()
                             .flex_none()
                             .loading(enabling)

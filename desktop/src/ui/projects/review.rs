@@ -38,6 +38,7 @@ use crate::api::projects::{FileDiff, Review, ReviewFile, Worktree, diff_path, re
 use crate::log::info;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
+use crate::ui::overlay::ButtonHeights as _;
 use crate::ui::widgets;
 
 /// Prefs key of the viewed marks.
@@ -788,7 +789,7 @@ impl ReviewView {
                 s.child(
                     Button::new("review-mark-viewed")
                         .label(if viewed { "Viewed" } else { "Mark viewed" })
-                        .xsmall()
+                        .dense()
                         .when(viewed, |b| b.ghost())
                         .when(!viewed, |b| b.outline())
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_viewed(f.clone(), !viewed, cx))),

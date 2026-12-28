@@ -12,11 +12,11 @@ use gpui::{
     PathPromptOptions, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::table::{TableEvent, TableState};
-use gpui_component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use serde_json::json;
 
 use super::blank::Blank;
@@ -35,7 +35,7 @@ use crate::theme::{self, Palette};
 use crate::ui::rules::ROW;
 use crate::ui::sheet::{Col, Fact, Pair, facts, fit, fold, rows_that_fit, sheet, table_box};
 use crate::ui::widgets::{self, Tone};
-use crate::ui::{cache, icons, parts, prompts};
+use crate::ui::{cache, icons, overlay, parts, prompts};
 
 /// What the page has over the list of functions.
 const ABOVE: f32 = 420.;
@@ -283,20 +283,14 @@ impl ProfilesView {
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.shown().cloned() else { return };
         let view = cx.weak_entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (view, id) = (view.clone(), profile.id.clone());
-            alert
-                .title("Delete profile")
-                .description("Argus forgets what it read. The file the profile came from stays where it is.")
-                .child(div().child(profile.title.clone()))
-                .show_cancel(true)
-                .ok_text("Delete")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    view.update(cx, |this, cx| this.delete(id.clone(), cx)).ok();
-                    true
-                })
-        });
+        let id = profile.id.clone();
+        overlay::Question::new("Delete this profile?")
+            .text("Argus forgets what it read. The file the profile came from stays where it is.")
+            .about(profile.title.clone())
+            .deletes("Delete profile")
+            .ask(window, cx, move |_, cx| {
+                view.update(cx, |this, cx| this.delete(id.clone(), cx)).ok();
+            });
     }
 
     fn delete(&mut self, id: String, cx: &mut Context<Self>) {
@@ -452,7 +446,7 @@ impl ProfilesView {
             .child(div().w(px(240.)).flex_none().child(search_field(&self.search, p)))
             .child(self.import_button(false, cx))
             .child(
-                parts::icon_button("profile-menu", icons::more(), "More").dropdown_menu(move |menu, _, _| {
+                parts::row_button("profile-menu", icons::more(), "More").dropdown_menu(move |menu, _, _| {
                     let view = menu_view.clone();
                     menu.item(
                         PopupMenuItem::new("Delete this profile…").on_click(move |_, window, cx| {

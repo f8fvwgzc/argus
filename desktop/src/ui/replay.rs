@@ -18,10 +18,9 @@ use gpui::{
     px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::notification::Notification;
 use gpui_component::spinner::Spinner;
 use gpui_component::table::{Column, TableDelegate, TableState};
-use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 
 use crate::api::models::{CommandFamily, CorrectedCommand, Discover};
 use crate::api::{self, DEFAULT_DAEMON};
@@ -29,6 +28,7 @@ use crate::log::info;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::cache::{self, note};
+use crate::ui::overlay::Notice;
 use crate::ui::parts;
 use crate::ui::prompts::{api_error_kind, api_error_text};
 use crate::ui::rules::{ROW, content_width};
@@ -515,20 +515,18 @@ impl ReplayView {
                             d.families.len(),
                             d.corrected.len()
                         );
-                        window.push_notification(
-                            Notification::success(format!(
-                                "Replayed {} of the last {}.",
-                                counted(d.files, "session"),
-                                counted(d.days, "day")
-                            )),
-                            cx,
-                        );
+                        Notice::ok(format!(
+                            "Replayed {} of the last {}.",
+                            counted(d.files, "session"),
+                            counted(d.days, "day")
+                        ))
+                        .show(window, cx);
                         this.phase = Phase::Done(Box::new(this.show(&d, cx)));
                     }
                     Err(error) => {
                         info!("replay failed in {ms} ms: {}", api_error_kind(&error));
                         let text = api_error_text(&error);
-                        window.push_notification(Notification::error(text.clone()), cx);
+                        Notice::failed(text.clone()).show(window, cx);
                         this.phase = Phase::Failed(text.into());
                     }
                 }

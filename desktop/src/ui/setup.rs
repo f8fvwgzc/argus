@@ -667,10 +667,8 @@ impl Render for SetupView {
                         image is ejected or the Mac restarts.";
             widgets::text_banner(Tone::Warn, text, &p)
         });
-        let close = Button::new("setup-close")
+        let close = parts::head_button("setup-close")
             .label(if ready { "Done" } else { "Not now" })
-            .small()
-            .rounded(theme::RADIUS_BUTTON)
             .when(ready, |b| b.primary())
             .disabled(busy.is_some())
             .on_click(cx.listener(|this, _, _, cx| this.set_open(false, cx)));

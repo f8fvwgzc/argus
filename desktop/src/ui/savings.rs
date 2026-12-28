@@ -38,11 +38,10 @@ use gpui::{
 };
 use gpui_component::button::Button;
 use gpui_component::input::{InputEvent, InputState, NumberInput};
-use gpui_component::notification::Notification;
 use gpui_component::spinner::Spinner;
 use gpui_component::table::{Column, TableDelegate, TableState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 
 use crate::api;
 use crate::api::models::{
@@ -53,6 +52,7 @@ use crate::log::info;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::cache::{self, num_cell, text_cell};
+use crate::ui::overlay::{ButtonHeights as _, Notice};
 use crate::ui::parts;
 use crate::ui::rules::{PendingMode, ROW, TWO_LINES, content_width, error_text, mode_buttons, number_over};
 use crate::ui::sheet::{self, Col, Fact, Fit, Fitted, Pair, middle};
@@ -1270,21 +1270,19 @@ impl SavingsView {
                         if let Some(pending) = this.pending.get_mut(&idea) {
                             pending.done(seen);
                         }
-                        window
-                            .push_notification(Notification::success(format!("{}: {}.", idea.name(), label(mode))), cx);
+                        Notice::ok(format!("{}: {}.", idea.name(), label(mode))).show(window, cx);
                     }
                     Ok(saved) => {
                         this.pending.remove(&idea);
                         let text = format!("It stays on {}.", label(idea.mode(&saved)));
-                        window.push_notification(Notification::error(text).title("The test was not changed"), cx);
+                        Notice::failed(text).title("The test was not changed").show(window, cx);
                     }
                     Err(error) => {
                         this.pending.remove(&idea);
                         info!("changing a test failed: {error:?}");
-                        window.push_notification(
-                            Notification::error(error_text(&error)).title("The test was not changed"),
-                            cx,
-                        );
+                        Notice::failed(error_text(&error))
+                            .title("The test was not changed")
+                            .show(window, cx);
                     }
                 }
                 this.state.update(cx, |s, cx| s.refresh(cx));
@@ -1324,15 +1322,14 @@ impl SavingsView {
                     Ok(saved) => {
                         // The daemon stores a value outside 0-1 as 0: say what it kept.
                         let kept = js_string(saved.holdout_share);
-                        window.push_notification(Notification::success(format!("Share held out: {kept}.")), cx);
+                        Notice::ok(format!("Share held out: {kept}.")).show(window, cx);
                         this.share.update(cx, |input, cx| input.set_value(kept, window, cx));
                     }
                     Err(error) => {
                         info!("saving the holdout share failed: {error:?}");
-                        window.push_notification(
-                            Notification::error(error_text(&error)).title("The share was not saved"),
-                            cx,
-                        );
+                        Notice::failed(error_text(&error))
+                            .title("The share was not saved")
+                            .show(window, cx);
                     }
                 }
                 this.state.update(cx, |s, cx| s.refresh(cx));
@@ -1394,11 +1391,11 @@ impl SavingsView {
             .gap(theme::SM)
             .text_size(theme::CAPTION)
             .child(div().text_color(p.dim).child("Share held out"))
-            .child(NumberInput::new(&self.share).xsmall().w(px(96.)))
+            .child(NumberInput::new(&self.share).small().w(px(96.)))
             .child(
                 Button::new("holdout-save")
                     .label("Save")
-                    .xsmall()
+                    .dense()
                     .loading(saving)
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| this.save_share(window, cx))),
@@ -1612,7 +1609,7 @@ impl SavingsView {
                 .child(
                     Button::new("whatif-retry")
                         .label("Retry")
-                        .xsmall()
+                        .dense()
                         .flex_none()
                         .on_click(cx.listener(|this, _, _, cx| this.load_whatif(cx))),
                 )

@@ -8,10 +8,23 @@
 //! - **After the run.** What is known of an issue's work once files were changed
 //!   ([`BoardData::after`]), asked for by the rules of `after.rs`.
 //!
+//! - **Before approval.** Which tasks of a plan go to the run ([`BoardData::choose_task`],
+//!   [`BoardData::choose_all_tasks`]), the approval itself ([`BoardData::approve`]: the tasks then
+//!   go to the model one by one, and [`BoardData::continue_queue`] goes on after a stop), and
+//!   what a model proposes for one task after the user's ideas ([`BoardData::refine`] and what
+//!   follows it). A proposal lives in the running engine only; here it is kept per issue as it
+//!   arrives with the conversation ([`BoardData::take_refine`]). It names its task by place, so
+//!   the title of the task it was asked for is kept beside it: when another title stands at that
+//!   place, the proposal is out of date ([`BoardData::refine_out_of_date`]) and is not accepted.
+//! - **The tasks are sent as a whole list**, and the engine takes the list as it comes: one that
+//!   was made from an older copy would take away a tick the engine set meanwhile. So nothing
+//!   outside this file sends a list. A view says what changes ([`TaskChange`]), and the list is
+//!   made from the newest issue here at the moment it is sent.
+//!
 //! A change shows at once and is sent in the background; the daemon's answer replaces the row. A
 //! poll that was on its way while something changed is thrown away, so a card never jumps back
 //! (`pending.rs`).
-//! Titles, texts and plans are the user's: never logged.
+//! Titles, texts, plans, tasks and the user's ideas for a task are the user's: never logged.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,14 +36,16 @@ use serde_json::{Value, json};
 
 use super::after::{AfterFacts, Ask};
 use super::pending::{Pending, not_started};
+use super::plan;
 use crate::api::board::{
-    self, After, BoardContext, BoardResponse, Column, ColumnsResponse, Issue, IssueRun, PlanTask, Routes,
+    self, After, BoardContext, BoardResponse, Column, ColumnsResponse, Issue, IssueRun, PlanTask, Refine, Routes,
 };
 use crate::api::providers::Use;
 use crate::api::{ApiError, Client};
 use crate::state::{AppState, RepoTab};
 use crate::ui::composer::Unsent;
 use crate::ui::projects::data::{Fetch, delete, fetch, fetch_slow, post, post_slow};
+use crate::ui::projects::fixtures;
 use crate::ui::widgets::{Tone, unix_now};
 
 /// How often the board is asked for while it is shown, and while a model works on an issue.
@@ -119,6 +134,203 @@ fn words(mode: &str) -> &'static str {
     }
 }
 
+/// What is shown as said when a run is started: the user's words, else the words of the button.
+/// An approval is shown as the engine will write the first task down, so that the line does not
+/// change when the conversation has it: "Task 2: <title>", and with words of the user's an empty
+/// line and the words under it.
+fn said_for(mode: &str, queue: Option<&Issue>, message: &str) -> SharedString {
+    let task = queue.and_then(task_words);
+    match (message.trim(), task) {
+        ("", Some(task)) => task.into(),
+        ("", None) => words(mode).into(),
+        (message, Some(task)) => format!("{task}\n\n{message}").into(),
+        (message, None) => message.to_string().into(),
+    }
+}
+
+/// "Task 2: <title>": how the engine writes down the task a queue sends next.
+fn task_words(issue: &Issue) -> Option<String> {
+    let at = issue.next_task()?;
+    Some(format!("Task {}: {}", at + 1, issue.tasks[at].title))
+}
+
+/// A refine as it is shown from the click on, until the engine has answered: it runs.
+fn refine_started(at: usize) -> Refine {
+    Refine {
+        task: at as i64,
+        state: "running".into(),
+        ..Default::default()
+    }
+}
+
+/// A refine that the engine did not take, with its words: the sheet says why and offers to try
+/// again, as it does when the model failed.
+fn refine_refused(at: usize, why: String) -> Refine {
+    Refine {
+        task: at as i64,
+        state: "failed".into(),
+        error: Some(why),
+        ..Default::default()
+    }
+}
+
+/// The task a rewrite was asked for, as it stood then. A proposal names its task by its place in
+/// the list alone; the title says whether that place still holds the task that was meant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AskedFor {
+    at: usize,
+    title: String,
+}
+
+impl AskedFor {
+    /// The task at the place a refine names, as the list has it now. `None` without such a task.
+    fn seen(tasks: &[PlanTask], refine: &Refine) -> Option<Self> {
+        let at = refine.place()?;
+        Some(Self {
+            at,
+            title: tasks.get(at)?.title.clone(),
+        })
+    }
+}
+
+/// The plan changed since a rewrite was asked for: no task stands at the place the refine
+/// names, or the task there has another title than the one it was asked for (a task was
+/// removed, added or put elsewhere, the plan was written anew, or the title was changed).
+/// Accepting it could change the wrong task. `asked`: what was kept when it was asked for;
+/// without that (or when it is of another place) only a missing task says so.
+fn out_of_date(tasks: &[PlanTask], refine: &Refine, asked: Option<&AskedFor>) -> bool {
+    let Some(task) = refine.place().and_then(|at| tasks.get(at)) else {
+        return true;
+    };
+    asked
+        .filter(|asked| Some(asked.at) == refine.place())
+        .is_some_and(|asked| asked.title != task.title)
+}
+
+/// The tasks of an issue with the proposal in place of its task: what accepting sends. `None`
+/// when there is nothing to accept: the proposal is not done, its task is gone, or the plan
+/// changed since it was asked for ([`out_of_date`]).
+fn accepted(tasks: &[PlanTask], refine: &Refine, asked: Option<&AskedFor>) -> Option<Vec<PlanTask>> {
+    let at = refine.place().filter(|_| refine.is_done())?;
+    if out_of_date(tasks, refine, asked) {
+        return None;
+    }
+    let mut tasks = tasks.to_vec();
+    let task = tasks.get_mut(at)?;
+    *task = refine.applied_to(task);
+    Some(tasks)
+}
+
+/// What an accept takes out of sight until the engine has answered: the proposal, the task it
+/// was asked for, and its task as it stood before and as it is shown since. When the engine
+/// does not take the tasks, it still has the proposal: all of this is put back.
+#[derive(Debug, Clone, PartialEq)]
+struct Accepting {
+    refine: Refine,
+    asked: Option<AskedFor>,
+    at: usize,
+    before: PlanTask,
+    shown: PlanTask,
+}
+
+impl Accepting {
+    /// What is kept of the proposal of an issue with these tasks, when it can be accepted
+    /// ([`accepted`]), and the list that is sent.
+    fn of(tasks: &[PlanTask], refine: &Refine, asked: Option<&AskedFor>) -> Option<(Self, Vec<PlanTask>)> {
+        let new = accepted(tasks, refine, asked)?;
+        let at = refine.place()?;
+        let kept = Self {
+            refine: refine.clone(),
+            asked: asked.cloned(),
+            at,
+            before: tasks.get(at)?.clone(),
+            shown: new.get(at)?.clone(),
+        };
+        Some((kept, new))
+    }
+
+    /// The task is shown again as it stood before the accept, unless something else changed
+    /// it meanwhile.
+    fn take_back(&self, tasks: &mut [PlanTask]) {
+        if let Some(task) = tasks.get_mut(self.at).filter(|task| **task == self.shown) {
+            *task = self.before.clone();
+        }
+    }
+
+    /// The proposal is in sight again, with the task it was asked for, unless another one was
+    /// asked for meanwhile: that one is the newer.
+    fn put_back(self, id: &str, refines: &mut HashMap<String, Refine>, asked: &mut HashMap<String, AskedFor>) {
+        if refines.contains_key(id) {
+            return;
+        }
+        refines.insert(id.to_string(), self.refine);
+        match self.asked {
+            Some(was) => asked.insert(id.to_string(), was),
+            None => asked.remove(id),
+        };
+    }
+}
+
+/// One change to the tasks of an issue's plan. It says what changes and carries no list: the
+/// list that is sent is made from the newest issue at the moment it is sent ([`TaskChange::on`]),
+/// so a tick the engine set meanwhile is never taken away by an older copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskChange {
+    /// The task at `at` is done, or not.
+    Tick { at: usize, done: bool },
+    /// The task at `at` goes with the run, or is left out of it.
+    Choose { at: usize, on: bool },
+    /// Every task that is not done goes with the run, or every one is left out.
+    ChooseAll { on: bool },
+    /// The task at `at` gets these words. Its tick and its choice stay as the newest list has them.
+    Words {
+        at: usize,
+        title: String,
+        files: Vec<String>,
+        detail: String,
+    },
+}
+
+impl TaskChange {
+    /// `tasks` with this change: what is sent as the issue's `tasks`. `None` when nothing
+    /// changes, or there is no such task: nothing is sent then.
+    pub fn on(&self, tasks: &[PlanTask]) -> Option<Vec<PlanTask>> {
+        match self {
+            Self::Tick { at, done } => plan::ticked(tasks, *at, *done),
+            Self::Choose { at, on } => plan::chosen(tasks, *at, *on),
+            Self::ChooseAll { on } => plan::chosen_all(tasks, *on),
+            Self::Words {
+                at,
+                title,
+                files,
+                detail,
+            } => {
+                let task = tasks.get(*at)?;
+                let new = PlanTask {
+                    title: title.clone(),
+                    files: files.clone(),
+                    detail: detail.clone(),
+                    ..task.clone()
+                };
+                if new.title.trim().is_empty() || new == *task {
+                    return None;
+                }
+                let mut tasks = tasks.to_vec();
+                tasks[*at] = new;
+                Some(tasks)
+            }
+        }
+    }
+}
+
+/// Starts a run. With the sample data a start is answered at once by the samples themselves.
+fn post_run(client: &Client, path: &str, body: &Value) -> Result<Issue, ApiError> {
+    if fixtures::enabled() {
+        return post(client, path, body);
+    }
+    post_slow(client, path, body)
+}
+
 /// Issues and contexts of every project.
 pub struct BoardData {
     state: Entity<AppState>,
@@ -132,6 +344,10 @@ pub struct BoardData {
     kinds: Arc<Vec<Column>>,
     /// What is known of the work of an issue after its run.
     after: AfterFacts,
+    /// What a model proposes for one task of an issue, or still writes, by issue id.
+    refines: HashMap<String, Refine>,
+    /// The task each of them was asked for, as it stood then.
+    asked: HashMap<String, AskedFor>,
     /// The board was on the screen the last time the place changed.
     shown: bool,
     /// The chosen project the poll was started anew for, to get its columns at once.
@@ -156,6 +372,8 @@ impl BoardData {
             columns: HashMap::new(),
             kinds: Arc::new(board::default_columns()),
             after: AfterFacts::default(),
+            refines: HashMap::new(),
+            asked: HashMap::new(),
             shown: false,
             columns_asked: None,
             columns_page: None,
@@ -224,6 +442,26 @@ impl BoardData {
     /// GitHub is being asked about the pull request of this issue.
     pub fn after_checking(&self, issue: &str) -> bool {
         self.after.is_checking(issue)
+    }
+
+    /// What a model proposes for one task of this issue after the user's ideas, or still
+    /// writes, or failed to write. `None`: nothing was asked for, or it was accepted or dropped.
+    pub fn refine_of(&self, issue: &str) -> Option<&Refine> {
+        self.refines.get(issue)
+    }
+
+    /// A model writes a proposal for a task of this issue: the conversation is asked again
+    /// until it is here.
+    pub fn refining(&self, issue: &str) -> bool {
+        self.refine_of(issue).is_some_and(Refine::is_running)
+    }
+
+    /// The plan of this issue changed since its refine was asked for: the task it names by
+    /// place is gone, or another title stands there. Such a proposal is shown as out of date
+    /// and can only be dismissed.
+    pub fn refine_out_of_date(&self, issue: &str) -> bool {
+        let refine = self.issue(issue).zip(self.refine_of(issue));
+        refine.is_some_and(|(of, refine)| out_of_date(&of.tasks, refine, self.asked.get(issue)))
     }
 
     /// Open issues of a project.
@@ -508,6 +746,39 @@ impl BoardData {
         cx.notify();
     }
 
+    /// Takes what came with the conversation of an issue about a proposal for one of its tasks,
+    /// asked for at `changes`: the proposal, or `None` when the engine has none.
+    pub fn take_refine(&mut self, issue: &str, refine: Option<Refine>, changes: u64, cx: &mut Context<Self>) {
+        let kept = self.refines.get(issue);
+        // What failed stays until the user drops it or asks again: an engine that refused the
+        // request, or was started again, has nothing to say about it.
+        let failed = kept.is_some_and(Refine::is_failed) && refine.is_none();
+        if self.pending.is_stale(changes) || failed || kept == refine.as_ref() {
+            return;
+        }
+        match refine {
+            Some(refine) => {
+                // One that was not asked for in this window (the app was started again, or
+                // another window asked): the task that stands at its place when it is first
+                // seen is taken as the one it was asked for.
+                let known = self.asked.get(issue).map(|asked| asked.at);
+                if known != refine.place() || known.is_none() {
+                    let seen = self.issue(issue).and_then(|of| AskedFor::seen(&of.tasks, &refine));
+                    match seen {
+                        Some(seen) => self.asked.insert(issue.to_string(), seen),
+                        None => self.asked.remove(issue),
+                    };
+                }
+                self.refines.insert(issue.to_string(), refine);
+            }
+            None => {
+                self.refines.remove(issue);
+                self.asked.remove(issue);
+            }
+        }
+        cx.notify();
+    }
+
     // ---------------------------------------------------------------- changes
 
     /// Sends a change. `done` gets the answer; an error is shown and the board is asked for again.
@@ -712,22 +983,127 @@ impl BoardData {
         self.edit_issue(id, board::service_fields(service), |issue| issue.service = shown, cx);
     }
 
-    /// Replaces the steps of an issue's plan: edited, put in another order, or ticked.
-    pub fn set_tasks(&mut self, id: &str, tasks: Vec<PlanTask>, cx: &mut Context<Self>) {
+    /// Sends the tasks of an issue's plan with one change, made from the issue as it is here at
+    /// this moment: the newest the engine told. Nothing is sent when the change changes nothing.
+    pub fn change_tasks(&mut self, id: &str, change: TaskChange, cx: &mut Context<Self>) {
+        let tasks = self.issue(id).and_then(|issue| change.on(&issue.tasks));
+        if let Some(tasks) = tasks {
+            self.set_tasks(id, tasks, cx);
+        }
+    }
+
+    /// Replaces the steps of an issue's plan. Not for a view: a list a view kept may be older
+    /// than what the engine has ([`Self::change_tasks`]).
+    fn set_tasks(&mut self, id: &str, tasks: Vec<PlanTask>, cx: &mut Context<Self>) {
         let patch = board::tasks_fields(&tasks);
         self.edit_issue(id, patch, |issue| issue.tasks = tasks, cx);
     }
 
     /// Ticks the step at `at` of an issue's plan, or takes the tick away.
     pub fn tick_task(&mut self, id: &str, at: usize, done: bool, cx: &mut Context<Self>) {
-        let Some(mut tasks) = self.issue(id).map(|issue| issue.tasks.clone()) else {
+        self.change_tasks(id, TaskChange::Tick { at, done }, cx);
+    }
+
+    /// Chooses the task at `at` of an issue's plan for the run, or leaves it out of it.
+    pub fn choose_task(&mut self, id: &str, at: usize, chosen: bool, cx: &mut Context<Self>) {
+        self.change_tasks(id, TaskChange::Choose { at, on: chosen }, cx);
+    }
+
+    /// Chooses every task of an issue's plan that is not done for the run, or leaves all out.
+    pub fn choose_all_tasks(&mut self, id: &str, chosen: bool, cx: &mut Context<Self>) {
+        self.change_tasks(id, TaskChange::ChooseAll { on: chosen }, cx);
+    }
+
+    /// Asks a model to rewrite the task at `at` of an issue after the user's ideas. It is shown
+    /// as running at once; the proposal arrives with the conversation ([`Self::take_refine`]).
+    /// One that the engine does not take is shown as failed, with its words. Nothing of the
+    /// issue changes before the user accepts.
+    pub fn refine(&mut self, id: &str, at: usize, note: String, cx: &mut Context<Self>) {
+        let Some(title) = self
+            .issue(id)
+            .and_then(|issue| Some(issue.tasks.get(at)?.title.clone()))
+        else {
             return;
         };
-        match tasks.get_mut(at) {
-            Some(task) if task.done != done => task.done = done,
-            _ => return,
+        self.asked.insert(id.to_string(), AskedFor { at, title });
+        self.refines.insert(id.to_string(), refine_started(at));
+        let (path, body) = (board::refine_path(id), board::refine_body(at, &note));
+        let id = id.to_string();
+        self.pending.sent();
+        let answered = move |this: &mut Self, answer: Result<Refine, ApiError>, _: &mut Context<Self>| {
+            this.pending.answered();
+            // Dropped meanwhile: the answer is of something the user no longer waits for.
+            if !this.refines.contains_key(&id) {
+                return;
+            }
+            let refine = answer.unwrap_or_else(|error| refine_refused(at, error.to_string()));
+            this.refines.insert(id, refine);
+        };
+        self.call(move |c| post::<Refine>(c, &path, &body), answered, cx);
+    }
+
+    /// Drops what a model proposed for a task of this issue, and stops it while it writes.
+    pub fn drop_refine(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.refines.remove(id).is_none() {
+            return;
         }
-        self.set_tasks(id, tasks, cx);
+        self.asked.remove(id);
+        let path = board::refine_path(id);
+        self.pending.sent();
+        // Whatever the engine says (`{"deleted": true}`, also when it had none): the user is
+        // done with it, and an engine that was started again has none to drop.
+        let answered = |this: &mut Self, _: Result<Value, ApiError>, _: &mut Context<Self>| this.pending.answered();
+        self.call(move |c| delete(c, &path), answered, cx);
+    }
+
+    /// Accepts what a model proposed: the task becomes the proposal (its tick and its choice
+    /// stay), and then the proposal is dropped, in that order. Both show at once. When the
+    /// engine does not take the tasks, it says why and still has the proposal: the proposal is
+    /// in sight again at once and the task is shown as it stood before, so the user can accept
+    /// once more or reject it. The list is made from the issue as it is here now, and nothing
+    /// is sent for a proposal that is out of date ([`Self::refine_out_of_date`]).
+    pub fn accept_refine(&mut self, id: &str, cx: &mut Context<Self>) {
+        let accepting = self
+            .issue(id)
+            .zip(self.refine_of(id))
+            .and_then(|(issue, refine)| Accepting::of(&issue.tasks, refine, self.asked.get(id)));
+        let Some((kept, tasks)) = accepting else { return };
+        self.refines.remove(id);
+        self.asked.remove(id);
+        let patch = board::tasks_fields(&tasks);
+        self.edit(|board| {
+            if let Some(issue) = board.issues.iter_mut().find(|i| i.id == id) {
+                issue.tasks = tasks;
+                issue.updated_at = unix_now();
+            }
+        });
+        let (issue, refine, id) = (board::issue_path(id), board::refine_path(id), id.to_string());
+        self.pending.sent();
+        let answered = move |this: &mut Self, answer: Result<Issue, ApiError>, cx: &mut Context<Self>| {
+            this.pending.answered();
+            match answer {
+                Ok(issue) => this.put_issue(issue),
+                Err(error) => {
+                    this.edit(|board| {
+                        if let Some(issue) = board.issues.iter_mut().find(|i| i.id == id) {
+                            kept.take_back(&mut issue.tasks);
+                        }
+                    });
+                    kept.put_back(&id, &mut this.refines, &mut this.asked);
+                    this.say(error.to_string(), cx);
+                }
+            }
+        };
+        self.call(
+            move |c| {
+                let saved = post::<Issue>(c, &issue, &patch)?;
+                // The task is saved: an engine that has no proposal any more is no problem.
+                delete(c, &refine).ok();
+                Ok(saved)
+            },
+            answered,
+            cx,
+        );
     }
 
     /// Replaces the columns of a project's board with this list, in order (a column without an id
@@ -776,15 +1152,28 @@ impl BoardData {
     /// Starts a run on an issue. The daemon answers once the model runs; until then the polls say
     /// what is being prepared. A message that was not sent goes back to its box.
     pub fn run(&mut self, id: &str, mode: &'static str, message: String, cx: &mut Context<Self>) {
+        self.start(id, mode, false, message, cx);
+    }
+
+    /// Approves the plan of an issue and starts its work: the chosen tasks go to the model one
+    /// by one, the next when the turn before ended well. The request is a run with `queue`; it
+    /// is shown at once as a run that starts, as [`Self::run`] is. `message`: words of the
+    /// user's that go with it, or none.
+    pub fn approve(&mut self, id: &str, message: String, cx: &mut Context<Self>) {
+        self.start(id, "work", true, message, cx);
+    }
+
+    /// Goes on with a queue that was stopped or failed: the next chosen task that is not done.
+    pub fn continue_queue(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.start(id, "work", true, String::new(), cx);
+    }
+
+    fn start(&mut self, id: &str, mode: &'static str, queue: bool, message: String, cx: &mut Context<Self>) {
         let path = board::run_path(id);
-        let mut body = json!({ "mode": mode });
-        let said = match message.trim() {
-            "" => words(mode).into(),
-            message => SharedString::from(message.to_string()),
-        };
+        let body = board::run_body(mode, queue, &message);
+        let said = said_for(mode, self.issue(id).filter(|_| queue), &message);
         let mut unsent = None;
         if !message.is_empty() {
-            body["message"] = message.clone().into();
             unsent = Some(Unsent {
                 to: Some(id.to_string().into()),
                 text: message,
@@ -815,7 +1204,7 @@ impl BoardData {
                 }
             }
         };
-        self.call(move |c| post_slow::<Issue>(c, &path, &body), answered, cx);
+        self.call(move |c| post_run(c, &path, &body), answered, cx);
         self.start_poll(cx);
     }
 
@@ -1121,6 +1510,285 @@ mod tests {
         assert!(!columns_due(Some(Duration::from_secs(4))), "the next poll of the board");
         assert!(columns_due(Some(COLUMNS_EVERY)));
         assert!(COLUMNS_EVERY > EVERY, "not with every poll");
+    }
+
+    fn task(title: &str, done: bool, skip: bool) -> PlanTask {
+        PlanTask {
+            title: title.into(),
+            done,
+            skip,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_approval_is_shown_as_the_first_task_the_engine_will_send() {
+        let issue = Issue {
+            tasks: vec![
+                task("Read the card", true, false),
+                task("Tests", false, true),
+                task("Charge it", false, false),
+            ],
+            ..Default::default()
+        };
+        // The first one that is chosen and not done, with its place counted from one.
+        assert_eq!(said_for("work", Some(&issue), "").as_ref(), "Task 3: Charge it");
+        assert_eq!(said_for("work", Some(&issue), "  ").as_ref(), "Task 3: Charge it");
+        // With words of the user's: the task, an empty line, the words, as the engine writes it.
+        assert_eq!(
+            said_for("work", Some(&issue), " Mind the tests\n").as_ref(),
+            "Task 3: Charge it\n\nMind the tests"
+        );
+        // No task is left and there are words: the words alone.
+        assert_eq!(
+            said_for("work", Some(&Issue::default()), "Mind the tests").as_ref(),
+            "Mind the tests"
+        );
+        // No task is left (the engine refuses then): the words of the button.
+        assert_eq!(said_for("work", Some(&Issue::default()), "").as_ref(), "Do the work");
+        // A run that is no approval is shown as before.
+        assert_eq!(said_for("work", None, "").as_ref(), "Do the work");
+        assert_eq!(said_for("plan", None, "").as_ref(), "Make a plan");
+        assert_eq!(said_for("plan", None, "Keep it small").as_ref(), "Keep it small");
+        // What is sent: the run request, with the queue for an approval and for going on.
+        assert_eq!(
+            board::run_body("work", true, ""),
+            json!({ "mode": "work", "queue": true })
+        );
+        assert_eq!(board::run_body("work", false, ""), json!({ "mode": "work" }));
+    }
+
+    #[test]
+    fn a_refine_runs_from_the_click_on_and_an_accepted_one_becomes_the_task() {
+        let started = refine_started(2);
+        assert!(started.is_running() && started.place() == Some(2));
+        assert!(started.title.is_empty() && started.error.is_none());
+        // The engine did not take it: shown as failed, with its words.
+        let refused = refine_refused(2, "no such task".into());
+        assert!(refused.is_failed() && refused.place() == Some(2));
+        assert_eq!(refused.error.as_deref(), Some("no such task"));
+
+        let tasks = vec![task("Read the card", true, false), task("Charge it", false, true)];
+        let proposal = Refine {
+            task: 1,
+            state: "done".into(),
+            title: "Charge it once".into(),
+            files: vec!["src/charge.rs".into()],
+            detail: "Check: the second try is refused.".into(),
+            by: "codex".into(),
+            ..Default::default()
+        };
+        let after = accepted(&tasks, &proposal, None).unwrap();
+        assert_eq!(after[0], tasks[0], "the others are as they were");
+        assert_eq!(
+            board::tasks_fields(&after[1..]),
+            json!({ "tasks": [{ "title": "Charge it once", "files": ["src/charge.rs"], "done": false,
+                "detail": "Check: the second try is refused.", "skip": true }] }),
+            "the proposal's words, the task's own choice"
+        );
+        // Nothing to accept: it still runs, it failed, or its task is gone.
+        assert_eq!(accepted(&tasks, &started, None), None);
+        assert_eq!(accepted(&tasks, &refused, None), None);
+        let gone = Refine {
+            task: 5,
+            ..proposal.clone()
+        };
+        assert_eq!(accepted(&tasks, &gone, None), None);
+        let odd = Refine { task: -1, ..proposal };
+        assert_eq!(accepted(&tasks, &odd, None), None);
+    }
+
+    #[test]
+    fn an_accept_the_engine_does_not_take_leaves_the_proposal_in_sight() {
+        let tasks = vec![task("Read the card", true, false), task("Charge it", false, true)];
+        let proposal = Refine {
+            task: 1,
+            state: "done".into(),
+            title: "Charge it once".into(),
+            files: vec!["src/charge.rs".into()],
+            detail: "Check: the second try is refused.".into(),
+            by: "codex".into(),
+            ..Default::default()
+        };
+        let asked = AskedFor::seen(&tasks, &proposal);
+        let (kept, sent) = Accepting::of(&tasks, &proposal, asked.as_ref()).unwrap();
+        assert_eq!(Some(&sent), accepted(&tasks, &proposal, asked.as_ref()).as_ref());
+        assert_eq!((kept.at, &kept.before, &kept.shown), (1, &tasks[1], &sent[1]));
+        // The accept shows at once: the task is the proposal, and the proposal is out of sight.
+        let mut shown = sent.clone();
+        let (mut refines, mut asks) = (HashMap::new(), HashMap::new());
+
+        // The engine did not take the tasks. It still has the proposal: the task is shown as
+        // it stood before, and the proposal is there again with the task it was asked for.
+        kept.take_back(&mut shown);
+        assert_eq!(shown, tasks);
+        kept.clone().put_back("a", &mut refines, &mut asks);
+        assert_eq!(refines.get("a"), Some(&proposal));
+        assert_eq!(asks.get("a"), asked.as_ref());
+        // It can be accepted once more: the same list would be sent.
+        assert_eq!(
+            Accepting::of(&shown, &refines["a"], asks.get("a")).map(|(_, list)| list),
+            Some(sent.clone())
+        );
+
+        // Something else changed the task meanwhile: that is not taken back.
+        let mut changed = sent.clone();
+        changed[1].title = "Charge it twice".into();
+        kept.take_back(&mut changed);
+        assert_eq!(changed[1].title, "Charge it twice");
+        // The mark of another task was changed meanwhile: that stays as it is.
+        let mut marked = sent.clone();
+        marked[0].done = false;
+        kept.take_back(&mut marked);
+        assert_eq!((marked[0].done, &marked[1]), (false, &tasks[1]));
+        // Another rewrite was asked for meanwhile: the newer one stays.
+        let newer = refine_started(0);
+        let mut refines = HashMap::from([("a".to_string(), newer.clone())]);
+        let mut asks = HashMap::new();
+        kept.put_back("a", &mut refines, &mut asks);
+        assert_eq!(refines.get("a"), Some(&newer));
+        assert!(asks.is_empty());
+
+        // Nothing is kept of what cannot be accepted.
+        assert_eq!(Accepting::of(&tasks, &refine_started(1), None), None);
+        assert_eq!(Accepting::of(&tasks[..1], &proposal, None), None);
+    }
+
+    #[test]
+    fn a_proposal_is_out_of_date_when_another_title_stands_at_its_place() {
+        let tasks = vec![
+            task("Read the card", false, false),
+            task("Charge it", false, false),
+            task("Tests", false, false),
+        ];
+        let proposal = Refine {
+            task: 1,
+            state: "done".into(),
+            title: "Charge it once".into(),
+            ..Default::default()
+        };
+        // Asked for the second task, "Charge it".
+        let asked = AskedFor::seen(&tasks, &proposal).unwrap();
+        assert_eq!((asked.at, asked.title.as_str()), (1, "Charge it"));
+        assert!(!out_of_date(&tasks, &proposal, Some(&asked)));
+        assert!(accepted(&tasks, &proposal, Some(&asked)).is_some());
+        // A tick, a choice, other files or another detail of that task change nothing of it.
+        let mut marked = tasks.clone();
+        (marked[1].skip, marked[1].detail) = (true, "Refuse the second try.".into());
+        assert!(!out_of_date(&marked, &proposal, Some(&asked)));
+
+        // The first task was removed: "Tests" stands at the place now.
+        let removed = tasks[1..].to_vec();
+        assert!(out_of_date(&removed, &proposal, Some(&asked)));
+        assert_eq!(
+            accepted(&removed, &proposal, Some(&asked)),
+            None,
+            "it would change the wrong task"
+        );
+        // A task was put in front, or the list was put in another order.
+        let added = [vec![task("Plan it", false, false)], tasks.clone()].concat();
+        assert!(out_of_date(&added, &proposal, Some(&asked)));
+        let sorted = vec![tasks[1].clone(), tasks[0].clone(), tasks[2].clone()];
+        assert!(out_of_date(&sorted, &proposal, Some(&asked)));
+        // The plan was written anew, or the title at the place was changed by hand.
+        let mut renamed = tasks.clone();
+        renamed[1].title = "Charge the saved card".into();
+        assert!(out_of_date(&renamed, &proposal, Some(&asked)));
+        assert_eq!(accepted(&renamed, &proposal, Some(&asked)), None);
+        // The list is shorter than the place: no task is there at all, whatever was kept.
+        assert!(out_of_date(&tasks[..1], &proposal, Some(&asked)));
+        assert!(out_of_date(&tasks[..1], &proposal, None));
+        assert_eq!(AskedFor::seen(&tasks[..1], &proposal), None);
+        // It holds while the model still writes, and for one that failed.
+        let running = refine_started(1);
+        assert!(out_of_date(&renamed, &running, Some(&asked)));
+        assert!(!out_of_date(&tasks, &running, Some(&asked)));
+
+        // Nothing was kept (the proposal came from the engine first), or what was kept is of
+        // another place: the title cannot say anything.
+        assert!(!out_of_date(&renamed, &proposal, None));
+        let other = AskedFor {
+            at: 2,
+            title: "Tests".into(),
+        };
+        assert!(!out_of_date(&renamed, &proposal, Some(&other)));
+    }
+
+    #[test]
+    fn a_change_of_the_tasks_is_made_from_the_newest_list_and_changes_one_thing() {
+        // What a view drew a moment ago.
+        let drawn = vec![
+            task("Read the card", false, false),
+            task("Charge it", false, false),
+            task("Tests", false, true),
+        ];
+        // Meanwhile the engine ticked the first task: its turn of the queue ended well.
+        let mut newest = drawn.clone();
+        newest[0].done = true;
+
+        let words = TaskChange::Words {
+            at: 1,
+            title: "Charge it once".into(),
+            files: vec!["src/charge.rs".into()],
+            detail: "Check: the second try is refused.".into(),
+        };
+        let changes = [
+            TaskChange::Tick { at: 2, done: true },
+            TaskChange::Choose { at: 2, on: true },
+            TaskChange::Choose { at: 1, on: false },
+            TaskChange::ChooseAll { on: false },
+            words.clone(),
+        ];
+        for change in &changes {
+            let sent = change.on(&newest).unwrap();
+            assert!(sent[0].done, "the engine's tick is kept: {change:?}");
+            assert_eq!(sent[0], newest[0], "{change:?}");
+            // The list of the older copy would have taken the tick away.
+            let stale = change.on(&drawn).unwrap();
+            assert!(!stale[0].done);
+            assert_ne!(sent, stale, "{change:?}");
+        }
+        // Each one changes the one thing it means.
+        let ticked = changes[0].on(&newest).unwrap();
+        assert_eq!((ticked[2].done, &ticked[..2]), (true, &newest[..2]));
+        let left_out = changes[2].on(&newest).unwrap();
+        assert!(left_out[1].skip && left_out[2] == newest[2]);
+        let none = changes[3].on(&newest).unwrap();
+        assert_eq!(none.iter().map(|t| t.skip).collect::<Vec<_>>(), [false, true, true]);
+        // New words keep the tick and the choice the newest list has for that task.
+        let mut chosen_since = newest.clone();
+        chosen_since[1].skip = true;
+        let saved = words.on(&chosen_since).unwrap();
+        assert_eq!(saved[1].title, "Charge it once");
+        assert!(saved[1].skip && !saved[1].done, "the choice made meanwhile stays");
+        assert_eq!((&saved[0], &saved[2]), (&chosen_since[0], &chosen_since[2]));
+
+        // Nothing changes: nothing is sent.
+        assert_eq!(TaskChange::Tick { at: 0, done: true }.on(&newest), None);
+        assert_eq!(TaskChange::Choose { at: 0, on: false }.on(&newest), None, "it is done");
+        assert_eq!(TaskChange::Tick { at: 9, done: true }.on(&newest), None, "no such task");
+        let same = TaskChange::Words {
+            at: 1,
+            title: "Charge it".into(),
+            files: Vec::new(),
+            detail: String::new(),
+        };
+        assert_eq!(same.on(&newest), None);
+        let untitled = TaskChange::Words {
+            at: 1,
+            title: " ".into(),
+            files: Vec::new(),
+            detail: String::new(),
+        };
+        assert_eq!(untitled.on(&newest), None, "a task needs a title");
+        // An accepted proposal is put into the newest list too.
+        let proposal = Refine {
+            task: 1,
+            state: "done".into(),
+            title: "Charge it once".into(),
+            ..Default::default()
+        };
+        assert!(accepted(&newest, &proposal, None).unwrap()[0].done);
     }
 
     #[test]

@@ -1,40 +1,52 @@
-//! The floating panel of an issue that is worked on: what the issue is, beside its conversation.
+//! The plan of an issue after its approval: a chip in the header of the page, and the floating
+//! panel that grows out of it.
 //!
-//! It lies at the right of the page, [`WIDTH`] wide and [`EDGE`] from the edges, over the
-//! conversation. From the top: the title, the facts (status, service, branch, worktree,
-//! contexts), the text (folded), the tasks with their tick boxes, and the group "Then": Changes,
-//! Flame graph, Pull request, Review (`then.rs` has their words).
+//! **The chip** stands in the header of every issue whose work was started (it has a queue, or a
+//! folder of its own): "Plan · 2 of 5" with a small bar of how much is done, and the state of
+//! the queue as a dot and a word when it is not simply on ("Stopped", "Failed", "Done"). An
+//! issue without tasks says "Issue". The approved plan goes up into it (`issue.rs`); a click
+//! opens the panel and hides it again.
 //!
-//! - **Folded** it is a small tab with the count of the tasks. In a window narrower than
-//!   [`WIDE`] it starts folded and lies over the conversation when it is opened; from that width
-//!   on it starts open and the conversation keeps [`ROOM`] for it. The user's click wins until
-//!   another issue is opened.
+//! **The panel** lies at the right of the page, [`WIDTH`] wide and [`EDGE`] from the edges, over
+//! the conversation. From the top: the title, the tasks of the plan with what is done, what the
+//! model works on and what was left out (a click on a task opens it in the sheet at the right,
+//! `task_sheet.rs`), the facts (status, service, branch, worktree, contexts), the text (folded),
+//! and the group "Then": Changes, Flame graph, Pull request, Review (`then.rs` has their words).
+//!
+//! - **It grows out of the chip and goes back into it** (`ui/motion.rs`): [`theme::MOTION_IN`]
+//!   on its way in, [`theme::MOTION_OUT`] on its way out, and it is drawn until that way has
+//!   ended ([`Shown`]). A panel that is open when its page comes is there at once.
+//! - **Hidden** it is the chip alone. In a window narrower than [`WIDE`] it starts hidden and
+//!   lies over the conversation when it is opened; from that width on it starts open and the
+//!   conversation keeps [`ROOM`] for it. The user's click wins until another issue is opened.
 //! - **The message box is never under it.** Where the open panel lies over the conversation,
 //!   the foot of the page (the message box and the line over it) ends [`EDGE`] left of the
 //!   panel ([`foot_room`]): Stop, Ask, Make plan and Continue work can always be clicked.
-//! - **It slides in** from below, once, when the work starts while the page is open.
 //! - **Nothing is sent from here.** The rows of "Then" lead to the pages where a commit, a push,
 //!   a pull request or a review is made; "Ask Codex to fix …" only fills the message box.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, AppContext as _, Context, Div, FontWeight, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, Pixels, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px, relative,
+    AnyElement, AppContext as _, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _, MouseButton,
+    ParentElement as _, Pixels, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    relative,
 };
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, h_flex, v_flex};
 
+use super::conversation::{QueueLine, queue_line};
 use super::issue::IssueView;
 use super::stages::{self, Stage};
+use super::task_sheet::Tab;
 use super::{place, plan, then};
 use crate::api::board::{After, Issue};
 use crate::api::reviewer::{ReviewDetail, review_path};
 use crate::state::{ProjectPart, RepoTab};
 use crate::theme::{self, Palette};
+use crate::ui::motion::{self, Route};
 use crate::ui::projects::data::get;
-use crate::ui::widgets::{self, Tone};
+use crate::ui::widgets::{self, DotState, Tone};
 use crate::ui::{composer, icons, parts};
 
 /// The width of the panel.
@@ -47,8 +59,6 @@ pub const ROOM: Pixels = px(316.);
 /// From this width of the window on, the panel starts open and the conversation keeps room for
 /// it: where the list column gives way too.
 pub const WIDE: f32 = theme::LIST_GIVES_WAY;
-/// How far below its place the panel begins to slide in.
-const SLIDE: f32 = 40.;
 /// The width of the names of the facts.
 const LABELS: f32 = 64.;
 
@@ -76,16 +86,74 @@ pub fn foot_room(open: bool, window: f32) -> Pixels {
     }
 }
 
-/// The panel slides in: the work of the issue has just started, on the page that showed it as
-/// planned. `had`: whether the issue had a worktree when the page last looked; `None` when it
-/// has just been opened, and an issue that is opened in its work shows the panel at once.
-pub fn slides_in(had: Option<bool>, has: bool) -> bool {
-    had == Some(false) && has
+/// How the panel is drawn in a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// On its way out of the chip, after the click that opened it.
+    Grows,
+    /// At its place.
+    Rests,
+    /// On its way back into the chip, after the click that hid it.
+    Shrinks,
 }
 
-/// What the folded tab says: the count of the tasks, or what it opens.
-pub fn tab_label(tasks: (usize, usize)) -> String {
-    plan::count(tasks).unwrap_or_else(|| "Issue".into())
+impl Shown {
+    /// `open`: the panel is open; `coming`: the way in of a click still lasts; `leaving`: so
+    /// does the way out. `None`: nothing of it is drawn.
+    pub fn of(open: bool, coming: bool, leaving: bool) -> Option<Self> {
+        match (open, coming, leaving) {
+            (true, true, _) => Some(Self::Grows),
+            (true, false, _) => Some(Self::Rests),
+            (false, _, true) => Some(Self::Shrinks),
+            (false, _, false) => None,
+        }
+    }
+}
+
+/// What the chip in the header says: "Plan" and the count of the tasks, or what it opens.
+pub fn chip_label(tasks: (usize, usize)) -> String {
+    match plan::count(tasks) {
+        Some(count) => format!("Plan · {count}"),
+        None => "Issue".into(),
+    }
+}
+
+/// The state of the queue as the chip names it; `None` while it is simply on, and for an issue
+/// without a queue.
+pub fn chip_state(issue: &Issue) -> Option<(DotState, &'static str)> {
+    match issue.queue.as_ref()?.state.as_str() {
+        "stopped" => Some((DotState::NeedsYou, "Stopped")),
+        "failed" => Some((DotState::Down, "Failed")),
+        "done" => Some((DotState::Up, "Done")),
+        _ => None,
+    }
+}
+
+/// What the chip says of a plan that has no approval, in an issue whose work was started.
+const NOT_APPROVED_TIP: &str = "The plan is not approved. Approve it over the message box.";
+
+/// What the chip says when the mouse rests on it: what a click does, and how the queue stands.
+pub fn chip_tip(issue: &Issue, open: bool) -> String {
+    let click = if open {
+        "Hide the plan and the issue"
+    } else {
+        "Show the plan and the issue"
+    };
+    let queue = issue.queue.as_ref().map(|queue| match queue.state.as_str() {
+        "on" => "The model gets the chosen tasks one by one.",
+        "stopped" => "The queue is stopped. Continue it over the message box.",
+        "failed" => "A task failed. Continue the queue over the message box.",
+        "done" => "Every chosen task was sent to the model.",
+        _ => "",
+    });
+    // No queue, but tasks that wait in an issue whose work was started: the line over the
+    // message box approves them.
+    let waits = matches!(queue_line(issue, false), Some(QueueLine::NotApproved { .. }));
+    let queue = queue.or(waits.then_some(NOT_APPROVED_TIP));
+    match queue.filter(|words| !words.is_empty()) {
+        Some(words) => format!("{click}\n{words}"),
+        None => click.into(),
+    }
 }
 
 /// A row of the group "Then": what it is, what is known of it, and a mark when it is the next
@@ -216,38 +284,74 @@ impl IssueView {
         cx.notify();
     }
 
-    /// The folded panel: a small tab at the place of its upper right corner.
-    pub(super) fn tab(&self, issue: &Issue, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let ink = p.ink;
-        h_flex()
-            .id("issue-panel-tab")
-            .absolute()
-            .top(EDGE)
-            .right(EDGE)
-            .h(px(30.))
-            .px(px(10.))
+    /// Opens the panel, or hides it: it grows out of the chip, or goes back into it.
+    fn toggle_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let open = is_open(self.panel_choice, window.viewport_size().width.as_f32());
+        self.panel_choice = Some(!open);
+        self.moves
+            .turn_panel(open, cx.background_executor().now(), cx.reduce_motion());
+        cx.notify();
+    }
+
+    /// The chip of the plan in the header: "Plan · 2 of 5" with how much is done and how the
+    /// queue stands. A click opens the panel and hides it.
+    pub(super) fn plan_chip(&self, issue: &Issue, open: bool, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let done = issue.tasks_done();
+        let hover = p.list_hover;
+        let (view, then) = (cx.entity().downgrade(), issue.clone());
+        let share = (done.1 > 0).then(|| {
+            div().flex_none().w(px(26.)).h(px(4.)).rounded_full().bg(p.muted).child(
+                div()
+                    .h_full()
+                    .w(relative(plan::share(done)))
+                    .rounded_full()
+                    .bg(theme::gradient(90., p.navy_grad)),
+            )
+        });
+        let state = chip_state(issue).map(|(dot, word)| {
+            h_flex()
+                .flex_none()
+                .gap(theme::XS)
+                .pl(theme::XS)
+                .text_color(p.dim)
+                .child(widgets::state_dot("issue-plan-chip-state", dot, p))
+                .child(word)
+        });
+        // The one shape of a chip (22 high, radius 6, small medium words): outlined as the
+        // chip of a status, and on the ground of a chosen row while its panel is open.
+        parts::chip_box()
+            .id("issue-plan-chip")
+            .flex_none()
+            .px(theme::SM)
             .gap(theme::ICON_GAP)
-            .rounded(theme::RADIUS_ROW)
-            .bg(p.surface)
             .border_1()
-            .border_color(p.line_strong)
-            .shadow_sm()
-            .occlude()
+            .border_color(if open { p.line_strong } else { p.hairline })
+            .bg(if open { p.list_active } else { p.surface })
             .cursor_pointer()
-            .text_size(theme::LABEL)
-            .text_color(p.dim)
+            .hover(move |s| s.bg(hover))
+            .text_color(p.ink)
             .font_features(theme::tabular())
-            .hover(move |s| s.text_color(ink))
-            .tooltip(widgets::wide_tip("Show the issue"))
-            .child(icons::dense::panel_right().size(px(12.)))
-            .child(tab_label(issue.tasks_done()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.panel_choice = Some(true);
-                // It slid in once; opened by hand it is there at once.
-                this.slides = None;
-                cx.notify();
-            }))
-            .into_any_element()
+            // Its words are read when it shows, not when the pointer came: a click on the chip
+            // in between has turned them round.
+            .tooltip(move |window, cx| {
+                let (issue, open) = match view.upgrade() {
+                    Some(view) => {
+                        let view = view.read(cx);
+                        let width = window.viewport_size().width.as_f32();
+                        let issue = view.issue(cx).cloned().unwrap_or_else(|| then.clone());
+                        (issue, is_open(view.panel_choice, width))
+                    }
+                    None => (then.clone(), open),
+                };
+                widgets::wide_tip(chip_tip(&issue, open))(window, cx)
+            })
+            .child(icons::dense::list_checks().size(px(12.)).text_color(p.dim))
+            .child(chip_label(done))
+            .children(share)
+            .children(state)
+            // The press is the chip's: the header under it does not move the window with it.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx)))
     }
 
     /// The title in the panel: its words, and after a click the field it is changed in.
@@ -326,24 +430,52 @@ impl IssueView {
             .into_any_element()
     }
 
-    /// "Tasks 3 of 7", how far they are, and the list with its tick boxes.
+    /// "Plan 3 of 7", how far it is, and the tasks: a box for what is done, a dot for the one
+    /// the model works on, a dash for what was left out. A click on a task opens it in the sheet.
     fn panel_tasks(&self, issue: &Issue, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let done = issue.tasks_done();
         let count = plan::count(done)?;
-        let head = h_flex().w_full().gap(theme::SM).child(part("Tasks", p)).child(
-            div()
-                .text_size(theme::LABEL)
-                .text_color(p.dim)
-                .font_features(theme::tabular())
-                .child(count),
-        );
+        let whole = (!issue.plan.is_empty()).then(|| {
+            link("issue-panel-whole", "Whole plan", p)
+                .tooltip(widgets::wide_tip(
+                    "Read the whole answer of the model that wrote the plan",
+                ))
+                .on_click(cx.listener(|this, _, window, cx| this.open_task(0, Tab::Plan, window, cx)))
+        });
+        let head = h_flex()
+            .w_full()
+            .gap(theme::SM)
+            .child(part("Plan", p))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(theme::LABEL)
+                    .text_color(p.dim)
+                    .font_features(theme::tabular())
+                    .child(count),
+            )
+            .children(whole);
+        let (view, data) = (cx.entity().downgrade(), self.data.read(cx));
+        let list = plan::List {
+            issue,
+            data: &self.data,
+            dense: true,
+            open: Some(std::rc::Rc::new(move |at, window, cx| {
+                view.update(cx, |this, cx| this.open_task(at, Tab::Task, window, cx))
+                    .ok();
+            })),
+            shown: self.sheet.read(cx).shown_task(&issue.id),
+            refine: data.refine_of(&issue.id),
+            out_of_date: data.refine_out_of_date(&issue.id),
+        };
         Some(
             v_flex()
                 .w_full()
                 .gap(theme::SM)
                 .child(head)
                 .child(plan::bar(plan::share(done), p))
-                .child(plan::list(issue, &self.data, true, p, cx))
+                // The rows reach as far to the sides as their ground on hover.
+                .child(div().mx(-plan::ROW_SIDE).child(list.build(p, cx)))
                 .into_any_element(),
         )
     }
@@ -517,14 +649,8 @@ impl IssueView {
             .into_any_element()
     }
 
-    /// The open panel.
-    pub(super) fn panel(
-        &self,
-        issue: &Issue,
-        after: Option<&After>,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// What stands in the panel, in a scroll of its own.
+    fn panel(&self, issue: &Issue, after: Option<&After>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let line = || div().w_full().h(px(1.)).flex_none().bg(p.hairline);
         let head = h_flex()
             .w_full()
@@ -538,13 +664,8 @@ impl IssueView {
                     .child(format!("Issue #{}", issue.number)),
             )
             .child(
-                parts::icon_button("issue-panel-fold", icons::panel_right(), "Fold the panel").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.panel_choice = Some(false);
-                        this.slides = None;
-                        cx.notify();
-                    },
-                )),
+                parts::icon_button("issue-panel-fold", icons::panel_right(), "Hide the panel")
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx))),
             );
         let text = self.panel_fold(
             "issue-panel-text",
@@ -560,7 +681,9 @@ impl IssueView {
             p,
             cx,
         );
-        let plan_text = (!issue.plan.is_empty()).then(|| {
+        let tasks = self.panel_tasks(issue, p, cx);
+        // A plan with tasks is read whole in the sheet; one without is its text alone.
+        let plan_text = (tasks.is_none() && !issue.plan.is_empty()).then(|| {
             self.panel_fold(
                 "issue-panel-plan",
                 "Plan text",
@@ -570,7 +693,6 @@ impl IssueView {
                 cx,
             )
         });
-        let tasks = self.panel_tasks(issue, p, cx);
         let body = v_flex()
             .w_full()
             .pl(theme::LG)
@@ -585,43 +707,50 @@ impl IssueView {
                     .child(head)
                     .child(self.panel_title(issue, cx)),
             )
-            .child(self.panel_facts(issue, p, cx))
-            .child(line())
-            .child(v_flex().w_full().child(text).children(plan_text))
             .children(tasks.map(|tasks| v_flex().w_full().gap(theme::MD).child(line()).child(tasks)))
             .child(line())
+            .child(self.panel_facts(issue, p, cx))
+            .child(v_flex().w_full().child(text).children(plan_text))
+            .child(line())
             .child(self.panel_then(issue, after, p, cx));
-        let panel = v_flex()
-            .id("issue-panel")
-            .w_full()
-            .max_h_full()
+        div()
+            .flex_shrink(1.)
             .min_h_0()
+            .overflow_y_scrollbar()
+            .child(body)
+            .into_any_element()
+    }
+
+    /// The panel over the page, as `shown` says: growing out of the chip, at its place at the
+    /// right of the conversation, or going back into the chip. `None` while it is hidden, and in
+    /// the first frame of a page, when no place is known yet.
+    pub(super) fn floating_panel(
+        &self,
+        issue: &Issue,
+        after: Option<&After>,
+        shown: Option<Shown>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let shown = shown?;
+        let ((chip, area), stage) = self.chip.get().zip(self.area.get()).zip(self.stage.get())?;
+        let route = Route::new(chip, motion::slot(area, EDGE, WIDTH), stage);
+        // The look is what moves; what stands in it has no ground of its own.
+        let frame = div()
             .rounded(theme::RADIUS_CARD)
             .bg(p.surface)
             .border_1()
             .border_color(p.hairline)
             .shadow_lg()
-            .overflow_hidden()
-            .occlude()
-            .child(div().flex_shrink(1.).min_h_0().overflow_y_scrollbar().child(body));
-        let holder = v_flex()
-            .absolute()
-            .top(EDGE)
-            .right(EDGE)
-            .bottom(EDGE)
-            .w(WIDTH)
-            .child(panel);
-        // The work has just started on this page: what the issue is comes up from below, once.
-        match self.slides.clone().filter(|id| Some(id) == self.shown.as_ref()) {
-            Some(id) => holder
-                .with_animation(
-                    SharedString::from(format!("issue-panel-slide-{id}")),
-                    Animation::new(theme::MOTION_SPRING).with_easing(theme::spring()),
-                    |holder, at| holder.top(EDGE + px(SLIDE * (1. - at))).opacity(at.clamp(0., 1.)),
-                )
-                .into_any_element(),
-            None => holder.into_any_element(),
-        }
+            .occlude();
+        let body = self.panel(issue, after, p, cx);
+        let coming = SharedString::from(format!("issue-panel-{}", issue.id));
+        let going = SharedString::from(format!("issue-panel-back-{}", issue.id));
+        Some(match shown {
+            Shown::Grows => motion::grow(coming, route, frame, body),
+            Shown::Rests => motion::rest(coming, route, frame, body),
+            Shown::Shrinks => motion::shrink(going, route.back(), frame, body),
+        })
     }
 }
 
@@ -716,18 +845,65 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_slides_in_only_when_the_work_starts_on_the_open_page() {
-        assert!(slides_in(Some(false), true), "planned a moment ago, worked on now");
-        assert!(!slides_in(None, true), "opened in its work");
-        assert!(!slides_in(Some(true), true), "worked on before");
-        assert!(!slides_in(Some(false), false), "still planned");
-        assert!(!slides_in(Some(true), false), "the worktree is gone");
+    fn the_panel_is_drawn_while_it_is_open_and_on_its_way_out() {
+        // Open: it grows while the way in of the click lasts, then it rests.
+        assert_eq!(Shown::of(true, true, false), Some(Shown::Grows));
+        assert_eq!(Shown::of(true, false, false), Some(Shown::Rests));
+        // Hidden: it is kept until its way back into the chip has ended.
+        assert_eq!(Shown::of(false, false, true), Some(Shown::Shrinks));
+        assert_eq!(Shown::of(false, false, false), None);
+        // A click on the chip while it goes back: it comes again.
+        assert_eq!(Shown::of(true, true, true), Some(Shown::Grows));
+        // A page that comes with the panel open has no way in: it is there.
+        assert_eq!(
+            Shown::of(is_open(None, theme::WINDOW_DEFAULT.0), false, false),
+            Some(Shown::Rests)
+        );
+        assert_eq!(Shown::of(is_open(None, theme::WINDOW_MIN.0), false, false), None);
     }
 
     #[test]
-    fn the_folded_tab_counts_the_tasks() {
-        assert_eq!(tab_label((3, 7)), "3 of 7");
-        assert_eq!(tab_label((0, 4)), "0 of 4");
-        assert_eq!(tab_label((0, 0)), "Issue", "a plan without tasks, or an older engine");
+    fn the_chip_counts_the_tasks_and_names_a_queue_that_is_not_simply_on() {
+        assert_eq!(chip_label((2, 5)), "Plan · 2 of 5");
+        assert_eq!(chip_label((0, 4)), "Plan · 0 of 4");
+        assert_eq!(chip_label((0, 0)), "Issue", "a plan without tasks, or an older engine");
+
+        let mut issue = Issue::default();
+        assert_eq!(chip_state(&issue), None, "started the old way: no queue");
+        assert_eq!(chip_tip(&issue, false), "Show the plan and the issue");
+        assert_eq!(chip_tip(&issue, true), "Hide the plan and the issue");
+        let mut queue = |state: &str| {
+            issue.queue = Some(crate::api::board::Queue {
+                state: state.into(),
+                ..Default::default()
+            });
+            (chip_state(&issue).map(|(_, word)| word), chip_tip(&issue, false))
+        };
+        let (word, tip) = queue("on");
+        assert_eq!(word, None);
+        assert_eq!(
+            tip,
+            "Show the plan and the issue\nThe model gets the chosen tasks one by one."
+        );
+        assert_eq!(queue("stopped").0, Some("Stopped"));
+        assert!(queue("stopped").1.ends_with("Continue it over the message box."));
+        assert_eq!(queue("failed").0, Some("Failed"));
+        assert_eq!(queue("done").0, Some("Done"));
+        // A state a newer engine may name says nothing here.
+        let (word, tip) = queue("paused");
+        assert_eq!((word, tip.as_str()), (None, "Show the plan and the issue"));
+
+        // No queue, a folder of its own and a task that waits: the plan has no approval, and
+        // the chip says where it is given. It has no word of its own for that.
+        let waiting = Issue {
+            tasks: vec![crate::api::board::PlanTask::default()],
+            worktree: Some("/work/shop-12".into()),
+            ..Default::default()
+        };
+        assert_eq!(chip_state(&waiting), None);
+        assert_eq!(
+            chip_tip(&waiting, true),
+            "Hide the plan and the issue\nThe plan is not approved. Approve it over the message box."
+        );
     }
 }

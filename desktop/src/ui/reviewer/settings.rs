@@ -7,7 +7,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState, NumberInput};
-use gpui_component::{Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Sizable as _, h_flex, v_flex};
 
 use super::ReviewData;
 use super::data::LimitSaved;
@@ -56,7 +56,7 @@ impl ReviewSettings {
                     Ok(()) => notification("Saved.", Tone::Ok),
                     Err(why) => notification(why.clone(), Tone::Bad),
                 };
-                window.push_notification(note, cx);
+                note.show(window, cx);
             }),
             cx.subscribe(&limit, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {

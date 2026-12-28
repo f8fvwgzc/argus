@@ -38,6 +38,7 @@ use crate::log::info;
 use crate::state::{AppState, RepoTab};
 use crate::theme::{self, Palette};
 use crate::ui::composer;
+use crate::ui::overlay::{self, Width};
 use crate::ui::transcript::sentence;
 use crate::ui::widgets::{self, Tone, counted};
 
@@ -520,14 +521,7 @@ impl GitView {
         self.look_again(cx);
         let git = cx.entity();
         let sheet = cx.new(|cx| Sheet::new(git, step, folder, words, window, cx));
-        let form = sheet.clone();
-        let dialog = window.open_dialog(cx, move |dialog, _, _| {
-            let form = form.clone();
-            dialog
-                .title(step.name())
-                .w(px(600.))
-                .content(move |content, _, _| content.child(form.clone()))
-        });
+        let dialog = overlay::open(step.name(), Width::Large, &sheet, window, cx);
         sheet.update(cx, |sheet, cx| {
             sheet.dialog = Some(dialog);
             match step {
@@ -934,7 +928,7 @@ fn names(step: Step, (names, count): (Vec<String>, usize), p: &Palette, cx: &gpu
 }
 
 impl Render for Sheet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let step = self.step;
         if !self.sent {
@@ -968,8 +962,7 @@ impl Render for Sheet {
             None => step.name().into(),
         };
         let can = offered && !matches!(at_work, AtWork::Argus(_)) && self.action(cx).is_some();
-        let buttons = h_flex()
-            .gap(theme::SM)
+        let buttons = overlay::foot()
             .when(step == Step::PullRequest, |s| {
                 s.child(
                     Checkbox::new("git-draft")
@@ -981,26 +974,17 @@ impl Render for Sheet {
                         })),
                 )
             })
-            .child(div().flex_1())
+            .child(overlay::gap())
+            .child(overlay::cancel("git-cancel", busy).on_click(|_, window, cx| window.close_dialog(cx)))
             .child(
-                Button::new("git-cancel")
-                    .label(if busy { "Close" } else { "Cancel" })
-                    .small()
-                    .rounded(theme::RADIUS_BUTTON)
-                    .on_click(|_, window, cx| window.close_dialog(cx)),
-            )
-            .child(
-                Button::new("git-do")
+                overlay::button("git-do", label)
                     .track_focus(&self.main)
-                    .label(label)
                     .primary()
-                    .small()
-                    .rounded(theme::RADIUS_BUTTON)
                     .loading(busy)
                     .disabled(!can || busy)
                     .on_click(cx.listener(move |this, _, window, cx| this.submit(branch.clone(), window, cx))),
             );
-        v_flex()
+        let body = v_flex()
             .gap(theme::MD)
             .children(state.map(|state| place(&state, &self.folder, &p)))
             .child(
@@ -1025,8 +1009,8 @@ impl Render for Sheet {
                     .border_1()
                     .border_color(style::alpha(p.bad, 0.6))
                     .child(widgets::mono(error, cx).text_color(p.bad))
-            }))
-            .child(buttons)
+            }));
+        overlay::inside(body, buttons, window)
     }
 }
 

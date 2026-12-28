@@ -15,10 +15,10 @@ use gpui::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     div, px,
 };
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_component::text::TextViewState;
-use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 
 use super::list::state_word;
 use super::{ReviewData, checks, claims, github, severity, verdict};
@@ -29,6 +29,7 @@ use crate::state::{AppState, SettingsPage};
 use crate::theme::{self, Palette};
 use crate::ui::chat::{ChatView, code_box, column, words};
 use crate::ui::composer::{Drafts, Unsent};
+use crate::ui::overlay::{self, ButtonHeights as _};
 use crate::ui::projects::data::get;
 use crate::ui::projects::style;
 use crate::ui::transcript::{sentence, skeleton};
@@ -301,23 +302,16 @@ impl ReviewChatView {
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else { return };
         let view = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (view, id) = (view.clone(), id.clone());
-            alert
-                .title("Delete this review?")
-                .description("Its chat and its findings are deleted. What is on GitHub stays.")
-                .show_cancel(true)
-                .ok_text("Delete")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.data.update(cx, |data, cx| data.delete(&id, cx));
-                        this.state.update(cx, |s, cx| s.go(|place| place.review = None, cx));
-                    })
-                    .ok();
-                    true
+        overlay::Question::new("Delete this review?")
+            .text("Its chat and its findings are deleted. What is on GitHub stays.")
+            .deletes("Delete review")
+            .ask(window, cx, move |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.data.update(cx, |data, cx| data.delete(&id, cx));
+                    this.state.update(cx, |s, cx| s.go(|place| place.review = None, cx));
                 })
-        });
+                .ok();
+            });
     }
 
     fn finding(&self, finding: &Finding, p: &Palette, cx: &App, view: &Entity<Self>) -> AnyElement {
@@ -637,8 +631,7 @@ impl ReviewChatView {
                     .label("GitHub")
                     .tooltip("Open the posted review")
                     .icon(icons::dense_kit(IconName::ExternalLink).size(px(12.)))
-                    .small()
-                    .rounded(theme::RADIUS_BUTTON)
+                    .head()
                     .on_click(move |_, _, cx| cx.open_url(&url))
                     .into_any_element(),
             ),
@@ -649,8 +642,7 @@ impl ReviewChatView {
                         // The whole name: three dots after one word read as a name that was cut.
                         .label("Post to GitHub")
                         .tooltip("Shows the text first, then posts it with your gh")
-                        .small()
-                        .rounded(theme::RADIUS_BUTTON)
+                        .head()
                         .on_click(move |_, window, cx| github::open(&state, &data, &id, target.clone(), window, cx))
                         .into_any_element(),
                 );

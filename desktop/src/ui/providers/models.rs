@@ -167,7 +167,7 @@ impl ProvidersPage {
             .child(div().flex_none().child(badge))
             .children(level)
             .child(
-                parts::icon_button(("provider-model-remove", ix), icons::trash(), "Remove this model").on_click(remove),
+                parts::row_button(("provider-model-remove", ix), icons::trash(), "Remove this model").on_click(remove),
             )
             .into_any_element()
     }

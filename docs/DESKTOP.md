@@ -49,13 +49,15 @@ Contents:
 5. **Start the first chat.** Press **Done** on the set-up page, then ⌘N. Choose the project or a
    folder, write what Codex should do and press ⌘Return. It needs the Codex command-line tool,
    signed in. More in [Chat](#chat).
-6. **Or write an issue**, for work that you want to discuss and plan first, also with another model.
+6. **Or write an issue**, for work that you want to plan first, also with another model.
    Open Projects (⌘1) and choose a project in the sidebar. A folder Codex never worked in becomes a
    project with **New project** there. Press **New issue**, type a title, press Return, and click the
-   card. Write what should change, then ask about it, press **Make plan**, or press **Start**. Work
-   needs a git repository with at least one commit: it happens in a folder of its own, a git
-   worktree, and your checkout stays as it is. **Changes** in the issue's panel has the result; you
-   commit and push it there, or in a terminal. More in [Board](#6-board).
+   card. Write what should change and press **Make plan**. The plan comes as a list of tasks: choose
+   the ones the model should do, open one to change it, and press **Approve and start**. The model
+   then gets the chosen tasks one by one. Work needs a git repository with at least one commit: it
+   happens in a folder of its own, a git worktree, and your checkout stays as it is. **Changes** in
+   the issue's panel has the result; you commit and push it there, or in a terminal. More in
+   [Board](#6-board).
 
 ### From the disk image (recommended)
 
@@ -196,7 +198,7 @@ Everything is in one window. It has four parts, from the left:
 
 | Icon | The sidebar has | What it is for |
 |---|---|---|
-| **Projects** | Board, Conversations, Reviews; the services of the project, when it has any; your projects; **New project** | The work in one project, or in all of them: its issues, its chats and sessions, its code reviews. See [Projects](#5-projects), [Board](#6-board), [Chat](#chat), [Code review](#7-code-review). |
+| **Projects** | Board, Conversations, Reviews; your projects and **New project**; the services of the chosen project, when it has any | The work in one project, or in all of them: its issues, its chats and sessions, its code reviews. See [Projects](#5-projects), [Board](#6-board), [Chat](#chat), [Code review](#7-code-review). |
 | **Repository** | Worktrees, Branches, Changes, Tables, Flame graph; your projects | The git repository of the same project. See [Repository](#repository). |
 | **Dashboard** | Dashboard; Sessions, Prompts; Savings, Rules, Replay, Cache; Folders | What the proxy does: the pages of the browser page, in the table further down. |
 | **Settings** | AI providers, Code review; Board; Proxy, Codex, Tokens; Appearance, Updates | [Settings](#8-settings). It is a place in this window, so `‹` leads back to where you were. |
@@ -205,6 +207,14 @@ The project you choose in the sidebar is the same one under Projects and under R
 Projects, **All projects** shows the work of all of them together. The app opens on the icon, the
 project and the part you left, and on the board of all projects when nothing is remembered. It never
 opens on Settings.
+
+**How it looks.** The pages are white. The rail and the sidebar are close to white, each a soft step
+darker than the page, and thin light lines stand between the parts. The button that does the main
+thing of a page or of a dialog is navy with white text: **New issue**, **Approve and start**,
+**Save**. A card of the board has a small outlined chip with a dot and its words in the colour
+of its status, and the count over a column has the same colour. Red is kept for what failed
+and for a button that deletes, amber for what waits for you. In the dark version the grounds are
+dark and the main button is a light navy with dark text.
 
 **Where things went in 0.6.0**
 
@@ -266,8 +276,26 @@ More: [ONTOLOGY.md](ONTOLOGY.md).
 
 When the proxy does not answer, a line at the foot of the sidebar says "Argus is not running" with a
 **Start** button (it runs `argus daemon start`), and the engine's dot in the rail is red. The numbers stay at the last answer until it
-is back. Every action that changes something shows a short message under the page and refreshes the
-numbers.
+is back. Every action that changes something shows a short message at the foot of the page and
+refreshes the numbers.
+
+**Dialogs, sheets and messages** look and behave the same everywhere:
+
+- A **dialog** lies in the middle of the window, over the dimmed page. It comes in three widths: a
+  small one for a question, a middle one for a form with a few fields (**New project**, **Rename**),
+  a wide one for a list or a long text (**Services**, a context, a step of git, **Post to GitHub**).
+  Its buttons are at the bottom right, **Cancel** before the main one. Esc cancels. A click beside a
+  form does not close it, so what you typed is not lost.
+- A **question** has two buttons and is answered, not closed. Return presses its main button. A
+  button that deletes or removes is red and says what goes, such as **Delete issue**, **Delete
+  context** or **Remove project**, and Return never presses it.
+- A **sheet** comes in from the right edge, as high as the window: a task of a plan, a session, a
+  prompt before and after. The page behind it is not dimmed and stays in use, so a click on another
+  row shows that row in the sheet. Esc closes it, and the button at its top right.
+- A **message** that says what happened stands at the foot of the page, in the middle. One that says
+  that something went well goes by itself after 5 seconds; a long one is cut after two lines, and
+  the pointer on it shows all of it. One that says that something failed, or that warns, stays
+  until you close it. At most three show at a time.
 
 The pages under **Dashboard** are the browser page's tabs, with the same numbers, help texts
 and actions, after a dashboard of the app's own. The sidebar groups them: Dashboard; Activity
@@ -464,10 +492,21 @@ same remote.
 - **Board**, with the number of open issues;
 - **Conversations**, with "2 live" when sessions run or wait;
 - **Reviews**, with their number;
-- **Services**, when the chosen project has any;
 - **Projects**: "All projects", then every project with the number of its sessions and a dot while one
-  runs or waits. A click chooses the project and stays on the page you are on;
-- **New project**.
+  runs or waits. A click chooses the project and stays on the page you are on. When two projects
+  have the same name, each shows the folder above its own beside the name, for example "repo
+  client-a" and "repo client-b", so you can tell them apart. Two of one name that lie in the same
+  folder show their own folders, for example "api" and "web". Long words are cut where they read
+  the same; rest the pointer on the row to see the whole path;
+- **New project**;
+- **Services**, when the chosen project has any: "All services", then one row for each with the
+  number of its open issues. A click on one shows only its issues and sessions; a second click
+  shows all again. At most 8 are listed; **Show all 20** under them lists the rest, and **Show
+  fewer** goes back. The service you chose is always among those listed. The projects stand before
+  the services, so a project with many services does not push the projects out of sight.
+
+A click on the name of a group (**Projects**, **Services**, **Deleted folders**) folds it and opens
+it again. Which groups are folded is remembered, also after the app was quit.
 
 ### Make a project
 
@@ -554,8 +593,8 @@ remote, over one of five views that the sidebar picks.
    are kept in `~/.argus/desktop.json`.
 
    At the end of the card are **Commit**, **Push** and **Create pull request**, each as long as there is
-   something to do for it. A click opens a sheet with the folder, the branch (it says so when that is
-   the default branch), what git will do, and what stays out. Only the button of the sheet does it.
+   something to do for it. A click opens a dialog with the folder, the branch (it says so when that is
+   the default branch), what git will do, and what stays out. Only the button of the dialog does it.
 
    - **Commit** takes all changed and new files of the worktree and commits them as in a terminal,
      with your name, your hooks and your signing. The message is filled in with the title of the issue
@@ -565,8 +604,8 @@ remote, over one of five views that the sidebar picks.
      pushes first when that is needed. It can be a draft. Once the branch has a pull request, the card
      links to it. To know that, Argus asks GitHub through `gh` while the page is shown.
 
-   When git or `gh` refuses, the sheet shows its words. What you wrote is there again until the step is
-   done, also after you closed the sheet or the window, but not after you quit the app. While a chat or a
+   When git or `gh` refuses, the dialog shows its words. What you wrote is there again until the step is
+   done, also after you closed the dialog or the window, but not after you quit the app. While a chat or a
    run of the Board works in the folder, the button waits. Argus never merges.
 4. **Tables.** The databases your project's files describe: migrations, schema files and classes
    that stand for tables. Argus does not open a database, so the real one can be different; a
@@ -614,14 +653,17 @@ The filter stays while the app runs and is not saved.
 a project's board: type a title and press Return. The field stays for the next one; Esc closes it. Under All projects the
 button asks in which project. Drag a card to another column, or to another place in its own.
 
-**A card** shows the status as a coloured dot with the service or the number of the issue, the title,
-and one grey line: "no plan yet", "plan 2/5", "task 2 of 5" once work has started, "run failed", and
-"pull request open" or "pull request merged" once Argus has looked for one. While a model works on the
-issue, a thin bar shows how many tasks are done.
+**A card** shows a small outlined chip with a dot and the service, or the number of the issue, in the
+colour of its status; then the title, and one grey line of small icons with numbers. Rest the pointer
+on the line to read it in words: "no plan yet", "plan 2/5", "task 2 of 5" once work has started, "run
+failed", "2 contexts", and "pull request open" or "pull request merged" once Argus has looked for one.
+While a model works on the issue, a thin bar shows how many tasks are done.
 
 **A context** is a named text: a requirement, a decision, a meeting transcript. It can belong
 to a branch. Link it to an issue and the model reads it with that issue. **New context** is at the
-foot of the Contexts column of one project.
+foot of the Contexts column of one project. A click on a context opens it in a dialog. **Delete
+context** there asks first: the context is taken out of every issue that links it, and that cannot
+be undone.
 
 <a id="statuses"></a>
 
@@ -655,43 +697,192 @@ one the page says so.
 
 A click on a card opens the issue as a page. The strip over it has **Board** (the way back), the
 number, the project, and four stages: **Plan**, **Run**, **Speed**, **Review**. The one the issue is at
-is dark, and those behind it have a tick.
+is dark, and those behind it have a tick. At its right end is the button that deletes the issue; it
+asks first, and the worktree and the branch of the issue stay.
+
+Since 0.7.0 the page has two forms. Until you approve the plan, the page **is the plan**: there is no
+conversation and no message box. After you approve it, the page is the conversation with the model,
+and the plan is behind a small chip in the strip. The steps, in their order:
+
+**1. Write the issue.** The title, the status, and the text: what should change, and how to check
+it. Title and text are saved when you leave the field. The card **What Codex gets** under the plan
+has the contexts, the service, the branch, and the folder, which is made when the work starts.
+
+**2. Make the plan.** The bar at the foot of the page has a line for your words to the model, the
+model as a button, and **Make plan**. A click lets the model that is set for plans read the code and
+write the plan; it changes no file. While it writes, a line in the card **Plan** says who writes,
+its last step and the time, with **Stop**. Argus asks for a plan that ends with its tasks, each with
+the files it is about and a few lines on what to do and how to check it. **Plan again** asks once
+more, with the words in the line: say there what should be different. When no plan came, a red line
+says why.
+
+**3. Read the tasks and choose.** The plan is a list of tasks. Each row has a box, a number and a
+title on one line, and its files under the title.
+
+- A ticked box means: this task goes to the model. Untick a task to leave it out.
+- The box in the head of the card chooses all tasks, or leaves all out. Beside it the card says how
+  many are chosen, for example "3 of 5 chosen".
+- A task that is done already has a green tick and goes to no run. A click on the tick takes the
+  mark away: the task then has a box as the others, and you can choose, change and refine it.
+- A title that is too long for its row is cut; rest the pointer on it to read all of it.
+- **Whole plan** shows the whole answer of the model that wrote the plan, with what it said around
+  the tasks. **Edit** changes that text by hand. When you leave its part "## Tasks" as it was,
+  the tasks stay as they are. When you change that part, the tasks after **Save** are the ones it
+  names: a task whose title you left as it was keeps its marks, and its files and detail too
+  unless you changed them in the text.
+
+**4. Open a task.** A click on a row opens the task in a sheet at the right. The list stays in use:
+a click on another row shows that task, and the arrows in the head of the sheet go to the task
+before and after. In a wide window the page moves aside, so the list and the buttons stay in view.
+The sheet has two tabs, **Task** and **Whole plan**. Under **Task**:
+
+- **Do this task**, the same box as in the list. On the plan page, before the work has started, the quiet
+  button **Done already** marks the task as done, so it goes to no run. Once the work has started, the
+  box of the task in the panel does that. A task that is done says "Done" and has
+  **Not done**, which takes the mark away again.
+- **Title**, **Files** (one path on a line) and **Detail**: what to do, and how to check it. Change
+  them as you like. A change shows "Not saved" until you press **Save**; **Discard** brings back what
+  is saved. What you typed and did not save is kept for each task while the app runs, so you can
+  look at another task and come back.
+- A task needs a title, and a detail can have at most 4,000 characters. With a longer one the line
+  says how many it has, for example "The detail has 4,099 characters, at most 4,000.", and **Save**
+  is off until you shorten it.
+- The fields show the task as it is saved. When it changes while the sheet is open (you accept a
+  proposal, or the engine saved it in its own form), the fields follow. What you typed and
+  did not save is never replaced without a word. When the plan is written again while you type and another task stands
+  at that place, the sheet says "The plan changed while you typed this. Discard it to see the task as
+  it is now." Your words stay to be read, and **Save** is off, so they are not saved over another
+  task. When the new plan is shorter and the task you typed for is gone, the sheet shows the last
+  task. What you typed for the task that is gone is kept while the app runs, and it shows again only
+  if that task comes back at its place.
+- Return in the title saves. ⌘Return saves from Files and Detail. Esc closes the sheet.
+
+**5. Refine a task with your own ideas.** Under the fields is **Your ideas**. Write what should be
+different in this task and press **Refine with …**; the button names the model, the one that is set
+for plans. The model rewrites this one task and nothing else. While it writes, the sheet says so,
+the fields of the task can be read and not changed, and **Stop** ends it. ⌘Return in the field
+does the same as the button. The button is off while the field of your ideas is empty. It is also
+off, with the reason beside it, while the fields hold a change that is not saved, and while a model
+rewrites another task of the same issue: one task of an issue is rewritten at a time.
+
+**6. Accept or reject the marked change.** The answer is a proposal, laid over the task as it is:
+words that would go are red and struck through, words that would come are green and underlined,
+and the rest is as before. Chinese and Japanese text, which has no spaces between its words, is
+marked character by character. Nothing of the issue has changed yet. Then:
+
+- **Accept** makes the proposal the task. Its box stays as you set it.
+- **Edit first** puts the proposal into the fields, where you change it and then save it.
+- **Reject** drops it.
+- **Refine again with …** asks once more with new ideas.
+
+When the model did not answer in the form that was asked for, or could not be reached, the sheet
+says "The task was not rewritten." and why, with **Try again** and **Dismiss**.
+
+- A proposal is never laid over a change that you typed and did not save. The fields stay, and a
+  line over them says "A proposal for this task waits. Save or discard your change to see it."
+- When Argus cannot save an accepted proposal, a message says why, and the proposal is there again
+  to accept once more or to reject. The field of your ideas is empty then.
+- A proposal belongs to the task that stood at its place when you asked. When the plan changed
+  since then and another title stands there (the plan was written again, its text was edited, or
+  the title was changed), the sheet says "The plan changed since this was asked for." and the row
+  in the list says "Out of date". Such a proposal is shown as plain text and can only be dismissed.
+- Argus keeps one proposal for an issue. While another task has one, the sheet says so with a
+  button that shows that task. Asking here takes the place of a proposal that is written; while
+  the other task is still being rewritten, wait for it or stop it there.
+- A proposal is not kept when Argus is started again.
+
+**7. Approve.** **Approve and start** in the bar at the foot starts the work; only Codex and Claude
+can do it. When the button is off, a line over it says why: no task is chosen, every task is done
+(take the mark off a task to run it again), the open sheet holds a change that is not saved, or
+the model for the work cannot run. No key
+approves: it takes the click. Then the plan goes up into a chip in the strip, the message box comes
+up from the bottom, and the page is the conversation. With **Reduce motion** set in macOS nothing
+moves: the plan fades out and the message box fades in.
+
+Argus makes a git worktree for the issue, at `~/.argus/worktrees/<repository>/<number>-<title>` on a
+branch `argus/<number>-<title>` from the default branch (or uses the branch or worktree you
+linked), and the model can write only there. Your own checkout stays as it is.
+
+A plan in words alone, without a list of tasks, has **Start** in place of **Approve and start**, and
+an issue without a plan has **Start without a plan**. Both give the model the whole issue in one run.
+
+**8. The tasks go to the model one by one.** Argus sends the first chosen task. When the model has
+finished it and nothing failed, Argus ticks that task and sends the next one by itself, until every
+chosen task was sent. All of it is one conversation in one worktree.
+
+- In the conversation each task begins with a quiet row, "Task 2" and its title; what follows is
+  the model's work on it. Words you wrote in the bar before you approved stand under the first one,
+  as your message.
+- A line over the message box says where the work is: "Task 2 of 5", the title of the task, the
+  model's last step and the time.
+- The chip in the strip says "Plan · 2 of 5": the tasks that are done, of all. A click opens the
+  panel (below) and a second click puts it back.
+- A task that waits for its turn can still be changed, refined or left out: open it from the panel.
+  It is sent as it stands when its turn comes. A task that is done, or that the model works on now,
+  can only be read.
+
+**9. Stop and continue.** **Stop** in the message box ends the task that is at work. The line over
+the box then says "Stopped before task 3" and the title of that task, with a button that names the
+task it sends, **Continue with task 3**, and the chip says "Stopped". The button sends the next
+chosen task that is not done, and then the ones after it, so a task that was stopped is sent once
+more. The same line and button show after Argus was stopped or started again while a task ran; the
+line then says so in place of the title, for example "Argus was restarted while this task ran.
+Continue to go on with it."
+
+While no task is at work you can also write in the message box: **Ask** sends a question that
+reads only, and **Continue work** lets the model change files after your words. That is one run
+which is not a task of the list: the model gets the whole plan, and Argus sends no next task
+after it. When Codex ticks tasks of the plan in that run, they are ticked in the list, and the
+line over the message box follows.
+
+**A plan that is written after the work has started.** **Make plan** in the message box writes a
+new plan with new tasks, and the list of the old plan ends with it. The page stays the
+conversation. The line over the message box then says "The plan is not approved" and names the
+first task, with **Approve and start** at its right. Open the panel to read the tasks, and open a
+task to change it or to leave it out. A click on **Approve and start** sends the chosen tasks one
+by one, as in step 8; nothing moves on the page this time, and what you wrote in the message box
+stays there. The button is off, with the reason in the line, while a task in the open sheet has a
+change that is not saved or the model for the work cannot run. **Continue work** is still there
+beside it and gives the model the whole new plan in one run, as before 0.7.0.
+
+**10. When a task fails.** The work stops at that task; the next one is not sent. The line over the
+message box says "Task 3 failed" in red and why, with **Continue with task 3**, and the chip says
+"Failed" with a red dot. The task keeps its box empty. Read what the model
+wrote, repair what stopped it, and press **Continue with task 3**: the task is sent again.
+To go on without it, leave it out in its sheet first, or tick it as done in the panel; the line and
+its button then name the next task, for example "Stopped before task 4". When every chosen task
+was sent, the chip says "Done".
+
+Three things to know about the calls to a model:
+
+- **Make plan**, **Plan again**, **Refine with …** and **Try again** each are one call to the model
+  that you set for plans under [AI providers](#ai-providers). Each starts only when you click it (or
+  press Return in the bar for a first plan, or ⌘Return in **Your ideas**). Opening an issue or a
+  task, choosing tasks, changing a task by hand, and accepting or rejecting a proposal call no model.
+- A refine is not a part of the issue's conversation: neither your ideas nor the proposal stand
+  there, and the model that does the work later sees only the task as you saved it.
+- When Codex or Claude is the model for plans, each refine leaves one session in that program's
+  own list of sessions. Its first line is "Task 2 of issue #12: …". Argus does not delete it.
 
 It is one conversation, whichever model answers: Codex, Claude or a model over an API, as set
 up under [AI providers](#ai-providers). A quiet line before each answer says which model it
 was, how long it took, how many tokens it used (with the summaries of its compactions and its agents)
-and why it was chosen.
+and why it was chosen. The line under the message box says what may be changed.
 
-**1. Plan.** While no work has started, the page is one column to read and write:
+**The panel.** A click on the chip lets a panel grow out of it at the right, over the conversation,
+and a second click, or the button in its corner, puts it back into the chip. In a wide window it is
+open from the start; in a narrow one it starts hidden, and opened there it lies over the ends of the
+conversation's lines, while the message box makes room for it, so its buttons stay in reach. From
+the top it has the title, the plan with its tasks, then status, service, branch, worktree and
+contexts, the text of the issue, and **Then**.
 
-- the title, the status, and the text: what should change, and how to check it;
-- the card **Plan**. **Make plan** lets a model write it, without changing a file. Argus asks for a
-  plan that ends with its tasks, each with the files it is about. You can tick a task, and **Edit**
-  changes the plan's text. After **Save** the tasks are the ones its part "## Tasks" names: a task
-  whose title you left as it was keeps its tick;
-- the card **What Codex gets**: the contexts, the service, the branch, and the folder, which is made
-  when the work starts;
-- the conversation, and the message box with **Ask** and **Make plan**. **Ask** sends your question:
-  the model reads the code and answers, and can change nothing.
+The tasks in the panel show how far the work is: a ticked box for a task that is done, a dot that
+moves for the one the model works on, a short line for one that was left out, and an empty box for
+one that waits. You can tick a task by hand, and take a tick away so that it is sent again. A click
+on a task opens it in the sheet, where **Do this task** says whether it goes with the run; **Whole
+plan** opens the whole text.
 
-Title, text and plan are saved when you leave the field.
-
-**2. Start.** **Start** in the strip lets the model do the work; only Codex and Claude can. Argus
-makes a git worktree for the issue, at `~/.argus/worktrees/<repository>/<number>-<title>` on a
-branch `argus/<number>-<title>` from the default branch (or uses the branch or worktree you
-linked), and the model can write only there. Your own checkout stays as it is. When the button is grey,
-its tooltip says why. On an issue that is done it reads **Start again**.
-
-**3. The chat.** From then on the page is the conversation, like a chat. The message box has **Ask**,
-**Make plan** and **Continue work**, and **Stop** while a model answers. The line under it says what
-may be changed. The model gets the tasks of the plan. Codex marks the ones it has done, when its own
-list of steps has as many entries as the plan; a mark is never taken away by it.
-
-**4. The panel.** What the issue is stands in a panel at the right, over the conversation: title,
-status, service, branch, worktree, contexts, the text, the plan and the tasks with their tick boxes.
-The button in its corner folds it to a small tab; in a narrow window it starts folded. Opened there, it
-lies over the ends of the conversation's lines, and the message box makes room for it, so its buttons
-stay in reach. Under the tasks is **Then**, with what comes after the run:
+**Then** has what comes after the run:
 
 | Row | It says | A click opens |
 |---|---|---|
@@ -710,8 +901,15 @@ stay in reach. Under the tasks is **Then**, with what comes after the run:
   texts end with "Do not push."
 - **Check again** asks GitHub about the pull request now.
 
-The button under the message box shows the model: **Auto** follows your rules, and its tooltip
-says for each button which model that is now and why. Choose another one and this issue keeps it.
+An issue whose work was started before 0.7.0 opens as its conversation, with the chip and the
+panel. When its plan still has tasks that are chosen and not done, the line over the message box
+says "The plan is not approved" with **Approve and start**, as after a new plan; **Continue work**
+goes on as before. With an engine older than 0.7.0, **Approve and
+start** starts one run for the whole plan, as **Start** did before.
+
+The model button, in the bar at the foot of a plan and then under the message box, shows the
+model: **Auto** follows your rules, and its tooltip says for each button which model that is now
+and why. Choose another one and this issue keeps it.
 You can change the model in the middle of a conversation: the next one knows what was said. With
 **Codex's own setting** it is the model that Codex's settings name at that moment, also after a plan by
 another one. When they name none, Codex begins a conversation of its own again and is told everything.
@@ -749,14 +947,18 @@ conversations are kept in the daemon's database in `~/.argus`.
 ### What Argus never does by itself
 
 - It never commits, pushes, opens a pull request or merges. A commit, a push and a pull request are
-  each made under Repository → Changes, with your click in a sheet that names the branch. Argus has
+  each made under Repository → Changes, with your click in a dialog that names the branch. Argus has
   no button that merges.
 - It never posts a review. **Post to GitHub** shows the text, and posts it when you press the button
   there.
 - The panel of an issue sends nothing to a model. **Ask Codex to fix …** fills the message box, and
   nothing goes out before you press **Continue work** or Enter.
-- **Ask** and **Make plan** change no file. The work of an issue writes only in the issue's own
-  worktree.
+- **Ask**, **Make plan** and **Refine with …** change no file. The work of an issue writes only in
+  the issue's own worktree.
+- It calls no model for a plan or for a task by itself. A plan and a refine are calls to the model
+  you set for plans, and each starts only with your click. A refine changes nothing of the issue
+  before you press **Accept**, or save what **Edit first** put into the fields.
+- It starts no work before you press **Approve and start** (or **Start**). No key does it.
 - It never deletes a folder, a worktree or a branch. Deleting an issue leaves its worktree and its
   branch. **Remove from Argus** leaves the folder, its issues and its chats.
 - It writes nothing into a folder that you make a project of.
@@ -768,9 +970,12 @@ conversations are kept in the daemon's database in `~/.argus`.
 
 What it does by itself on the board: it moves an issue to a status of the kind Todo when its plan is
 saved and to one of the kind In progress when work starts, and it makes the worktree and the branch of
-an issue when you press **Start**.
+an issue when you press **Approve and start** (or **Start**). After you approved a plan, it sends the
+next chosen task to the model when the one before ended well, and ticks a task that is done, until
+every chosen task was sent, you press **Stop**, or a task fails.
 
-Up to four runs go at once, one per issue; **Stop** ends one.
+Up to four runs go at once, one per issue; **Stop** ends one. A task that a model rewrites counts as
+one of the four while the model writes.
 
 ---
 
@@ -946,10 +1151,16 @@ opens directly. A company's Mac can have rules for programs that are built on it
 | "This chat is open in another Codex" | Codex has it open in a terminal, in an editor or in its own app, and only one can write in it. Close it there, or press **Go on in a copy**. After a terminal is closed, Codex keeps the chat for about a minute more. When it was closed while Codex waited for your answer, Codex keeps the chat until it has one: **Continue in Terminal** in the "…" menu copies the command that brings the question back. |
 | **Create pull request** is grey | Its tooltip says why: GitHub's `gh` command is missing (`brew install gh`) or signed out (`gh auth login`), or GitHub did not answer. ⌘R asks again. |
 | A commit or a push "took longer than 120 s and was stopped" | A hook that runs for long, or a signing key that asks for its password, needs a terminal: do that step there. |
-| **Start** or **Continue work** says "there is no folder …" or "… has no branch …" | The worktree or the branch of the issue was removed. Open the menu beside it on the issue and choose another one: see [Board](#6-board). |
+| **Approve and start**, **Start** or **Continue work** says "there is no folder …" or "… has no branch …" | The worktree or the branch of the issue was removed. Open the menu beside it on the issue and choose another one: see [Board](#6-board). |
 | No project is listed | The daemon found no Codex sessions. It reads `~/.codex`, or the folder in `ARGUS_CODEX_HOME` / `CODEX_HOME` of the daemon's environment. **New project** in the sidebar makes a project of any folder. |
 | Worktrees, Branches and Changes say "Not a git repository" | The project is a plain folder that you made a project. Tables and Flame graph work there; work on an issue needs a git repository. |
 | Settings → Board says "This engine is older than the app" | Statuses of a project's own need the engine of 0.6.0. Choose Argus > Set Up Argus… in the menu bar and press **Update**. |
+| **Approve and start** is grey | The line over it, or beside it over the message box, says why: no task is chosen, every task is done (take the mark off one to run it again), the sheet of a task holds a change that is not saved, or the model for the work cannot run. |
+| **Approve and start** gave the model the whole plan at once | The engine is older than 0.7.0 and does not send tasks one by one. Choose Argus > Set Up Argus… in the menu bar and press **Update**. |
+| **Refine with …** is grey | Write your ideas in the field over it first. Else the sentence beside it says why: save or discard your changes to the task, wait until another task of the issue is rewritten (or stop that), or set a model for plans under Settings → AI providers. |
+| **Save** in the sheet of a task is grey | The line beside it says why: the task has no title, the detail has more than 4,000 characters, or the plan changed while you typed (**Discard** then shows the task as it is now). |
+| A message you typed shows as a quiet row "Task 2 …" | In an issue with a plan, a message whose first line reads exactly like "Task 2: some words" and that you send with **Continue work** is drawn as the row of a task. Begin the message with another word. |
+| A proposal for a task is gone | A proposal is kept only while Argus runs. After a restart, ask again. |
 | An issue's panel says nothing about changes, a pull request or a review | The engine is older than 0.6.0, or the issue has no worktree yet. For the pull request, press **Check again**: it needs `gh`, signed in. |
 | The numbers are not those of the browser page | The app talks to another daemon: check the address in Settings → Appearance (`ARGUS_DAEMON` overrides it when set in the app's environment). |
 | The app looks stuck on "Connecting…" | Nothing answers at the address. `argus daemon status` in a terminal says where Argus runs, or that it does not. |

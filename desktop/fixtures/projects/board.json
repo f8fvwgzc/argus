@@ -730,6 +730,99 @@
    "tasks": []
   },
   {
+   "id": "iss09shop",
+   "project_id": "0718293a4b5c6d7e",
+   "number": 9,
+   "title": "Send a mail when an order is sent",
+   "body": "The customer hears that the parcel is on its way, with the number to follow it.",
+   "status": "in_progress",
+   "position": 3,
+   "contexts": [],
+   "branch": "argus/9-send-a-mail-when-an-order-is-sent",
+   "worktree": "/Users/dev/.argus/worktrees/shop-mono-9",
+   "session_id": "c2f6d1a9-7e30-4b85-a1c4-9d5e03b7f628",
+   "plan": "### Goal\nA customer gets one mail when the order is sent.\n\n## Tasks\n1. A mail for an order that was sent\n   Files: apps/api/src/mail/order_sent.ts\n2. Send it when the state changes to sent\n   Files: apps/api/src/orders/state.ts\n3. Tests for the mail and for a second change\n   Files: apps/api/test/orders.mail.test.ts",
+   "created_at": 1797300000,
+   "updated_at": 1797478200,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "8e2b6d4f0a1c3e57",
+   "service": "apps/api",
+   "tasks": [
+    {
+     "title": "A mail for an order that was sent",
+     "files": [
+      "apps/api/src/mail/order_sent.ts"
+     ],
+     "done": true,
+     "detail": "Write the mail with the name of the customer and the number to follow the parcel.\nCheck: the mail names the order and the number."
+    },
+    {
+     "title": "Send it when the state changes to sent",
+     "files": [
+      "apps/api/src/orders/state.ts"
+     ],
+     "done": false,
+     "detail": "Send the mail once, at the change to sent.\nCheck: an order that was sent has one mail."
+    },
+    {
+     "title": "Tests for the mail and for a second change",
+     "files": [
+      "apps/api/test/orders.mail.test.ts"
+     ],
+     "done": false,
+     "detail": "One test for the mail, one for a state that is set twice.\nCheck: the second change sends nothing."
+    }
+   ],
+   "queue": {
+    "state": "stopped",
+    "at": 1,
+    "why": "Argus was restarted while this task ran. Continue to go on with it."
+   }
+  },
+  {
    "id": "iss08shop",
    "project_id": "0718293a4b5c6d7e",
    "number": 8,
@@ -741,7 +834,7 @@
    "branch": null,
    "worktree": null,
    "session_id": null,
-   "plan": "",
+   "plan": "### Goal\nOne caller cannot slow the public search for all.\n\n## Tasks\n1. Count the calls of one address\n   Files: apps/api/src/search/limit.ts\n2. Answer too many calls with a clear error\n   Files: apps/api/src/search/handler.ts, apps/api/src/errors.ts\n3. Tests for the limit\n   Files: apps/api/test/search.limit.test.ts",
    "created_at": 1796745600,
    "updated_at": 1797428800,
    "run": {
@@ -790,7 +883,33 @@
    },
    "column": "backlog",
    "service": "apps/api",
-   "tasks": []
+   "tasks": [
+    {
+     "title": "Count the calls of one address",
+     "files": [
+      "apps/api/src/search/limit.ts"
+     ],
+     "done": false,
+     "detail": "Keep a count per address for one minute.\nCheck: the count starts again after a minute."
+    },
+    {
+     "title": "Answer too many calls with a clear error",
+     "files": [
+      "apps/api/src/search/handler.ts",
+      "apps/api/src/errors.ts"
+     ],
+     "done": false,
+     "detail": "More than sixty calls in a minute get an answer that says when to try again.\nCheck: the sixty-first call is refused."
+    },
+    {
+     "title": "Tests for the limit",
+     "files": [
+      "apps/api/test/search.limit.test.ts"
+     ],
+     "done": false,
+     "detail": "Cover a caller under the limit, one over it, and the minute after.\nCheck: the tests of the API are green."
+    }
+   ]
   },
   {
    "id": "iss07shop",
@@ -865,21 +984,24 @@
      "files": [
       "apps/api/src/payments/saved_card.ts"
      ],
-     "done": true
+     "done": true,
+     "detail": "Find the saved card of a customer by the customer's id.\nCheck: a customer without a card gives none, not an error."
     },
     {
      "title": "Charge it through the payment client",
      "files": [
       "apps/api/src/payments/client.ts"
      ],
-     "done": true
+     "done": true,
+     "detail": "Send the amount and the card to the payment client and read its answer.\nCheck: the answer says paid or declined."
     },
     {
      "title": "Call the charge at checkout",
      "files": [
       "apps/api/src/checkout/charge.ts"
      ],
-     "done": true
+     "done": true,
+     "detail": "Charge the saved card when the customer confirms the order.\nCheck: a confirmed order has a payment."
     },
     {
      "title": "Answer a declined card with a clear error",
@@ -887,30 +1009,40 @@
       "apps/api/src/checkout/charge.ts",
       "apps/api/src/errors.ts"
      ],
-     "done": false
+     "done": false,
+     "detail": "A declined card stops the order and says why in words the customer can act on.\nCheck: the error names the card, not the code of the bank."
     },
     {
      "title": "Never charge twice for one order",
      "files": [
       "apps/api/src/checkout/charge.ts"
      ],
-     "done": false
+     "done": false,
+     "detail": "A second request for the same order does not charge again.\nCheck: two requests, one payment."
     },
     {
      "title": "Tests for a charge, a decline and a second try",
      "files": [
       "apps/api/test/checkout.charge.test.ts"
      ],
-     "done": false
+     "done": false,
+     "detail": "Cover a charge that works, one that is declined, and a second try.\nCheck: the tests of the API are green."
     },
     {
      "title": "Say in the API notes how a saved card is charged",
      "files": [
       "apps/api/README.md"
      ],
-     "done": false
+     "done": false,
+     "detail": "Add a short part to the notes of the API: when a saved card is charged, and what can go wrong.\nCheck: the three errors are named.",
+     "skip": true
     }
-   ]
+   ],
+   "queue": {
+    "state": "on",
+    "at": 3,
+    "why": ""
+   }
   },
   {
    "id": "iss06shop",
@@ -979,7 +1111,8 @@
      "files": [
       "apps/web/src/api/orders.ts"
      ],
-     "done": true
+     "done": true,
+     "detail": "Ask for the state of each order together with the orders.\nCheck: one request, not one per order."
     },
     {
      "title": "A badge for the state of an order",
@@ -987,7 +1120,8 @@
       "packages/ui/src/badge.tsx",
       "packages/ui/src/index.ts"
      ],
-     "done": true
+     "done": true,
+     "detail": "A small badge that names the state in a word, with a colour per state.\nCheck: every state has a name and a colour."
     },
     {
      "title": "Show it on the account page",
@@ -995,16 +1129,23 @@
       "apps/web/src/account/orders.tsx",
       "apps/web/src/account/order_state.tsx"
      ],
-     "done": true
+     "done": true,
+     "detail": "Put the badge beside each order of the account page.\nCheck: an order that was sent says so."
     },
     {
      "title": "Tests for every state",
      "files": [
       "apps/web/test/account.orders.test.tsx"
      ],
-     "done": true
+     "done": false,
+     "detail": "One test per state, and one for an order without a state.\nCheck: the tests of the account page are green."
     }
-   ]
+   ],
+   "queue": {
+    "state": "failed",
+    "at": 3,
+    "why": "The tests of the account page failed twice. The model stopped after the second try."
+   }
   },
   {
    "id": "iss05shop",
@@ -1073,7 +1214,8 @@
      "files": [
       "services/worker/src/retry.ts"
      ],
-     "done": true
+     "done": true,
+     "detail": "A job that failed waits before it runs again, longer after every try.\nCheck: the second try starts later than the first."
     },
     {
      "title": "Give up after five tries",
@@ -1081,14 +1223,16 @@
       "services/worker/src/retry.ts",
       "services/worker/src/queue.ts"
      ],
-     "done": true
+     "done": true,
+     "detail": "After five tries the job is marked as failed and runs no more.\nCheck: a job that always fails is tried five times."
     },
     {
      "title": "Tests for the wait and for giving up",
      "files": [
       "services/worker/test/retry.test.ts"
      ],
-     "done": true
+     "done": true,
+     "detail": "Cover the wait and the giving up with tests that need no real clock.\nCheck: the tests of the worker are green."
     }
    ]
   },
@@ -1108,10 +1252,10 @@
    "created_at": 1796572800,
    "updated_at": 1797414400,
    "run": {
-    "state": "idle",
-    "mode": null,
+    "state": "failed",
+    "mode": "plan",
     "started_at": 0,
-    "error": null,
+    "error": "The model gave no answer in 300 seconds.",
     "last": null,
     "use": null
    },
@@ -1169,14 +1313,18 @@
    "session_id": null,
    "plan": "",
    "created_at": 1796529600,
-   "updated_at": 1797410800,
+   "updated_at": 1797479605,
    "run": {
-    "state": "idle",
-    "mode": null,
-    "started_at": 0,
+    "state": "running",
+    "mode": "plan",
+    "started_at": 1797479605,
     "error": null,
-    "last": null,
-    "use": null
+    "last": "Reading apps/web/src/cart/cart.tsx",
+    "use": {
+     "provider": "codex",
+     "model": "gpt-6-luna",
+     "effort": "xhigh"
+    }
    },
    "use": null,
    "routes": {
@@ -1285,14 +1433,16 @@
      "files": [
       "packages/ui/src/button.css"
      ],
-     "done": true
+     "done": true,
+     "detail": "Move the rules of every button into one file: size, colours, the state when it is off.\nCheck: no other file styles a button."
     },
     {
      "title": "Use it in the web app",
      "files": [
       "apps/web/src/components/button.tsx"
      ],
-     "done": true
+     "done": true,
+     "detail": "Replace the styles of the buttons in the web app with the shared file.\nCheck: the pages look as before."
     }
    ]
   },
@@ -1361,35 +1511,41 @@
     {
      "title": "List the steps of the last release",
      "files": [],
-     "done": false
+     "done": false,
+     "detail": "Read the notes of the last release and write every step down in the order it was done.\nCheck: someone who was there reads the list and misses nothing."
     },
     {
      "title": "Say who presses what and where",
      "files": [
       "docs/release.md"
      ],
-     "done": false
+     "done": false,
+     "detail": "For each step, name the role that does it and the place it is done in.\nCheck: no step is left without a role."
     },
     {
      "title": "Name the checks before a release",
      "files": [
       "docs/release.md"
      ],
-     "done": false
+     "done": false,
+     "detail": "List what has to be green before a release starts: the tests, the build and the list of changes.\nCheck: each check says where its result is read."
     },
     {
      "title": "Say how a release is taken back",
      "files": [
       "docs/release.md"
      ],
-     "done": false
+     "done": false,
+     "detail": "Write the steps that undo a release, and when to take them.\nCheck: the steps were tried once on the staging system."
     },
     {
      "title": "Link it from the README",
      "files": [
       "README.md"
      ],
-     "done": false
+     "done": false,
+     "detail": "Add one line to the README that leads to the page.\nCheck: the link opens the page.",
+     "skip": true
     }
    ]
   }

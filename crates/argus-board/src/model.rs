@@ -3,7 +3,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use argus_providers::{ProviderId, Tokens, Use, Work};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
@@ -22,6 +22,10 @@ const COLUMN_ID_MAX: usize = 64;
 /// Most tasks a plan has, and most files one task names.
 pub(crate) const TASKS_MAX: usize = 100;
 pub(crate) const FILES_MAX: usize = 50;
+/// Longest detail of a task, in characters. A longer one that a model wrote is cut
+/// there; a longer one that a caller sends is refused, so that nothing typed is lost
+/// without a word.
+pub(crate) const DETAIL_MAX: usize = 4_000;
 /// The colours a column can have. The app knows what each name looks like.
 pub(crate) const COLORS: [&str; 8] = ["grey", "navy", "blue", "teal", "green", "amber", "red", "violet"];
 
@@ -101,6 +105,139 @@ pub(crate) struct PlanTask {
     /// The files it changes, as the plan names them.
     pub files: Vec<String>,
     pub done: bool,
+    /// What to do in it and how to check it: the lines under it in the plan, or the
+    /// developer's own. Empty and not written without one, like `skip`, so a task that has
+    /// neither is as 0.6.0 wrote it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// The developer left it out of the work.
+    #[serde(skip_serializing_if = "is_false")]
+    pub skip: bool,
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+impl PlanTask {
+    /// Chosen for the work and not done yet.
+    pub(crate) fn waits(&self) -> bool {
+        !self.done && !self.skip
+    }
+}
+
+/// `text` as the detail of a task: without the space around it, at most [`DETAIL_MAX`]
+/// characters.
+pub(crate) fn detail_of(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let cut: String = text.trim().chars().take(DETAIL_MAX).collect();
+    cut.trim_end().to_string()
+}
+
+/// Where the tasks of an approved plan stand, which go to the model one by one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum QueueState {
+    /// A task is worked on, or the next one is being started.
+    On,
+    /// The developer stopped it, or Argus could not go on by itself.
+    #[default]
+    Stopped,
+    /// A task failed.
+    Failed,
+    /// No chosen task is left.
+    Done,
+}
+
+impl<'de> Deserialize<'de> for QueueState {
+    /// A state that a later version writes reads as stopped: an issue must stay readable,
+    /// and from there the developer can go on.
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<QueueState, D::Error> {
+        Ok(match Value::deserialize(from)?.as_str() {
+            Some("on") => QueueState::On,
+            Some("failed") => QueueState::Failed,
+            Some("done") => QueueState::Done,
+            _ => QueueState::Stopped,
+        })
+    }
+}
+
+/// Longest reason a queue keeps for not going on, in characters.
+const WHY_MAX: usize = 1_000;
+
+/// The queue of an issue: there once its plan was approved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Queue {
+    pub state: QueueState,
+    /// The place in the tasks, from 0, of the one that is worked on or comes next; none
+    /// when no chosen task is left.
+    pub at: Option<usize>,
+    /// Why it does not go on; empty while it does and after a stop of the developer.
+    pub why: String,
+    /// The engine that runs it. Run state is in memory, so a queue that is on for
+    /// another engine than the one asked was cut off by a restart. Not shown.
+    pub engine: String,
+}
+
+impl Queue {
+    pub(crate) fn on(at: usize, engine: &str) -> Queue {
+        Queue {
+            state: QueueState::On,
+            at: Some(at),
+            why: String::new(),
+            engine: engine.to_string(),
+        }
+    }
+
+    /// It does not go on, at the task `at`. Of `why` it keeps [`WHY_MAX`] characters.
+    pub(crate) fn halted(state: QueueState, at: Option<usize>, why: &str) -> Queue {
+        Queue {
+            state,
+            at,
+            why: why.chars().take(WHY_MAX).collect(),
+            engine: String::new(),
+        }
+    }
+
+    /// The list was `before` and is `tasks` now: the queue points at the task it stood
+    /// at, wherever the developer put that. A task is known by its title; one that is
+    /// gone or worded anew leaves the queue where it was.
+    pub(crate) fn keep_at(&mut self, before: &[PlanTask], tasks: &[PlanTask]) {
+        let Some(was) = self.at.and_then(|at| before.get(at)) else {
+            return;
+        };
+        let same = |at: &usize| tasks.get(*at).is_some_and(|task| task.title == was.title);
+        let open = || tasks.iter().position(|task| !task.done && task.title == was.title);
+        self.at = self.at.filter(same).or_else(open).or(self.at);
+    }
+
+    /// The tasks changed under a queue that does not run: it points at the next chosen
+    /// task again. Without one it is done; with one, a queue that was done waits for the
+    /// developer to go on, and so does one that failed at another task than the next one:
+    /// "failed" with its reason is said of the task the queue stands at. `engine` names
+    /// the board that asks: a queue that another one left on does not run either.
+    pub(crate) fn follow(&mut self, tasks: &[PlanTask], engine: &str) {
+        if self.state == QueueState::On && self.engine == engine {
+            return;
+        }
+        if self.state == QueueState::On {
+            *self = Queue::halted(QueueState::Stopped, self.at, "");
+        }
+        let was = self.at;
+        self.at = tasks.iter().position(PlanTask::waits);
+        match (self.at, self.state) {
+            (None, _) => (self.state, self.why) = (QueueState::Done, String::new()),
+            (Some(_), QueueState::Done) => self.state = QueueState::Stopped,
+            // The task that failed is not the next one any more (it was ticked, left out,
+            // or another one is chosen before it): the next one did not fail, and the
+            // reason was not its own.
+            (at, QueueState::Failed) if at != was => (self.state, self.why) = (QueueState::Stopped, String::new()),
+            // A reason of a stopped queue speaks of the task it stood at, too.
+            (at, QueueState::Stopped) if at != was => self.why.clear(),
+            _ => {}
+        }
+    }
 }
 
 /// What a model is asked to do.
@@ -166,6 +303,10 @@ pub(crate) struct Issue {
     /// The tasks of its plan, in their order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<PlanTask>,
+    /// There once the plan was approved, and not written before: the record of an issue
+    /// without one is as 0.6.0 wrote it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<Queue>,
     /// Codex's thread in a record from before there were others: read by
     /// [`Issue::with_old_thread`], never written.
     #[serde(skip_serializing)]
@@ -239,7 +380,8 @@ pub(crate) struct Told {
     /// It began before the code graph was ready, so it still gets a brief.
     pub no_code: bool,
     /// The tasks the thread was last given to work on, with their marks; empty and
-    /// not written without tasks.
+    /// not written without tasks. The hash of the list in the form it was given: whole
+    /// for a run on all tasks, short for one that goes task by task (`prompt`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub work_tasks: String,
     /// The folder of the project the thread was last told the issue is about; empty
@@ -393,14 +535,48 @@ impl<'a> Fields<'a> {
                     return Err(wrong());
                 }
             }
-            let done = match task.get("done") {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(done)) => *done,
-                Some(_) => bail!("task {n}: `done` must be true or false"),
+            let flag = |key: &str| match task.get(key) {
+                None | Some(Value::Null) => Ok(false),
+                Some(Value::Bool(flag)) => Ok(*flag),
+                Some(_) => Err(anyhow!("task {n}: `{key}` must be true or false")),
             };
-            tasks.push(PlanTask { title, files, done });
+            let detail = match task.get("detail") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(text)) => {
+                    // Counted as it is kept: without the space around it.
+                    let length = text.replace("\r\n", "\n").trim().chars().count();
+                    if length > DETAIL_MAX {
+                        bail!("task {n}: `detail` has {length} characters, at most {DETAIL_MAX} are allowed");
+                    }
+                    detail_of(text)
+                }
+                Some(_) => bail!("task {n}: `detail` must be a text"),
+            };
+            tasks.push(PlanTask {
+                title,
+                files,
+                done: flag("done")?,
+                detail,
+                skip: flag("skip")?,
+            });
         }
         Ok(Some(tasks))
+    }
+
+    /// `true` or `false`; `false` when the field is not sent.
+    pub(crate) fn flag(&self, key: &str) -> Result<bool> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(flag)) => Ok(*flag),
+            Some(_) => bail!("`{key}` must be true or false"),
+        }
+    }
+
+    /// The place of a task in the list, from 0.
+    pub(crate) fn place(&self, key: &str) -> Result<usize> {
+        let place = self.0.get(key).and_then(Value::as_u64);
+        let place = place.and_then(|place| usize::try_from(place).ok());
+        place.ok_or_else(|| anyhow!("`{key}` must be the place of a task in the list, counted from 0"))
     }
 
     /// The columns of a board as a caller wants them, checked. `known` are the columns
@@ -690,7 +866,7 @@ mod tests {
             ..Issue::default()
         };
         let written = serde_json::to_value(&plain).unwrap();
-        for key in ["column", "service", "tasks", "session_id", "told"] {
+        for key in ["column", "service", "tasks", "queue", "session_id", "told"] {
             assert!(written.get(key).is_none(), "{key} is not written while it is empty");
         }
         let full = Issue {
@@ -700,6 +876,7 @@ mod tests {
                 title: "One".into(),
                 files: vec!["a.rs".into()],
                 done: true,
+                ..PlanTask::default()
             }],
             ..plain.clone()
         };
@@ -717,6 +894,102 @@ mod tests {
         // A task of which a later version keeps more.
         let later: Issue = serde_json::from_str(r#"{"id":"a","tasks":[{"title":"One","test":"cargo test"}]}"#).unwrap();
         assert_eq!((later.tasks[0].title.as_str(), later.tasks[0].done), ("One", false));
+    }
+
+    #[test]
+    fn what_0_7_0_keeps_of_a_task_and_a_queue_is_written_only_when_it_is_there() {
+        let task = PlanTask {
+            title: "One".into(),
+            detail: "Do it.\nCheck it.".into(),
+            skip: true,
+            ..PlanTask::default()
+        };
+        let written = serde_json::to_value(&task).unwrap();
+        assert_eq!(
+            written,
+            json!({ "title": "One", "files": [], "done": false, "detail": "Do it.\nCheck it.", "skip": true })
+        );
+        assert_eq!(serde_json::from_value::<PlanTask>(written).unwrap(), task);
+        // A task of 0.6.0 reads as chosen and without a detail, and is written as it was.
+        let old = r#"{"title":"One","files":["a.rs"],"done":true}"#;
+        let read: PlanTask = serde_json::from_str(old).unwrap();
+        assert_eq!((read.detail.as_str(), read.skip, read.waits()), ("", false, false));
+        assert_eq!(serde_json::to_string(&read).unwrap(), old);
+        assert_eq!(detail_of(" a\r\nb \n"), "a\nb");
+        assert_eq!(detail_of(&"ü".repeat(DETAIL_MAX + 9)).chars().count(), DETAIL_MAX);
+
+        let issue = Issue {
+            id: "a".into(),
+            queue: Some(Queue::on(2, "e1")),
+            ..Issue::default()
+        };
+        let written = serde_json::to_value(&issue).unwrap();
+        assert_eq!(
+            written["queue"],
+            json!({ "state": "on", "at": 2, "why": "", "engine": "e1" })
+        );
+        assert_eq!(serde_json::from_value::<Issue>(written).unwrap(), issue);
+        // A state of a later version leaves the issue readable.
+        let later: Issue = serde_json::from_str(r#"{"id":"a","queue":{"state":"paused","at":1}}"#).unwrap();
+        assert_eq!(later.queue, Some(Queue::halted(QueueState::Stopped, Some(1), "")));
+    }
+
+    #[test]
+    fn a_queue_that_does_not_run_follows_its_tasks() {
+        let task = |done: bool, skip: bool| PlanTask {
+            done,
+            skip,
+            ..PlanTask::default()
+        };
+        let tasks = [task(true, false), task(false, true), task(false, false)];
+        // The task that failed is done now: the next one did not fail, the queue waits at it.
+        let mut queue = Queue::halted(QueueState::Failed, Some(0), "no credit");
+        queue.follow(&tasks, "e1");
+        assert_eq!(queue, Queue::halted(QueueState::Stopped, Some(2), ""));
+        // While the failed task is still the next one, it stays failed with its reason.
+        let mut failed = Queue::halted(QueueState::Failed, Some(2), "no credit");
+        failed.follow(&tasks, "e1");
+        assert_eq!(failed, Queue::halted(QueueState::Failed, Some(2), "no credit"));
+        // A task before it is chosen again: that one is next, and it did not fail.
+        failed.follow(&[task(false, false), task(false, true), task(false, false)], "e1");
+        assert_eq!(failed, Queue::halted(QueueState::Stopped, Some(0), ""));
+        // A queue that was stopped in a task says so only while that task is the next one.
+        let mut stopped = Queue::halted(QueueState::Stopped, Some(2), "stopped in this task");
+        stopped.follow(&tasks, "e1");
+        assert_eq!(
+            stopped,
+            Queue::halted(QueueState::Stopped, Some(2), "stopped in this task")
+        );
+        stopped.follow(&[task(false, false), task(false, true), task(false, false)], "e1");
+        assert_eq!(stopped, Queue::halted(QueueState::Stopped, Some(0), ""));
+        // Nothing is left: it is done. A task comes back: it waits for the developer.
+        queue.follow(&tasks[..2], "e1");
+        assert_eq!(queue, Queue::halted(QueueState::Done, None, ""));
+        queue.follow(&tasks, "e1");
+        assert_eq!(queue, Queue::halted(QueueState::Stopped, Some(2), ""));
+        let long = Queue::halted(QueueState::Failed, Some(0), &"é".repeat(1_001));
+        assert_eq!(long.why, "é".repeat(1_000));
+        // One that runs stays at its task when the list is sorted.
+        let named = |titles: &[&str]| -> Vec<PlanTask> {
+            let task = |title: &&str| PlanTask {
+                title: title.to_string(),
+                ..PlanTask::default()
+            };
+            titles.iter().map(task).collect()
+        };
+        let mut runs = Queue::on(1, "e1");
+        runs.keep_at(&named(&["a", "b", "c"]), &named(&["b", "c", "a"]));
+        assert_eq!(runs, Queue::on(0, "e1"));
+        runs.keep_at(&named(&["b", "c", "a"]), &named(&["x", "c", "a"]));
+        assert_eq!(runs, Queue::on(0, "e1"), "its task is gone");
+        runs.keep_at(&named(&["x"]), &[]);
+        assert_eq!(runs, Queue::on(0, "e1"));
+        // One that runs is the run's; one that another engine left on does not run.
+        let mut on = Queue::on(0, "e1");
+        on.follow(&tasks, "e1");
+        assert_eq!(on, Queue::on(0, "e1"));
+        on.follow(&tasks, "e2");
+        assert_eq!(on, Queue::halted(QueueState::Stopped, Some(2), ""));
     }
 
     #[test]

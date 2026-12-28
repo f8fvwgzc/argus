@@ -229,6 +229,22 @@ fn own_words(prompt: &str) -> String {
     if let Some(message) = prompt.strip_prefix(MESSAGE) {
         return message.trim().to_string();
     }
+    // One task of a plan to rewrite: no turn of an issue's conversation.
+    if let Some(name) = widgets::refine_turn(prompt) {
+        return name;
+    }
+    // One task of a plan, as the board's own conversation names the turn: the task, then
+    // the developer's words when some went with it.
+    let (rules, message) = match prompt.rsplit_once(MESSAGE) {
+        Some((rules, message)) => (rules, message.trim()),
+        None => (prompt, ""),
+    };
+    if let Some(name) = widgets::queue_turn(rules) {
+        return match message {
+            "" => name,
+            message => format!("{name}\n\n{message}"),
+        };
+    }
     // The first prompt has the issue's title before the rules.
     let starts = |rule: &str| prompt.split("\n\n").take(2).any(|part| part.starts_with(rule));
     let (plan, work) = (starts(PLAN), starts(WORK));
@@ -473,6 +489,25 @@ mod tests {
         for typed in ["And then?", "See this.\n\nMessage from the developer:\n\nhello"] {
             assert_eq!(own_words(typed), typed);
         }
+    }
+
+    #[test]
+    fn a_task_of_a_plan_and_its_rewriting_show_by_name_not_as_the_whole_prompt() {
+        use crate::ui::widgets::board_texts;
+        // The first task of a queue, with the issue and the plan before it, and a later one.
+        assert_eq!(own_words(&board_texts::queue_first()), "Task 1: Keep the entry");
+        assert_eq!(own_words(&board_texts::queue_next()), "Task 2: Say so");
+        // Words that went with the approval stand under the task, as in the board's own conversation.
+        let with_words = format!(
+            "{}\nMessage from the developer:\n\nStart with the tests.\n",
+            board_texts::queue_next()
+        );
+        assert_eq!(own_words(&with_words), "Task 2: Say so\n\nStart with the tests.");
+        // The prompt that has one task rewritten: never its rules, its lists or the ideas.
+        assert_eq!(own_words(&board_texts::refine()), "Rewrite task 2: Fix the cache");
+        // The plain work on all tasks stays what it was.
+        let work = format!("Issue #1: Fix the cache\n\n{}\n", board_texts::WORK);
+        assert_eq!(own_words(&work), "Do the work");
     }
 
     #[test]

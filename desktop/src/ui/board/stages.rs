@@ -1,7 +1,8 @@
 //! The four stages of an issue, as the header of its page names them: Plan, Run, Speed, Review.
 //!
-//! - **Plan**: the issue has no worktree yet.
-//! - **Run**: it has one, and a run goes on or nothing was changed yet.
+//! - **Plan**: the issue has no worktree yet, and its plan is not approved.
+//! - **Run**: its plan is approved (its tasks are in a queue) or it has a worktree, and a run
+//!   goes on or nothing was changed yet.
 //! - **Speed**: no run goes on, files were changed, and there is neither a pull request nor a
 //!   review: the moment to look at a flame graph.
 //! - **Review**: a pull request or a review exists.
@@ -52,10 +53,11 @@ pub enum Mark {
 
 /// The stage an issue is at. `after`: what the engine knows of its work, if it said anything.
 pub fn stage(issue: &Issue, after: Option<&After>) -> Stage {
-    if !issue.has_worktree() {
+    if issue.awaits_approval() {
         return Stage::Plan;
     }
-    if issue.is_running() {
+    // Approved, and its folder is not made yet: the run is what comes.
+    if issue.is_running() || !issue.has_worktree() {
         return Stage::Run;
     }
     match after {
@@ -139,6 +141,24 @@ mod tests {
         let mut empty = issue(false, false);
         empty.worktree = Some(String::new());
         assert_eq!(stage(&empty, None), Stage::Plan);
+    }
+
+    #[test]
+    fn an_approved_plan_is_at_run_before_it_has_a_worktree() {
+        let mut approved = issue(false, true);
+        approved.queue = Some(crate::api::board::Queue {
+            state: "on".into(),
+            at: Some(0),
+            why: String::new(),
+        });
+        assert_eq!(stage(&approved, None), Stage::Run);
+        assert_eq!(
+            marks(&approved, None),
+            [Mark::Done, Mark::Now, Mark::Later, Mark::Later]
+        );
+        // Also between two tasks, and when the queue stopped before the folder was made.
+        approved.run.state = "idle".into();
+        assert_eq!(stage(&approved, Some(&changed(2))), Stage::Run);
     }
 
     #[test]

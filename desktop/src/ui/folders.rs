@@ -21,12 +21,11 @@ use gpui::{
     IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
-use gpui_component::notification::Notification;
 use gpui_component::table::{Column, TableDelegate, TableState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
 use crate::api::models::{
@@ -37,6 +36,7 @@ use crate::log::info;
 use crate::state::{AppState, STATUS_EVERY};
 use crate::theme::{self, Palette};
 use crate::ui::cache::{self, mixed_text, note};
+use crate::ui::overlay::{self, ButtonHeights as _, Notice};
 use crate::ui::projects::style::{base_name, tilde};
 use crate::ui::rules::content_width;
 use crate::ui::sheet::{self, Col, Fact, Fit, Fitted, middle};
@@ -477,19 +477,13 @@ pub fn error_text(error: &ApiError) -> String {
     }
 }
 
-/// A toast in the page's message classes: ok, bad, warn, dim.
-pub fn notification(text: impl Into<SharedString>, tone: Tone) -> Notification {
-    let text = text.into();
-    match tone {
-        Tone::Ok => Notification::success(text),
-        Tone::Bad => Notification::error(text),
-        Tone::Warn => Notification::warning(text),
-        Tone::Dim | Tone::Neutral => Notification::info(text),
-    }
+/// A notice in the page's message classes: ok, bad, warn, dim ([`Notice`] has the rule).
+pub fn notification(text: impl Into<SharedString>, tone: Tone) -> Notice {
+    Notice::new(text, tone)
 }
 
 fn toast(window: &mut Window, cx: &mut App, text: impl Into<SharedString>, tone: Tone) {
-    window.push_notification(notification(text, tone), cx);
+    notification(text, tone).show(window, cx);
 }
 
 // ------------------------------------------------------------------------------------------
@@ -673,7 +667,7 @@ impl ReposTable {
         let (view, root) = (self.view.clone(), root.clone());
         Button::new((id, row_ix))
             .label(label)
-            .xsmall()
+            .dense()
             .outline()
             .loading(busy)
             .disabled(busy)
@@ -875,7 +869,7 @@ impl TableDelegate for GraphsTable {
                 let (dir, path) = (row.dir.clone(), row.path.clone());
                 actions_cell([Button::new(("delete-graph", row_ix))
                     .label("Delete")
-                    .xsmall()
+                    .dense()
                     .outline()
                     .loading(busy)
                     .disabled(busy)
@@ -1278,28 +1272,14 @@ impl FoldersView {
         cx: &mut Context<Self>,
     ) {
         let view = cx.weak_entity();
-        let mono = theme::mono(cx);
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let view = view.clone();
-            let dir = dir.clone();
-            alert
-                .title("Delete graph")
-                .description(DELETE_GRAPH_CONFIRM)
-                .child(
-                    div()
-                        .font_family(mono.clone())
-                        .text_size(theme::MONO)
-                        .child(path.clone()),
-                )
-                .show_cancel(true)
-                .ok_text("Delete")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, window, cx| {
-                    view.update(cx, |this, cx| this.delete_graph(dir.clone(), window, cx))
-                        .ok();
-                    true
-                })
-        });
+        overlay::Question::new("Delete this graph?")
+            .text(DELETE_GRAPH_CONFIRM)
+            .path(path)
+            .deletes("Delete graph")
+            .ask(window, cx, move |window, cx| {
+                view.update(cx, |this, cx| this.delete_graph(dir.clone(), window, cx))
+                    .ok();
+            });
     }
 
     /// Delete: `DELETE graphs?dir=…`.
@@ -1376,19 +1356,12 @@ impl FoldersView {
         let days = prune_days_value(&self.days_input.read(cx).value());
         let view = cx.weak_entity();
         let text = SharedString::from(prune_confirm(days));
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let view = view.clone();
-            alert
-                .title("Delete unused graphs")
-                .description(text.clone())
-                .show_cancel(true)
-                .ok_text("Delete")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, window, cx| {
-                    view.update(cx, |this, cx| this.prune(days, window, cx)).ok();
-                    true
-                })
-        });
+        overlay::Question::new("Delete unused graphs?")
+            .text(text)
+            .deletes("Delete unused graphs")
+            .ask(window, cx, move |window, cx| {
+                view.update(cx, |this, cx| this.prune(days, window, cx)).ok();
+            });
     }
 
     /// Delete unused now: `POST graphs/prune {"days": n}`.

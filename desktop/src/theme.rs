@@ -1,14 +1,15 @@
 //! Palette, type scale, spacing and light/dark handling (DESIGN.md section 2, "Design system").
 //!
 //! Sizes and spacing follow Wake (<https://github.com/iAmCorey/Wake>, MIT, see
-//! `THIRD_PARTY_NOTICES.md`). The colours are Argus' own: grey, black and navy. White pages, a
-//! sidebar and a list one soft step below them, a rail one step further, a light line between the
-//! columns, greys of one cool hue. The main button is black (white in the dark); navy is for
-//! links, the running dot, the chosen tab and progress. Three soft gradients ([`gradient`]) and
-//! eight named colours for the statuses of a board ([`StatusColor`]). The gpui-component theme is
-//! overwritten with the same palette so its buttons, tables, tabs and menus match. Light is the
-//! default; a choice in Settings also sets `NSApp.appearance`, so the traffic lights and native
-//! menus agree with the colours.
+//! `THIRD_PARTY_NOTICES.md`). The colours are Argus' own: grey and navy. White pages, a sidebar
+//! one soft step below them and a rail one step further, both close to white, a slim light line
+//! between the columns, greys of one cool hue. Navy is the main button (a light navy in the
+//! dark), links, the running dot, the chosen tab and progress. Soft gradients ([`gradient`]) and
+//! eight named colours for the statuses of a board ([`StatusColor`]), each as a dot, as a step
+//! that is read as text and as a soft tint. The gpui-component theme is overwritten with the same
+//! palette so its buttons, tables, tabs and menus match. Light is the default; a choice in
+//! Settings also sets `NSApp.appearance`, so the traffic lights and native menus agree with the
+//! colours.
 //!
 //! Views read colours with [`palette`] and copy them into locals before building listeners.
 
@@ -69,6 +70,14 @@ pub const RADIUS_BUTTON: Pixels = px(8.);
 pub const RADIUS_BADGE: Pixels = px(6.);
 /// A card in a column of the board: between a row and the column around it.
 pub const RADIUS_BOARD_CARD: Pixels = px(10.);
+/// A column of the board.
+pub const RADIUS_COLUMN: Pixels = px(12.);
+
+/// The one height of a chip: a badge, a pill, a filter that is on or off. Its radius is
+/// [`RADIUS_BADGE`].
+pub const CHIP: Pixels = px(22.);
+/// The one size of a dot that says a state or a status.
+pub const DOT: Pixels = px(6.);
 
 // Widths. The numbers a `const fn` needs are kept as plain numbers next to their `Pixels`.
 
@@ -139,6 +148,79 @@ pub fn spring() -> impl Fn(f32) -> f32 {
     }
 }
 
+// Sizes of what lies over a page, and of buttons (DESIGN.md, "Sizes"): one set for every page.
+
+/// A dialog that asks one question and has two buttons.
+pub const DIALOG_SMALL: Pixels = px(360.);
+/// A dialog with a form.
+pub const DIALOG: Pixels = px(480.);
+/// A dialog with a list or a long text.
+pub const DIALOG_LARGE: Pixels = px(640.);
+/// A sheet at the right edge with a few facts.
+pub const SHEET_NARROW: Pixels = px(320.);
+/// A sheet at the right edge with one thing to read and change: a task of a plan.
+pub const SHEET: Pixels = px(480.);
+/// A sheet at the right edge with a long text: a conversation, a prompt.
+pub const SHEET_WIDE: Pixels = px(640.);
+/// A notice that goes by itself.
+pub const TOAST_WIDTH: Pixels = px(320.);
+/// A button in a row, a card or a list.
+pub const BUTTON_SMALL: Pixels = px(24.);
+/// A button in the head of a page.
+pub const BUTTON: Pixels = px(28.);
+/// A button in a dialog or at the foot of a sheet.
+pub const BUTTON_LARGE: Pixels = px(32.);
+
+/// What lies over a page comes in: a sheet, a notice, the panel of an issue.
+pub const MOTION_IN: Duration = Duration::from_millis(240);
+/// ... and leaves, faster than it came.
+pub const MOTION_OUT: Duration = Duration::from_millis(150);
+/// A large part of a page moves to another place: an approved plan goes up into the head.
+pub const MOTION_MOVE: Duration = Duration::from_millis(400);
+
+/// The curve of a cubic Bezier line from (0, 0) to (1, 1) with the handles (x1, y1) and (x2, y2),
+/// as a function of time: 0 at 0 and 1 at 1.
+fn bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> impl Fn(f32) -> f32 {
+    let at = |a: f32, b: f32, s: f32| {
+        let r = 1. - s;
+        3. * r * r * s * a + 3. * r * s * s * b + s * s * s
+    };
+    move |t| {
+        if t <= 0. {
+            return 0.;
+        }
+        if t >= 1. {
+            return 1.;
+        }
+        // x(s) grows with s: halve the range until x(s) is t.
+        let (mut low, mut high) = (0_f32, 1_f32);
+        for _ in 0..24 {
+            let s = (low + high) / 2.;
+            if at(x1, x2, s) < t {
+                low = s;
+            } else {
+                high = s;
+            }
+        }
+        at(y1, y2, (low + high) / 2.)
+    }
+}
+
+/// The way of something that comes in: fast at first, slower at its place.
+pub fn ease_enter() -> impl Fn(f32) -> f32 {
+    bezier(0., 0., 0.38, 0.9)
+}
+
+/// The way of something that leaves: slow at first, then fast.
+pub fn ease_leave() -> impl Fn(f32) -> f32 {
+    bezier(0.2, 0., 1., 0.9)
+}
+
+/// The way of something that moves from one place to another and stays in view.
+pub fn ease_move() -> impl Fn(f32) -> f32 {
+    bezier(0.2, 0., 0.38, 0.9)
+}
+
 /// A soft ground of two colours, for example `gradient(180., p.page_grad)`: `angle` in degrees as
 /// in CSS (180 runs from the top to the bottom, 90 from the left to the right). Only an element
 /// of our own takes it with `.bg(…)`; the library's controls take plain colours.
@@ -193,6 +275,17 @@ impl StatusColor {
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|color| color.name() == name)
     }
+}
+
+/// One status colour in its three steps ([`Palette::status_tone`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatusTone {
+    /// Seen and not read: the dot of a chip, of a column, of a row.
+    pub dot: Hsla,
+    /// Read: the words of a chip, the number in the count box of a column.
+    pub text: Hsla,
+    /// The ground of the count box of a column; see-through, it lies on the column.
+    pub soft: Hsla,
 }
 
 /// The user's appearance choice (Settings > Appearance).
@@ -276,7 +369,8 @@ pub struct Palette {
     pub accent_soft: Hsla,
     /// Text on an accent background.
     pub on_accent: Hsla,
-    /// The main button: black, and white in the dark.
+    /// The main button: navy with white text, and the light navy with dark text in the dark.
+    /// The accent and its steps.
     pub primary: Hsla,
     pub primary_hover: Hsla,
     pub primary_active: Hsla,
@@ -288,13 +382,20 @@ pub struct Palette {
     pub icon: Hsla,
     /// The 44 px header strip of the content, from its top to its line.
     pub page_grad: [Hsla; 2],
-    /// A column of the board, from its top to its foot.
+    /// The flat pale ground of a column of the board.
+    pub column: Hsla,
+    /// [`Palette::column`] twice: a column was a gradient up to 0.6.0. Kept for code that reads it.
     pub board_grad: [Hsla; 2],
     /// Progress bars and the mark of the chosen status; `on_accent` is read on it.
     pub navy_grad: [Hsla; 2],
     /// The colours a status of the board can have, in the order of [`StatusColor::ALL`]: each is
     /// seen as a small dot on a page, a card and a column.
     pub status: [Hsla; 8],
+    /// The same colours as a step that is read: the words of a chip, the number in the count box
+    /// of a column. At least 4.5 on a page, a card, a column and on its own soft tint.
+    pub status_text: [Hsla; 8],
+    /// The same colours as a soft tint: the count box of a column.
+    pub status_soft: [Hsla; 8],
     /// Exit code 0, added lines, finished work.
     pub success: Hsla,
     /// "Needs you".
@@ -313,6 +414,17 @@ fn hex(rgb: u32, alpha: f32) -> Hsla {
     rgba((rgb << 8) | a).into()
 }
 
+/// The eight colours of a status, in the order of [`StatusColor::ALL`]: as a dot.
+const LIGHT_STATUS: [u32; 8] = [
+    0x7d8390, 0x1f3a6e, 0x3366f0, 0x0f8f94, 0x18794e, 0xb87503, 0xc62a32, 0x8b4fd0,
+];
+const DARK_STATUS: [u32; 8] = [
+    0x8b92a0, 0x8296c4, 0x4c8dff, 0x2db6c8, 0x56c789, 0xd9a741, 0xff7a70, 0xb58cf0,
+];
+/// The ground of a column of the board.
+const LIGHT_COLUMN: u32 = 0xf6f7f9;
+const DARK_COLUMN: u32 = 0x0d0f13;
+
 /// Lane colours, the same in both modes.
 const SERIES: [u32; 6] = [0x7a8dff, 0x2db6c8, 0xc98a2e, 0x3aae8c, 0xb05ce6, 0xe4739e];
 
@@ -324,10 +436,10 @@ impl Palette {
             dark: true,
             window: hex(0x111318, 1.),
             surface: hex(0x171a21, 1.),
-            sidebar: hex(0x0c0e12, 1.),
+            sidebar: hex(0x0f1116, 1.),
             sidebar_ink: hex(0xc6cad3, 1.),
             sidebar_line: hex(0x20232b, 1.),
-            sidebar_active: hex(0x232733, 1.),
+            sidebar_active: hex(0x1e222b, 1.),
             sidebar_active_ink: hex(0xf3f4f7, 1.),
             list: hex(0x0f1115, 1.),
             list_hover: hex(0x1a1d24, 1.),
@@ -347,20 +459,24 @@ impl Palette {
             accent_active: hex(0x7794d8, 1.),
             accent_soft: hex(accent, 0.16),
             on_accent: hex(0x0b1020, 1.),
-            primary: hex(0xeceef2, 1.),
-            primary_hover: hex(0xffffff, 1.),
-            primary_active: hex(0xd9dce3, 1.),
+            // The main button is the accent, step for step.
+            primary: hex(accent, 1.),
+            primary_hover: hex(0x9db5ec, 1.),
+            primary_active: hex(0x7794d8, 1.),
             on_primary: hex(0x0b1020, 1.),
-            rail: hex(0x090a0d, 1.),
+            rail: hex(0x0d0f13, 1.),
             icon: hex(0x6e7583, 1.),
             page_grad: [hex(0x151922, 1.), hex(0x11141a, 1.)],
-            board_grad: [hex(0x12151b, 1.), hex(0x0d0f13, 1.)],
+            column: hex(DARK_COLUMN, 1.),
+            board_grad: [hex(DARK_COLUMN, 1.); 2],
             // Not a dark navy: on a dark page that would not be seen.
             navy_grad: [hex(accent, 1.), hex(0x5f7cc6, 1.)],
-            status: [
-                0x8b92a0, 0x8296c4, 0x4c8dff, 0x2db6c8, 0x56c789, 0xd9a741, 0xff7a70, 0xb58cf0,
+            status: DARK_STATUS.map(|c| hex(c, 1.)),
+            status_text: [
+                0xa3a9b6, 0x9db0dc, 0x7aa9ff, 0x4cc6d6, 0x6fd29b, 0xe0b455, 0xff8f86, 0xc3a1f4,
             ]
             .map(|c| hex(c, 1.)),
+            status_soft: DARK_STATUS.map(|c| hex(c, 0.18)),
             success: hex(0x56c789, 1.),
             warn: hex(0xd9a741, 1.),
             bad: hex(0xff7a70, 1.),
@@ -377,15 +493,15 @@ impl Palette {
             dark: false,
             window: hex(0xffffff, 1.),
             surface: hex(0xffffff, 1.),
-            sidebar: hex(0xf6f7f9, 1.),
+            sidebar: hex(0xfbfbfc, 1.),
             sidebar_ink: hex(0x3a3f4b, 1.),
-            sidebar_line: hex(0xe4e6eb, 1.),
-            sidebar_active: hex(0xe7e9ee, 1.),
+            sidebar_line: hex(0xe8eaee, 1.),
+            sidebar_active: hex(0xeef0f4, 1.),
             sidebar_active_ink: hex(ink, 1.),
             list: hex(0xfafafb, 1.),
             list_hover: hex(0xf0f1f4, 1.),
             list_active: hex(0xe6eaf3, 1.),
-            hairline: hex(0xe7e8ec, 1.),
+            hairline: hex(0xe9eaee, 1.),
             line_strong: hex(0xd9dce3, 1.),
             muted: hex(0xeff0f3, 1.),
             hover: hex(ink, 0.035),
@@ -399,19 +515,23 @@ impl Palette {
             accent_active: hex(0x172d57, 1.),
             accent_soft: hex(accent, 0.09),
             on_accent: hex(0xffffff, 1.),
-            primary: hex(ink, 1.),
-            primary_hover: hex(0x232838, 1.),
-            primary_active: hex(0x000000, 1.),
+            // The main button is the accent, step for step.
+            primary: hex(accent, 1.),
+            primary_hover: hex(0x2a4a88, 1.),
+            primary_active: hex(0x172d57, 1.),
             on_primary: hex(0xffffff, 1.),
-            rail: hex(0xf1f2f5, 1.),
+            rail: hex(0xf7f8fa, 1.),
             icon: hex(0x808591, 1.),
-            page_grad: [hex(0xffffff, 1.), hex(0xf5f6f9, 1.)],
-            board_grad: [hex(0xf4f5f8, 1.), hex(0xeceef3, 1.)],
+            page_grad: [hex(0xffffff, 1.), hex(0xf8f9fb, 1.)],
+            column: hex(LIGHT_COLUMN, 1.),
+            board_grad: [hex(LIGHT_COLUMN, 1.); 2],
             navy_grad: [hex(0x243760, 1.), hex(0x10151f, 1.)],
-            status: [
-                0x7d8390, accent, 0x3366f0, 0x0f8f94, 0x18794e, 0xb87503, 0xc62a32, 0x8b4fd0,
+            status: LIGHT_STATUS.map(|c| hex(c, 1.)),
+            status_text: [
+                0x596070, 0x1f3a6e, 0x2553d4, 0x0a6c70, 0x146c45, 0x8a5200, 0xb4232b, 0x7440b8,
             ]
             .map(|c| hex(c, 1.)),
+            status_soft: LIGHT_STATUS.map(|c| hex(c, 0.14)),
             success: hex(0x18794e, 1.),
             warn: hex(0x9a5b00, 1.),
             bad: hex(0xc62a32, 1.),
@@ -435,6 +555,22 @@ impl Palette {
     /// The colour of a status by the name the engine stores; grey for a name not known here.
     pub fn status_named(&self, name: &str) -> Hsla {
         self.status_color(StatusColor::from_name(name).unwrap_or_default())
+    }
+
+    /// The three steps of a status colour: its dot, its text and its soft tint.
+    pub fn status_tone(&self, color: StatusColor) -> StatusTone {
+        let at = color as usize;
+        StatusTone {
+            dot: self.status[at],
+            text: self.status_text[at],
+            soft: self.status_soft[at],
+        }
+    }
+
+    /// The three steps of a status colour by the name the engine stores; grey for a name not
+    /// known here.
+    pub fn status_tone_named(&self, name: &str) -> StatusTone {
+        self.status_tone(StatusColor::from_name(name).unwrap_or_default())
     }
 }
 
@@ -586,8 +722,9 @@ fn apply_palette(theme: &mut Theme, p: &Palette, mono: SharedString) {
     c.progress_bar = p.accent;
     c.slider_bar = p.accent;
     c.slider_thumb = white;
-    // A switch that is on has the main button's colour, so its knob has the colour of the text
-    // on that button; in the dark the track of one that is off is a grey the dark knob is seen on.
+    // A switch that is on has the main button's colour, navy, so its knob has the colour of the
+    // text on that button; in the dark the track of one that is off is a grey the dark knob is
+    // seen on.
     c.switch = if p.dark { hex(0x4a4f5c, 1.) } else { p.ink_alpha(0.18) };
     c.switch_thumb = p.on_primary;
     c.scrollbar = clear;
@@ -596,7 +733,8 @@ fn apply_palette(theme: &mut Theme, p: &Palette, mono: SharedString) {
     c.drag_border = p.accent;
     c.drop_target = p.accent_soft;
 
-    // The main button, and what the library colours like it: a ticked box, a switch that is on.
+    // The main button, navy, and what the library colours like it: a ticked box, a switch that
+    // is on.
     c.primary = p.primary;
     c.primary_hover = p.primary_hover;
     c.primary_active = p.primary_active;
@@ -731,6 +869,30 @@ fn set_native_appearance(_appearance: Appearance) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_ways_of_motion_start_at_0_end_at_1_and_never_go_back() {
+        for way in [&ease_enter() as &dyn Fn(f32) -> f32, &ease_leave(), &ease_move()] {
+            assert_eq!(way(0.), 0.);
+            assert_eq!(way(1.), 1.);
+            let mut before = 0.;
+            for step in 1..=100 {
+                let now = way(step as f32 / 100.);
+                assert!(
+                    now >= before && (0. ..=1.).contains(&now),
+                    "{step}: {now} after {before}"
+                );
+                before = now;
+            }
+        }
+        // Coming in is ahead of an even pace, leaving is behind it.
+        assert!(ease_enter()(0.3) > 0.3);
+        assert!(ease_leave()(0.3) < 0.3);
+        assert!(MOTION_OUT < MOTION_IN && MOTION_IN < MOTION_MOVE);
+        assert!(DIALOG_SMALL < DIALOG && DIALOG < DIALOG_LARGE);
+        assert!(SHEET_NARROW < SHEET && SHEET < SHEET_WIDE);
+        assert!(BUTTON_SMALL < BUTTON && BUTTON < BUTTON_LARGE);
+    }
+
     use super::*;
 
     /// WCAG 2 contrast of two opaque colours.
@@ -754,11 +916,111 @@ mod tests {
     const TEXT: f32 = 4.5;
     const MARK: f32 = 3.;
 
+    /// `top`, which may be see-through, as it shows on the opaque `ground`.
+    fn over(top: Hsla, ground: Hsla) -> Hsla {
+        let (t, g) = (top.to_rgb(), ground.to_rgb());
+        let mix = |top: f32, ground: f32| top * t.a + ground * (1. - t.a);
+        gpui::Rgba {
+            r: mix(t.r, g.r),
+            g: mix(t.g, g.g),
+            b: mix(t.b, g.b),
+            a: 1.,
+        }
+        .into()
+    }
+
+    #[test]
+    fn the_main_button_is_navy_with_white_text_and_light_navy_with_dark_text_in_the_dark() {
+        for p in [Palette::light(), Palette::dark()] {
+            // The accent, step for step: a link and the main button are one family.
+            assert_eq!(p.primary, p.accent, "dark {}", p.dark);
+            assert_eq!(p.primary_hover, p.accent_hover, "dark {}", p.dark);
+            assert_eq!(p.primary_active, p.accent_active, "dark {}", p.dark);
+            // Not a grey: the button has a colour.
+            assert!(p.primary.s > 0.4, "dark {}: {}", p.dark, p.primary.s);
+            assert_ne!(p.primary, p.ink);
+            // Under the pointer and while pressed it is told from the button at rest.
+            assert_ne!(p.primary_hover, p.primary);
+            assert_ne!(p.primary_active, p.primary);
+            assert_ne!(p.primary_active, p.primary_hover);
+        }
+        let (light, dark) = (Palette::light(), Palette::dark());
+        assert_eq!(light.on_primary, hex(0xffffff, 1.), "white text in light");
+        assert!(light.primary.l < 0.35, "a dark navy in light");
+        assert!(
+            dark.primary.l > 0.65 && dark.on_primary.l < 0.15,
+            "a light navy with dark text"
+        );
+    }
+
+    #[test]
+    fn a_status_colour_is_read_as_text_and_laid_as_a_soft_tint() {
+        for p in [Palette::light(), Palette::dark()] {
+            for color in StatusColor::ALL {
+                let (name, tone) = (color.name(), p.status_tone(color));
+                assert_eq!(tone.dot, p.status_color(color));
+                assert_eq!(tone, p.status_tone_named(name));
+                // The words of a chip: on a card, a page, a list and a column.
+                for ground in [p.window, p.surface, p.list, p.column] {
+                    let c = contrast(tone.text, ground);
+                    assert!(c >= TEXT, "{name} as text on {ground:?}, dark {}: {c:.2}", p.dark);
+                }
+                // The number of a column: on the soft tint of its own colour, which lies on the
+                // column; on a card too.
+                assert!(tone.soft.a < 0.25, "{name}: a tint, not a fill");
+                for ground in [p.column, p.surface] {
+                    let tint = over(tone.soft, ground);
+                    let c = contrast(tone.text, tint);
+                    assert!(c >= TEXT, "{name} on its tint, dark {}: {c:.2}", p.dark);
+                    let c = contrast(tint, ground);
+                    assert!(
+                        (1.1..1.6).contains(&c),
+                        "{name}: the tint is soft, but there; dark {}: {c:.2}",
+                        p.dark
+                    );
+                }
+                // The dot beside the words: on the card and on the column.
+                for ground in [p.surface, p.column] {
+                    assert!(contrast(tone.dot, ground) >= MARK, "{name}, dark {}", p.dark);
+                }
+            }
+            // Two statuses are told apart as text and as a tint too.
+            for list in [p.status_text, p.status_soft] {
+                for (at, a) in list.iter().enumerate() {
+                    assert!(list[at + 1..].iter().all(|b| a != b), "dark {}", p.dark);
+                }
+            }
+            assert_eq!(p.status_tone_named("pink"), p.status_tone(StatusColor::Grey));
+        }
+    }
+
+    #[test]
+    fn the_side_regions_are_close_to_the_page_one_soft_step_each() {
+        for p in [Palette::light(), Palette::dark()] {
+            // The page is the lightest, the sidebar one step below it, the rail one more.
+            let (page, sidebar, rail) = (p.window.l, p.sidebar.l, p.rail.l);
+            assert!(
+                page > sidebar && sidebar > rail,
+                "dark {}: {page} {sidebar} {rail}",
+                p.dark
+            );
+            for (a, b) in [(p.window, p.sidebar), (p.sidebar, p.rail)] {
+                let c = contrast(a, b);
+                assert!((1.01..1.06).contains(&c), "one soft step, dark {}: {c:.3}", p.dark);
+            }
+            // The chosen row of the sidebar is filled, and softly.
+            let c = contrast(p.sidebar, p.sidebar_active);
+            assert!((1.05..1.25).contains(&c), "dark {}: {c:.3}", p.dark);
+            // A column of the board is flat.
+            assert_eq!(p.board_grad, [p.column; 2]);
+        }
+    }
+
     #[test]
     fn every_text_colour_is_readable_where_it_is_used() {
         for p in [Palette::light(), Palette::dark()] {
             let stops = [p.page_grad, p.board_grad].into_iter().flatten();
-            let pages = [p.window, p.surface, p.list, p.muted, p.fill, p.list_active];
+            let pages = [p.window, p.surface, p.list, p.muted, p.fill, p.list_active, p.column];
             let grounds = pages
                 .into_iter()
                 .chain([p.sidebar, p.sidebar_active, p.rail])
@@ -782,7 +1044,9 @@ mod tests {
             ] {
                 // The model's badge is on pages only; the others are on a header and a column too.
                 let more = stops.clone().filter(|_| name != "model");
-                for ground in [p.window, p.surface, p.list].into_iter().chain(more) {
+                // A link stands at the foot of a column of the board.
+                let column = (name == "accent").then_some(p.column);
+                for ground in [p.window, p.surface, p.list].into_iter().chain(more).chain(column) {
                     let c = contrast(ink, ground);
                     assert!(c >= TEXT, "{name} on {ground:?}, dark {}: {c:.2}", p.dark);
                 }
@@ -798,6 +1062,15 @@ mod tests {
                 let c = contrast(p.on_primary, ground);
                 assert!(c >= TEXT, "text on the main button, dark {}: {c:.2}", p.dark);
             }
+            // A filter that is on, and a link under the pointer at the foot of a column: the
+            // accent on its own soft tint.
+            for ground in [p.window, p.column] {
+                let tint = over(p.accent_soft, ground);
+                for ink in [p.accent, p.accent_hover] {
+                    let c = contrast(ink, tint);
+                    assert!(c >= TEXT, "the accent on its tint, dark {}: {c:.2}", p.dark);
+                }
+            }
         }
     }
 
@@ -806,7 +1079,7 @@ mod tests {
         for p in [Palette::light(), Palette::dark()] {
             let stops = [p.page_grad, p.board_grad].into_iter().flatten();
             // An icon at rest: on a page, a list, the sidebar, the rail, a header and a column.
-            for ground in [p.window, p.surface, p.list, p.sidebar, p.rail]
+            for ground in [p.window, p.surface, p.list, p.sidebar, p.rail, p.column]
                 .into_iter()
                 .chain(stops)
             {
@@ -867,6 +1140,8 @@ mod tests {
                 (p.surface, p.hairline),
                 // The header strip ends on a line.
                 (p.page_grad[1], p.hairline),
+                // The border of a column of the board, and the line under its head.
+                (p.column, p.hairline),
             ] {
                 let c = contrast(ground, line);
                 assert!((1.1..1.6).contains(&c), "light, but there: {c:.2}");
