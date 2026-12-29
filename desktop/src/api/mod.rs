@@ -7,6 +7,7 @@
 //! - [`schema`], [`profiles`]: the databases of a project and its recorded profiles (section 13).
 //! - [`board`], [`reviewer`], [`providers`], [`chat`]: the same for the issue board, the Reviewer
 //!   agent, the AI providers and the chats with Codex (sections 8, 9, 10 and 14).
+//! - [`team`]: the workspace a project shares with the computers of one network (section 15).
 //!
 //! The client blocks: run it with `cx.background_spawn`, never on the main thread. Paths below
 //! are relative to the negotiated prefix (`/argus/api/` or `/lge/api/`).
@@ -21,6 +22,7 @@ pub mod projects;
 pub mod providers;
 pub mod reviewer;
 pub mod schema;
+pub mod team;
 
 pub use client::{ApiError, Client, DEFAULT_DAEMON, OLDER_ENGINE, encode_component};
 

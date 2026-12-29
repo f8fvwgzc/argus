@@ -29,7 +29,7 @@ const MAX_DIFF_LINES: usize = 5000;
 /// Characters of one diff line.
 const MAX_LINE_CHARS: usize = 2000;
 /// Git's empty tree, the base of a worktree with no commit yet.
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+pub(crate) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// One changed file of a review.
 #[derive(Debug, Clone, PartialEq, Eq)]

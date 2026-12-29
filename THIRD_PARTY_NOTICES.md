@@ -188,6 +188,8 @@ The `argus` binary and Argus.app are built from crates.io crates under permissiv
 | objc2, objc2-app-kit, objc2-foundation | MIT | Argus.app (the menu-bar item) |
 | anthropic (Anthropic's Rust SDK), tokio, reqwest | MIT or Apache-2.0 | `argus` (the Anthropic API) |
 | ureq, serde, serde_json, futures, anyhow, libc | MIT or Apache-2.0 | both |
+| quinn, rcgen, yasna (the team link: QUIC and the device certificate) | MIT or Apache-2.0 | `argus` (`argus-team`) |
+| rustls, ring, rustls-webpki, subtle (TLS, also for the team link) | Apache-2.0, ISC, MIT or BSD-3-Clause | `argus` |
 
 Each crate's own licence file ships in its source package; `cargo tree` (in the root and in
 `desktop/`) lists every one with its version.

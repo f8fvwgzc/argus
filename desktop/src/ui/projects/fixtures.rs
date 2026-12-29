@@ -33,6 +33,7 @@
 //! | `usage/series?range=R` | `usage-R.json` |
 //! | `reviewer/targets` | `reviewer-targets.json` |
 //! | `reviews/<id>[?after=S]`, `reviews/<id>/github` | `agent-review-<id>.json`, `agent-review-github.json` |
+//! | `team`, `team/workspaces/<id>[/channel]` | `team.json`, `team-workspace-<id>.json`, `team-channel-<id>.json` (`ui/team/samples.rs`) |
 //!
 //! A project of `projects.json` without a file of its own has no sessions, worktrees or branches.
 //!
@@ -46,8 +47,9 @@
 //! `POST board/columns?project=<id>`, `POST board/issues`, `POST board/issues/<id>`,
 //! `POST projects`, `POST projects/<id>` and `DELETE projects/<id>`. Of 0.7.0: a run with
 //! `queue` (`POST board/issues/<id>/run`: the plan is approved, or its queue goes on),
-//! `POST board/issues/<id>/stop`, and `POST` and `DELETE board/issues/<id>/refine`. Every other
-//! change is refused ([`read_only`]).
+//! `POST board/issues/<id>/stop`, and `POST` and `DELETE board/issues/<id>/refine`. Of 0.8.0:
+//! what the page of a team does without a dialog (`ui/team/samples.rs`). Every other change is
+//! refused ([`read_only`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -59,6 +61,7 @@ use crate::api::ApiError;
 use crate::api::board::{KINDS, default_columns};
 use crate::state::content_hash;
 use crate::theme::StatusColor;
+use crate::ui::team::samples as team_samples;
 
 /// True when the fixture switch is on (debug builds with `ARGUS_DESKTOP_FIXTURES=1`).
 #[cfg(debug_assertions)]
@@ -122,6 +125,8 @@ pub struct Changes {
     /// What a model proposes for one task of an issue, by issue id, with how often the
     /// conversation was asked for since: a proposal is "written" for the first two answers.
     refines: BTreeMap<String, (Value, u32)>,
+    /// What was posted, fetched and answered in a workspace of the team.
+    team: team_samples::Changes,
 }
 
 fn changes() -> MutexGuard<'static, Changes> {
@@ -131,6 +136,7 @@ fn changes() -> MutexGuard<'static, Changes> {
         projects: BTreeMap::new(),
         asked: BTreeSet::new(),
         refines: BTreeMap::new(),
+        team: team_samples::Changes::new(),
     });
     CHANGES.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -769,6 +775,13 @@ pub fn change_in(dir: &Path, changes: &mut Changes, method: &str, path: &str, bo
             changes.refines.remove(*id);
             Ok(json!({ "deleted": true }))
         }
+        ("POST", ["team", ..]) => team_samples::change(
+            &|name| read(dir, name),
+            &mut changes.team,
+            &segments,
+            body,
+            first_read(),
+        ),
         ("POST", ["projects"]) => make_project(dir, changes, body),
         ("POST", ["projects", id]) => set_project(dir, changes, id, body),
         ("DELETE", ["projects", id]) => remove_project(dir, changes, id),
@@ -1123,6 +1136,16 @@ pub fn answer_in(dir: &Path, changes: &mut Changes, path: &str) -> Result<Vec<u8
             encode(&review)
         }
         ["reviews", _, "github"] => encode(&read(dir, "agent-review-github.json")?),
+        ["team", ..] => {
+            let read = |name: &str| read(dir, name);
+            encode(&team_samples::answer(
+                &read,
+                &mut changes.team,
+                &segments,
+                query,
+                first_read(),
+            )?)
+        }
         _ => Err(bad_request("no such endpoint")),
     }
 }

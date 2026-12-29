@@ -8,7 +8,7 @@ use crate::route::{route, Names};
 use crate::rows::Rows;
 use crate::run::{Refused, Slot};
 use crate::talk::Ran;
-use crate::{ask, follow, lock, move_to, project, tasks, Brief, BriefAsk, Call, Host, Shared};
+use crate::{ask, follow, lock, move_to, project, tasks, team, Brief, BriefAsk, Call, Host, Shared};
 use anyhow::{bail, Result};
 use argus_projects::{checkout, ProjectInfo};
 use argus_providers::{ApiAsk, ProviderId, Use};
@@ -401,6 +401,7 @@ impl Shared {
             let title = issue.tasks.get(place)?.title.clone();
             Some(Turn { place, title })
         });
+        let run = team::run_of(issue, pick.provider, turn.as_ref().map(|turn| turn.place));
         let asked = Question {
             issue,
             notes: &notes,
@@ -410,9 +411,14 @@ impl Shared {
             said: &[],
             only: turn.as_ref().map(|turn| turn.place),
         };
+        let talk = self.talks.of(&**host, &issue.id)?;
         let task = Task {
             issue: issue.id.clone(),
-            talk: self.talks.of(&**host, &issue.id)?,
+            // Every run that comes here is one the user started: by a click, or by
+            // approving the plan whose next task this is.
+            block: team::block(&**host, issue, &talk),
+            run,
+            talk,
             mode,
             asked: match (&turn, message) {
                 (Some(turn), "") => turn.words(),
@@ -477,9 +483,13 @@ impl Shared {
         };
         let mut prompt = prompt::build(&asked, &thread);
         prompt.told.no_code = brief.as_ref().is_some_and(|brief| !brief.whole);
+        if let Some(block) = &task.block {
+            prompt.text = prompt::with_team(&prompt.text, &block.sent);
+        }
         check_length(&prompt.text)?;
         // Last, as it is the only step before the start that changes anything.
         task.dir = self.place(&**host, &slot, project, asked.issue, task.mode)?;
+        task.run.branch = self.branch_now(&**host, asked.issue);
         let (start, note) = cli_start(
             &**host,
             project,
@@ -505,13 +515,17 @@ impl Shared {
     ) -> Result<()> {
         let said = task.talk.said(0, None);
         let brief = kept_brief(&**host, &slot, project, &asked, !said.is_empty())?;
-        let prompt = prompt::build_whole(&Question {
+        let mut prompt = prompt::build_whole(&Question {
             brief: brief.as_deref(),
             said: &said,
             ..asked
         });
+        if let Some(block) = &task.block {
+            prompt = prompt::with_team(&prompt, &block.sent);
+        }
         check_length(&prompt)?;
         task.dir = self.place(&**host, &slot, project, asked.issue, task.mode)?;
+        task.run.branch = self.branch_now(&**host, asked.issue);
         let question = ApiAsk {
             pick: task.ran.pick.clone(),
             project_id: project.id.clone(),
@@ -522,6 +536,16 @@ impl Shared {
             cancel: Arc::default(),
         };
         ask::start(slot, self, host, task, question)
+    }
+
+    /// The branch of the issue's worktree once [`Shared::place`] has run, which makes
+    /// the worktree of a first work run and names its branch.
+    fn branch_now(&self, host: &dyn Host, issue: &Issue) -> String {
+        if issue.worktree.is_some() {
+            return team::branch_of(issue);
+        }
+        let now = Rows(host.store()).issue(&issue.id);
+        now.map(|issue| team::branch_of(&issue)).unwrap_or_default()
     }
 
     /// The folder of a run: the issue's worktree, made now for the first work,

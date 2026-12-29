@@ -1,0 +1,35 @@
+{
+ "now": "2026-12-29T10:45:00Z",
+ "on": true,
+ "port": 8788,
+ "address": "192.168.1.20",
+ "addresses": [
+  {
+   "ip": "192.168.1.20",
+   "name": "en0",
+   "kind": "lan"
+  },
+  {
+   "ip": "100.64.0.7",
+   "name": "utun4",
+   "kind": "vpn"
+  }
+ ],
+ "device_name": "Mac of Bat",
+ "fingerprint": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+ "listening": true,
+ "error": null,
+ "workspaces": [
+  {
+   "id": "w_cart",
+   "name": "cart-demo",
+   "project_id": "0718293a4b5c6d7e",
+   "role": "admin",
+   "members": 1,
+   "online": 1,
+   "last_seq": 0
+  }
+ ],
+ "joins": [],
+ "joining": []
+}

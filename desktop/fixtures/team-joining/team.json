@@ -1,0 +1,47 @@
+{
+ "now": "2026-12-29T10:45:00Z",
+ "on": true,
+ "port": 8788,
+ "address": "192.168.1.24",
+ "addresses": [
+  {
+   "ip": "192.168.1.24",
+   "name": "en0",
+   "kind": "lan"
+  },
+  {
+   "ip": "100.64.0.7",
+   "name": "utun4",
+   "kind": "vpn"
+  }
+ ],
+ "device_name": "Mac of Saraa",
+ "fingerprint": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+ "listening": true,
+ "error": null,
+ "workspaces": [],
+ "joins": [],
+ "joining": [
+  {
+   "id": "g_1",
+   "workspace_name": "cart-demo",
+   "host": "192.168.1.20:8788",
+   "state": "waiting",
+   "why": null
+  },
+  {
+   "id": "g_2",
+   "workspace_name": "docs",
+   "host": "192.168.1.44:8788",
+   "state": "refused",
+   "why": null
+  },
+  {
+   "id": "g_3",
+   "workspace_name": "billing",
+   "host": "192.168.1.52:8788",
+   "state": "failed",
+   "why": "No answer from 192.168.1.52:8788. Is that computer on this network, and its team link on?"
+  }
+ ]
+}

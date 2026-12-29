@@ -54,6 +54,7 @@ use crate::ui::reviewer::{ReviewData, ReviewListView};
 use crate::ui::search::SearchPanel;
 use crate::ui::settings::SettingsView;
 use crate::ui::sidebar::Sidebar;
+use crate::ui::team::TeamData;
 use crate::ui::work::{WorkData, WorkView};
 use crate::ui::{cache, folders, icons, overlay, overview, parts, prompts, replay, rules, savings, sessions, setup};
 
@@ -66,6 +67,7 @@ pub struct Shell {
     board: Entity<BoardData>,
     reviews: Entity<ReviewData>,
     chats: Entity<ChatData>,
+    team: Entity<TeamData>,
     rail: Entity<IconRail>,
     sidebar: Entity<Sidebar>,
     session_list: Entity<SessionListView>,
@@ -91,8 +93,9 @@ impl Shell {
         let live = cx.new(|cx| LiveData::new(state.clone(), cx));
         let board = cx.new(|cx| BoardData::new(state.clone(), cx));
         let chats = crate::app::chats(cx);
+        let team = cx.new(|cx| TeamData::new(state.clone(), cx));
         let rail = cx.new(|cx| IconRail::new(state.clone(), board.clone(), reviews.clone(), chats.clone(), cx));
-        let sidebar = cx.new(|cx| Sidebar::new(state.clone(), board.clone(), reviews.clone(), cx));
+        let sidebar = cx.new(|cx| Sidebar::new(state.clone(), board.clone(), reviews.clone(), team.clone(), cx));
         let session_list = cx.new(|cx| SessionListView::new(state.clone(), project.clone(), cx));
         let live_list = cx.new(|cx| LiveListView::new(state.clone(), live.clone(), cx));
         let review_list = cx.new(|cx| ReviewListView::new(state.clone(), reviews.clone(), cx));
@@ -135,6 +138,7 @@ impl Shell {
             board,
             reviews,
             chats,
+            team,
             rail,
             sidebar,
             session_list,
@@ -145,6 +149,12 @@ impl Shell {
             message_height: Rc::default(),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// What is known of the team: the link of this computer and the workspace of the chosen
+    /// project. The dialogs of the team are opened with it.
+    pub fn team(&self) -> &Entity<TeamData> {
+        &self.team
     }
 
     /// Opens or closes the search (⌘K).
@@ -171,6 +181,7 @@ impl Shell {
                     board: self.board.clone(),
                     reviews: self.reviews.clone(),
                     chats: self.chats.clone(),
+                    team: self.team.clone(),
                 };
                 cx.new(|cx| WorkView::new(state, data, cx)).into()
             }
@@ -188,8 +199,9 @@ impl Shell {
             Section::Prompts => cx.new(|cx| prompts::PromptsView::new(state, window, cx)).into(),
             // Kept like every view: what the command-line tool says is read again on arrival.
             Section::Settings => {
-                let (reviews, board) = (self.reviews.clone(), self.board.clone());
-                cx.new(|cx| SettingsView::new(state, reviews, board, window, cx)).into()
+                let (reviews, board, team) = (self.reviews.clone(), self.board.clone(), self.team.clone());
+                cx.new(|cx| SettingsView::new(state, reviews, board, team, window, cx))
+                    .into()
             }
         };
         self.views.insert(section, view.clone());

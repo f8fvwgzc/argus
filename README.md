@@ -90,6 +90,13 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
+0.8.0 adds a [team workspace](#a-team-workspace-on-one-network): computers with Argus on one network share a
+workspace for a project, with one channel for people and agents. The link is off until you switch it on. It ran
+between engines on one computer only, not yet between two computers.
+With 0.7.0 the plan of an issue is a list of tasks. You read, choose and change them, and after your approval they
+go to the model one by one.
+0.6.0 put the work of a project into one window: board, conversations, reviews and settings beside a rail of
+icons, with statuses of your own and the services of a monorepo.
 0.5.5 tells a test that only leads to some code through a message queue apart from one that runs the
 code, in `argus impact` and in what a request gets as well as in `argus ask`.
 0.5.4 repairs small gaps that turned up when what is written about Argus was compared with its code.
@@ -110,7 +117,7 @@ with Codex, the earlier summary of long conversations and a rule for long output
 other rule knows. All of it, and every other version, is in [CHANGELOG.md](CHANGELOG.md).
 
 **Renamed in 0.1.0.** Argus was called lge (token-reasoner, the Local Graph Intelligence
-Engine) before. The old names still work and will until at least 0.7.0: the `lge` command (a link
+Engine) before. The old names still work and will until at least 0.9.0: the `lge` command (a link
 to `argus` that prints a one-line notice), the `LGE_*` environment variables, the
 `/lge/api/` page API, a repository's `.lge` folder and `lge.toml`. The daemon's data
 folder `~/.lge` moves to `~/.argus` the first time `argus serve` (or `argus migrate`) starts
@@ -762,6 +769,22 @@ Guide: [docs/DESKTOP.md](docs/DESKTOP.md). The Projects data is also served to a
 `GET /argus/api/projects`, `projects/<id>`, `…/commits`, `…/review`, `…/git`,
 `sessions/<id>/trace`, `live` and `usage/series` (contracts in
 [desktop/DESIGN.md](desktop/DESIGN.md), section 4).
+
+### A team workspace on one network
+
+Since 0.8.0 several computers with Argus can share a workspace for a project, directly from
+computer to computer on one Wi-Fi, LAN or VPN, with no server and no account. It is off until
+you switch it on in Settings → Team link. A workspace has a channel for people and agents, shows
+who works on which branch and which files two members have both changed, and lets the owner of a
+committed branch share it so that a teammate can fetch it and test it in a worktree. An agent on
+the Board is told what is new in the workspace at the start of a turn, as marked information and
+not as orders; what an agent wants to tell the others waits for your click. A teammate's computer
+never starts a model, a command or a push on yours.
+
+So far it was tried between two or three engines on one computer only: never between two
+computers, and never through a firewall. [docs/TEAM.md](docs/TEAM.md) has the steps for two
+computers, what leaves a computer and what never does, what it cannot do, the limits to know, and
+the answers for an IT department.
 
 ### Control from the command line
 

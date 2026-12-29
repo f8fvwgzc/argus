@@ -51,6 +51,7 @@ use crate::ui::prompts::{api_error_kind, api_error_text, copy_chip, pre_block, r
 use crate::ui::providers::ProvidersPage;
 use crate::ui::reviewer::{ReviewData, ReviewSettings};
 use crate::ui::setup::STOPS;
+use crate::ui::team::{LinkPage, TeamData};
 use crate::ui::widgets::{self, DotState, Tone};
 
 /// Options of the router select, verbatim: (value, text).
@@ -627,6 +628,8 @@ pub struct SettingsView {
     review: Entity<ReviewSettings>,
     /// The page "Board": the statuses of a project's board.
     statuses: Entity<StatusesPage>,
+    /// The page "Team link": the link to the teammates' computers.
+    team: Entity<LinkPage>,
     seen: Option<Seen>,
     /// The status snapshot last looked at (compared by pointer).
     status: Option<Arc<Status>>,
@@ -654,10 +657,12 @@ impl SettingsView {
         state: Entity<AppState>,
         reviews: Entity<ReviewData>,
         board: Entity<BoardData>,
+        team: Entity<TeamData>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let statuses = cx.new(|cx| StatusesPage::new(state.clone(), board, window, cx));
+        let team = cx.new(|cx| LinkPage::new(state.clone(), team, window, cx));
         let providers = reviews.read(cx).providers.clone();
         let providers = cx.new(|cx| ProvidersPage::new(state.clone(), providers, window, cx));
         let review = cx.new(|cx| ReviewSettings::new(state.clone(), reviews, window, cx));
@@ -705,6 +710,7 @@ impl SettingsView {
             providers,
             review,
             statuses,
+            team,
             seen: None,
             status: None,
             flags: None,
@@ -2210,6 +2216,9 @@ fn page_text(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::Providers => "The models Argus can use, and which one does the work.",
         SettingsPage::Board => "The statuses of a project's board.",
+        SettingsPage::Team => {
+            "The link from this computer to your teammates' computers. It is off until you turn it on."
+        }
         SettingsPage::Proxy => "The program between Codex and OpenAI.",
         SettingsPage::Codex => "Whether Codex's requests and commands go through Argus.",
         SettingsPage::Review => "The limit of a review, and GitHub.",
@@ -2224,6 +2233,7 @@ pub(crate) fn page_icon(page: SettingsPage) -> Icon {
     match page {
         SettingsPage::Providers => icons::brain(),
         SettingsPage::Board => icons::kanban(),
+        SettingsPage::Team => icons::radio(),
         SettingsPage::Proxy => icons::server(),
         SettingsPage::Codex => icons::plug(),
         // The reviews themselves have the pull request, in the sidebar of Projects.
@@ -2241,6 +2251,7 @@ impl Render for SettingsView {
         let groups = match page {
             SettingsPage::Providers => vec![self.providers.clone().into_any_element()],
             SettingsPage::Board => vec![self.statuses.clone().into_any_element()],
+            SettingsPage::Team => vec![self.team.clone().into_any_element()],
             SettingsPage::Proxy => vec![self.proxy_group(cx)],
             SettingsPage::Codex => vec![self.codex_group(cx)],
             SettingsPage::Review => vec![self.review.clone().into_any_element()],

@@ -190,9 +190,13 @@ wire! {
         pub at: i64,
         /// `"user" | "assistant" | "reasoning" | "tool" | "finding" | "verdict" | "error"`, of an
         /// issue and of a chat also `"run"`: which model did the work, from `use` to `tokens`, and
-        /// of a chat `"note"`: what Codex says about the chat itself.
+        /// of a chat `"note"`: what Codex says about the chat itself. Of an issue since 0.8.0
+        /// also `"team"`: what the team said and did since the turn before, as the agent got
+        /// it; `text` has a line for each post or fact, in a teammate's words: never log it.
         pub kind: String,
         pub text: String,
+        /// Of a row of the team: how many posts and facts it has.
+        pub count: i64,
         #[serde(rename = "use")]
         pub pick: Option<Use>,
         /// Model and level, the provider's name, and why it was this one.

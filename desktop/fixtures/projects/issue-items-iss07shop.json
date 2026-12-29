@@ -230,6 +230,13 @@
    "at": 1797479008000
   },
   {
+   "kind": "team",
+   "text": "Bat: One more thing: the rounding fix is on fix/price-rounding. It is small. Fetch it when you have a minute.\nBat's Codex: Totals.withTax now returns cents as a whole number. Callers that pass a price with decimals need a change.\nBat shared fix/price-rounding · 2 files",
+   "count": 3,
+   "seq": 21,
+   "at": 1797479008500
+  },
+  {
    "kind": "run",
    "text": "work",
    "use": {
@@ -249,7 +256,7 @@
    },
    "ok": null,
    "running": true,
-   "seq": 21,
+   "seq": 22,
    "at": 1797479009000
   },
   {
@@ -261,7 +268,7 @@
    "ms": 0,
    "ok": true,
    "running": false,
-   "seq": 22,
+   "seq": 23,
    "at": 1797479010000
   },
   {
@@ -273,7 +280,7 @@
    "ms": 0,
    "ok": true,
    "running": false,
-   "seq": 23,
+   "seq": 24,
    "at": 1797479011000
   },
   {
@@ -285,7 +292,7 @@
    "ms": null,
    "ok": null,
    "running": true,
-   "seq": 24,
+   "seq": 25,
    "at": 1797479012000
   }
  ]

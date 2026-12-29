@@ -26,6 +26,7 @@
 mod actions;
 pub mod after;
 mod agents;
+pub mod bundle;
 pub mod checkout;
 mod codex;
 mod git;

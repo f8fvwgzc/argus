@@ -40,14 +40,10 @@ pub(crate) fn output(dir: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Resul
     output_from(dir, args, env, Stdio::null(), TIMEOUT)
 }
 
-/// The same of a call that reads `stdin` and may take until `limit`.
-pub(crate) fn output_from(
-    dir: &Path,
-    args: &[&str],
-    env: &[(&str, &OsStr)],
-    stdin: Stdio,
-    limit: Duration,
-) -> Result<Output> {
+/// `git -C dir args…` as every call here starts it: no hooks, no prompts, no program
+/// that watches files, and nothing of the session this process was started from. In a
+/// process group of its own; the caller says where its input and output go.
+pub(crate) fn command(dir: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("--no-optional-locks")
         .args([
@@ -70,15 +66,25 @@ pub(crate) fn output_from(
         // Else a partial clone gets what it lacks, with a program the settings name.
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("LC_ALL", "C");
     clean_env(&mut cmd);
     for (k, v) in env {
         cmd.env(k, v);
     }
     own_group(&mut cmd);
+    cmd
+}
+
+/// The same of a call that reads `stdin` and may take until `limit`.
+pub(crate) fn output_from(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &OsStr)],
+    stdin: Stdio,
+    limit: Duration,
+) -> Result<Output> {
+    let mut cmd = command(dir, args, env);
+    cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().context("cannot run git")?;
     let stdout = Collected::of(child.stdout.take(), usize::MAX);
     let stderr = Collected::of(child.stderr.take(), usize::MAX);
@@ -113,7 +119,7 @@ pub(crate) fn path_with_lfs() -> OsString {
 
 /// End a git that takes too long, and what it started. It is asked first: a git
 /// that is killed leaves its lock in the repository, and none works there again.
-fn end(child: &mut Child) {
+pub(crate) fn end(child: &mut Child) {
     let group = i32::try_from(child.id()).unwrap_or(0);
     signal_group(group, Signal::Term);
     let deadline = Instant::now() + TIDY;

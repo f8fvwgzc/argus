@@ -75,6 +75,14 @@ pub fn blocks<'a>(
                 asked = false;
                 vec![run(item)]
             }
+            // What the team said since the turn before: one folded line. A teammate wrote it,
+            // so it is never drawn as the words of the agent.
+            "team" if item.text.trim().is_empty() => Vec::new(),
+            "team" => vec![Block::Team {
+                id,
+                count: item.count.max(0) as usize,
+                text: text(),
+            }],
             "finding" => match version(item) {
                 Some(version) => vec![Block::Custom { id, version }],
                 None => continue,
@@ -435,6 +443,65 @@ mod tests {
         // The first one of a turn is read at once.
         assert_eq!(notes(&[sent(1)]), 0);
         assert_eq!(notes(&[item(1, "user", "Rename it."), item(2, "run", ""), sent(3)]), 0);
+    }
+
+    #[test]
+    fn what_the_team_said_is_one_folded_row() {
+        let team = |seq, text: &str, count| ReviewItem {
+            count,
+            ..item(seq, "team", text)
+        };
+        let lines = "Bat: The totals are on the shared branch.\nBat shared fix/price-rounding";
+        let items = [
+            item(1, "user", "Go on"),
+            team(2, lines, 2),
+            item(3, "run", "work"),
+            tool(4, "shell", "npm test", false),
+            item(5, "assistant", "Done."),
+        ];
+        let shown = blocks(&items, |_| None);
+        assert!(matches!(&shown[0], Block::User { id: 1, .. }));
+        assert_eq!(
+            shown[1],
+            Block::Team {
+                id: 2,
+                count: 2,
+                text: lines.into()
+            }
+        );
+        assert!(matches!(&shown[2], Block::Run { id: 3, .. }));
+        assert!(matches!(&shown[3], Block::Steps { id: 4, .. }));
+        assert!(matches!(&shown[4], Block::Text { id: 5, .. }));
+        // It does not end a burst of steps wrongly, and it is never the agent's words.
+        assert!(!shown.iter().any(|b| matches!(b, Block::Text { id: 2, .. })));
+        // Without a count, with a count that makes no sense, and without words.
+        let odd = blocks(
+            &[team(1, "Saraa joined", 0), team(2, "Tomo left", -4), team(3, " \n", 3)],
+            |_| None,
+        );
+        assert_eq!(odd.len(), 2, "a row without words is not drawn");
+        assert!(matches!(&odd[0], Block::Team { id: 1, count: 0, .. }));
+        assert!(matches!(&odd[1], Block::Team { id: 2, count: 0, .. }));
+    }
+
+    #[test]
+    fn a_kind_of_a_later_engine_never_breaks_the_page() {
+        let later = ReviewItem {
+            count: 7,
+            tool: Some("later_tool".into()),
+            ..item(2, "handover", "Bat takes this issue.")
+        };
+        let items = [
+            item(1, "user", "Go on"),
+            later,
+            item(3, "", ""),
+            item(-4, "later", "x"),
+            item(5, "assistant", "Done."),
+        ];
+        let shown = blocks(&items, |_| None);
+        assert_eq!(shown.len(), items.len(), "each is a row: {shown:?}");
+        assert!(matches!(&shown[0], Block::User { id: 1, .. }));
+        assert!(matches!(&shown[4], Block::Text { id: 5, .. }));
     }
 
     #[test]

@@ -7,10 +7,11 @@
 
 use crate::model::Mode;
 use crate::rows::Rows;
-use crate::{lock, Host};
+use crate::{lock, prompt, Host, TeamBlock};
 use anyhow::Result;
 use argus_providers::{ProviderId, Tokens, Use};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,6 +38,10 @@ pub(crate) enum Kind {
     Run,
     /// A word of Argus to the developer about the run before it.
     Note,
+    /// What the team's workspace gave the turn it stands in, behind the message
+    /// of the user: its text is plain lines for the reader. A version from before
+    /// 0.8.0 cannot read such a row and leaves it out (`Rows::items`).
+    Team,
 }
 
 /// Which model does a run, and why that one.
@@ -51,6 +56,18 @@ pub(crate) struct Ran {
     pub why: String,
 }
 
+/// What a row of the team has beyond its text. None of it is written in any other row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FromTeam {
+    /// How many posts and facts the text has.
+    pub count: usize,
+    /// What the model was told, to the letter: every later question to a model
+    /// that keeps nothing quotes it from here. Stored, not shown ([`shown`]).
+    pub sent: String,
+    /// Where the news of the team ended with it ([`TeamBlock::seq`]).
+    pub team_seq: i64,
+}
+
 /// One row, in the shape of a review's (`argus-agent`, `Item`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Item {
@@ -63,6 +80,9 @@ pub(crate) struct Item {
     /// Of a run only.
     #[serde(flatten)]
     pub ran: Option<Ran>,
+    /// Of a row of the team only.
+    #[serde(flatten)]
+    pub team: Option<FromTeam>,
     pub tool: Option<String>,
     pub args: Option<String>,
     pub output: Option<String>,
@@ -81,6 +101,7 @@ impl Item {
             kind,
             text: text.into(),
             ran: None,
+            team: None,
             tool: None,
             args: None,
             output: None,
@@ -88,6 +109,18 @@ impl Item {
             tokens: None,
             ok: true,
             running: false,
+        }
+    }
+
+    /// The row of what the team's workspace gave a turn.
+    pub(crate) fn team(block: &TeamBlock) -> Item {
+        Item {
+            team: Some(FromTeam {
+                count: block.count,
+                sent: block.sent.clone(),
+                team_seq: block.seq,
+            }),
+            ..Item::new(Kind::Team, &*block.text)
         }
     }
 
@@ -101,9 +134,21 @@ impl Item {
     }
 }
 
+/// A row as the API shows it: all of it, but the text a row of the team keeps for the
+/// models.
+pub(crate) fn shown(item: &Item) -> Value {
+    let mut shown = serde_json::to_value(item).unwrap_or_default();
+    if let (Some(_), Some(row)) = (&item.team, shown.as_object_mut()) {
+        row.shift_remove("sent");
+    }
+    shown
+}
+
 /// A message, as another model is told of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Said {
+    /// Empty for what the team's workspace gave a turn: `text` is then all of it,
+    /// as the model of that turn read it.
     pub who: String,
     pub text: String,
 }
@@ -224,22 +269,45 @@ impl Talk {
         picks.any(|pick| pick.provider == provider && pick.is_named())
     }
 
+    /// [`TeamBlock::seq`] of the last block of the team that a model read here: the
+    /// newest one whose turn was answered. One nobody answered does not count, as
+    /// the message it came with does not ([`Talk::said`]).
+    pub(crate) fn team_told(&self) -> Option<i64> {
+        let state = lock(&self.state);
+        let (mut told, mut open) = (None, None);
+        for item in state.rows.iter().map(|r| &r.item) {
+            match item.kind {
+                Kind::User => open = None,
+                Kind::Team => open = item.team.as_ref().map(|team| team.team_seq),
+                Kind::Assistant => told = open.take().or(told),
+                _ => {}
+            }
+        }
+        told
+    }
+
     /// What was said after the row `seen`, without the runs of `own`, which
     /// has those in its thread. A message nobody answered is left out: the
-    /// developer asks again.
+    /// developer asks again. What the team's workspace gave a turn stands behind
+    /// its message, in the words the model of that turn read.
     pub(crate) fn said(&self, seen: i64, own: Option<ProviderId>) -> Vec<Said> {
         let state = lock(&self.state);
         let mut said = Vec::new();
-        let (mut asked, mut who) = (None, None);
+        let (mut asked, mut team, mut who) = (None, None, None);
         for item in state.rows.iter().map(|r| &r.item).filter(|i| i.seq > seen) {
             match (item.kind, &item.ran) {
-                (Kind::User, _) => asked = Some(&item.text),
+                (Kind::User, _) => (asked, team) = (Some(&item.text), None),
+                (Kind::Team, _) => team = item.team.as_ref(),
                 (Kind::Run, Some(ran)) => who = Some(ran).filter(|ran| Some(ran.pick.provider) != own),
                 (Kind::Assistant, _) => {
                     let Some(ran) = who else { continue };
                     said.extend(asked.take().map(|text| Said {
                         who: "Developer".to_string(),
                         text: text.clone(),
+                    }));
+                    said.extend(team.take().map(|team| Said {
+                        who: String::new(),
+                        text: prompt::team(&team.sent),
                     }));
                     said.push(Said {
                         who: format!("{} ({})", ran.provider, ran.label),
@@ -345,6 +413,121 @@ mod tests {
             ]
         );
         assert_eq!(texts(0, None).len(), 7, "one without a thread is told everything");
+    }
+
+    fn block(sent: &str, seq: i64) -> TeamBlock {
+        TeamBlock {
+            sent: sent.into(),
+            text: "Bat: the price rule moved".into(),
+            count: 1,
+            seq,
+        }
+    }
+
+    /// A turn with what the team gave it; `answer`: what the model said, if it did.
+    fn turn_with_team(talk: &Talk, provider: ProviderId, asked: &str, sent: &str, seq: i64, answer: Option<&str>) {
+        talk.add(Item::new(Kind::User, asked));
+        talk.add(Item::team(&block(sent, seq)));
+        talk.add(Item::run(Mode::Discuss, ran(provider)));
+        if let Some(answer) = answer {
+            talk.add(Item::new(Kind::Assistant, answer));
+        }
+    }
+
+    #[test]
+    fn what_the_team_gave_a_turn_is_quoted_with_the_turn() {
+        let talk = Talk::default();
+        assert_eq!(talk.team_told(), None);
+        turn_with_team(&talk, ProviderId::Codex, "Why?", "<one>", 5, Some("Because."));
+        exchange(&talk, ProviderId::Claude, "Sure?", &["Yes."]);
+        let texts = |seen, own| -> Vec<String> {
+            let said = talk.said(seen, own);
+            said.iter().map(|s| format!("{}|{}", s.who, s.text)).collect()
+        };
+        let whole = [
+            "Developer|Why?",
+            "|From the team workspace of this project:\n\n<one>",
+            "Codex (its model)|Because.",
+            "Developer|Sure?",
+            "Claude (its model)|Yes.",
+        ];
+        assert_eq!(
+            texts(0, None),
+            whole,
+            "a model that keeps nothing reads it where it stood"
+        );
+        assert_eq!(
+            texts(0, Some(ProviderId::Claude)),
+            whole[..3],
+            "another one is told of it"
+        );
+        assert_eq!(texts(0, Some(ProviderId::Codex)), whole[3..], "its own thread has it");
+        assert_eq!(talk.team_told(), Some(5));
+
+        // A turn nobody answered: the team's part of it was told to nobody.
+        turn_with_team(&talk, ProviderId::Codex, "And?", "<two>", 9, None);
+        assert_eq!(talk.team_told(), Some(5));
+        assert_eq!(texts(0, None), whole);
+        turn_with_team(&talk, ProviderId::Codex, "And?", "<two again>", 9, Some("Then this."));
+        assert_eq!(talk.team_told(), Some(9));
+        let all = texts(0, None);
+        assert_eq!(all.len(), 8);
+        assert!(all[6].ends_with("<two again>") && !all.iter().any(|said| said.ends_with("<two>")));
+        // A turn without anything from the team leaves the last one standing.
+        exchange(&talk, ProviderId::Codex, "More?", &["No."]);
+        assert_eq!(talk.team_told(), Some(9));
+    }
+
+    #[test]
+    fn a_row_of_the_team_is_written_as_the_contract_says() {
+        let row = Item::team(&block("<fenced>", 7));
+        let stored = serde_json::to_value(&row).unwrap();
+        let keys: Vec<&String> = stored.as_object().unwrap().keys().collect();
+        let usual = [
+            "seq", "at", "kind", "text", "tool", "args", "output", "ms", "tokens", "ok", "running",
+        ];
+        assert_eq!(
+            keys,
+            [
+                "seq", "at", "kind", "text", "count", "sent", "team_seq", "tool", "args", "output", "ms", "tokens",
+                "ok", "running"
+            ]
+        );
+        assert_eq!(
+            (&stored["kind"], &stored["text"], &stored["count"]),
+            (&"team".into(), &"Bat: the price rule moved".into(), &1.into())
+        );
+        assert_eq!((&stored["sent"], &stored["team_seq"]), (&"<fenced>".into(), &7.into()));
+        assert_eq!(
+            serde_json::from_value::<Item>(stored.clone()).unwrap(),
+            row,
+            "read back as it was"
+        );
+        // The API shows it without what the model was told.
+        let served = shown(&row);
+        let keys: Vec<&String> = served.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "seq", "at", "kind", "text", "count", "team_seq", "tool", "args", "output", "ms", "tokens", "ok",
+                "running"
+            ]
+        );
+        // Every other row is written and shown as before there were such rows.
+        for other in [
+            Item::new(Kind::User, "Hi"),
+            Item::new(Kind::Note, "x"),
+            Item::new(Kind::Tool, ""),
+        ] {
+            let stored = serde_json::to_value(&other).unwrap();
+            let keys: Vec<&String> = stored.as_object().unwrap().keys().collect();
+            assert_eq!(keys, usual);
+            assert_eq!(shown(&other), stored);
+            assert_eq!(serde_json::from_value::<Item>(stored).unwrap().team, None);
+        }
+        let run = Item::run(Mode::Plan, ran(ProviderId::Codex));
+        assert_eq!(shown(&run), serde_json::to_value(&run).unwrap());
+        assert_eq!(serde_json::from_value::<Item>(shown(&run)).unwrap(), run);
     }
 
     #[test]

@@ -75,6 +75,15 @@ pub fn changed_files(dir: &Path) -> Vec<String> {
     status.map(|s| s.changed).unwrap_or_default()
 }
 
+/// The same without the files git does not track yet: only files of the last commit
+/// or of the index that differ. Whoever makes a new file chooses its name, so a list
+/// that leaves this computer is made from these.
+pub fn changed_tracked_files(dir: &Path) -> Vec<String> {
+    let options = ["--no-renames", "--untracked-files=no"];
+    let status = crate::git::status_with(dir, &options, LOOK);
+    status.map(|s| s.changed).unwrap_or_default()
+}
+
 /// Where Argus puts the worktrees of all projects.
 fn worktrees_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("worktrees")
@@ -229,6 +238,152 @@ pub fn add_worktree(project: &ProjectInfo, data_dir: &Path, front: &str, title: 
     };
     undo(root, path_text, &branch, &start);
     bail!("git could not make a worktree: {failure}")
+}
+
+/// Open `team_ref`, a teammate's branch that was fetched into
+/// `refs/argus/team/<member>/<branch>` ([`crate::bundle::bundle_fetch`]), as a
+/// worktree at `<data dir>/worktrees/<repo>/team-<member>-<branch>` on the new
+/// local branch `branch`, which is `team/<member>/<branch>`. Returns the folder.
+///
+/// [`add_worktree`] cannot do it: it starts from a branch under `refs/heads/`
+/// or `refs/remotes/` only, and names the new branch `argus/…` itself.
+///
+/// The files there are a teammate's code. No hook runs when they are checked
+/// out: a hook that starts a script of the checkout, to install what the
+/// project needs, would start the teammate's. Whoever runs its tests runs
+/// that code.
+///
+/// Refused when the local branch or the folder is there already; nothing is
+/// given another name, as the caller told its user this one.
+pub fn add_worktree_from_ref(project: &ProjectInfo, team_ref: &str, branch: &str, data_dir: &Path) -> Result<PathBuf> {
+    crate::bundle::check_team_ref(team_ref)?;
+    crate::bundle::check_branch(branch)?;
+    let named = branch.strip_prefix("team/").and_then(|rest| rest.split_once('/'));
+    if named.is_none() {
+        bail!("the branch of a teammate's work is named team/<member>/<branch>, not {branch}");
+    }
+    let root = &project.root;
+    let Some(start) = commit(root, team_ref) else {
+        bail!("{} has no {team_ref}: fetch the branch first", project.name);
+    };
+    let taken = format!("refs/heads/{branch}");
+    if look(root, &["show-ref", "--verify", "--quiet", &taken]).is_some() {
+        bail!("the branch {branch} is there already: open its worktree, or delete the branch to open it anew");
+    }
+    let parent = worktrees_dir(data_dir).join(folder_name(&project.name));
+    // The real path, as git will list it.
+    let parent = std::fs::create_dir_all(&parent)
+        .and_then(|()| parent.canonicalize())
+        .with_context(|| format!("cannot make the folder {}", parent.display()))?;
+    let path = parent.join(folder_name(branch));
+    match std::fs::create_dir(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => bail!(
+            "the folder {} is there already: open it, or remove that worktree to open the branch anew",
+            path.display()
+        ),
+        Err(e) => return Err(e).with_context(|| format!("cannot make the folder {}", path.display())),
+    }
+    let path_text = path
+        .to_str()
+        .ok_or_else(|| anyhow!("the folder {} has no readable name", path.display()))?;
+    let args = [
+        "-c",
+        "submodule.recurse=false",
+        "worktree",
+        "add",
+        "--quiet",
+        "--no-track",
+        "-b",
+        branch,
+        "--",
+        path_text,
+        &start,
+    ];
+    // The git of the looks: it starts no hook. With git-lfs where the user has it,
+    // as a checkout of files it keeps fails without.
+    let lfs = path_with_lfs();
+    let env: [(&str, &std::ffi::OsStr); 1] = [("PATH", &lfs)];
+    let made = crate::git::output_from(root, &args, &env, std::process::Stdio::null(), CHECKOUT);
+    let failure = match made {
+        Ok(out) if out.ok => return Ok(path),
+        Ok(out) => tail(&String::from_utf8_lossy(&out.stderr)),
+        Err(e) => format!("{e:#}"),
+    };
+    undo(root, path_text, branch, &start);
+    bail!("git could not make a worktree: {failure}")
+}
+
+/// Move the worktree at `path`, which [`add_worktree_from_ref`] made for the local
+/// branch `branch`, forward to where `team_ref` points after the teammate's branch was
+/// fetched again. Nothing happens when it is there already.
+///
+/// It moves only when nothing can be lost: the worktree is one Argus made for this
+/// project, it is on `branch`, no file git tracks is changed there, and the fetched
+/// commit builds on the one it has (`git merge --ff-only`). Else it stays as it is, and
+/// the error names the older commit it is at and says why. No hook runs, as when the
+/// worktree was made: the files are a teammate's.
+pub fn forward_worktree_to_ref(
+    project: &ProjectInfo,
+    team_ref: &str,
+    branch: &str,
+    path: &Path,
+    data_dir: &Path,
+) -> Result<()> {
+    crate::bundle::check_team_ref(team_ref)?;
+    crate::bundle::check_branch(branch)?;
+    let Some(target) = commit(&project.root, team_ref) else {
+        bail!("{} has no {team_ref}: fetch the branch first", project.name);
+    };
+    let path_text = path.to_string_lossy();
+    let path = worktree_of(project, data_dir, &path_text)?;
+    let Some(head) = commit(&path, "HEAD") else {
+        bail!("the worktree {path_text} has no commit git can read");
+    };
+    if head == target {
+        return Ok(());
+    }
+    let short = |id: &str| id.chars().take(8).collect::<String>();
+    let (older, newer) = (short(&head), short(&target));
+    let still = format!("The worktree {path_text} is still at the older commit {older}, not at the fetched {newer}");
+    let ours = worktrees_dir(data_dir)
+        .canonicalize()
+        .is_ok_and(|base| path.canonicalize().is_ok_and(|real| real.starts_with(base)));
+    if !ours {
+        bail!("{still}: Argus did not make this folder and does not move it. To move it yourself, run there: git merge --ff-only {team_ref}");
+    }
+    let on = look(&path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default();
+    if on != branch {
+        bail!("{still}: it is not on the branch {branch} any more. Check that branch out there, or remove the worktree and open the branch again.");
+    }
+    let tracked = crate::git::status_with(&path, &["--no-renames", "--untracked-files=no"], LOOK)
+        .with_context(|| format!("{still}: git could not say whether files are changed there"))?;
+    if !tracked.changed.is_empty() {
+        bail!(
+            "{still}: it has changes that are not committed. Commit or discard them there, then open the branch again."
+        );
+    }
+    if look(&path, &["merge-base", "--is-ancestor", &head, &target]).is_none() {
+        bail!("{still}: the fetched commit does not build on it (the worktree has commits of its own, or the branch was written anew). Remove the worktree and delete the branch {branch} to open it again.");
+    }
+    let args = [
+        "-c",
+        "submodule.recurse=false",
+        "merge",
+        "--ff-only",
+        "--no-edit",
+        "--quiet",
+        &target,
+    ];
+    let lfs = path_with_lfs();
+    let env: [(&str, &std::ffi::OsStr); 1] = [("PATH", &lfs)];
+    let moved = crate::git::output_from(&path, &args, &env, std::process::Stdio::null(), CHECKOUT);
+    let failure = match moved {
+        Ok(out) if out.ok => return Ok(()),
+        Ok(out) => tail(&String::from_utf8_lossy(&out.stderr)),
+        Err(e) => format!("{e:#}"),
+    };
+    bail!("{still}: git could not move it forward: {failure}")
 }
 
 /// Take back what a failed `git worktree add` left. The folder goes only when

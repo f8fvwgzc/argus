@@ -531,7 +531,7 @@ pub fn local_day_number(seconds: i64) -> Option<i64> {
 }
 
 /// Days from 1970-01-01 to a calendar day (Howard Hinnant's `days_from_civil`).
-fn day_number(year: i32, month: u32, day: u32) -> i64 {
+pub fn day_number(year: i32, month: u32, day: u32) -> i64 {
     let y = i64::from(year) - i64::from(month <= 2);
     let era = y.div_euclid(400);
     let of_era = y.rem_euclid(400);

@@ -1,0 +1,150 @@
+{
+ "now": "2026-12-29T10:45:00Z",
+ "id": "w_cart",
+ "name": "cart-demo",
+ "project_id": "0718293a4b5c6d7e",
+ "role": "admin",
+ "admin": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+ "me": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+ "agents_read": true,
+ "invite": {
+  "open": true,
+  "expires_at": "2026-12-29T10:52:00Z"
+ },
+ "members": [
+  {
+   "id": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+   "name": "Bat",
+   "role": "admin",
+   "me": true,
+   "state": "online",
+   "last_seen": "2026-12-29T10:44:50Z",
+   "worktrees": [
+    {
+     "name": "shop-mono-12",
+     "branch": "argus/12-cart-totals-with-tax",
+     "head": "c41e7a905b3d2f68a1c0e9d7b5f3a2846c0e1d9b",
+     "dirty": true,
+     "changed_files": [
+      "apps/api/src/cart/totals.ts",
+      "apps/api/src/cart/tax.ts",
+      "apps/api/src/checkout/charge.ts"
+     ],
+     "changed_count": 3
+    },
+    {
+     "name": "shop-mono",
+     "branch": "main",
+     "head": "3d9e5c1a7b2f4e608192a3b4c5d6e7f801928374",
+     "dirty": false,
+     "changed_files": [],
+     "changed_count": 0
+    }
+   ],
+   "running": [
+    {
+     "issue": 12,
+     "agent": "codex",
+     "task": 2,
+     "of": 5
+    }
+   ]
+  },
+  {
+   "id": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+   "name": "Saraa",
+   "role": "participant",
+   "me": false,
+   "state": "online",
+   "last_seen": "2026-12-29T10:44:57Z",
+   "worktrees": [
+    {
+     "name": "shop-mono-7",
+     "branch": "argus/7-charge-the-saved-card",
+     "head": "7a1c3e5b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a01",
+     "dirty": true,
+     "changed_files": [
+      "apps/api/src/checkout/charge.ts",
+      "apps/api/src/payments/client.ts",
+      "apps/api/src/payments/saved_card.ts",
+      "apps/api/test/checkout.charge.test.ts"
+     ],
+     "changed_count": 4
+    },
+    {
+     "name": "shop-mono",
+     "branch": "main",
+     "head": "3d9e5c1a7b2f4e608192a3b4c5d6e7f801928374",
+     "dirty": false,
+     "changed_files": [],
+     "changed_count": 0
+    }
+   ],
+   "running": []
+  }
+ ],
+ "shared": [
+  {
+   "id": "s_4",
+   "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+   "member_name": "Saraa",
+   "mine": false,
+   "branch": "argus/7-charge-the-saved-card",
+   "head": "7a1c3e5b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a01",
+   "files": 4,
+   "shared_at": "2026-12-29T10:10:25Z",
+   "fetched": null,
+   "transfer": {
+    "state": "fetching",
+    "bytes": 348160,
+    "why": null
+   },
+   "worktree": null
+  },
+  {
+   "id": "s_5",
+   "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+   "member_name": "Saraa",
+   "mine": false,
+   "branch": "fix/receipt-mail",
+   "head": "4d6f8a0c2e1b3d5f7a9c0e2b4d6f8a1c3e5b7d92",
+   "files": 3,
+   "shared_at": "2026-12-29T10:22:14Z",
+   "fetched": {
+    "ref": "refs/argus/team/saraa/fix/receipt-mail",
+    "head": "4d6f8a0c2e1b3d5f7a9c0e2b4d6f8a1c3e5b7d92",
+    "at": "2026-12-29T10:25:02Z"
+   },
+   "transfer": null,
+   "worktree": null
+  },
+  {
+   "id": "s_1",
+   "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+   "member_name": "Bat",
+   "mine": true,
+   "branch": "argus/12-cart-totals-with-tax",
+   "head": "c41e7a905b3d2f68a1c0e9d7b5f3a2846c0e1d9b",
+   "files": 7,
+   "shared_at": "2026-12-29T09:30:20Z",
+   "fetched": null,
+   "transfer": null,
+   "worktree": null
+  }
+ ],
+ "overlaps": [
+  {
+   "path": "apps/api/src/checkout/charge.ts",
+   "worktree": "shop-mono-12",
+   "members": [
+    {
+     "id": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+     "name": "Saraa",
+     "branch": "argus/7-charge-the-saved-card"
+    }
+   ]
+  }
+ ],
+ "drafts": [],
+ "last_seq": 14
+}

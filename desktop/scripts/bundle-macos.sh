@@ -79,6 +79,7 @@ cat > "$STAGE/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSHumanReadableCopyright</key><string>MIT licence</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Argus connects to your teammates' computers on this network when the team link is on.</string>
 </dict>
 </plist>
 PLIST

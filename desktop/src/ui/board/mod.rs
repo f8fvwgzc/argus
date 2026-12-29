@@ -48,6 +48,7 @@ pub use statuses::StatusesPage;
 use crate::state::AppState;
 use crate::ui::projects::data::ProjectData;
 use crate::ui::providers::ProviderData;
+use crate::ui::team::TeamData;
 use columns::ColumnsView;
 use issue::IssueView;
 
@@ -65,11 +66,22 @@ impl BoardView {
         data: Entity<BoardData>,
         providers: Entity<ProviderData>,
         project: Entity<ProjectData>,
+        team: Entity<TeamData>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let columns = cx.new(|cx| ColumnsView::new(state.clone(), data.clone(), window, cx));
-        let issue = cx.new(|cx| IssueView::new(state.clone(), data.clone(), providers.clone(), project, window, cx));
+        let issue = cx.new(|cx| {
+            IssueView::new(
+                state.clone(),
+                data.clone(),
+                providers.clone(),
+                project,
+                team,
+                window,
+                cx,
+            )
+        });
         let subscriptions = vec![
             cx.observe(&state, |_, _, cx| cx.notify()),
             // Another default or rule changes which model does the work of every issue.

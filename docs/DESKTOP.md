@@ -17,7 +17,7 @@ Contents:
 2. [The menu bar](#2-the-menu-bar)
 3. [The main window](#3-the-main-window)
 4. [Chat](#chat)
-5. [Projects](#5-projects) and [Repository](#repository)
+5. [Projects](#5-projects), [Repository](#repository) and [Team](#team)
 6. [Board](#6-board)
 7. [Code review](#7-code-review)
 8. [Settings](#8-settings) and [AI providers](#ai-providers)
@@ -198,10 +198,10 @@ Everything is in one window. It has four parts, from the left:
 
 | Icon | The sidebar has | What it is for |
 |---|---|---|
-| **Projects** | Board, Conversations, Reviews; your projects and **New project**; the services of the chosen project, when it has any | The work in one project, or in all of them: its issues, its chats and sessions, its code reviews. See [Projects](#5-projects), [Board](#6-board), [Chat](#chat), [Code review](#7-code-review). |
+| **Projects** | Board, Conversations, Reviews, Team; your projects and **New project**; the services of the chosen project, when it has any | The work in one project, or in all of them: its issues, its chats and sessions, its code reviews, and the workspace it shares with teammates. See [Projects](#5-projects), [Board](#6-board), [Chat](#chat), [Code review](#7-code-review), [Team](#team). |
 | **Repository** | Worktrees, Branches, Changes, Tables, Flame graph; your projects | The git repository of the same project. See [Repository](#repository). |
 | **Dashboard** | Dashboard; Sessions, Prompts; Savings, Rules, Replay, Cache; Folders | What the proxy does: the pages of the browser page, in the table further down. |
-| **Settings** | AI providers, Code review; Board; Proxy, Codex, Tokens; Appearance, Updates | [Settings](#8-settings). It is a place in this window, so `‹` leads back to where you were. |
+| **Settings** | AI providers, Code review; Board, Team link; Proxy, Codex, Tokens; Appearance, Updates | [Settings](#8-settings). It is a place in this window, so `‹` leads back to where you were. |
 
 The project you choose in the sidebar is the same one under Projects and under Repository. Under
 Projects, **All projects** shows the work of all of them together. The app opens on the icon, the
@@ -492,6 +492,8 @@ same remote.
 - **Board**, with the number of open issues;
 - **Conversations**, with "2 live" when sessions run or wait;
 - **Reviews**, with their number;
+- **Team**, when a project is chosen: "2 online" when the project has a workspace, and a dot when
+  something there was not read yet. See [Team](#team);
 - **Projects**: "All projects", then every project with the number of its sessions and a dot while one
   runs or waits. A click chooses the project and stays on the page you are on. When two projects
   have the same name, each shows the folder above its own beside the name, for example "repo
@@ -626,6 +628,157 @@ remote, over one of five views that the sidebar picks.
 Paths, prompts and diffs stay on this Mac: they travel only between the daemon and the app on
 `127.0.0.1`, and neither writes them to a log. What you push, and the text of a pull request, go to
 your remote and to GitHub, as from a terminal.
+
+### Team
+
+**Projects → Team** is the workspace of the chosen project: one project that a few computers on one
+Wi-Fi, LAN or VPN share, directly from computer to computer. There is no server and no account. Its
+members see who is online and on which branch, talk in one channel that their agents can read, and
+pass branches to each other to test them. It needs the engine of 0.8.0; with an older one the page
+says how to update.
+
+Nothing of it works until you turn on the [team link](#the-team-link), and nothing is sent or
+listened for before that.
+
+**Roles.** The computer that makes a workspace is its **admin**: only the admin invites, admits and
+removes. A **participant** reads, posts, shares and fetches branches. A **viewer** reads the channel
+and sees who is there. A workspace has one admin.
+
+**Make a workspace.** On a project without one, the page has **New workspace**. Give it a name (the
+project's name is filled in) and press **Make workspace**. The dialog says what the members will see
+once somebody is admitted: your branch names, worktree folder names and the names of your changed
+files.
+
+**Invite a teammate.** **Invite** at the top right shows a link and, apart from it, a code of six
+characters, each with **Copy**. Send the link and the code in two different ways, for example the
+link in a chat and the code by voice: somebody who reads only one of them cannot ask to join. The
+invite works once and ends at the time the dialog says; **Close invite** ends it at once. The link
+and the code are shown in this dialog only. Argus does not keep them: when you open the dialog again
+while an invite is open, it says until when, and **New invite** ends the old one.
+
+**Join.** On a project without a workspace press **Join with a link**. Paste the link, type the code
+and your name, and choose the project on your computer that is the same code. Members see your
+branch names, worktree folder names and the names of your changed files, and the branch name of an
+issue contains words of its title: the dialog says so before you ask. After **Ask to join** the
+dialog says "Waiting for 192.168.1.20:8788 to admit you" and shows the fingerprint of your computer.
+You can close it; the request waits, and the Team page says how it stands: under "You asked to
+join" it lists a request that waits, and one that was refused or failed in the last five minutes. A
+wrong code is said under the code, and what the other computer refuses stands under the field it is
+about. After five wrong codes the invite ends and the admin has to make another one.
+
+**Admit.** On the admin's computer a line over the channel says "Tomo wants to join", with the
+address and the whole fingerprint. A name proves nothing: ask your teammate to read the fingerprint
+from their screen, and compare. **Admit…** asks for the role, with **Viewer** chosen; **Refuse**
+turns the request down. When the name is already a member's name, Argus adds the first 6 characters
+of the newcomer's fingerprint to it.
+
+**The channel** is one conversation for the people and the agents of the workspace. What you write
+in "Message to the team" goes to every member; the line under the box says who reads it: "Your
+teammates read this, and the agents they let read the channel." Argus adds plain facts by itself,
+without the words of a model: who joined, left or was removed ("Tomo joined as a viewer."), who
+shared a branch, and that the work on an issue started or finished ("Bat finished issue 12 · task 2
+of 5 · 3 files").
+
+**What agents read and write.** When you start work on an issue on the [board](#6-board), the agent
+is told who is in the workspace, what they work on, which files overlap and what was said since its
+last turn. The conversation of the issue shows that as one folded line, "From the team · 3 new".
+Opened, it has one line for each post, with the first 500 characters of a long post; the row says
+so when a line is cut. The agent got the whole post, and the channel has it.
+The menu of the page (`…`) has **My agents read this workspace**, on when you join; turn it off and
+your agents get nothing from the team. It decides only what your own agents read: your teammates'
+agents read your posts while their owner has the switch on. An agent never posts by itself. When it
+wants to tell the team something, a card over the message box shows the whole text: **Post** sends
+it, **Drop** throws it away. The paragraph it wrote for the team also stays in its answer.
+
+**The panel at the right** has three lists:
+
+- **Members**: a dot (working, online, away), the name, the role, the branch with changes and what
+  an agent does there ("Codex · issue 12 · task 2 of 5"). The number of members online is the same
+  here and on the Team row of the sidebar. This computer counts as online only while its link
+  listens. A member who left and is still on the list has "Left" in the place of the role.
+- **Shared branches**: **Share branch** at the top right offers one of your committed branches: the
+  dialog shows its head and, when it is known, how many files it changes (it is known for a branch
+  that is checked out in a worktree without open changes; else the dialog says that the number
+  shows on the row of the branch once it is shared). Changes that are not committed are not
+  shared. Teammates press **Fetch**, and then **Open in a worktree**, which makes a worktree and a
+  local branch of its own and never touches one you have. Before it opens, the app says: "This is a
+  teammate's code. Running its tests runs that code on your computer." When the owner shared the
+  branch again after more commits, its row has **Fetch** again, with "New commits since your
+  fetch". A fetch does not move a worktree you opened before: after it the row has **Update
+  worktree**, which moves the worktree forward or says why it cannot (for example changes there
+  that are not committed). That button shows only after a fetch made in this run of the app.
+  **Stop sharing** takes your branch back. Review and push stay what they are: your own click on
+  your own computer.
+- **Overlaps**: a file that you and a teammate change at once, with the teammate's name and branch.
+  Only files that git tracks are compared.
+
+**On the page of an issue**, while the work runs, one line under the title says when a teammate
+changes files that the worktree of that issue changed too: "Bat changes 2 of these files on
+feat/x". Before the issue has a worktree there is no such line. A click opens the Team page. It is
+a warning only: nothing waits for it and no run is held.
+
+**Members** in the menu lists everybody with the start of their fingerprint. The admin changes a
+role there and removes a member (it asks first). The admin's computer cuts a removed member off at
+once. Each other member's computer does so when it next hears from the admin's computer, and until
+then still gives that member posts and shared branches: keep the link on at the admin's computer
+until every member was online once.
+
+**Leave** in the same menu, or beside the workspace in Settings, takes this computer out of the
+workspace (it asks first); to come back you need an invite. The others are told while they are
+connected; if the admin's computer is not, ask the admin to remove this computer from the list.
+When the admin leaves, the workspace is closed for everybody and cannot be opened again: the
+question says so.
+
+**When this computer was removed**, a line over the channel says "The admin removed this computer
+from the workspace. Leave it to make or join another.", with **Leave workspace**. There is no
+message box and no **Share branch** then. A computer that was off when it was removed is not told.
+**When the admin left**, the line says "The admin left this workspace. Nobody can be admitted or
+removed any more."; the members that stay keep the channel and the shared branches.
+
+#### The team link
+
+**Settings → Team link** has the one switch. The link is a UDP port of its own (8788 unless you
+change it) on ONE address of this computer, which you choose: an address of your local network
+("LAN") or of your VPN. With no address chosen the switch cannot be turned on, and the page says
+why. The line under the switch says how it stands: "Listening on 192.168.1.20:8788", "Off", or what
+went wrong, for example that the port is taken or that this computer no longer has the address
+(the link listens again by itself when the address is back). The page of the proxy on
+`127.0.0.1:8787` is not part of the link and stays reachable from this computer only.
+
+The page also has the name your teammates see, the **fingerprint** of this computer (64 characters
+in groups of four, with a copy button), and your workspaces with **Leave**.
+
+**What leaves this computer** while the link is on, and only to the members of a workspace: your
+name; your branch names, worktree folder names and the names of your changed files (of a file that
+git does not track yet, the name is not sent); your channel messages; and the branches you share.
+Keys, provider settings, chats and prompts are never sent. One thing any computer on the chosen
+network can read while the link is on: the certificate of this computer and its fingerprint.
+[docs/TEAM.md](TEAM.md) has the whole list.
+
+**Reset identity…** gives this computer another fingerprint. It leaves every workspace, and to come
+back to one you need an invite and its admin must admit you again. It asks first. The others are
+told only while they are connected; else the old entry of this computer stays on their lists until
+the admin removes it.
+
+The key and the certificate of this computer are made when you first open the Team page or this
+page, also while the link is off. Opening the app alone does not make them.
+
+The first time the link is turned on, macOS may ask whether Argus may find devices on your local
+network. Without that permission the computers cannot reach each other. On a computer that your
+company manages, ask your IT team first; [docs/TEAM.md](TEAM.md) has a section for them.
+
+#### Not in this version
+
+- Changes that are not committed are not shared.
+- A teammate's agent runs nothing on your computer.
+- No model answers a teammate's question by itself.
+- Issues are not handed over, and there is no shared board.
+- Nothing a teammate says becomes a fact in Argus's memory.
+- Computers are not found by themselves: you send a link.
+- Computers outside one network cannot join (no relay).
+- A workspace has one admin.
+- Posts are not signed.
+- The link is untested on Windows and Linux.
 
 ---
 
@@ -1027,7 +1180,7 @@ press the button there, not before.
 
 Settings are a place of the main window, not a window of their own. The gear in the rail, ⌘, and
 **Argus > Settings…** open them on the page you left there, and on AI providers when there is none.
-The sidebar lists the pages in four groups: **AI** (AI providers, Code review), **Projects** (Board),
+The sidebar lists the pages in four groups: **AI** (AI providers, Code review), **Projects** (Board, Team link),
 **Engine** (Proxy, Codex, Tokens) and **App** (Appearance, Updates). `‹` leads back to where you were.
 Opened from the menu-bar panel while no window is open, they open the main window.
 
@@ -1035,6 +1188,7 @@ Opened from the menu-bar panel while no window is open, they open the main windo
 |---|---|
 | **AI providers** | The connections, their models, and [which one does the work](#ai-providers). |
 | **Board** | The [statuses](#statuses) of a project's board: pick the project, then name, kind, colour and order of each status. |
+| **Team link** | The [link to your teammates' computers](#the-team-link): the switch (off until you turn it on), the address and the port it listens on, the name and the fingerprint of this computer, your workspaces, what leaves this computer, and **Reset identity…**. |
 | **Proxy** | Running or not, version, address and process; Start, Restart, Stop (asks first); "Start Argus when you log in" (installs or removes the LaunchAgent `io.github.f8fvwgzc.argus.daemon`; turning it off asks first); the program, log file and the last 200 lines of the log. |
 | **Codex** | Whether Codex sends its requests through Argus; Connect, or "Connect anyway" when `config.toml` points somewhere else (asks first, and Disconnect puts that address back when it fits in one line); Connect without a question when it is Argus's own line for another port; Disconnect (asks first); the config file, model address, graph tools and backup file; the exact lines Argus writes, with a copy button; and how to connect by hand. When Codex uses another provider or your company's settings decide where its requests go, it says "Not through Argus" with the reason and offers no Connect (only Disconnect, when Argus's line is there and does nothing). A company list of MCP servers without `local_graph`, or with it only at another address, is shown too. The switch "Shorten what commands print" is `argus codex wrap on` and `off`; under it are how many outputs were shortened and by how much, and what is left to do when Codex has not run the hook yet. Disconnect takes the hook out too. |
 | **Code review** | Which model reviews now and why, the token limit of the [review agent](#7-code-review), and whether the GitHub CLI is signed in. |
@@ -1152,6 +1306,9 @@ opens directly. A company's Mac can have rules for programs that are built on it
 | **Create pull request** is grey | Its tooltip says why: GitHub's `gh` command is missing (`brew install gh`) or signed out (`gh auth login`), or GitHub did not answer. ⌘R asks again. |
 | A commit or a push "took longer than 120 s and was stopped" | A hook that runs for long, or a signing key that asks for its password, needs a terminal: do that step there. |
 | **Approve and start**, **Start** or **Continue work** says "there is no folder …" or "… has no branch …" | The worktree or the branch of the issue was removed. Open the menu beside it on the issue and choose another one: see [Board](#6-board). |
+| Team says "The team link is off" | Turn it on under Settings → Team link. It needs an address first: choose the one of your Wi-Fi, LAN or VPN. |
+| Team link says the port is taken, that this computer no longer has the address, or "On, and not listening yet" | Another program uses UDP port 8788 on that address, or the address is gone (another Wi-Fi). Choose another port, or wait until the address is back, or choose the address of the network you are on now. A member whose computer got another address is found again by the others when it connects to them. When two members both got another address while they were not connected, their computers do not find each other again: one of them goes back to the old network once, or the member leaves the workspace and joins again with a new invite (the channel on that computer is then gone). |
+| "Waiting for … to admit you" does not end | The admin has not answered yet, or the two computers do not reach each other: both must be on the same Wi-Fi, LAN or VPN, the link must be on at both, and a firewall must let UDP on the port through. Networks for guests often keep computers apart. |
 | No project is listed | The daemon found no Codex sessions. It reads `~/.codex`, or the folder in `ARGUS_CODEX_HOME` / `CODEX_HOME` of the daemon's environment. **New project** in the sidebar makes a project of any folder. |
 | Worktrees, Branches and Changes say "Not a git repository" | The project is a plain folder that you made a project. Tables and Flame graph work there; work on an issue needs a git repository. |
 | Settings → Board says "This engine is older than the app" | Statuses of a project's own need the engine of 0.6.0. Choose Argus > Set Up Argus… in the menu bar and press **Update**. |

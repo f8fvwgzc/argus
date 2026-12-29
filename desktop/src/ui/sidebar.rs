@@ -51,6 +51,7 @@ use super::board::BoardData;
 use super::parts::{self, SidebarRow};
 use super::projects::{fixtures, manage, service, style};
 use super::reviewer::ReviewData;
+use super::team::TeamData;
 use super::{icons, settings, widgets};
 use crate::api::OLDER_ENGINE;
 use crate::api::projects::Project;
@@ -72,6 +73,8 @@ pub struct Sidebar {
     board: Entity<BoardData>,
     /// For the number behind Reviews.
     reviews: Entity<ReviewData>,
+    /// For the members online behind Team.
+    team: Entity<TeamData>,
     /// The project whose services are all listed: "Show all" was clicked for it.
     all_services: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -82,17 +85,20 @@ impl Sidebar {
         state: Entity<AppState>,
         board: Entity<BoardData>,
         reviews: Entity<ReviewData>,
+        team: Entity<TeamData>,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscriptions = vec![
             cx.observe(&state, |_, _, cx| cx.notify()),
             cx.observe(&board, |_, _, cx| cx.notify()),
             cx.observe(&reviews, |_, _, cx| cx.notify()),
+            cx.observe(&team, |_, _, cx| cx.notify()),
         ];
         Self {
             state,
             board,
             reviews,
+            team,
             all_services: None,
             _subscriptions: subscriptions,
         }
@@ -340,6 +346,11 @@ impl Sidebar {
                     None if chosen.is_some() => 0,
                     None => state.projects_sorted().iter().map(|p| p.running + p.waiting).sum(),
                 };
+                // The workspace of the chosen project: who is online, and whether something
+                // was said that is not read.
+                let team = self.team.read(cx);
+                let online = chosen.and_then(|id| team.online(id));
+                let unread = chosen.is_some_and(|id| team.unread(id, cx) > 0);
                 let rows = ProjectPart::ALL.map(|part| {
                     let row = SidebarRow::new(part_icon(part), part.label(), part == place.part);
                     let row = match part {
@@ -354,6 +365,17 @@ impl Sidebar {
                                 .into_any_element()
                         })),
                         ProjectPart::Reviews => row.count(reviews as i64),
+                        ProjectPart::Team => row.mark(online.map(|online| {
+                            h_flex()
+                                .flex_none()
+                                .gap(theme::ICON_GAP)
+                                .text_size(theme::LABEL)
+                                .text_color(p.dim)
+                                .font_features(theme::tabular())
+                                .when(unread, |s| s.child(parts::dot(p.accent)))
+                                .child(online_words(online))
+                                .into_any_element()
+                        })),
                     };
                     self.row(
                         format!("part-{}", part.key()),
@@ -706,7 +728,13 @@ fn part_icon(part: ProjectPart) -> Icon {
         ProjectPart::Board => icons::kanban(),
         ProjectPart::Conversations => icons::messages(),
         ProjectPart::Reviews => icons::pull_request(),
+        ProjectPart::Team => icons::users(),
     }
+}
+
+/// What the Team row says of its workspace: how many of its members are online.
+fn online_words(online: i64) -> String {
+    format!("{} online", online.max(0))
 }
 
 fn repo_icon(tab: RepoTab) -> Icon {

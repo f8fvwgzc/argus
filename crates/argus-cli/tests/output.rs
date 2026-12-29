@@ -7,8 +7,18 @@ use argus_store::{GraphStore, Store};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const SIGPIPE: i32 = 13;
+
+/// Held while a command starts and while a pipe is made. macOS makes a pipe first and marks
+/// it as not to be inherited after that, so a command that another test starts in between
+/// would keep the reading end open, and the writer would find a reader.
+static STARTING: Mutex<()> = Mutex::new(());
+
+fn starting() -> MutexGuard<'static, ()> {
+    STARTING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 const CODE: &str = "def save():\n    return 1\n\n\ndef keep():\n    return save()\n";
 
@@ -16,7 +26,8 @@ const BEHIND: &str = "argus: the graph does not hold the files as they are now, 
                       Run `argus index` to bring it up to date.";
 
 fn argus(repo: &Path, args: &[&str], out: Stdio) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_argus"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_argus"));
+    command
         .args(args)
         .current_dir(repo)
         .env("HOME", repo.parent().unwrap())
@@ -25,11 +36,14 @@ fn argus(repo: &Path, args: &[&str], out: Stdio) -> Output {
         .env("ARGUS_DAEMON", "http://127.0.0.1:9")
         .stdin(Stdio::null())
         .stdout(out)
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
-        .wait_with_output()
-        .unwrap()
+        .stderr(Stdio::piped());
+    let child = {
+        let _one = starting();
+        command.spawn().unwrap()
+    };
+    // The end for writing goes with the command, or this program would hold it open.
+    drop(command);
+    child.wait_with_output().unwrap()
 }
 
 /// The answer, and what `argus` says beside it.
@@ -74,6 +88,7 @@ fn a_command_ends_without_a_word_when_nobody_reads_it() {
     ];
     // Closed already, so it does not matter how fast the command is.
     let nobody = || {
+        let _one = starting();
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         Stdio::from(writer)

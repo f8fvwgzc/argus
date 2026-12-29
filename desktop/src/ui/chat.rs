@@ -3,6 +3,10 @@
 //! it.
 //!
 //! - The user's text is a soft bubble on the right; the agent's text is plain markdown.
+//! - What somebody else said (a teammate, a teammate's agent) is an outlined bubble on the left
+//!   under a line with the name, as it was written: no markdown and no links, because the words
+//!   come from another computer ([`Block::Said`]). What the team said since the last turn of an
+//!   issue is one folded line ([`Block::Team`]).
 //! - Work between two messages folds into one quiet card ("Ran 3 commands, edited state.rs");
 //!   a click opens its steps, and a step opens its output. A single step opens its output at once.
 //! - The owner turns its data into [`Block`]s and hands over the whole list each time;
@@ -156,6 +160,26 @@ pub enum Block {
         id: u64,
         version: u64,
     },
+    /// What somebody else said: a teammate, or a teammate's agent. Drawn as written.
+    Said {
+        id: u64,
+        /// The line over the words ("Bat", "Bat's Codex"); empty when the row before is by the
+        /// same speaker.
+        who: SharedString,
+        /// The speaker is an agent: the line has its mark.
+        agent: bool,
+        /// The time, as the line shows it.
+        when: SharedString,
+        text: SharedString,
+    },
+    /// What the team said and did since the last turn, as the agent got it: one folded line
+    /// that opens to the text.
+    Team {
+        id: u64,
+        /// Posts and facts in it; 0 when the engine did not count them.
+        count: usize,
+        text: SharedString,
+    },
 }
 
 impl Block {
@@ -168,7 +192,9 @@ impl Block {
             | Self::Steps { id, .. }
             | Self::Note { id, .. }
             | Self::Run { id, .. }
-            | Self::Custom { id, .. } => *id,
+            | Self::Custom { id, .. }
+            | Self::Said { id, .. }
+            | Self::Team { id, .. } => *id,
         };
         (discriminant(self), id, "")
     }
@@ -176,7 +202,11 @@ impl Block {
     /// The same for rows that were numbered anew: what they say, as far as it stays while they grow.
     fn said(&self) -> Key<'_> {
         let words: &str = match self {
-            Self::User { text, .. } | Self::Note { text, .. } | Self::Run { text, .. } => text,
+            Self::User { text, .. }
+            | Self::Note { text, .. }
+            | Self::Run { text, .. }
+            | Self::Said { text, .. }
+            | Self::Team { text, .. } => text,
             Self::Pictures { files, .. } => files.first().map_or("", |file| file),
             Self::Text { text, .. } => {
                 let end = text.char_indices().nth(KNOWN_BY).map(|(at, _)| at);
@@ -284,7 +314,12 @@ pub struct ChatView {
     /// What the user said, and what the opened steps show; parsed when it is drawn first.
     bubbles: Texts,
     details: Texts,
+    /// What somebody else said, and what an opened line of the team shows; parsed when drawn.
+    others: Texts,
+    team: Texts,
     open_groups: HashSet<u64>,
+    /// The opened lines of the team. Of their own: a line can have the number of a fold of steps.
+    open_team: HashSet<u64>,
     open_steps: HashSet<u64>,
     whole_bubbles: HashSet<u64>,
     custom: Option<CustomRow>,
@@ -312,7 +347,10 @@ impl ChatView {
             pieces: HashMap::new(),
             bubbles: HashMap::new(),
             details: HashMap::new(),
+            others: HashMap::new(),
+            team: HashMap::new(),
             open_groups: HashSet::new(),
+            open_team: HashSet::new(),
             open_steps: HashSet::new(),
             whole_bubbles: HashSet::new(),
             custom: None,
@@ -338,7 +376,10 @@ impl ChatView {
         self.pieces.clear();
         self.bubbles.clear();
         self.details.clear();
+        self.others.clear();
+        self.team.clear();
         self.open_groups.clear();
+        self.open_team.clear();
         self.open_steps.clear();
         self.whole_bubbles.clear();
         self.list.reset(0);
@@ -350,6 +391,11 @@ impl ChatView {
     /// True when there is nothing to show.
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
+    }
+
+    /// The reader is at the end and follows it: what comes in is read at once.
+    pub fn follows_end(&self) -> bool {
+        self.list.is_following_tail()
     }
 
     /// Follows the newest block again (after the user sent something).
@@ -379,6 +425,8 @@ impl ChatView {
                 is_parsed(&self.texts, id) && pieces.into_iter().all(|(_, (_, state))| !state.read(cx).is_parsing())
             }
             Some(Block::User { id, .. }) => is_parsed(&self.bubbles, id),
+            Some(Block::Said { id, .. }) => is_parsed(&self.others, id),
+            Some(Block::Team { id, .. }) => is_parsed(&self.team, id),
             Some(Block::Steps { steps, .. }) => steps.iter().all(|step| is_parsed(&self.details, &step.id)),
             _ => true,
         }
@@ -409,6 +457,9 @@ impl ChatView {
         self.pieces.clear();
         self.bubbles.clear();
         self.details.clear();
+        self.others.clear();
+        self.team.clear();
+        self.open_team.clear();
         self.replace(blocks, &kept, cx);
     }
 
@@ -457,6 +508,14 @@ impl ChatView {
                 Some(row) => row(id, window, cx),
                 None => div().into_any_element(),
             },
+            Block::Said {
+                id,
+                who,
+                agent,
+                when,
+                text,
+            } => self.said(id, who, agent, when, text, &p, cx),
+            Block::Team { id, count, text } => self.team(ix, id, count, text, &p, cx),
         };
         let last = ix + 1 == self.blocks.len();
         column(
@@ -543,6 +602,93 @@ impl ChatView {
                     }),
             )
             .into_any_element()
+    }
+
+    /// What somebody else said: the name over an outlined bubble on the left. The words are
+    /// shown as they were written and can be selected; nothing in them is a link.
+    #[allow(clippy::too_many_arguments)]
+    fn said(
+        &mut self,
+        id: u64,
+        who: SharedString,
+        agent: bool,
+        when: SharedString,
+        text: SharedString,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shown = parsed(&mut self.others, id, &as_written(&text), cx);
+        let font = StyleRefinement::default()
+            .font_family(theme::FONT)
+            .text_size(theme::MESSAGE_USER)
+            .line_height(relative(1.85));
+        let name = (!who.is_empty()).then(|| speaker_line(who, agent, when, p));
+        v_flex()
+            .w_full()
+            .items_start()
+            .gap(theme::XS)
+            .children(name)
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(BUBBLE_WIDTH)
+                    .px(px(14.))
+                    .py(theme::SM)
+                    .rounded(theme::RADIUS_CARD)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .bg(p.surface)
+                    .text_size(theme::MESSAGE_USER)
+                    .line_height(relative(1.85))
+                    .child(verbatim(TextView::new(&shown), font)),
+            )
+            .into_any_element()
+    }
+
+    /// What the team said since the last turn: one folded line, and under it the text as the
+    /// engine wrote it down.
+    fn team(
+        &mut self,
+        ix: usize,
+        id: u64,
+        count: usize,
+        text: SharedString,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.open_team.contains(&id);
+        let head = parts::fold_head(("team", id), team_label(count), "", open, p)
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, |s| &mut s.open_team, id, cx)));
+        let mut card = parts::fold_card(p).child(head);
+        if open {
+            let shown = parsed(&mut self.team, id, &as_written(&text), cx);
+            let font = StyleRefinement::default()
+                .font_family(theme::FONT)
+                .text_size(theme::CAPTION)
+                .line_height(relative(1.6))
+                .text_color(p.dim);
+            card = card.child(
+                div()
+                    .px(theme::MD)
+                    .pb(theme::MD)
+                    .text_size(theme::CAPTION)
+                    .line_height(relative(1.6))
+                    .text_color(p.dim)
+                    .child(verbatim(TextView::new(&shown), font)),
+            );
+            // The row never passes a cut post off as the whole of what the agent was told.
+            if team_is_cut(&text) {
+                card = card.child(
+                    div()
+                        .px(theme::MD)
+                        .pb(theme::MD)
+                        .text_size(theme::LABEL)
+                        .text_color(p.dim)
+                        .child(TEAM_CUT),
+                );
+            }
+        }
+        card.into_any_element()
     }
 
     fn steps(
@@ -671,6 +817,62 @@ impl ChatView {
             .child(verbatim(TextView::new(&state), font))
             .into_any_element()
     }
+}
+
+/// How many characters of a post the engine writes into the row of an issue's conversation.
+const TEAM_POST_SHOWN: usize = 500;
+
+/// What the opened row says when it has a post that the engine cut for it.
+pub const TEAM_CUT: &str = "A line that ends with … is the start of a longer post: this row shows its first 500 \
+                            characters. The agent got the whole post, and the channel on the Team page has it.";
+
+/// The row has a post that is cut. The engine writes each post into one line, "who: words",
+/// and cuts the words after 500 characters with "…": such a line has exactly that many
+/// characters behind a ": " and ends with the mark. A shorter line is a whole post.
+pub fn team_is_cut(text: &str) -> bool {
+    let cut = |line: &str| {
+        line.ends_with('…')
+            && line
+                .match_indices(": ")
+                .any(|(at, mark)| line[at + mark.len()..].chars().count() == TEAM_POST_SHOWN + 1)
+    };
+    text.lines().any(cut)
+}
+
+/// The folded line of what the team said: "From the team · 3 new".
+pub fn team_label(count: usize) -> SharedString {
+    match count {
+        0 => "From the team".into(),
+        n => format!("From the team · {n} new").into(),
+    }
+}
+
+/// The line over the words of somebody else: the mark of an agent, the name, the time.
+fn speaker_line(who: SharedString, agent: bool, when: SharedString, p: &Palette) -> gpui::Div {
+    h_flex()
+        .max_w_full()
+        .gap(theme::ICON_GAP)
+        .pl(theme::XS)
+        .text_size(theme::CAPTION)
+        .when(agent, |s| {
+            s.child(icons::dense::bot().size(px(12.)).flex_none().text_color(p.dim))
+        })
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.ink)
+                .child(who),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(theme::LABEL)
+                .text_color(p.dim)
+                .font_features(theme::tabular())
+                .child(when),
+        )
 }
 
 /// The parsed form of `markdown`. One that only grew is not parsed from its beginning.
@@ -1291,6 +1493,22 @@ mod tests {
             id,
             text: text.to_string().into(),
         }
+    }
+
+    #[test]
+    fn the_row_of_the_team_says_when_a_post_is_cut_in_it() {
+        // As the engine writes the row: a line for each post, a long one cut after 500 characters.
+        let long: String = "é".repeat(500);
+        let cut = format!("Bat: Short.\nSaraa [note]: {long}…\nChanged on both sides: src/a.rs");
+        assert!(team_is_cut(&cut));
+        // A whole post, also one that ends with the mark or is long.
+        assert!(!team_is_cut("Bat: Short.\nSaraa: Wait…"));
+        assert!(!team_is_cut(&format!("Bat: {long}")));
+        assert!(!team_is_cut(&format!("Bat: {}…", "a".repeat(120))));
+        assert!(!team_is_cut(""));
+        // The words say what is missing here and where the whole post is.
+        assert!(TEAM_CUT.contains("first 500 characters"));
+        assert!(TEAM_CUT.contains("The agent got the whole post") && TEAM_CUT.contains("Team page"));
     }
 
     #[test]

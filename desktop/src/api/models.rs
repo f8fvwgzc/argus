@@ -140,6 +140,8 @@ wire! {
         pub guardian: Guardian,
         pub long_sessions: LongSessions,
         pub prompts: Prompts,
+        /// The team link in two numbers. Missing from a daemon before 0.8.0.
+        pub team: Option<super::team::TeamStatus>,
     }
 
     /// `status.settings`, also the answer of `POST settings`.

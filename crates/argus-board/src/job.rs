@@ -7,7 +7,7 @@ use crate::rows::Rows;
 use crate::run::Slot;
 use crate::steps::{in_words, Steps};
 use crate::talk::{Ran, Talk};
-use crate::{lock, move_to, prompt, tasks, Host, Shared};
+use crate::{lock, move_to, prompt, tasks, team, Host, Shared, TeamBlock, TeamEvent, TeamRun, TeamTask};
 use anyhow::Result;
 use argus_memory::{remember_episode, Episode};
 use argus_projects::checkout;
@@ -32,6 +32,10 @@ pub(crate) struct Task {
     pub note: Option<String>,
     /// The one task of the issue's queue that it does.
     pub turn: Option<Turn>,
+    /// What the team's workspace gave this turn; the prompt has it.
+    pub block: Option<TeamBlock>,
+    /// The run as the team is told of it.
+    pub run: TeamRun,
 }
 
 /// The task of a queue that a run does: its place in the list, from 0, and its title when
@@ -78,6 +82,7 @@ impl Job {
     /// Begin the rows of a run that was just started.
     pub(crate) fn begin(shared: &Arc<Shared>, host: &Arc<dyn Host>, task: Task) -> Job {
         let steps = Steps::begin(&**host, &task);
+        host.team_event(&TeamEvent::RunStarted { run: task.run.clone() });
         Job {
             shared: shared.clone(),
             host: Arc::downgrade(host),
@@ -216,12 +221,34 @@ impl Job {
             outcome.error = outcome.error.map(|e| e.chars().take(ERROR_MAX).collect());
             let ok = !stopped && outcome.error.is_none();
             let ms = lock(&self.steps).end(&**host, ok, outcome.tokens, outcome.error.as_deref());
-            if !stopped && self.remember(&**host, &outcome, ms).is_err() {
+            // Nobody looks at the files of a run that was stopped: the daemon may be ending.
+            let files = match self.task.mode {
+                Mode::Work if !stopped => checkout::changed_files(&self.task.dir),
+                _ => Vec::new(),
+            };
+            let changed = files.len();
+            if !stopped && self.remember(&**host, &outcome, ms, files).is_err() {
                 eprintln!("argus: issue {}: its run could not be remembered", self.task.issue);
             }
             if let Some(turn) = &self.task.turn {
-                goes_on = self.task_ended(&**host, turn, stopped, outcome.error.as_deref());
+                let done;
+                (goes_on, done) = self.task_ended(&**host, turn, stopped, outcome.error.as_deref());
+                if let Some(task) = done {
+                    let run = TeamRun {
+                        task: Some(task),
+                        ..self.task.run.clone()
+                    };
+                    host.team_event(&TeamEvent::TaskDone { run, files: changed });
+                }
             }
+            // Before the next task starts, and before the run shows as ended.
+            let answer = outcome.answer.as_deref().filter(|_| ok);
+            host.team_event(&TeamEvent::RunEnded {
+                run: self.task.run.clone(),
+                files: changed,
+                ok,
+                note: answer.and_then(team::note_in),
+            });
         }
         match &host {
             Some(host) if goes_on => {
@@ -235,12 +262,14 @@ impl Job {
 
     /// The run of a task of the issue's queue is over. One that ended well marks its
     /// task as done, and the queue stands at the next task that is chosen and not done, or
-    /// is done; else the queue says why it waits. Returns whether a next task is to start.
-    fn task_ended(&self, host: &dyn Host, turn: &Turn, stopped: bool, error: Option<&str>) -> bool {
+    /// is done; else the queue says why it waits. Returns whether a next task is to start,
+    /// and the task that got its mark, where it stands in the list.
+    fn task_ended(&self, host: &dyn Host, turn: &Turn, stopped: bool, error: Option<&str>) -> (bool, Option<TeamTask>) {
         let ok = !stopped && error.is_none();
         let closing = self.shared.runs.closed();
         let provider = self.provider();
         let mut goes_on = false;
+        let mut done = None;
         let changed = self.shared.change_issue(host, &self.task.issue, |_, issue| {
             // The task itself, where it stands now.
             let same = |at: &usize| issue.tasks.get(*at).is_some_and(|task| task.title == turn.title);
@@ -255,6 +284,10 @@ impl Job {
                 // What the thread has is the short list of a run that goes task by task.
                 let before = prompt::turns_hash(&issue.tasks);
                 issue.tasks[at].done = true;
+                done = Some(TeamTask {
+                    n: at + 1,
+                    of: issue.tasks.len(),
+                });
                 // The thread did the task itself, so it is not told of the mark.
                 let thread = issue.threads.get_mut(&provider);
                 if let Some(told) = thread.and_then(|thread| thread.told.as_mut()) {
@@ -283,7 +316,10 @@ impl Job {
                 self.task.issue
             );
         }
-        changed.is_ok() && goes_on
+        match changed {
+            Ok(_) => (goes_on, done),
+            Err(_) => (false, None),
+        }
     }
 
     /// The answer of a plan run is the issue's plan, and an issue with a plan is
@@ -319,11 +355,8 @@ impl Job {
     }
 
     /// Keep the run for the briefs of later work, unless it did nothing.
-    fn remember(&self, host: &dyn Host, outcome: &Outcome, ms: u64) -> Result<()> {
-        let files = match self.task.mode {
-            Mode::Work => checkout::changed_files(&self.task.dir),
-            _ => Vec::new(),
-        };
+    /// `files`: what differs from the last commit where it worked.
+    fn remember(&self, host: &dyn Host, outcome: &Outcome, ms: u64, files: Vec<String>) -> Result<()> {
         if outcome.answer.is_none() && files.is_empty() {
             return Ok(());
         }

@@ -68,13 +68,14 @@
 //! | `prompts.rs` | `PromptsView` |
 //! | `settings.rs` | `SettingsView` (a place of the main window; its pages are rows of the sidebar) |
 //! | `setup.rs` | `SetupView` (over the main window, see `shell.rs`) |
-//! | `work.rs` | `WorkView` (the Projects icon: picks one of the five views below by the place) |
+//! | `work.rs` | `WorkView` (the Projects icon: picks one of the six views below by the place) |
 //! | `board/` | `BoardView` (Projects > Board, and an open issue) |
 //! | `chats/` | `ChatListView` (list column), `ChatsView` (Projects > Conversations > Chats) |
 //! | `projects/sessions.rs` | `SessionListView` (list column) |
 //! | `projects/page.rs` | `SessionPage` (Projects > Conversations > Sessions: one session) |
 //! | `live.rs` | `LiveListView` (list column), `LiveView` (Projects > Conversations > Live) |
 //! | `reviewer/` | `ReviewListView` (list column), `ReviewerView` (Projects > Reviews) |
+//! | `team/` | `TeamView` (Projects > Team: the workspace of the project) |
 //! | `providers/` | `ProvidersPage` (a page of Settings), `Picker` |
 //! | `projects/project.rs` | `ProjectView` (the Repository icon: a short header over one of the five below) |
 //! | `projects/worktrees.rs` | `WorktreesView` |
@@ -134,6 +135,7 @@ pub mod setup;
 pub mod sheet;
 pub mod shell;
 pub mod sidebar;
+pub mod team;
 pub mod transcript;
 pub mod widgets;
 pub mod work;

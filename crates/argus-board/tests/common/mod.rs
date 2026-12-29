@@ -5,7 +5,9 @@
 #![allow(dead_code)]
 
 use anyhow::bail;
-use argus_board::{Board, Brief, BriefAsk, Call, Host, ProjectInfo, Recording, Reviewed, Work};
+use argus_board::{
+    Board, Brief, BriefAsk, Call, Host, ProjectInfo, Recording, Reviewed, TeamAsk, TeamBlock, TeamEvent, Work,
+};
 use argus_providers::{Answer, ApiAsk, Heard, Providers, Tokens};
 use argus_store::{GraphStore, Store};
 use serde_json::{json, Value};
@@ -76,6 +78,9 @@ pub type WorkAsked = (String, Option<u64>, Option<PathBuf>, String);
 /// What the API answers in a test.
 pub type Api = dyn Fn(&ApiAsk, &mut dyn FnMut(Heard)) -> anyhow::Result<Answer> + Send + Sync;
 
+/// What the team's workspace has for a turn in a test.
+pub type Team = dyn Fn(&TeamAsk) -> Option<TeamBlock> + Send + Sync;
+
 pub struct TestHost {
     pub dir: PathBuf,
     store: Store,
@@ -108,6 +113,11 @@ pub struct TestHost {
     pub review: Mutex<Option<Reviewed>>,
     pub reviews_asked: Mutex<Vec<WorkAsked>>,
     pub recording: Mutex<Option<Recording>>,
+    /// The team's workspace: none unless a test makes one. What it was asked, and
+    /// what it was told of the runs.
+    pub team: Mutex<Option<Arc<Team>>>,
+    pub team_asked: Mutex<Vec<TeamAsk>>,
+    pub team_events: Mutex<Vec<TeamEvent>>,
     clock: AtomicI64,
     _temp: tempfile::TempDir,
 }
@@ -214,6 +224,16 @@ impl Host for TestHost {
 
     fn recording(&self, project: &ProjectInfo) -> Option<Recording> {
         self.recording.lock().unwrap().clone().filter(|_| project.git)
+    }
+
+    fn team_block(&self, ask: &TeamAsk) -> Option<TeamBlock> {
+        self.team_asked.lock().unwrap().push(ask.clone());
+        let team = self.team.lock().unwrap().clone()?;
+        team(ask)
+    }
+
+    fn team_event(&self, event: &TeamEvent) {
+        self.team_events.lock().unwrap().push(event.clone());
     }
 }
 
@@ -332,6 +352,9 @@ impl Bench {
             review: Mutex::default(),
             reviews_asked: Mutex::default(),
             recording: Mutex::default(),
+            team: Mutex::default(),
+            team_asked: Mutex::default(),
+            team_events: Mutex::default(),
             dir,
             projects: Mutex::new(projects),
             on_projects: Mutex::new(Arc::new(|| {})),

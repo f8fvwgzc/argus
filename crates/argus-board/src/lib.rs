@@ -13,6 +13,7 @@
 //! | `follow`, `cli`, `codex`, `claude`, `permissions`, `events` | a run of a CLI: its process and what it prints |
 //! | `ask` | a run over an API |
 //! | `after` | what the work of an issue has come to: changes, conflicts, pull request, review, recording |
+//! | `team` | what a team's workspace gives a turn, and what it is told of the runs |
 //!
 //! Nothing is logged but ids, modes, durations and exit codes.
 
@@ -36,6 +37,7 @@ mod start;
 mod steps;
 mod talk;
 mod tasks;
+mod team;
 
 use after::Afters;
 pub use after::{Recording, Reviewed, Work};
@@ -54,6 +56,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use talk::Talks;
+pub use team::{TeamAgent, TeamAsk, TeamBlock, TeamEvent, TeamRun, TeamTask, FOR_THE_TEAM, TEAM_MAX, TEAM_NOTE_MAX};
 
 /// What the board needs of the daemon.
 pub trait Host: Send + Sync + 'static {
@@ -120,6 +123,24 @@ pub trait Host: Send + Sync + 'static {
     fn recording(&self, _project: &ProjectInfo) -> Option<Recording> {
         None
     }
+    /// What the team's workspace of the project has for the turn that is being
+    /// built: who is there and what they work on the first time, later what is new
+    /// since [`TeamAsk::last_seq`]. `None` without a workspace, when its user does
+    /// not want agents to read it, and when there is nothing new.
+    ///
+    /// Asked once for each turn the user started, a task of an approved plan
+    /// included, on the thread that starts the run: it must answer from what it
+    /// has, at once. It only reads: a run that is not started after all never
+    /// shows the block to a model, and the next turn asks from the same place.
+    /// What it answers is kept with the conversation, and an old turn is never
+    /// asked for again.
+    fn team_block(&self, _ask: &TeamAsk) -> Option<TeamBlock> {
+        None
+    }
+    /// A run started, a task of a plan was done, or a run ended. Called on a
+    /// thread of the run, before the run shows as ended: it must not wait for
+    /// anything, and must not call the board.
+    fn team_event(&self, _event: &TeamEvent) {}
 }
 
 /// What Argus knows about new work.
@@ -391,7 +412,8 @@ impl Board {
         let after = after.map_err(|_| anyhow!("`after` must be a number"))?;
         let issue = self.answer(host, id, || Rows(host.store()).issue(id))?;
         let talk = self.shared.talks.of(host, id)?;
-        let mut answer = json!({ "issue": issue, "items": talk.rows(after) });
+        let items: Vec<Value> = talk.rows(after).iter().map(talk::shown).collect();
+        let mut answer = json!({ "issue": issue, "items": items });
         if let Some(refine) = self.shared.runs.refine_of(id) {
             answer["refine"] = json!(refine);
         }

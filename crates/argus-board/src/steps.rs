@@ -40,6 +40,8 @@ impl Steps {
     /// Add the developer's words and the run that answers them.
     pub(crate) fn begin(host: &dyn Host, task: &Task) -> Steps {
         let asked = task.talk.add(Item::new(Kind::User, &task.asked));
+        // Behind the message it came with, and before the run that reads both.
+        let team = task.block.as_ref().map(|block| task.talk.add(Item::team(block)));
         let run = Open {
             seq: task.talk.add(Item::run(task.mode, task.ran.clone())),
             since: Instant::now(),
@@ -54,6 +56,9 @@ impl Steps {
             over: false,
         };
         steps.change(host, steps.asked, |_| {});
+        if let Some(team) = team {
+            steps.change(host, team, |_| {});
+        }
         // Stored at its start too: the next daemon sees that this one ended in it.
         steps.change(host, steps.run.seq, |_| {});
         if let Some(note) = &task.note {

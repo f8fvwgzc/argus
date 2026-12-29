@@ -1,0 +1,25 @@
+{
+ "now": "2026-12-29T10:45:00Z",
+ "on": false,
+ "port": 8788,
+ "address": null,
+ "addresses": [
+  {
+   "ip": "192.168.1.24",
+   "name": "en0",
+   "kind": "lan"
+  },
+  {
+   "ip": "100.64.0.7",
+   "name": "utun4",
+   "kind": "vpn"
+  }
+ ],
+ "device_name": "Mac of Saraa",
+ "fingerprint": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+ "listening": false,
+ "error": null,
+ "workspaces": [],
+ "joins": [],
+ "joining": []
+}

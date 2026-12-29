@@ -59,6 +59,7 @@ use crate::ui::motion::{self, Leaving, Pin, Route, Seen};
 use crate::ui::projects::data::ProjectData;
 use crate::ui::projects::style;
 use crate::ui::providers::ProviderData;
+use crate::ui::team::{IssueOverlap, TeamData};
 use crate::ui::widgets::{DotState, Tone};
 use crate::ui::{composer, icons, overlay, parts, reader, widgets};
 
@@ -238,6 +239,8 @@ pub struct IssueView {
     pub(super) talk: Entity<TalkView>,
     /// The sheet one task of the plan is read, changed and refined in.
     pub(super) sheet: Entity<TaskSheet>,
+    /// The files of the issue that a teammate changes too.
+    overlap: Entity<IssueOverlap>,
     /// The line of the bar invites to words for the plan, not to a question.
     for_plan: Option<bool>,
     /// The findings of a review on their way into the message box.
@@ -254,9 +257,11 @@ impl IssueView {
         data: Entity<BoardData>,
         providers: Entity<ProviderData>,
         project: Entity<ProjectData>,
+        team: Entity<TeamData>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let overlap = cx.new(|cx| IssueOverlap::new(state.clone(), team, cx));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -284,6 +289,8 @@ impl IssueView {
             cx.observe(&sheet, |_, _, cx| cx.notify()),
             // The list of worktrees arrives: the row "Branch" may name one.
             cx.observe(&project, |_, _, cx| cx.notify()),
+            // A teammate changes a file of this issue, or no longer does.
+            cx.observe(&overlap, |_, _, cx| cx.notify()),
             cx.subscribe_in(&data, window, |this, _, unsent: &Unsent, window, cx| {
                 if this.shown == unsent.to {
                     unsent.give_back(&this.message, window, cx);
@@ -349,6 +356,7 @@ impl IssueView {
             drafts: Drafts::default(),
             talk,
             sheet,
+            overlap,
             for_plan: None,
             filling: None,
             for_work: false,
@@ -417,6 +425,12 @@ impl IssueView {
             Some(Approval::Waits) | None => {}
         }
         self.talk.update(cx, |talk, cx| talk.show(open, cx));
+        // Before the work and while it runs: what is done or canceled overlaps with nobody.
+        let watched = self
+            .issue(cx)
+            .filter(|issue| issue.is_open())
+            .map(|issue| (SharedString::from(issue.id.clone()), issue.project_id.clone()));
+        self.overlap.update(cx, |overlap, cx| overlap.watch(watched, cx));
         // The one box for words says what they are for.
         let for_plan = self.issue(cx).map(|issue| self.is_plan(issue));
         if for_plan.is_some() && for_plan != self.for_plan {
@@ -1124,6 +1138,12 @@ impl Render for IssueView {
         let after: Option<&After> = after.as_deref();
         let marks = stages::marks(&issue, after);
         let width = window.viewport_size().width.as_f32();
+        // One quiet line when a teammate changes a file of this issue. It stops nothing.
+        let overlap = self
+            .overlap
+            .read(cx)
+            .notice(&issue.id)
+            .map(|notice| crate::ui::team::overlap::line(notice, &self.state, &p));
         if self.is_plan(&issue) {
             // The page is the plan: its head in a scroll of its own, and the bar at the foot.
             let header = self.header(&issue, marks, None, &p, cx);
@@ -1142,7 +1162,7 @@ impl Render for IssueView {
                 .h_full()
                 .child(motion::watch(&self.plan_view, scroll))
                 .child(bar);
-            let root = v_flex().size_full().bg(p.window).child(header).child(
+            let root = v_flex().size_full().bg(p.window).child(header).children(overlap).child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
@@ -1208,6 +1228,7 @@ impl Render for IssueView {
             .size_full()
             .bg(p.window)
             .child(header)
+            .children(overlap)
             .child(motion::watch(&self.area, page))
             // What moves is laid out in the page itself and lies over all of it.
             .children(floating)

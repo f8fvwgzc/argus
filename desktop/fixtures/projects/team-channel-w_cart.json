@@ -1,0 +1,251 @@
+{
+ "now": "2026-12-29T10:45:00Z",
+ "posts": [
+  {
+   "seq": 1,
+   "id": "p_0001",
+   "at": "2026-12-28T15:02:10Z",
+   "kind": "joined",
+   "text": "Saraa joined as a participant.",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "argus",
+    "agent": null
+   },
+   "refs": {}
+  },
+  {
+   "seq": 2,
+   "id": "p_0002",
+   "at": "2026-12-28T15:03:41Z",
+   "kind": "say",
+   "text": "Welcome. I take the cart totals, issue 12. The tax table changes with it.",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "person",
+    "agent": null
+   },
+   "refs": {}
+  },
+  {
+   "seq": 3,
+   "id": "p_0003",
+   "at": "2026-12-28T15:05:02Z",
+   "kind": "say",
+   "text": "Good. I am on the saved card at checkout, issue 7. I will not touch the totals.",
+   "author": {
+    "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+    "name": "Saraa",
+    "kind": "person",
+    "agent": null
+   },
+   "refs": {}
+  },
+  {
+   "seq": 4,
+   "id": "p_0004",
+   "at": "2026-12-28T15:20:30Z",
+   "kind": "started",
+   "text": "",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "argus",
+    "agent": null
+   },
+   "refs": {
+    "issue": 12,
+    "branch": "argus/12-cart-totals-with-tax",
+    "task": 1,
+    "of": 5
+   }
+  },
+  {
+   "seq": 5,
+   "id": "p_0005",
+   "at": "2026-12-28T16:41:12Z",
+   "kind": "done",
+   "text": "",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "argus",
+    "agent": null
+   },
+   "refs": {
+    "issue": 12,
+    "branch": "argus/12-cart-totals-with-tax",
+    "task": 1,
+    "of": 5,
+    "files": 3
+   }
+  },
+  {
+   "seq": 6,
+   "id": "p_0006",
+   "at": "2026-12-28T16:44:55Z",
+   "kind": "note",
+   "text": "Totals.withTax now returns cents as a whole number. Callers that pass a price with decimals need a change: apps/api/src/checkout/charge.ts is one of them.",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "agent",
+    "agent": "codex"
+   },
+   "refs": {
+    "issue": 12
+   }
+  },
+  {
+   "seq": 7,
+   "id": "p_0007",
+   "at": "2026-12-29T09:12:03Z",
+   "kind": "joined",
+   "text": "Tomo joined as a viewer.",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "argus",
+    "agent": null
+   },
+   "refs": {}
+  },
+  {
+   "seq": 8,
+   "id": "p_0008",
+   "at": "2026-12-29T09:30:20Z",
+   "kind": "shared",
+   "text": "",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "argus",
+    "agent": null
+   },
+   "refs": {
+    "branch": "argus/12-cart-totals-with-tax",
+    "files": 7,
+    "shared": "s_1"
+   }
+  },
+  {
+   "seq": 9,
+   "id": "p_0009",
+   "at": "2026-12-29T09:31:07Z",
+   "kind": "say",
+   "text": "The totals are on the shared branch. Saraa, can you run the checkout tests against it?",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "person",
+    "agent": null
+   },
+   "refs": {}
+  },
+  {
+   "seq": 10,
+   "id": "p_0010",
+   "at": "2026-12-29T09:48:44Z",
+   "kind": "say",
+   "text": "Fetched it. Two tests of the saved card fail with the new cents. I fix them on my side.",
+   "author": {
+    "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+    "name": "Saraa",
+    "kind": "person",
+    "agent": null
+   },
+   "refs": {}
+  },
+  {
+   "seq": 11,
+   "id": "p_0011",
+   "at": "2026-12-29T10:02:15Z",
+   "kind": "started",
+   "text": "",
+   "author": {
+    "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+    "name": "Saraa",
+    "kind": "argus",
+    "agent": null
+   },
+   "refs": {
+    "issue": 7,
+    "branch": "argus/7-charge-the-saved-card",
+    "task": 3,
+    "of": 7
+   }
+  },
+  {
+   "seq": 12,
+   "id": "p_0012",
+   "at": "2026-12-29T10:20:48Z",
+   "kind": "started",
+   "text": "",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "argus",
+    "agent": null
+   },
+   "refs": {
+    "issue": 12,
+    "branch": "argus/12-cart-totals-with-tax",
+    "task": 2,
+    "of": 5
+   }
+  },
+  {
+   "seq": 13,
+   "id": "p_0013",
+   "at": "2026-12-29T10:31:26Z",
+   "kind": "note",
+   "text": "The saved card is charged in cents now. The test helper chargeFixture() in apps/api/test/checkout.charge.test.ts takes cents too.",
+   "author": {
+    "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+    "name": "Saraa",
+    "kind": "agent",
+    "agent": "codex"
+   },
+   "refs": {
+    "issue": 7
+   }
+  },
+  {
+   "seq": 14,
+   "id": "p_0014",
+   "at": "2026-12-29T10:38:02Z",
+   "kind": "say",
+   "text": "One more thing: the rounding fix is on fix/price-rounding.\nIt is small. Fetch it when you have a minute.",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "person",
+    "agent": null
+   },
+   "refs": {}
+  },
+  {
+   "seq": 15,
+   "id": "p_0015",
+   "at": "2026-12-29T10:42:30Z",
+   "kind": "done",
+   "text": "",
+   "author": {
+    "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+    "name": "Saraa",
+    "kind": "argus",
+    "agent": null
+   },
+   "refs": {
+    "issue": 7,
+    "branch": "argus/7-charge-the-saved-card",
+    "task": 3,
+    "of": 7,
+    "files": 4
+   }
+  }
+ ],
+ "last_seq": 15
+}

@@ -43,6 +43,10 @@ fn begin(said: &[Said], max: usize) -> usize {
 }
 
 fn message(s: &Said, plan: Option<&str>) -> String {
+    if s.who.is_empty() {
+        // What the team's workspace gave a turn: nobody of this talk said it.
+        return format!("{}\n\n", s.text);
+    }
     let text = match s.text.trim() {
         text if Some(text) == plan => "(The plan above.)",
         text => text,
@@ -101,6 +105,23 @@ mod tests {
             text.contains("A (the end):\nxxx") && text.contains("xend\n</conversation>"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn what_the_team_gave_a_turn_stands_in_the_talk_as_it_was_sent() {
+        let all = [
+            said("Developer", "Why?"),
+            said("", "T:\n\n<fenced>\n words \n</fenced>"),
+            said("B", "So."),
+        ];
+        let text = quoted("T", &all, None, 1_000);
+        assert_eq!(
+            text,
+            "T\n\n<conversation>\nDeveloper:\nWhy?\n\nT:\n\n<fenced>\n words \n</fenced>\n\nB:\nSo.\n</conversation>"
+        );
+        // Whole or not at all: it is never the one message that is cut.
+        let text = quoted("T", &all, None, 20);
+        assert_eq!(text, "T\n\n<conversation>\nB:\nSo.\n</conversation>");
     }
 
     #[test]

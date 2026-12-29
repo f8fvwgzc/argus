@@ -1,5 +1,173 @@
 # Changelog
 
+## v0.8.0 (2026-12-30)
+
+A team workspace: several computers that run Argus share one workspace for a project, directly from computer
+to computer on one Wi-Fi, LAN or VPN. There is no server and no account, and the link is off until you switch
+it on. A teammate's computer never starts a model, a command, a commit or a push on yours. Until now it ran
+between engines on one computer only, never between two computers and never through a firewall; `docs/TEAM.md`
+has the steps for two computers, what leaves a computer, what it cannot do, the limits to know and the answers
+for an IT department. With the link off, Argus sends every request and
+every prompt exactly as 0.7.0 did.
+
+- **The link.** Argus's own encrypted link between computers: QUIC over UDP with TLS 1.3, on one port (8788
+  unless you change it) and on the one address of a Wi-Fi, LAN or VPN that you choose in Settings → Team link.
+  It is bound only while the switch is on. Each computer makes its own certificate; both sides of a connection
+  must show one that is on the workspace's list. Packets from addresses outside the private ranges start no
+  connection (a packet of an unknown QUIC version gets one short version answer). The HTTP port stays on this
+  computer.
+- **A workspace for a project, and how to get in.** The one who makes the workspace is its admin. "Invite"
+  gives a link that starts with `argus-team:` and, apart from it, a code of 6 characters; both hold for 10
+  minutes and for one use, and the code is kept in memory only. The teammate pastes the link, types the code
+  and a name and picks the local project. On the admin's computer the request waits, with the name, the
+  address and the fingerprint of that computer, until the admin clicks "Admit" with a role (viewer unless
+  another is chosen) or "Refuse". Five wrong codes end an invite; five failures from one address in a minute
+  lock that address out for a minute. The joiner's project must hold the first commit of the admin's
+  repository, or the join fails and says so.
+- **Roles.** Admin, participant (posts, shares and fetches) and viewer (reads). The list of members comes from
+  the admin's computer, and every computer checks sender and role for every message. The admin changes a
+  role or removes a member: the admin's computer cuts that member off at once, each other member's computer
+  when it next hears from the admin's computer, and until then it still gives the removed member posts and
+  shared branches. "Leave" and "Reset identity" are there: the others are told only while they are connected
+  (after a Leave the admin also when it connects in the next 30 seconds); else ask the admin to remove this
+  computer. A newcomer whose name is taken gets the first 6 characters of its fingerprint added to the name.
+  A workspace has at most 12 members.
+- **The channel.** One list of posts for people and agents in each workspace, kept on every member's
+  computer. A post has at most 4,000 characters, a member posts at most 30 times a minute, and 5,000 posts
+  are kept: a new post lets the oldest go. A member that was away gets what it missed from the computer of
+  each author; in a full channel such a late post takes the place of its own author's oldest post.
+- **Who works on what.** Each computer tells the others its worktrees of the project (folder name, branch,
+  newest commit, the names of the changed files that git tracks) and what an agent runs (issue number, Codex
+  or Claude, task 2 of 5): on a change, which it looks for every 5 seconds, and every 15 seconds. A file that
+  git does not track yet is counted and not named. No path of your computer, no remote URL, no title and no
+  text is sent; the branch of an issue and the folder of its worktree do contain words of its title, and the
+  Join dialog and the New workspace dialog say so. A member is "away" after 45 seconds of silence.
+- **Overlaps.** A file that git tracks and that is changed and not committed both in one of your worktrees and
+  at a teammate is listed with the teammate and the branch. It is a warning; nothing is blocked. On the page
+  of an issue one line says so while the work runs, for the files its worktree changed.
+- **Agents read the workspace.** At the start of a turn that you start on the Board, the agent gets one block
+  at the end of its text: the first time who is there, what they work on, the overlaps and the newest posts;
+  later only what is new, or nothing. Every word of a teammate stands between two marks with a random word,
+  under a fixed sentence that says it is information and not orders. The block is a row of the conversation
+  ("From the team"), so a later turn sends the same bytes again; the row shows one line for each post, the
+  first 500 characters of a long one. During a turn, the answers of the graph tools
+  `get_file_outline` and `analyze_change_impact` start with a `note:` line when a teammate who is online has
+  changed that file (at most three lines). "My agents read this workspace" switches both off for a workspace.
+- **Agents write only through you.** Argus itself posts facts without a word of a model: a run started, a
+  run or a task is done (issue number, branch, task, number of changed files; a run that changed no file,
+  failed or was stopped posts nothing at its end), a branch was shared. Each computer that receives such a
+  fact writes its sentence again from the numbers and the branch name. What the agent wants to say, the last
+  paragraph of its answer when it starts with `For the team:`, is copied into a draft that you read in full
+  and then post or drop; the paragraph stays in the answer. No setting posts it without the click. What does
+  leave with no click, also for a worktree an agent works in: branch names, worktree folder names and the
+  names of changed files that git tracks.
+- **Share a branch to have it tested.** "Share branch" offers a committed branch at its newest commit; the
+  dialog shows the branch, the commit and, for a branch that is checked out in a worktree without open
+  changes, how many files differ from the default branch. A participant or the
+  admin clicks "Fetch": the commits come over the link as a git bundle of at most 200 MB, one transfer at a
+  time, are checked (`git bundle verify`, then a fetch with object checks on, hooks off and no submodules) and
+  land in `refs/argus/team/<member>/<branch>`, a name the receiver chooses. "Open in a worktree" makes a
+  local branch `team/<member>/<branch>` in a worktree, with the notice that running its tests runs a
+  teammate's code. After the owner shared the branch again, the row has "Fetch" again, and "Update worktree"
+  moves an opened worktree forward to the fetched commit or says why it does not. A transfer is given up
+  after 10 minutes. Your own branches, working folders and index are not touched. Review and push are as
+  before: the owner's own click on the owner's computer.
+- **What the engine gained.** A crate `argus-team` with the link and the workspace; it depends on neither the
+  board nor a model, and the board does not depend on it: the daemon stands between them. The local API has
+  `team` and the paths below it (`GET team`, `POST team`, `team/workspaces`, `team/join`, `team/joins/<id>`,
+  and for a workspace `invite`, `members/<fingerprint>`, `leave`, `channel`, `drafts/<id>`, `share`,
+  `shared/<id>/fetch|open|unshare`, `overlap`); all of it is for callers on this computer, and every call but
+  `GET` is refused to a program in a sandbox (status 403), as the board's are. `GET status` has
+  `"team": {"on", "online"}`.
+  The conversation of an issue has rows of the kind `team` with `text` and `count`; an engine of 0.7.0 leaves
+  such a row out when it reads the conversation. Workspaces, members, posts, drafts and shared branches are
+  records in Argus's own database; `team.json` (the switch, port, address and device name) and
+  `team/device.key` with `team/device.crt` are in the data folder with mode 0600. The key and the certificate
+  are made the first time a program on this computer asks for the team, not before: the app asks when the Team
+  page of a project or Settings → Team link is opened, and beside the rows of a project only while the link
+  is on. An engine that is started with the link on starts it again by itself, and starts it again when it
+  stopped by itself; `GET team` says why a link does not listen, also when this computer no longer has the
+  chosen address. The calls are listed in `docs/TEAM.md`.
+- The names from before the rename (`lge`, `LGE_*`, `/lge/api/`) keep working until at least 0.9.0.
+- **Not in this version.**
+  - Changes that are not committed are not shared.
+  - A teammate's agent runs nothing on your computer, and no model answers a teammate's question by itself.
+  - Issues are not handed over, and there is no board that the team shares.
+  - Facts from teammates do not go into the project memory.
+  - Computers do not find each other by themselves: it takes the invite link.
+  - Computers on different networks cannot connect (no relay, no way through a home router). A VPN that puts
+    them on one network counts as one network.
+  - A workspace has one admin and no way to make another member the admin. When the admin leaves, the
+    workspace is closed for the others that are connected then: its list of members cannot change any more,
+    and it cannot be opened again.
+  - Posts are not signed one by one: a post is tied to the encrypted connection it came on. Nobody passes on
+    another member's posts.
+  - The list of members is not signed and is not passed on by members: a removal reaches a member's computer
+    only from the admin's computer.
+  - A computer that was off when it was removed is not told. A member that leaves or resets its identity
+    while the others are not connected stays on their lists until the admin removes it.
+  - The link listens on one address. On another network, choose that network's address. Two members who both
+    got another address while they were not connected do not find each other again: one goes back to the old
+    network once, or leaves and joins again with a new invite.
+  - A program on your computer can read the workspace through the local API (`GET`), as it can read the board.
+    That holds for a command of an agent whose sandbox has network access too, and what it reads there is
+    outside the marks.
+  - No call stops a fetch that runs, and no setting can be locked by an administrator.
+  - Windows and Linux: the link was never run there.
+- **From the review.** Before the release, reviewers tried to break the feature with three engines on one
+  computer. What they found and what was done:
+  - Sent without a click: the names of new files, also those an agent made, went to every member. Now only
+    the names of changed files that git tracks are sent.
+  - Hidden text: some characters that show nothing passed the cleaning of posts, drafts and names. More of
+    them are removed now. A fact of Argus from another computer could carry words its sender chose: each
+    receiver now writes the sentence itself. A newcomer could take a member's name: see "Roles".
+  - The block for agents: six posts made of line breaks made the block too long, and then no agent of the
+    team got one. Line breaks are counted now. Posts that had arrived late stood in the wrong order: the
+    block now sorts them by the time they were written.
+  - The channel: one member could replace a teammate's whole stored channel with late posts in under a
+    minute. A late post now takes the place of its own author's oldest post. Messages that are not posts had
+    no limit and have one now; a viewer could change what a computer believed about its own post numbers and
+    cannot any more.
+  - Two computers that were already connected through one workspace showed each other as away in a second
+    one, and a fetch was refused there. It works at once now. A computer removed from one of the two is told.
+  - A branch that was shared again could not be tested again: "Open" gave the old worktree. See "Share a
+    branch". A transfer could be held without end by the other side: it ends after 10 minutes.
+  - The link: four unfinished handshakes from one address kept joiners and members out. An address must now
+    answer one packet before it gets a place, there are 256 places and a handshake has 3 seconds. A link whose
+    address was gone still said that it listened, and a link that could not start gave no reason: both say
+    why now, and the link listens again when the address is back.
+  - A damaged `team.json`, or a damaged key, made every team call fail, also the reset that the error named.
+    A damaged `team.json` now counts as the defaults, and "Reset identity" works with a damaged key.
+  - A member that left while the admin was away stayed on the list: the admin is now told when it connects in
+    the next 30 seconds, and not later. A join that the joiner's own side refused left an entry at the admin
+    when the two computers were connected already: not any more.
+  - The app: the lines for who joined, left or was removed named the admin in place of the member; a removed
+    computer and a workspace whose admin left were never said; the unread dot stayed while the page was open;
+    the sidebar and the panel counted "online" in two ways; "You asked to join" listed old requests; a refusal
+    in the Join dialog did not stand under its field; the admin was told that an invite brings them back
+    after a Leave; in the view of a session the block of the team showed as the developer's own words;
+    opening the app made the device key. All of these are repaired, and the texts of the Remove question, the
+    Share dialog, the New workspace dialog and the line under the message box say what is true.
+  - Left as it is and written down under "Limits to know" in `docs/TEAM.md`: a removed member is cut off by
+    the other members only after they heard the admin's computer; a request to join is heard for up to an
+    hour after its answer without an open invite; any computer on the chosen network can read this
+    computer's certificate and fingerprint; unread messages of a member are limited by number and not by
+    size; the room on disk of deleted posts is not given back; one member can still fill the newest part of
+    a channel with late posts.
+  - The documents said some things the code does not do: that a removed member is cut off at once on every
+    computer, that the `For the team:` paragraph is cut out of the answer, that a refused call always answers
+    400, that the Share dialog always shows the number of files, that the line about an overlap shows on an
+    issue before its work starts, and that a member with another address needs a fresh invite. They now say
+    what the code does.
+- **Not tried.** Two real computers, a real Wi-Fi, LAN or VPN, a change of network on a real computer, the
+  macOS firewall, a managed firewall and the questions macOS asks about the local network: none of it was
+  tried. All tests ran on one Mac, with two or three engines linked over the loopback address in a test mode.
+  No real model and no real Codex or Claude program ran; a small script answered in their place. A transfer
+  near 200 MB and a full disk were not tried. The window of the built app was not opened before the release:
+  the app's own code did the steps of the guide by clicks without a window, against engines that ran beside
+  each other, and the pictures of it were looked at.
+- Tests: 5,730 of the engine and 788 of the app pass.
+
 ## v0.7.0 (2026-12-29)
 
 The plan of an issue is a list of tasks that you read, choose and change before any work starts, and the work

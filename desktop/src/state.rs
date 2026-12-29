@@ -209,11 +209,14 @@ pub enum ProjectPart {
     Conversations,
     /// The Reviewer's reviews.
     Reviews,
+    /// The workspace the project shares with teammates on one network: its channel, its
+    /// members and the branches they shared.
+    Team,
 }
 
 impl ProjectPart {
     /// Every part, in the order of the sidebar.
-    pub const ALL: [ProjectPart; 3] = [Self::Board, Self::Conversations, Self::Reviews];
+    pub const ALL: [ProjectPart; 4] = [Self::Board, Self::Conversations, Self::Reviews, Self::Team];
 
     /// Stable key for prefs.
     pub fn key(self) -> &'static str {
@@ -221,6 +224,7 @@ impl ProjectPart {
             Self::Board => "board",
             Self::Conversations => "conversations",
             Self::Reviews => "reviews",
+            Self::Team => "team",
         }
     }
 
@@ -235,6 +239,7 @@ impl ProjectPart {
             Self::Board => "Board",
             Self::Conversations => "Conversations",
             Self::Reviews => "Reviews",
+            Self::Team => "Team",
         }
     }
 }
@@ -286,6 +291,8 @@ pub enum SettingsPage {
     Providers,
     /// The columns of the chosen project's board.
     Board,
+    /// The link to the teammates' computers: its switch, its address, its port, who this is.
+    Team,
     Proxy,
     Codex,
     Review,
@@ -296,9 +303,10 @@ pub enum SettingsPage {
 
 impl SettingsPage {
     /// Every page, in order.
-    pub const ALL: [SettingsPage; 8] = [
+    pub const ALL: [SettingsPage; 9] = [
         Self::Providers,
         Self::Board,
+        Self::Team,
         Self::Proxy,
         Self::Codex,
         Self::Review,
@@ -310,7 +318,7 @@ impl SettingsPage {
     /// The pages as the sidebar lists them: under a quiet name, Updates last.
     pub const GROUPS: [(&'static str, &'static [SettingsPage]); 4] = [
         ("AI", &[Self::Providers, Self::Review]),
-        ("Projects", &[Self::Board]),
+        ("Projects", &[Self::Board, Self::Team]),
         ("Engine", &[Self::Proxy, Self::Codex, Self::Tokens]),
         ("App", &[Self::Appearance, Self::Updates]),
     ];
@@ -320,6 +328,7 @@ impl SettingsPage {
         match self {
             Self::Providers => "AI providers",
             Self::Board => "Board",
+            Self::Team => "Team link",
             Self::Proxy => "Proxy",
             Self::Codex => "Codex",
             Self::Review => "Code review",
@@ -464,6 +473,11 @@ impl Place {
         self.section == Section::Projects && self.part == ProjectPart::Reviews
     }
 
+    /// The workspace of the project is the place.
+    pub fn is_team(&self) -> bool {
+        self.section == Section::Projects && self.part == ProjectPart::Team
+    }
+
     /// The kind of conversations that is listed, while conversations are the place.
     pub fn conversation(&self) -> Option<ConvKind> {
         (self.section == Section::Projects && self.part == ProjectPart::Conversations).then_some(self.conversations)
@@ -519,6 +533,7 @@ impl Place {
                     Some(ConvKind::Sessions) => ("sessions", open(self.session.is_some())),
                     Some(ConvKind::Live) => ("live", "open"),
                     None if self.part == ProjectPart::Reviews => ("reviews", open(self.review.is_some())),
+                    None if self.part == ProjectPart::Team => ("team", "open"),
                     None => ("board", open(self.issue.is_some())),
                 };
                 format!("enter-{part}-{open}-{project}")
@@ -820,6 +835,10 @@ pub struct Prefs {
     /// else than groups under this key reads as none and leaves the rest of the file as it is.
     #[serde(deserialize_with = "crate::api::models::lenient")]
     pub sidebar_folded: BTreeMap<String, bool>,
+    /// The id of a workspace -> the number of the newest post of its channel that was read here.
+    /// One that is not named was never opened: nothing of it counts as new.
+    #[serde(deserialize_with = "crate::api::models::lenient")]
+    pub team_seen: BTreeMap<String, i64>,
     #[serde(flatten)]
     pub other: serde_json::Map<String, Value>,
 }
@@ -1276,7 +1295,7 @@ impl AppState {
         );
     }
 
-    /// Shows a part of the chosen project: its board, its conversations, its reviews.
+    /// Shows a part of the chosen project: its board, its conversations, its reviews, its team.
     pub fn select_part(&mut self, part: ProjectPart, cx: &mut Context<Self>) {
         self.go(|place| place.show_part(part), cx);
     }
@@ -1383,6 +1402,16 @@ impl AppState {
     /// The sessions of a project, or of all, are on the screen.
     pub fn shows_sessions(&self) -> bool {
         self.main_window_visible && self.place.is_sessions()
+    }
+
+    /// The workspace of the chosen project is on the screen.
+    pub fn shows_team(&self) -> bool {
+        self.main_window_visible && self.place.is_team()
+    }
+
+    /// Settings > Team link is on the screen: the link of this computer is set there.
+    pub fn shows_team_link(&self) -> bool {
+        self.settings_shown() == Some(SettingsPage::Team)
     }
 
     /// The live sessions are on the screen.
@@ -2453,6 +2482,45 @@ mod tests {
         // Something else than yes or no for a group does not take the rest of the file with it.
         let odd = prefs(r#"{"sidebar_hidden":true,"sidebar_folded":"all"}"#);
         assert!(odd.sidebar_hidden && odd.sidebar_folded.is_empty());
+    }
+
+    #[test]
+    fn the_team_of_a_project_is_a_place_of_its_own_with_no_list() {
+        let team = at(|p| p.show_part_from_sidebar(ProjectPart::Team));
+        assert!(team.is_team() && !team.is_board() && !team.is_reviews());
+        assert!(!team.has_list() && team.conversation().is_none());
+        assert_eq!(
+            ProjectPart::ALL.last(),
+            Some(&ProjectPart::Team),
+            "the last row of the four"
+        );
+        // Back and Forward go through it as through every place.
+        let (mut place, mut back, mut forward) = (Place::default(), Vec::new(), Vec::new());
+        assert!(step(&mut place, &mut back, &mut forward, |p| p.show_part(ProjectPart::Team)));
+        assert!(!step(&mut place, &mut back, &mut forward, |p| p.show_part(ProjectPart::Team)));
+        assert!(place.is_team() && back.len() == 1);
+        assert!(back[0].is_board());
+        // It is not a place while another icon of the rail shows.
+        assert!(
+            !at(|p| {
+                p.show_part(ProjectPart::Team);
+                p.show_repo(RepoTab::Branches);
+            })
+            .is_team()
+        );
+    }
+
+    #[test]
+    fn what_was_read_of_a_channel_is_kept_and_an_older_file_still_reads() {
+        let old = prefs(r#"{"look":"dark","seen":{"p1":7}}"#);
+        assert!(old.team_seen.is_empty());
+        let mut kept = old.clone();
+        kept.team_seen.insert("w_cart".into(), 15);
+        let read = prefs(&serde_json::to_string(&kept).unwrap());
+        assert_eq!(read, kept);
+        assert_eq!(read.team_seen.get("w_cart"), Some(&15));
+        let odd = prefs(r#"{"sidebar_hidden":true,"team_seen":[1,2]}"#);
+        assert!(odd.sidebar_hidden && odd.team_seen.is_empty());
     }
 
     #[test]

@@ -58,7 +58,7 @@ fn commit(dir: &Path, name: &str) -> Option<String> {
 /// The ref the work is compared with and its commit: the one the project list
 /// found (`origin/main`), else `origin/<branch>`, else `<branch>`, whichever is
 /// there. Nothing is fetched for it.
-fn base_ref(dir: &Path, default: &(String, String)) -> Option<(String, String)> {
+pub(crate) fn base_ref(dir: &Path, default: &(String, String)) -> Option<(String, String)> {
     let (branch, known) = default;
     [known.clone(), format!("origin/{branch}"), branch.clone()]
         .into_iter()

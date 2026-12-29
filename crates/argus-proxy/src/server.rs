@@ -55,6 +55,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response};
 
+mod team;
+
 const UI: &str = include_str!("ui.html");
 /// How long the first request in a new repository waits for its index.
 const FIRST_INDEX_WAIT: Duration = Duration::from_secs(10);
@@ -170,6 +172,9 @@ pub struct Config {
     /// Reads how Codex is set up on this machine. Without one, as in tests,
     /// nothing is set.
     pub codex_setup: ReadSetup,
+    /// The times of the team link, and whether this computer may link to itself (tests
+    /// with two daemons on one computer). The defaults are the product's.
+    pub team: argus_team::TeamOptions,
 }
 
 /// Reads Codex's settings, the company's among them (`argus codex status`).
@@ -205,6 +210,7 @@ impl Config {
             profile_time: profiles::PROFILE_TIME,
             note_time: notes::behind::NOTE_TIME,
             codex_setup: ReadSetup::new(CodexSetup::default),
+            team: argus_team::TeamOptions::default(),
         }
     }
 }
@@ -1506,6 +1512,8 @@ pub struct Daemon {
     /// How Codex is set up, as last read ([`Config::codex_setup`]).
     codex_setup: Mutex<Option<(Instant, CodexSetup)>>,
     providers: argus_providers::Providers,
+    /// The team workspaces and their link to other computers, made at the first need.
+    team: team::TeamSide,
     /// Where the daemon listens, once it does.
     bound: OnceLock<std::net::SocketAddr>,
 }
@@ -2460,6 +2468,7 @@ impl Daemon {
             reviewer: argus_agent::Reviewer::new(),
             codex_setup: Mutex::new(None),
             providers,
+            team: team::TeamSide::default(),
             bound: OnceLock::new(),
             traces: Mutex::new(Traces::default()),
             recorded: AtomicU64::new(0),
@@ -2479,6 +2488,9 @@ impl Daemon {
         if left_out {
             daemon.save();
         }
+        // A team link the user had switched on listens again. Nothing else of the team
+        // is made here.
+        daemon.start_team();
         Ok(daemon)
     }
 
@@ -4710,7 +4722,10 @@ impl Daemon {
                 if name == "retain_memory" {
                     self.share_facts_soon(repo);
                 }
-                answer
+                // The graph is let go first: the team's lines need the list of projects.
+                drop(state);
+                // In front of what the tool said, the same answer as before or a new one.
+                answer.map(|answer| self.with_team_notes(&repo.root, asked.cwd, name, args, answer))
             }
             RepoState::Indexing => Ok(format!(
                 "{} is still being indexed (a large folder takes a few minutes the first time), so the graph has no answer yet. Ask again shortly, and read the files for this step.\n",
@@ -5557,6 +5572,8 @@ impl Daemon {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_seconds": self.started.elapsed().as_secs(),
+            // The team link: its switch, and how many teammates are connected.
+            "team": self.team_status(),
             "listen": format!("{}:{}", self.cfg.host, self.cfg.port),
             // The certificates and the proxy of the calls to the provider.
             "outbound": self.agent.outbound().summary(),
@@ -5865,6 +5882,13 @@ impl Daemon {
                     },
                 )
             }
+            (method, path) if argus_team::Team::handles(path) => self.team_api(&argus_projects::Call {
+                method: method.as_str(),
+                path,
+                query,
+                body: &body,
+                local,
+            }),
             (method, path) if argus_chat::Chats::handles(path) => {
                 let host: Arc<dyn argus_chat::Host> = self.clone();
                 self.chats.handle(
@@ -5957,6 +5981,9 @@ impl Daemon {
 fn only_the_user_asks(path: &str) -> bool {
     argus_chat::Chats::handles(path)
         || argus_board::Board::handles(path)
+        // The team: its switch, who is let in, what is said to the others and which code
+        // is fetched from them.
+        || argus_team::Team::handles(path)
         || argus_agent::Reviewer::handles(path)
         || argus_providers::Providers::handles(path)
         || argus_projects::Projects::acts(path)
@@ -6282,11 +6309,13 @@ impl Daemon {
 
     /// End the Codex runs of the issue board and the chats and let no other
     /// start, for a process about to exit. At once without any, else within 5 s.
+    /// The team link is closed after them, so the others see this computer as away.
     pub fn end_runs(&self) {
         std::thread::scope(|s| {
             s.spawn(|| self.chats.close());
             self.board.close();
         });
+        self.close_team();
     }
 
     /// `usage/series?range=24h|7d|30d|1y` over the stored usage records.
@@ -6586,6 +6615,14 @@ impl argus_board::Host for Daemon {
             // Kept in milliseconds.
             recorded_at: newest.recorded_at() / 1000,
         })
+    }
+
+    fn team_block(&self, ask: &argus_board::TeamAsk) -> Option<argus_board::TeamBlock> {
+        Daemon::team_block(self, ask)
+    }
+
+    fn team_event(&self, event: &argus_board::TeamEvent) {
+        Daemon::team_event(self, event);
     }
 }
 
